@@ -2,7 +2,7 @@
 
 A sign-out sheet for the shared tools and devices on one computer.
 
-By Karim Baz. Built with Claude.
+By Karim Baz.
 
 ## Why
 
