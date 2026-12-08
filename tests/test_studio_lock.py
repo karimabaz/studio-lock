@@ -27,7 +27,7 @@ class StudioLockTests(unittest.TestCase):
         os.environ.pop("STUDIO_LOCK_CONFIG", None)
         os.environ.pop("STUDIO_LOCK_OWNER", None)
         with open(os.path.join(self.tmp.name, "config.json"), "w") as f:
-            json.dump({"wait_seconds": 0.05, "resources": {"gpu": {}, "test-device": {}}}, f)
+            json.dump({"auto_detect": False, "wait_seconds": 0.05, "resources": {"gpu": {}, "test-device": {}}}, f)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -92,6 +92,36 @@ class StudioLockTests(unittest.TestCase):
     def test_status_json(self):
         code, out = run("status", "gpu", "--json")
         self.assertEqual(json.loads(out)["gpu"]["free"], True)
+
+
+    def test_parse_adb(self):
+        out = ("List of devices attached\n"
+               "ABC123  device usb:1-1 product:x model:Pixel_9 device:y transport_id:1\n"
+               "XYZ  unauthorized usb:1-2\n")
+        self.assertEqual(sl.parse_adb(out), [("ABC123", "Pixel_9")])
+
+    def test_detection_adds_but_never_overwrites_your_entries(self):
+        cfg = os.path.join(self.tmp.name, "config.json")
+        with open(cfg, "w") as f:
+            json.dump({"resources": {"ollama": {"note": "mine", "processes": ["my-word"]}}}, f)
+        fake = {"ollama": {"note": "found", "processes": ["ollama"], "auto": True},
+                "phone-pixel-9": {"note": "Android", "adb_serial": "ABC123", "auto": True}}
+        real = sl.detect
+        sl.detect = lambda: fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                added, _ = sl.merge_detected(cfg)
+        finally:
+            sl.detect = real
+        data = json.load(open(cfg))
+        self.assertEqual(added, ["phone-pixel-9"])
+        self.assertEqual(data["resources"]["ollama"]["note"], "mine")
+
+    def test_add_a_tool_detection_missed(self):
+        run("add", "my-renderer", "--process", "myrender", "--note", "A renderer")
+        data = json.load(open(os.path.join(self.tmp.name, "config.json")))
+        self.assertEqual(data["resources"]["my-renderer"]["processes"], ["myrender"])
+        self.assertEqual(run("status", "my-renderer")[0], 0)
 
 
 if __name__ == "__main__":

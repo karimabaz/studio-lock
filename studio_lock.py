@@ -13,6 +13,8 @@ One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux.
   python studio_lock.py run RESOURCE [RESOURCE ...] --owner NAME --job TEXT --minutes N -- COMMAND ...
   python studio_lock.py claim RESOURCE [RESOURCE ...] --owner NAME --job TEXT --minutes N [--pid PID]
   python studio_lock.py release RESOURCE [RESOURCE ...] --owner NAME     (or: release --all --owner NAME)
+  python studio_lock.py detect [--write]       find shared tools and devices on this computer
+  python studio_lock.py add NAME [--process WORD ...] [--note TEXT] [--adb-serial SERIAL]
   python studio_lock.py init
 
 See README.md for the full guide. MIT License.
@@ -22,14 +24,16 @@ import datetime
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import time
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 DEFAULTS = {
+    "auto_detect": True,    # add newly found tools and devices to the config on every command
     "wait_seconds": 60,     # how often a waiting claim checks again
     "grace_minutes": 60,    # a slip older than expected_minutes plus this is stale
     "resources": {},        # name -> {"processes": [words], "note": text}
@@ -37,6 +41,7 @@ DEFAULTS = {
 
 # Placeholders only. Replace them with your own resources and the process names that use them.
 EXAMPLE_CONFIG = {
+    "auto_detect": True,
     "wait_seconds": 60,
     "grace_minutes": 60,
     "resources": {
@@ -51,6 +56,28 @@ EXAMPLE_CONFIG = {
         "test-device": {"note": "Example: a phone or tablet plugged in for testing. No process words needed."},
     },
 }
+
+# Common tools that should run one job at a time. Detection looks for the command on PATH, a running
+# process, or a usual install folder. Add your own with the `add` command; edit this list freely.
+CATALOG = [
+    {"name": "comfyui", "note": "ComfyUI image and video workflows.",
+     "processes": ["comfyui"], "commands": ["comfy"], "folders": ["~/ComfyUI", "~/comfyui"]},
+    {"name": "ollama", "note": "Ollama local language models.",
+     "processes": ["ollama"], "commands": ["ollama"]},
+    {"name": "lm-studio", "note": "LM Studio local language models.",
+     "processes": ["lm studio", "lmstudio", "lms server"], "commands": ["lms"]},
+    {"name": "llama-cpp", "note": "llama.cpp server.",
+     "processes": ["llama-server"], "commands": ["llama-server"]},
+    {"name": "sd-webui", "note": "Stable Diffusion web UI (Automatic1111, Forge).",
+     "processes": ["stable-diffusion-webui", "stable-diffusion-webui-forge"],
+     "folders": ["~/stable-diffusion-webui", "~/stable-diffusion-webui-forge"]},
+    {"name": "invokeai", "note": "InvokeAI.", "processes": ["invokeai"], "commands": ["invokeai-web"]},
+    {"name": "blender", "note": "Blender renders and bakes.", "processes": ["blender"], "commands": ["blender"]},
+    {"name": "davinci-resolve", "note": "DaVinci Resolve renders.", "processes": ["resolve.exe", "davinci resolve", "/resolve/bin/resolve"]},
+    {"name": "godot", "note": "Godot exports and headless runs.", "processes": ["godot"], "commands": ["godot"]},
+    {"name": "unity", "note": "Unity editor builds.", "processes": ["unity.exe", "/unity "]},
+    {"name": "unreal", "note": "Unreal Editor builds.", "processes": ["unrealeditor"]},
+]
 
 NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -173,6 +200,125 @@ def untracked_users(words, skip_pid=None):
         if any(w.lower() in low for w in words):
             found.append("%d %s" % (pid, text.split()[0] if text.split() else "?"))
     return found
+
+
+# ---------------------------------------------------------------- detection
+
+def adb_devices():
+    """[(serial, model)] for Android devices connected over USB or Wi-Fi debugging, if adb is installed."""
+    if not shutil.which("adb"):
+        return []
+    try:
+        out = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return parse_adb(out)
+
+
+def parse_adb(out):
+    found = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            model = next((p.split(":", 1)[1] for p in parts[2:] if p.startswith("model:")), "")
+            found.append((parts[0], model))
+    return found
+
+
+def ios_devices():
+    """[udid] for iPhones and iPads, if libimobiledevice is installed."""
+    if not shutil.which("idevice_id"):
+        return []
+    try:
+        out = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def slug(text):
+    text = re.sub(r"[^A-Za-z0-9]+", "-", text.lower()).strip("-")
+    return text[:40] or "device"
+
+
+def detect():
+    """Resources found on this computer right now: {name: entry}. Every entry is marked auto."""
+    procs = " ".join(p[2].lower() for p in list_processes())
+    found = {}
+    tool_words = []
+    for t in CATALOG:
+        hit = any(shutil.which(c) for c in t.get("commands", []))
+        hit = hit or any(w.lower() in procs for w in t.get("processes", []))
+        hit = hit or any(os.path.isdir(os.path.expanduser(d)) for d in t.get("folders", []))
+        if hit:
+            found[t["name"]] = {"note": t["note"], "processes": list(t["processes"]), "auto": True}
+            tool_words += t["processes"]
+    if tool_words:
+        found["gpu"] = {"note": "The graphics card: any heavy local AI or render job.",
+                        "processes": sorted(set(tool_words)), "auto": True}
+    for serial, model in adb_devices():
+        name = "phone-" + slug(model or serial)
+        found[name] = {"note": "Android device over adb (%s)." % (model or serial), "adb_serial": serial, "auto": True}
+    for udid in ios_devices():
+        found["ios-" + slug(udid[-8:])] = {"note": "iPhone or iPad (%s)." % udid, "ios_udid": udid, "auto": True}
+    return found
+
+
+def save_config(path, data):
+    """Write the config in one step, so a reader never sees half a file."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def raw_config(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"auto_detect": True, "wait_seconds": DEFAULTS["wait_seconds"],
+                "grace_minutes": DEFAULTS["grace_minutes"], "resources": {}}
+
+
+def merge_detected(path, quiet=False):
+    """Add newly found tools and devices to the config. Never removes anything and never changes an
+    entry you wrote yourself; entries it added itself (marked "auto") get new process words added."""
+    data = raw_config(path)
+    res = data.setdefault("resources", {})
+    added, grown = [], []
+    for name, entry in detect().items():
+        mine = res.get(name)
+        if mine is None:
+            res[name] = entry
+            added.append(name)
+        elif mine.get("auto") and entry.get("processes"):
+            new = sorted(set(mine.get("processes", [])) | set(entry["processes"]))
+            if new != sorted(mine.get("processes", [])):
+                mine["processes"] = new
+                grown.append(name)
+    if added or grown:
+        save_config(path, data)
+    if not quiet:
+        for n in added:
+            print("studio_lock: added %s (%s)" % (n, res[n].get("note", "")))
+        for n in grown:
+            print("studio_lock: updated %s" % n)
+    return added, grown
+
+
+def device_connected(entry):
+    """True or False for a device resource, None when it isn't a device or can't be checked."""
+    if entry.get("adb_serial"):
+        if not shutil.which("adb"):
+            return None
+        return any(s == entry["adb_serial"] for s, _ in adb_devices())
+    if entry.get("ios_udid"):
+        if not shutil.which("idevice_id"):
+            return None
+        return entry["ios_udid"] in ios_devices()
+    return None
 
 
 # ---------------------------------------------------------------- slips
@@ -341,7 +487,10 @@ def cmd_status(a, cfg):
         print("studio_lock: no resources configured and nothing signed out")
     else:
         for r, w in report.items():
-            print("%-20s %s" % (r, "free" if w is None else "busy, " + w))
+            line = "%-20s %s" % (r, "free" if w is None else "busy, " + w)
+            if device_connected(cfg["resources"].get(r, {})) is False:
+                line += " (not connected right now)"
+            print(line)
     return 0 if all(w is None for w in report.values()) else 1
 
 
@@ -380,6 +529,57 @@ def cmd_run(a, cfg):
     finally:
         for r in names:
             release_one(r, a.owner)
+
+
+def cmd_detect(a, cfg):
+    path = config_path(a.config)
+    if a.write:
+        added, grown = merge_detected(path)
+        if not (added or grown):
+            print("studio_lock: nothing new found; config unchanged (%s)" % path)
+        print("studio_lock: anything it didn't find, add with: python studio_lock.py add NAME --process WORD")
+        return 0
+    found = detect()
+    if not found:
+        print("studio_lock: found no known tools or devices. Add yours with: python studio_lock.py add NAME --process WORD")
+        return 0
+    known = raw_config(path).get("resources", {})
+    for name, entry in found.items():
+        print("%-20s %s%s" % (name, entry["note"], "" if name not in known else " (already in config)"))
+    print("Run with --write to add these to %s" % path)
+    return 0
+
+
+def cmd_add(a, cfg):
+    path = config_path(a.config)
+    data = raw_config(path)
+    res = data.setdefault("resources", {})
+    name = check_name(a.name)
+    existed = name in res
+    entry = dict(res.get(name, {}))
+    entry.pop("auto", None)  # once you add or change it yourself, detection leaves it alone
+    if a.note:
+        entry["note"] = a.note
+    if a.process:
+        entry["processes"] = sorted(set(entry.get("processes", [])) | set(a.process))
+    if a.adb_serial:
+        entry["adb_serial"] = a.adb_serial
+    res[name] = entry
+    save_config(path, data)
+    print("studio_lock: %s %s in %s" % ("updated" if existed else "added", name, path))
+    return 0
+
+
+def cmd_remove(a, cfg):
+    path = config_path(a.config)
+    data = raw_config(path)
+    if data.get("resources", {}).pop(check_name(a.name), None) is None:
+        print("studio_lock: %s isn't in the config" % a.name)
+        return 0
+    save_config(path, data)
+    print("studio_lock: removed %s from the config. If detection finds it again it comes back;"
+          " set auto_detect to false to stop that." % a.name)
+    return 0
 
 
 def cmd_init(a, cfg):
@@ -425,6 +625,18 @@ def main(argv=None):
     rel.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"))
     rel.add_argument("--all", action="store_true", help="sign in everything this owner holds")
 
+    d = sub.add_parser("detect", help="find shared tools and devices on this computer")
+    d.add_argument("--write", action="store_true", help="add what it finds to the config")
+
+    ad = sub.add_parser("add", help="add or change a resource that detection didn't find")
+    ad.add_argument("name")
+    ad.add_argument("--process", action="append", help="a word in the process name or command line (repeatable)")
+    ad.add_argument("--note", help="what it is")
+    ad.add_argument("--adb-serial", help="for an Android device: its serial from `adb devices`")
+
+    rm = sub.add_parser("remove", help="take a resource out of the config")
+    rm.add_argument("name")
+
     sub.add_parser("init", help="write an example config to edit")
 
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -434,13 +646,17 @@ def main(argv=None):
         argv, command = argv[:i], argv[i + 1:]
     a = ap.parse_args(argv)
     a.command = command
-    cfg = load_config(config_path(a.config))
+    path = config_path(a.config)
+    if a.cmd in ("status", "claim", "run") and load_config(path).get("auto_detect", True):
+        merge_detected(path, quiet=(a.cmd != "status") or getattr(a, "json", False))
+    cfg = load_config(path)
     if a.cmd in ("claim", "run", "release") and not a.owner:
         ap.error("--owner is required (or set STUDIO_LOCK_OWNER)")
     if a.cmd == "release" and not (a.all or a.resources):
         ap.error("name the resources to release, or use --all")
     return {"status": cmd_status, "claim": cmd_claim, "release": cmd_release,
-            "run": cmd_run, "init": cmd_init}[a.cmd](a, cfg)
+            "run": cmd_run, "init": cmd_init, "detect": cmd_detect,
+            "add": cmd_add, "remove": cmd_remove}[a.cmd](a, cfg)
 
 
 if __name__ == "__main__":
