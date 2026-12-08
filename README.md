@@ -121,7 +121,7 @@ python -m unittest discover tests
 
 ## About
 
-I designed Studio Lock for my own setup, where several AI agents share one computer, and built it with an AI coding assistant. Sharing it in case it helps with yours.
+I designed Studio Lock for my own setup, where several AI agents share one computer, and built it with Claude. Sharing it in case it helps with yours.
 
 ## License
 
