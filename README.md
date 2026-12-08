@@ -10,13 +10,44 @@ I've got multiple AI agents working on different projects at the same time on th
 
 So each agent now signs out what it's using, signs it back in when it's done, and checks before it touches anything. Nothing gets interrupted. This is a generic version you can set up for your own machine.
 
-## The quickest way: tell your AI agent
+## Getting started
 
-Put `studio_lock.py` in a folder your agents can reach, then tell each agent something like:
+**What you need:** AI agents that run on your own computer (coding agents like Claude Code, Codex, Cursor or Antigravity, or your own scripts), and Python 3.8 or newer, which most agents can install for you if it's missing. Agents running in the cloud can't see your computer's tools or devices, so this is only for agents working on your machine.
 
-> Set up Studio Lock (studio_lock.py) on this computer and use it from now on. Run `python studio_lock.py detect --write`, add anything it missed with `add`, then add the Studio Lock rules from its README to your instructions file. Your owner name is project-a.
+**The idea:** there's one copy of Studio Lock in one folder on your computer, and every agent uses that same copy. That shared copy is how they see each other's sign-outs.
 
-That's it. The agent finds what's on the machine, writes the config, and follows the rules from then on. Give each agent its own owner name.
+### Option 1: let your first agent do it (easiest)
+
+Open any one of your agents and paste this:
+
+```
+Set up Studio Lock on this computer from https://github.com/karimabaz/studio-lock.
+1. Download studio_lock.py into one shared folder: C:\StudioLock on Windows, or ~/studio-lock on Mac or Linux. Install Python 3.8 or newer first if it isn't installed.
+2. Run `python studio_lock.py detect --write` from that folder to find the tools and devices on this computer.
+3. Ask me if there's anything shared it didn't find, and add those with `python studio_lock.py add`.
+4. Add the rules from the README's "The rules to give your agents" section to your own instructions file, with the full path to studio_lock.py and your owner name: project-a.
+5. Show me what's in the config, and tell me the exact message to give my other agents.
+```
+
+It sets everything up and hands you a short message for the rest.
+
+### Then, for each of your other agents
+
+Paste this into each one, with its own owner name and the folder you used:
+
+```
+This computer uses Studio Lock to share tools and devices between agents. It's installed at C:\StudioLock\studio_lock.py (or ~/studio-lock/studio_lock.py).
+Read the README at https://github.com/karimabaz/studio-lock and add the rules from its "The rules to give your agents" section to your instructions file. Your owner name is project-b.
+```
+
+The owner name is just a label so everyone can see who has what. Use the project's name, or anything that tells your agents apart.
+
+### Option 2: set it up yourself
+
+1. Make a folder: `C:\StudioLock` on Windows, or `studio-lock` in your home folder on Mac or Linux.
+2. On this page, click `studio_lock.py` in the file list, then the download button (the arrow pointing down, above the code), and save it into that folder.
+3. Open a terminal in that folder (on Windows: open the folder, click the address bar, type `cmd`, press Enter) and run `python studio_lock.py detect --write`. If Windows says Python isn't found, try `py` instead of `python`, or install it from python.org.
+4. Give each agent the message under "Then, for each of your other agents" above.
 
 ## An example setup
 
@@ -113,15 +144,16 @@ Exit codes: `0` done or free, `1` busy (from `status`), `2` not signed out.
 
 ## The rules to give your agents
 
-Paste this into each agent's instructions file (for example `AGENTS.md` or `CLAUDE.md`), with its own owner name:
+Each agent needs these in its instructions file (for example `AGENTS.md`, `CLAUDE.md`, or whatever your agent reads at the start of each session). Replace the path and the owner name:
 
 ```
-Shared tools and devices on this computer are signed out with Studio Lock (studio_lock.py).
+Shared tools and devices on this computer are signed out with Studio Lock.
+- Studio Lock is at: C:\StudioLock\studio_lock.py   (use this full path in every command below)
 - Your owner name is: project-a
-- Before using a tool or device, run `python studio_lock.py status` and check it.
-- Start jobs that use them with: python studio_lock.py run <resources> --owner project-a --job "<what>" --minutes <estimate> -- <command>
+- Before using a shared tool or device, run `python <path> status` and check it.
+- Start jobs that use them with: python <path> run <resources> --owner project-a --job "<what>" --minutes <estimate> -- <command>
 - If something is busy, do other work and check again later, or use --no-wait.
-- If you install or connect something new that detection doesn't find, add it with `python studio_lock.py add`.
+- If you install or connect something new that it doesn't find on its own, add it with `python <path> add`.
 - Sign in what you signed out as soon as you're done. Never sign in, edit, or delete another owner's slip, and never stop another owner's process.
 ```
 
