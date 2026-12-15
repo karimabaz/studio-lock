@@ -1,6 +1,7 @@
 <p align="center"><img src="assets/logo.svg" width="96" alt="Studio Lock logo: a padlock whose body shows three colored bars, one per agent's share"></p>
 
 <h1 align="center">Studio Lock</h1>
+<p align="center"><sub>by B7</sub></p>
 
 <p align="center"><b>Run several AI agents on one computer without them slowing it to a crawl or tripping over each other.</b><br>
 Free and open source. One Python file. No installs, no accounts, no cloud.<br>
@@ -183,4 +184,4 @@ respected until they end. Details in the [changelog](CHANGELOG.md).
 If Studio Lock saves you time, a star helps other people running AI agents find it, and following me on GitHub is the
 best way to hear when the next version lands. Ideas and bug reports are welcome in Issues.
 
-Made by Karim Baz, built with Claude. MIT License, see [LICENSE](LICENSE).
+Studio Lock by B7. Created and directed by Karim Baz, built with Claude. Copyright B7 Collective LLC, MIT License, see [LICENSE](LICENSE).
