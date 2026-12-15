@@ -1245,11 +1245,17 @@ def dashboard(cfg_path, port, open_browser):
                 return self.send(403, '{"error":"only this page can change the mode"}')
             if self.path != "/api/mode" or self.headers.get("x-studio-token") != token:
                 return self.send(403, '{"error":"refused"}')
-            n = int(self.headers.get("content-length") or 0)
+            declared = (self.headers.get("content-length") or "0").strip()
+            if not declared.isdigit():
+                return self.send(400, '{"error":"bad content-length"}')
+            if int(declared) > 2048:
+                return self.send(413, '{"error":"body too large"}')
             try:
-                body = json.loads(self.rfile.read(min(n, 2048)) or b"{}")
+                body = json.loads(self.rfile.read(int(declared)) or b"{}")
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
+            if not isinstance(body, dict):
+                return self.send(400, '{"error":"body must be a JSON object"}')
             mode = body.get("mode")
             if mode not in ("normal", "using", "paused"):
                 return self.send(400, '{"error":"mode is normal, using or paused"}')

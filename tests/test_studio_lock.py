@@ -268,6 +268,43 @@ class StudioLock(unittest.TestCase):
             p.terminate()
             p.wait(10)
 
+    def test_dashboard_turns_down_malformed_switch_requests(self):
+        port = 19765 + os.getpid() % 1000
+        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], env=self.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            base = "http://127.0.0.1:%d" % port
+            page = ""
+            for _ in range(50):
+                try:
+                    page = urllib.request.urlopen(base + "/", timeout=2).read().decode()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
+
+            def post(body, length=None):
+                head = ("POST /api/mode HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nOrigin: %s\r\nX-Studio-Token: %s\r\n"
+                        "Content-Type: application/json\r\nContent-Length: %s\r\n\r\n" %
+                        (port, base, token, len(body) if length is None else length))
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall((head + body).encode())
+                    s.settimeout(5)
+                    return s.recv(4096).split(b"\r\n", 1)[0]
+
+            self.assertIn(b" 400 ", post("[]"))                  # a JSON list is not a request body
+            self.assertIn(b" 400 ", post('"using"'))
+            self.assertIn(b" 400 ", post("{}", length="abc"))     # content-length that is not a number
+            self.assertIn(b" 400 ", post("{}", length="-5"))
+            self.assertIn(b" 413 ", post("{}", length="999999999"))  # refused, not waited for
+            self.assertIn(b" 200 ", post('{"mode": "paused"}'))   # the server is still serving
+            with open(os.path.join(self.home, "mode.json")) as f:
+                self.assertEqual(json.load(f)["mode"], "paused")
+        finally:
+            p.terminate()
+            err = p.communicate(timeout=10)[1] or ""
+        self.assertNotIn("Traceback", err)
+
     def test_parse_adb(self):
         out = "List of devices attached\nABC123 device usb:1-1 model:Pixel_9 device:x\nXYZ offline\n"
         self.assertEqual(studio_lock.parse_adb(out), [("ABC123", "Pixel_9")])
