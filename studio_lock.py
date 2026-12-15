@@ -136,6 +136,45 @@ def check_name(name):
     return name
 
 
+def _finite(text):
+    """A number argparse can trust: no NaN or infinity, which would never compare as a past deadline."""
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("%r is not a number" % text)
+    if not math.isfinite(v):
+        raise argparse.ArgumentTypeError("%r is not a finite number" % text)
+    return v
+
+
+def positive_number(text):
+    v = _finite(text)
+    if v <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0, got %r" % text)
+    return v
+
+
+def non_negative_number(text):
+    v = _finite(text)
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more, got %r" % text)
+    return v
+
+
+def whole_number(low, high=None):
+    """argparse type for a whole number in [low, high]. The error names the option, so the user can fix it."""
+    def parse(text):
+        try:
+            v = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError("%r is not a whole number" % text)
+        if v < low or (high is not None and v > high):
+            limit = "%d or more" % low if high is None else "%d to %d" % (low, high)
+            raise argparse.ArgumentTypeError("must be a whole number from %s, got %r" % (limit, text))
+        return v
+    return parse
+
+
 def place(tmp, dest):
     """Move tmp onto dest only if dest doesn't exist yet: if two agents try at the same moment, exactly one wins."""
     if IS_WIN:
@@ -1316,15 +1355,17 @@ def main(argv=None):
         p.add_argument("resources", nargs="*", help="devices or tools this job needs to itself (optional)")
         p.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"), help="who is asking")
         p.add_argument("--job", required=True, help="a few words on what the job is")
-        p.add_argument("--minutes", type=float, required=True, help="your honest estimate")
+        p.add_argument("--minutes", type=positive_number, required=True, help="your honest estimate")
         p.add_argument("--type", dest="task_type", choices=sorted(TYPES), default="other")
-        p.add_argument("--cpu", type=int, help="cores, if the job needs more than its type's default")
-        p.add_argument("--mem", type=float, help="memory in GB, if the job needs more than its type's default")
+        p.add_argument("--cpu", type=whole_number(1), help="cores, if the job needs more than its type's default")
+        p.add_argument("--mem", type=positive_number,
+                       help="memory in GB, if the job needs more than its type's default")
         p.add_argument("--gpu", action="store_true", help="the job needs the graphics card")
-        p.add_argument("--wait", type=float, default=0, help="minutes to wait on purpose if busy (at most 60)")
+        p.add_argument("--wait", type=non_negative_number, default=0,
+                       help="minutes to wait on purpose if busy (at most 60)")
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
-    c.add_argument("--pid", type=int, required=True, help="the job's process id")
+    c.add_argument("--pid", type=whole_number(1), required=True, help="the job's process id")
     r = sub.add_parser("run", help="book a share, run the command, release when it ends (even if it fails)")
     job_args(r)
     rl = sub.add_parser("release", help="release a booking")
@@ -1333,14 +1374,14 @@ def main(argv=None):
     rl.add_argument("--all", action="store_true", help="everything this owner holds")
     rl.add_argument("--outcome", choices=["ok", "failed", "stopped"], default="ok")
     db = sub.add_parser("dashboard", help="the live page, on this computer only")
-    db.add_argument("--port", type=int, default=8765)
+    db.add_argument("--port", type=whole_number(1, 65535), default=8765)
     db.add_argument("--open", action="store_true", help="open it in the browser")
     md = sub.add_parser("mode", help="the person at the computer: using, paused or normal")
     md.add_argument("mode", choices=["using", "paused", "normal"])
-    md.add_argument("--hours", type=float, help="end by itself after this long")
+    md.add_argument("--hours", type=positive_number, help="end by itself after this long")
     sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
-    hi.add_argument("--days", type=int, default=14)
+    hi.add_argument("--days", type=whole_number(1), default=14)
     sub.add_parser("selftest", help="check every piece on this computer")
     sub.add_parser("reset-board", help="set an unreadable board aside (kept) and start fresh")
     dn = sub.add_parser("down", help="mark a device or tool as broken")

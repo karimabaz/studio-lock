@@ -196,6 +196,31 @@ class StudioLock(unittest.TestCase):
             self.assertIn("cleared a booking by gone", err)
         self.assertTrue(any(r["kind"] == "stale_cleared" for r in self.history()))
 
+    def test_bad_numbers_are_refused_before_anything_is_booked(self):
+        cases = [
+            (("--minutes", "nan"), "--minutes"), (("--minutes", "-5"), "--minutes"),
+            (("--minutes", "inf"), "--minutes"), (("--minutes", "ten"), "--minutes"),
+            (("--minutes", "5", "--wait", "nan"), "--wait"), (("--minutes", "5", "--wait", "-1"), "--wait"),
+            (("--minutes", "5", "--cpu", "0"), "--cpu"), (("--minutes", "5", "--mem", "0"), "--mem"),
+            (("--minutes", "5", "--pid", "0"), "--pid"), (("--minutes", "5", "--pid", "abc"), "--pid"),
+        ]
+        for extra, flag in cases:
+            args = ["claim", "--owner", "a", "--job", "x"]
+            if "--pid" not in extra:
+                args += ["--pid", self.pid]
+            code, out = self.cli(*(args + list(extra)))
+            self.assertEqual(code, 2, "%s: %s" % (extra, out))
+            self.assertIn(flag, out)
+            self.assertNotIn("Traceback", out)
+        for args, flag in ((("dashboard", "--port", "70000"), "--port"), (("mode", "using", "--hours", "-1"), "--hours"),
+                           (("mode", "using", "--hours", "0"), "--hours"), (("history", "--days", "0"), "--days"),
+                           (("history", "--days", "-3"), "--days")):
+            code, out = self.cli(*args)
+            self.assertEqual(code, 2, "%s: %s" % (args, out))
+            self.assertIn(flag, out)
+            self.assertNotIn("Traceback", out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "board.json")))
+
     def test_report_schema(self):
         self.claim("a", "tests", "phone", "--type", "test")
         code, out = self.cli("report")
