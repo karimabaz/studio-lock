@@ -184,4 +184,6 @@ respected until they end. Details in the [changelog](CHANGELOG.md).
 If Studio Lock saves you time, a star helps other people running AI agents find it, and following me on GitHub is the
 best way to hear when the next version lands. Ideas and bug reports are welcome in Issues.
 
-Studio Lock by B7. Created and directed by Karim Baz, built with Claude. Copyright B7 Collective LLC, MIT License, see [LICENSE](LICENSE).
+Studio Lock by B7. Created and directed by Karim Baz, built with Claude.
+
+Free and open source under the [Apache License 2.0](LICENSE) (versions up to 3.0.0 were MIT). Copyright B7 Collective LLC. "Studio Lock" and the logo are trademarks of B7 Collective LLC; see [TRADEMARKS.md](TRADEMARKS.md). Contributions are welcome under the [contributor agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
