@@ -12,7 +12,7 @@ It never blocks unless asked: a busy answer comes back at once (exit code 75) wi
 when, so the agent can do other work. It measures what each job really used and learns from it. It keeps a history of
 every job and wait, and it shows all of it on a live page on this computer (`dashboard`).
 
-One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux. MIT License. Full guide: README.md.
+One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux. Apache License 2.0, copyright B7 Collective LLC. Full guide: README.md.
 
   python studio_lock.py status [--json]
   python studio_lock.py run [RESOURCE ...] --owner NAME --job TEXT --minutes N [--type T] [--cpu N --mem GB --gpu] -- CMD

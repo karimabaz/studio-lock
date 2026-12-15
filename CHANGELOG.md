@@ -3,6 +3,14 @@
 Each version came from something that went wrong, or something that could clearly be better, while several AI agents
 shared one computer every day. The "Why" under each version is the story behind it.
 
+## Unreleased: Studio Lock by B7
+
+- **License:** future versions are under the Apache License 2.0, which adds an explicit patent grant. Versions up to and including 3.0.0 stay under MIT. Still free and open source.
+- **Ownership:** B7 Collective LLC holds the copyright. The name and logo are B7 trademarks (see TRADEMARKS.md).
+- **Contributions:** outside contributions need the contributor agreement (CLA.md), so the project stays cleanly owned.
+
+**Why:** Studio Lock is growing past a personal tool. A clear owner, a license companies are comfortable with, and a clear contribution path let it stay free and open for everyone while B7 keeps it healthy for the long term.
+
 ## 3.0.0 (December 15, 2026): shares of the computer
 
 **Why.** Version 2's history log showed what one key for the whole computer really cost: agents waiting hours for
