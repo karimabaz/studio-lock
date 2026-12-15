@@ -74,6 +74,15 @@ class StudioLock(unittest.TestCase):
         self.assertIn("graphics card is taken", out)
         self.assertEqual(self.claim("c", "screens", "--type", "capture")[0], 0)
 
+    def test_naming_gpu_takes_the_graphics_card(self):
+        self.assertEqual(self.claim("a", "images", "gpu", "--type", "capture")[0], 0)
+        self.assertTrue(self.board()["holds"][0]["gpu"])
+        code, out = self.claim("b", "render", "gpu", "--type", "capture")
+        self.assertEqual(code, 75, out)
+        self.assertIn("graphics card is taken", out)
+        self.assertEqual(self.cli("release", "--owner", "a")[0], 0)
+        self.assertEqual(self.claim("b", "render", "gpu", "--type", "capture")[0], 0)
+
     def test_mode_comes_first(self):
         self.cli("mode", "using")
         self.assertEqual(self.claim("a", "build", "--type", "build")[0], 75)
