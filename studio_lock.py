@@ -372,9 +372,11 @@ def _mem():
                 return None, None
             return m.ullTotalPhys / 2 ** 30, m.ullAvailPhys / 2 ** 30
         if sys.platform == "darwin":
-            total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
+            sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"     # full paths: works even with a bare PATH
+            vm_stat = shutil.which("vm_stat") or "/usr/bin/vm_stat"
+            total = int(subprocess.run([sysctl, "-n", "hw.memsize"], capture_output=True, text=True,
                                        timeout=5).stdout.strip()) / 2 ** 30
-            vm = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+            vm = subprocess.run([vm_stat], capture_output=True, text=True, timeout=5).stdout
             page = int(re.search(r"page size of (\d+)", vm).group(1))
             pages = sum(int(re.search(r"%s:\s+(\d+)" % k, vm).group(1)) for k in
                         ("Pages free", "Pages inactive", "Pages speculative"))
