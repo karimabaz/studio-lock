@@ -3,7 +3,8 @@
 <h1 align="center">Studio Lock</h1>
 
 <p align="center"><b>Run several AI agents on one computer without them slowing it to a crawl or tripping over each other.</b><br>
-One Python file. No installs, no accounts, no cloud. Windows, macOS and Linux.</p>
+Free and open source. One Python file. No installs, no accounts, no cloud.<br>
+Tested on Windows. macOS and Linux are next.</p>
 
 <p align="center"><img src="assets/before-after.svg" alt="Before: four agents' jobs run one at a time and finish after 105 minutes while most of the computer sits idle. After: the same jobs share the computer side by side and finish after 40 minutes, with 4 cores always kept free for the person using it." width="100%"></p>
 
@@ -168,6 +169,8 @@ Exit codes: `0` done, `75` busy (try later), anything else is the job's own exit
 
 - Everyone has to use it. It's an agreement between your agents, not something the operating system enforces.
 - One computer. Bookings and device checks only see this machine.
+- Tested on Windows, where I use it every day. The code already has macOS and Linux paths and the automated tests
+  pass on Linux, but I haven't run it on a real Mac or Linux setup yet. If you do, an issue with what you saw helps a lot.
 - The shares are estimates until a job has run a few times. Use `--cpu` and `--mem` when you know better.
 
 ## Upgrading from version 1 or 2
