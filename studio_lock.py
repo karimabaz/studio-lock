@@ -903,6 +903,430 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
     return 0
 
 
+# ---------------------------------------------------------------- Studio Lock 4: learning, planning, comparing
+# No AI model. Plain statistics over this computer's own history, and a planner that tries orders and keeps the best.
+
+FAIL_PRIOR = (1.0, 4.0)        # before any evidence, assume about a 1 in 5 chance a job fails
+BLOCKED_WEIGHT = 3.0           # an agent waiting on purpose (blocked) costs this much more per minute than one that isn't
+EXACT_UP_TO = 6                # try every order up to this many waiting jobs; past that, a fast greedy plan plus swaps
+PRIORITY_WEIGHTS = (4.0, 2.5, 1.6)  # what being first, second and third in the person's priorities multiplies by
+
+
+def quantile(xs, q):
+    xs = sorted(xs)
+    if not xs:
+        return None
+    i = (len(xs) - 1) * q
+    lo, hi = int(math.floor(i)), int(math.ceil(i))
+    return xs[lo] + (xs[hi] - xs[lo]) * (i - lo)
+
+
+def fingerprint(owner, task_type, job):
+    return "%s|%s|%s" % (owner or "?", task_type or "other", job_key(job))
+
+
+def intervals_from_history(rows):
+    """Turn history lines into finished jobs: when each first asked, started, ended, and what it booked."""
+    asked, started, out = {}, {}, []
+    for r in rows:
+        k = (r.get("owner"), r.get("job"))
+        t = parse_time(r.get("time"))
+        if t is None:
+            continue
+        kind = r.get("kind")
+        if kind == "busy":
+            asked.setdefault(k, (t, bool(r.get("waiting_on_purpose"))))
+        elif kind == "claimed":
+            first = asked.pop(k, (t, False))
+            started[r.get("hold")] = dict(owner=r.get("owner"), job=r.get("job"), type=r.get("type") or "other",
+                                          resources=r.get("resources") or [], cpu=int(r.get("cpu") or 1),
+                                          mem_gb=float(r.get("mem_gb") or 1), gpu=bool(r.get("gpu")),
+                                          expected=float(r.get("expected_minutes") or 0) or None,
+                                          asked=first[0], blocked=first[1], start=t)
+        elif kind == "released":
+            s = started.pop(r.get("hold"), None)
+            if s is None or r.get("held_minutes") is None:
+                continue
+            s["minutes"] = max(0.05, float(r["held_minutes"]))
+            s["end"] = s["start"] + datetime.timedelta(minutes=s["minutes"])
+            s["outcome"] = r.get("outcome") or "ok"
+            s["fp"] = fingerprint(s["owner"], s["type"], s["job"])
+            out.append(s)
+    return sorted(out, key=lambda j: j["asked"])
+
+
+class Knowledge:
+    """What this computer has learned. Built fresh from history; nothing to set, nothing to tune."""
+
+    def __init__(self, jobs=()):
+        self.runs, self.by_type, self.fails, self.ratio, self.alone, self.paired = {}, {}, {}, {}, {}, {}
+        jobs = list(jobs)
+        for j in jobs:
+            self.runs.setdefault(j["fp"], []).append(j["minutes"])
+            self.by_type.setdefault(j["type"], []).append(j["minutes"])
+            f = self.fails.setdefault(j["fp"], [0, 0])
+            f[0 if j.get("outcome") == "ok" else 1] += 1
+            if j.get("expected"):
+                self.ratio.setdefault(j["owner"], []).append(j["minutes"] / j["expected"])
+        for j in jobs:                                   # who ran alongside whom, to learn slowdowns
+            others = {o["type"] for o in jobs if o is not j and o["start"] < j["end"] and o["end"] > j["start"]}
+            if not others:
+                self.alone.setdefault(j["fp"], []).append(j["minutes"])
+            for t in others:
+                self.paired.setdefault((j["fp"], t), []).append(j["minutes"])
+
+    def minutes(self, fp, owner, task_type, stated):
+        """Expected minutes as (typical, worst likely) and where the number came from."""
+        runs = self.runs.get(fp, [])[-20:]
+        if len(runs) >= 3:
+            return quantile(runs, 0.5), quantile(runs, 0.9), "learned from %d runs" % len(runs)
+        r = self.ratio.get(owner, [])[-20:]
+        if stated and len(r) >= 3:
+            k = quantile(r, 0.5)
+            return stated * k, stated * max(k, quantile(r, 0.9)), "the estimate, corrected by this agent's record"
+        if stated:
+            return stated, stated * 1.5, "the agent's estimate"
+        t = self.by_type.get(task_type, [])
+        if len(t) >= 3:
+            return quantile(t, 0.5), quantile(t, 0.9), "typical for %s jobs here" % task_type
+        return 15.0, 30.0, "a first guess"
+
+    def fail_rate(self, fp):
+        ok, bad = self.fails.get(fp, [0, 0])
+        return (bad + FAIL_PRIOR[0]) / (ok + bad + FAIL_PRIOR[0] + FAIL_PRIOR[1])
+
+    def slowdown(self, fp, other_type):
+        """How much longer this job runs next to that type of job (1.0 = no effect). Needs evidence both ways."""
+        a, p = self.alone.get(fp, []), self.paired.get((fp, other_type), [])
+        if len(a) < 2 or len(p) < 2:
+            return 1.0
+        return max(1.0, min(3.0, quantile(p, 0.5) / max(0.05, quantile(a, 0.5))))
+
+    def estimate_error(self, owner):
+        r = self.ratio.get(owner, [])
+        return quantile(r, 0.5) if len(r) >= 3 else None
+
+
+def job_weight(w, priorities=None):
+    """What a minute of waiting costs for this job: blocked agents cost more, the person's priorities multiply,
+    and quick checks that often fail move up so bad news arrives early."""
+    weight = BLOCKED_WEIGHT if w.get("blocked") else 1.0
+    if priorities and w.get("owner") in priorities:
+        i = priorities.index(w["owner"])
+        weight *= PRIORITY_WEIGHTS[i] if i < len(PRIORITY_WEIGHTS) else 1.2
+    if w.get("type") == "test":
+        weight *= 1.0 + w.get("fail_p", 0.2)
+    return weight
+
+
+def simulate(order, running, m, t0=0.0, k=None):
+    """Play out an order on a timeline. Jobs start in order when they fit; a later job may start earlier only if it
+    won't delay the first job still waiting (backfilling). Returns {job id: (start, finish)} in minutes from now."""
+    events = [(r["finish"], r) for r in running]
+    cpu = sum(r["cpu"] for r in running)
+    mem = sum(r["mem_gb"] for r in running)
+    gpu = any(r["gpu"] for r in running)
+    res = set(x for r in running for x in r.get("resources") or [])
+    active = list(running)
+    waiting = list(order)
+    t, out = t0, {}
+
+    def fits(w):
+        return (cpu + w["cpu"] <= m["budget_cores"] and mem + w["mem_gb"] <= m["budget_memory_gb"] + 1e-9
+                and not (w["gpu"] and gpu) and not (set(w.get("resources") or []) & res))
+
+    def first_free_time(w):
+        """When the first waiting job could start if nothing else started (its reservation)."""
+        c, me, g, rs = cpu, mem, gpu, set(res)
+        for f, r in sorted(events, key=lambda e: e[0]):
+            if (c + w["cpu"] <= m["budget_cores"] and me + w["mem_gb"] <= m["budget_memory_gb"] + 1e-9
+                    and not (w["gpu"] and g) and not (set(w.get("resources") or []) & rs)):
+                return max(t, 0.0)
+            c -= r["cpu"]
+            me -= r["mem_gb"]
+            g = any(x["gpu"] for _, x in events if x is not r and x["finish"] > f) if r["gpu"] else g
+            rs -= set(r.get("resources") or [])
+            if (c + w["cpu"] <= m["budget_cores"] and me + w["mem_gb"] <= m["budget_memory_gb"] + 1e-9
+                    and not (w["gpu"] and g) and not (set(w.get("resources") or []) & rs)):
+                return f
+        return t
+
+    guard = 0
+    while waiting and guard < 10000:
+        guard += 1
+        started = True
+        while started and waiting:
+            started = False
+            head = waiting[0]
+            if fits(head):
+                pick = head
+            else:
+                reserve = first_free_time(head)
+                pick = next((w for w in waiting[1:] if fits(w) and t + w["dur"] <= reserve + 1e-9), None)
+            if pick is None:
+                break
+            dur = pick["dur"]
+            if k is not None:
+                for a in active:
+                    dur *= k.slowdown(pick.get("fp"), a.get("type"))
+            fin = t + dur
+            out[pick["id"]] = (t, fin)
+            rec = dict(pick, finish=fin)
+            events.append((fin, rec))
+            active.append(rec)
+            cpu += pick["cpu"]
+            mem += pick["mem_gb"]
+            gpu = gpu or pick["gpu"]
+            res |= set(pick.get("resources") or [])
+            waiting.remove(pick)
+            started = True
+        if not waiting:
+            break
+        future = [f for f, _ in events if f > t + 1e-9]
+        if not future:
+            for w in waiting:                      # can never fit (too big for this machine): report, don't loop
+                out[w["id"]] = (float("inf"), float("inf"))
+            break
+        t = min(future)
+        for f, r in [e for e in events if e[0] <= t + 1e-9]:
+            events.remove((f, r))
+            if r in active:
+                active.remove(r)
+            cpu -= r["cpu"]
+            mem -= r["mem_gb"]
+            res -= set(r.get("resources") or [])
+        gpu = any(r["gpu"] for _, r in events)
+    return out
+
+
+def score(order, sched, now_wait):
+    """Total weighted waiting, in minutes: lower is better."""
+    total = 0.0
+    for w in order:
+        start = sched[w["id"]][0]
+        if start == float("inf"):
+            return float("inf")
+        total += w["weight"] * (now_wait.get(w["id"], 0.0) + start + w["dur"])
+    return total
+
+
+def best_order(waiting, running, m, k=None):
+    """Try orders and keep the one with the least weighted waiting. Every order up to EXACT_UP_TO jobs; past that,
+    start from the cost-of-delay order and keep any swap that helps."""
+    import itertools
+    if not waiting:
+        return [], {}, 0.0
+    base_wait = {w["id"]: w.get("waited", 0.0) for w in waiting}
+    # The fair turn from Studio Lock 3 stays: anything that has waited FAIR_AFTER_MINUTES goes first, oldest first.
+    elders = sorted([w for w in waiting if w.get("waited", 0.0) >= FAIR_AFTER_MINUTES], key=lambda w: -w["waited"])
+    waiting = [w for w in waiting if w not in elders]
+
+    def cost(o):
+        s = simulate(elders + o, running, m, k=k)
+        return score(elders + o, s, base_wait), s
+
+    if not waiting:
+        c, s = cost([])
+        return elders, s, c
+    if len(waiting) <= EXACT_UP_TO:
+        best = None
+        for o in itertools.permutations(waiting):
+            c, s = cost(list(o))
+            if best is None or c < best[0] - 1e-9:
+                best = (c, list(o), s)
+        return elders + best[1], best[2], best[0]
+    o = sorted(waiting, key=lambda w: -w["weight"] / max(0.1, w["dur"]))
+    c, s = cost(o)
+    improved = True
+    while improved:
+        improved = False
+        for i in range(len(o) - 1):
+            o2 = o[:i] + [o[i + 1], o[i]] + o[i + 2:]
+            c2, s2 = cost(o2)
+            if c2 < c - 1e-9:
+                o, c, s, improved = o2, c2, s2, True
+    return elders + o, s, c
+
+
+def reason_for(w, rank, sched, k_source):
+    start = sched[w["id"]][0]
+    bits = []
+    if w.get("blocked"):
+        bits.append("its agent is blocked waiting")
+    if w.get("prio"):
+        bits.append("it's on your priority list")
+    if w.get("type") == "test" and w.get("fail_p", 0) >= 0.3:
+        bits.append("it often fails, so the news should come early")
+    if w["dur"] <= 5:
+        bits.append("it's quick")
+    lead = "Starts now" if start < 0.5 else "Starts in about %d min" % round(start)
+    return "%s: %s. Expected %s (%s)." % (lead, ", ".join(bits) or "best fit for the order",
+                                          fmt_minutes(w["dur"]), k_source)
+
+
+def fmt_minutes(x):
+    if x == float("inf"):
+        return "never on this machine"
+    x = int(round(x))
+    return "%d min" % x if x < 60 else "%d h %02d m" % (x // 60, x % 60)
+
+
+# ---------------------------------------------------------------- compare: replay a real history under four policies
+
+POLICIES = ("one-at-a-time", "first-come shares", "planner (Studio Lock 4)", "planner without learning")
+
+
+def replay(jobs, m, policy, learn_online=True):
+    """Replay jobs (in the order they first asked) under a policy. Durations are what really happened; the planner
+    only sees what it could have known at the time (learning from jobs finished earlier in the replay)."""
+    jobs = [dict(j, id=str(i)) for i, j in enumerate(jobs)]
+    if not jobs:
+        return {}
+    t0 = min(j["asked"] for j in jobs)
+    for j in jobs:
+        j["arrive"] = (j["asked"] - t0).total_seconds() / 60.0
+        j["true"] = j["minutes"]
+    pending = sorted(jobs, key=lambda j: j["arrive"])
+    queue, running, done, learned_from, t = [], [], [], [], 0.0
+    while pending or queue or running:
+        while pending and pending[0]["arrive"] <= t + 1e-9:
+            queue.append(pending.pop(0))
+        for r in [r for r in running if r["fin"] <= t + 1e-9]:
+            running.remove(r)
+            done.append(r)
+            learned_from.append(dict(r, start=t0 + datetime.timedelta(minutes=r["st"]),
+                                     end=t0 + datetime.timedelta(minutes=r["fin"])))
+        cpu = sum(r["cpu"] for r in running)
+        mem = sum(r["mem_gb"] for r in running)
+        gpu = any(r["gpu"] for r in running)
+        res = set(x for r in running for x in r.get("resources") or [])
+
+        def fits(w):
+            return (cpu + w["cpu"] <= m["budget_cores"] and mem + w["mem_gb"] <= m["budget_memory_gb"] + 1e-9
+                    and not (w["gpu"] and gpu) and not (set(w.get("resources") or []) & res))
+
+        to_start = []
+        if queue and policy == POLICIES[0]:
+            if not running:
+                to_start = [queue[0]]
+        elif queue and policy == POLICIES[1]:
+            elders = [w for w in queue if t - w["arrive"] >= FAIR_AFTER_MINUTES and not fits(w)]
+            for w in queue:
+                if not fits(w):
+                    continue
+                if elders and w not in elders and not is_light(w):
+                    continue                       # Studio Lock 3's fair turn: don't push back a long waiter
+                to_start.append(w)
+                cpu += w["cpu"]
+                mem += w["mem_gb"]
+                gpu = gpu or w["gpu"]
+                res |= set(w.get("resources") or [])
+        elif queue:
+            k = Knowledge(learned_from) if policy == POLICIES[2] and learn_online else None
+            for w in queue:
+                if k:
+                    w["dur"], _, _ = k.minutes(w["fp"], w["owner"], w["type"], w["expected"])
+                    w["fail_p"] = k.fail_rate(w["fp"])
+                else:
+                    w["dur"], w["fail_p"] = (w["expected"] or 15.0), 0.2
+                w["weight"] = job_weight(w)
+                w["waited"] = t - w["arrive"]
+            rn = [dict(r, finish=max(0.5, r["st"] + r["dur"] - t)) for r in running]
+            _, sched, _ = best_order(list(queue), rn, m)
+            to_start = [w for w in queue if sched.get(w["id"], (1, 1))[0] <= 1e-6 and fits(w)]
+        for w in to_start:
+            queue.remove(w)
+            w["st"], w["fin"] = t, t + w["true"]
+            w.setdefault("dur", w["expected"] or w["true"])
+            running.append(w)
+        if to_start:
+            continue
+        nxt = [r["fin"] for r in running if r["fin"] > t + 1e-9] + \
+              ([pending[0]["arrive"]] if pending and pending[0]["arrive"] > t + 1e-9 else [])
+        if not nxt:
+            break                                  # whatever is left can never fit this machine
+        t = min(nxt)
+    waits = [w["st"] - w["arrive"] for w in done]
+    blocked = [w["st"] - w["arrive"] for w in done if w.get("blocked")]
+    return {"jobs": len(done), "finish_minutes": round(max(w["fin"] for w in done), 1) if done else 0,
+            "average_wait": round(sum(waits) / len(waits), 1) if waits else 0,
+            "longest_wait": round(max(waits), 1) if waits else 0,
+            "blocked_agent_minutes": round(sum(blocked), 1)}
+
+
+def sample_workload(seed=7, agents=5, hours=8):
+    """An example day: a few agents sending builds, tests, captures, AI jobs and installs. Labeled as an example."""
+    import random
+    rnd = random.Random(seed)
+    mix = [("test", 4, 6, False, (6, 25)), ("build", 6, 8, False, (8, 30)), ("capture", 2, 4, False, (2, 8)),
+           ("ai", 2, 24, True, (10, 40)), ("install", 1, 1, False, (1, 4))]
+    t0 = datetime.datetime(2026, 1, 5, 9, 0, tzinfo=datetime.timezone.utc)
+    jobs = []
+    for a in range(agents):
+        t = rnd.uniform(0, 20)
+        while t < hours * 60:
+            kind, c, mm, g, (lo, hi) = rnd.choice(mix)
+            name = "%s %d" % (kind, rnd.randint(1, 3))
+            true = rnd.uniform(lo, hi)
+            if kind == "test" and rnd.random() < 0.25:
+                true *= 0.3                       # a failing test stops early
+            start = t0 + datetime.timedelta(minutes=t)
+            jobs.append(dict(owner="agent-%d" % (a + 1), job=name, type=kind, resources=["phone"] if kind == "install"
+                             else [], cpu=c, mem_gb=mm, gpu=g, expected=round((lo + hi) / 2), asked=start,
+                             blocked=rnd.random() < 0.4, start=start, minutes=true,
+                             end=start + datetime.timedelta(minutes=true), outcome="ok",
+                             fp=fingerprint("agent-%d" % (a + 1), kind, name)))
+            t += true + rnd.uniform(3, 25)
+    return sorted(jobs, key=lambda j: j["asked"])
+
+
+def compare(cfg, history_file=None, sample=False, as_json=False):
+    if sample:
+        jobs, source = sample_workload(), "an example day (5 agents, 8 hours, made up)"
+    else:
+        rows = []
+        p = history_file or path("history.jsonl")
+        try:
+            with open(p, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+        except OSError as e:
+            sys.exit("studio_lock: can't read %s (%s)" % (p, e))
+        jobs, source = intervals_from_history(rows), p
+    if not jobs:
+        sys.exit("studio_lock: no finished jobs to compare yet. Try: compare --sample")
+    m = machine(cfg)
+    if sample:                                     # the example day runs on an example machine, not this one
+        m = {"cores": 16, "memory_gb": 64.0, "keep_cores": 4, "keep_memory_gb": 16.0,
+             "budget_cores": 12, "budget_memory_gb": 48.0}
+    too_big = [j for j in jobs if j["cpu"] > m["budget_cores"] or j["mem_gb"] > m["budget_memory_gb"]]
+    jobs = [j for j in jobs if j not in too_big]
+    results = {pol: replay(jobs, m, pol) for pol in POLICIES}
+    out = {"source": source, "jobs": len(jobs), "left_out_too_big": len(too_big), "machine": {"budget_cores": m["budget_cores"],
+                                                              "budget_memory_gb": m["budget_memory_gb"]},
+           "results": results,
+           "note": "Replays what really happened, with real run times, under each policy. It doesn't model jobs "
+                   "slowing each other down, so treat it as a fair comparison between policies, not a promise."}
+    if as_json:
+        print(json.dumps(out, indent=1))
+        return 0
+    print("Studio Lock compare: %d jobs from %s" % (len(jobs), source))
+    print("Machine budget: %d cores, %.0f GB%s\n" % (m["budget_cores"], m["budget_memory_gb"],
+                                                  " (an example machine)" if sample else ""))
+    if too_big:
+        print("Left out %d job(s) bigger than this machine's budget.\n" % len(too_big))
+    print("%-28s %12s %12s %12s %16s" % ("policy", "all done", "avg wait", "longest", "blocked agents"))
+    for pol in POLICIES:
+        r = results[pol]
+        print("%-28s %12s %12s %12s %16s" % (pol, fmt_minutes(r["finish_minutes"]), fmt_minutes(r["average_wait"]),
+                                             fmt_minutes(r["longest_wait"]), fmt_minutes(r["blocked_agent_minutes"])))
+    print("\n" + out["note"])
+    return 0
+
+
 # ---------------------------------------------------------------- running a job and measuring it
 
 def _win_job_start(p):
@@ -1358,6 +1782,10 @@ def main(argv=None):
     rm = sub.add_parser("remove", help="take a device or tool out of the config")
     rm.add_argument("name")
     sub.add_parser("init", help="write a config to edit")
+    cp = sub.add_parser("compare", help="replay a job history under four policies and compare them")
+    cp.add_argument("--history", help="a history file (default: this computer's)")
+    cp.add_argument("--sample", action="store_true", help="use an example day instead of real history")
+    cp.add_argument("--json", action="store_true")
 
     argv = list(sys.argv[1:] if argv is None else argv)
     command = []
@@ -1410,6 +1838,8 @@ def main(argv=None):
         if a.cmd == "report":
             print(json.dumps(snapshot(cfg), indent=1))
             return 0
+        if a.cmd == "compare":
+            return compare(cfg, a.history, a.sample, a.json)
         if a.cmd == "history":
             return history(a.days)
         if a.cmd == "selftest":
