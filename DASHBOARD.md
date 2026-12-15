@@ -1,0 +1,117 @@
+# The dashboard, and putting Studio Lock on yours
+
+## Open it
+
+```
+python studio_lock.py dashboard --open
+```
+
+It opens `http://127.0.0.1:8765/` in your browser and updates every few seconds. Use `--port` for another port. Leave
+the terminal open while you want the page; Ctrl+C stops it.
+
+What you see:
+
+- **The bench:** two bars, cores and memory. Each color is one agent's booked share, the striped end is the part kept
+  free for you, and the thin yellow line is what's actually in use right now. The pill says who has the graphics card.
+- **Running:** each job as a tag: who, what kind of work, its share, and how much of its own estimate it has used. A
+  job far past its estimate turns red.
+- **Waiting:** who is in line and for how long.
+- **Devices and tools:** free, signed out (and by whom), or down (and why).
+- **Last 7 days:** hours used per agent, time spent waiting, jobs that ran long, failed or got stuck.
+- **Your switch:** "Share it", "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new starts; running
+  jobs finish).
+
+**Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
+name, and the switch only works from the page itself (a fresh secret per start, plus an origin check), so other
+websites you visit can't flip it. It shows app names, job names and numbers, nothing else. Don't forward the port to
+the internet.
+
+## The data
+
+Everything on the page comes from one JSON document, available three ways:
+
+- `GET http://127.0.0.1:8765/api/status` while the dashboard runs
+- `python studio_lock.py report` (prints it once, no server needed)
+- `python studio_lock.py status --json` (the same document)
+
+```json
+{
+  "studio_lock": "3.0.0",
+  "time": "2026-12-15T15:51:05-05:00",
+  "host": "studio-pc",
+  "machine": {"cores": 16, "memory_gb": 64.0, "keep_cores": 4, "keep_memory_gb": 16.0,
+              "budget_cores": 12, "budget_memory_gb": 48.0},
+  "booked": {"cores": 11, "memory_gb": 15.0, "gpu": false},
+  "live": {"cpu_percent": 46.0, "free_memory_gb": 30.0, "gpu_percent": 10.0},
+  "mode": {"mode": "normal", "set": null, "until": null},
+  "running": [
+    {"owner": "web-app", "job": "tests: full suite", "type": "test", "resources": [], "cpu": 4, "memory_gb": 6,
+     "gpu": false, "since": "2026-12-15T15:29:05-05:00", "minutes": 22.0, "expected_minutes": 40, "late_minutes": 0}
+  ],
+  "waiting": [
+    {"owner": "art-bot", "job": "20 card illustrations", "type": "ai", "resources": ["comfyui"], "cpu": 2,
+     "memory_gb": 24, "gpu": true, "since": "2026-12-15T15:39:05-05:00", "minutes": 12.0}
+  ],
+  "resources": [
+    {"name": "test-phone", "note": "Pixel test phone", "gpu": false, "down": null,
+     "held_by": {"owner": "mobile", "job": "install on the phone", "since": "2026-12-15T15:37:05-05:00"}}
+  ],
+  "week": {"days": 7, "down_minutes": 0, "owners": {
+    "web-app": {"jobs": 18, "hours": 8.2, "waited_minutes": 52, "ran_long": 3, "failed": 5, "stuck": 0}}}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `machine.budget_cores`, `budget_memory_gb` | What agents can book. The rest (`keep_*`) is kept free for you. |
+| `booked` | What running jobs have booked right now, and whether the graphics card is taken. |
+| `live` | What the computer is actually doing right now. `null` when it can't be measured here. |
+| `mode.mode` | `normal`, `using` (only light jobs start) or `paused` (nothing new starts). |
+| `running[]` | One entry per running job. `late_minutes` is how far past its own estimate it is. |
+| `waiting[]` | One entry per job in line, oldest first. `minutes` is how long it has waited. |
+| `resources[]` | Devices and tools that only one job can use at a time. `held_by` is `null` when free. |
+| `week.owners` | Per agent, last 7 days: jobs, hours used, minutes waited, jobs that ran long, failed or got stuck. |
+
+Times are ISO 8601 with the computer's time zone. Numbers are plain numbers. New fields may be added in later versions;
+existing ones keep their meaning.
+
+To change the mode from your own tool, run `python studio_lock.py mode using` (or `paused`, `normal`, with `--hours 2`
+to end on its own). The page's own button is the only web way, by design.
+
+## Put it on your own dashboard with an AI
+
+Copy this prompt into the AI coding assistant you already use (Claude, ChatGPT, Cursor, Copilot, any of them), fill in
+the two lines at the top, and it will do the rest. It works for a homemade dashboard, Home Assistant, Grafana, a
+Notion-style page you build yourself, a menu bar app, a stream overlay, anything that can read JSON.
+
+```
+I use Studio Lock (https://github.com/karimabaz/studio-lock) to share one computer between several AI agents.
+My dashboard is: <what it is, for example "a Next.js admin page", "Home Assistant", "Grafana", "a SwiftBar menu bar plugin">
+Show this: <what you want, for example "a bar of booked vs free cores, the running jobs, and a red badge when anything waits over 30 minutes">
+
+How to get the data:
+- Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first.
+- On the computer that runs the agents, `python studio_lock.py report` prints it once, and
+  `python studio_lock.py dashboard` serves it at http://127.0.0.1:8765/api/status (this computer only).
+- If my dashboard runs on the same computer, read the URL directly every 5 to 30 seconds.
+- If it runs somewhere else, do NOT open the port to the network. Instead write a small script on this computer
+  that runs `python studio_lock.py report` every minute and sends the JSON to my dashboard over HTTPS with a secret
+  only my dashboard knows, or writes it to a file my dashboard already syncs.
+
+Rules:
+- Treat every text field (owner, job, note) as untrusted text: escape it, never put it into HTML unescaped.
+- Handle missing values: `live` numbers can be null, lists can be empty, and the computer can be off.
+- Show when the data is old (the `time` field) instead of pretending it's live.
+- Never change anything on the computer from the dashboard except through `studio_lock.py mode`, and only if I ask.
+Build it, then tell me exactly how to run it.
+```
+
+A few starting points the AI will know:
+
+- **Home Assistant:** a RESTful sensor on `http://127.0.0.1:8765/api/status` (if Home Assistant runs on the same
+  computer), with template sensors for `booked.cores`, `running | count` and `waiting | count`.
+- **Grafana:** the Infinity data source reading the same URL, with a bar gauge for booked vs budget cores.
+- **A menu bar (SwiftBar or xbar on Mac, Rainmeter on Windows):** a script that runs `studio_lock.py report` and
+  prints "3 running, 1 waiting".
+- **Your own web page:** fetch the URL and draw it, or copy the dashboard's HTML out of `studio_lock.py`
+  (`DASHBOARD_HTML`) and restyle it.

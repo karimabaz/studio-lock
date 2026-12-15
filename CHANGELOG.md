@@ -1,0 +1,79 @@
+# Changelog
+
+Each version came from something that went wrong, or something that could clearly be better, while several AI agents
+shared one computer every day. The "Why" under each version is the story behind it.
+
+## 3.0.0 (December 15, 2026): shares of the computer
+
+**Why.** Version 2's history log showed what one key for the whole computer really cost: agents waiting hours for
+"the computer" while the job holding it used only part of it, for example a test run on a few cores while several
+other agents sat in line. The waiting, not the work, became the slow part. Two more problems showed up at the same
+time:
+
+- The person sitting at the computer had no say. When agents started heavy jobs, the desktop slowed to a crawl, and
+  the only fix was to stop agents by hand.
+- The numbers were thin. Version 2 tried to measure graphics use with an NVIDIA-only tool, so on AMD and Intel
+  graphics it recorded nothing, and it never measured processor or memory use at all.
+
+**What changed.**
+
+- **Shares instead of one key.** Processor cores, memory and the graphics card are budgets. Each job books only its
+  share, by its type (tests 4 cores and 6 GB, a build 6 and 8, an AI job 2 cores, 24 GB and the graphics card, and so
+  on), and starts as soon as its share fits. Jobs from different agents run side by side.
+- **Your share comes first.** A part of the computer (a quarter, by default) is never booked. Jobs run at lower
+  priority, and no heavy job starts while the computer is already busy, whoever is using it.
+- **A switch for the person at the computer.** "I'm using it" lets only light jobs start; "Pause new jobs" starts
+  nothing new. Running jobs always finish. Nothing in Studio Lock ever stops a job.
+- **It measures and learns.** Every job's real processor time, busiest moment, peak memory and graphics load go into
+  the history (on Windows through a job object, which counts the whole tree of processes a job starts). After three
+  runs of the same job, the measured cost replaces the guess.
+- **Fair turns.** A job that has waited 30 minutes keeps its place: others start only if it would still fit after
+  them, or if they are light.
+- **The dashboard.** `python studio_lock.py dashboard` opens a live page on your own computer: the bench (who has
+  which share), what runs, who waits, devices, and the last 7 days. Its raw data is plain JSON, so any dashboard can
+  show it (DASHBOARD.md).
+- **Safer under pressure**, found by an independent review before release: a long job keeps its booking while its
+  process runs (version 2 dropped it an hour past its estimate), a board file another program has open for a moment
+  is never mistaken for an empty one, the board's lock is broken only when its holder is gone, and a reused process
+  id never keeps someone else's booking.
+- `selftest` checks every piece on your computer. `down` and `up` mark a device or tool as broken. `reset-board`
+  recovers from a damaged board file without deleting it.
+
+**Upgrading.** Busy now answers at once with exit code 75 (it was 2), and `run` no longer waits by default: add
+`--wait 60` to wait on purpose. Naming resources in `run` and `claim` is now optional, since every job books a share
+of the computer anyway; devices and tools you name still work one job at a time. Slips left by version 1 or 2 are
+respected until they end. The config file is the same; detection no longer adds a "gpu" resource, because the
+graphics card is part of every booking now (`--gpu`, or a tool marked `"gpu": true`).
+
+## 2.0.0 (December 14, 2026): never wait blind
+
+**Why.** One agent sat for about a day waiting for a test phone while it had other useful work queued, because the
+sign-out command waited forever by default and said nothing about who held the phone or until when. Nobody could tell
+afterwards how much time had gone to waiting, which jobs caused it, or whether the estimates were any good.
+
+**What changed.**
+
+- **Never blocks by default.** A busy answer comes back at once with exit code 75 (a standard "try again later"
+  code), who holds the thing, since when and until about when. The agent does other planned work and asks again later.
+  Waiting on purpose is `--wait`, at most 60 minutes per call, only when there is truly nothing else to do.
+- **One shared history.** Every sign-out, wait, release and stale slip, from every agent, goes into one log: what the
+  job was, how long it said it would take, how long it really took, whether it worked, and who waited on whom.
+  `history` sums it up. That log is what showed the problem version 3 fixes.
+- **Task types.** Every job says what kind of work it is (build, test, capture, render, AI, install or other), so the
+  history shows where the time goes.
+- **Down counts as busy.** `down` and `up` record when a device or tool is broken and why, so a broken phone isn't
+  mistaken for a busy one, and the time lost is counted.
+- **Short, honest holds.** A booking is at most 240 minutes; longer jobs are split.
+
+Version 2 ran privately on one studio computer for its first day of real use. Everything it added is part of
+version 3.
+
+## 1.1.0 (December 8, 2026): detection
+
+Finds common shared tools (ComfyUI, Ollama, LM Studio, Blender and others) and connected Android and iOS devices, adds
+them to the config on its own, and never changes an entry you wrote yourself. Step-by-step setup in the README.
+
+## 1.0.0 (December 2026): the sign-out sheet
+
+One slip per shared tool or device. Sign out before using it, sign back in when done, all or nothing for jobs that need
+several things, and slips from crashed jobs cleared on their own.

@@ -1,214 +1,183 @@
-# Studio Lock
+<p align="center"><img src="assets/logo.svg" width="96" alt="Studio Lock logo: a padlock whose body shows three colored bars, one per agent's share"></p>
 
-A sign-out sheet for the shared tools and devices on one computer.
+<h1 align="center">Studio Lock</h1>
 
-By Karim Baz.
+<p align="center"><b>Run several AI agents on one computer without them slowing it to a crawl or tripping over each other.</b><br>
+One Python file. No installs, no accounts, no cloud. Windows, macOS and Linux.</p>
 
-## Why
+<p align="center"><img src="assets/before-after.svg" alt="Before: four agents' jobs run one at a time and finish after 105 minutes while most of the computer sits idle. After: the same jobs share the computer side by side and finish after 40 minutes, with 4 cores always kept free for the person using it." width="100%"></p>
 
-I've got multiple AI agents working on different projects at the same time on the same computer, sharing the same tools, software, and a test device that's plugged in. They kept clashing over those resources: two heavy jobs starting at once, one agent grabbing the device while another was mid-test.
+## Why I built it
 
-So each agent now signs out what it's using, signs it back in when it's done, and checks before it touches anything. Nothing gets interrupted. This is a generic version you can set up for your own machine.
+I run several AI coding agents at the same time on one computer, each on its own project. They share the same
+processor, memory, graphics card and a test phone plugged in over USB. Without rules, two heavy jobs start at once and
+everything crawls, or one agent grabs the phone in the middle of another one's test.
 
-## Getting started
+So I gave them a sign-out sheet. Then I learned two things the hard way: an agent waiting forever on a busy phone wastes
+a whole day, and "one agent uses the computer at a time" leaves most of it idle while the others wait in line.
+Studio Lock 3 fixes both. Each job books just the share of the computer it needs, jobs that fit run side by side,
+nobody waits blind, and a part of the computer is always kept free for me. The [changelog](CHANGELOG.md) tells the
+whole story.
 
-**What you need:** AI agents that run on your own computer (coding agents like Claude Code, Codex, Cursor or Antigravity, or your own scripts), and Python 3.8 or newer, which most agents can install for you if it's missing. Agents running in the cloud can't see your computer's tools or devices, so this is only for agents working on your machine.
+## What you get
 
-**The idea:** there's one copy of Studio Lock in one folder on your computer, and every agent uses that same copy. That shared copy is how they see each other's sign-outs.
+- **More done in the same hour.** Jobs from different agents run at the same time when they fit. In the example above,
+  the same four jobs finish in 40 minutes instead of 105.
+- **Your computer stays usable.** A quarter of it is never booked, jobs run at lower priority, and one click says "I'm
+  using it" (only light jobs start) or "Pause new jobs".
+- **No collisions.** A phone, a tablet, ComfyUI, Blender, a local model server: anything only one job can use at a time
+  gets signed out and back in.
+- **No blind waiting.** Busy answers right away, with who has it and until about when, so the agent goes and does other
+  work.
+- **A live picture.** A dashboard on your own computer shows who is using what, who is waiting, and the last 7 days.
+  Its data is plain JSON, so you can put it on any dashboard you already have.
+- **It learns.** It measures what each job really used and books that next time.
 
-### Option 1: let your first agent do it (easiest)
+<p align="center"><img src="assets/dashboard.png" alt="The Studio Lock dashboard: a bench showing each agent's share of cores and memory, running and waiting jobs, devices, and the last 7 days" width="100%"></p>
 
-Open any one of your agents and paste this:
+## Set it up in two minutes, with your AI
+
+You need AI agents that run on your own computer (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, or your own
+scripts) and Python 3.8 or newer, which your agent can install if it's missing.
+
+**1. Paste this into any one of your agents:**
 
 ```
-Set up Studio Lock on this computer from https://github.com/karimabaz/studio-lock.
-1. Download studio_lock.py into one shared folder: C:\StudioLock on Windows, or ~/studio-lock on Mac or Linux. Install Python 3.8 or newer first if it isn't installed.
-2. Run `python studio_lock.py detect --write` from that folder to find the tools and devices on this computer.
-3. Ask me if there's anything shared it didn't find, and add those with `python studio_lock.py add`.
-4. Add the rules from the README's "The rules to give your agents" section to your own instructions file, with the full path to studio_lock.py and your owner name: project-a.
-5. Show me what's in the config, and tell me the exact message to give my other agents.
+Set up Studio Lock on this computer from https://github.com/karimabaz/studio-lock
+1. Download studio_lock.py into one shared folder every agent can reach: C:\StudioLock on Windows, or ~/studio-lock
+   on Mac or Linux. Install Python 3.8 or newer first if it isn't installed.
+2. From that folder run `python studio_lock.py detect --write` to find the shared tools and devices here, then
+   `python studio_lock.py selftest`, and show me both results.
+3. Ask me if anything shared is missing (a phone, a tablet, an app only one job should use at a time) and add it with
+   `python studio_lock.py add`.
+4. Add the rules from the README section "The rules to give your agents" to your own instructions file, with the full
+   path to studio_lock.py and your owner name: agent-1.
+5. Start the dashboard with `python studio_lock.py dashboard --open`.
+6. Give me the exact message to paste into my other agents.
 ```
 
-It sets everything up and hands you a short message for the rest.
+**2. Paste the message it gives you into each of your other agents.** That's it. Each agent gets its own owner name,
+so you can see who has what.
 
-### Then, for each of your other agents
+**3. Watch it work:** `python studio_lock.py dashboard --open`, or put it on your own dashboard with the AI prompt in
+[DASHBOARD.md](DASHBOARD.md).
 
-Paste this into each one, with its own owner name and the folder you used:
-
-```
-This computer uses Studio Lock to share tools and devices between agents. It's installed at C:\StudioLock\studio_lock.py (or ~/studio-lock/studio_lock.py).
-Read the README at https://github.com/karimabaz/studio-lock and add the rules from its "The rules to give your agents" section to your instructions file. Your owner name is project-b.
-```
-
-The owner name is just a label so everyone can see who has what. Use the project's name, or anything that tells your agents apart.
-
-### Option 2: set it up yourself
+<details>
+<summary>Prefer to do it by hand?</summary>
 
 1. Make a folder: `C:\StudioLock` on Windows, or `studio-lock` in your home folder on Mac or Linux.
-2. On this page, click `studio_lock.py` in the file list, then the download button (the arrow pointing down, above the code), and save it into that folder.
-3. Open a terminal in that folder (on Windows: open the folder, click the address bar, type `cmd`, press Enter) and run `python studio_lock.py detect --write`. If Windows says Python isn't found, try `py` instead of `python`, or install it from python.org.
-4. Give each agent the message under "Then, for each of your other agents" above.
-
-## An example setup
-
-Say your computer has:
-
-- an Android phone plugged in over USB for testing
-- ComfyUI for images
-- Ollama for local language models
-
-Run:
-
-```
-python studio_lock.py detect
-```
-
-```
-comfyui              ComfyUI image and video workflows.
-ollama               Ollama local language models.
-gpu                  The graphics card: any heavy local AI or render job.
-phone-pixel-9        Android device over adb (Pixel_9).
-Run with --write to add these to ~/.studio-lock/config.json
-```
-
-Then `python studio_lock.py detect --write` saves them. Now an agent that wants to generate images signs out ComfyUI and the graphics card:
-
-```
-python studio_lock.py run comfyui gpu --owner project-a --job "generate 20 images" --minutes 30 -- python make_images.py
-```
-
-Another agent that wants to test on the phone signs out the phone:
-
-```
-python studio_lock.py run phone-pixel-9 --owner project-b --job "install and test the app" --minutes 15 -- ./run_device_tests.sh
-```
-
-Both can run at the same time, because they need different things. If a third agent asks for the graphics card while the first job is running, it waits, then goes as soon as the first one signs back in. Each `run` signs everything back in when the command ends, even if it fails.
-
-## Detection
-
-Studio Lock looks for common tools that should run one job at a time and for connected devices:
-
-- **Tools:** ComfyUI, Ollama, LM Studio, llama.cpp, Stable Diffusion web UI, InvokeAI, Blender, DaVinci Resolve, Godot, Unity, Unreal. It checks whether the command is installed, the program is running, or its usual folder exists.
-- **The graphics card:** when it finds any of those tools, it adds a `gpu` resource that covers all of them.
-- **Devices:** Android phones and tablets through `adb` (USB or wireless debugging), and iPhones and iPads through `idevice_id` if libimobiledevice is installed.
-
-**It keeps itself up to date.** With `auto_detect` on (the default), every `status`, `claim`, and `run` adds anything new it finds, like a phone you just plugged in or a tool you just installed. It only ever adds. It never removes anything and never changes an entry you wrote or edited yourself.
-
-`status` also tells you when a device in the config isn't connected right now.
-
-## When it can't find something
-
-Detection only knows common tools. For anything else, add it yourself, or have your agent do it:
-
-```
-python studio_lock.py add my-renderer --process myrender --note "Our in-house renderer"
-python studio_lock.py add tablet --adb-serial R52W30ABC --note "The test tablet"
-python studio_lock.py add printer --note "The 3D printer"
-```
-
-- `--process` is a word that appears in the program's process name or command line, so Studio Lock can tell when it's running without a slip. Repeat it for more words.
-- A resource doesn't need any process words. A printer or a shared license works as a plain sign-out slip.
-- `remove NAME` takes something out of the config. To stop detection from adding it back, set `"auto_detect": false`.
-
-## Everyday commands
-
-See what's free:
-
-```
-python studio_lock.py status
-python studio_lock.py status gpu --json
-```
-
-Run a job (waits, signs out, runs, signs back in):
-
-```
-python studio_lock.py run RESOURCE [RESOURCE ...] --owner NAME --job "what it is" --minutes ESTIMATE -- COMMAND
-```
-
-For a job you start some other way, like an app window, sign out and back in by hand:
-
-```
-python studio_lock.py claim phone-pixel-9 --owner project-a --job "manual testing" --minutes 20 --pid <the app's process id>
-python studio_lock.py release phone-pixel-9 --owner project-a
-```
-
-Options:
-
-- `--no-wait`: give up right away if something is busy (exit code 2), so the agent can do other work and come back.
-- `--timeout <minutes>`: stop waiting after this long.
-- `release --all --owner NAME`: sign in everything this owner holds.
-- Set `STUDIO_LOCK_OWNER` once per agent instead of passing `--owner` every time.
-
-Exit codes: `0` done or free, `1` busy (from `status`), `2` not signed out.
+2. Download `studio_lock.py` from this page into it (click the file, then the download button).
+3. Open a terminal in that folder and run `python studio_lock.py detect --write`, then
+   `python studio_lock.py selftest`. On Windows, if `python` isn't found, try `py`.
+4. Give each agent the rules below, with its own owner name.
+</details>
 
 ## The rules to give your agents
 
-Each agent needs these in its instructions file (for example `AGENTS.md`, `CLAUDE.md`, or whatever your agent reads at the start of each session). Replace the path and the owner name:
+Put these in each agent's instructions file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, or whatever it reads at the start of
+a session). Replace the path and the owner name.
 
 ```
-Shared tools and devices on this computer are signed out with Studio Lock.
-- Studio Lock is at: C:\StudioLock\studio_lock.py   (use this full path in every command below)
-- Your owner name is: project-a
-- Before using a shared tool or device, run `python <path> status` and check it.
-- Start jobs that use them with: python <path> run <resources> --owner project-a --job "<what>" --minutes <estimate> -- <command>
-- If something is busy, do other work and check again later, or use --no-wait.
-- If you install or connect something new that it doesn't find on its own, add it with `python <path> add`.
-- Sign in what you signed out as soon as you're done. Never sign in, edit, or delete another owner's slip, and never stop another owner's process.
+This computer is shared with other agents through Studio Lock.
+- Studio Lock is at: C:\StudioLock\studio_lock.py (use this full path below). Your owner name is: agent-1.
+- Run anything heavy through it: tests, builds, exports, renders, screenshots, local AI models, anything that runs
+  more than a few minutes or uses a device:
+  python <path> run [devices or tools it needs] --owner agent-1 --type <build|test|capture|render|ai|install|other>
+    --job "<what it is>" --minutes <honest estimate> -- <the command>
+- If it answers BUSY (exit code 75), don't wait: do other planned work and try again later. Only when there is
+  nothing else to do, wait on purpose with --wait 60.
+- Add --cpu, --mem or --gpu only if the job needs more than its type's default.
+- If a device or tool is broken, run `python <path> down <name> --why "<what's wrong>"`, and `up <name>` when fixed.
+- Never stop another agent's job, and never edit Studio Lock's files by hand.
 ```
+
+## How it decides
+
+Every job books a share of the computer. The type sets the default, and after three runs Studio Lock uses what the job
+actually measured instead.
+
+| Type | For | Default share |
+|---|---|---|
+| `build` | compiling, exporting, packaging | 6 cores, 8 GB |
+| `test` | test suites, checks, benchmark runs | 4 cores, 6 GB |
+| `capture` | screenshots and screen recordings | 2 cores, 4 GB |
+| `render` | 3D renders, bakes, video exports | 8 cores, 12 GB, graphics card |
+| `ai` | local AI: images, audio, video, language models | 2 cores, 24 GB, graphics card |
+| `install` | putting a build on a device | 1 core, 1 GB |
+| `other` | anything else | 4 cores, 6 GB |
+
+A job starts when all of these hold:
+
+1. Its share fits in what's left, after the part kept free for you.
+2. The graphics card is free, if it needs it (one heavy graphics job at a time).
+3. The devices and tools it names are free and not marked down.
+4. The computer isn't already busy (processor over 85 percent, or too little free memory), whoever is using it.
+5. Your switch allows it.
+6. No job that has waited 30 minutes or more would be pushed back by it.
+
+If any of these doesn't hold, it answers BUSY at once and says which one.
+
+## Everyday commands
+
+```
+python studio_lock.py status                       what's running, what's free, who waits
+python studio_lock.py run test-phone --owner agent-1 --type install --job "install the app" --minutes 10 -- adb install -r app.apk
+python studio_lock.py claim --owner agent-1 --job "manual test" --minutes 20 --pid 1234    a job started another way
+python studio_lock.py release --owner agent-1      ...and done
+python studio_lock.py dashboard --open             the live page
+python studio_lock.py mode using --hours 2         only light jobs for two hours (paused, normal)
+python studio_lock.py history                      who used what, waits, measured costs
+python studio_lock.py report                       everything as JSON
+python studio_lock.py selftest                     check every piece on this computer
+```
+
+Exit codes: `0` done, `75` busy (try later), anything else is the job's own exit code.
 
 ## The config
 
-It lives at `~/.studio-lock/config.json`. Detection and `add` write it for you, but you can edit it directly:
+`~/.studio-lock/config.json` (or `STUDIO_LOCK_HOME`). Detection and `add` write it for you.
 
 ```json
 {
   "auto_detect": true,
-  "wait_seconds": 60,
-  "grace_minutes": 60,
+  "machine": {"keep_cores": 4, "keep_memory_gb": 16},
   "resources": {
-    "ollama": {"note": "Ollama local language models.", "processes": ["ollama"]},
-    "phone-pixel-9": {"note": "The test phone.", "adb_serial": "ABC123"}
+    "test-phone": {"note": "The test phone.", "adb_serial": "ABC123"},
+    "comfyui": {"note": "ComfyUI images.", "processes": ["comfyui"], "gpu": true}
   }
 }
 ```
 
-- `wait_seconds`: how often a waiting job checks again.
-- `grace_minutes`: extra time past a job's own estimate before its slip counts as abandoned.
-- Entries marked `"auto": true` were added by detection, which may add process words to them later. `add` removes the mark for you; if you edit an entry by hand, delete the mark and detection leaves it alone.
+- `machine`: how much to keep free for you. Defaults to a quarter of the cores and memory. You can also set `cores`
+  and `memory_gb` if detection gets them wrong.
+- `resources`: things only one job can use at a time. `processes` are words in a program's name or command line, so a
+  copy started without Studio Lock still counts as busy. `"gpu": true` means a job that uses it also takes the
+  graphics card.
 
-Set `STUDIO_LOCK_HOME` to keep the config and slips somewhere else, for example a folder every user account on the machine can write to.
+## How it stays safe
 
-## How it works
-
-Each resource gets a small file in `~/.studio-lock/locks/` holding who signed it out, the job, when it started, the time estimate, the process id, and the computer's name.
-
-- **No two winners.** Signing out writes the slip to a temporary file and then moves it into place with an operation that fails if a slip is already there. If two agents try at the same moment, exactly one gets it.
-- **All or nothing.** A job that needs two things gets both or neither, so two agents can't each end up holding half of what the other needs.
-- **No waiting forever on a crash.** If the job that signed something out is no longer running, or it's far past its own estimate, the slip is cleared automatically.
-- **Catches jobs that skipped the sheet.** If a resource's program is running without a slip, it counts as busy.
-- **Never touches another agent's work.** An agent can only sign in its own slips, and Studio Lock never stops anyone's process.
-
-One Python file, standard library only. Python 3.8 or newer on Windows, macOS, or Linux.
+- **One winner.** Every booking goes through one short lock that appears with its owner already written in it, so two
+  agents asking at the same moment never both get the last share.
+- **Never wiped.** A board file another program has open for a moment is retried, never treated as empty.
+- **No ghosts.** A booking whose process has ended is cleared on its own, and a reused process id never keeps someone
+  else's booking. A long job keeps its booking while it runs and shows as late.
+- **Never in your way.** It never stops a running job, and its dashboard is only reachable from your own computer.
+- **Tested.** `python -m unittest discover tests` runs the whole suite, including eight agents booking at once.
 
 ## Limits
 
-- It only works if everyone uses it. It's a shared agreement, not something the operating system enforces.
-- It's built for one computer. Process checks and device checks only see the local machine.
-- Process matching is simple word matching. Pick words specific enough not to catch unrelated programs.
+- Everyone has to use it. It's an agreement between your agents, not something the operating system enforces.
+- One computer. Bookings and device checks only see this machine.
+- The shares are estimates until a job has run a few times. Use `--cpu` and `--mem` when you know better.
 
-## Make it yours
+## Upgrading from version 1 or 2
 
-It's one readable file. Add tools to the detection list (`CATALOG` near the top), change the waiting behavior, log to a file, or send a notification when something frees up. Run the tests after changes:
+Busy now answers 75 at once instead of waiting (add `--wait 60` to wait), resource names are optional, and old slips are
+respected until they end. Details in the [changelog](CHANGELOG.md).
 
-```
-python -m unittest discover tests
-```
+---
 
-## About
+If Studio Lock saves you time, a star helps other people running AI agents find it, and following me on GitHub is the
+best way to hear when the next version lands. Ideas and bug reports are welcome in Issues.
 
-I designed Studio Lock for my own setup, where several AI agents share one computer, and built it with Claude. Sharing it in case it helps with yours.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+Made by Karim Baz, built with Claude. MIT License, see [LICENSE](LICENSE).
