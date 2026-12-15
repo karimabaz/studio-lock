@@ -309,6 +309,36 @@ class StudioLock(unittest.TestCase):
         out = "List of devices attached\nABC123 device usb:1-1 model:Pixel_9 device:x\nXYZ offline\n"
         self.assertEqual(studio_lock.parse_adb(out), [("ABC123", "Pixel_9")])
 
+    def test_a_config_that_is_not_a_config_is_named(self):
+        for content, expected in (("[]", "JSON object"),
+                                  ('{"auto_detect": false, "resources": []}', "resources"),
+                                  ('{"auto_detect": false, "resources": {"phone": "x"}}', "resources.phone"),
+                                  ('{"auto_detect": false, "machine": []}', "machine")):
+            with open(os.path.join(self.home, "config.json"), "w") as f:
+                f.write(content)
+            code, out = self.cli("status")
+            self.assertNotEqual(code, 0, content)
+            self.assertNotIn("Traceback", out)
+            self.assertIn(expected, out)
+
+    def test_a_misshapen_board_is_refused_and_left_alone(self):
+        for holds in ("x", [1]):
+            with open(os.path.join(self.home, "board.json"), "w") as f:
+                json.dump({"version": 3, "holds": holds, "queue": [], "down": {}}, f)
+            code, out = self.claim("a", "tests")
+            self.assertEqual(code, 75, out)
+            self.assertNotIn("Traceback", out)
+            with open(os.path.join(self.home, "board.json")) as f:
+                self.assertEqual(json.load(f)["holds"], holds)  # not wiped, not rewritten
+            self.assertEqual(self.cli("reset-board")[0], 0)
+        for bad in ({"version": 3, "holds": [], "queue": "x", "down": {}},
+                    {"version": 3, "holds": [], "queue": [], "down": []}):
+            with open(os.path.join(self.home, "board.json"), "w") as f:
+                json.dump(bad, f)
+            code, out = self.cli("down", "phone", "--why", "unplugged")
+            self.assertEqual(code, 75, out)
+            self.assertNotIn("Traceback", out)
+
     def test_add_and_remove(self):
         self.assertEqual(self.cli("add", "printer", "--note", "3D printer", "--process", "slicer")[0], 0)
         with open(os.path.join(self.home, "config.json")) as f:

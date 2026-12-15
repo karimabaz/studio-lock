@@ -249,14 +249,30 @@ def read_history(days=None, tail_bytes=8_000_000):
 
 # ---------------------------------------------------------------- config and detection (from Studio Lock 1)
 
+def check_config(data, p):
+    """A config that isn't shaped like one is named here, before a command reads a key off it and dies in a trace."""
+    if not isinstance(data, dict):
+        sys.exit("studio_lock: %s must hold one JSON object, not a JSON %s" % (p, type(data).__name__))
+    if "machine" in data and not isinstance(data["machine"], dict):
+        sys.exit("studio_lock: %s: machine must be an object" % p)
+    res = data.get("resources", {})
+    if not isinstance(res, dict):
+        sys.exit("studio_lock: %s: resources must be an object of entries" % p)
+    for name, entry in res.items():
+        if not isinstance(entry, dict):
+            sys.exit("studio_lock: %s: resources.%s must be an object" % (p, name))
+    return data
+
+
 def raw_config(p):
     try:
         with open(p, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except FileNotFoundError:
         return {"auto_detect": True, "resources": {}}
     except ValueError as e:
         sys.exit("studio_lock: %s is not valid JSON (%s)" % (p, e))
+    return check_config(data, p)
 
 
 def load_config(p):
@@ -654,8 +670,11 @@ def load_board():
             continue
         if not isinstance(b, dict) or b.get("version") != 3:
             raise BoardError("the board is not a Studio Lock 3 board", "corrupt")
-        for k, v in (("holds", []), ("queue", []), ("down", {})):
-            b.setdefault(k, v)
+        for k, kind in (("holds", list), ("queue", list), ("down", dict)):
+            v = b.setdefault(k, kind())
+            items = v if kind is list else (v.values() if isinstance(v, dict) else [])
+            if not isinstance(v, kind) or any(not isinstance(x, dict) for x in items):
+                raise BoardError("the board's %s is not a %s of objects" % (k, kind.__name__), "corrupt")
         return b
 
 
