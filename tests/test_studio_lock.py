@@ -339,6 +339,21 @@ class StudioLock(unittest.TestCase):
             self.assertEqual(code, 75, out)
             self.assertNotIn("Traceback", out)
 
+    def test_a_closed_pipe_is_quiet(self):
+        with open(os.path.join(self.home, "history.jsonl"), "w") as f:
+            for i in range(4000):
+                f.write(json.dumps({"time": studio_lock.iso(), "kind": "released", "owner": "owner-%04d" % i,
+                                    "held_minutes": 5, "outcome": "ok"}) + "\n")
+        p = subprocess.Popen([sys.executable, SCRIPT, "history", "--days", "14"], env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert p.stdout is not None and p.stderr is not None
+        p.stdout.read(200)          # enough rows to fill the pipe once the reader is gone
+        p.stdout.close()
+        err = p.stderr.read()
+        p.stderr.close()
+        self.assertEqual(p.wait(30), 0)
+        self.assertNotIn(b"BrokenPipeError", err)
+
     def test_add_and_remove(self):
         self.assertEqual(self.cli("add", "printer", "--note", "3D printer", "--process", "slicer")[0], 0)
         with open(os.path.join(self.home, "config.json")) as f:

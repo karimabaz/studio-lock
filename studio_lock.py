@@ -1540,6 +1540,15 @@ def main(argv=None):
     except BoardError as e:
         print("studio_lock: BUSY, %s. Try again in a moment." % e)
         return BUSY
+    except BrokenPipeError:
+        # the reader (head, less) closed the pipe: stop quietly and send the rest nowhere, never a traceback
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return 0
     return 0
 
 
