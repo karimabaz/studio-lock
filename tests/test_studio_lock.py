@@ -36,6 +36,20 @@ class StudioLock(unittest.TestCase):
                            env=dict(self.env, **(env or {})), timeout=120)
         return p.returncode, p.stdout + p.stderr
 
+    def cli_split(self, *args, env=None):
+        """The same call, with stdout and stderr kept apart."""
+        p = subprocess.run([sys.executable, SCRIPT] + list(args), capture_output=True, text=True,
+                           env=dict(self.env, **(env or {})), timeout=120)
+        return p.returncode, p.stdout, p.stderr
+
+    def stale_board(self):
+        """A board holding one booking whose process is long gone."""
+        with open(os.path.join(self.home, "board.json"), "w") as f:
+            json.dump({"version": 3, "queue": [], "down": {}, "holds": [{
+                "id": "x", "owner": "gone", "job": "export", "type": "build", "resources": [], "cpu": 4,
+                "mem_gb": 4, "gpu": False, "started": "2026-01-01T00:00:00+00:00", "expected_minutes": 30,
+                "pid": 2 ** 22 + 9, "host": socket.gethostname()}]}, f)
+
     def claim(self, owner, job, *extra, env=None):
         return self.cli("claim", *extra, "--owner", owner, "--job", job, "--minutes", "30", "--pid", self.pid, env=env)
 
@@ -171,6 +185,16 @@ class StudioLock(unittest.TestCase):
         with open(os.path.join(self.home, "locks", "phone.lock"), "w") as f:
             json.dump({"owner": "v2-agent", "job": "old", "pid": int(self.pid), "host": socket.gethostname()}, f)
         self.assertIn("Studio Lock 1 or 2", self.claim("a", "install", "phone")[1])
+
+    def test_report_stays_json_when_a_stale_booking_is_cleared(self):
+        self.stale_board()
+        for args in (("report",), ("status", "--json")):
+            self.stale_board()
+            code, out, err = self.cli_split(*args)
+            self.assertEqual(code, 0, out + err)
+            self.assertEqual(json.loads(out)["running"], [])  # a note on stdout would make this a ValueError
+            self.assertIn("cleared a booking by gone", err)
+        self.assertTrue(any(r["kind"] == "stale_cleared" for r in self.history()))
 
     def test_report_schema(self):
         self.claim("a", "tests", "phone", "--type", "test")

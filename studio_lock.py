@@ -643,7 +643,8 @@ def tidy(b):
         if why:
             log_event("stale_cleared", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), why=why,
                       held_minutes=round(minutes_since(h.get("started")) or 0, 1))
-            print("studio_lock: cleared a booking by %s (%r) because %s" % (h.get("owner"), h.get("job"), why))
+            print("studio_lock: cleared a booking by %s (%r) because %s" % (h.get("owner"), h.get("job"), why),
+                  file=sys.stderr)
         else:
             keep.append(h)
     b["holds"] = keep
