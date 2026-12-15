@@ -354,6 +354,16 @@ class StudioLock(unittest.TestCase):
         self.assertEqual(p.wait(30), 0)
         self.assertNotIn(b"BrokenPipeError", err)
 
+    def test_history_as_json(self):
+        self.assertEqual(self.claim("a", "tests", "phone", "--type", "test")[0], 0)
+        self.assertEqual(self.cli("release", "--owner", "a")[0], 0)
+        code, out, err = self.cli_split("history", "--days", "7", "--json")
+        self.assertEqual(code, 0, out + err)
+        w = json.loads(out)
+        self.assertEqual(w["days"], 7)
+        self.assertEqual(w["owners"]["a"]["jobs"], 1)
+        self.assertIn("down_minutes", w)
+
     def test_add_and_remove(self):
         self.assertEqual(self.cli("add", "printer", "--note", "3D printer", "--process", "slicer")[0], 0)
         with open(os.path.join(self.home, "config.json")) as f:

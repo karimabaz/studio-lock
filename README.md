@@ -127,7 +127,7 @@ python studio_lock.py claim --owner agent-1 --job "manual test" --minutes 20 --p
 python studio_lock.py release --owner agent-1      ...and done
 python studio_lock.py dashboard --open             the live page
 python studio_lock.py mode using --hours 2         only light jobs for two hours (paused, normal)
-python studio_lock.py history                      who used what, waits, measured costs
+python studio_lock.py history [--json]            who used what, waits, measured costs
 python studio_lock.py report                       everything as JSON
 python studio_lock.py selftest                     check every piece on this computer
 ```

@@ -34,6 +34,11 @@ Everything on the page comes from one JSON document, available three ways:
 - `python studio_lock.py report` (prints it once, no server needed)
 - `python studio_lock.py status --json` (the same document)
 
+The "last 7 days" card comes from a smaller document; for a longer window:
+
+- `python studio_lock.py history --days 30 --json` (the same shape as `GET /api/history`, which covers 14 days):
+  `days`, `down_minutes`, and per agent `jobs`, `hours`, `waited_minutes`, `ran_long`, `failed`, `stuck`
+
 ```json
 {
   "studio_lock": "3.0.0",

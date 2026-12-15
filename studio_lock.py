@@ -1407,6 +1407,7 @@ def main(argv=None):
     sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
     hi.add_argument("--days", type=whole_number(1), default=14)
+    hi.add_argument("--json", action="store_true", help="the same summary as JSON (the shape of /api/history)")
     sub.add_parser("selftest", help="check every piece on this computer")
     sub.add_parser("reset-board", help="set an unreadable board aside (kept) and start fresh")
     dn = sub.add_parser("down", help="mark a device or tool as broken")
@@ -1478,6 +1479,9 @@ def main(argv=None):
             print(json.dumps(snapshot(cfg), indent=1))
             return 0
         if a.cmd == "history":
+            if a.json:
+                print(json.dumps(week(a.days), indent=1))
+                return 0
             return history(a.days)
         if a.cmd == "selftest":
             return selftest(cfg)
