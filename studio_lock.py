@@ -880,15 +880,49 @@ def live(with_gpu=False):
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
         return {"cpu": float(d["cpu"]), "avail_gb": float(d["avail"]), "gpu": float(d.get("gpu", 0))}
+    r = recent_reading()                            # a sample from the last 3 seconds, else one now
+    cpu = r["cpu"] if r else cpu_percent()
     avail = _mem()[1]
-    return {"cpu": cpu_percent(), "avail_gb": round(avail, 1) if avail else None,
+    return {"cpu": cpu, "avail_gb": round(avail, 1) if avail else None,
             "gpu": gpu_percent() if with_gpu else None}
+
+
+READING_SECONDS = 3.0           # a processor and disk sample (one second each) is reused this long, by any process
+_READING = {}
+
+
+def recent_reading():
+    """The processor and disk sample taken in the last 3 seconds (by this process, or by another one: readings.json),
+    or None. Only those two are ever reused: memory is always read fresh."""
+    tnow = time.time()
+    r = _READING
+    if not (0 <= tnow - (_num(r.get("t")) or -1e9) < READING_SECONDS):
+        r = _read_json(path("readings.json")) or {}
+        if r.get("host") != socket.gethostname() or _num(r.get("cpu")) is None or \
+                not (0 <= tnow - (_num(r.get("t")) or -1e9) < READING_SECONDS):   # a clock set back: stale
+            return None
+        _READING.clear()
+        _READING.update(r)
+    return r
+
+
+def keep_reading(cpu, disk, avail):
+    """Keep a fresh processor and disk sample (live_v4's) for recent_reading, with the memory read at its end."""
+    r = {"t": time.time(), "host": socket.gethostname(), "cpu": cpu, "disk": disk, "avail_gb": avail}
+    _READING.clear()
+    _READING.update(r)
+    try:
+        write_json(path("readings.json"), r)
+    except OSError:
+        pass
 
 
 def live_v4(with_gpu=False, with_cpu=True):
     """The live reading for Studio Lock 4. Memory is read before and after the one-second processor sample and the
     better of the two counts, so a dip lasting under a second is never a reason to wait. Pressure is already a
-    smoothed signal (see mem_state)."""
+    smoothed signal (see mem_state). A processor and disk sample from the last 3 seconds is reused (recent_reading);
+    memory is then read fresh, and the better of it and the memory read at that sample's end counts only when that
+    was within the last second (the same window as above), else the fresh reading alone."""
     fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")  # tests: "cpu=10,avail=40,gpu=0[,pressure=critical,commit=2]"
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
@@ -896,6 +930,13 @@ def live_v4(with_gpu=False, with_cpu=True):
                 "pressure": d.get("pressure"), "commit_free_gb": float(d["commit"]) if "commit" in d else None,
                 "disk": disk_busy()}
     a = mem_state()
+    r = recent_reading() if with_cpu else None
+    if r:
+        if 0 <= time.time() - r["t"] <= 1.0 and _num(r.get("avail_gb")) is not None and a["avail_gb"] is not None:
+            a["avail_gb"] = max(a["avail_gb"], r["avail_gb"])
+        return {"cpu": r["cpu"], "avail_gb": round(a["avail_gb"], 1) if a["avail_gb"] is not None else None,
+                "gpu": gpu_percent() if with_gpu else None, "pressure": a["pressure"],
+                "commit_free_gb": a["commit_free_gb"], "disk": dict(r.get("disk") or {})}
     disk = {}
     th = threading.Thread(target=lambda: disk.update(disk_busy())) if with_cpu else None
     if th:
@@ -906,6 +947,8 @@ def live_v4(with_gpu=False, with_cpu=True):
     if with_cpu:
         b = mem_state()
         a["avail_gb"] = max([x for x in (a["avail_gb"], b["avail_gb"]) if x is not None] or [None])
+        if cpu is not None:
+            keep_reading(cpu, disk, b["avail_gb"])
     return {"cpu": cpu, "avail_gb": round(a["avail_gb"], 1) if a["avail_gb"] is not None else None,
             "gpu": gpu_percent() if with_gpu else None, "pressure": a["pressure"],
             "commit_free_gb": a["commit_free_gb"], "disk": dict(disk)}

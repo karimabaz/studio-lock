@@ -392,5 +392,73 @@ class SelfLaunch(Base):
         self.assertIn(sl.__version__, r.stdout)
 
 
+class Readings(Base):
+    """B4: a processor and disk sample is reused for 3 seconds by any process; memory is always read fresh."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        os.environ.pop("STUDIO_LOCK_FAKE_LIVE", None)   # the real path (the patch restores it)
+        sl._READING.clear()
+        self.addCleanup(sl._READING.clear)
+        self.mem = [8.0]
+        self.calls = {"cpu": 0, "mem": 0}
+
+        def cpu(sample_seconds=1.0):
+            self.calls["cpu"] += 1
+            return 42.0
+
+        def mem():
+            self.calls["mem"] += 1
+            return {"total_gb": 16.0, "avail_gb": self.mem[0], "pressure": "normal", "commit_free_gb": None}
+        for name, fn in (("cpu_percent", cpu), ("mem_state", mem), ("disk_busy", lambda: {"psi": 1.0})):
+            patch = mock.patch.object(sl, name, fn)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def age(self, seconds):
+        for r in (sl._READING, None):
+            if r is None:
+                p = os.path.join(self.home, "readings.json")
+                with open(p, encoding="utf-8") as f:
+                    r = json.load(f)
+                r["t"] -= seconds
+                sl.write_json(p, r)
+            else:
+                r["t"] -= seconds
+
+    def test_reused_for_three_seconds_memory_always_fresh(self):
+        self.assertEqual(sl.live_v4()["cpu"], 42.0)
+        self.assertEqual(self.calls, {"cpu": 1, "mem": 2})
+        self.mem[0] = 5.0                               # a dip, right after the sample: the better reading counts
+        lv = sl.live_v4()
+        self.assertEqual((self.calls["cpu"], self.calls["mem"]), (1, 3))     # no new sample; memory read again
+        self.assertEqual((lv["cpu"], lv["disk"], lv["avail_gb"]), (42.0, {"psi": 1.0}, 8.0))
+        self.age(1.5)                                   # the sample's memory is over a second old: fresh alone
+        self.assertEqual(sl.live_v4()["avail_gb"], 5.0)
+        sl._READING.clear()                             # another process: the shared file
+        self.assertEqual(sl.live_v4()["cpu"], 42.0)
+        self.assertEqual(self.calls["cpu"], 1)
+        self.age(2)                                     # over 3 seconds old: sampled again
+        sl.live_v4()
+        self.assertEqual(self.calls["cpu"], 2)
+
+    def test_another_computers_or_a_future_reading_is_never_used(self):
+        sl.live_v4()
+        for change in ({"host": "elsewhere"}, {"t": sl.time.time() + 60}):
+            p = os.path.join(self.home, "readings.json")
+            with open(p, encoding="utf-8") as f:
+                r = dict(json.load(f), **change)
+            sl.write_json(p, r)
+            sl._READING.clear()
+            n = self.calls["cpu"]
+            sl.live_v4()
+            self.assertEqual(self.calls["cpu"], n + 1)
+
+    def test_a_pinned_reading_is_never_kept(self):
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=99,avail=1"}):
+            self.assertEqual(sl.live_v4()["cpu"], 99.0)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "readings.json")))
+
+
 if __name__ == "__main__":
     unittest.main()
