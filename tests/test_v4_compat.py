@@ -255,7 +255,7 @@ class LearnedStats(unittest.TestCase):
             studio_lock.log_event("busy", owner="b", job="filler %d" % i, why="x" * 40)
         hp = os.path.join(self.home, "history.jsonl")
         self.assertTrue(os.path.exists(hp + ".1"))
-        self.assertLess(os.path.getsize(hp), 3000 + 400)
+        self.assertLess(os.path.getsize(hp) if os.path.exists(hp) else 0, 3000 + 400)   # (none: it just rotated)
         for i in range(60):                                              # a second rotation drops the first file
             studio_lock.log_event("busy", owner="b", job="more %d" % i, why="x" * 40)
         with open(hp + ".1", encoding="utf-8") as f:

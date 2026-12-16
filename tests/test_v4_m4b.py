@@ -137,7 +137,8 @@ class Catalog(Base):
                 mock.patch.object(sl, "tree_cpu", lambda t, pids: 5.0), \
                 mock.patch.object(sl, "conn_on_ports", lambda ports: inflight), \
                 mock.patch.object(sl, "exe", lambda x: "/bin/" + x), \
-                mock.patch.object(sl.subprocess, "run", run):
+                mock.patch.object(sl, "avail_mb", lambda: (None, None)), \
+                mock.patch.object(sl.subprocess, "run", run):               # (the memory reading is not a relief call)
             sl._relief(t, {"holds": [], "queue": []}, st, obs, time.time())
         return calls
 
@@ -648,11 +649,12 @@ class Disk(Base):
                 mock.patch("sys.stdout", new_callable=StringIO) as out:
             sl.disk_report([root], as_json=True)
         got = {x["kind"]: x for x in json.loads(out.getvalue())["items"]}
-        self.assertEqual(got["build output"]["command"], "cargo clean (in %s)" % root)
+        self.assertEqual(got["build output"]["command"], "cargo clean --manifest-path " +
+                         sl.shell_arg(os.path.join(root, "Cargo.toml")))
         self.assertAlmostEqual(got["build output"]["gb"], 0.02, places=2)
         self.assertEqual(got["cache"]["command"], "pip cache purge")
         model = got["old model" if os.name == "nt" else "unused model"]   # Windows: no reliable last use (review 10)
-        self.assertEqual(model["command"], "ollama rm llama3:8b")
+        self.assertEqual(model["command"], "ollama rm " + sl.shell_arg("llama3:8b"))
         self.assertAlmostEqual(model["gb"], 4.0, places=2)
         self.assertNotIn(os.path.join(root, "app", "build"), json.dumps(got))
         self.assertTrue(os.path.exists(os.path.join(root, "target", "debug", "big.bin")))   # nothing deleted
@@ -685,7 +687,7 @@ class Disk(Base):
         cmds = {x["command"] for x in json.loads(out.getvalue())["items"]}
         self.assertIn("git worktree prune", cmds)
         norm = lambda x: os.path.normcase(os.path.realpath(x))
-        self.assertTrue(any(c and c.startswith("git worktree remove ") and norm(c[20:]) == norm(old_wt) for c in cmds),
+        self.assertTrue(any(c and c.startswith("git worktree remove ") and norm(c[20:].strip("'")) == norm(old_wt) for c in cmds),
                         cmds)
         self.assertTrue(os.path.isdir(old_wt))                        # nothing removed
 
