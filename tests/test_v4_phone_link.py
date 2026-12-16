@@ -300,9 +300,37 @@ class Pairing(PhoneBase):
         d = sl.load_phones()["data"]
         self.assertEqual((d["on"], d["pairing"]), (False, None))
 
+    def test_a_used_pairing_stays_long_enough_for_its_phone_to_finish(self):
+        pa, h = self.on_and_listening()
+        sl.change_phones(lambda d: d["pairing"].update(used=True, expires=int(time.time()) - 10))
+        h.refresh()
+        self.assertTrue(sl.load_phones()["data"]["pairing"])         # within 35 seconds of running out: kept
+        sl.change_phones(lambda d: d["pairing"].update(expires=int(time.time()) - 40))
+        h.refresh()
+        self.assertIsNone(sl.load_phones()["data"]["pairing"])
+
+    def test_a_pairing_turns_phone_link_off_only_if_it_turned_it_on(self):
+        pa = self.open_pairing()
+        self.assertTrue(sl.load_phones()["data"]["pairing"]["turned_on"])
+        second = self.open_pairing()                                 # already on: this one didn't turn it on
+        self.assertFalse(sl.load_phones()["data"]["pairing"]["turned_on"])
+        sl.phone_close_pairing(second["id"])
+        self.assertTrue(sl.load_phones()["data"]["on"])
+
+    def test_networks_are_looked_at_again_every_minute(self):
+        h = sl.PhoneHost(None, "test")
+        h.load_state()
+        marker = ["marker"]
+        with mock.patch.object(sl, "phone_networks", return_value=marker):
+            h.load_state()
+            self.assertNotEqual(h.nets, marker)                      # within the minute: unchanged
+            h.nets_at -= 61
+            h.load_state()
+            self.assertEqual(h.nets, marker)
+
     def test_a_pairing_that_runs_out_after_a_phone_keeps_phone_link_on(self):
         h, ident, key = self.paired()
-        sl.change_phones(lambda d: d["pairing"].update(expires=int(time.time()) - 1))
+        sl.change_phones(lambda d: d["pairing"].update(expires=int(time.time()) - 40))   # used, and past its 35 s
         self.assertTrue(self.until(lambda: sl.load_phones()["data"]["pairing"] is None))
         self.assertTrue(sl.load_phones()["data"]["on"])
         self.assertTrue(h.listening)
@@ -434,15 +462,21 @@ class DashboardPairing(PhoneBase):
         threading.Thread(target=drain, daemon=True).start()
         self.addCleanup(done.set)
 
+        at = [0]
+
         def read_until(rx, seconds=20):
+            """The next match after the last one: the terminal is read in order."""
             end = time.time() + seconds
             while time.time() < end:
-                m = re.search(rx, seen[0])
+                m = re.compile(rx).search(seen[0], at[0])
                 if m:
+                    at[0] = m.end()
                     return m
                 time.sleep(0.05)
             self.fail("not shown in the terminal: %r (saw %r)" % (rx, seen[0][-400:]))
         key = read_until(rb"\?t=([\w-]+)").group(1).decode()
+        first = read_until(rb"Type (\w+) and press Enter")          # the dashboard's own question (reordering)
+        os.write(fd, first.group(1) + b"\n")
         base = "http://127.0.0.1:%d" % dash
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -456,10 +490,13 @@ class DashboardPairing(PhoneBase):
             return json.loads(opener.open(urllib.request.Request(base + route, data=body, method="POST", headers={
                 "x-studio-token": key, "origin": base, "content-type": "application/json"}), timeout=10).read())
         self.assertNotIn("qr", get()["pairing"])
-        session = post("/api/phone/pair")["session"]
+        asked = post("/api/phone/pair")
+        session, tag = asked["session"], asked["tag"]
         self.assertTrue(session)
-        self.assertIsNone(post("/api/phone/pair")["session"])      # a second asker gets no key to the code
-        word = read_until(rb"Type (\w+) and press Enter").group(1)
+        self.assertRegex(tag, r"^[a-z]+ [a-z]+$")
+        m = read_until(rb'showing "([a-z]+ [a-z]+)" asks to pair a phone[^\n]*\n?[^\n]*?Type (\w+) and press Enter')
+        self.assertEqual(m.group(1).decode(), tag)                 # the terminal names the page that asked
+        word = m.group(2)
         self.assertNotEqual(get(session)["pairing"]["state"], "ready")   # nothing to scan before the yes
         os.write(fd, word + b"\n")
         self.assertTrue(self.until(lambda: get()["pairing"]["state"] == "ready", 15), get())
@@ -495,6 +532,113 @@ class DashboardPairing(PhoneBase):
         os.kill(t["pid"], signal.SIGINT)
         self.assertTrue(self.until(lambda: sl.load_phones()["data"]["pairing"] is None, 10))
         self.assertFalse(sl.load_phones()["data"]["on"])            # no phone was paired: off again
+
+
+@NEEDS_PSK
+class DashboardPairingFlow(PhoneBase):
+    """The dashboard's "Pair a phone" flow without a terminal: the person's answer is stood in for."""
+    def dash(self):
+        d = sl.DashPhone(None)
+        self.addCleanup(d.stop)
+        return d
+
+    def test_the_question_names_the_page_and_a_second_request_cancels_both(self):
+        asked, answer = [], threading.Event()
+
+        def confirms(what, **k):
+            asked.append(what)
+            answer.wait(10)
+            return True, None
+        d = self.dash()
+        with mock.patch.object(sl, "person_confirms", confirms):
+            first = d.ask()
+            self.assertTrue(self.until(lambda: asked))
+            self.assertIn('showing "%s"' % first["tag"], asked[0])
+            second = d.ask()                                        # another page, or an agent with the key
+            self.assertEqual(second["pairing"]["state"], "canceled")
+            self.assertIsNone(second["session"])
+            self.assertIn("two requests at once", second["pairing"]["why"])
+            answer.set()                                            # the yes comes for the canceled one
+            time.sleep(0.5)
+        self.assertEqual(d.view(first["session"])["pairing"]["state"], "canceled")
+        self.assertNotIn("qr", d.view(first["session"])["pairing"])
+        st = sl.load_phones()["data"]
+        self.assertEqual((st["on"], st["pairing"]), (False, None))  # nothing was opened
+
+    def test_a_second_request_while_ready_closes_the_open_pairing(self):
+        d = self.dash()
+        with mock.patch.object(sl, "person_confirms", return_value=(True, None)):
+            first = d.ask()
+            self.assertTrue(self.until(lambda: d.view(first["session"])["pairing"].get("qr")))
+            self.assertTrue(sl.load_phones()["data"]["pairing"])
+            d.ask()
+        self.assertTrue(self.until(lambda: sl.load_phones()["data"]["pairing"] is None))
+        self.assertFalse(sl.load_phones()["data"]["on"])
+        self.assertNotIn("qr", d.view(first["session"])["pairing"])
+
+    def test_trouble_in_the_flow_is_shown_and_a_new_click_works(self):
+        d = self.dash()
+        with mock.patch.object(sl, "person_confirms", side_effect=RuntimeError("boom")):
+            d.ask()
+            self.assertTrue(self.until(lambda: d.view()["pairing"]["state"] == "refused"))
+        self.assertIn("boom", d.view()["pairing"]["why"])
+        with mock.patch.object(sl, "person_confirms", return_value=(False, "the word didn't match")):
+            again = d.ask()
+            self.assertTrue(again["session"])
+            self.assertTrue(self.until(lambda: d.view()["pairing"].get("why") == "the word didn't match"))
+
+
+def slow_phone(port, identity, key, delay):
+    """A phone far away: its first message goes at once, every later one after `delay` seconds (a slow round trip).
+    True when it got in and a ping came back."""
+    import ssl
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    ctx.set_ciphers("ECDHE-PSK-CHACHA20-POLY1305")
+    ctx.set_psk_client_callback(lambda hint: (identity, key))
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ctx.wrap_bio(inc, out, server_side=False)
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    except OSError:
+        return False
+    first = [True]
+
+    def flush():
+        data = out.read()
+        if data:
+            if not first[0]:
+                time.sleep(delay)
+            first[0] = False
+            sock.sendall(data)
+
+    def pump():
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise OSError("closed")
+        inc.write(chunk)
+    try:
+        while True:
+            try:
+                obj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                flush()
+                pump()
+        flush()
+        obj.write(b'{"op":"ping","id":1}\n')
+        flush()
+        got = b""
+        while b"\n" not in got:
+            try:
+                got += obj.read(65536)
+            except ssl.SSLWantReadError:
+                pump()
+        return b'"ok":true' in got
+    except (OSError, ssl.SSLError):
+        return False
+    finally:
+        sock.close()
 
 
 def b64(raw):
@@ -763,6 +907,55 @@ class Limits(PhoneBase):
         self.assertTrue(c.ask("ping")["ok"])
         self.assertLess(time.time() - t0, 2)
         c.close()
+
+    def test_making_room_and_silence_are_never_counted_as_failures(self):
+        h, ident, key = self.paired()
+        with mock.patch.object(sl, "PHONE_HANDSHAKE_SECONDS", 1):
+            raw = [socket.create_connection(("127.0.0.1", self.port), timeout=5)
+                   for _ in range(sl.PHONE_MAX_HALF_OPEN_PER_IP * 3)]   # most are closed to make room, the rest time out
+            self.addCleanup(lambda: [s.close() for s in raw])
+            time.sleep(2.5)
+        self.assertEqual(h.fails, {})
+        self.assertNotIn("127.0.0.1", h.banned)
+        c = Conn(self.port, ident, key)
+        self.assertTrue(c.ask("ping")["ok"])
+        c.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sources across 127.0.0.0/8: Linux")
+    def test_a_rotating_address_flood_cannot_keep_a_slow_phone_out(self):
+        h, ident, key = self.paired()
+        stop, held = threading.Event(), []
+
+        def flood():
+            i = 0
+            while not stop.is_set():
+                i += 1
+                s = socket.socket()
+                try:
+                    s.bind(("127.%d.%d.%d" % (1 + i // 65000 % 200, i // 250 % 250 + 1, i % 250 + 1), 0))
+                    s.settimeout(0.5)
+                    s.connect(("127.0.0.1", self.port))
+                except OSError:
+                    s.close()
+                    continue
+                held.append(s)
+                while len(held) > 400:
+                    held.pop(0).close()
+        threads = [threading.Thread(target=flood, daemon=True) for _ in range(3)]
+        for t in threads:
+            t.start()
+        self.addCleanup(lambda: [s.close() for s in list(held)])
+        self.addCleanup(stop.set)
+        time.sleep(1)
+        got = [slow_phone(self.port, ident, key, delay=0.15) for _ in range(3)]
+        stop.set()
+        self.assertTrue(all(got), got)                              # every try got in, flood or not
+
+    def test_ipv6_counts_per_64(self):
+        self.assertEqual(sl.phone_addr_key("fd00:1:2:3:aaaa::1"), "fd00:1:2:3::/64")
+        self.assertEqual(sl.phone_addr_key("fd00:1:2:3:bbbb::9"), "fd00:1:2:3::/64")
+        self.assertEqual(sl.phone_addr_key("::ffff:192.168.1.5"), "192.168.1.5")
+        self.assertEqual(sl.phone_addr_key("192.168.1.5"), "192.168.1.5")
 
     def test_finished_connections_are_capped(self):
         h, ident, key = self.paired()

@@ -163,8 +163,13 @@ used or runs out. The remaining limit is the usual one: a program running as the
 key and races the person to the code could pair first; the person then sees a phone they don't know paired "just
 now", their own phone is told the code was used, and one click forgets it.
 
-A pairing that runs out with no phone paired turns Phone link off again, and so does stopping the `phone pair`
-command or the dashboard that opened it.
+A pairing that turned Phone link on, and ends with no phone paired, turns it off again: when it runs out, or when
+the `phone pair` command or the dashboard that opened it stops. A used code is kept 35 seconds past its end, so a
+phone still inside its 30 seconds can finish.
+
+On the dashboard, the page that clicks "Pair a phone" shows two words (for example "blue owl"), and the question at the
+terminal names the page with the same two words. A second request to pair while one is open cancels both, closes
+any code already shown, and the page says to start again.
 
 ## Messages
 
@@ -208,14 +213,18 @@ forgot this phone and offer to pair again.
 
 ## Limits
 
-- Connections still in their handshake: 32 at once, 8 per address. When full, the oldest one from the busiest
-  address is closed to make room, so someone holding connections open can't lock a phone out.
+- Connections still in their handshake: 32 at once, 8 per address (an IPv6 address counts as its whole /64). When
+  full, one is closed to make room: first one that hasn't named an identity yet, then one that named an identity
+  nobody has, and a handshake that named a paired phone or the open pairing only if every one did; among equals the
+  busiest address, then the oldest. So someone holding connections open, even from many addresses, can't lock a
+  phone out once its first message has arrived.
 - 3 seconds to finish the TLS handshake.
 - Finished connections: 8 at once, 4 per address; over that, a new one is closed. A connection idle for 120 seconds is
   closed (a `watch` counts as activity).
 - 16 KB per request line; over that, `too_large` and the connection ends.
 - 20 requests at once, then 1 per second (a token bucket); over that, `slow_down`.
-- An address with 10 failed handshakes in a minute is refused for a minute. An address that several paired phones
+- An address with 10 failed handshakes in a minute is refused for a minute. Only a handshake that named an identity
+  and failed counts: a connection closed to make room, or one that timed out without saying who it was, never does. An address that several paired phones
   have connected from (a VPN or router that forwards for them) is never refused as a whole: there the limit counts
   per identity.
 - 16 paired phones.

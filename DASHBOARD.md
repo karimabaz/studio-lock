@@ -9,26 +9,44 @@ python studio_lock.py dashboard --open
 It opens `http://127.0.0.1:8765/` in your browser and updates every few seconds. Use `--port` for another port. Leave
 the terminal open while you want the page; Ctrl+C stops it.
 
-What you see:
+What you see, in four views (pick which show, their order, compact or roomy, and light, dark or the system's
+colors under **Customize**; kept on this computer only, in `dashboard-settings.json` in Studio Lock's home. Changing
+them needs a dashboard you started in your own terminal, and Now with Running and Waiting always shows):
 
-- **The bench:** two bars, cores and memory. Each color is one agent's booked share, the striped end is the part kept
-  free for you, and the thin yellow line is what's actually in use right now. The pill says who has the graphics card.
-- **Running:** each job as a tag: who, what kind of work, its share, and how much of its own estimate it has used. A
-  job far past its estimate turns red.
-- **Waiting:** who is in line and for how long.
-- **Devices and tools:** free, signed out (and by whom), or down (and why).
-- **Last 7 days:** hours used per agent, time spent waiting, jobs that ran long, failed or got stuck.
+- **Now:** the bench (two bars, cores and memory: each color is one agent's booked share, the striped end is the part
+  kept free for you, the thin yellow line is what's actually in use), what runs, who waits, devices and tools, and
+  the last 7 days.
+- **Queue:** the line in the order it starts, with why each job waits, in plain words, and for how long.
+- **Why:** what holds things back right now, and Studio Lock's recent decisions (who waited, started, finished,
+  was paused or moved), newest first.
+- **Cleanup:** programs agents left running and, when you ask, space you could get back (build folders, caches,
+  unused models). Pick items to see their own commands to run yourself. The page stops and deletes nothing.
 - **Your switch:** "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new starts; running jobs finish)
   work from the page. Going back to "Share it" is typed in your own terminal (`studio_lock mode normal`), so no page or
   agent can give agents more room. The page tells you the command.
+- **Break the glass:** the big red button shows the command to type in your own terminal
+  (`python studio_lock.py break-glass`), with a copy button, and `restore` for later. The page never does it itself:
+  a page can't prove a person pressed a button.
+- **Reordering the line:** drag a waiting job by its handle, or use its up and down arrows (or the arrow keys on its
+  handle). This works only in a dashboard you started in your own terminal: at start it asks you to type a word
+  there, the same check as `studio_lock priority`. In Auto a move is a nudge (Studio Lock puts the job ahead and
+  learns from it, like `priority nudge`); in My order your order is the line. High and Urgent jobs, and jobs that
+  waited over 30 minutes, still go first. It changes the order only, saved in your signed priorities file.
 - **Phone link:** off, or on with how many phones are paired. "Pair a phone" asks you to type a word in the terminal
-  where you started the dashboard; only then does the page show the code to scan with B7 Launcher (once, for 10
-  minutes). A dashboard started by an agent can't pair a phone.
+  where you started the dashboard; the question there names the page with the same two words the page shows (for
+  example "blue owl"), so you can tell which page asked. Only then does the page show the code to scan with B7
+  Launcher (once, for 10 minutes), and only to that page. When a phone pairs, the page and the terminal say "Paired:
+  NAME, just now", with "Not my phone? Forget it" to undo it. Two requests to pair at once cancel both; start again.
+  A dashboard started by an agent can't pair a phone.
 
 **Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
 name, and every address needs the page's key: a fresh secret per start, in the address the dashboard prints
 (`http://127.0.0.1:8765/?t=KEY`), sent by the page as the `x-studio-token` header on every request, plus an origin
-check on the switch. So other websites you visit can neither read it nor flip it. It shows app names, job names and numbers, nothing else. Don't forward the port to
+check on the switch. So other websites you visit can neither read it nor flip it. The same-user limit: agents run
+as you, so a program set on getting around Studio Lock (one that reads `person.key`, reads the page's key from your
+browser, or types into a terminal it drives itself) could still reorder the line or change your settings. These
+checks keep honest agents honest and make every change visible in the Why view and `audit.jsonl`; they are not a wall
+against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
 No open ports and nothing sent anywhere without your permission. Turn on Phone link to see Studio Lock in B7 Launcher:
@@ -46,7 +64,8 @@ Everything on the page comes from one JSON document, available three ways:
 - `python studio_lock.py status --json` (the same document)
 
 **For other programs, use `report`.** It is the supported way to read Studio Lock (a several-computer view, a
-script). A phone reads the same report over Phone link (PHONE-LINK.md), with no companion program. Don't read the files in Studio Lock's home folder: they are private and can change.
+script). A phone reads the same report over Phone link (PHONE-LINK.md), with no companion program. Don't read the
+files in Studio Lock's home folder: they are private and can change.
 
 - `schema` is the report's shape, now `1`. Adding a field keeps the number; removing or renaming one raises it. Readers
   ignore fields they don't know.
@@ -58,8 +77,8 @@ script). A phone reads the same report over Phone link (PHONE-LINK.md), with no 
 
 The example below is the 3.0.0 shape; version 4 adds fields (schema, machine id and name, graphics, disk, guard,
 lockdown, observe, phone, presence, priorities, service, settings, tickets). `phone` is `{"on": false, "phones": 0}`:
-whether Phone link is on and how many phones are paired, never their names or keys. The full version 4 reference comes with the
-version 4 release.
+whether Phone link is on and how many phones are paired, never their names or keys. The full version 4 reference comes
+with the version 4 release.
 
 ```json
 {
@@ -95,7 +114,7 @@ version 4 release.
 | `live` | What the computer is actually doing right now. `null` when it can't be measured here. |
 | `mode.mode` | `normal`, `using` (only light jobs start) or `paused` (nothing new starts). |
 | `running[]` | One entry per running job. `late_minutes` is how far past its own estimate it is. |
-| `waiting[]` | One entry per job in line, oldest first. `minutes` is how long it has waited. |
+| `waiting[]` | One entry per job in line, in the order it starts. `minutes` is how long it has waited; `why` is why it waits, in plain words (`null` until Studio Lock 4 records one). |
 | `resources[]` | Devices and tools that only one job can use at a time. `held_by` is `null` when free. |
 | `week.owners` | Per agent, last 7 days: jobs, hours used, minutes waited, jobs that ran long, failed or got stuck. |
 

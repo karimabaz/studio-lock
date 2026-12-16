@@ -69,7 +69,8 @@ The full protocol is in [PHONE-LINK.md](PHONE-LINK.md). In short:
   page, with one click (or `studio_lock phone forget`) to undo it, and a phone that scans an already used code is told
   so. A program running as you that reads the dashboard's key could race you to the code; you would then see an
   unknown phone paired "just now" and your own phone would be told the code was used. A pairing that runs out with no
-  phone paired turns Phone link off again.
+  phone paired turns Phone link off again (only if that pairing turned it on). The page that asks shows two words
+  that the terminal's question repeats, and two requests at once cancel both.
 - **Keys.** Every phone secret is derived from person.key, so a phone's key has exactly person.key's protection and
   phones.json holds no secret. Replacing person.key unpairs every phone.
 - **What a phone can do:** read the report (redacted), ask for less ("I'm using it", "Pause new jobs") and move a
@@ -80,8 +81,8 @@ The full protocol is in [PHONE-LINK.md](PHONE-LINK.md). In short:
   connection within 2 seconds; `studio_lock phone off` closes the port.
 - **Failures look alike:** an unknown identity fails exactly like a wrong key, so the handshake reveals nothing about
   which phones are paired.
-- **Limits:** 32 connections in their handshake (8 per address; when full, the oldest of the busiest address is
-  closed), a 3-second handshake, 8 finished connections (4 per address), 120 idle seconds, 16 KB per request, 1
+- **Limits:** 32 connections in their handshake (8 per address, an IPv6 /64 counting as one; when full, a
+  connection that hasn't named a paired phone or the open pairing is closed first), a 3-second handshake, 8 finished connections (4 per address), 120 idle seconds, 16 KB per request, 1
   request a second after a burst of 20, and an address with 10 failed handshakes in a minute refused for a minute
   (counted per identity on an address several paired phones share). Discovery answers only a probe that proves a
   paired phone's key, once per nonce, at most 50 answers in 10 seconds, and never announces the computer.
