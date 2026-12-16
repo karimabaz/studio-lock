@@ -4169,7 +4169,7 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
 # does: how long it has waited, whether an agent is blocked on it, short jobs first, tests first (bad news early),
 # fair share per owner over the week, "ready by" times, and what the person's nudges taught. The person's own values
 # (Low, Normal, High, Urgent) for a job, an owner, a type of job, hours of the day, or jobs close to their ready-by
-# time add to the score. "My order" uses only the person's values and nudges, then first come. Fair turns still come
+# time add to the score. "My order" uses only the person's values and the moves of their nudges (not what nudges taught), then first come. Fair turns still come
 # first (a job that has waited 30 minutes keeps its place, whatever the priorities), overnight jobs come last, and
 # nothing here ever stops or pauses a running job.
 #
@@ -4467,7 +4467,8 @@ def score_parts(q, pr, k, hours, theta, auto=True):
 
 
 def explain(parts):
-    return ", ".join("%s (%+.1f)" % (w, p) for w, p in parts if abs(p) >= 0.05) or "nothing stands out"
+    return ", ".join(w if w.startswith("a fair turn") else "%s (%+.1f)" % (w, p) for w, p in parts
+                     if abs(p) >= 0.05 or w.startswith("a fair turn")) or "nothing stands out"
 
 
 def ranked(queue, pr, k=None, hours=None):
@@ -4492,7 +4493,11 @@ def ranked(queue, pr, k=None, hours=None):
         night = r[0].get("lane") == "overnight"
         elder = not night and waited >= FAIR_AFTER_MINUTES
         return (elder, waited if elder else 0.0, not night, r[1], waited)
-    return sorted(rows, key=key, reverse=True)
+    out = sorted(rows, key=key, reverse=True)
+    for r in out:
+        if key(r)[0]:                                   # first in line because of the wait, whatever the score
+            r[2].append(("a fair turn: it has waited over %d min, so it keeps its place" % FAIR_AFTER_MINUTES, 0.0))
+    return out
 
 
 def active(q):
@@ -4529,9 +4534,9 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
 
 # ================================================================ Studio Lock 4: the overnight lane
 # Jobs marked --overnight start only while the person is away (no keyboard or mouse for 5 minutes, where the system
-# says) or, where it can't say, while the computer is idle (no daytime job running, processor under 25%). Starts are
-# at least 10 minutes apart, so the lane never starts several at once, and it stops starting new ones as soon as the
-# person is back. A job that started keeps running.
+# says) or, where it can't say, while the computer is idle (no daytime job running, processor under 25%). An overnight
+# job starts only when no overnight job that is still running started in the last 10 minutes, so the lane never starts
+# several at once, and it stops starting new ones as soon as the person is back. A job that started keeps running.
 
 OVERNIGHT_STAGGER_MINUTES = 10
 IDLE_CPU_PERCENT = 25
@@ -5375,8 +5380,8 @@ computer stays usable. It never stops or pauses a job, and every line it prints 
   python studio_lock.py start -- <command>
       Always returns at once (exit 0) with a ticket; the job runs when its turn comes.
   python studio_lock.py ticket status <ticket> --wait 40
-      Waits up to 40 seconds. Exit 75: not finished yet, ask again. Otherwise the exit code is the job's own, and
-      the last lines of its output are shown.
+      Waits up to 40 seconds. Exit 75: not finished yet, ask again. Otherwise the exit code is the job's own (1 if
+      it was canceled or lost, 2 for an unknown ticket), and the last lines of its output are shown.
   python studio_lock.py ticket log <ticket>      the job's output    |    ticket cancel <ticket>   take it out of line
   python studio_lock.py status                   what is running and waiting, and why
 

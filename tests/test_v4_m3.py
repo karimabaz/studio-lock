@@ -368,6 +368,7 @@ class TurnOrder(Base):
         night = {"owner": "n", "job": "c", "since": ago(90), "seen": sl.iso(), "lane": "overnight", "mem_gb": 1}
         rows = sl.ranked([vip, night, old], sl.load_priorities())
         self.assertEqual([r[0]["owner"] for r in rows], ["patient", "vip", "n"])
+        self.assertIn("a fair turn", sl.explain(rows[0][2]))
 
 
     def test_one_arbiter_so_two_waiters_never_hold_each_other_up(self):
