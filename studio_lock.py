@@ -764,8 +764,8 @@ class BoardError(Exception):
 class BoardLock:
     """A short lock on the board. It appears with its holder's pid and a token already in it, it is broken only when
     its holder's process is gone (or after 10 minutes), and a holder only ever removes a lock holding its own token."""
-    def __init__(self):
-        self.path = board_path() + ".lock"
+    def __init__(self, lock=None, wait=30):
+        self.path, self.wait = lock or board_path() + ".lock", wait     # other files use the same kind of lock
         self.token = "%d %s" % (os.getpid(), uuid.uuid4().hex)
 
     @staticmethod
@@ -799,7 +799,7 @@ class BoardLock:
             os.makedirs(home_dir(), exist_ok=True)
         except OSError as e:
             raise BoardError("the Studio Lock folder can't be made: %s" % e)
-        deadline = time.time() + 30
+        deadline = time.time() + self.wait
         while True:
             tmp = self.path + ".new.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
             try:
@@ -825,7 +825,7 @@ class BoardLock:
             except OSError:
                 pass
             if time.time() > deadline:
-                raise BoardError("the board stayed locked for 30 seconds")
+                raise BoardError("the board stayed locked for %d seconds" % self.wait)
             time.sleep(0.05)
 
     def __exit__(self, *exc):
@@ -1607,7 +1607,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
         hold.update(cores, queued=queued_at(entry))     # its [name] stays the same once it runs
         hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in",
-                                                             "pausable")})
+                                                             "pausable", "runner_pid", "runner_start")})
         if cmd_key:
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
@@ -1657,7 +1657,9 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
                   **extra)
         LAST_BUSY["why"] = got
-        if time.time() >= deadline and quiet_busy:
+        if time.time() >= deadline and (quiet_busy or os.environ.pop("STUDIO_LOCK_TICKET_NEXT", "")):
+            if not quiet_busy:                          # WSL: a ticket is made on the WSL side next
+                say("BUSY, %s." % got, state="busy", why=got, exit_code=BUSY)
             return None
         if time.time() >= deadline:
             say("BUSY, %s. Do other work and try again later%s." % (
@@ -2732,7 +2734,7 @@ def job_env(token=None):
     milestones add their defaults here (never over a value the caller set)."""
     env = dict(os.environ)
     for k in ("STUDIO_LOCK_RUNNER_FORK", "STUDIO_LOCK_WAIT_UNTIL", "STUDIO_LOCK_MEASURED", "STUDIO_LOCK_WSL_BUSY",
-              "STUDIO_LOCK_FROM_WSL"):
+              "STUDIO_LOCK_FROM_WSL", "STUDIO_LOCK_TICKET_NEXT"):
         env.pop(k, None)                                # Studio Lock's own hand-offs stay with Studio Lock
     if token:
         env["STUDIO_LOCK_JOB"] = token                  # macOS: its processes inherit it, so leftovers are found
@@ -2768,7 +2770,10 @@ def release_awake(h):
             import ctypes
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
         elif h is not None:
-            h.terminate()
+            try:
+                os.killpg(h.pid, 15)                    # its own session: the helper and its shell loop
+            except (OSError, AttributeError):
+                h.terminate()
             h.wait(5)
     except (OSError, AttributeError, ValueError, subprocess.TimeoutExpired):
         pass
@@ -3429,7 +3434,7 @@ def wsl_forward(argv, plan=None):
     try:
         if cmd == "run" and "--" in argv and "--ticket" in argv[:argv.index("--")]:
             end = argv.index("--")
-            code = _wsl_run(py, script, [x for x in argv[:end] if x != "--ticket"] + argv[end:], i)
+            code = _wsl_run(py, script, [x for x in argv[:end] if x != "--ticket"] + argv[end:], i, ticket=True)
             if code == BUSY:                            # carry on here: a ticket whose runner asks the Windows side
                 os.environ["STUDIO_LOCK_WSL_BUSY"] = "1"
                 return None
@@ -3477,7 +3482,7 @@ def _wsl_claim(py, script, argv):
     return None if code in WSL_NOT_FOUND else code
 
 
-def _wsl_run(py, script, argv, i):
+def _wsl_run(py, script, argv, i, ticket=False):
     """`run`: booked on the Windows board (held by the stand-in), run and measured here, released there."""
     end = argv.index("--")
     head, command = argv[:end], argv[end + 1:]
@@ -3499,7 +3504,8 @@ def _wsl_run(py, script, argv, i):
     try:
         ask = wsl_args(with_option(head[:i] + ["claim"] + head[i + 1:], "--pid", str(pid)))
         p = subprocess.Popen(py + [script] + ask, stdout=subprocess.PIPE,
-                             env=wsl_env(STUDIO_LOCK_VIA="run", STUDIO_LOCK_FROM_WSL="1"))
+                             env=wsl_env(STUDIO_LOCK_VIA="run", STUDIO_LOCK_FROM_WSL="1",
+                                         **({"STUDIO_LOCK_TICKET_NEXT": "1"} if ticket else {})))
         hold = None
         for raw in p.stdout:
             line = raw.decode("utf-8", "replace")
@@ -4068,7 +4074,7 @@ def run_command(cfg, a, command):
         cmd_key = zero_flags(a, command)
         v4 = v4_owner(a.owner)
         ticket = getattr(a, "ticket", False)
-        if ticket and live_ticket(a.owner, command):
+        if live_ticket(a.owner, command):               # its ticket waits or runs: never a second copy
             return BUSY
         if ticket and os.environ.pop("STUDIO_LOCK_WSL_BUSY", ""):   # WSL: the Windows side already said busy
             start_ticket(cfg, a, command, cmd_key, busy_why="the computer is busy (see above)")
@@ -4200,15 +4206,21 @@ def _canon(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def person_path(name):
+    """The person's files sit beside the board, so pointing STUDIO_LOCK_HOME somewhere new doesn't give an agent a
+    settings file of its own for the same board."""
+    return os.path.join(os.path.dirname(os.path.abspath(board_path())), name)
+
+
 def person_key(create=False):
-    p = path("person.key")
+    p = person_path("person.key")
     try:
         with open(p, "rb") as f:
             return f.read().strip() or None
     except OSError:
         if not create:
             return None
-    os.makedirs(home_dir(), exist_ok=True)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
     try:
         fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as f:
@@ -4222,7 +4234,7 @@ def load_priorities():
     """{"data": the person's settings, "ignored": why the file was ignored, or None}."""
     import hmac
     try:
-        with open(path("priorities.json"), encoding="utf-8") as f:
+        with open(person_path("priorities.json"), encoding="utf-8") as f:
             raw = json.load(f)
     except FileNotFoundError:
         return {"data": {}, "ignored": None}
@@ -4240,7 +4252,7 @@ def load_priorities():
 def save_priorities(data):
     import hmac
     key = person_key(create=True)
-    write_json(path("priorities.json"), {"data": data, "sig": hmac.new(key, _canon(data), "sha256").hexdigest()})
+    write_json(person_path("priorities.json"), {"data": data, "sig": hmac.new(key, _canon(data), "sha256").hexdigest()})
 
 
 def agent_here():
@@ -4724,6 +4736,16 @@ def live_ticket(owner, command):
 
 def start_ticket(cfg, a, command, cmd_key, busy_why=None):
     """Make a ticket for this job, start its runner, say so. Returns the ticket."""
+    if a.minutes is not None and float(a.minutes) > MAX_HOLD_MINUTES:
+        sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
+    try:
+        with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
+            return _start_ticket(cfg, a, command, cmd_key, busy_why)
+    except BoardError:
+        return _start_ticket(cfg, a, command, cmd_key, busy_why)
+
+
+def _start_ticket(cfg, a, command, cmd_key, busy_why):
     cwd = os.getcwd()
     t = live_ticket(a.owner, command)
     if t:
@@ -4873,9 +4895,9 @@ def run_ticket(tid, command):
         save_ticket(t)
         with BoardLock():
             b = load_board()
-            for x in b["holds"]:
+            for x in b["holds"]:                        # "pid" is what v3 and the kit check: the job, not the runner
                 if x.get("id") == h["id"]:
-                    x.update(job_pid=pid, job_pid_start=t["job_pid_start"])
+                    x.update(job_pid=pid, job_pid_start=t["job_pid_start"], pid=pid, pid_start=t["job_pid_start"])
             save_board(b)
     info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job}, None, None, "stopped", time.time()
     out = open(ticket_file(tid, "log"), "ab")
@@ -5541,6 +5563,8 @@ def main(argv=None):
         if a.action == "nudge" and not (a.first and a.before):
             ap.error("priority nudge FIRST --before SECOND (the names in [brackets] in `studio_lock status`)")
         return priority_command(a)
+    if a.config:                                        # the runner, keep-awake and the service read it too
+        os.environ["STUDIO_LOCK_CONFIG"] = a.config
     cp = config_path(a.config)
     if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True):
         merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
@@ -5575,8 +5599,8 @@ def main(argv=None):
         if a.cmd == "start":
             if not command:
                 sys.exit("studio_lock: put the command to run after --, for example: studio_lock start -- npm test")
-            start_ticket(cfg, a, command, zero_flags(a, command))
-            return 0
+            t = start_ticket(cfg, a, command, zero_flags(a, command))
+            return 1 if t.get("state") == "lost" else 0
         if a.cmd == "ticket":
             return ticket_command(a, cfg)
         if a.cmd == "sweep":

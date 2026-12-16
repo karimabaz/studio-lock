@@ -297,6 +297,40 @@ class Tickets(Base):
         self.assertNotIn("start the job again", out)
 
 
+    def test_small_ticket_rules(self):
+        self.in_home()
+        cmd = self.py("print(1)")
+        runner = subprocess.Popen(self.py("import time; time.sleep(60)"))
+        self.addCleanup(runner.wait)
+        self.addCleanup(runner.kill)
+        sl.save_ticket({"id": "t0000abd0", "state": "waiting", "owner": "a", "job": "x", "runner_pid": runner.pid,
+                        "runner_start": sl.pid_start(runner.pid), "host": socket.gethostname(), "created": sl.iso(),
+                        "command_hash": sl.command_hash(cmd, self.cwd)})
+        code, out = self.cli("run", "--owner", "a", "--", *cmd)
+        self.assertEqual(code, 75, out)                  # its ticket waits: a plain run never makes a second copy
+        self.assertIn("already waiting as ticket t0000abd0", out)
+        code, out = self.cli("start", "--owner", "a", "--minutes", "999", "--", *self.py("print(2)"))
+        self.assertNotEqual(code, 0)
+        self.assertIn("at most 240 minutes", out)
+        other = os.path.join(self.home, "elsewhere")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_BOARD": os.path.join(other, "board.json")}), \
+                mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"mode": "my-order"})
+        self.assertTrue(os.path.exists(os.path.join(other, "priorities.json")))   # beside the board it rules
+
+    def test_a_ticket_booking_carries_its_jobs_pid(self):
+        code, out = self.cli("start", "--owner", "a", "--", *self.py("import time; time.sleep(4)"))
+        tid = self.ticket_id(out)
+        for _ in range(100):
+            t = self.ticket(tid)
+            if t.get("job_pid") and (self.read_board()["holds"] or [{}])[0].get("job_pid"):
+                break
+            time.sleep(0.1)
+        h = self.read_board()["holds"][0]
+        self.assertEqual(h["pid"], t["job_pid"])          # what v3 and the kit check
+        self.assertEqual(h["runner_pid"], t["runner_pid"])
+
+
 class TurnOrder(Base):
     def test_the_queue_decides_not_whoever_asks_first(self):
         self.in_home()
