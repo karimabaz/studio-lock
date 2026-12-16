@@ -379,5 +379,47 @@ class Presence(Base):
         self.assertNotIn("paused", self.read_board()["holds"][0])
 
 
+class Observe(Base):
+    def test_cleanup_only_writes_down_what_it_would_stop(self):
+        self.in_home()
+        child = subprocess.Popen(self.py("import time; time.sleep(60)"))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        time.sleep(0.3)
+        t = sl.proc_table()
+        item = {"pid": child.pid, "start": sl.pid_start(child.pid), "sig": sl._sig(t[child.pid][3]),
+                "program": "python", "owner": "a", "job": "tests", "noted": ago(40), "idle_since": ago(40),
+                "checked": ago(1), "kids": [child.pid], "cpu": sl.tree_cpu(t, {child.pid}),
+                "host": socket.gethostname()}
+        sl.write_json(os.path.join(self.home, "leftovers.json"), {"items": [item]})
+        cfg = {"observe": True}
+        sl.check_leftovers(cfg, force=True)
+        self.assertTrue(sl.pid_alive(child.pid))                      # observe-only: never stopped
+        with open(os.path.join(self.home, "audit.jsonl")) as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual([(r["action"], r["done"]) for r in rows], [("cleanup", False)])
+        self.assertNotIn("sleep(60)", json.dumps(rows))               # never a command line
+        code, out = self.cli("status", env={"STUDIO_LOCK_CONFIG": os.path.join(self.home, "obs.json")})
+        sl.write_json(os.path.join(self.home, "obs.json"), {"auto_detect": False, "observe": True})
+        code, out = self.cli("status", env={"STUDIO_LOCK_CONFIG": os.path.join(self.home, "obs.json")})
+        self.assertIn("observe-only", out)
+
+    def test_every_setting_change_is_written_down(self):
+        self.in_home()
+        sl.set_mode("using", by="test")
+        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+            sl.setting_command("observe", "on")
+        with open(os.path.join(self.home, "audit.jsonl")) as f:
+            text = f.read()
+        self.assertIn("mode becomes using", text)
+        self.assertIn("observe becomes on", text)
+        self.assertEqual(sl.setting("observe"), "on")
+        with mock.patch.object(sl, "AUDIT_ROTATE_BYTES", 10):
+            sl.audit("test", "rotate token=abcdefgh123")
+        self.assertTrue(os.path.exists(os.path.join(self.home, "audit.jsonl.1")))   # rotated by size
+        with open(os.path.join(self.home, "audit.jsonl")) as f:
+            self.assertIn("token=***", f.read())                           # redacted
+
+
 if __name__ == "__main__":
     unittest.main()

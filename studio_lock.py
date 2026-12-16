@@ -1003,6 +1003,7 @@ def set_mode(mode, hours=None, by="command line"):
             json.dump(o, f)
         replace_retry(tmp, p)
     log_event("mode", mode=mode, until=o["until"], by=by)
+    audit("setting", "mode becomes %s%s" % (mode, " until %s" % o["until"] if o["until"] else ""), by=by)
     return o
 
 
@@ -2561,6 +2562,7 @@ def check_leftovers(cfg=None, force=False):
         return d["items"]
     cfg = cfg or load_config(config_path())
     limit = float(cfg.get("leftover_idle_minutes", LEFTOVER_IDLE_MINUTES))
+    obs = observing(cfg)
     t = proc_table()
     if not t:
         return d["items"]
@@ -2584,7 +2586,13 @@ def check_leftovers(cfg=None, force=False):
             if working:
                 x["idle_since"] = iso()
             x["idle_minutes"] = round(minutes_since(x["idle_since"]) or 0, 1)
-            if x["idle_minutes"] >= limit and not working:
+            if x["idle_minutes"] >= limit and not working and obs:
+                if not x.get("observed"):               # observe-only: written down once, never stopped
+                    x["observed"] = True
+                    audit("cleanup", "stop %s (process %d), left running by %s's %r and idle for %.0f minutes" % (
+                        x.get("program"), p, x.get("owner"), x.get("job"), x["idle_minutes"]), done=False)
+                left.append(x)
+            elif x["idle_minutes"] >= limit and not working:
                 stop.append((x, {q: (pid_start(q), _sig(t[q][3])) for q in tree}))
             else:
                 left.append(x)
@@ -2592,6 +2600,8 @@ def check_leftovers(cfg=None, force=False):
         write_json(path("leftovers.json"), d)
     for x, tree in stop:
         _stop_tree(tree)
+        audit("cleanup", "stopped %s (process %d), left running by %s's %r and idle for %.0f minutes" % (
+            x.get("program"), x["pid"], x.get("owner"), x.get("job"), x["idle_minutes"]))
         log_event("cleanup", owner=x.get("owner"), job=x.get("job"), pid=x["pid"], program=x.get("program"),
                   action="stopped", why="left running by its job and idle for %.0f minutes (no processor, network "
                                         "or child activity); Studio Lock started it" % x["idle_minutes"])
@@ -3089,6 +3099,7 @@ def snapshot(cfg, offers=False):
                        "stuck_beside_minutes": beside},
         "offers": [o["text"] for o in offers_now(pr)] if offers else [],
         "guard": guard_status(), "service": {"running": bool(service_alive())},
+        "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
         "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
                     (ticket_check(t_) for t_ in all_tickets()) if t_.get("state") in TICKET_LIVE],
     }
@@ -3129,6 +3140,9 @@ def status_text(cfg):
                 x["owner"], x["job"], x["hold"]))
     if g["mode"] != "auto":
         lines.append("  memory guard: %s" % g["mode"])
+    if s["observe"]:
+        lines.append("  observe-only: Studio Lock writes down what it would do by itself (audit.jsonl) and does none "
+                     "of it. `studio_lock observe off` to let it act.")
     if s["priorities"]["ignored"]:
         lines.append("  NOTE: " + s["priorities"]["ignored"])
     for o in s["offers"]:
@@ -5489,6 +5503,7 @@ def priority_command(a):
     apply()
     save_priorities(d)
     log_event("priority", action=a.action, what=what)
+    audit("setting", "priority: %s" % what, by="the person")
     print("studio_lock: done: %s." % what)
     return 0
 
