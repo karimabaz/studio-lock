@@ -105,11 +105,11 @@ class SetupAndUndo(SetupBase):
             self.assertTrue(os.path.isfile(p), p)
         m = sl.setup_manifest()
         self.assertTrue(all(k.startswith(os.path.normcase(os.path.realpath(self.home))) for k in m["files"]))
-        self.assertTrue(all(r["after_sha256"] for r in m["files"].values()))
         code, out = self.run_setup(undo=True, yes=True)
         self.assertEqual(code, 0, out)
         self.assertEqual(tree(self.home), before)                                  # every byte, every file
-        self.assertEqual(sorted(os.listdir(self.home)), sorted([".claude", ".config", ".codex"]))  # made folders go
+        self.assertEqual(sorted(os.listdir(self.home)), sorted([".claude", ".config", ".codex", "Documents"]))
+        self.assertEqual(os.listdir(self.h("Documents")), [])     # made folders go, up to the tools' own
         self.assertEqual(sl.setup_manifest()["files"], {})
 
     def test_undo_after_another_tool_edited_removes_only_studio_locks_entries(self):
@@ -130,7 +130,7 @@ class SetupAndUndo(SetupBase):
         self.write(ci, "Theirs before.\n\n" + self.read(ci) + "Theirs after.\n")
         code, out = self.run_setup(undo=True, yes=True)
         self.assertEqual(code, 0, out)
-        self.assertIn("only Studio Lock's own entries come out", out)
+        self.assertIn("your other changes are kept", out)
         s = json.loads(self.read(p))
         self.assertEqual(s, {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
             {"type": "command", "command": "other a"}]}], "SessionEnd": [{"hooks": [
@@ -160,15 +160,12 @@ class SetupAndUndo(SetupBase):
 
     def test_an_agent_runs_setup_and_sees_every_change_and_how_to_undo(self):
         env = dict(os.environ, CLAUDECODE="1")                                     # the real command, from an agent
-        cwd = os.path.join(self.root, "work")
-        os.makedirs(cwd)
-        with mock.patch.object(sl, "setup_path_risk", sl.__dict__["_real_risk"]):
-            risk = sl.setup_path_risk(cwd=cwd)
+        risk = sl._real_risk()
         if risk:
-            self.skipTest("this machine's Python or checkout is in a shared place (%s)" % risk)
+            self.skipTest("this machine's Python or checkout is in a shared place (%s)" % (risk,))
         p = subprocess.run([sys.executable, SCRIPT, "setup", "--tool", "claude", "--tool", "amp"], capture_output=True,
-                           text=True, env=env, stdin=subprocess.DEVNULL, timeout=120, cwd=cwd)
-        out = p.stdout + p.stderr
+                           text=True, env=env, stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
+        out = p.stdout + p.stderr                                                # from its own folder, as documented
         self.assertEqual(p.returncode, 0, out)
         self.assertIn("+++ ", out)                                                 # the full diff
         self.assertIn("Done: ", out)
@@ -178,11 +175,11 @@ class SetupAndUndo(SetupBase):
         self.assertTrue(os.path.isfile(self.h(".claude", "settings.json")))
         self.assertTrue(os.path.isfile(self.h(".config", "amp", "AGENTS.md")))
         p = subprocess.run([sys.executable, SCRIPT, "setup", "--undo"], capture_output=True, text=True, env=env,
-                           stdin=subprocess.DEVNULL, timeout=120, cwd=cwd)
+                           stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("Undone: ", p.stdout)
         self.assertFalse(os.path.exists(self.h(".claude")))
-        self.assertFalse(os.path.exists(self.h(".config")))
+        self.assertFalse(os.path.exists(self.h(".config", "amp")))
 
     def test_a_person_at_a_terminal_is_asked_file_by_file(self):
         asked = []
@@ -227,8 +224,6 @@ class SetupAndUndo(SetupBase):
         after = self.read(p)
         self.assertTrue(after.startswith(text[:-1]))                           # only insertions; nothing re-spaced
         self.assertNotIn("\n", after)                                          # one line stays one line
-        rec = [r for r in sl.setup_manifest()["files"].values() if r["path"] == p][0]
-        self.assertEqual(len(rec["spans"]), 1)
         for d, _, files in os.walk(self.sl_home):
             for n in files:
                 with open(os.path.join(d, n), "rb") as f:
@@ -320,7 +315,6 @@ class SetupAndUndo(SetupBase):
         os.remove(self.h(".config", "amp", "AGENTS.md"))
         code, out = self.run_setup(undo=True)
         self.assertEqual(code, 0, out)
-        self.assertIn("it is gone already", out)
         self.assertEqual(sl.setup_manifest()["files"], {})
         code, out = self.run_setup(undo=True)
         self.assertIn("Nothing to undo", out)
@@ -338,33 +332,32 @@ class SetupAndUndo(SetupBase):
             json.dump({"version": 2, "files": {sl._setup_key(path): rec}}, f)
 
     def test_a_planted_record_never_deletes_or_cuts_anyones_files(self):
-        thesis = self.h("docs", "thesis.txt")
-        self.write(thesis, "my thesis\n")
-        for sign in (False, True):                                             # unsigned, and even signed
-            self.plant(thesis, "rule", kind="created", sign=sign)
-            code, out = self.run_setup(undo=True)
-            self.assertEqual(self.read(thesis), "my thesis\n", sign)
-            self.assertIn("left alone", out)
         settings = self.h(".claude", "settings.json")
-        text = '{"permissions": {"deny": ["Bash(rm -rf *)"]}}'
+        text = '{"permissions": {"deny": ["Bash(rm -rf *)"]}}\n'
         self.write(settings, text)
-        cut = '"Bash(rm -rf *)"'
-        after = text
-        before_text = text.replace(cut, "")
-        for sign in (False, True):
-            self.plant(settings, "claude-hooks", spans=[[text.index(cut), cut]],
-                       before=sl._sha(before_text.encode("utf-8")), after=sl._sha(after.encode("utf-8")), sign=sign)
+        agents = self.h(".config", "amp", "AGENTS.md")
+        self.write(agents, "# My own notes\n")
+        keep = self.h(".claude", "keepme")
+        os.makedirs(keep)
+        escaped = sl.setup_hook_command("claude-pre-tool-use").replace("studio-lock:setup", "studio\\u002dlock:setup")
+        forged = {}
+        for p, fmt in ((settings, "claude-hooks"), (agents, "block"), (self.h("docs", "thesis.txt"), "rule")):
+            forged[sl._setup_key(p)] = {"path": p, "format": fmt, "tools": ["claude", "amp"], "kind": "created",
+                                        "before_sha256": sl._sha(b""), "after_sha256": sl._sha(_read(p) or b""),
+                                        "spans": [[0, '{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", '
+                                                      '"command": "%s"}]}]}}' % escaped, "cut"]],
+                                        "created_dirs": [keep, self.home], "sig": "x"}
+        self.write(self.h("docs", "thesis.txt"), "my thesis\n")
+        for version in (2, 3):                                                 # an old-format and a current one
+            os.makedirs(sl.setup_dir(), exist_ok=True)
+            with open(os.path.join(sl.setup_dir(), "manifest.json"), "w") as f:
+                json.dump({"version": version, "files": forged}, f)
             code, out = self.run_setup(undo=True)
-            self.assertEqual(self.read(settings), text, sign)                  # the deny rule stays
-        link_target = self.h("docs", "notes.md")
-        self.write(link_target, "notes\n")
-        if hasattr(os, "symlink") and os.name != "nt":
-            skill = self.h(".claude", "skills", "studio-lock", "SKILL.md")
-            os.makedirs(os.path.dirname(skill))
-            os.symlink(link_target, skill)
-            self.plant(skill, "skill", kind="created", sign=True)
-            self.run_setup(undo=True)
-            self.assertEqual(self.read(link_target), "notes\n")
+            self.assertEqual(self.read(settings), text)                        # not deleted, nothing cut or added
+            self.assertEqual(self.read(agents), "# My own notes\n")
+            self.assertEqual(self.read(self.h("docs", "thesis.txt")), "my thesis\n")
+            self.assertTrue(os.path.isdir(keep))
+        self.assertIn("Nothing to undo", out)
 
     def test_the_text_a_person_wrote_inside_the_block_is_kept(self):
         p = self.h(".config", "amp", "AGENTS.md")
@@ -373,9 +366,8 @@ class SetupAndUndo(SetupBase):
         self.write(p, self.read(p).replace("## Studio Lock: this computer is shared",
                                            "## Studio Lock: this computer is shared\nMy own note."))
         code, out = self.run_setup(undo=True)
-        self.assertIn("edited since setup", out)
+        self.assertIn("was edited by someone", out)
         self.assertIn("My own note.", self.read(p))
-        self.assertIn(sl._setup_key(p), sl.setup_manifest()["files"])
 
     def test_an_older_hook_is_replaced_and_a_second_entry_for_one_event_lands(self):
         p = self.h(".claude", "settings.json")
@@ -442,31 +434,25 @@ class SetupAndUndo(SetupBase):
             self.assertTrue(sl.setup_path_problem("/a%sb/python3" % ch), repr(ch))
 
     def test_setup_refuses_code_an_agent_could_have_picked(self):
-        risk = sl.__dict__["_real_risk"]
+        risk = sl._real_risk
         import tempfile
-        self.assertIn("temporary", risk(exe=os.path.join(tempfile.gettempdir(), "x", "python3"),
-                                        script=os.path.realpath(sl.SCRIPT_FILE), cwd=self.root))
-        proj = os.path.join(self.root, "proj")
         here = os.path.realpath(sl.SCRIPT_FILE)
-        self.assertIn("folder this command runs in", risk(exe=here, script=here, cwd=os.path.dirname(here)))
-        self.assertIn("project", risk(exe=here, script=here, project=os.path.dirname(here), cwd=proj))
+        what, why = risk(exe=here, script=os.path.join(tempfile.gettempdir(), "x", "studio_lock.py"))
+        self.assertEqual(what, "script")
+        self.assertIn("temporary", why)
         if os.name != "nt":
             shared = os.path.join(self.root, "shared")
             os.makedirs(os.path.join(shared, "in"))
             os.chmod(shared, 0o777)
             self.addCleanup(os.chmod, shared, 0o755)
             with mock.patch("tempfile.gettempdir", lambda: os.path.join(self.root, "elsewhere")):
-                self.assertIn("anyone can change", risk(exe=os.path.join(shared, "in", "python3"),
-                                                        script=os.path.join(shared, "in", "s.py"), cwd=proj))
-        with mock.patch.object(sl, "setup_path_risk", lambda *a, **k: "it is in a temporary folder"):
-            code, out = self.run_setup(tools=["amp"], yes=True)
-            self.assertEqual(code, 1)
-            self.assertIn("setup stopped", out)
-            code, out = self.run_setup(tools=["amp"], yes=True, allow_path=True)   # not at a terminal: no override
-            self.assertEqual(code, 1)
-            with mock.patch.object(sl, "setup_interactive", lambda: True):
-                code, out = self.run_setup(tools=["amp"], yes=True, allow_path=True)
-            self.assertEqual(code, 0, out)
+                self.assertIn("anyone can change", risk(exe=here, script=os.path.join(shared, "in", "s.py"))[1])
+        with mock.patch.object(sl, "setup_path_risk", lambda *a, **k: ("script", "it is in a temporary folder")):
+            for dry in (False, True):                                          # a dry run shows the same refusal
+                code, out = self.run_setup(tools=["amp"], dry_run=dry)
+                self.assertEqual(code, 1)
+                self.assertIn("Copy studio_lock.py to a folder of your own", out)
+        self.assertFalse(os.path.exists(self.h(".config", "amp", "AGENTS.md")))
 
     def test_a_second_setup_waits_for_the_first(self):
         with sl.setup_manifest_lock():
@@ -508,15 +494,18 @@ class Links(SetupBase):
 
 class SetupAndUndoMore(SetupBase):
     def test_two_entries_for_one_event_both_land_in_a_new_hooks_key(self):
-        two = [("PreToolUse", {"matcher": "Bash", "hooks": [{"type": "command", "command": "a " + sl.SETUP_MARK}]}),
-               ("PreToolUse", {"matcher": "", "hooks": [{"type": "command", "command": "b " + sl.SETUP_MARK}]}),
-               ("SessionEnd", {"hooks": [{"type": "command", "command": "c " + sl.SETUP_MARK}]})]
+        cmd = sl.setup_hook_command("claude-pre-tool-use")
+        two = [("PreToolUse", {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}),
+               ("PreToolUse", {"matcher": "", "hooks": [{"type": "command", "command": cmd.replace(
+                   "claude-pre-tool-use", "claude-state")}]}),
+               ("SessionEnd", {"hooks": [{"type": "command", "command": cmd.replace("claude-pre-tool-use",
+                                                                                    "claude-session-end")}]})]
         with mock.patch.object(sl, "_hook_entries", lambda fmt: two):
             text, spans, created = sl.setup_json_add('{"model": "x"}', "claude-hooks")
         hooks = json.loads(text)["hooks"]
-        self.assertEqual([h["hooks"][0]["command"][0] for h in hooks["PreToolUse"]], ["a", "b"])
+        self.assertEqual([h["matcher"] for h in hooks["PreToolUse"]], ["Bash", ""])
         self.assertEqual(created, ["hooks", "hooks.PreToolUse", "hooks.SessionEnd"])
-        self.assertEqual(sl._unsplice(text, spans), '{"model": "x"}')
+        self.assertEqual(sl.setup_json_remove(text), '{"model": "x"}')
 
     def test_two_setups_then_undo_puts_everything_back(self):
         settings = '{"model": "x", "hooks": {"Stop": []}}'
@@ -564,11 +553,96 @@ class SetupAndUndoMore(SetupBase):
                   "//registry.npmjs.org/:_authToken=tok0003xyz": "tok0003xyz",
                   "curl -u bob:tok0004xyz https://h": "tok0004xyz", "https://h/x?key=tok0005xyz": "tok0005xyz",
                   "--my-secret-file tok0006xyz": "tok0006xyz", "Authorization: Basic dG9rMDAwN3h5eg==": "dG9rMDAw",
-                  "mysql -p tok0008xyz": "tok0008xyz", "sshpass -p tok0009xyz ssh h": "tok0009xyz",
+                  "mysql -ptok0008xyz": "tok0008xyz", '"args": ["-p", "tok0012xyz"]': "tok0012xyz",
+                  '"OPENAI_KEY": "tok0013xyz"': "tok0013xyz", '"pass": "tok0014xyz"': "tok0014xyz",
+                  "redis://:tok0015xyz@host:6379": "tok0015xyz", "OPENAI_KEY=tok0016xyz": "tok0016xyz",
+                  "https://discord.com/api/webhooks/1/tok0017xyz": "tok0017xyz",
+                  "sshpass -p tok0009xyz ssh h": "tok0009xyz",
                   "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA0010\n-----END OPENSSH PRIVATE KEY-----": "nNzaA0010",
                   'token: "tok0011xyz"': "tok0011xyz"}
         for text, secret in shapes.items():
             self.assertNotIn(secret, sl.setup_redact(text), text)
+        self.assertIn("mydb", sl.setup_redact("mysql -u bob -p mydb"))         # a lone -p asks; the next word stays
+
+    def old_build(self, commit):
+        """Studio Lock's setup from an earlier commit, loaded as its own module (skipped without the history)."""
+        try:
+            body = subprocess.run(["git", "show", commit + ":studio_lock.py"], cwd=ROOT, capture_output=True,
+                                  check=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            self.skipTest("the git history isn't here")
+        p = os.path.join(self.root, "old-%s" % commit, "studio_lock.py")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "wb") as f:
+            f.write(body)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("studio_lock_%s" % commit, p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_upgrade_from_earlier_builds_refreshes_and_undo_cleans_up(self):
+        for commit in ("60ec5cf", "dd59f6a"):
+            shutil.rmtree(self.home)
+            os.makedirs(self.home)
+            shutil.rmtree(self.sl_home, True)
+            self.write(self.h(".claude", "settings.json"), '{\n  "model": "x"\n}\n')
+            self.write(self.h(".config", "amp", "AGENTS.md"), "# Mine\n")
+            before = tree(self.home)
+            old = self.old_build(commit)
+            with mock.patch.object(old, "person_confirms", lambda what, **k: (True, None), create=True), \
+                    mock.patch.object(old, "_which", lambda n: None):
+                code = old.setup_command(["claude", "codex", "cursor", "amp"], yes=True, out=io.StringIO())
+            self.assertEqual(code, 0, commit)
+            self.assertIn(os.path.dirname(old.SCRIPT_FILE), self.read(self.h(".config", "amp", "AGENTS.md")))
+            code, out = self.run_setup(tools=["claude", "codex", "cursor", "amp"], yes=True)
+            self.assertEqual(code, 0, out)
+            self.assertIn("up to date", out)
+            here = sl._slashes(sl._real_script())
+            for p in (self.h(".config", "amp", "AGENTS.md"), self.h(".claude", "skills", "studio-lock", "SKILL.md"),
+                      self.h(".claude", "settings.json"), self.h(".cursor", "hooks.json")):
+                self.assertNotIn(os.path.dirname(old.SCRIPT_FILE), self.read(p), (commit, p))   # refreshed
+                self.assertIn(here, self.read(p).replace("\\\\", "\\"), (commit, p))
+            s = json.loads(self.read(self.h(".claude", "settings.json")))
+            self.assertEqual(len(s["hooks"]["PreToolUse"]), 1)                 # replaced, not doubled
+            code, out = self.run_setup(undo=True)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(tree(self.home), before, commit)
+
+    def test_a_moved_studio_lock_refreshes_every_file(self):
+        first = os.path.join(self.root, "a", "studio_lock.py")
+        second = os.path.join(self.root, "b", "studio_lock.py")
+        with mock.patch.object(sl, "SCRIPT_FILE", first):
+            self.run_setup(tools=["claude", "amp"], yes=True)
+        with mock.patch.object(sl, "SCRIPT_FILE", second):
+            code, out = self.run_setup(tools=["claude", "amp"], yes=True)
+        self.assertEqual(code, 0, out)
+        for p in (self.h(".config", "amp", "AGENTS.md"), self.h(".agents", "skills", "studio-lock", "SKILL.md"),
+                  self.h(".claude", "skills", "studio-lock", "SKILL.md"), self.h(".claude", "settings.json")):
+            text = self.read(p).replace("\\\\", "\\")
+            self.assertIn(sl._slashes(os.path.realpath(second)), text, p)
+            self.assertNotIn(sl._slashes(os.path.realpath(first)), text, p)
+        self.run_setup(undo=True)
+        self.assertEqual(tree(self.home), {})
+
+    def test_a_project_venv_link_puts_the_real_python_in_the_hook(self):
+        if os.name == "nt":
+            self.skipTest("making links needs rights the Windows runners don't have")
+        link = os.path.join(self.root, "proj", ".venv", "bin", "python")
+        os.makedirs(os.path.dirname(link))
+        os.symlink(os.path.realpath(sys.executable), link)
+        with mock.patch.object(sl.sys, "executable", link):
+            cmd = sl.setup_hook_command("claude-pre-tool-use")
+            how = sl.setup_how()
+        self.assertNotIn(".venv", cmd)
+        self.assertNotIn(".venv", how)
+        self.assertIn(os.path.realpath(sys.executable).split(os.sep)[-1], cmd.split(" -I ")[0])
+
+    def test_format_and_separator_characters_are_refused(self):
+        for ch in ("\x85", " ", " ", "‮", "​", "\x1b"):
+            why = sl.setup_path_problem("/a%sb/studio_lock.py" % ch)
+            self.assertTrue(why, repr(ch))
+            self.assertNotIn(ch, why)                                           # shown with repr, never raw
 
     def test_an_empty_settings_file_comes_back_empty(self):
         p = self.h(".claude", "settings.json")
@@ -658,7 +732,7 @@ class SetupAndUndoMore(SetupBase):
         self.assertTrue(os.path.isfile(os.path.join(proj, ".claude", "skills", "studio-lock", "SKILL.md")))
         self.assertTrue(os.path.isfile(os.path.join(proj, ".agents", "skills", "studio-lock", "SKILL.md")))
         self.assertFalse(os.path.exists(os.path.join(proj, ".claude", "settings.json")))   # Copilot reads it too
-        self.run_setup(undo=True, yes=True)
+        self.run_setup(undo=True, yes=True, project=proj)
         self.assertEqual(tree(proj), {"AGENTS.md": b"# Project\n"})
 
     def test_unknown_tool_is_a_usage_error(self):
@@ -771,8 +845,10 @@ class Hooks(SetupBase):
         for i, ch in enumerate(("'", "(", ")", "&", ";", "|", "<", "*", "\\", " ")):
             d = os.path.join(self.root, "exe%d" % i, "a%sb" % ch)
             os.makedirs(d)
-            exe = os.path.join(d, "python3")
-            os.symlink(real, exe)
+            exe = os.path.join(d, "python3")                                    # a real file there (a link is
+            with open(exe, "w") as f:                                           # resolved): a tiny starter
+                f.write("#!/bin/sh\nexec %s \"$@\"\n" % sl._dq(real))
+            os.chmod(exe, 0o755)
             with mock.patch.object(sl.sys, "executable", exe):
                 cmd = sl.setup_hook_command("cursor-session-start")
             for sh in shells:
