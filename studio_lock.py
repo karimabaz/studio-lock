@@ -6033,7 +6033,8 @@ def service_run(env_file=None, seconds=None):
     try:
         with BoardLock(path("service.lock"), wait=10):
             d = service_alive()
-            if d and d.get("pid") != os.getpid():
+            was = os.environ.pop("STUDIO_LOCK_SERVICE_PID", "")    # Windows: the same service, restarted on new code
+            if d and d.get("pid") != os.getpid() and str(d.get("pid")) != was:
                 print("studio_lock: the service already runs (process %s). Nothing to do." % d["pid"])
                 return 0
             _beat(started)
@@ -6059,8 +6060,8 @@ def service_run(env_file=None, seconds=None):
             if time.time() - last_beat >= SERVICE_BEAT_SECONDS:
                 _beat(started)
                 last_beat = time.time()
-            if script_changed():
-                restart()                                   # the same service, on the new code
+            if script_changed():                            # the same service, on the new code
+                restart(STUDIO_LOCK_SERVICE_PID=str(os.getpid()))
             time.sleep(1)
     except KeyboardInterrupt:
         pass
@@ -6078,13 +6079,20 @@ def _xml(text):
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
+# The service starts through this one line: if the file is no longer Studio Lock 4 (reverted to v3, or gone), it
+# exits 0 quietly, so the system doesn't restart it over and over; otherwise it runs the file as usual.
+SERVICE_BOOT = ("import os, runpy, sys; p = sys.argv[1]; s = open(p, 'rb').read() if os.path.isfile(p) else b''; "
+                "sys.exit(0) if %r not in s else None; sys.argv.pop(0); sys.orig_argv = [sys.executable] + sys.argv; "
+                "runpy.run_path(p, run_name='__main__')" % V4_MARK)
+
+
 def service_plan(env_file):
     """What `service install` writes and runs on this system: {"file", "text", "install", "uninstall", "where"}."""
     py = sys.executable
     if IS_WIN:
         w = os.path.join(os.path.dirname(py), "pythonw.exe")    # no console window
         py = w if os.path.exists(w) else py
-    args = [py, SCRIPT_FILE, "service", "run", "--env-file", env_file]
+    args = [py, "-c", SERVICE_BOOT, SCRIPT_FILE, "service", "run", "--env-file", env_file]
     if IS_WIN:
         user = "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", ""))
         text = """<?xml version="1.0" encoding="UTF-16"?>

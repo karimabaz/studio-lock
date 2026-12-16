@@ -363,5 +363,32 @@ class WidthLeavesHowJobsRun(Base):
         self.assertIn("SEEN None 12", out)
 
 
+class ServiceRestarts(Base):
+    """Review of M4a, should-fix 8 and 13: a service restarted on new code keeps running; one started on a file that
+    is no longer Studio Lock 4 exits 0 quietly (no restart loop after a revert)."""
+    def test_the_restarted_service_is_still_the_service(self):
+        me = os.getpid()
+        sl.write_json(os.path.join(self.home, "service.json"), {"pid": me, "start": sl.pid_start(me),
+                                                                 "host": socket.gethostname(), "beat": sl.iso()})
+        code, out = self.cli("service", "run", "--seconds", "1")
+        self.assertIn("already runs", out)
+        code, out = self.cli("service", "run", "--seconds", "1", env={"STUDIO_LOCK_SERVICE_PID": str(me)})
+        self.assertEqual(code, 0, out)
+        self.assertIn("the service runs", out)
+
+    def test_the_service_line_runs_only_studio_lock_4(self):
+        plan = sl.service_plan(os.path.join(self.home, "e.json"))
+        self.assertIn("runpy", plan["text"])
+        old = os.path.join(self.home, "v3.py")
+        with open(old, "w") as f:
+            f.write("import sys\nsys.exit(2)\n")
+        for p in (old, os.path.join(self.home, "gone.py")):
+            r = subprocess.run([sys.executable, "-c", sl.SERVICE_BOOT, p, "service", "run"], capture_output=True)
+            self.assertEqual(r.returncode, 0)
+        r = subprocess.run([sys.executable, "-c", sl.SERVICE_BOOT, SCRIPT, "--version"], capture_output=True,
+                           text=True)
+        self.assertIn(sl.__version__, r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
