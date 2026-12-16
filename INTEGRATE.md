@@ -78,15 +78,28 @@ can't reach it. Use these for a quick look from a script you run yourself; for a
    python /path/to/studio_lock.py integrate add my-dashboard -- python3 -I /path/to/dashboard/push_studio_lock.py https://dashboard.example.com/api/studio-lock
    ```
 
-   **What the person approves is the program and the files on that line, as they are now.** Studio Lock keeps each
-   one's fingerprint (sha256) in the signed entry and checks them right before every run. If the script (or Python
-   itself, after an upgrade) changes, the integration stops with "changed since the person approved it; ask your agent
-   to re-add it" in `integrate list`. So: write the script first, then ask; after any edit to it, ask the person to run
-   the same `integrate add` line again. A script named on the line that doesn't exist yet is refused. What the
-   fingerprints don't cover: other files the program reads (its token file, a module it imports, a config file), and
-   the programs it starts. Keep the script to one file run with `-I`, and keep its token file where only the person
-   can write it. Don't name a file the script writes on the line (it would count as changed after the first run); use
-   `--out` or put that path in the script.
+   **What the person approves is the program and the files on that line, as they are now.** The agent writes the
+   line, so the person approves its shape, not the safety of the code; keep it to the plain shape
+   `INTERPRETER -I SCRIPT ARGS`, with the interpreter's full path. Studio Lock keeps the fingerprint (sha256) of the
+   script and of every other file named on the line (also as `--flag=FILE`) in the signed entry, and checks them right
+   before every run. If one changes, or a file appears that the line names, the integration stops with "changed since
+   the person approved it; ask your agent to re-add it" in `integrate list`. So: write the script first, then ask;
+   after any edit to it, ask the person to run the same `integrate add` line again. The interpreter itself is
+   fingerprinted only when this user could change it (a virtual environment, a per-user Python); one in a system
+   folder (`/usr/bin`, Program Files, the Microsoft Store's) is not, so its upgrades don't stop anything.
+
+   Refused, because what really runs would not be pinned: launchers that pick the program when they run (`env`,
+   `npx`, `uvx`, `bunx`, `pipx`, `pnpm dlx`, `yarn dlx`, `npm exec`, the Windows `py` launcher, `sudo`), code given
+   on the line (`python -c`, `bash -c`, `sh -c`, `cmd /c`, `powershell -Command`, `node -e`, `node -r`), `python -m`
+   without `-I`, a folder as an argument (name the script file), and a script that doesn't exist yet.
+
+   What the fingerprints don't cover: other files the program reads (its token file, a module it imports, a config
+   file it opens by itself), the programs it starts, and anything reached indirectly (a script that sources another).
+   With `-I`, Python still runs `.pth` files in its own packages folder; if this user can write to that folder,
+   `integrate add` says so (a Python in a system folder, or a virtual environment kept closed, avoids it). Keep the
+   script to one file run with `-I`, keep its token file where only the person can write it, and don't name a file
+   the script writes on the line (it would count as changed after the first run); use `--out` or put that path in the
+   script.
 
    Options: `--every SECONDS` (default 60, at least 15), `--on-change` (also when who runs or waits, a device, the
    mode or a lockdown changes; at most once every 10 seconds; `--every 0 --on-change` for changes only), `--timeout
@@ -94,15 +107,23 @@ can't reach it. Use these for a quick look from a script you run yourself; for a
 3. **Check it:** `python studio_lock.py integrate test my-dashboard` runs it once now and shows its exit code and the
    first lines of its error output. `python studio_lock.py integrate list` shows each integration, its last run and
    its last lines.
-4. **Make sure something runs it:** Studio Lock's background service runs integrations. The person installs it once
-   with `python studio_lock.py service install`. Without the service, a scheduled task (Task Scheduler, cron,
-   launchd) can run `python studio_lock.py integrate run`, which runs each one once.
+4. **Nothing else to do:** Studio Lock's background service runs integrations. If it isn't installed yet, the same
+   `integrate add` confirmation installs it (it starts at each login; `studio_lock service uninstall` removes it), so
+   the person's part stays one confirmation. Without the service, a scheduled task (Task Scheduler, cron, launchd) can
+   run `python studio_lock.py integrate run`, which runs each one once.
 
 How a run works: Studio Lock's service starts the command with no shell (the words exactly as given, so nothing in
 them is ever read by a shell), at low priority, in its folder, with the report on standard input. Its environment is
 the service's own minus every `STUDIO_*` variable. Its standard output is thrown away; the last few lines of its
 standard error are kept (with anything that looks like a secret hidden). Two runs of the same integration never
-overlap. A run never touches a booking: jobs start and finish the same with or without integrations.
+overlap. A run never touches a booking: jobs start and finish the same with or without integrations. The service
+supervises integrations in a thread of their own, separate from its turns and the memory guard, and replaces that
+thread (and says so in the history) if it ever stops finishing its rounds.
+
+When a run ends (or its time is up), everything it started ends too: its process group on Mac and Linux, its job
+object on Windows. **The honest limit:** on Mac and Linux a program that deliberately starts something in a session
+of its own (a daemon, `setsid`) takes that out of the group, and it keeps running after the run. Studio Lock never
+waits on it (the run still ends on time), but it doesn't stop it either. On Windows the job object ends it.
 
 ### Who may do what
 
@@ -116,7 +137,9 @@ overlap. A run never touches a booking: jobs start and finish the same with or w
 Each integration is stored in `integrations.json` in Studio Lock's folder, signed with the person's key
 (`person.key`, made when the person first confirms something). An entry whose signature doesn't match (an agent wrote
 or changed the file directly) is skipped with a warning and never runs. When one is removed, disabled or replaced, its
-old signature is written to `integrations-revoked.json`, so an old copy put back into the file never runs again.
+old signature is written to `integrations-revoked.json`, so an old copy put back into the file never runs again. If
+that list can't be read, nothing runs until the person adds again (which rebuilds it and takes back every entry
+approved before); the service also remembers every signature it has seen taken back while it runs.
 **The honest limits:** the key and the revoked list are ordinary files of the person's, so a program running as the
 same user that sets out to read the key (or delete the revoked list) can still forge or restore an entry, as with the
 person's signed priorities. The signatures and fingerprints stop mistakes and naive instructions, not a determined
@@ -232,26 +255,40 @@ has waited over 30 minutes:
 
 ```python
 #!/usr/bin/env python3
-"""Studio Lock to an Uptime Kuma push monitor: kuma_push.py https://kuma.example.com (token in kuma_push.token)."""
+"""Studio Lock to an Uptime Kuma push monitor: kuma_push.py https://kuma.example.com (token in kuma_push.token).
+Run with python3 -I; talks only to that host, over HTTPS, with no redirects and no proxy."""
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
 base = sys.argv[1].rstrip("/")
-if not base.startswith("https://"):
-    sys.exit("kuma: the address must start with https://")
+host = urllib.parse.urlsplit(base)
+if host.scheme != "https" or not host.hostname or host.username or host.password:
+    sys.exit("kuma: the address must be https://HOST, with no user or password in it")
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kuma_push.token"), encoding="utf-8") as f:
     token = f.read().strip()
 s = json.load(sys.stdin)
 longest = max([w.get("minutes") or 0 for w in s.get("waiting", [])] or [0])
 bad = s.get("lockdown") or longest > 30
 msg = "lockdown" if s.get("lockdown") else "%d running, %d waiting" % (len(s["running"]), len(s["waiting"]))
-url = "%s/api/push/%s?%s" % (base, urllib.parse.quote(token), urllib.parse.urlencode(
+url = "%s/api/push/%s?%s" % (base, urllib.parse.quote(token, safe=""), urllib.parse.urlencode(
     {"status": "down" if bad else "up", "msg": msg}))
-with urllib.request.urlopen(url, timeout=15) as r:
-    sys.exit(0 if r.status == 200 else 1)
+opener = urllib.request.build_opener(NoRedirects, urllib.request.ProxyHandler({}))
+try:
+    with opener.open(url, timeout=15) as r:
+        ok = urllib.parse.urlsplit(r.geturl()).hostname == host.hostname and r.status == 200
+except (urllib.error.URLError, OSError) as e:
+    sys.exit("kuma: %s" % getattr(e, "reason", e))
+sys.exit(0 if ok else 1)
 ```
 
 Then the person runs `python3 /path/to/studio_lock.py integrate add kuma -- python3 -I /path/to/kuma_push.py

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -79,10 +80,18 @@ class InHome(Base):
     def setUp(self):
         super().setUp()
         self.in_home()
-        sl._INTEG.update(runs={}, stamp=None, list=[], loaded=0.0, pic=None, pic_t=0.0, pic_n=0, seen={}, warned={})
+        sl._INTEG.update(runs={}, stamp=None, list=[], loaded=0.0, pic=None, pic_t=0.0, pic_n=0, seen={}, warned={},
+                         started={}, swept=0.0)
+        sl._REVOKED_SEEN.clear()
         self.addCleanup(sl.integrations_stop)
         self.out = tempfile.mkdtemp(prefix="studio-lock-out-")   # outside Studio Lock's own folder
         self.addCleanup(shutil.rmtree, self.out, True)
+        self.scripts = tempfile.mkdtemp(prefix="studio-lock-scripts-")
+        self.addCleanup(shutil.rmtree, self.scripts, True)
+        for name, value in (("service_installed", True), ("service_install_now", [])):   # never the real service
+            patch = mock.patch.object(sl, name, mock.Mock(return_value=value))
+            patch.start()
+            self.addCleanup(patch.stop)
         self.cfg = sl.load_config(sl.config_path())
 
     def add(self, name, command=None, **more):
@@ -105,7 +114,12 @@ class InHome(Base):
         sl.write_json(sl.integrations_path(), d)
 
     def py(self, code, *args):
-        return [sys.executable, "-c", code] + list(args)
+        """The plain shape: python -I SCRIPT ARGS, the code in a script file of its own. A path in the output folder is
+        passed as "@PATH" (a file the script writes must not be named on the line: it would count as changed)."""
+        p = os.path.join(self.scripts, "s%d.py" % len(os.listdir(self.scripts)))
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(PROLOGUE + code + "\n")
+        return [sys.executable, "-I", p] + ["@" + a if a.startswith(self.out) else a for a in args]
 
     def wait_for(self, fn, seconds=20):
         end = time.time() + seconds
@@ -140,6 +154,7 @@ class InHome(Base):
         return self.wait_for(step, seconds)
 
 
+PROLOGUE = "import sys\nsys.argv[1:] = [a[1:] if a.startswith('@') else a for a in sys.argv[1:]]\n"
 COPY_STDIN = "import sys; open(sys.argv[1], 'wb').write(sys.stdin.buffer.read())"
 COUNT = ("import sys, os\np = sys.argv[1]\nn = int(open(p).read()) if os.path.exists(p) else 0\n"
          "open(p, 'w').write(str(n + 1))\nsys.exit(int(sys.argv[2]) if len(sys.argv) > 2 else 0)")
@@ -534,7 +549,8 @@ class ApprovedAsItIs(InHome):
     def test_the_fingerprints_are_signed(self):
         p = self.script()
         e = self.add("dash", [sys.executable, "-I", p, "https://dash.example/x"])
-        self.assertEqual(set(e["files"]), {os.path.abspath(sys.executable), os.path.abspath(p)})
+        exe = os.path.abspath(sys.executable)
+        self.assertEqual(set(e["files"]), {os.path.abspath(p)} | ({exe} if sl._user_can_change(exe) else set()))
 
     def test_an_edited_script_never_runs(self):
         flag = os.path.join(self.out, "ran")
@@ -777,6 +793,202 @@ class SharedReport(InHome):
         self.assertIn("no board here yet", out)
 
 
+DAEMON = ("import os, subprocess, sys\n"
+          "kw = {'creationflags': 0x00000008 | 0x00000200} if os.name == 'nt' else {'start_new_session': True}\n"
+          "k = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], **kw)\n"
+          "open(sys.argv[1], 'w').write(str(k.pid))\n")    # a daemon in a session of its own, holding standard error
+
+
+class DaemonsCantHoldItUp(InHome):
+    """Re-review blocker: something a run leaves running in a session of its own (a daemon) keeps the error stream
+    open. Nothing may wait on it: not the run, not `integrate test`, not the service's rounds or the memory guard."""
+    def daemon(self):
+        pidfile = os.path.join(self.out, "daemon.pid")
+
+        def stop():
+            try:
+                pid = int(read(pidfile))
+            except (OSError, ValueError):
+                return
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+            else:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+        self.addCleanup(stop)
+        return pidfile
+
+    def test_a_run_ends_on_time(self):
+        e = self.add("d", self.py(DAEMON, self.daemon()))
+        t0 = time.time()
+        r = self.run_once(e)
+        self.assertEqual(r["exit"], 0, r)
+        self.assertLess(time.time() - t0, 8)
+
+    def test_integrate_test_returns_within_its_time_limit(self):
+        self.add("d", self.py(DAEMON, self.daemon()), timeout=10)
+        t0 = time.time()
+        code, out = self.cli("integrate", "test", "d", timeout=60)
+        self.assertEqual(code, 0, out)
+        self.assertLess(time.time() - t0, 25)
+
+    def test_the_service_and_the_guard_keep_their_rounds(self):
+        self.add("d", self.py(DAEMON, self.daemon()), every=15)
+        svc = subprocess.Popen([sys.executable, SCRIPT, "service", "run", "--seconds", "20"], env=self.env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=self.cwd)
+        self.addCleanup(lambda: svc.poll() is None and svc.kill())
+        guard, beats, t0 = os.path.join(self.home, "guard.json"), [], time.time()
+        while svc.poll() is None and time.time() - t0 < 90:
+            try:
+                with open(guard) as f:
+                    beats.append((time.time(), json.load(f)["t"]))
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(0.5)
+        self.assertIsNotNone(svc.poll(), "the service didn't end on time")
+        self.assertLess(time.time() - t0, 60)
+        self.assertEqual(sl.integration_state()["d"]["exit"], 0)       # its round finished the run
+        late = [now - t for now, t in beats if now - t0 > 5]
+        self.assertTrue(late)
+        self.assertLess(max(late), 10)                  # the guard's mark stayed fresh the whole time
+
+    def test_a_stuck_supervisor_is_reported_and_replaced(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with mock.patch.object(sl, "integrations_tick", lambda cfg=None: release.wait(30)), \
+                mock.patch.object(sl, "SUPERVISOR_STUCK_SECONDS", 0.5), mock.patch.object(sl, "log_event") as logged:
+            sl.integrations_supervise()
+            first = sl._SUPERVISOR["thread"]
+            time.sleep(1.0)
+            sl.integrations_supervise()
+            self.assertIsNot(sl._SUPERVISOR["thread"], first)
+            self.assertTrue(any(c.args[0] == "integrations_restarted" for c in logged.call_args_list))
+            release.set()
+            first.join(5)
+            self.assertFalse(first.is_alive())          # once free, the old one sees it was replaced and ends
+
+
+class PlainShapeOnly(InHome):
+    """Re-review should-fix 1 to 4: what really runs is pinned, or the line is refused."""
+    def refused(self, *command):
+        return sl.command_refusal(list(command), self.cwd)
+
+    def test_launchers_shells_and_inline_code_are_refused(self):
+        script = self.py("pass")[2]
+        for line in (["/usr/bin/env", "python3", script], ["/usr/local/bin/npx", "tool"], [r"C:\Windows\py.exe",
+                     script], ["/usr/bin/uvx", "tool"], ["/usr/bin/pnpm", "dlx", "tool"], ["/bin/bash", "-c", "x"],
+                     ["/bin/sh", "-c", "x"], [r"C:\Windows\System32\cmd.exe", "/c", "x"],
+                     ["/usr/bin/pwsh", "-Command", "x"], [sys.executable, "-c", "x"], [sys.executable, "-Ic", "x"],
+                     [sys.executable, "-m", "mod"], ["/usr/bin/node", "-e", "x"], ["/usr/bin/node", "-r", "x", script]):
+            self.assertTrue(self.refused(*line), line)
+        for line in ([sys.executable, "-I", script, "https://x.example/"], [sys.executable, "-I", "-m", "mod"],
+                     ["/bin/bash", script], ["/usr/bin/node", script]):
+            self.assertIsNone(self.refused(*line), line)
+
+    def test_a_folder_argument_is_refused(self):
+        self.assertIn("folder", self.refused(sys.executable, "-I", self.scripts))
+        code, out = self.cli("integrate", "add", "x", "--", sys.executable, "-I", self.scripts)
+        self.assertEqual(code, 2, out)
+
+    def test_a_file_that_appears_later_counts_whatever_its_name(self):
+        script = self.py("pass")[2]
+        data = os.path.join(self.cwd, "data")           # no extension
+        e = {"command": [sys.executable, "-I", script, data], "cwd": self.cwd,
+             "files": sl.integration_files([sys.executable, "-I", script, data], self.cwd)}
+        self.assertIsNone(sl.integration_changed(e))
+        with open(data, "w") as f:
+            f.write("x")
+        self.assertIn("data", sl.integration_changed(e))
+
+    def test_a_file_given_as_a_flag_value_is_pinned(self):
+        cfg = os.path.join(self.cwd, "conf.json")
+        with open(cfg, "w") as f:
+            f.write("{}")
+        files = sl.integration_files([sys.executable, "-I", self.py("pass")[2], "--config=" + cfg], self.cwd)
+        self.assertIn(os.path.abspath(cfg), files)
+
+    def test_a_program_this_user_cant_change_is_not_fingerprinted(self):
+        script = self.py("pass")[2]
+        with mock.patch.object(sl, "_user_can_change", lambda p: False):
+            files = sl.integration_files([sys.executable, "-I", script], self.cwd)
+            self.assertNotIn(os.path.abspath(sys.executable), files)
+            e = {"command": [sys.executable, "-I", script], "cwd": self.cwd, "files": files}
+            self.assertIsNone(sl.integration_changed(e))
+        with mock.patch.object(sl, "_user_can_change", lambda p: True):
+            self.assertIn("can now be changed", sl.integration_changed(e))
+
+    def test_a_writable_packages_folder_is_named_in_the_confirmation(self):
+        seen = []
+        a = mock.Mock(yes=False, every=60, on_change=False, timeout=20, cwd=self.cwd, out=None, format="json")
+        a.name = "dash"
+        with mock.patch.object(sl, "writable_site_packages", lambda c: ["/site"]), \
+                mock.patch.object(sl, "person_confirms", lambda what, **k: (seen.append(what), (False, "no"))[1]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sl.integrate_add(a, self.py("pass"))
+        self.assertIn(".pth", seen[0])
+
+    def test_writable_site_packages_asks_python_without_running_its_packages(self):
+        got = sl.writable_site_packages([sys.executable])
+        self.assertIsInstance(got, list)
+        self.assertEqual(sl.writable_site_packages(["/usr/bin/node"]), [])
+
+
+class OneConfirmation(InHome):
+    def test_add_installs_the_service_in_the_same_confirmation(self):
+        seen = []
+        sl.service_installed.return_value = False
+        with mock.patch.object(sl, "service_alive", return_value=None), \
+                mock.patch.object(sl, "person_confirms", lambda what, **k: (seen.append(what), (True, None))[1]), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            a = mock.Mock(yes=False, every=60, on_change=False, timeout=20, cwd=self.cwd, out=None, format="json")
+            a.name = "dash"
+            self.assertEqual(sl.integrate_add(a, self.py("pass")), 0)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("background service", seen[0])
+        sl.service_install_now.assert_called_once_with()
+        self.assertIn("installed and runs it", said.getvalue())
+
+
+class RevokedFailsClosed(InHome):
+    def test_an_unreadable_list_stops_every_entry_until_the_person_adds_again(self):
+        self.add("a", self.py("pass"))
+        old = self.raw()["entries"]["a"]
+        with open(os.path.join(self.home, "integrations-revoked.json"), "w") as f:
+            f.write("not json")
+        sl._REVOKED_SEEN.clear()
+        self.assertIn("can't be read", sl.load_integrations()[0][2])
+        time.sleep(1.1)                                 # approvals are stamped to the second
+        self.add("b", self.py("pass"))                  # the person adds again: the list is rebuilt
+        probs = {n: p for n, _, p in sl.load_integrations()}
+        self.assertIsNone(probs["b"])
+        self.assertIn("old copy", probs["a"])           # approved before the rebuild: taken back
+        d = self.raw()
+        d["entries"]["a"] = old
+        self.write_raw(d)
+        self.assertIn("old copy", {n: p for n, _, p in sl.load_integrations()}["a"])
+
+    def test_deleting_the_list_brings_nothing_back_while_the_process_remembers(self):
+        self.add("a", self.py("pass"))
+        old = self.raw()
+        a = mock.Mock(action="remove")
+        a.name = "a"
+        with contextlib.redirect_stdout(io.StringIO()):
+            sl.integrate_command(a, [], self.cfg)
+        sl.load_integrations()                          # read once (the service reads it every round)
+        os.remove(os.path.join(self.home, "integrations-revoked.json"))
+        self.write_raw(old)
+        self.assertIn("old copy", sl.load_integrations()[0][2])
+
+
+class DashboardFooter(unittest.TestCase):
+    def test_it_points_other_programs_at_the_redacted_report(self):
+        self.assertIn("/api/report", sl.DASHBOARD_HTML)
+        self.assertIn("INTEGRATE.md", sl.DASHBOARD_HTML)
+        self.assertNotIn("Raw data: /api/status", sl.DASHBOARD_HTML)
+
+
 class Metrics(Base):
     def test_metrics_on_the_dashboard_needs_the_key_and_this_computer(self):
         from test_v4_compat import free_port, http, logged, stop, wait_until
@@ -843,6 +1055,11 @@ class GuideExamples(InHome):
         with open(os.path.join(self.cwd, "studio_lock_push.token"), "w") as f:
             f.write("test-token-not-real")
         return p
+
+    def test_the_kuma_recipe_is_as_careful_as_the_worked_example(self):
+        kuma = next(b for b in self.blocks() if "kuma_push.token" in b)
+        for words in ("NoRedirects", "ProxyHandler({})", "hostname"):
+            self.assertIn(words, kuma)
 
     def test_they_compile(self):
         blocks = self.blocks()
