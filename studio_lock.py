@@ -6616,7 +6616,9 @@ GUARD_TICK_SECONDS = 2
 GUARD_BUCKET_SECONDS = 15
 GUARD_RESUME_SECONDS = 30
 GUARD_RESUME_GAP_SECONDS = 20
+GUARD_EFFECT_SECONDS = 45       # after a pause, the next waits this long: paging a paused job out takes a while
 RUNAWAY_PROCS = 200
+COMMIT_WHY = "the system's commit limit is almost full"
 RELIEF_MINUTES = 10
 RELIEF_QUIET_SECONDS = 30       # a model server counts as idle after this long with almost no processor use
 _RELIEF = {}
@@ -6667,10 +6669,11 @@ def pressure_level(ms, st, tnow):
     """("normal" | "tight" | "critical", why or None). Swap growth counts too: the pressure level alone has been
     seen to stay "normal" while a Mac swapped itself to a standstill."""
     crit, tight = [], []
+    commit = IS_WIN and ms.get("commit_free_gb") is not None    # Windows' pressure is how full the commit limit is
     if ms.get("pressure") == "critical":
-        crit.append("the system reports critical memory pressure")
+        crit.append(COMMIT_WHY if commit else "the system reports critical memory pressure")
     elif ms.get("pressure") == "warning":
-        tight.append("the system reports memory pressure")
+        tight.append("the commit limit is nearly full" if commit else "the system reports memory pressure")
     if ms.get("low"):
         crit.append("Windows reports low memory")
     tot, av = ms.get("total_gb"), ms.get("avail_gb")
@@ -6687,7 +6690,9 @@ def pressure_level(ms, st, tnow):
             crit.append("swap grew %.1f GB in a minute" % grew)
         elif grew >= 0.25:
             tight.append("swap grew %.1f GB in a minute" % grew)
-    return ("critical" if crit else "tight" if tight else "normal"), "; ".join(crit or tight) or None
+    crit.sort(key=lambda w: w == COMMIT_WHY)            # commit last: alone it only holds new starts (pausing a job
+    return ("critical" if crit else "tight" if tight else "normal"), "; ".join(crit or tight) or None   # never
+    #                                                     lowers the commit charge)
 
 
 def _win_job_object_pids(root, start):
@@ -6861,7 +6866,8 @@ def _guard_tick(force, startup, cfg):
     level, why = pressure_level(guard_memory(), st, tnow)
     was = st.get("level") or "normal"
     st.update(t=tnow, time=iso(), level=level, why=why, mode=mode, observe=obs)
-    st["bucket"] = max(0.0, float(st.get("bucket") or 0) + (dt if level == "critical" else -dt))
+    st["bucket"] = max(0.0, float(st.get("bucket") or 0) + (dt if level == "critical" and not
+                                                             (why or "").startswith(COMMIT_WHY) else -dt))
     st["normal_since"] = (st.get("normal_since") or tnow) if level == "normal" else None
     st["short_since"] = (st.get("short_since") or tnow) if level != "normal" else None
     try:
@@ -6920,7 +6926,7 @@ def _guard_tick(force, startup, cfg):
         elif startup:
             need = False
         else:
-            need = (tnow - st["normal_since"] < GUARD_RESUME_SECONDS
+            need = (tnow - st["normal_since"] < GUARD_RESUME_SECONDS * min(20, 2 ** (int(x.get("n") or 1) - 1))
                     or tnow - float(st.get("resumed") or 0) < GUARD_RESUME_GAP_SECONDS)
         if need:
             keep.append(x)
@@ -6934,8 +6940,10 @@ def _guard_tick(force, startup, cfg):
         audit("resume", text, owner=x["owner"], job=x["job"], ticket=x.get("ticket"))
         log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"])
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
-    if mode != "off" and holds and (st["bucket"] >= GUARD_BUCKET_SECONDS or (fast and level != "normal")):
-        cands = [h for h in (fast or holds) if h["id"] not in paused and not h.get("guard_allow")]
+    waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
+    if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (fast and level != "normal")):
+        cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
+                 if h["id"] not in paused and not h.get("guard_allow")]                  # job that grows
         if cands:
             def rank(h):
                 r = growth(h["id"])[0]
@@ -6952,6 +6960,10 @@ def _guard_tick(force, startup, cfg):
             else:
                 x = pause_job(v, t, "memory", reason, ask=mode == "ask", level=level_of(v, pr)[0])
                 if x:
+                    n = st.setdefault("pauses", {})
+                    n[v["id"]] = x["n"] = int(n.get(v["id"]) or 0) + 1       # paused again: it waits longer to resume
+                    st["pauses"] = {k: c for k, c in n.items() if k in {h["id"] for h in b["holds"]}}
+                    st["last_pause"] = tnow
                     keep.append(x)
                     marks.append((x, ("memory", reason)))
                     audit("pause", text, owner=v.get("owner"), job=v.get("job"), ticket=v.get("ticket"))

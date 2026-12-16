@@ -14,6 +14,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_v4_m3 import Base, SCRIPT, sl  # noqa: E402,F401
+from test_v4_m4 import Jobs  # noqa: E402
 
 
 def audit_rows(home):
@@ -281,6 +282,57 @@ class LockdownIsFinal(Base):
                                                                               "why": "stopped by the person"})
         sl.save_ticket({"id": "t00000001", "state": "waiting", "why": "old copy"})
         self.assertEqual(self.ticket("t00000001")["state"], "stopped")   # an old copy never writes it back
+
+
+class GuardOnlyWhenItHelps(Jobs):
+    """Review of M4a, should-fix 6: pause only a growing job, one at a time, never for the commit limit alone, and a
+    job paused again waits longer to resume."""
+    def test_a_job_that_isnt_growing_is_never_paused(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        self.live("cpu=10,avail=1,total=64")
+        self.seed(level="critical", bucket=20, trees={})
+        sl.guard_tick(force=True)
+        self.assertIsNone(sl.paused_item(h["id"]))
+
+    def test_one_pause_then_wait_for_its_effect(self):
+        jobs = [self.job(), self.job()]
+        self.board(holds=[h for _, _, h in jobs])
+        self.live("cpu=10,avail=1,total=64")
+        self.seed(level="critical", bucket=20)
+        sl.guard_tick(force=True)
+        self.seed(level="critical", bucket=20, last_pause=time.time() - 5,
+                  pauses=sl._read_json(os.path.join(self.home, "guard.json"))["pauses"])
+        sl.guard_tick(force=True)
+        self.assertEqual(sum(1 for _, _, h in jobs if sl.paused_item(h["id"])), 1)
+
+    def test_the_commit_limit_alone_only_holds_new_starts(self):
+        st = {}
+        with mock.patch.object(sl, "IS_WIN", True):
+            level, why = sl.pressure_level({"pressure": "critical", "commit_free_gb": 0.5}, st, time.time())
+        self.assertEqual((level, why), ("critical", sl.COMMIT_WHY))
+        p, f, h = self.job()
+        self.board(holds=[h])
+        self.seed(level="critical", bucket=10)
+        with mock.patch.object(sl, "pressure_level", lambda ms, st, t: ("critical", sl.COMMIT_WHY)):
+            for _ in range(3):
+                sl.guard_tick(force=True)
+        self.assertIsNone(sl.paused_item(h["id"]))
+        self.assertIn("commit limit", sl.guard_hold() or "")
+
+    def test_paused_again_waits_longer_to_resume(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        item = {"hold": h["id"], "owner": "a", "job": "tests", "kind": "memory", "why": "x", "time": sl.iso(),
+                "host": socket.gethostname(), "n": 3, "procs": [[p.pid, sl.pid_start(p.pid), None]]}
+        sl.write_json(os.path.join(self.home, "paused.json"), {"items": [item]})
+        self.live("cpu=10,avail=40,total=64")
+        self.seed(level="normal", normal_since=time.time() - 40)
+        sl.guard_tick(force=True)
+        self.assertTrue(sl.paused_item(h["id"]))                      # the third pause: 2 minutes of normal first
+        self.seed(level="normal", normal_since=time.time() - 130)
+        sl.guard_tick(force=True)
+        self.assertIsNone(sl.paused_item(h["id"]))
 
 
 if __name__ == "__main__":

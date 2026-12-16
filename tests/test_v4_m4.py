@@ -109,6 +109,12 @@ class Jobs(Base):
             return x.read() != a
 
     def seed(self, **st):
+        """The guard's saved state; every booked job counts as growing (+2 GB a minute) unless trees are given."""
+        try:
+            ids = [h["id"] for h in self.read_board()["holds"]]
+        except OSError:
+            ids = []
+        st.setdefault("trees", {i: [[time.time() - 30, 1, -1.0]] for i in ids})
         sl.write_json(os.path.join(self.home, "guard.json"), dict({"t": time.time() - 2}, **st))
 
 
