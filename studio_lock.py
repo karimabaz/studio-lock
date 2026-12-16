@@ -729,7 +729,7 @@ def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False):
     if learned:
         d_cpu, d_mem = learned[0], learned[1]
         d_gpu = d_gpu or learned[2]
-    named_gpu = any((cfg["resources"].get(n) or {}).get("gpu") or n == "gpu" for n in names)
+    named_gpu = any((cfg["resources"].get(n) or {}).get("gpu") for n in names)
     if cpu is not None or mem is not None or gpu:
         src = "given"
     m = machine(cfg)
@@ -843,8 +843,8 @@ def waited_minutes(owner, job):
 def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, gpu=False, wait=0, via="claim"):
     if minutes > MAX_HOLD_MINUTES:
         sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
+    gpu = gpu or "gpu" in names            # check before "gpu" is taken out of the names, or it is lost
     names = sorted(set(check_name(n) for n in names if n != "gpu"))
-    gpu = gpu or "gpu" in names
     c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu)
     deadline = time.time() + min(max(wait, 0), MAX_WAIT_MINUTES) * 60
     while True:
