@@ -110,9 +110,10 @@ class Linux(Base):
                    os.path.join(self.root, "sys/bus/usb/devices/1-2:1.0"))
         os.symlink(os.path.join(self.root, "sys/devices/pci0/usb1/1-5/1-5:1.0"),
                    os.path.join(self.root, "sys/bus/usb/devices/1-5:1.0"))
-        patch = mock.patch.object(sl, "HW_ROOT", self.root)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(sl, "HW_ROOT", self.root), mock.patch.object(sl.sys, "platform", "linux"),
+                      mock.patch.object(sl, "IS_WIN", False)):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def test_everything_on_a_linux_box_is_found(self):
         got = sl._hw_linux()

@@ -753,7 +753,7 @@ _HW_VR = re.compile(r"oculus|meta quest|\bquest [23s]|\brift\b|valve index|\bviv
                     r"\bpico [0-9a-z]|psvr|\bhmd\b|\bvr headset", re.I)
 _HW_VIRTUAL = re.compile(r"virtual|\bobs\b|snap camera|manycam|droidcam|epoccam|loopback|blackhole|soundflower|"
                          r"nvidia broadcast|voicemeeter|vb-audio|stereo mix|remote audio|dummy|\bcable (in|out)|"
-                         r"v4l2|unknown|hdmi|displayport|\bnvidia\b.*\baudio\b|wave link", re.I)
+                         r"v4l2|unknown|\bnull\b|hdmi|displayport|\bnvidia\b.*\baudio\b|wave link", re.I)
 _HW_CAPTURE = re.compile(r"capture|cam ?link|elgato|avermedia|magewell|hd60|\bhdmi to usb|game ?bridge|"
                          r"video grabber|\bgc[0-9]{3}\b", re.I)
 _HW_MIDI = re.compile(r"midi|launchpad|keystation|\bmpk\b|apc ?mini|\bpush [23]\b|maschine|\bnanokey|\blaunchkey",
