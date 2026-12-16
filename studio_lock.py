@@ -7747,7 +7747,7 @@ def _files(root, deadline):
     """The files under a folder (links never followed), until the deadline; then None last, to say it stopped."""
     stack = [root]
     while stack:
-        if time.time() > deadline:
+        if time.time() >= deadline:                     # >=: Windows' clock moves in steps of about 15 ms
             yield None
             return
         try:
