@@ -638,6 +638,9 @@ class Disk(Base):
         sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [{"name": "ollama", "models": [models]}]})
         sl._TOOLS.clear()
         self.addCleanup(sl._TOOLS.clear)
+        home = mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home})   # models: inside home
+        home.start()
+        self.addCleanup(home.stop)
         from io import StringIO
         with mock.patch.object(sl, "_cache_dirs", lambda: [("pip cache", cache, "pip cache purge")]), \
                 mock.patch("sys.stdout", new_callable=StringIO) as out:
@@ -646,8 +649,9 @@ class Disk(Base):
         self.assertEqual(got["build output"]["command"], "cargo clean (in %s)" % root)
         self.assertAlmostEqual(got["build output"]["gb"], 0.02, places=2)
         self.assertEqual(got["cache"]["command"], "pip cache purge")
-        self.assertEqual(got["unused model"]["command"], "ollama rm llama3:8b")
-        self.assertAlmostEqual(got["unused model"]["gb"], 4.0, places=2)
+        model = got["old model" if os.name == "nt" else "unused model"]   # Windows: no reliable last use (review 10)
+        self.assertEqual(model["command"], "ollama rm llama3:8b")
+        self.assertAlmostEqual(model["gb"], 4.0, places=2)
         self.assertNotIn(os.path.join(root, "app", "build"), json.dumps(got))
         self.assertTrue(os.path.exists(os.path.join(root, "target", "debug", "big.bin")))   # nothing deleted
         with mock.patch.object(sl, "SCAN_SECONDS", 0.0), mock.patch.object(sl, "_cache_dirs", lambda: []), \

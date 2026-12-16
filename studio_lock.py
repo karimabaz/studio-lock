@@ -162,6 +162,17 @@ def parse_time(s):
         return None
 
 
+def local_text(s):
+    """An ISO time as this computer's local time with its zone, e.g. "2026-12-20 09:00 EST (UTC-05:00)"."""
+    t = parse_time(s)
+    if t is None:
+        return str(s)
+    t = t.astimezone()
+    off = t.strftime("%z")
+    return "%s %s(UTC%s:%s)" % (t.strftime("%Y-%m-%d %H:%M"), (t.tzname() + " ") if t.tzname() and not
+                                t.tzname().startswith(("+", "-")) else "", off[:3], off[3:])
+
+
 def minutes_since(s):
     t = parse_time(s)
     return (now() - t).total_seconds() / 60 if t else None
@@ -3929,8 +3940,8 @@ def status_text(cfg):
         lines.append("  memory guard: %s" % g["mode"])
     if s["observe"]:
         lines.append("  observe-only: Studio Lock writes down what it would do by itself (audit.jsonl) and does none "
-                     "of it. %s" % ("It acts by itself from %s on; nothing to do." % s["observe_until"].replace("T", " ")
-                                    [:16] if s.get("observe_until") else "`studio_lock observe off` to let it act."))
+                     "of it. %s" % ("It acts by itself from %s on; nothing to do." % local_text(s["observe_until"])
+                                    if s.get("observe_until") else "`studio_lock observe off` to let it act."))
     if s["priorities"]["ignored"]:
         lines.append("  NOTE: " + s["priorities"]["ignored"])
     for o in s["offers"]:
@@ -6767,7 +6778,8 @@ def observing(cfg=None, pr=None):
 
 
 def parse_until(text):
-    """`observe until` takes hours (72, 72h), days (3d) or a date and time (2026-12-20 or 2026-12-20T09:00)."""
+    """`observe until` takes hours (72, 72h), days (3d) or a date and time (2026-12-20 or 2026-12-20T09:00), read as
+    this computer's local time unless it names a zone (Z or +HH:MM)."""
     m = re.match(r"^(\d+(?:\.\d+)?)\s*([hd]?)$", (text or "").strip().lower())
     if m:
         hours = float(m.group(1)) * (24 if m.group(2) == "d" else 1)
@@ -6847,7 +6859,8 @@ def setting_command(name, value, until=None):
     person's terminal. `observe until`: observe-only now, live by itself at that time (nobody has to do anything)."""
     pr = load_priorities()
     d = json.loads(json.dumps(pr["data"]))
-    what = "%s becomes %s" % (name, value) + (" %s, then Studio Lock acts by itself" % until if until else "")
+    what = "%s becomes %s" % (name, value) + (" %s, then Studio Lock acts by itself" % local_text(until) if until
+                                              else "")
     ok, why = person_confirms(what)
     if not ok:
         print("studio_lock: not changed: %s." % why)
@@ -7214,6 +7227,8 @@ def tools():
                     t[k] = [int(x) for x in v if 0 < int(x) < 65536]
                 elif k == "knobs":
                     t[k] = [str(x) for x in v if KNOB_OK.match(str(x))]
+                elif k == "models":                     # only folders inside the home folder, never / or C:\\
+                    t[k] = [str(x) for x in v if isinstance(x, str) and _under_home(x)]
                 elif v is None or (isinstance(v, list) and all(isinstance(x, str) for x in v)):
                     t[k] = v
         except (KeyError, TypeError, ValueError) as ex:
@@ -7222,6 +7237,12 @@ def tools():
         t["rx"] = tool_rx(t)
     _TOOLS.update(key=key, list=list(out.values()))
     return _TOOLS["list"]
+
+
+def _under_home(p):
+    home = os.path.normcase(os.path.realpath(os.path.expanduser("~")))
+    got = os.path.normcase(os.path.realpath(os.path.expanduser(p)))
+    return got != home and got.startswith(home.rstrip("\\/") + os.sep)
 
 
 def tool_rx(t):
@@ -7689,8 +7710,41 @@ def pdh_values(paths, gap=0.0):
         pdh.PdhCloseQuery(q)
 
 
+def _linked(e):
+    """A link of any kind: a symlink, or on Windows a junction or other reparse point (pnpm's node_modules)."""
+    try:
+        if e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction()):
+            return True
+        return bool(getattr(e.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)   # REPARSE_POINT
+    except OSError:
+        return True
+
+
+def _files(root, deadline):
+    """The files under a folder (links never followed), until the deadline; then None last, to say it stopped."""
+    stack = [root]
+    while stack:
+        if time.time() > deadline:
+            yield None
+            return
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        if _linked(e):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            yield e.path
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
 def _size(root, deadline):
-    """(GB, complete) of a folder, counted until the deadline. Links are not followed."""
+    """(GB, complete) of a folder, counted until the deadline. Links (and Windows junctions) are not followed."""
     total, stack = 0, [root]
     while stack:
         if time.time() > deadline:
@@ -7699,6 +7753,8 @@ def _size(root, deadline):
             with os.scandir(stack.pop()) as it:
                 for e in it:
                     try:
+                        if _linked(e):
+                            continue
                         if e.is_dir(follow_symlinks=False):
                             stack.append(e.path)
                         elif e.is_file(follow_symlinks=False):
@@ -7711,11 +7767,18 @@ def _size(root, deadline):
 
 
 def _last_used_days(p):
+    """Days since a file was last used: its access time, except on Windows, where NTFS often doesn't keep that up to
+    date, so there only since it was downloaded or changed (see AGE_WORDS)."""
     try:
         st = os.stat(p)
-        return (time.time() - max(st.st_atime, st.st_mtime)) / 86400
+        return (time.time() - (st.st_mtime if IS_WIN else max(st.st_atime, st.st_mtime))) / 86400
     except OSError:
         return None
+
+
+def _age_words(days):
+    return ("downloaded or changed %d days ago" % days if IS_WIN else
+            "not used for %d days (by file access time)" % days)
 
 
 def _cache_dirs():
@@ -7790,7 +7853,7 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                 continue
             names = {e.name for e in entries}
             for e in entries:
-                if not e.is_dir(follow_symlinks=False) or e.name == ".git":
+                if _linked(e) or not e.is_dir(follow_symlinks=False) or e.name == ".git":
                     continue
                 if e.name in BUILD_DIRS:
                     rule = BUILD_DIRS[e.name]
@@ -7807,34 +7870,40 @@ def disk_report(roots=(), as_json=False, unused_days=30):
         if where and os.path.isdir(where):
             gb, done = _size(where, time.time() + SCAN_SECONDS)
             add("cache", where, gb, done, cmd, name)
+    kind = "old model" if IS_WIN else "unused model"   # Windows: no reliable last use, so no "unused" claim
     for tool in tools():
         for folder in (os.path.expanduser(x) for x in tool["models"]):
             man = os.path.join(folder, "manifests")
+            end = time.time() + SCAN_SECONDS            # every model folder is walked for at most this long
             if tool["name"] == "ollama" and os.path.isdir(man):
-                for dp, _, files in os.walk(man):
-                    for f in files:
-                        mp = os.path.join(dp, f)
-                        days = _last_used_days(mp)
-                        try:
-                            layers = (_read_json(mp, {}) or {}).get("layers") or []
-                            gb = sum(float(x.get("size") or 0) for x in layers) / 2 ** 30
-                        except (TypeError, ValueError, AttributeError):
-                            continue
-                        model = "%s:%s" % (os.path.basename(dp), f)
-                        if days is not None and days >= unused_days:
-                            add("unused model", mp, gb, True, " ".join(tool["remove"]).replace("{model}", model),
-                                "%s model %s, not used for %d days (by file access time)" % (tool["friendly"], model,
-                                                                                            days))
+                for mp in _files(man, end):
+                    if mp is None:
+                        items.append({"kind": "note", "path": man, "gb": 0, "complete": False, "command": None,
+                                      "note": "stopped looking for models after %g s" % SCAN_SECONDS})
+                        break
+                    dp, f = os.path.split(mp)
+                    days = _last_used_days(mp)
+                    try:
+                        layers = (_read_json(mp, {}) or {}).get("layers") or []
+                        gb = sum(float(x.get("size") or 0) for x in layers) / 2 ** 30
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                    model = "%s:%s" % (os.path.basename(dp), f)
+                    if days is not None and days >= unused_days:
+                        add(kind, mp, gb, True, " ".join(tool["remove"]).replace("{model}", model),
+                            "%s model %s, %s" % (tool["friendly"], model, _age_words(days)))
             elif os.path.isdir(folder):
-                for dp, _, files in os.walk(folder):
-                    for f in files:
-                        mp = os.path.join(dp, f)
-                        days = _last_used_days(mp)
-                        if f.endswith((".gguf", ".safetensors", ".bin", ".ckpt", ".pt", ".pth", ".onnx")) and \
-                                days is not None and days >= unused_days:
-                            add("unused model", mp, os.path.getsize(mp) / 2 ** 30, True, None,
-                                "%s model, not used for %d days (by file access time); remove it in %s" % (
-                                    tool["friendly"], days, tool["friendly"]))
+                for mp in _files(folder, end):
+                    if mp is None:
+                        items.append({"kind": "note", "path": folder, "gb": 0, "complete": False, "command": None,
+                                      "note": "stopped looking for models after %g s" % SCAN_SECONDS})
+                        break
+                    days = _last_used_days(mp)
+                    if mp.endswith((".gguf", ".safetensors", ".bin", ".ckpt", ".pt", ".pth", ".onnx")) and \
+                            days is not None and days >= unused_days:
+                        add(kind, mp, os.path.getsize(mp) / 2 ** 30, True, None,
+                            "%s model, %s; remove it in %s" % (tool["friendly"], _age_words(days),
+                                                               tool["friendly"]))
     items.sort(key=lambda x: -x["gb"])
     ds = disk_state(roots[0])
     out = {"studio_lock": __version__, "free_gb": round(ds["free_gb"], 1) if ds else None,

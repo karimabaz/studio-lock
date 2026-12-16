@@ -829,5 +829,80 @@ class DiskRules(Base):
         self.assertIn("percentile", basis)
 
 
+class LocalTimes(Base):
+    """Review 8: observe-until dates are this computer's local time, and shown with the zone."""
+    @unittest.skipUnless(hasattr(time, "tzset"), "the time zone is set through TZ (POSIX)")
+    def test_a_date_without_a_zone_is_local_and_shown_with_it(self):
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+
+        def back():
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+        self.addCleanup(back)
+        ahead = "%d-12-20T09:00" % (sl.now().year + 1)
+        got = sl.parse_until(ahead)
+        self.assertTrue(got.startswith(ahead + ":00-05:00"), got)
+        self.assertIn("09:00", sl.local_text(got))
+        self.assertIn("UTC-05:00", sl.local_text(got))
+        self.assertIn("04:00", sl.local_text("%d-12-20T09:00:00Z" % (sl.now().year + 1)))   # 09:00 UTC, shown local
+
+
+class DiskReportBounds(Base):
+    """Review 9 and 10: model folders are walked with a deadline, a catalog can't point the walk outside home, links
+    and junctions are never followed, and Windows never claims a model is unused."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        sl._TOOLS.clear()
+        self.addCleanup(sl._TOOLS.clear)
+        p = mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_catalog_model_folders_only_inside_home(self):
+        inside = os.path.join(self.home, "models")
+        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+            {"name": "mine", "programs": ["mine"], "models": ["/", "C:\\", self.home, "~", inside, "~/models"]}]})
+        t = {x["name"]: x for x in sl.tools()}
+        self.assertEqual(t["mine"]["models"], [inside, "~/models"])
+
+    def test_model_walks_stop_at_the_deadline_and_say_so(self):
+        inside = os.path.join(self.home, "models")
+        os.makedirs(os.path.join(inside, "a"))
+        open(os.path.join(inside, "a", "m.gguf"), "w").close()
+        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+            {"name": "mine", "programs": ["mine"], "models": [inside]}]})
+        import io
+        with mock.patch.object(sl, "SCAN_SECONDS", 0.0), mock.patch.object(sl, "_cache_dirs", lambda: []), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            sl.disk_report([os.path.join(self.home, "app")], as_json=True)
+        notes = [x for x in json.loads(out.getvalue())["items"] if x["kind"] == "note" and x["path"] == inside]
+        self.assertTrue(notes, out.getvalue())
+        self.assertIn("stopped looking for models", notes[0]["note"])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra rights on Windows")
+    def test_links_are_never_followed(self):
+        outside = os.path.join(self.home, "outside")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "big.bin"), "wb") as f:
+            f.write(b"x" * 2 ** 20)
+        root = os.path.join(self.home, "walk")
+        os.makedirs(root)
+        os.symlink(outside, os.path.join(root, "link"))
+        self.assertEqual(list(sl._files(root, time.time() + 5)), [])
+        self.assertEqual(sl._size(root, time.time() + 5), (0.0, True))
+
+    def test_windows_says_downloaded_or_changed_not_unused(self):
+        with mock.patch.object(sl, "IS_WIN", True):
+            self.assertEqual(sl._age_words(40), "downloaded or changed 40 days ago")
+        with mock.patch.object(sl, "IS_WIN", False):
+            self.assertIn("not used for 40 days", sl._age_words(40))
+
+
 if __name__ == "__main__":
     unittest.main()
