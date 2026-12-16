@@ -3967,8 +3967,20 @@ def presence(b):
     return {"state": state, "idle_seconds": round(idle) if idle is not None else None, "why": why}
 
 
+def _fake_presence():
+    """Tests pin the readings with STUDIO_LOCK_FAKE_LIVE; then presence reads only its "idle=" (seconds), if any."""
+    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")
+    if fake is None:
+        return False, None
+    d = dict(p.split("=") for p in fake.split(",") if "=" in p)
+    return True, float(d["idle"]) if "idle" in d else None
+
+
 def _idle_seconds():
     """Seconds since the last keyboard or mouse input, or None where the system doesn't say."""
+    fake, idle = _fake_presence()
+    if fake:
+        return idle
     if IS_WIN:
         import ctypes
 
@@ -4006,7 +4018,7 @@ def _idle_seconds():
 
 def _screen_busy():
     """Windows: a full-screen app, game or presentation is on."""
-    if not IS_WIN:
+    if not IS_WIN or _fake_presence()[0]:
         return []
     import ctypes
     st = ctypes.c_int(0)
@@ -4018,6 +4030,8 @@ def _screen_busy():
 def _av_in_use():
     """The camera or microphone in use, where that can be read without special permission."""
     out = []
+    if _fake_presence()[0]:
+        return out
     if IS_WIN:
         import winreg
         base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
