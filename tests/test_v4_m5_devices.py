@@ -370,8 +370,8 @@ class Lifecycle(Base):
 
     def test_a_failed_look_forgets_nothing(self):
         self.merge(self.raw)
-        with mock.patch.object(sl, "_hw_linux", side_effect=OSError("x")), mock.patch.object(sl.sys, "platform",
-                                                                                              "linux"), \
+        with mock.patch.object(sl, "_hw_linux", side_effect=OSError("x")), \
+                mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False), \
                 mock.patch.object(sl.time, "time", return_value=time.time() + sl.HW_FORGET_SECONDS * 5):
             sl.merge_detected(self.cp, quiet=True, fresh=True)
         self.assertIn("camera-webcam-c920", sl.load_config(self.cp)["resources"])
@@ -383,7 +383,7 @@ class Lifecycle(Base):
 
     def test_a_booking_is_not_slowed_or_failed_by_the_look(self):
         with mock.patch.object(sl, "_hw_linux", side_effect=RuntimeError("bad")), \
-                mock.patch.object(sl.sys, "platform", "linux"):
+                mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False):
             r = sl.merge_detected(self.cp, quiet=True)
         self.assertEqual(r, ([], []))
 
