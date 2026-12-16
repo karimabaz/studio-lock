@@ -1332,7 +1332,7 @@ def board_shape_ok(b):
     """Every field Studio Lock and v3 read has the type they expect, so a mangled board is refused as corrupt
     (everyone waits) instead of being read as empty (everything running unbooked)."""
     def num(v):
-        return v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+        return v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v))
     if not all(isinstance(b.get(k, d), t) for k, d, t in (("holds", [], list), ("queue", [], list),
                                                         ("down", {}, dict))):
         return False
@@ -1432,6 +1432,8 @@ def hold_stale(h):
     why = proc_gone(h.get("pid"), h.get("pid_start"))
     if why and h.get("job_pid") and not proc_gone(h["job_pid"], h.get("job_pid_start")):
         return None
+    if why and h.get("runner_pid") and not proc_gone(h["runner_pid"], h.get("runner_start")):
+        return None                                     # the job ended: its run or runner releases (and measures) it
     return why
 
 
@@ -2087,7 +2089,7 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
     why = device_refusal(b, names, untracked, {"encoders": m.get("encoders")})
     if why:
         return why
-    gpu, mem = booked(b)[2], sum(counted_mem(h, beside) for h in b["holds"])
+    gpu, mem = booked(b)[2], sum(counted_mem(h, beside, me) for h in b["holds"])
     if mem + c["mem_gb"] > m["budget_memory_gb"] + 1e-9:
         return ("not enough room in the shared memory: this job needs %.1f GB (%s); %.1f GB of %.0f GB is free%s" %
                 (c["mem_gb"], c.get("basis") or c["source"], max(0.0, m["budget_memory_gb"] - mem),
@@ -2170,7 +2172,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
                                      bool(q.get("waiting_on_purpose")), q))
         if len(waiting) == 1:
             return None
-        running = [dict(cpu=asked_cpu(h), mem_gb=counted_mem(h, m.get("beside")), gpu=gpu_exclusive(h),
+        running = [dict(cpu=asked_cpu(h), mem_gb=counted_mem(h, m.get("beside"), me), gpu=gpu_exclusive(h),
                         resources=h.get("resources") or [], type=h.get("type"),
                         finish=max(0.5, float(h.get("expected_minutes") or 0) - (minutes_since(h.get("started")) or 0)))
                    for h in b["holds"]]
@@ -2317,7 +2319,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 ids, b2 = {h["id"] for h in pick}, json.loads(json.dumps(b))
                 for h in b2["holds"]:
                     if h["id"] in ids:
-                        h["paused"] = "priority"
+                        h.update(paused="priority", paused_for=wait_key(entry))
                 if not (refusal_v4(b2, me, c, names, lv, untracked, mode, m, m["beside"]) or
                         disk_refusal(cfg, b2, c, where) or arbiter(b2)) and \
                         make_room(b, entry, c, m, pr, pick):
@@ -3453,13 +3455,13 @@ def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=()
         cand = {p: (pid_start(p), None) for p in (_win_job_pids(job) if job else []) if p != root and p in t}
     else:
         cand = {p: v for p, v in (seen or {}).items() if p in t and p != root and _same_process(p, v[0], v[1], t)}
-        group = os.getpgrp() if sys.platform == "darwin" else None   # macOS has no subreaper: orphans of this
+        groups = {os.getpgrp(), root} if sys.platform == "darwin" else set()   # macOS has no subreaper: orphans
         cand.update({p: (pid_start(p), _sig(r[3])) for p, r in t.items() if p != root and p not in before and (
-            sys.platform.startswith("linux") and r[0] == os.getpid()
-            or group is not None and r[0] == 1 and r[1] == group)})   # process group (the job stays in it)
+            sys.platform.startswith("linux") and r[0] == os.getpid()       # of this process group, or of the job's
+            or groups and r[0] == 1 and r[1] in groups)})                    # own (the job stays in it)
     ok = marked(cand, token)                            # only what carries this job's marker
     cand = {p: v for p, v in cand.items() if p in ok}
-    keep = kept_pids(t, [h for h in holds if str(h.get("pid")) != str(os.getpid())])   # not this job's own
+    keep = kept_pids(t, [h for h in holds if str(os.getpid()) not in (str(h.get("pid")), str(h.get("runner_pid")))])
     done, note = [], []
     for p in sorted(cand):
         what = program(full_command(p) or t[p][3])
@@ -3897,7 +3899,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         else:
             import resource
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
-            p = subprocess.Popen(cmd, preexec_fn=_job_preexec, **streams)
+            grp = _own_group()
+            p = subprocess.Popen(cmd, preexec_fn=lambda: _job_preexec(grp), **streams)
     finally:
         for _, fh, _ in files:                          # the job has its own copy now
             fh.close()
@@ -4526,10 +4529,26 @@ def private_files():
         pass
 
 
-def _job_preexec():
-    """POSIX, in the job's process just before it starts: lower priority, and the caller's own umask."""
+def _own_group():
+    """Start the job in its own process group? Only when no terminal is attached (an agent's call): then the agent
+    leaving while the guard has the job paused can't get it killed (an orphaned group with a stopped member is sent
+    SIGHUP). At a terminal the job stays in the terminal's group, so Ctrl+C still reaches it."""
+    try:
+        return not os.isatty(0)
+    except (OSError, ValueError):
+        return True
+
+
+def _job_preexec(own_group=False):
+    """POSIX, in the job's process just before it starts: lower priority, the caller's own umask, and (for an agent's
+    call) its own process group."""
     if "job" in _UMASK:
         os.umask(_UMASK["job"])
+    if own_group:
+        try:
+            os.setpgid(0, 0)
+        except OSError:
+            pass
     os.nice(5)
 
 
@@ -5837,7 +5856,10 @@ def note_job(hold_id, pid, token=None):
             b = load_board()
             for x in b["holds"]:
                 if x.get("id") == hold_id:
-                    x.update(job_pid=pid, job_pid_start=pid_start(pid), job_token=token)
+                    ps = pid_start(pid)
+                    if not x.get("runner_pid"):         # "pid" is what v3 and the kit check: the job, not this
+                        x.update(runner_pid=x.get("pid"), runner_start=x.get("pid_start"))   # run (as tickets do)
+                    x.update(job_pid=pid, job_pid_start=ps, job_token=token, pid=pid, pid_start=ps)
             save_board(b)
     except BoardError:
         pass
@@ -6265,7 +6287,7 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
     others = [q for q in b["queue"] if active(q) and not same(q, key)]
     if not others or is_light({"cpu": asked_cpu(me), "mem_gb": float(me["mem_gb"]), "gpu": me["gpu"]}):
         return None                                     # light jobs never wait for the line, as with fair turns
-    mem = sum(counted_mem(h, m.get("beside")) for h in b["holds"])
+    mem = sum(counted_mem(h, m.get("beside"), me) for h in b["holds"])
     gpu = any(gpu_exclusive(h) for h in b["holds"])
     taken = {n for h in b["holds"] for n in one_at_a_time(h.get("resources"), m)} | set(b["down"])
     for q, sc, parts in ranked(others + [me], pr, k, hours):
@@ -6380,10 +6402,20 @@ def stuck_info(h, cfg, beside=None):
     return {"idle_minutes": round(idle), "start_beside": bool(beside and idle >= float(beside))}
 
 
-def counted_mem(h, beside=None):
+def _key_of(me):
+    """The wait key (wait_key) of a job seen as a queue entry or as the (owner, job[, ticket]) tuple."""
+    if isinstance(me, dict):
+        return wait_key(me)
+    if isinstance(me, (tuple, list)) and len(me) >= 2:
+        return me[2] if len(me) > 2 and me[2] else "%s\n%s" % (me[0], me[1])
+    return None
+
+
+def counted_mem(h, beside=None, me=None):
     """The memory a booking counts for: what it booked, or, once it has been stuck past the person's timeout, what
-    it really uses (never more than it booked). Nothing while it is paused for the person's urgent work."""
-    if h.get("paused") == "priority":
+    it really uses (never more than it booked). While it is paused for the person's urgent work it counts nothing,
+    but only for that urgent job (`me`): for everyone else its room is still taken, since it resumes later."""
+    if h.get("paused") == "priority" and (h.get("paused_for") is None or h.get("paused_for") == _key_of(me)):
         return 0.0
     mem = float(h.get("mem_gb") or 0)
     idle = idle_minutes(h)
@@ -6456,6 +6488,21 @@ def save_ticket(t):
     write_json(ticket_file(t["id"]), t)
 
 
+def save_ticket_final(t, seconds=600):
+    """The job's result, saved even through a full disk (retried for up to 10 minutes), so a finished job never reads
+    as lost and gets run again."""
+    end, pause = time.time() + seconds, 2.0
+    while True:
+        try:
+            return save_ticket(t)
+        except OSError as e:
+            if time.time() >= end:
+                raise
+            log_event("ticket_save_retry", ticket=t.get("id"), why="%s: %s" % (type(e).__name__, e))
+            time.sleep(pause)
+            pause = min(30.0, pause * 2)
+
+
 TICKET_DONE = ("done", "failed", "lost") + TICKET_FINAL
 HEAD_STATE = re.compile(rb'^\{\s*"id"\s*:\s*"t[0-9a-f]{8}"\s*,\s*"state"\s*:\s*"([a-z]+)"')   # how tickets start
 
@@ -6498,7 +6545,10 @@ def ticket_check(t):
         t.update(state="lost", ended=iso(), why="its runner stopped (%s)%s" % (why, (
             "; its job (process %s) was still running, and Studio Lock never stops it" % t["job_pid"]) if job
             else ""))
-        save_ticket(t)
+        try:
+            save_ticket(t)
+        except OSError:                                 # a full disk: it reads lost now and is saved next time
+            pass
         log_event("ticket_lost", owner=t.get("owner"), job=t.get("job"), ticket=t["id"], why=t["why"])
     return t
 
@@ -6800,7 +6850,7 @@ def run_ticket(tid, command):
             t.update(state="stopped", why="stopped by the person (break the glass)")
         if hit:
             t.update(explanation=hit["why"], next=hit["next"], why_code=hit["why_code"])
-        save_ticket(t)
+        save_ticket_final(t)
     return 0
 
 
@@ -8815,7 +8865,7 @@ def person_level(q, pr):
 
 def urgent_refusal(b, me, m, pr):
     mine = LEVELS.index(level_of(me, pr)[0])
-    mem = sum(counted_mem(h, m.get("beside")) for h in b["holds"])
+    mem = sum(counted_mem(h, m.get("beside"), me) for h in b["holds"])
     gpu = any(gpu_exclusive(h) for h in b["holds"])
     for q in b["queue"]:
         lvl = person_level(q, pr) if active(q) and wait_key(q) != wait_key(me) else None
@@ -8849,7 +8899,7 @@ def room_to_make(b, me, c, m, pr):
     lvl = person_level(me, pr)
     if not lvl or not swap_ok():
         return None
-    need = sum(counted_mem(h, m.get("beside")) for h in b["holds"]) + c["mem_gb"] - m["budget_memory_gb"]
+    need = sum(counted_mem(h, m.get("beside"), me) for h in b["holds"]) + c["mem_gb"] - m["budget_memory_gb"]
     host = socket.gethostname()
     cands = sorted([h for h in b["holds"] if h.get("pausable") and not h.get("paused") and h.get("job_pid")
                     and h.get("host") in (None, host) and v4_owner(h.get("owner"))
@@ -8860,7 +8910,7 @@ def room_to_make(b, me, c, m, pr):
         if freed >= need - 1e-9:
             break
         pick.append(h)
-        freed += counted_mem(h, m.get("beside"))
+        freed += counted_mem(h, m.get("beside"), me)
     return pick if pick and freed >= need - 1e-9 else None
 
 
@@ -8883,7 +8933,7 @@ def make_room(b, me, c, m, pr, pick):
                                   "items": (d.get("items") or []) + done + [x]}))
                 if x:
                     done.append(x)
-                    h.update(paused="priority", paused_why=why)
+                    h.update(paused="priority", paused_why=why, paused_for=wait_key(me))
                     audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), owner=h.get("owner"),
                           job=h.get("job"), ticket=h.get("ticket"))
                     log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why)
@@ -9080,6 +9130,20 @@ def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal", record=N
     return x if x["procs"] else None
 
 
+def _paused_from_board(h, t):
+    """A pause record rebuilt from a booking marked paused (when the paused list itself can't be read): its job's
+    processes, proven by the job's marker. Resuming one that isn't stopped is harmless."""
+    procs = job_pids(h, t)
+    if not procs:
+        return None
+    root = int(h["job_pid"])
+    return {"hold": h["id"], "owner": h.get("owner"), "job": h.get("job"), "ticket": h.get("ticket"),
+            "kind": h.get("paused"), "why": h.get("paused_why"), "for": h.get("paused_for"), "ask": False,
+            "time": iso(), "host": socket.gethostname(), "gpu": bool(h.get("gpu")), "level": "normal",
+            "token": h.get("job_token"),
+            "procs": [[p, procs[p][0], procs[p][1]] for p in sorted(procs, key=lambda p: (p != root, p))]}
+
+
 def resume_item(x, t=None):
     """Resume what the job's marker proves of a pause's record. Returns the recorded processes still there (the same
     start time) whose marker couldn't be read right now: the caller keeps the record and tries again, so a failed
@@ -9193,6 +9257,9 @@ def _guard_tick(force, startup, cfg):
     st.update(t=tnow, time=iso(), level=level, why=why, mode=mode, observe=obs)
     st["bucket"] = max(0.0, float(st.get("bucket") or 0) + (dt if level == "critical" and not
                                                              (why or "").startswith(COMMIT_WHY) else -dt))
+    for k in ("normal_since", "short_since", "resumed"):    # the clock set back: no time in the future counts
+        if (_num(st.get(k)) or 0.0) > tnow:
+            st[k] = tnow
     st["normal_since"] = (st.get("normal_since") or tnow) if level == "normal" else None
     st["short_since"] = (st.get("short_since") or tnow) if level != "normal" else None
     try:
@@ -9202,9 +9269,16 @@ def _guard_tick(force, startup, cfg):
     b["holds"] = [h for h in b["holds"] if not hold_stale(h)]   # a job that died abruptly no longer counts
     holds = [h for h in b["holds"] if h.get("host") in (None, host) and v4_owner(h.get("owner"))
              and h.get("job_pid") and h.get("via") in ("run", "ticket") and not h.get("stand_in")]
-    d = _read_json(person_path("paused.json"), {}) or {}
+    pp = person_path("paused.json")
+    d = _read_json(pp)
+    lost = d is None and os.path.exists(pp)             # cut off mid-write or damaged: rebuilt below, never emptied
+    d = d or {}
     items = [x for x in paused_items(d) if x.get("procs")]
-    t = proc_table() if holds or items or level != "normal" else {}
+    t = proc_table() if holds or items or level != "normal" or lost else {}
+    if lost and t:                                      # the bookings still say what is paused: those jobs' processes
+        items = [x for x in (_paused_from_board(h, t) for h in holds if h.get("paused")) if x]
+        log_event("paused_list_rebuilt", why="the paused list couldn't be read; %d paused job(s) found on the board"
+                  % len(items))
     if not t and (holds or items):                      # the process list couldn't be read: change nothing now
         st.update(t=tnow, time=iso(), level=level, why=why)
         write_json(person_path("guard.json"), st)
@@ -9360,15 +9434,18 @@ def mark_paused(marks):
     if not marks:
         return
     by = {x["hold"]: v for x, v in marks}
+    owed = {x["hold"]: x.get("for") for x, v in marks if v and v[0] == "priority" and x.get("for")}
     try:
         with BoardLock(wait=10):
             b = load_board()
             for h in b["holds"]:
                 if h.get("id") in by:
-                    for k in ("paused", "paused_why"):
+                    for k in ("paused", "paused_why", "paused_for"):
                         h.pop(k, None)
                     if by[h["id"]]:
                         h.update(paused=by[h["id"]][0], paused_why=by[h["id"]][1])
+                    if owed.get(h["id"]):
+                        h["paused_for"] = owed[h["id"]]
             save_board(b)
     except BoardError:
         pass
@@ -10078,7 +10155,8 @@ def main(argv=None):
         if a.cmd == "run":
             if not command:
                 sys.exit("studio_lock: put the command to run after --, for example: studio_lock run -- npm test")
-            return run_command(cfg, a, command)
+            code = run_command(cfg, a, command)
+            return 128 + abs(code) if isinstance(code, int) and code < 0 else code   # a signal: 128+n, as shells say
         if a.cmd == "start":
             if not command:
                 sys.exit("studio_lock: put the command to run after --, for example: studio_lock start -- npm test")
