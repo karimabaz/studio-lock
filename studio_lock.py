@@ -772,7 +772,8 @@ def detect_due(cp):
     try:
         with open(stamp, encoding="utf-8") as f:
             same = f.read() == os.path.abspath(cp)
-        if same and 0 <= time.time() - os.path.getmtime(stamp) < DETECT_EVERY_SECONDS:
+        if same and -2 <= time.time() - os.path.getmtime(stamp) < DETECT_EVERY_SECONDS:   # -2: on Windows with
+            #   Python 3.8 the clock moves in 16 ms steps while file times are exact, so a fresh stamp can look newer
             return False
     except OSError:
         pass
