@@ -604,5 +604,76 @@ class OutputFile(Base):
         self.assertLess(most[0], 16 * 2 ** 20, "the output file kept all 24 MB on disk")
 
 
+def full(*a, **k):
+    import errno
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+class FullDisk(Base):
+    """Chaos F5: a full disk gets clear messages naming the disk, `run` fails open, no litter, no traceback."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def main(self, *args):
+        import io
+        mask = os.umask(0o022)
+        os.umask(mask)
+        self.addCleanup(os.umask, mask)                   # main() makes Studio Lock's own files private
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            try:
+                code = sl.main(list(args))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue()
+
+    def litter(self):
+        return [x for x in os.listdir(self.home) if ".tmp." in x or ".new." in x]
+
+    def test_the_lock_says_the_disk_is_full_at_once_and_leaves_nothing(self):
+        t0 = time.time()
+        with mock.patch.object(sl, "place", full):
+            with self.assertRaises(sl.BoardError) as e:
+                with sl.BoardLock():
+                    pass
+        self.assertLess(time.time() - t0, 5)
+        self.assertEqual(e.exception.kind, "disk")
+        self.assertIn("is full", str(e.exception))
+        self.assertIn(self.home, str(e.exception))
+        self.assertEqual(self.litter(), [])
+
+    def test_a_failed_write_leaves_no_half_file(self):
+        with mock.patch.object(sl.json, "dump", full):
+            with self.assertRaises(OSError):
+                sl.write_json(os.path.join(self.home, "x.json"), {"a": 1})
+        self.assertEqual(self.litter(), [])
+        with mock.patch.object(sl, "write_json", full):
+            with self.assertRaises(sl.BoardError) as e:
+                sl.save_board({"version": 3, "holds": [], "queue": [], "down": {}})
+        self.assertEqual(e.exception.kind, "disk")
+
+    def test_run_fails_open_and_start_says_why(self):
+        with mock.patch.object(sl, "try_book", lambda *a, **k: (_ for _ in ()).throw(
+                sl.BoardError(sl.disk_full_text(), "disk"))):
+            code, out = self.main("run", "--owner", "a", "--", sys.executable, "-c", "pass")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ran unbooked because the disk holding", out)
+        with mock.patch.object(sl, "save_ticket", full):
+            code, out = self.main("start", "--owner", "a", "--", sys.executable, "-c", "pass")
+        self.assertEqual(code, 75, out)
+        self.assertIn("is full", out)
+        self.assertIn("Nothing was queued", out)
+
+    def test_old_temporary_files_are_swept(self):
+        old, fresh, other = (os.path.join(self.home, n) for n in (
+            "board.json.tmp.123.abcdef", "history.stats.json.tmp.9.a1b2c3", "notes.tmp"))
+        for p in (old, fresh, other):
+            open(p, "w").close()
+        os.utime(old, (time.time() - 7200, time.time() - 7200))
+        os.utime(other, (time.time() - 7200, time.time() - 7200))
+        self.assertEqual(sl.sweep_tmp(), 1)
+        self.assertEqual([os.path.exists(p) for p in (old, fresh, other)], [False, True, True])
+
+
 if __name__ == "__main__":
     unittest.main()

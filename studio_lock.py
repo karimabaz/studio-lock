@@ -29,6 +29,7 @@ One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux. 
 import argparse
 import collections
 import datetime
+import errno
 import json
 import math
 import os
@@ -230,9 +231,67 @@ def replace_retry(tmp, dest):
 def write_json(dest, data):
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1)                    # this user's alone (0600)
-    replace_retry(tmp, dest)
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)                # this user's alone (0600)
+        replace_retry(tmp, dest)
+    except BaseException:
+        try:
+            os.remove(tmp)                              # a full disk leaves no half-written file behind
+        except OSError:
+            pass
+        raise
+
+
+def disk_full(e):
+    return isinstance(e, OSError) and e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+
+
+def disk_full_text(where=None):
+    """What to tell the person when a file can't be written for lack of space: the disk, named, and its free space."""
+    where = where or home_dir()
+    try:
+        free = shutil.disk_usage(where).free / 2 ** 30
+        left = "%.2f GB free" % free
+    except OSError:
+        left = "no free space"
+    return "the disk holding %s is full (%s); free some space there" % (where, left)
+
+
+TMP_RE = re.compile(r"\.(tmp|new|aside)\.\d+\.[0-9a-f]{6}$")
+TMP_SWEEP_SECONDS = 3600
+
+
+def sweep_tmp():
+    """Remove Studio Lock's own leftover temporary files (a write or lock cut short by a crash or a full disk) that are
+    over an hour old, at most once an hour. Only names Studio Lock itself makes (FILE.tmp.PID.XXXXXX and the board
+    lock's .new and .aside files), only in its own folder and beside the board."""
+    mark = path("tmp-swept")
+    try:
+        if time.time() - os.path.getmtime(mark) < TMP_SWEEP_SECONDS:
+            return 0
+    except OSError:
+        pass
+    n = 0
+    for d in {home_dir(), os.path.dirname(os.path.abspath(board_path()))}:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for x in names:
+            p = os.path.join(d, x)
+            try:
+                if TMP_RE.search(x) and os.path.isfile(p) and time.time() - os.path.getmtime(p) > TMP_SWEEP_SECONDS:
+                    os.remove(p)
+                    n += 1
+            except OSError:
+                pass
+    try:
+        with open(mark, "w"):
+            pass
+    except OSError:
+        pass
+    return n
 
 
 PRESENCE_CLAUSE = re.compile(r" \(you are at the computer, so more is kept for you\)|; you are at the computer, so new "
@@ -1025,8 +1084,13 @@ class BoardLock:
                     pass
                 elif held is not None and (not pid_alive(pid) or age > 600) and self._take_aside(held):
                     continue
-            except OSError:
-                pass
+            except OSError as e:
+                try:
+                    os.remove(tmp)                      # never a pile of lock files on a full disk
+                except OSError:
+                    pass
+                if disk_full(e):
+                    raise BoardError(disk_full_text(os.path.dirname(os.path.abspath(self.path))), "disk")
             if time.time() > deadline:
                 raise BoardError("the board stayed locked for %d seconds" % self.wait)
             time.sleep(0.05)
@@ -1059,7 +1123,11 @@ def load_board():
 
 
 def save_board(b):
-    write_json(board_path(), normalize_board(b))
+    try:
+        write_json(board_path(), normalize_board(b))
+    except OSError as e:
+        raise BoardError(disk_full_text(os.path.dirname(os.path.abspath(board_path()))) if disk_full(e) else
+                         "the board can't be saved (%s)" % type(e).__name__, "disk" if disk_full(e) else "unreadable")
 
 
 # ================================================================ Studio Lock 4: board compatibility
@@ -1966,6 +2034,8 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0,
                                cmd_key=cmd_key, extra=extra)
         except BoardError as e:
+            if e.kind == "disk":
+                raise                                   # a full disk: `run` runs the job unbooked
             ok, got = False, str(e)
         if ok:
             extra = {"cmd_key": cmd_key} if cmd_key else {}
@@ -2025,10 +2095,10 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
                 save_board(b)
                 others = len(b["holds"])
             break
-        except BoardError:
-            if attempt == 5:
-                say("the board was busy; the booking frees itself when its process ends. Nothing else to do.",
-                    state="release_later")
+        except BoardError as e:
+            if attempt == 5 or e.kind == "disk":
+                say("%s; the booking frees itself when its process ends. Nothing else to do." % (
+                    str(e) if e.kind == "disk" else "the board was busy"), state="release_later")
                 return 1
             time.sleep(5)
     if held and not mine and not quiet:
@@ -3624,6 +3694,7 @@ def leftovers_now(cfg=None):
 
 
 def board_now():
+    sweep_tmp()
     leftovers_now()
     with BoardLock():
         b = load_board()
@@ -5088,8 +5159,18 @@ def run_command(cfg, a, command):
         if not h and ticket:
             start_ticket(cfg, a, command, cmd_key, busy_why=LAST_BUSY["why"])
             return BUSY
-    except (SystemExit, KeyboardInterrupt, BoardError):
+    except (SystemExit, KeyboardInterrupt):
         raise
+    except BoardError as e:
+        if e.kind != "disk":
+            raise
+        why = str(e)                                    # a full disk: the job runs unbooked, as for any trouble
+        say("ran unbooked because %s. Your command runs now without a booking." % why, state="ran_unbooked", why=why)
+        try:
+            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+        except OSError as e2:
+            say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
+            return 127
     except Exception as e:                              # Studio Lock's own trouble never stops the job
         why = "%s: %s" % (type(e).__name__, e)
         try:
@@ -5810,10 +5891,18 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
             why=why, exit_code=BUSY)
         return None
     try:
-        with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
+        try:
+            with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
+                return _start_ticket(cfg, a, command, cmd_key, busy_why)
+        except BoardError as e:
+            if e.kind == "disk":
+                raise OSError(errno.ENOSPC, str(e))
             return _start_ticket(cfg, a, command, cmd_key, busy_why)
-    except BoardError:
-        return _start_ticket(cfg, a, command, cmd_key, busy_why)
+    except OSError as e:
+        why = disk_full_text() if disk_full(e) else "its ticket can't be written (%s)" % e
+        say("BUSY, %s. Nothing was queued. Next: run it with `studio_lock run -- ...`, or try again later." % why,
+            state="busy", why=why, exit_code=BUSY)
+        return None
 
 
 TICKETS_PER_OWNER = 8           # live (waiting or running) tickets one owner may have
