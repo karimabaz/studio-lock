@@ -1047,7 +1047,10 @@ class Rehearsal:
             if p.poll() is None:
                 left.add(p.pid)
         stray = sorted(p for p in left if p not in self.keepers)
-        if self.port_unknown:
+        if not self.port_checks:
+            self.t.add(8, "No Studio Lock process or job listens on a network port", "SKIP",
+                       "no part that looks was run (parts 2 to 5 and 7 look)")
+        elif self.port_unknown:
             self.t.add(8, "No Studio Lock process or job listens on a network port", "SKIP",
                        "this computer's port list couldn't be read")
         else:
