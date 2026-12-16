@@ -363,8 +363,8 @@ def sleeper(seconds):
     return [sys.executable, "-c", "import time; time.sleep(%s)" % seconds]
 
 
-class OldVersions(Base):
-    """v3 and v4 on one board, both ways: the swap in, and the one-line revert."""
+class WithV3(Base):
+    """Studio Lock 3.0.0 as released, in a throwaway folder."""
 
     def setUp(self):
         super().setUp()
@@ -401,6 +401,10 @@ class OldVersions(Base):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         return p
+
+
+class OldVersions(WithV3):
+    """v3 and v4 on one board, both ways: the swap in, and the one-line revert."""
 
     def test_v4_reads_and_adopts_a_v3_board(self):
         self.assertEqual(self.claim("old", "export", "--cpu", "8", "--mem", "8", script=self.v3)[0], 0)
@@ -608,7 +612,7 @@ def logged(home, name):
     return open(os.path.join(home, name + ".log"), "w")
 
 
-class SwapRehearsal(OldVersions):
+class SwapRehearsal(WithV3):
     """The M1 "done" line: on a copy of a live board, swap v4 in next to a v3 process that is still running (it must
     release), let the v3 dashboard read the board and history v4 wrote, then revert to v3 with one line.
     Set STUDIO_LOCK_LIVE_COPY to a folder holding a copy of the real board.json (and history.jsonl) to rehearse on it;
