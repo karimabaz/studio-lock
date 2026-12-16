@@ -1011,9 +1011,30 @@ MODE_RANK = {"normal": 0, "using": 1, "paused": 2}
 
 
 def mode_files():
-    """Where the person's switch lives: mode.json, plus the file STUDIO_LOCK_OWNER_FILE names (the internal kit's
-    studio_owner.json), so the kit, its admin board and Studio Lock 4 share one switch."""
-    return [path("mode.json")] + [p for p in [os.environ.get("STUDIO_LOCK_OWNER_FILE")] if p]
+    """Where the person's switch lives: mode.json, plus the internal kit's studio_owner.json (the file
+    STUDIO_LOCK_OWNER_FILE names), so the kit, its admin board and Studio Lock 4 share one switch. The kit's file is
+    remembered beside the board the first time any process sees it, so a command from a shell without that variable
+    (break the glass, restore) still reaches the kit."""
+    return [path("mode.json")] + [p for p in [owner_file()] if p]
+
+
+def owner_file():
+    """The kit's owner file: STUDIO_LOCK_OWNER_FILE, else the one remembered beside the board, else the service's."""
+    env, kept = os.environ.get("STUDIO_LOCK_OWNER_FILE"), person_path("owner-file.json")
+    d = _read_json(kept, {}) or {}
+    if env:
+        if d.get("path") != env:
+            try:
+                write_json(kept, {"path": env})
+            except OSError:
+                pass
+        return env
+    got = d.get("path") or ((_read_json(path("service-env.json"), {}) or {}).get("env") or {}).get(
+        "STUDIO_LOCK_OWNER_FILE")
+    if not isinstance(got, str) or not got.endswith(".json") or (os.path.exists(got) and "mode" not in (
+            _read_json(got, {}) or {})):
+        return None                                     # only ever a mode file: never another file of the person's
+    return got
 
 
 def _read_mode(p):
@@ -7231,6 +7252,7 @@ def break_glass():
     host = socket.gethostname()
     mine = [h for h in b["holds"] if h.get("host") in (None, host) and h.get("via") in ("run", "ticket")
             and not h.get("stand_in")]
+    wsl = [h for h in b["holds"] if h.get("stand_in")]
     ok, why = person_confirms(
         "BREAK THE GLASS. This stops every job Studio Lock started (%d running now), empties the line (%d waiting) "
         "and lets nothing new start until you run `studio_lock restore`. Your apps, the agents and shared daemons "
@@ -7290,7 +7312,13 @@ def break_glass():
                                                                   for h in stopped[:8]) or "none", cleared)
     audit("break-glass", text, by="the person")
     log_event("break_glass", stopped=len(stopped), cleared=cleared)
-    left = [h for h in keep if h.get("via") == "claim"]
+    if wsl:
+        print("studio_lock: running inside WSL, not stopped (Studio Lock can't reach into WSL; nothing new starts "
+              "there either): %s." % ", ".join("%s's %r" % (h.get("owner"), h.get("job")) for h in wsl[:8]))
+    if not owner_file():
+        print("studio_lock: the internal kit's owner file isn't known here, so only Studio Lock 3 and 4 see the "
+              "pause. If you use the kit, run this once from a shell where STUDIO_LOCK_OWNER_FILE is set.")
+    left = [h for h in keep if h.get("via") == "claim" and not h.get("stand_in")]
     print("studio_lock: *crash* Glass broken. Stopped %d job%s, cleared %d waiting, and nothing new starts.%s The "
           "computer is all yours. When you're ready: `studio_lock restore`." % (
               len(stopped), "" if len(stopped) == 1 else "s", cleared,

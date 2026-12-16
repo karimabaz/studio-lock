@@ -390,5 +390,34 @@ class ServiceRestarts(Base):
         self.assertIn(sl.__version__, r.stdout)
 
 
+class KitAndWslInBreakGlass(Base):
+    """Review of M4a, should-fix 9 and 10."""
+    def test_the_kits_owner_file_is_remembered_beside_the_board(self):
+        self.in_home()
+        kit = os.path.join(self.home, "kit", "studio_owner.json")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_OWNER_FILE": kit}):
+            self.assertIn(kit, sl.mode_files())
+        os.environ.pop("STUDIO_LOCK_OWNER_FILE", None)
+        self.assertIn(kit, sl.mode_files())                           # a shell without the variable still reaches it
+        sl.set_mode("paused", by="test")
+        with open(kit) as f:
+            self.assertEqual(json.load(f)["mode"], "paused")
+        other = os.path.join(self.home, "notes.json")
+        sl.write_json(other, {"mine": 1})
+        sl.write_json(sl.person_path("owner-file.json"), {"path": other})
+        self.assertNotIn(other, sl.mode_files())                      # never a file that isn't a mode file
+
+    def test_wsl_jobs_are_named_not_stopped(self):
+        self.board(holds=[self.hold(4, id="w1", owner="wsl-agent", job="tests in wsl", via="run", stand_in=True)])
+        self.in_home()
+        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+            from io import StringIO
+            with mock.patch("sys.stdout", new_callable=StringIO) as out:
+                sl.break_glass()
+        self.assertIn("running inside WSL, not stopped", out.getvalue())
+        self.assertIn("tests in wsl", out.getvalue())
+        os.remove(sl.person_path("lockdown.json"))
+
+
 if __name__ == "__main__":
     unittest.main()
