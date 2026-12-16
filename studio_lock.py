@@ -14548,21 +14548,25 @@ def _setup_root(p, project=None):
 
 def setup_prune(p, project=None, made=()):
     """Removes the now empty folders above p inside its tool's folder; the tool's folder itself goes only if it is
-    empty and the hints say setup made it. Nothing above it."""
+    empty and the hints say setup made it. Nothing above it. Folders are compared by their real paths (Windows can
+    name one folder by its short 8.3 name or its long one)."""
     root = _setup_root(p, project)
     if not root:
         return
-    root = os.path.normcase(os.path.abspath(root))
-    made = set(os.path.normcase(os.path.abspath(x)) for x in made or ())
+    def real(x):
+        return os.path.normcase(os.path.realpath(x))
+    top = real(root)
+    made = set(real(x) for x in made or ())
     d = os.path.dirname(os.path.abspath(p))
-    while _inside(d, root):
-        if os.path.normcase(d) == root and d not in made and os.path.normcase(d) not in made:
+    while True:
+        here = real(d)                                  # read while the folder is still there
+        if not _inside(here, top) or (here == top and here not in made):
             return
         try:
             os.rmdir(d)
         except OSError:
             return
-        if os.path.normcase(d) == root:
+        if here == top:
             return
         d = os.path.dirname(d)
 
