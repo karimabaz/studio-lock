@@ -902,6 +902,12 @@ def tidy(b):
     b["queue"] = [q for q, age in ages if age is not None and age < QUEUE_FORGET_MINUTES]
 
 
+def asked_cpu(e):
+    """The cores a booking or waiting job asked for: soft cores (Studio Lock 4) are on the board as 0."""
+    soft = e.get("soft_cpu")
+    return int(soft) if soft not in (None, True, False) else int(e.get("cpu") or 0)   # True: an M2 board
+
+
 def booked(b):
     return (sum(int(h.get("cpu") or 0) for h in b["holds"]), sum(float(h.get("mem_gb") or 0) for h in b["holds"]),
             any(h.get("gpu") for h in b["holds"]))
@@ -1361,7 +1367,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m):
     try:
         def entry(i, owner, job, kind, cost, res, stated, waited, on_purpose):
             fp = fingerprint(owner, kind, job)
-            w = dict(id=i, owner=owner, job=job, type=kind, cpu=int(cost["cpu"]), mem_gb=float(cost["mem_gb"]),
+            w = dict(id=i, owner=owner, job=job, type=kind, cpu=asked_cpu(cost), mem_gb=float(cost["mem_gb"]),
                      gpu=bool(cost.get("gpu")), resources=list(res or []), waited=waited, blocked=on_purpose, fp=fp,
                      dur=k.minutes(fp, owner, kind, stated)[0], fail_p=k.fail_rate(fp))
             w["weight"] = job_weight(w)
@@ -1377,7 +1383,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m):
                                      bool(q.get("waiting_on_purpose"))))
         if len(waiting) == 1:
             return None
-        running = [dict(cpu=int(h.get("cpu") or 0), mem_gb=float(h.get("mem_gb") or 0), gpu=bool(h.get("gpu")),
+        running = [dict(cpu=asked_cpu(h), mem_gb=float(h.get("mem_gb") or 0), gpu=bool(h.get("gpu")),
                         resources=h.get("resources") or [], type=h.get("type"),
                         finish=max(0.5, float(h.get("expected_minutes") or 0) - (minutes_since(h.get("started")) or 0)))
                    for h in b["holds"]]
@@ -1438,27 +1444,32 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
         if not why and k is not None:
             why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m)
+        # Soft cores (v4) go on the board as 0, the ask kept in soft_cpu: v3 and the kit sum "cpu" against the
+        # core budget, so a soft booking must never take cores from them.
+        cores = dict(cpu=0, soft_cpu=c["cpu"]) if c.get("basis") else dict(cpu=c["cpu"])
         if why:
             q = next((q for q in b["queue"] if (q["owner"], q["job"]) == me), None)
             if q is None:
-                b["queue"].append({"owner": owner, "job": job, "type": task_type, "resources": names,
-                                   "cpu": c["cpu"], "mem_gb": c["mem_gb"], "gpu": c["gpu"], "since": iso(),
-                                   "seen": iso(), "seen_clock": clock_stamp(), "expected_minutes": minutes,
-                                   "waiting_on_purpose": blocked})
+                b["queue"].append(dict({"owner": owner, "job": job, "type": task_type, "resources": names,
+                                        "mem_gb": c["mem_gb"], "gpu": c["gpu"], "since": iso(),
+                                        "seen": iso(), "seen_clock": clock_stamp(), "expected_minutes": minutes,
+                                        "waiting_on_purpose": blocked}, **cores))
             else:
-                q.update({"seen": iso(), "seen_clock": clock_stamp(), "cpu": c["cpu"], "mem_gb": c["mem_gb"],
-                          "gpu": c["gpu"], "resources": names, "expected_minutes": minutes,
-                          "waiting_on_purpose": blocked})
+                q.pop("soft_cpu", None)
+                q.update(dict({"seen": iso(), "seen_clock": clock_stamp(), "mem_gb": c["mem_gb"],
+                               "gpu": c["gpu"], "resources": names, "expected_minutes": minutes,
+                               "waiting_on_purpose": blocked}, **cores))
             save_board(b)
             return False, why
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
                 "started": iso(), "expected_minutes": minutes, "pid": pid, "pid_start": pid_start(pid),
-                "host": socket.gethostname(), "cpu": c["cpu"], "mem_gb": c["mem_gb"], "gpu": c["gpu"],
+                "host": socket.gethostname(), "mem_gb": c["mem_gb"], "gpu": c["gpu"],
                 "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
+        hold.update(cores)
         if cmd_key:
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
-            hold.update(cost_basis=c["basis"], soft_cpu=True)
+            hold["cost_basis"] = c["basis"]
         b["holds"].append(hold)
         b["queue"] = [q for q in b["queue"] if (q["owner"], q["job"]) != me]
         save_board(b)
@@ -1542,7 +1553,7 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         held = minutes_since(h.get("started"))
         exp = float(h.get("expected_minutes") or 0)
         row = dict(owner=owner, job=h.get("job"), type=h.get("type"), resources=h.get("resources"), hold=h["id"],
-                   cpu=h.get("cpu"), mem_gb=h.get("mem_gb"), gpu=h.get("gpu"), job_key=job_key(h.get("job")),
+                   cpu=asked_cpu(h), mem_gb=h.get("mem_gb"), gpu=h.get("gpu"), job_key=job_key(h.get("job")),
                    expected_minutes=exp, held_minutes=round(held, 1) if held is not None else None,
                    off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome)
         if exit_code is not None:
@@ -2466,7 +2477,7 @@ def snapshot(cfg):
         started = h.get("since") if waiting else h.get("started")
         age = (minutes_since(started) or 0) - (0 if waiting else (slept_seconds(h.get("clock")) or 0) / 60)
         out = {"owner": h.get("owner"), "job": h.get("job"), "type": h.get("type"),
-               "resources": h.get("resources") or [], "cpu": h.get("cpu"), "memory_gb": h.get("mem_gb"),
+               "resources": h.get("resources") or [], "cpu": asked_cpu(h), "memory_gb": h.get("mem_gb"),
                "gpu": bool(h.get("gpu")), "since": started, "minutes": round(age, 1)}
         if not waiting:
             out["expected_minutes"] = h.get("expected_minutes")
@@ -3447,9 +3458,9 @@ def run_command(cfg, a, command):
     if not h:
         return BUSY
     say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; nothing to do until it ends."
-        % (h["cpu"], "" if h["cpu"] == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job, h["id"],
-           a.owner), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
-        cpu=h["cpu"], mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"))
+        % (asked_cpu(h), "" if asked_cpu(h) == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job,
+           h["id"], a.owner), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
+        cpu=asked_cpu(h), mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"))
     info = {"owner": a.owner, "job": a.job}
     code, measured, outcome, t0 = None, None, "stopped", time.time()
     try:
@@ -3609,8 +3620,9 @@ def main(argv=None):
                 return BUSY
             say("booked %d core%s, %.0f GB%s for %r (booking %s). Start the job now; the booking ends when process %d "
                 "does, or release it sooner with `release --owner %s --hold %s`." % (
-                    h["cpu"], "" if h["cpu"] == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job,
-                    h["id"], a.pid, a.owner, h["id"]), state="booked", booking=h["id"], owner=a.owner, cpu=h["cpu"],
+                    asked_cpu(h), "" if asked_cpu(h) == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "",
+                    a.job, h["id"], a.pid, a.owner, h["id"]), state="booked", booking=h["id"], owner=a.owner,
+                cpu=asked_cpu(h),
                 mem_gb=h["mem_gb"], gpu=h["gpu"], basis=h.get("cost_basis"))
             return 0
         if a.cmd == "run":

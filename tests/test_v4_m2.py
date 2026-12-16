@@ -198,11 +198,20 @@ class SoftProcessorHardMemory(Base):
         code, out = self.claim("v4-agent", "tests", "--cpu", "4", "--mem", "4", env=self.v4())
         self.assertEqual(code, 0, out)                                  # cores are soft: memory fits, it starts
         h = next(h for h in self.board()["holds"] if h["owner"] == "v4-agent")
-        self.assertEqual((h["cpu"], h["soft_cpu"]), (4, True))          # still booked, for fairness and reporting
+        self.assertEqual((h["cpu"], h["soft_cpu"]), (0, 4))             # 0 on the board, the ask kept for reports
         code, out = self.claim("v4-heavy", "build", "--type", "build", "--mem", "8",
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=95,avail=40,gpu=0"))
         self.assertEqual(code, 75)
         self.assertIn("busy right now", out)                            # a busy processor still says wait
+
+    def test_soft_cores_never_starve_v3_agents(self):
+        for i in range(3):                                              # 18 soft cores asked of a 12-core budget
+            self.assertEqual(self.claim("v4-%d" % i, "build", "--type", "build", "--cpu", "6", "--mem", "4",
+                                        env=self.v4(STUDIO_LOCK_V4_OWNERS="v4-0,v4-1,v4-2"))[0], 0)
+        code, out = self.claim("v3-agent", "lint", "--cpu", "1", "--mem", "1")
+        self.assertEqual(code, 0, out)                                  # the v3 rules still see 12 free cores
+        self.assertEqual(sum(h["cpu"] for h in self.board()["holds"]), 1)
+        self.assertEqual(self.cli("status")[0], 0)
 
     def test_memory_is_hard(self):
         self.assertEqual(self.claim("a", "export", "--cpu", "1", "--mem", "30", env=self.v4())[0], 0)
