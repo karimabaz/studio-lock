@@ -2428,21 +2428,49 @@ def tree_cpu(t, pids):
 def net_busy(pids):
     """The pids among these that listen on a TCP port or hold an open TCP connection, or None if that can't be read
     (then nothing counts as idle)."""
-    pids = set(pids)
+    info = tcp_info(pids)
+    return None if info is None else {p for p, v in info.items() if v["listen"] or v["conn"]}
+
+
+def tcp_info(pids):
+    """{pid: {"listen": [ports], "conn": open connections}} for these pids (only ones with either), or None when it
+    can't be read."""
+    pids, out = set(pids), {}
+
+    def add(p, port=None, conn=False):
+        v = out.setdefault(p, {"listen": [], "conn": 0})
+        if conn:
+            v["conn"] += 1
+        elif port and port not in v["listen"]:
+            v["listen"].append(port)
     try:
         if IS_WIN:
-            return _win_tcp_pids() & pids
+            for state, port, p in _win_tcp_rows():
+                if p in pids:
+                    add(p, port, state == 5)
+            return out
+        if not pids:
+            return out
         if sys.platform == "darwin":
             lsof = shutil.which("lsof") or "/usr/sbin/lsof"
-            out = subprocess.run([lsof, "-nP", "-a", "-p", ",".join(str(p) for p in sorted(pids)), "-iTCP",
-                                  "-sTCP:LISTEN,ESTABLISHED", "-Fp"], capture_output=True, text=True,
+            got = subprocess.run([lsof, "-nP", "-a", "-p", ",".join(str(p) for p in sorted(pids)), "-iTCP",
+                                  "-sTCP:LISTEN,ESTABLISHED", "-FpnT"], capture_output=True, text=True,
                                  timeout=10).stdout
-            return {int(x[1:]) for x in out.split() if x[1:].isdigit()} & pids
+            p = name = None
+            for x in got.split("\n"):
+                if x[:1] == "p" and x[1:].isdigit():
+                    p = int(x[1:])
+                elif x[:1] == "n":
+                    name = x[1:]
+                elif x.startswith("TST=") and p in pids:
+                    port = name.rsplit(":", 1)[-1] if name and "->" not in name else ""
+                    add(p, int(port) if port.isdigit() else None, x[4:] == "ESTABLISHED")
+            return out
         socks = {}
         for p in pids:
             try:
                 fds = os.listdir("/proc/%d/fd" % p)
-            except FileNotFoundError:                   # it ended meanwhile
+            except (FileNotFoundError, PermissionError):   # it ended meanwhile, or another user's
                 continue
             for fd in fds:
                 try:
@@ -2451,28 +2479,56 @@ def net_busy(pids):
                     continue
                 if link.startswith("socket:["):
                     socks[link[8:-1]] = p
-        busy = set()
-        for name in ("/proc/net/tcp", "/proc/net/tcp6"):
-            try:
-                with open(name) as f:
-                    for line in f.readlines()[1:]:
-                        x = line.split()
-                        if len(x) > 9 and x[3] in ("0A", "01") and x[9] in socks:
-                            busy.add(socks[x[9]])
-            except OSError:
-                continue
-        return busy
+        for state, port, inode in _linux_tcp_rows():
+            if inode in socks:
+                add(socks[inode], port, state == "01")
+        return out
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 
-def _win_tcp_pids():
-    """Windows: pids with a listening or connected TCP socket (IPv4 and IPv6), from GetExtendedTcpTable."""
+def _linux_tcp_rows():
+    """Linux: (state, local port, socket inode) of listening ("0A") and connected ("01") TCP sockets."""
+    out = []
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(name) as f:
+                for line in f.readlines()[1:]:
+                    x = line.split()
+                    if len(x) > 9 and x[3] in ("0A", "01"):
+                        out.append((x[3], int(x[1].rsplit(":", 1)[1], 16), x[9]))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def conn_on_ports(ports):
+    """True when some TCP connection is open to one of these local ports (a request may be in flight), False when
+    none is, None when it can't be read. Works for servers run by another user too (Linux, Windows)."""
+    ports = set(ports)
+    if not ports:
+        return False
+    try:
+        if IS_WIN:
+            return any(st == 5 and port in ports for st, port, _ in _win_tcp_rows())
+        if sys.platform == "darwin":
+            got = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED",
+                                  "-Fn"], capture_output=True, text=True, timeout=10).stdout
+            return any(x[:1] == "n" and "->" in x and x[1:].split("->")[0].rsplit(":", 1)[-1] in {str(p) for p in ports}
+                       for x in got.split("\n"))
+        return any(st == "01" and port in ports for st, port, _ in _linux_tcp_rows())
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _win_tcp_rows():
+    """Windows: (state, local port, pid) of every listening (2) or connected (5) TCP socket, IPv4 and IPv6, from
+    GetExtendedTcpTable."""
     import ctypes
     import struct
     f = ctypes.windll.iphlpapi.GetExtendedTcpTable
-    out = set()
-    for family, size, state_at, pid_at in ((2, 24, 0, 20), (23, 56, 48, 52)):
+    out = []
+    for family, size, state_at, port_at, pid_at in ((2, 24, 0, 8, 20), (23, 56, 48, 20, 52)):
         n = ctypes.c_ulong(0)
         f(None, ctypes.byref(n), False, family, 5, 0)       # 5: every TCP row with its owning pid
         buf = ctypes.create_string_buffer(n.value + 4096)
@@ -2481,10 +2537,10 @@ def _win_tcp_pids():
             raise OSError("no TCP table")
         rows = struct.unpack_from("<I", buf, 0)[0]
         for i in range(rows):
-            state, pid = struct.unpack_from("<I", buf, 4 + i * size + state_at)[0], \
-                struct.unpack_from("<I", buf, 4 + i * size + pid_at)[0]
+            state, port, pid = (struct.unpack_from("<I", buf, 4 + i * size + at)[0] for at in (state_at, port_at,
+                                                                                                pid_at))
             if state in (2, 5):                          # listening, connected
-                out.add(pid)
+                out.append((state, ((port & 0xFF) << 8) | ((port >> 8) & 0xFF), pid))
     return out
 
 
@@ -3790,7 +3846,10 @@ def infer_type(cmd):
         return "build"
     if s & AI_TOOLS or any(x.startswith("llama") for x in w):
         return "ai"
-    return "render" if s & RENDER_TOOLS else "other"
+    if s & RENDER_TOOLS:
+        return "render"
+    t = tool_of(" ".join(w[:1]))                        # the catalog: what kind of program the command starts
+    return TYPE_OF_CATEGORY.get(t["category"], "other") if t else "other"
 
 
 def uses_daemon(cmd):
@@ -6027,6 +6086,142 @@ def _win_task_exists():
         return False
 
 
+# ================================================================ Studio Lock 4, milestone 4b: the open tool catalog
+# Every program is measured by what it really uses, whether it is in here or not. The catalog only adds what can't be
+# measured: a friendly name and kind, default ports (hints for naming a listening server), the tool's own command to
+# list and unload idle models (run only by the memory guard, only against a server with no request in flight), its own
+# stop command (only ever printed, never run: daemons are left alone), width knobs (variables that set its worker
+# count, used by right-sizing), and model folders with the tool's own remove command (the disk report prints it, never
+# runs it). A field stays empty unless the tool's own docs give it. A catalog.json beside the config extends it, same
+# fields ({"tools": [{"name": ..., "programs": [...], ...}]}); an entry with a known name replaces its fields. There an
+# unload command must start with one of the entry's own programs, and a knob must end like a worker count (THREADS,
+# JOBS, WORKERS, PROCS, LEVEL, COUNT, PARALLEL). Sources, checked Dec 2026: Ollama's docs (CLI: ps, stop, rm; FAQ: port
+# 11434, model folders), LM Studio's CLI docs (lms unload --all), the llama.cpp server README (LLAMA_ARG_THREADS; port
+# 8080, 9931 in newer builds), GPT4All's wiki (4891), ComfyUI's docs (8188), the Gradle docs (gradle --stop), and the
+# M4a width sources. Other ports are each project's usual default, used only to name what listens.
+
+def _tool(name, friendly, cat, programs="", ports=(), ls=None, unload=None, stop=None, knobs="", models=(), rm=None):
+    return {"name": name, "friendly": friendly, "category": cat, "programs": programs.split("|") if programs else [],
+            "ports": list(ports), "list": ls, "unload": unload, "stop": stop, "knobs": knobs.split(),
+            "models": list(models), "remove": rm}
+
+
+TOOLS = [
+    _tool("ollama", "Ollama", "llm", "ollama", (11434,), ["ollama", "ps"], ["ollama", "stop", "{model}"],
+          models=("~/.ollama/models", "/usr/share/ollama/.ollama/models"), rm=["ollama", "rm", "{model}"]),
+    _tool("lm-studio", "LM Studio", "llm", "lms|lm studio|lm-studio|lmstudio", (1234,), None,
+          ["lms", "unload", "--all"], models=("~/.lmstudio/models", "~/.cache/lm-studio/models")),
+    _tool("llama-cpp", "llama.cpp", "llm", "llama-server|llama-cli", (8080, 9931), knobs="LLAMA_ARG_THREADS"),
+    _tool("vllm", "vLLM", "llm", "vllm", (8000,)),
+    _tool("mlx", "MLX", "llm", "mlx_lm.server|mlx_lm.generate|mlx_lm", (8080,)),
+    _tool("koboldcpp", "KoboldCpp", "llm", "koboldcpp*", (5001,)),
+    _tool("text-generation-webui", "text-generation-webui", "llm", "text-generation-webui", (7860,)),
+    _tool("jan", "Jan", "llm", "jan", (1337,)),
+    _tool("gpt4all", "GPT4All", "llm", "gpt4all", (4891,)),
+    _tool("localai", "LocalAI", "llm", "local-ai|localai", (8080,)),
+    _tool("comfyui", "ComfyUI", "image", "comfyui|comfy", (8188,)),
+    _tool("sd-webui", "Forge and AUTOMATIC1111", "image", "stable-diffusion-webui|stable-diffusion-webui-forge",
+          (7860,)),
+    _tool("invokeai", "InvokeAI", "image", "invokeai-web|invokeai", (9090,)),
+    _tool("fooocus", "Fooocus", "image", "fooocus", (7865,)),
+    _tool("sdnext", "SD.Next", "image", "sdnext", (7860,)),
+    _tool("whisper-cpp", "whisper.cpp", "audio", "whisper-cli|whisper-server", (8080,)),
+    _tool("faster-whisper", "faster-whisper", "audio", "faster-whisper|whisper-ctranslate2"),
+    _tool("kokoro", "Kokoro", "audio", "kokoro|kokoro-tts", (8880,)),
+    _tool("chatterbox", "Chatterbox", "audio", "chatterbox"),
+    _tool("xtts", "Coqui XTTS", "audio", "tts|tts-server", (5002,)),
+    _tool("piper", "Piper", "audio", "piper"),
+    _tool("rvc", "RVC", "audio", "rvc"),
+    _tool("audiocraft", "AudioCraft and MusicGen", "audio", "audiocraft|musicgen"),
+    _tool("blender", "Blender", "3d", "blender"),
+    _tool("trellis", "TRELLIS", "3d", "trellis"),
+    _tool("hunyuan3d", "Hunyuan3D", "3d", "hunyuan3d*"),
+    _tool("triposr", "TripoSR", "3d", "triposr"),
+    _tool("ffmpeg", "FFmpeg", "media", "ffmpeg"),
+    _tool("handbrake", "HandBrake", "media", "handbrakecli|handbrake|ghb"),
+    _tool("resolve", "DaVinci Resolve", "video", "resolve|davinci resolve"),
+    _tool("obs", "OBS", "media", "obs|obs64"),
+    _tool("godot", "Godot", "engine", "godot*"),
+    _tool("unity", "Unity", "engine", "unity"),
+    _tool("unreal", "Unreal", "engine", "unrealeditor|unrealeditor-cmd"),
+    _tool("gradle", "Gradle", "build", "gradle|gradlew", stop=["gradle", "--stop"]),
+    _tool("xcode", "Xcode", "build", "xcodebuild"),
+    _tool("pytest-xdist", "pytest-xdist", "build", knobs="PYTEST_XDIST_AUTO_NUM_WORKERS"),
+    _tool("python", "Python 3.13+", "build", knobs="PYTHON_CPU_COUNT"),
+    _tool("cmake", "CMake and CTest", "build", "cmake|ctest", knobs="CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL"),
+    _tool("cargo", "Cargo", "build", "cargo", knobs="CARGO_BUILD_JOBS"),
+    _tool("go", "Go", "build", knobs="GOMAXPROCS"),
+    _tool("math", "rayon, OpenMP, MKL, OpenBLAS, numexpr, Accelerate", "build",
+          knobs="RAYON_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS NUMEXPR_MAX_THREADS "
+                "VECLIB_MAXIMUM_THREADS"),
+    _tool("docker", "Docker", "container", "docker|dockerd|com.docker.backend"),
+    _tool("wsl", "WSL", "container", "wsl|vmmem|vmmemwsl"),
+]
+TOOL_CATEGORIES = ("llm", "image", "video", "audio", "3d", "media", "engine", "build", "container")
+TYPE_OF_CATEGORY = {"llm": "ai", "image": "ai", "audio": "ai", "3d": "render", "video": "render", "media": "render"}
+KNOB_OK = re.compile(r"^[A-Z][A-Z0-9_]{0,62}(THREADS|JOBS|WORKERS|PROCS|LEVEL|COUNT|PARALLEL)$")
+_TOOLS = {}
+
+
+def tools():
+    """The catalog: the built-in table plus catalog.json beside the config. Read again when that file changes; a bad
+    entry is skipped (and the history says why), never fatal."""
+    cp = os.path.join(os.path.dirname(os.path.abspath(config_path())), "catalog.json")
+    try:
+        key = (cp, os.path.getmtime(cp))
+    except OSError:
+        key = (cp, None)
+    if _TOOLS.get("key") == key:
+        return _TOOLS["list"]
+    out = {t["name"]: dict(t) for t in TOOLS}
+    for e in ((_read_json(cp, {}) or {}).get("tools") or []) if key[1] else []:
+        try:
+            out[e["name"]] = t = dict(out.get(e["name"]) or _tool(str(e["name"]), str(e["name"]), "build"))
+            for k, v in e.items():
+                if k not in t or k == "name":
+                    continue
+                if k in ("friendly", "category"):
+                    t[k] = str(v) if k == "friendly" or v in TOOL_CATEGORIES else t[k]
+                elif k == "ports":
+                    t[k] = [int(x) for x in v if 0 < int(x) < 65536]
+                elif k == "knobs":
+                    t[k] = [str(x) for x in v if KNOB_OK.match(str(x))]
+                elif v is None or (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+                    t[k] = v
+            for k in ("list", "unload"):              # a tool unloads only through its own program
+                if t[k] and t[k][0].lower() not in [x.rstrip("*") for x in t["programs"]]:
+                    t[k] = None
+        except (KeyError, TypeError, ValueError) as ex:
+            log_event("catalog_skipped", why="%s: %s" % (type(ex).__name__, ex))
+    for t in out.values():
+        t["rx"] = tool_rx(t)
+    _TOOLS.update(key=key, list=list(out.values()))
+    return _TOOLS["list"]
+
+
+def tool_rx(t):
+    """A tool's programs as one pattern over a process's name and command line ("name*" also matches name-1.2)."""
+    if not t["programs"]:
+        return None
+    alts = "|".join(re.escape(x.rstrip("*").lower()) + (r"[\w.-]*" if x.endswith("*") else "") for x in t["programs"])
+    return re.compile(r"(^|[\\/\s])(%s)(\.exe|\.app|\.x86_64|\.sh)?(\s|$)" % alts)
+
+
+def tool_of(text, ports=()):
+    """The catalog entry a process is (by its program, else by a default port it listens on), or None."""
+    low = (text or "").lower()
+    for t in tools():
+        if t["rx"] and t["rx"].search(low):
+            return t
+    return next((t for t in tools() if t["category"] in ("llm", "image", "audio", "3d") and set(t["ports"]) &
+                 set(ports)), None)
+
+
+def width_vars():
+    """The worker-count variables right-sizing sets (only where the caller set none): the catalog's knobs."""
+    return [k for t in tools() for k in t["knobs"] if k != "VECLIB_MAXIMUM_THREADS" or sys.platform == "darwin"]
+
+
 # ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
 # Most tools start one worker per processor thread, so five agents' jobs each try to take the whole computer. A gated
 # owner's job gets a width that fits its share: the shared cores divided by the jobs running (the person's share kept
@@ -6038,23 +6233,7 @@ def _win_task_exists():
 # GNU make 4.2 and 4.3 stop with an error on a fifo jobserver, so none is offered while one of those is on PATH. The
 # pool is refilled whenever no job holds it (a pipe keeps nothing once nobody has it open; a Windows semaphore ends
 # with its last handle), so tokens a crashed client took come back as soon as the computer has no job running.
-# The table is plain data so the tool catalog (milestone 4b) can carry more knobs.
-
-WIDTH_VARS = (                                          # (variable, what reads it)
-    ("PYTEST_XDIST_AUTO_NUM_WORKERS", "pytest-xdist's -n auto"),
-    ("PYTHON_CPU_COUNT", "Python 3.13+: os.cpu_count() and default pool sizes"),
-    ("CMAKE_BUILD_PARALLEL_LEVEL", "cmake --build"),
-    ("CTEST_PARALLEL_LEVEL", "ctest"),
-    ("CARGO_BUILD_JOBS", "cargo"),
-    ("GOMAXPROCS", "Go programs"),
-    ("RAYON_NUM_THREADS", "Rust programs using rayon"),
-    ("OMP_NUM_THREADS", "OpenMP"),
-    ("MKL_NUM_THREADS", "Intel MKL"),
-    ("OPENBLAS_NUM_THREADS", "OpenBLAS"),
-    ("NUMEXPR_MAX_THREADS", "numexpr"),
-    ("VECLIB_MAXIMUM_THREADS", "Apple Accelerate"),
-)
-
+# The variables come from the tool catalog's width knobs.
 
 def make_ok():
     """True unless a GNU make on PATH would stop on the jobserver (4.2 and 4.3 on Linux and macOS). No make at all is
@@ -6175,7 +6354,7 @@ def job_width(cfg, h):
         n = 1
     width = max(1, m["budget_cores"] // n)
     w = {"n": width, "of": m["budget_cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,
-         "vars": {k: str(width) for k, _ in WIDTH_VARS if k != "VECLIB_MAXIMUM_THREADS" or sys.platform == "darwin"}}
+         "vars": {k: str(width) for k in width_vars()}}
     if "MAKEFLAGS" not in os.environ:
         lease = None if w["observe"] else jobserver_lease(m["budget_cores"])
         if lease:
@@ -6327,10 +6506,6 @@ GUARD_RESUME_SECONDS = 30
 GUARD_RESUME_GAP_SECONDS = 20
 RUNAWAY_PROCS = 200
 RELIEF_MINUTES = 10
-RELIEF = (  # name, its server in the process list, how to list what it has loaded, how to unload (its own commands)
-    ("ollama", r"(^|[\\/\s])ollama([\s._]|$)", ["ollama", "ps"], ["ollama", "stop", "{model}"]),
-    ("lm-studio", r"lm ?studio|(^|[\\/\s])lms(\.exe)?(\s|$)", None, ["lms", "unload", "--all"]),
-)
 _LOWMEM = {}
 
 
@@ -6501,12 +6676,19 @@ def notify(text):
         pass
 
 
+def relief_tools():
+    """(catalog entry, pattern) for every tool with an unload command (the tool's own, from the catalog)."""
+    return [(x, x["rx"]) for x in tools() if x.get("unload") and x["rx"]]
+
+
 def _relief(t, b, st, obs, tnow):
-    """Step 2: ask an idle local model server to unload its models, through its own command."""
+    """Step 2: ask an idle local model server to unload its models, through its own command. Idle: it used almost no
+    processor since the last look and holds no open connection (no request in flight), and no booking names it."""
     busy_words = {w for h in b["holds"] for w in words(str(h.get("job") or "").split()) + list(h.get("resources") or [])}
     cpu = st.setdefault("relief_cpu", {})
-    for name, rx, ls, stop in RELIEF:
-        pids = [p for p, r in t.items() if re.search(rx, (r[3] or "").lower())]
+    for tool, rx in relief_tools():
+        name, ls, stop = tool["name"], tool.get("list"), tool["unload"]
+        pids = [p for p, r in t.items() if rx.search((r[3] or "").lower())]
         now_cpu = tree_cpu(t, pids) if pids else None
         before, cpu[name] = cpu.get(name), [now_cpu, tnow] if now_cpu is not None else None
         if not pids or now_cpu is None or not before or before[0] is None or name in busy_words or \
@@ -6514,6 +6696,10 @@ def _relief(t, b, st, obs, tnow):
             continue
         if now_cpu - before[0] > IDLE_CORES * max(1.0, tnow - before[1]):
             continue                                    # it is working: leave it alone
+        conns = tcp_info(set().union(*[subtree(t, p) for p in pids])) or {}
+        inflight = conn_on_ports(set(tool["ports"]) | {x for v in conns.values() for x in v["listen"]})
+        if inflight is not False or any(v["conn"] for v in conns.values()):
+            continue                                    # a request may be in flight (or it can't be told): leave it
         try:
             models = [None]
             if ls:
@@ -6665,10 +6851,10 @@ def _guard_tick(force, startup, cfg):
 
 def _relief_sample(t, st, tnow):
     cpu = st.setdefault("relief_cpu", {})
-    for name, rx, _, _ in RELIEF:
-        pids = [p for p, r in t.items() if re.search(rx, (r[3] or "").lower())]
+    for tool, rx in relief_tools():
+        pids = [p for p, r in t.items() if rx.search((r[3] or "").lower())]
         c = tree_cpu(t, pids) if pids else None
-        cpu[name] = [c, tnow] if c is not None else None
+        cpu[tool["name"]] = [c, tnow] if c is not None else None
 
 
 def mark_paused(marks):
