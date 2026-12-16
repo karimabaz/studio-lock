@@ -908,11 +908,13 @@ class PlainShapeOnly(InHome):
             ["/usr/bin/pwsh", ps1], ["python3", "-I", script]]
         for line in refused:
             self.assertTrue(self.refused(*line), line)
+        def prog(name):                                 # a full path on this system (Windows wants a drive)
+            return r"C:\tools\%s.exe" % name if os.name == "nt" else "/usr/bin/" + name
         for line in ([sys.executable, "-I", script, "https://x.example/"], [sys.executable, "-I", "-u", script],
-                     [sys.executable, "-I", "-X", "utf8", script], ["/bin/bash", script], ["/usr/bin/node", script],
-                     ["/usr/bin/pwsh", "-NoProfile", "-NonInteractive", "-File", ps1, "https://x.example/"],
-                     ["/usr/bin/deno", "run", "--allow-net=x.example", script], [sys.executable, "-I", script,
-                                                                                 "--token-file=x"]):
+                     [sys.executable, "-I", "-X", "utf8", script], [prog("bash"), script], [prog("node"), script],
+                     [prog("pwsh"), "-NoProfile", "-NonInteractive", "-File", ps1, "https://x.example/"],
+                     [prog("deno"), "run", "--allow-net=x.example", script], [sys.executable, "-I", script,
+                                                                                "--token-file=x"]):
             self.assertIsNone(self.refused(*line), line)
 
     def test_a_compiled_program_must_be_an_ordinary_file_and_is_always_fingerprinted(self):
