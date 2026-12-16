@@ -309,6 +309,23 @@ class FailOpen(AgentStateBase):
             self.assertEqual((p.returncode, p.stdout), (0, ""), (sh, p.stderr))
             self.assertIn("claude@shell%d" % i, [a["owner"] for a in self.agents()], (sh, p.stderr))
 
+    def test_inside_cursor_a_claude_hook_exits_1_whatever_happens(self):
+        cursor = {"CURSOR_VERSION": "2.1", "CLAUDECODE": ""}
+        for data in ('{"session_id": "s"}', "not json", ""):
+            code, stdout, _ = self.run_hook(self.cmd(), data, env=cursor)
+            self.assertEqual((code, stdout), (1, ""), data)
+        code, _, _ = self.run_hook(sl.setup_agent_state_command("agent-state:codex:working", 2), "{}", env=cursor)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.agents(), [])
+        broken = os.path.join(self.root, "broken")              # the generic loader, with a studio_lock.py that raises
+        os.makedirs(broken)
+        with open(os.path.join(broken, "studio_lock.py"), "w") as f:
+            f.write("raise RuntimeError('broken')\n")
+        cmd = sl.setup_hook_command("claude-pre-tool-use").replace(
+            sl._slashes(sl.SCRIPT_FILE), sl._slashes(os.path.join(broken, "studio_lock.py")))
+        self.assertEqual(self.run_hook(cmd, "{}", env=cursor)[0], 1)
+        self.assertEqual(self.run_hook(cmd, "{}", env={"CURSOR_VERSION": "", "CLAUDECODE": "1"})[0], 0)
+
     def test_hook_main_still_handles_the_event_name(self):
         p = subprocess.run([sys.executable, SCRIPT, "hook", "agent-state:codex:done", "studio-lock:setup"],
                            input=json.dumps({"session_id": "s", "cwd": "/a/B"}), capture_output=True, text=True,

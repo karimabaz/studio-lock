@@ -10109,9 +10109,11 @@ def setup_skill_text(how=None):
 # hooks. Never 2 (read as "block" by Claude Code, Codex and Cursor) and never a traceback (code that ends the process
 # itself, os._exit, is beyond any loader in the same process; Studio Lock has none on this path). `-I` keeps the project
 # folder the agent works in from planting a module.
-SETUP_HOOK_CODE = ("exec('import sys\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
+SETUP_HOOK_CODE = ("exec('import sys,os\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
                    " s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n s.loader.exec_module(m)\\n"
-                   " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n c=0\\nsys.exit(1 if c==1 else 0)')")
+                   " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n"
+                   " c=1 if sys.argv[2:3]==[\\'claude-pre-tool-use\\'] and os.environ.get(\\'CURSOR_VERSION\\')"
+                   " and not os.environ.get(\\'CLAUDECODE\\') else 0\\nsys.exit(1 if c==1 else 0)')")
 
 
 SETUP_SHELL_SAFE = re.compile(r"^[A-Za-z0-9_./:~+-]+$")
@@ -11310,14 +11312,16 @@ def hook_run():
     return 0
 
 
-r = [0]
+cursor = sys.argv[2:3] and sys.argv[2].startswith('agent-state:claude:') and bool(
+    os.environ.get('CURSOR_VERSION')) and not os.environ.get('CLAUDECODE')
+r = [1 if cursor else 0]
 
 
 def go():
     try:
         r[0] = 1 if hook_run() == 1 else 0
     except BaseException:
-        r[0] = 0
+        r[0] = 1 if cursor else 0
 
 
 th = threading.Thread(target=go, daemon=True)
