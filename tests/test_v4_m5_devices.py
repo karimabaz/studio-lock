@@ -223,7 +223,7 @@ class Mac(unittest.TestCase):
     def test_profiler_output_becomes_devices(self):
         got = sl.parse_profiler(self.PROFILER, with_iphones=True)
         names = sorted((d["kind"], d["name"]) for d in got)
-        self.assertEqual(names, [("audio", "Karim's iPhone Microphone"), ("audio", "MacBook Pro Microphone"),
+        self.assertEqual(names, [("audio", "MacBook Pro Microphone"),
                                  ("audio", "Scarlett Solo USB"), ("camera", "FaceTime HD Camera"),
                                  ("capture-card", "Cam Link 4K"), ("controller", "Xbox Wireless Controller"),
                                  ("iphone", "iPhone"), ("midi", "Launchpad Mini"), ("vr", "Meta Quest 3")])
@@ -344,29 +344,102 @@ class Lifecycle(Base):
                 mock.patch.object(sl.time, "time", return_value=time.time() + later):
             return sl.merge_detected(self.cp, quiet=True, fresh=True)
 
+    def hid(self):
+        return next(e["hw_id"] for e in sl.load_config(self.cp)["resources"].values() if e.get("hw"))
+
+    def days_of_looks(self, raw, hours, start=0):
+        """One look an hour, `hours` times, each its own successful scan."""
+        for i in range(hours):
+            self.merge(raw, later=start + 3600 * (i + 1))
+
     def test_a_new_device_is_added_and_a_gone_one_is_kept_then_forgotten(self):
         self.assertEqual(self.merge(self.raw)[0], ["camera-webcam-c920"])
+        hid = self.hid()
+        self.days_of_looks([], 5)                                    # gone for five hours: still listed
         self.assertIn("camera-webcam-c920", sl.load_config(self.cp)["resources"])
-        self.merge([], later=3600)                                   # gone for an hour: still listed
-        self.assertIn("camera-webcam-c920", sl.load_config(self.cp)["resources"])
-        self.assertFalse(sl.hardware_connected({"hw_id": sl.hw_hash("camera|a")}))
-        self.merge([], later=3600 + sl.HW_FORGET_SECONDS + 10)       # gone for days: forgotten
+        self.assertFalse(sl.hardware_connected({"hw_id": hid}))
+        self.days_of_looks([], 80, 5 * 3600)                         # missing across 80 more good looks: forgotten
         self.assertNotIn("camera-webcam-c920", sl.load_config(self.cp)["resources"])
+
+    def test_a_computer_that_was_off_for_days_forgets_nothing_at_its_first_look(self):
+        self.merge(self.raw)
+        self.merge([], later=5 * 24 * 3600)                          # switched on five days later: one look
+        self.merge([], later=5 * 24 * 3600 + 400)
+        self.assertIn("camera-webcam-c920", sl.load_config(self.cp)["resources"])
+
+    def test_a_second_identical_device_never_renames_the_first(self):
+        self.merge(self.raw)
+        first = sl.load_config(self.cp)["resources"]["camera-webcam-c920"]["hw_id"]
+        two = self.raw + [{"kind": "camera", "name": "Webcam C920", "id": "b"}]
+        self.assertEqual(len(self.merge(two, later=400)[0]), 1)
+        res = sl.load_config(self.cp)["resources"]
+        self.assertEqual(res["camera-webcam-c920"]["hw_id"], first)  # the first keeps its name and its id
+        self.assertEqual(len([n for n in res if n.startswith("camera-webcam-c920")]), 2)
+        self.merge(two, later=800)                                   # and again: nothing more added
+        self.assertEqual(len([n for n, e in sl.load_config(self.cp)["resources"].items() if e.get("hw")]), 2)
+
+    def test_a_device_plugged_in_elsewhere_keeps_its_name_and_gets_the_new_id(self):
+        self.merge(self.raw)
+        old = sl.load_config(self.cp)["resources"]["camera-webcam-c920"]["hw_id"]
+        self.merge([{"kind": "camera", "name": "Webcam C920", "id": "other-port"}], later=400)
+        res = sl.load_config(self.cp)["resources"]
+        self.assertEqual([n for n, e in res.items() if e.get("hw")], ["camera-webcam-c920"])
+        self.assertNotEqual(res["camera-webcam-c920"]["hw_id"], old)
+
+    def test_a_removed_found_device_stays_removed(self):
+        self.merge(self.raw)
+        with mock.patch.object(sl, "_hw_linux", return_value=self.raw), \
+                mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False):
+            sl.main(["--config", self.cp, "remove", "camera-webcam-c920"])
+        self.assertEqual(self.merge(self.raw, later=400)[0], [])
+        self.assertNotIn("camera-webcam-c920", sl.load_config(self.cp)["resources"])
+
+    def test_booking_commands_never_scan(self):
+        with mock.patch.object(sl, "_hw_linux", side_effect=AssertionError("scanned")), \
+                mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False):
+            self.assertEqual(sl.merge_detected(self.cp, quiet=True, scan=False), ([], []))
+        self.merge(self.raw)                                         # a look made elsewhere is used
+        with mock.patch.object(sl, "_hw_linux", side_effect=AssertionError("scanned")), \
+                mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False), \
+                mock.patch.object(sl.time, "time", return_value=time.time() + 10 * sl.HW_CACHE_SECONDS):
+            self.assertIn("camera-webcam-c920", sl.hardware_devices(scan=False))
+
+    def test_only_one_process_scans_at_a_time(self):
+        lock = os.path.join(self.home, "hardware.lock")
+        open(lock, "w").close()
+        with mock.patch.object(sl, "_hw_linux", side_effect=AssertionError("scanned")), \
+                mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False):
+            self.assertEqual(sl.hw_scan(fresh=True), [])
+        old = time.time() - 1000
+        os.utime(lock, (old, old))                                   # a dead scan's lock is taken over
+        with mock.patch.object(sl, "_hw_linux", return_value=self.raw), mock.patch.object(sl.sys, "platform",
+                                                                                         "linux"), \
+                mock.patch.object(sl, "IS_WIN", False):
+            self.assertEqual(len(sl.hw_scan(fresh=True)), 1)
+        self.assertFalse(os.path.exists(lock))
+
+    def test_the_hash_is_salted_per_install(self):
+        self.merge(self.raw)
+        a = self.hid()
+        salt = json.loads(slurp(os.path.join(self.home, "hardware.json")))["salt"]
+        self.assertEqual(len(salt), 16)
+        os.remove(os.path.join(self.home, "hardware.json"))          # a new install: another salt, another hash
+        os.remove(os.path.join(self.home, "config.json")) if os.path.exists(self.cp) else None
+        self.merge(self.raw)
+        self.assertNotEqual(self.hid(), a)
 
     def test_a_booked_device_is_never_forgotten(self):
         self.merge(self.raw)
         self.board(holds=[{"id": "h1", "owner": "a", "job": "j", "resources": ["camera-webcam-c920"],
                            "started": sl.iso(), "expected_minutes": 30, "cpu": 1, "mem_gb": 1, "type": "other",
                            "pid": os.getpid()}])
-        self.merge([], later=60)
-        self.merge([], later=60 + sl.HW_FORGET_SECONDS + 10)
+        self.days_of_looks([], 90)
         self.assertIn("camera-webcam-c920", sl.load_config(self.cp)["resources"])
 
     def test_a_device_the_person_wrote_is_never_touched(self):
         with open(self.cp, "w") as f:
             json.dump({"auto_detect": False, "resources": {"camera-webcam-c920": {"note": "mine"}}}, f)
-        self.merge([], later=sl.HW_FORGET_SECONDS * 3)
-        self.merge([], later=sl.HW_FORGET_SECONDS * 6)
+        self.days_of_looks([], 90)
         self.assertEqual(sl.load_config(self.cp)["resources"]["camera-webcam-c920"], {"note": "mine"})
 
     def test_a_failed_look_forgets_nothing(self):
@@ -374,7 +447,8 @@ class Lifecycle(Base):
         with mock.patch.object(sl, "_hw_linux", side_effect=OSError("x")), \
                 mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False), \
                 mock.patch.object(sl.time, "time", return_value=time.time() + sl.HW_FORGET_SECONDS * 5):
-            sl.merge_detected(self.cp, quiet=True, fresh=True)
+            for _ in range(3):
+                sl.merge_detected(self.cp, quiet=True, fresh=True)
         self.assertIn("camera-webcam-c920", sl.load_config(self.cp)["resources"])
 
     def test_the_config_can_turn_hardware_off(self):
@@ -387,6 +461,172 @@ class Lifecycle(Base):
                 mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False):
             r = sl.merge_detected(self.cp, quiet=True)
         self.assertEqual(r, ([], []))
+
+
+C = "{11111111-aaaa-bbbb-cccc-000000000001}"
+
+
+class OneUnitOneDevice(unittest.TestCase):
+    """B1: a webcam with a microphone, an audio interface, a wired pad and a printer each give one device."""
+    def kinds(self, rows):
+        return sorted((d["kind"], d["name"]) for d in sl.hw_pick(sl.classify_pnp(rows)))
+
+    def test_a_c920_is_one_camera(self):
+        rows = [("Camera", "HD Pro Webcam C920", "USB\\VID_046D&PID_082D&MI_00\\7&1", C),
+                ("MEDIA", "USB Audio Device", "USB\\VID_046D&PID_082D&MI_02\\7&2", C),
+                ("AudioEndpoint", "Microphone (HD Pro Webcam C920)", "SWD\\MMDEVAPI\\{0.0.1}.{a}", C),
+                ("AudioEndpoint", "Microphone (HD Pro Webcam C920)", "SWD\\MMDEVAPI\\{0.0.1}.{b}", C)]
+        self.assertEqual(self.kinds(rows), [("camera", "HD Pro Webcam C920")])
+
+    def test_an_audio_interface_is_one_device_even_without_a_container(self):
+        rows = [("MEDIA", "Focusrite USB Audio", "USB\\VID_1235&PID_8211\\SN1"),
+                ("MEDIA", "Scarlett Solo USB MIDI", "USB\\VID_1235&PID_8211&MI_03\\SN1"),
+                ("AudioEndpoint", "Microphone (Scarlett Solo USB)", "SWD\\MMDEVAPI\\{0.0.1}.{c}", "")]
+        got = self.kinds(rows[:2])
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][0], "audio")
+
+    def test_a_wired_xbox_pad_is_one_controller_and_the_named_entry_wins(self):
+        rows = [("XnaComposite", "Xbox 360 Controller for Windows", "USB\\VID_045E&PID_028E\\1", ""),
+                ("HIDClass", "HID-compliant game controller", "HID\\VID_045E&PID_028E&IG_00\\2", ""),
+                ("HIDClass", "Xbox Wireless Controller", "HID\\VID_045E&PID_028E&IG_01\\3", "")]
+        self.assertEqual(self.kinds(rows), [("controller", "Xbox 360 Controller for Windows")])
+
+    def test_a_printer_is_one_device_not_two(self):
+        rows = [("Printer", "EPSON XP-440 Series", "USB\\VID_04B8&PID_1\\X1", C),
+                ("PrintQueue", "EPSON XP-440 Series (Copy 1)", "SWD\\PRINTENUM\\Q1", C),
+                ("PrintQueue", "Brother HL-L2350DW", "SWD\\PRINTENUM\\Q2", "")]
+        self.assertEqual([k for k, _ in self.kinds(rows)], ["printer"])
+        queue_only = [("PrintQueue", "Brother HL-L2350DW", "SWD\\PRINTENUM\\Q2", "")]
+        self.assertEqual([k for k, _ in self.kinds(queue_only)], ["printer"])      # a network printer still counts
+
+    def test_a_wave_3_is_one_microphone_not_two_capture_cards(self):
+        rows = [("MEDIA", "Elgato Wave:3", "USB\\VID_0FD9&PID_007D\\A", C),
+                ("AudioEndpoint", "Microphone (Elgato Wave:3)", "SWD\\MMDEVAPI\\{0.0.1}.{d}", C)]
+        self.assertEqual([k for k, _ in self.kinds(rows)], ["audio"])
+
+    def test_two_identical_units_stay_two_when_windows_gives_each_its_container(self):
+        c2 = "{11111111-aaaa-bbbb-cccc-000000000002}"
+        rows = [("Camera", "HD Pro Webcam C920", "USB\\VID_046D&PID_082D&MI_00\\7&1", C),
+                ("Camera", "HD Pro Webcam C920", "USB\\VID_046D&PID_082D&MI_00\\7&9", c2)]
+        self.assertEqual(len(self.kinds(rows)), 2)
+
+    def test_the_machines_own_container_does_not_glue_things_together(self):
+        z = "{00000000-0000-0000-ffff-ffffffffffff}"
+        rows = [("Camera", "Integrated Camera", "USB\\VID_13D3&PID_5666\\1", z),
+                ("AudioEndpoint", "Microphone Array (Realtek Audio)", "SWD\\MMDEVAPI\\{0.0.1}.{e}", z)]
+        self.assertEqual(len(self.kinds(rows)), 2)
+
+    def test_linux_and_mac_units_with_two_faces_are_one_device(self):
+        raw = [{"kind": "camera", "name": "Cam", "id": "usb:1", "rank": 0},
+               {"kind": "audio", "name": "Cam", "id": "usb:1", "rank": 1}]
+        self.assertEqual([d["kind"] for d in sl.hw_pick(raw)], ["camera"])
+
+
+class PersonalNames(unittest.TestCase):
+    def test_the_reviewers_cases(self):
+        f = sl.hw_product
+        with mock.patch.object(sl.socket, "gethostname", return_value="DESKTOP-9K2"), \
+                mock.patch("getpass.getuser", return_value="Lamya Baz"):
+            self.assertEqual(f("Lamya Baz's MacBook Pro Microphone"), "MacBook Pro Microphone")
+            self.assertEqual(f("AirPods de Lamya"), "AirPods")
+            self.assertEqual(f("iPad (Sophia)", "iphone"), "iPad")
+            self.assertEqual(f("Microphone (LAMYA)"), "Microphone")
+            self.assertEqual(f("Meta Quest 3 (Sophia)"), "Meta Quest 3")
+            self.assertEqual(f("Camera SN 1234567"), "Camera")
+            self.assertEqual(f("S/N 12345678"), "")
+            self.assertEqual(f("Baz Webcam"), "Webcam")                 # a word of a user name with a space
+            self.assertEqual(f("Webcam 12345678"), "Webcam")
+            self.assertEqual(f("Webcam #A1 stuff"), "Webcam")
+            self.assertEqual(f("Apple iPhone 15 (Lamya)"), "iPhone 15")
+            self.assertEqual(f("Microphone (Yeti Stereo Microphone)"), "Yeti Stereo Microphone")
+            self.assertEqual(f("Microphone (C920)"), "C920")
+
+    def test_a_blank_name_falls_back_to_the_kind_in_the_list(self):
+        with mock.patch.object(sl, "_hw_linux", return_value=[{"kind": "camera", "name": "S/N 12345678", "id": "x"}]), \
+                mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False), \
+                mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": __import__("tempfile").mkdtemp()}):
+            self.assertEqual(list(sl.hardware_devices(fresh=True)), ["camera-camera"])
+
+
+class Classes(unittest.TestCase):
+    def test_virtual_first_and_the_new_virtuals(self):
+        k = sl.hw_kind
+        self.assertIsNone(k("Oculus Virtual Audio Device", "audio"))
+        self.assertIsNone(k("Steam Streaming Microphone", "audio"))
+        self.assertIsNone(k("Phone Link Camera", "camera"))
+        self.assertEqual(k("Elgato Wave:3", "audio"), "audio")           # a microphone, not a capture card
+        self.assertEqual(k("Elgato Cam Link 4K", "camera"), "capture-card")
+        self.assertEqual(k("Apple iPhone", "usb"), "iphone")
+        self.assertEqual(k("Apple iPad", "usb"), "iphone")
+
+    def test_image_class_needs_a_camera_name(self):
+        rows = [("Image", "Canon LiDE 400 Scanner", "USB\\VID_04A9&PID_1\\1", ""),
+                ("Image", "USB Webcam", "USB\\VID_1&PID_2\\1", "")]
+        self.assertEqual([d["name"] for d in sl.classify_pnp(rows)], ["USB Webcam"])
+
+
+class MacHostData(unittest.TestCase):
+    def test_the_new_usb_host_list_is_read_and_not_doubled(self):
+        item = {"_name": "Meta Quest 3", "vendor_id": "0x2833", "serial_number": "Q1"}
+        old = {"SPUSBDataType": [{"_name": "bus", "_items": [dict(item, serial_num="Q1")]}]}
+        new = {"SPUSBHostDataType": [{"_name": "bus", "_items": [item]}]}
+        self.assertEqual([d["kind"] for d in sl.hw_pick(sl.parse_profiler(new))], ["vr"])
+        both = sl.parse_profiler(dict(old, **new))
+        self.assertEqual(len(sl.hw_pick(both)), 1)
+
+    def test_the_profiler_asks_for_the_host_list_and_falls_back(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(stdout="" if "SPUSBHostDataType" in cmd else json.dumps({"SPCameraDataType": []}),
+                             returncode=0)
+        with mock.patch.object(sl.subprocess, "run", side_effect=run), \
+                mock.patch.object(sl.shutil, "which", return_value=None):
+            sl._hw_mac()
+        self.assertIn("SPUSBHostDataType", calls[0])
+        self.assertNotIn("SPUSBHostDataType", calls[1])
+
+
+class IphoneOnce(Base):
+    def test_no_second_phone_from_idevice_id_when_hardware_is_on(self):
+        self.in_home()
+        with mock.patch.object(sl, "list_processes", return_value=[]), mock.patch.object(sl, "adb_devices",
+                                                                                         return_value=[]), \
+                mock.patch.object(sl, "simulators", return_value=[]), mock.patch.object(sl, "CATALOG", []), \
+                mock.patch.object(sl, "ios_devices", return_value=["00008130-SECRETUDID"]), \
+                mock.patch.object(sl, "hardware_devices", return_value={}):
+            on = sl.detect()
+            off = sl.detect(hardware=False)
+        self.assertEqual(on, {})
+        self.assertEqual(len(off), 1)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows setup API")
+class SetupTypesOnce(unittest.TestCase):
+    def test_looks_add_no_pointer_types(self):
+        import ctypes
+        cache = getattr(ctypes, "_pointer_type_cache", None)
+        if cache is None:
+            self.skipTest("this Python keeps pointer types on the class (nothing to leak)")
+        sl._win_pnp_rows()
+        n = len(cache)
+        for _ in range(30):
+            sl._win_pnp_rows()
+        self.assertEqual(len(cache), n)
+        self.assertIs(sl._win_setup(), sl._win_setup())
+
+
+class DetectClocks(Base):
+    def test_each_config_has_its_own_clock(self):
+        self.in_home()
+        a, b = os.path.join(self.home, "config.json"), os.path.join(self.home, "other.json")
+        self.assertTrue(sl.detect_due(a))
+        self.assertTrue(sl.detect_due(b))
+        self.assertFalse(sl.detect_due(a))
+        self.assertFalse(sl.detect_due(b))
+        self.assertTrue(sl.detect_due(a, "book"))                        # booking commands keep a clock of their own
 
 
 class RealThisOS(unittest.TestCase):

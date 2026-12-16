@@ -753,8 +753,8 @@ _HW_VR = re.compile(r"oculus|meta quest|\bquest [23s]|\brift\b|valve index|\bviv
                     r"\bpico [0-9a-z]|psvr|\bhmd\b|\bvr headset", re.I)
 _HW_VIRTUAL = re.compile(r"virtual|\bobs\b|snap camera|manycam|droidcam|epoccam|loopback|blackhole|soundflower|"
                          r"nvidia broadcast|voicemeeter|vb-audio|stereo mix|remote audio|dummy|\bcable (in|out)|"
-                         r"v4l2|unknown|\bnull\b|hdmi|displayport|\bnvidia\b.*\baudio\b|wave link", re.I)
-_HW_CAPTURE = re.compile(r"capture|cam ?link|elgato|avermedia|magewell|hd60|\bhdmi to usb|game ?bridge|"
+                         r"steam streaming|phone link|your phone|v4l2|unknown|\bnull\b|hdmi|displayport|\bnvidia\b.*\baudio\b|wave link", re.I)
+_HW_CAPTURE = re.compile(r"capture|cam ?link|avermedia|magewell|hd60|\bhdmi to usb|game ?bridge|"
                          r"video grabber|\bgc[0-9]{3}\b", re.I)
 _HW_MIDI = re.compile(r"midi|launchpad|keystation|\bmpk\b|apc ?mini|\bpush [23]\b|maschine|\bnanokey|\blaunchkey",
                       re.I)
@@ -768,33 +768,96 @@ _HW_AUDIO = re.compile(r"microphone|\bmic\b|audio interface|scarlett|focusrite|\
                        r"audient|\bmotu\b|usb audio|line in", re.I)
 
 
-def hw_hash(text, n=8):
+def _hw_load():
+    try:
+        with open(path("hardware.json"), encoding="utf-8") as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _hw_salt():
+    """A random tag made once for this computer and kept in hardware.json, so a stored hash can't be matched against
+    a serial number (or the same device on another computer)."""
+    salt = _hw_load().get("salt")
+    if not (isinstance(salt, str) and salt):
+        salt = secrets.token_hex(8)
+        c = _hw_load()
+        c["salt"] = salt
+        try:
+            write_json(path("hardware.json"), c)
+        except OSError:
+            pass
+    return salt
+
+
+def hw_hash(text, n=8, salt=None):
     """A short, one-way tag for a serial number or an instance id: the name stays stable, the serial never shows."""
     import hashlib
-    return hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:n]
+    salt = _hw_salt() if salt is None else salt
+    return hashlib.sha256((salt + "|" + str(text)).encode("utf-8", "replace")).hexdigest()[:n]
 
 
-def hw_product(name):
-    """A product name fit to store and show: no person's name (a possessive, the account or computer name), no
-    serial-like words, no brand symbols, a limited length."""
-    name = str(name or "")
-    m = re.match(r"^\s*(microphone|mic|line in|headset|headphones|speakers|input|digital audio( \(s/pdif\))?)\s*\((.+)\)\s*$",
-                 name, re.I)
-    if m:
-        name = m.group(3)                               # "Microphone (USB Audio Device)": the product is inside
-    name = re.sub(r"\((r|tm|c)\)", "", name, flags=re.I)
-    secret = {w.lower() for w in re.split(r"[.\s-]+", socket.gethostname()) if len(w) > 2}
+_HW_POSSESSIVE = re.compile(r"^[^\W\d_][\w.-]*'s?$", re.I)
+_HW_PRODUCT_WORDS = {"usb", "hd", "pro", "wireless", "bluetooth", "stereo", "mono", "mini", "plus", "max", "air",
+                     "audio", "video", "hdmi", "xlr", "line", "digital", "analog", "array", "internal"}
+_HW_NO_NAME = {"the", "pro", "usb", "mic", "hd", "cam", "pad", "air", "max", "audio", "camera", "microphone"}
+
+
+def _hw_secret_words():
+    """The computer's name and the account's name, as separate lowercase words (a name with a space is two)."""
+    words = set()
+    texts = [socket.gethostname()]
     try:
         import getpass
-        secret.add(getpass.getuser().lower())
+        texts.append(getpass.getuser())
     except Exception:
         pass
+    for t in texts:
+        words |= {w.lower() for w in re.split(r"[^0-9A-Za-z]+", str(t)) if len(w) > 2}
+    return {w for w in words if w not in _HW_NO_NAME}
+
+
+def _hw_product_like(word):
+    low = word.lower()
+    return bool(re.search(r"\d", word) or low in _HW_PRODUCT_WORDS or any(r.search(low) for r in (
+        _HW_VR, _HW_CAPTURE, _HW_MIDI, _HW_PAD, _HW_PRINTER, _HW_CAMERA, _HW_AUDIO)))
+
+
+def hw_product(name, kind=None):
+    """A product name fit to store and show: no person's name (everything up to a possessive, "de Lamya" tails, a
+    lone word in parentheses that isn't a product word, the account's and the computer's words), no serial-like
+    words (long digit runs, SN and # with what follows), no brand symbols, a limited length. A phone or tablet is
+    named by its model only."""
+    name = str(name or "").replace("\u2019", "'")
+    name = re.sub(r"\((r|tm|c)\)", "", name, flags=re.I)
+    name = re.sub(r"\(\s*([^()\s]+)\s*\)", lambda m: m.group(0) if _hw_product_like(m.group(1)) else "", name)
+    m = re.match(r"^\s*(microphone|mic|line in|headset|headphones|speakers|input|digital audio( \(s/pdif\))?)\s*"
+                 r"\((.+)\)\s*$", name, re.I)
+    if m:
+        name = m.group(3)                               # "Microphone (USB Audio Device)": the product is inside
+    if kind == "iphone" or re.match(r"^\s*(apple\s+)?(iphone|ipad)\b", name, re.I):
+        name = re.sub(r"\(.*?\)", "", name)
+        m = re.search(r"(iphone|ipad)[\w ]*", name, re.I)
+        name = m.group(0) if m else "iPhone"
+        name = re.sub(r"\s+(de|von|di|du|van)\s.*$", "", name, flags=re.I)
+    name = re.sub(r"\s+(de|von|di|du|van|der|da|del)\s+[A-Z]\S*.*$", "", name)
+    toks = name.split()
+    for i, w in enumerate(toks):                        # drop everything up to and with a possessive
+        if _HW_POSSESSIVE.match(w.strip("()[],;:\"")) and len(w) > 2:
+            toks = toks[i + 1:] or toks[:i]
+            break
+    secret = _hw_secret_words()
     words = []
-    for w in name.replace("’", "'").split():
+    for w in toks:
         bare = w.strip("()[],;:\"")
         low = bare.lower()
-        if re.search(r"'s?$", low) and len(low) > 2 or low in secret or (len(secret) and any(
-                s in low for s in secret if len(s) > 3)):
+        if re.fullmatch(r"(sn|s/n|serial)[:#]?", low) or low.startswith("#") or re.match(r"(sn|s/n)[:#]\w", low):
+            break                                       # a serial number label: it and what follows
+        if low in secret or any(x in low for x in secret if len(x) > 3):
+            continue
+        if re.search(r"\d{6,}", bare):
             continue
         if len(bare) >= 8 and re.search(r"\d", bare) and re.search(r"[a-z]", bare, re.I) and \
                 re.fullmatch(r"[0-9a-zA-Z_{}-]+", bare):
@@ -807,18 +870,17 @@ def hw_product(name):
 
 def hw_kind(name, hint="", allow=None):
     """The kind a thing is (camera, capture-card, audio, controller, vr, midi, printer, iphone), or None. `hint` is
-    what the place it was found says (camera, audio, hid, printer, midi, joystick, usb)."""
+    what the place it was found says (camera, audio, hid, printer, midi, joystick, usb). A virtual thing is never
+    any kind: that check comes first."""
     low = str(name or "").lower()
-    if not low.strip():
+    if not low.strip() or _HW_VIRTUAL.search(low):
         return None
     kind = None
     if _HW_VR.search(low):
         kind = "vr"
     elif hint == "printer":
         kind = None if _HW_VPRINTER.search(low) else "printer"
-    elif _HW_VIRTUAL.search(low):
-        kind = None
-    elif low.startswith(("iphone", "ipad")):
+    elif re.match(r"(apple\s+)?(iphone|ipad)\b", low):
         kind = "iphone"
     elif hint == "midi" or _HW_MIDI.search(low):
         kind = "midi"
@@ -898,7 +960,7 @@ def _hw_linux():
             continue                                            # a decoder or an image processor, not a camera
         kind = hw_kind(name, "camera")
         if kind:
-            out.append({"kind": kind, "name": name, "id": _hw_usb_id(usb) if usb else "v4l:" + name + n})
+            out.append({"kind": kind, "name": name, "id": _hw_usb_id(usb) if usb else "v4l:" + name + n, "rank": 0})
     cards = {}
     for line in _hw_read("/proc/asound/cards", 20000).splitlines():
         m = re.match(r"^\s*(\d+)\s+\[(\S+)\s*\]:\s+\S+\s+-\s+(.*)$", line)
@@ -909,7 +971,7 @@ def _hw_linux():
         if not kind or kind == "midi":
             continue
         usb = _hw_usb_up(HW_ROOT + "/sys/class/sound/card%s/device" % num)
-        out.append({"kind": kind, "name": name, "id": _hw_usb_id(usb) if usb else "card:" + cid})
+        out.append({"kind": kind, "name": name, "id": _hw_usb_id(usb) if usb else "card:" + cid, "rank": 1})
     midi_cards = set()
     for n in _hw_ls("/dev/snd"):                                # MIDI ports
         m = re.match(r"^midiC(\d+)D\d+$", n)
@@ -918,8 +980,8 @@ def _hw_linux():
             usb = _hw_usb_up(HW_ROOT + "/sys/class/sound/card%s/device" % m.group(1))
             name = cards[m.group(1)][1]
             if not _HW_VIRTUAL.search(name):
-                out.append({"kind": "midi", "name": name,
-                            "id": ("midi:" + _hw_usb_id(usb)) if usb else "midi:" + cards[m.group(1)][0]})
+                out.append({"kind": "midi", "name": name, "rank": 1,
+                            "id": _hw_usb_id(usb) if usb else "midi:" + cards[m.group(1)][0]})
     for n in _hw_ls("/sys/class/input"):                        # controllers
         if re.match(r"^js\d+$", n):
             base = "/sys/class/input/%s/device" % n
@@ -973,17 +1035,22 @@ def parse_profiler(data, with_iphones=True):
     out = []
     for c in data.get("SPCameraDataType") or []:
         if isinstance(c, dict) and hw_kind(c.get("_name"), "camera"):
-            out.append({"kind": hw_kind(c.get("_name"), "camera"), "name": c.get("_name"),
-                        "id": "cam:" + str(c.get("spcamera_unique-id") or c.get("_name"))})
+            out.append({"kind": hw_kind(c.get("_name"), "camera"), "name": c.get("_name"), "rank": 0,
+                        "id": "cam:" + str(c.get("spcamera_unique-id") or c.get("_name")),
+                        "group": "n:" + slug(str(c.get("_name")))})
     for group in data.get("SPAudioDataType") or []:
         for it in (group.get("_items") or []) if isinstance(group, dict) else []:
             if not isinstance(it, dict):
                 continue
-            usb = "usb" in str(it.get("coreaudio_device_transport", "")).lower()
+            transport = str(it.get("coreaudio_device_transport", "")).lower()
+            usb = "usb" in transport
+            if "continuity" in transport or "airplay" in transport:
+                continue                                # a phone's microphone borrowed over the air, not a device
             if it.get("coreaudio_device_input") or usb:
                 kind = hw_kind(it.get("_name"), "audio")
                 if kind and kind != "midi" or (kind == "midi" and usb):
-                    out.append({"kind": kind, "name": it.get("_name"), "id": "audio:" + str(it.get("_name"))})
+                    out.append({"kind": kind, "name": it.get("_name"), "id": "audio:" + str(it.get("_name")),
+                                "rank": 1, "group": "n:" + slug(str(it.get("_name")))})
 
     def walk(items):
         for it in items or []:
@@ -994,9 +1061,11 @@ def parse_profiler(data, with_iphones=True):
                     name.lower().startswith(("iphone", "ipad")):
                 kind = hw_kind(name, "usb", allow=("vr", "iphone", "printer", "controller", "midi") if
                                with_iphones else ("vr", "printer", "controller", "midi"))
-                if kind:
-                    out.append({"kind": kind, "name": name, "id": "usb:%s:%s" % (
-                        it.get("vendor_id") or "", it.get("serial_num") or it.get("location_id") or name)})
+                if kind:                                # SPUSBHostDataType (macOS 26) names some fields differently
+                    gid = "usb:%s:%s" % (it.get("vendor_id") or it.get("USB Vendor ID") or "",
+                                         it.get("serial_num") or it.get("serial_number") or it.get("location_id")
+                                         or name)
+                    out.append({"kind": kind, "name": name, "id": gid, "rank": 2, "group": gid})
             walk(it.get("_items"))
     for key in ("SPUSBDataType", "SPUSBHostDataType"):
         walk(data.get(key))
@@ -1005,7 +1074,13 @@ def parse_profiler(data, with_iphones=True):
 
 def _hw_mac():
     sp = shutil.which("system_profiler") or "/usr/sbin/system_profiler"
-    data = _hw_json([sp, "-json", "SPCameraDataType", "SPAudioDataType", "SPUSBDataType"], 25)
+    types = ["SPCameraDataType", "SPAudioDataType", "SPUSBDataType", "SPUSBHostDataType"]
+    try:                                                # macOS 26 reports USB under SPUSBHostDataType
+        data = _hw_json([sp, "-json"] + types, 25)
+    except (ValueError, OSError):
+        data = {}
+    if not data:                                        # an older macOS may refuse the name it doesn't know
+        data = _hw_json([sp, "-json"] + types[:3], 25)
     phones = []
     xcrun = shutil.which("xcrun")
     if xcrun:
@@ -1024,61 +1099,118 @@ def _hw_mac():
             except OSError:
                 pass
     out = parse_profiler(data, with_iphones=not phones)
-    out += [{"kind": "iphone", "name": model, "id": "ios:" + udid} for model, udid in phones]
+    out += [{"kind": "iphone", "name": model, "id": "ios:" + udid, "rank": 0} for model, udid in phones]
     return out
 
 
+WIN_RANKS = {"camera": 0, "image": 1, "audioendpoint": 0, "media": 1, "xnacomposite": 0, "xboxcomposite": 0,
+             "xboxgip": 0, "xusb22": 0, "hidclass": 1, "printer": 0, "printqueue": 1}
+
+
+def pnp_group(container, inst):
+    """What one physical device is called across its several Windows entries: its container id (the same for the
+    camera, the microphone and the controller of one unit), else its USB vendor and product, else itself."""
+    if container and not re.match(r"^\{?0{8}-", str(container)):
+        return "c:" + str(container).lower()
+    m = re.search(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", str(inst).upper())
+    return "v:%s%s" % m.groups() if m else "i:" + str(inst)
+
+
 def classify_pnp(rows):
-    """Raw devices from Windows' list of present devices: rows of (class name, name, instance id)."""
+    """Raw devices from Windows' list of present devices: rows of (class name, name, instance id[, container id]).
+    One physical unit gives one device (see hw_pick): a webcam with a microphone is one camera."""
     out = []
-    for cls, name, inst in rows:
+    rows = [tuple(r) for r in rows]
+    has_printer = any(str(r[0]).lower() == "printer" for r in rows)
+    for row in rows:
+        cls, name, inst = row[:3]
+        cont = row[3] if len(row) > 3 else ""
         c, up = str(cls or "").lower(), str(inst or "").upper()
         low = name.lower()
         kind = None
-        if c in ("camera", "image"):
+        if c == "camera":
             kind = hw_kind(name, "camera")
+        elif c == "image":                              # scanners and still cameras: only if it says it is a camera
+            kind = hw_kind(name, "camera") if _HW_CAMERA.search(low) or _HW_CAPTURE.search(low) else None
         elif c == "audioendpoint":
             kind = hw_kind(name, "audio") if re.search(r"microphone|\bmic\b|line in|\binput\b", low) else None
         elif c == "media":
             kind = hw_kind(name, "audio") if up.startswith(("USB\\", "BTH")) else \
-                ("midi" if _HW_MIDI.search(low) else None)
+                ("midi" if _HW_MIDI.search(low) and not _HW_VIRTUAL.search(low) else None)
         elif c in ("hidclass", "xboxcomposite", "xnacomposite", "xboxgip", "xusb22"):
             kind = hw_kind(name, "joystick" if c != "hidclass" else "hid")
-        elif c in ("printer", "printqueue"):
+        elif c == "printqueue":
+            kind = None if has_printer else hw_kind(name, "printer")
+        elif c == "printer":
             kind = hw_kind(name, "printer")
         elif up.startswith(("USB\\", "BTHENUM", "HID\\")):
             kind = hw_kind(name, "usb", allow=("vr", "iphone"))
         if kind:
-            out.append({"kind": kind, "name": name, "id": "pnp:" + str(inst)})
+            rank = WIN_RANKS.get(c, 2) + (3 if re.match(r"hid-compliant", low) else 0)   # a named pad beats a generic
+            out.append({"kind": kind, "name": name, "id": "pnp:" + str(inst), "rank": rank,
+                        "group": pnp_group(cont, inst)})
     return out
 
 
-def _win_pnp_rows():
-    """(class, name, instance id) of every device that is present now, straight from Windows' setup API (a
-    few milliseconds, no PowerShell, the same in every language)."""
+KIND_ORDER = ("vr", "iphone", "capture-card", "camera", "printer", "controller", "audio", "midi")
+
+
+def hw_pick(raw):
+    """One device for each physical unit. A unit that shows up as several things (a webcam is a camera and a
+    microphone; an audio interface is sound and MIDI; a wired Xbox pad is three entries) is booked as one: the
+    kind that comes first in KIND_ORDER, from its best entry. Two agents can't take the same unit."""
+    groups = {}
+    for r in raw:
+        groups.setdefault(r.get("group") or r["id"], []).append(r)
+    return [dict(min(items, key=lambda r: (KIND_ORDER.index(r["kind"]), r.get("rank", 0), r["name"])), group=g)
+            for g, items in groups.items()]
+
+
+_SETUP = {}
+
+
+def _win_setup():
+    """setupapi and its types, made once per process: a ctypes pointer type is kept for good, so making one on
+    every look would grow a long-lived dashboard by a little each time."""
+    if _SETUP:
+        return _SETUP
     import ctypes
     from ctypes import wintypes
 
     class DEVINFO(ctypes.Structure):
         _fields_ = [("cbSize", wintypes.DWORD), ("ClassGuid", ctypes.c_ubyte * 16), ("DevInst", wintypes.DWORD),
                     ("Reserved", ctypes.c_void_p)]
+    P = ctypes.POINTER(DEVINFO)
     sa = ctypes.WinDLL("setupapi", use_last_error=True)
     sa.SetupDiGetClassDevsW.restype = ctypes.c_void_p
     sa.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD]
-    sa.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DEVINFO)]
+    sa.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, P]
     sa.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
-    sa.SetupDiGetDeviceRegistryPropertyW.argtypes = [ctypes.c_void_p, ctypes.POINTER(DEVINFO), wintypes.DWORD,
+    sa.SetupDiGetDeviceRegistryPropertyW.argtypes = [ctypes.c_void_p, P, wintypes.DWORD,
                                                      ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
                                                      wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
     sa.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
-    sa.SetupDiGetDeviceInstanceIdW.argtypes = [ctypes.c_void_p, ctypes.POINTER(DEVINFO), wintypes.LPWSTR,
-                                               wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    sa.SetupDiGetDeviceInstanceIdW.argtypes = [ctypes.c_void_p, P, wintypes.LPWSTR, wintypes.DWORD,
+                                               ctypes.POINTER(wintypes.DWORD)]
     sa.SetupDiGetDeviceInstanceIdW.restype = wintypes.BOOL
     sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    _SETUP.update(sa=sa, DEVINFO=DEVINFO, P=P)
+    return _SETUP
+
+
+def _win_pnp_rows():
+    """(class, name, instance id, container id) of every device that is present now, straight from Windows' setup
+    API (a few milliseconds, no PowerShell, the same in every language)."""
+    import ctypes
+    from ctypes import wintypes
+    api = _win_setup()
+    sa, DEVINFO = api["sa"], api["DEVINFO"]
     h = sa.SetupDiGetClassDevsW(None, None, None, 0x2 | 0x4)       # DIGCF_PRESENT | DIGCF_ALLCLASSES
     if h is None or h == ctypes.c_void_p(-1).value:
         raise OSError("the device list can't be opened (%s)" % ctypes.get_last_error())
     rows = []
+    buf, need, kind = ctypes.create_string_buffer(1024), wintypes.DWORD(0), wintypes.DWORD(0)
+    inst = ctypes.create_unicode_buffer(300)
     try:
         di = DEVINFO()
         di.cbSize = ctypes.sizeof(DEVINFO)
@@ -1087,16 +1219,15 @@ def _win_pnp_rows():
             i += 1
 
             def prop(code):
-                buf, need, kind = ctypes.create_string_buffer(1024), wintypes.DWORD(0), wintypes.DWORD(0)
                 if not sa.SetupDiGetDeviceRegistryPropertyW(h, ctypes.byref(di), code, ctypes.byref(kind), buf,
                                                             1024, ctypes.byref(need)):
                     return ""
                 return buf.raw[:min(need.value, 1024)].decode("utf-16-le", "replace").split("\x00")[0]
-            inst = ctypes.create_unicode_buffer(300)
-            sa.SetupDiGetDeviceInstanceIdW(h, ctypes.byref(di), inst, 300, None)
+            if not sa.SetupDiGetDeviceInstanceIdW(h, ctypes.byref(di), inst, 300, None):
+                continue                                            # no id: nothing to tell it apart by
             name = prop(0xC) or prop(0x0)                           # friendly name, else the description
             if name:
-                rows.append((prop(0x7), name, inst.value))          # SPDRP_CLASS
+                rows.append((prop(0x7), name, inst.value, prop(0x24)))   # SPDRP_CLASS, SPDRP_BASE_CONTAINERID
     finally:
         sa.SetupDiDestroyDeviceInfoList(h)
     return rows
@@ -1125,57 +1256,88 @@ def _hw_windows():
 
 
 def _hw_cache():
+    c = _hw_load()
+    return c if c.get("os") == sys.platform else {}
+
+
+HW_STATE = {"ok": False}                    # the last look: did it work (False when there has been none)
+HW_LOCK_STALE = 90                          # a scan lock older than this (seconds) is a scan that died
+
+
+def _hw_lock():
+    """True when this process may scan (one at a time across processes), else False. The lock file is removed by
+    hw_unlock; one left by a dead process is taken over after HW_LOCK_STALE seconds."""
+    lp = path("hardware.lock")
+    for _ in range(2):
+        try:
+            os.makedirs(home_dir(), exist_ok=True)
+            os.close(os.open(lp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lp) > HW_LOCK_STALE:
+                    os.remove(lp)
+                    continue
+            except OSError:
+                pass
+            return False
+        except OSError:
+            return True                                     # can't lock (a read-only home): look anyway
+    return False
+
+
+def _hw_unlock():
     try:
-        with open(path("hardware.json"), encoding="utf-8") as f:
-            c = json.load(f)
-        return c if isinstance(c, dict) and c.get("os") == sys.platform else {}
-    except (OSError, ValueError):
-        return {}
-
-
-HW_STATE = {"ok": False, "seen": {}}        # the last look: did it work, and when each device was last seen
-
-
-def hw_scan():
-    """The raw devices to list: [{"kind", "name", "hid"}], newest known. The system is asked at most every
-    HW_CACHE_SECONDS; an error keeps the last answer (or none) and is logged once."""
-    if os.environ.get("STUDIO_LOCK_NO_HARDWARE"):
-        return []
-    cache = _hw_cache()
-    if 0 <= time.time() - (cache.get("at") or 0) < HW_CACHE_SECONDS and not HW_STATE.get("fresh"):
-        HW_STATE.update(ok=not cache.get("err"), seen=cache.get("seen") or {})
-        return cache.get("found") or []
-    seen = cache.get("seen") or {}
-    try:
-        raw = (_hw_mac if sys.platform == "darwin" else _hw_windows if IS_WIN else _hw_linux)()
-        found, have = [], set()
-        for r in raw:
-            hid = hw_hash("%s|%s" % (r["kind"], r["id"]))
-            if hid not in have and r.get("name"):
-                have.add(hid)
-                found.append({"kind": r["kind"], "name": hw_product(r["name"]) or HW_LABELS[r["kind"]], "hid": hid})
-        found = sorted(found, key=lambda x: (x["kind"], x["name"], x["hid"]))[:HW_MAX]
-        err = None
-    except Exception as e:
-        found, err = cache.get("found") or [], "%s: %s" % (type(e).__name__, e)
-        if cache.get("err") != err[:200]:
-            log_event("hardware_skipped", why=err[:200])
-    out = {"os": sys.platform, "at": time.time(), "found": found, "seen": seen, "err": (err or "")[:200] or None}
-    HW_STATE.update(ok=not err, seen=seen, fresh=False)
-    try:
-        write_json(path("hardware.json"), out)
+        os.remove(path("hardware.lock"))
     except OSError:
         pass
-    return found
 
 
-def hardware_devices(fresh=False):
+def hw_scan(fresh=False, scan=True):
+    """The devices to list: [{"kind", "name", "hid"}]. With scan=False (claim, run and start) only what the last
+    look found is read, never a new look. A look is made at most every HW_CACHE_SECONDS (one process at a time); an
+    error keeps the last answer (or none) and is logged once."""
+    if os.environ.get("STUDIO_LOCK_NO_HARDWARE"):
+        HW_STATE["ok"] = False
+        return []
+    cache = _hw_cache()
+    due = fresh or not (0 <= time.time() - (cache.get("at") or 0) < HW_CACHE_SECONDS)
+    if not (scan and due) or not _hw_lock():
+        HW_STATE["ok"] = bool(cache.get("at")) and not cache.get("err")
+        return cache.get("found") or []
+    try:
+        salt = _hw_salt()
+        try:
+            raw = (_hw_mac if sys.platform == "darwin" else _hw_windows if IS_WIN else _hw_linux)()
+            found, have = [], set()
+            for r in hw_pick(raw):
+                hid = hw_hash(r.get("group") or r["id"], salt=salt)
+                if hid not in have and r.get("name"):
+                    have.add(hid)
+                    found.append({"kind": r["kind"], "name": hw_product(r["name"], r["kind"]) or HW_LABELS[r["kind"]],
+                                  "hid": hid})
+            found = sorted(found, key=lambda x: (x["kind"], x["name"], x["hid"]))[:HW_MAX]
+            err = None
+        except Exception as e:
+            found, err = cache.get("found") or [], "%s: %s" % (type(e).__name__, e)
+            if cache.get("err") != err[:200]:
+                log_event("hardware_skipped", why=err[:200])
+        c = _hw_load()
+        c.update(os=sys.platform, at=time.time(), found=found, err=(err or "")[:200] or None, salt=salt)
+        try:
+            write_json(path("hardware.json"), c)
+        except OSError:
+            pass
+        HW_STATE["ok"] = not err
+        return found
+    finally:
+        _hw_unlock()
+
+
+def hardware_devices(fresh=False, scan=True):
     """{resource name: config entry} of every connected device of the kinds above. A name is the kind and the
     product (camera-logitech-c920); two of one model get a short hash each (camera-logitech-c920-3fa9)."""
-    if fresh:
-        HW_STATE["fresh"] = True
-    found = hw_scan()
-    HW_STATE["fresh"] = False
+    found = hw_scan(fresh, scan)
     base = {}
     for d in found:
         base.setdefault(d["kind"] + "-" + slug(d["name"]), []).append(d)
@@ -1185,17 +1347,6 @@ def hardware_devices(fresh=False):
             name = b if len(ds) == 1 else "%s-%s" % (b, d["hid"][:4])
             out[name] = {"note": "%s (%s)." % (HW_LABELS[d["kind"]], d["name"]), "auto": True, "hw": d["kind"],
                          "hw_id": d["hid"]}
-    if HW_STATE["ok"]:
-        stamp, seen = time.time(), HW_STATE["seen"]
-        if any(seen.get(n) is None or stamp - seen[n] > 60 for n in out):   # when each was last seen, kept lightly
-            seen.update({n: stamp for n in out})
-            c = _hw_cache()
-            c["seen"] = seen
-            try:
-                if c.get("os"):
-                    write_json(path("hardware.json"), c)
-            except OSError:
-                pass
     return out
 
 
@@ -1207,32 +1358,36 @@ def hardware_connected(entry):
     return entry.get("hw_id") in {d.get("hid") for d in c.get("found") or []}
 
 
-def forget_gone(res, found, protect):
-    """Names of found-by-itself devices (config entries marked auto with an "hw" kind) that have been gone longer
-    than HW_FORGET_SECONDS and are not booked or waited for (`protect`). Only after a look that worked."""
-    if not HW_STATE.get("ok"):
+HW_GAP_CAP = 3600           # one look counts at most this much missing time, however long the computer was off
+
+
+def forget_gone(res, present, protect):
+    """Names of found-by-itself devices (config entries marked auto with an "hw" kind) that have been missing
+    longer than HW_FORGET_SECONDS and are not booked or waited for (`protect`). Missing time is added up only
+    across looks that worked, and each look adds at most HW_GAP_CAP: a computer that was off for days forgets
+    nothing at its first look."""
+    c = _hw_cache()
+    if not c.get("at") or c.get("err"):
         return []
-    stamp, seen, gone, started = time.time(), HW_STATE.get("seen") or {}, [], False
-    for name, e in res.items():
-        if e.get("auto") and e.get("hw") and name not in found and name not in protect:
-            last = seen.get(name)
-            if last is None:
-                seen[name] = stamp                      # first time missing: its clock starts now
-                started = True
-            elif stamp - last > HW_FORGET_SECONDS:
-                gone.append(name)
-    if started:
-        c = _hw_cache()
-        c["seen"] = seen
+    missing, prev = c.get("missing") or {}, c.get("counted_at")
+    if prev is None or c["at"] > prev:
+        step = 0 if prev is None else min(max(0.0, c["at"] - prev), HW_GAP_CAP)
+        keep = {}
+        for name, e in res.items():
+            if e.get("auto") and e.get("hw"):
+                if name not in present:
+                    keep[name] = (missing.get(name) or 0) + step
+        missing = keep
+        c.update(missing=missing, counted_at=c["at"])
         try:
-            if c.get("os"):
-                write_json(path("hardware.json"), c)
+            write_json(path("hardware.json"), c)
         except OSError:
             pass
-    return gone
+    return [n for n, e in res.items() if e.get("auto") and e.get("hw") and n not in present and n not in protect
+            and (missing.get(n) or 0) > HW_FORGET_SECONDS]
 
 
-def detect(fresh=False, hardware=True):
+def detect(fresh=False, hardware=True, scan=True):
     procs = " ".join(p[2].lower() for p in list_processes())
     found = {}
     for t in CATALOG:
@@ -1254,11 +1409,11 @@ def detect(fresh=False, hardware=True):
     for udid, name in simulators():
         found["simulator-%s-%s" % (slug(name or "device")[:30], slug(udid[:8]))] = {
             "note": "iOS Simulator (%s, %s)." % (name or "device", udid), "sim_udid": udid, "auto": True}
-    for udid in ios_devices():
+    for udid in (ios_devices() if not hardware or os.environ.get("STUDIO_LOCK_NO_HARDWARE") else []):
         found["ios-" + slug(udid[-8:])] = {"note": "iPhone or iPad (%s)." % udid, "ios_udid": udid, "auto": True}
     if hardware:
         try:
-            for name, entry in hardware_devices(fresh).items():
+            for name, entry in hardware_devices(fresh, scan).items():
                 found.setdefault(name, entry)
         except Exception as e:                          # fewer devices, never a failed booking
             log_event("hardware_skipped", why="%s: %s" % (type(e).__name__, e))
@@ -1268,12 +1423,19 @@ def detect(fresh=False, hardware=True):
 DETECT_EVERY_SECONDS = 600     # status, claim, run and start look for new tools and devices at most this often
 
 
-def detect_due(cp):
-    """True when it's time to look for new tools and devices for this config (and the time is noted now)."""
-    stamp = path("detected.stamp")
+def detect_due(cp, who=""):
+    """True when it's time to look for new tools and devices for this config (and the time is noted now). Each
+    config file has its own clock (the default one keeps the name detected.stamp), and `who` gives a command its own
+    (status looks at the hardware and keeps the plain clock; claim, run and start never do)."""
+    import hashlib
+    cp = os.path.abspath(cp)
+    name = "detected" + ("" if cp == os.path.abspath(path("config.json")) else "-" +
+                         hashlib.sha256(cp.encode("utf-8", "replace")).hexdigest()[:8]) + \
+        ("-" + who if who else "") + ".stamp"
+    stamp = path(name)
     try:
         with open(stamp, encoding="utf-8") as f:
-            same = f.read() == os.path.abspath(cp)
+            same = f.read() == cp
         if same and 0 <= time.time() - os.path.getmtime(stamp) < DETECT_EVERY_SECONDS:
             return False
     except OSError:
@@ -1281,20 +1443,60 @@ def detect_due(cp):
     try:
         os.makedirs(home_dir(), exist_ok=True)
         with open(stamp, "w", encoding="utf-8") as f:
-            f.write(os.path.abspath(cp))
+            f.write(cp)
     except OSError:
         pass
     return True
 
 
-def merge_detected(p, quiet=False, fresh=False):
+def merge_detected(p, quiet=False, fresh=False, scan=True):
     """Add newly found tools and devices. Never changes an entry you wrote yourself. The only thing it ever removes
-    is a device it found by itself (a camera, a controller...) that has been gone for days and is not booked."""
+    is a device it found by itself (a camera, a controller...) that has been missing for days and is not booked.
+    A found device keeps the name it was first given (matched by its hashed id), however many like it come later.
+    `scan` False reads only the last hardware look (claim, run and start never wait for one)."""
     data = raw_config(p)
     res = data.setdefault("resources", {})
     added, grown = [], []
-    found = detect(fresh=fresh, hardware=data.get("detect_hardware", True) is not False)
+    hw_on = data.get("detect_hardware", True) is not False
+    found = detect(fresh=fresh, hardware=hw_on, scan=scan)
+    ignored = set(data.get("ignored_hw") or [])
+    by_id = {e["hw_id"]: n for n, e in res.items() if e.get("auto") and e.get("hw_id")}
+    found_ids = {e["hw_id"] for e in found.values() if e.get("hw_id")}
+    present = set()
     for name, entry in found.items():
+        hid = entry.get("hw_id")
+        if hid:
+            if hid in ignored:
+                continue
+            if hid in by_id:                            # the same device: its first name stays; its note may change
+                n = by_id[hid]
+                present.add(n)
+                if res[n].get("note") != entry["note"] or res[n].get("hw") != entry["hw"]:
+                    res[n].update(note=entry["note"], hw=entry["hw"])
+                    grown.append(n)
+                continue
+            mine = res.get(name)
+            if mine is None:
+                pass
+            elif mine.get("auto") and mine.get("hw_id") and mine["hw_id"] not in found_ids:
+                mine.update(hw_id=hid, note=entry["note"], hw=entry["hw"])    # the same name, plugged in elsewhere
+                by_id[hid] = name
+                present.add(name)
+                grown.append(name)
+                continue
+            elif mine.get("auto") and mine.get("hw_id"):                       # a second one just like it
+                name = "%s-%s" % (name, hid[:4])
+                if name in res:
+                    name = "%s%s" % (name, hid[4:])
+                if name in res:
+                    continue
+            else:
+                continue                                # something you wrote has this name: yours wins
+            res[name] = entry
+            by_id[hid] = name
+            present.add(name)
+            added.append(name)
+            continue
         mine = res.get(name)
         if mine is None:
             res[name] = entry
@@ -1309,10 +1511,10 @@ def merge_detected(p, quiet=False, fresh=False):
             grown.append(name)
     gone = []
     try:
-        if any(e.get("auto") and e.get("hw") for e in res.values()):
+        if hw_on and any(e.get("auto") and e.get("hw") for e in res.values()):
             b = load_board()
             busy = {n for h in b["holds"] + b["queue"] for n in (h.get("resources") or [])}
-            gone = forget_gone(res, found, busy)
+            gone = forget_gone(res, present, busy)
             for n in gone:
                 del res[n]
     except Exception as e:                              # the board can't be read: forget nothing now
@@ -10939,8 +11141,8 @@ def main(argv=None):
     cp = config_path(a.config)
     try:
         if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True) and \
-                detect_due(cp):
-            merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
+                detect_due(cp, "" if a.cmd == "status" else "book"):
+            merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False), scan=a.cmd == "status")
         cfg = load_config(cp)
     except SystemExit as e:                             # a broken config: `run` still runs the job (fail open)
         if a.cmd != "run" or not command or not isinstance(e.code, str):
@@ -11072,9 +11274,12 @@ def main(argv=None):
             return 0
         if a.cmd == "remove":
             data = raw_config(cp)
-            if data.get("resources", {}).pop(check_name(a.name), None) is None:
+            gone = data.get("resources", {}).pop(check_name(a.name), None)
+            if gone is None:
                 print("studio_lock: %s isn't in the config" % a.name)
                 return 0
+            if gone.get("hw_id"):                       # a device found by itself stays removed
+                data["ignored_hw"] = sorted(set(data.get("ignored_hw") or []) | {gone["hw_id"]})
             write_json(cp, data, readable=True)
             print("studio_lock: removed %s. Set auto_detect to false if detection keeps finding it." % a.name)
             return 0

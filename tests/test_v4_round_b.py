@@ -648,7 +648,7 @@ class DetectOften(Base):
         self.assertTrue(sl.detect_due(cp))
         self.assertFalse(sl.detect_due(cp))
         self.assertTrue(sl.detect_due(os.path.join(self.home, "other.json")))   # another config: looked at now
-        self.assertTrue(sl.detect_due(cp))
+        self.assertFalse(sl.detect_due(cp))                                     # and each config keeps its clock
         stamp = os.path.join(self.home, "detected.stamp")
         when = sl.time.time() - 601
         os.utime(stamp, (when, when))
