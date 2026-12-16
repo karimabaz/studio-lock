@@ -500,8 +500,11 @@ class OldVersions(WithV3):
         with open(os.path.join(self.v3dir, "tests", "test_v300.py"), "wb") as f:
             f.write(p.stdout)
         shutil.copy(SCRIPT, os.path.join(self.v3dir, "studio_lock.py"))      # the v4 file under the v3 tests
+        tmp = os.path.join(self.v3dir, "tmp")                                 # its throwaway folders go with ours
+        os.makedirs(tmp)
         r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=self.v3dir,
-                           capture_output=True, text=True, timeout=600)
+                           capture_output=True, text=True, timeout=600,
+                           env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
