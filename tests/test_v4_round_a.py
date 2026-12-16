@@ -647,7 +647,21 @@ class FullDisk(Base):
         self.assertEqual(self.litter(), [])
 
     def test_a_failed_write_leaves_no_half_file(self):
-        with mock.patch.object(sl.json, "dump", full):
+        real = os.fdopen
+
+        class Full:                                     # a temporary file whose write finds the disk full
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *e):
+                self.f.close()
+
+            def write(self, text):
+                full()
+        with mock.patch.object(sl.os, "fdopen", lambda fd, *a, **k: Full(real(fd, *a, **k))):
             with self.assertRaises(OSError):
                 sl.write_json(os.path.join(self.home, "x.json"), {"a": 1})
         self.assertEqual(self.litter(), [])

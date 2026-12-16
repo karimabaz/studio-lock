@@ -243,12 +243,15 @@ def replace_retry(tmp, dest):
             time.sleep(0.05)
 
 
-def write_json(dest, data):
+def write_json(dest, data, readable=False):
+    """Write a JSON file in one go (a temporary file, then a rename). Compact, except a file the person edits by hand
+    (the config: `readable`)."""
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    text = json.dumps(data, indent=1) if readable else json.dumps(data, separators=(",", ":"))
     try:
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=1)                # this user's alone (0600)
+            f.write(text)                               # this user's alone (0600)
         replace_retry(tmp, dest)
     except BaseException:
         try:
@@ -733,7 +736,7 @@ def merge_detected(p, quiet=False):
                 mine["processes"] = new
                 grown.append(name)
     if added or grown:
-        write_json(p, data)
+        write_json(p, data, readable=True)
     if not quiet:
         for n in added:
             print("studio_lock: added %s (%s)" % (n, res[n].get("note", "")))
@@ -1687,9 +1690,46 @@ def _fold(st, p, start):
     return start
 
 
+STATS_SAVE_BYTES = 64 * 1024   # the stats cache file is rewritten once this much new history has been folded in
+_STATS = {}                    # this process's copy: the history it was folded from, and how far
+
+
 def learned_stats():
-    """What the history has taught so far, read from the cache and brought up to date."""
-    hp, cp = history_path(), path("history.stats.json")
+    """What the history has taught so far: this process's copy while the history is unchanged, brought up to date
+    in memory when it grew; else the cache file, brought up to date. The cache file is rewritten only after
+    STATS_SAVE_BYTES of new history (or a rebuild), never on every new line."""
+    hp = history_path()
+    try:
+        info = os.stat(hp)
+    except OSError:
+        info = None
+    m = _STATS
+    if info is not None and m.get("hp") == (hp, home_dir()):
+        if m["key"] == (info.st_size, info.st_mtime):
+            return m["st"]
+        if m["size"] <= info.st_size and m["head_len"] and _head(hp, m["head_len"]) == m["head"]:
+            end = _fold(m["st"], hp, m["size"])         # the same file, grown: fold only the new lines
+            m.update(size=end, key=(info.st_size, info.st_mtime) if end == info.st_size else None)
+            if end - m["saved"] >= STATS_SAVE_BYTES:
+                _save_stats(m, info)
+            return m["st"]
+    m.clear()
+    return _stats_from_file(hp, info)
+
+
+def _save_stats(m, info):
+    try:
+        write_json(path("history.stats.json"), {"v": STATS_VERSION, "size": m["size"], "mtime": info.st_mtime if
+                                                m["size"] == info.st_size else None, "head_len": m["head_len"],
+                                                "head": m["head"], "stats": m["st"]})
+        m["saved"] = m["size"]
+    except OSError:
+        pass
+
+
+def _stats_from_file(hp, info):
+    """learned_stats without this process's copy: the cache file, brought up to date (and kept as the copy)."""
+    cp = path("history.stats.json")
     try:
         with open(cp, encoding="utf-8") as f:
             cache = json.load(f)
@@ -1697,29 +1737,26 @@ def learned_stats():
             cache = {}
     except (OSError, ValueError, AttributeError):
         cache = {}
-    try:
-        info = os.stat(hp)
-    except OSError:
+    if info is None:
         return cache.get("stats") or _stats_fresh()
+    n = int(cache.get("head_len") or 0)
     if cache.get("size") == info.st_size and cache.get("mtime") == info.st_mtime:
-        return cache["stats"]
-    st, n = cache.get("stats") or _stats_fresh(), int(cache.get("head_len") or 0)
-    if cache and n and _head(hp, n) == cache.get("head") and cache.get("size", 0) <= info.st_size:
-        start = cache["size"]                           # the same file, grown: read only the new lines
+        st, start, saved = cache["stats"], info.st_size, info.st_size
+    elif cache and n and _head(hp, n) == cache.get("head") and cache.get("size", 0) <= info.st_size:
+        st, start, saved = cache["stats"], cache["size"], cache["size"]   # the same file, grown: the new lines
     elif cache and n and _head(hp + ".1", n) == cache.get("head"):
+        st, start, saved = cache["stats"], 0, -STATS_SAVE_BYTES
         _fold(st, hp + ".1", cache.get("size", 0))      # it was rotated: finish the old file, then the new one
-        start = 0
     else:
-        st = _stats_fresh()                             # anything else: start over from both files
+        st, start, saved = _stats_fresh(), 0, -STATS_SAVE_BYTES   # anything else: start over from both files
         _fold(st, hp + ".1", 0)
-        start = 0
     end = _fold(st, hp, start)
     n = min(256, end)
-    try:
-        write_json(cp, {"v": STATS_VERSION, "size": end, "mtime": info.st_mtime if end == info.st_size else None,
-                        "head_len": n, "head": _head(hp, n), "stats": st})
-    except OSError:
-        pass
+    m = _STATS
+    m.update(hp=(hp, home_dir()), st=st, size=end, key=(info.st_size, info.st_mtime) if end == info.st_size else None,
+             head_len=n, head=_head(hp, n), saved=saved)
+    if end - saved >= STATS_SAVE_BYTES:
+        _save_stats(m, info)
     return st
 
 
@@ -1739,6 +1776,8 @@ def rotate_history():
     try:
         if os.path.getsize(hp) > HISTORY_ROTATE_BYTES:
             learned_stats()
+            if _STATS.get("hp") == (hp, home_dir()) and _STATS["saved"] < _STATS["size"]:
+                _save_stats(_STATS, os.stat(hp))         # the cache holds everything before the file moves
             os.replace(hp, hp + ".1")                   # on Windows this fails while another write is open: next time
     except OSError:
         pass
@@ -9531,7 +9570,7 @@ def main(argv=None):
                 entry["gpu"] = True
             existed = name in res
             res[name] = entry
-            write_json(cp, data)
+            write_json(cp, data, readable=True)
             print("studio_lock: %s %s in %s" % ("updated" if existed else "added", name, cp))
             return 0
         if a.cmd == "remove":
@@ -9539,7 +9578,7 @@ def main(argv=None):
             if data.get("resources", {}).pop(check_name(a.name), None) is None:
                 print("studio_lock: %s isn't in the config" % a.name)
                 return 0
-            write_json(cp, data)
+            write_json(cp, data, readable=True)
             print("studio_lock: removed %s. Set auto_detect to false if detection keeps finding it." % a.name)
             return 0
         if a.cmd == "init":
@@ -9547,7 +9586,8 @@ def main(argv=None):
                 print("studio_lock: %s already exists; left alone" % cp)
                 return 0
             write_json(cp, {"auto_detect": True, "machine": {"keep_cores": 2, "keep_memory_gb": 8},
-                            "resources": {"test-phone": {"note": "Example: a phone plugged in for testing."}}})
+                            "resources": {"test-phone": {"note": "Example: a phone plugged in for testing."}}},
+                       readable=True)
             print("studio_lock: wrote %s. Edit it to match your computer." % cp)
             return 0
     except BoardError as e:

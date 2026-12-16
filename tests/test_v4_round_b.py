@@ -274,5 +274,61 @@ class EdgeCases(Base):
         self.assertTrue(sl._linked(entry(0x400, None)))                 # a tag that can't be read
 
 
+class StatsCache(Base):
+    """B2: the learned stats stay in memory while the history is unchanged, follow it when it grows, and the cache
+    file is rewritten only after enough new history."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def released(self, job, n=1, pad=0):
+        for i in range(n):
+            sl.log_event("released", owner="a", job=job, type="test", held_minutes=2.0 + i, outcome="ok",
+                         peak_mem_gb=1.0, note="x" * pad)
+
+    def test_the_copy_follows_the_history(self):
+        cp = os.path.join(self.home, "history.stats.json")
+        self.released("first", 3)
+        st = sl.learned_stats()
+        self.assertIn("a|test|first", st["runs"])
+        with mock.patch.object(sl, "_stats_from_file", side_effect=AssertionError("read the file again")):
+            self.assertIs(sl.learned_stats(), st)        # unchanged: this process's copy, nothing read
+            self.released("second", 3)                  # grown: folded in, still without the file
+            self.assertIn("a|test|second", sl.learned_stats()["runs"])
+        saved = os.path.getmtime(cp) if os.path.exists(cp) else None
+        self.released("third")
+        sl.learned_stats()
+        self.assertEqual(os.path.getmtime(cp) if os.path.exists(cp) else None, saved)   # a line: no rewrite
+        self.released("fourth", 2, pad=sl.STATS_SAVE_BYTES // 2)
+        sl.learned_stats()
+        with open(cp, encoding="utf-8") as f:
+            self.assertIn("a|test|fourth", json.load(f)["stats"]["runs"])   # enough new history: written
+        sl._STATS.clear()                               # another process: the file, brought up to date
+        self.released("fifth", 3)
+        self.assertIn("a|test|fifth", sl.learned_stats()["runs"])
+        self.assertIn("a|test|first", sl.learned_stats()["runs"])
+
+    def test_a_replaced_history_starts_over(self):
+        self.released("old", 3)
+        self.assertIn("a|test|old", sl.learned_stats()["runs"])
+        hp = os.path.join(self.home, "history.jsonl")
+        os.remove(hp)                                   # another history in its place (not grown from this one)
+        with open(hp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"time": sl.iso(), "kind": "released", "owner": "b", "job": "new", "type": "test",
+                                "held_minutes": 1.0, "outcome": "ok"}) + "\n")
+        st = sl.learned_stats()
+        self.assertIn("b|test|new", st["runs"])
+        self.assertNotIn("a|test|old", st["runs"])
+
+    def test_json_files_are_compact_but_the_config_stays_readable(self):
+        p = os.path.join(self.home, "x.json")
+        sl.write_json(p, {"a": [1, 2]})
+        with open(p, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"a":[1,2]}')
+        sl.write_json(p, {"a": 1}, readable=True)
+        with open(p, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{\n "a": 1\n}')
+
+
 if __name__ == "__main__":
     unittest.main()
