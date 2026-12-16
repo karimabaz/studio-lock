@@ -10002,14 +10002,15 @@ def _stdout_gone():
 # (the open Agent Skills format), a marked block in the tool's own instructions file, or a rules file of our own; a
 # hook only where the tool documents one that adds a note for the agent without deciding anything (Claude Code and
 # Codex: PreToolUse and SessionEnd; Cursor: sessionStart). Hooks are user-level only: a project's .claude/settings.json
-# is also read by Copilot CLI, whose preToolUse hooks deny on a crash. Every hook is fail-open: it never blocks, a
-# missing Studio Lock file makes it exit 0 at once, and it has a short timeout. Setup never reads a sign-in file, never
-# touches a tool's own program, makes no network call, and shows every change as a diff first. Writing needs the
-# person at this computer (the typed word, as for every person-only command): an agent can only run --dry-run.
-# The manifest (setup/manifest.json in Studio Lock's home) keeps each file's hashes before and after, and a copy of
-# the file as it was (unless it seems to hold a key or token: then no copy is kept, only the hashes). Undo puts a file
-# back byte for byte when it hasn't changed since; otherwise it removes exactly Studio Lock's own marked entries, so
-# entries other programs added since (a phone launcher's PC companion, for example) stay, in their order.
+# is also read by Copilot CLI, whose preToolUse hooks deny on a crash. Every hook is fail-open (see setup_hook_command).
+# Setup never reads a sign-in file, never touches a tool's own program, makes no network call, shows every change as a
+# diff first (with anything that looks like a key hidden), and writing needs the person at this computer (the typed
+# word, as for every person-only command): an agent can only run --dry-run.
+# Every edit is an insertion of text, and the manifest (setup/manifest.json in Studio Lock's home) keeps exactly what
+# was inserted where, with the file's hashes before and after. So undo puts an unchanged file back byte for byte by
+# taking those insertions out again (checked against the hash from before), and no copy of anyone's file is kept. A
+# file changed since setup loses only Studio Lock's own marked entries, cut out as text, so other tools' entries stay
+# exactly as they are, in their order and their formatting.
 
 SETUP_MARK = "studio-lock:setup"              # in every hook command, block marker and skill file Studio Lock adds
 SETUP_TOOLS = ("claude", "codex", "antigravity", "cursor", "copilot", "opencode", "cline", "amp")
@@ -10022,6 +10023,7 @@ SETUP_HOW_GENERIC = "python3 /path/to/studio_lock.py"   # the repo copies; setup
 SETUP_LIGHT = {"git", "ls", "cat", "echo", "printf", "grep", "rg", "cd", "pwd", "mkdir", "rm", "cp", "mv", "head",
                "tail", "sed", "awk", "find", "which", "where", "touch", "chmod", "diff", "wc", "sort", "jq", "curl",
                "wget", "gh", "code", "open", "start", "explorer", "less", "more", "type", "dir", "tree", "stat", "file"}
+SETUP_WHOLE = ("skill", "rule", "antigravity-rule")     # whole files of Studio Lock's own
 
 SETUP_GUIDE = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
 (builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
@@ -10091,23 +10093,50 @@ def setup_skill_text(how=None):
     return SETUP_SKILL.format(mark=SETUP_MARK, guide=setup_guide(how))
 
 
-def setup_hook_command(event, timeout=5):
-    """The command a hook runs. `python -I -c`: the project folder the agent works in can't plant a module, a missing
-    Studio Lock file exits 0 at once (never 2, which some tools read as "block"), and no shell syntax beyond two double
-    quoted words, so sh, bash, Git Bash and cmd all read it the same way. Paths with quotes or $ are refused. Studio
-    Lock runs in a thread the wrapper waits on for a little less than the tool's timeout: an error, a broken or slow
-    Studio Lock all end in exit 0 (only the hook's own 0 or 1 passes through, never 2)."""
-    exe, script = sys.executable.replace("\\", "/"), SCRIPT_FILE.replace("\\", "/")
+# The code a hook runs, given to `python -I -c`. It has no quotes of its own and no newlines (exec reads the \n
+# escapes), so sh, bash, Git Bash, cmd and PowerShell all pass it through unchanged. It loads Studio Lock through
+# Python's import system, which keeps a compiled copy beside the file (__pycache__) and recompiles it whenever the file
+# changes, so a hook costs tens of milliseconds, not the hundreds of compiling the whole file. Fail-open by design: a
+# missing, older (no hook_main), half-written or broken studio_lock.py, or any error at all, ends in exit 0 with
+# nothing on standard output; the only other exit is 1, which hook_main asks for where Cursor runs Claude Code's
+# hooks. Never 2 (read as "block" by Claude Code, Codex and Cursor) and never a traceback. `-I` keeps the project
+# folder the agent works in from planting a module. Studio Lock runs in a thread the loader waits on: with a fourth
+# argument (seconds, a little under the tool's own timeout) a slow or stuck studio_lock.py also ends in exit 0 then.
+SETUP_HOOK_CODE = ("exec('import sys,os,threading\\nr=[0]\\ndef f():\\n try:\\n  import importlib.util as u\\n"
+                   "  p=sys.argv[1]\\n  s=u.spec_from_file_location(p,p)\\n  m=u.module_from_spec(s)\\n"
+                   "  s.loader.exec_module(m)\\n  c=m.hook_main(sys.argv[2:])\\n  sys.stdout.flush()\\n"
+                   "  r[0]=1 if c==1 else 0\\n except BaseException:\\n  pass\\n"
+                   "t=threading.Thread(target=f,daemon=True)\\nt.start()\\n"
+                   "w=sys.argv[4] if len(sys.argv)>4 else 600\\n"
+                   "t.join(float(w) if str(w).replace(chr(46),chr(48),1).isdigit() else 600)\\nos._exit(r[0])')")
+
+
+def _short_path(p):
+    """Windows: the short (8.3) form of a path with spaces, so the command needs no quotes; else p."""
+    if not IS_WIN or " " not in p:
+        return p
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(p, buf, 1024)
+        return buf.value if 0 < n < 1024 else p
+    except (OSError, AttributeError, ValueError, ImportError):
+        return p
+
+
+def setup_hook_command(event, timeout=None):
+    """The command a hook runs: PYTHON -I -c CODE "STUDIO_LOCK_PY" EVENT studio-lock:setup [SECONDS]. With `timeout`
+    (the tool's own, for the agent state hooks), the loader gives up 0.3 s before it. Python goes unquoted when
+    its path has no spaces (after the Windows short form), so the same line runs in sh, bash, cmd and PowerShell; a
+    path with spaces is quoted, which sh, bash and cmd read and PowerShell refuses (then the hook fails, and fails
+    open). Paths holding a double quote, $, `, %, ! or a line break are refused."""
+    exe, script = _short_path(sys.executable).replace("\\", "/"), SCRIPT_FILE.replace("\\", "/")
     for p in (exe, script):
-        if any(c in p for c in "\"'$`!%\n\r"):
-            raise ValueError("the path %r has a character a hook command can't hold safely (a quote, $, `, ! or %%); "
-                             "move Python or studio_lock.py to a plain folder and run setup again" % p)
-    code = ("import os,sys,runpy,threading;p='%s';os.path.isfile(p) or sys.exit(0);sys.argv=[p,'hook','%s','%s'];"
-            "r=[0];threading.excepthook=lambda a:r.__setitem__(0,a.exc_value.code if a.exc_type is SystemExit and "
-            "a.exc_value.code in (0,1) else 0);t=threading.Thread(target=lambda:runpy.run_path(p,run_name='__main__'),"
-            "daemon=True);t.start();t.join(%g);os._exit(r[0])" % (script, event, SETUP_MARK,
-                                                                   max(0.5, round(timeout - 0.3, 1))))
-    return '"%s" -I -c "%s"' % (exe, code)
+        if any(c in p for c in "\"$`!%\n\r"):
+            raise ValueError("the path %r has a character a hook command can't hold safely (a double quote, $, `, ! or "
+                             "%%); move Python or studio_lock.py to a plain folder and run setup again" % p)
+    return '%s -I -c "%s" "%s" %s %s%s' % ('"%s"' % exe if " " in exe else exe, SETUP_HOOK_CODE, script, event,
+                                           SETUP_MARK, "" if timeout is None else " %g" % max(0.5, timeout - 0.3))
 
 
 # ---- where each tool reads things (docs/SETUP.md has the source of each path)
@@ -10150,19 +10179,25 @@ def setup_detect():
     return found
 
 
+def _inside(p, root):
+    p, root = os.path.normcase(os.path.realpath(p)), os.path.normcase(os.path.realpath(root))
+    return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
+
+
 def setup_targets(tools, project=None):
-    """[(path, format, [tools], how)] for the chosen tools: user-level files, plus the project's own files with
-    `project`. format: skill, rule (a whole file of ours), block (a marked block in a shared Markdown file), or
-    claude-hooks, codex-hooks, cursor-hooks (marked entries in a JSON hooks file). Shared files appear once."""
+    """([(path, format, [tools])], notes) for the chosen tools: user-level files, plus the project's own files with
+    `project`. format: skill, rule, antigravity-rule (whole files of ours), block (a marked block in a shared Markdown
+    file), or claude-hooks, codex-hooks, cursor-hooks (marked entries in a JSON hooks file). Shared files appear once.
+    A project file whose real place (through links) is outside the project is refused."""
     t, out, notes = set(tools), [], []
 
-    def add(p, fmt, who, how=None):
+    def add(p, fmt, who):
         p = os.path.abspath(p)
         for row in out:
             if row[0] == p:
                 row[2].extend(x for x in who if x not in row[2])
                 return
-        out.append([p, fmt, list(who), how])
+        out.append([p, fmt, list(who)])
 
     shared = [x for x in ("codex", "antigravity", "cursor", "copilot", "opencode", "amp") if x in t]
     if shared:
@@ -10202,18 +10237,29 @@ def setup_targets(tools, project=None):
         d = os.path.abspath(os.path.expanduser(project))
         if not os.path.isdir(d):
             raise ValueError("--project %s is not a folder" % project)
-        add(os.path.join(d, ".agents", "skills", "studio-lock", "SKILL.md"), "skill", sorted(t))
+        mine = []
+
+        def padd(p, fmt, who):
+            if _inside(p, d):
+                mine.append((p, fmt, who))
+            else:
+                notes.append("%s leads outside the project (a link to %s), so it was left alone" % (
+                    p, os.path.realpath(p)))
+        padd(os.path.join(d, ".agents", "skills", "studio-lock", "SKILL.md"), "skill",
+             sorted(t - {"claude", "cline"}) or sorted(t))
         if "claude" in t or "cline" in t:
-            add(os.path.join(d, ".claude", "skills", "studio-lock", "SKILL.md"), "skill",
-                [x for x in ("claude", "cline") if x in t])
+            padd(os.path.join(d, ".claude", "skills", "studio-lock", "SKILL.md"), "skill",
+                 [x for x in ("claude", "cline") if x in t])
         if t - {"claude"}:
             ag = os.path.join(d, "AGENTS.md")
             other = next((n for n in ("CLAUDE.md", "AGENT.md") if os.path.isfile(os.path.join(d, n))), None)
-            if os.path.isfile(ag) or not other:
-                add(ag, "block", sorted(t - {"claude"}))
+            if os.path.lexists(ag) or not other:
+                padd(ag, "block", sorted(t - {"claude"}))
             else:
                 notes.append("project: no AGENTS.md was made, because this folder has %s, which Amp and OpenCode "
                              "read only while AGENTS.md is missing; the project skill covers them instead" % other)
+        for row in mine:
+            add(*row)
     return [tuple(r) for r in out], notes
 
 
@@ -10226,49 +10272,166 @@ def _codex_toml_has_hooks(p):
         return False
 
 
-# ---- reading and changing one file
+# ---- JSON as text: a small parser that keeps where everything is, so an edit is an insertion and an undo a cut
 
-def _sha(data):
-    import hashlib
-    return hashlib.sha256(data).hexdigest() if data is not None else None
+class _JNode:
+    __slots__ = ("kind", "start", "end", "items", "keys")
 
-
-def _read_bytes(p):
-    try:
-        with open(p, "rb") as f:
-            return f.read()
-    except FileNotFoundError:
-        return None
+    def __init__(self, kind, start):
+        self.kind, self.start, self.end, self.items, self.keys = kind, start, start, [], []
 
 
-SETUP_SECRET_RES = [re.compile(x, re.I) for x in (
-    r"\"[^\"\n]{0,60}(?:token|secret|passw|api[_-]?key|apikey|credential|authorization|bearer|cookie)[^\"\n]{0,60}"
-    r"\"\s*:\s*\"[^\"\n]{4,}\"",
-    r"(?<![\w-])(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat)[-_][\w-]{8,}",
-    r"(?<![\w-])(?:AKIA|ASIA)[A-Z0-9]{16}\b", r"(?:^|\n)\s*[\w.-]*(?:token|secret|api[_-]?key)\s*=\s*\S{4,}")]
+_JNUM = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_JSTR = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
 
 
-def setup_looks_secret(text):
-    """True if a file seems to hold a key or token (so Studio Lock keeps no copy of it, only hashes)."""
-    return any(rx.search(text or "") for rx in SETUP_SECRET_RES)
+def _jws(text, i):
+    while i < len(text) and text[i] in " \t\r\n":
+        i += 1
+    return i
 
 
-def _json_load(text):
-    data = json.loads(text) if text.strip() else {}
-    if not isinstance(data, dict):
+def _jvalue(text, i, depth):
+    if depth > 100:
+        raise ValueError("it is nested too deeply")
+    if i >= len(text):
+        raise ValueError("it ends too early")
+    c = text[i]
+    if c == "{" or c == "[":
+        n = _JNode("obj" if c == "{" else "arr", i)
+        i = _jws(text, i + 1)
+        close = "}" if c == "{" else "]"
+        if i < len(text) and text[i] == close:
+            n.end = i + 1
+            return n, n.end
+        while True:
+            if c == "{":
+                m = _JSTR.match(text, i)
+                if not m:
+                    raise ValueError("a key isn't a string at character %d" % i)
+                key = json.loads(m.group(0))
+                if key in n.keys:
+                    raise ValueError("the key %r appears twice" % key)
+                ks = i
+                i = _jws(text, m.end())
+                if i >= len(text) or text[i] != ":":
+                    raise ValueError("a colon is missing at character %d" % i)
+                v, i = _jvalue(text, _jws(text, i + 1), depth + 1)
+                n.keys.append(key)
+                n.items.append((ks, v))
+            else:
+                v, i = _jvalue(text, i, depth + 1)
+                n.items.append((v.start, v))
+            i = _jws(text, i)
+            if i < len(text) and text[i] == ",":
+                i = _jws(text, i + 1)
+                continue
+            if i < len(text) and text[i] == close:
+                n.end = i + 1
+                return n, n.end
+            raise ValueError("something unexpected at character %d" % i)
+    m = _JSTR.match(text, i) if c == '"' else _JNUM.match(text, i) if c in "-0123456789" else None
+    if m:
+        n = _JNode("str" if c == '"' else "num", i)
+    else:
+        lit = next((w for w in ("true", "false", "null") if text.startswith(w, i)), None)
+        if not lit:
+            raise ValueError("something that isn't plain JSON at character %d" % i)
+        n = _JNode("lit", i)
+        n.end = i + len(lit)
+        return n, n.end
+    n.end = m.end()
+    return n, n.end
+
+
+def setup_jparse(text):
+    """The root node of a strict JSON object (a leading byte order mark is fine). Comments, trailing commas, NaN,
+    Infinity and a key that appears twice are refused, so nothing ambiguous is ever rewritten."""
+    i = _jws(text, 1 if text.startswith("﻿") else 0)
+    root, i = _jvalue(text, i, 0)
+    if _jws(text, i) != len(text):
+        raise ValueError("there is more after the JSON")
+    if root.kind != "obj":
         raise ValueError("it isn't a JSON object")
-    return data
+    return root
 
 
-def _json_dump(data, like):
-    """JSON in the file's own style: its indent (2 by default), its line ending, a final newline if it had one."""
-    m = re.search(r"\n([ \t]+)\S", like or "")
-    indent = m.group(1) if m else "  "
-    indent = indent if indent.strip(" ") == "" or indent == "\t" else "  "
-    nl = "\r\n" if "\r\n" in (like or "") else "\n"
-    text = json.dumps(data, indent=indent if indent == "\t" else len(indent), ensure_ascii=False)
-    text = text.replace("\n", nl)
-    return text + (nl if not like or like.endswith(("\n", "\r\n")) else "")
+def _jget(node, key):
+    return node.items[node.keys.index(key)][1] if node.kind == "obj" and key in node.keys else None
+
+
+def _jtext_value(text, node):
+    return json.loads(text[node.start:node.end])
+
+
+def _jline_indent(text, pos):
+    s = text.rfind("\n", 0, pos) + 1
+    return re.match(r"[ \t]*", text[s:]).group(0)
+
+
+def _junit(text):
+    m = re.search(r"\n([ \t]+)\S", text)
+    return "\t" if m and m.group(1).startswith("\t") else (m.group(1) if m else "  ")
+
+
+def _jrender(value, base, unit, nl, pretty):
+    if not pretty:
+        return json.dumps(value, ensure_ascii=False)
+    return json.dumps(value, indent=unit, ensure_ascii=False).replace("\n", nl + base)
+
+
+def _jinsert(text, node, value, key=None):
+    """(offset, text to insert) that adds value (as member `key` of an object, or an element of an array) at the end
+    of node, in the style around it: one line if the file is one line, else indented like its neighbors."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    unit = _junit(text)
+    if node.items:
+        first, last = node.items[0], node.items[-1][1]
+        lead = text[node.start + 1:first[0]]
+        pretty = "\n" in lead
+        if pretty:
+            base = lead.rsplit("\n", 1)[1]
+            sep = lead
+        else:
+            base = ""
+            sep = " "
+            if len(node.items) > 1:
+                sep = text[node.items[0][1].end:node.items[1][0]].replace(",", "", 1)
+        piece = _jrender(value, base, unit, nl, pretty)
+        if key is not None:
+            piece = json.dumps(key, ensure_ascii=False) + ": " + piece
+        return last.end, "," + sep + piece
+    pretty = "\n" in text
+    inner = text[node.start + 1:node.end - 1]
+    base = _jline_indent(text, node.start)
+    child = base + unit
+    piece = _jrender(value, child, unit, nl, pretty)
+    if key is not None:
+        piece = json.dumps(key, ensure_ascii=False) + ": " + piece
+    if not pretty:
+        return node.start + 1, piece
+    return node.start + 1, nl + child + piece + ("" if inner else nl + base)
+
+
+def _jcut_item(text, node, idx):
+    """text without element idx of node (and the comma and space that went with it)."""
+    items = node.items
+    if idx > 0:
+        a, b = items[idx - 1][1].end, items[idx][1].end
+    elif len(items) > 1:
+        a, b = items[0][0], items[1][0]
+    else:
+        a, b = node.start + 1, node.end - 1
+    return text[:a] + text[b:]
+
+
+def _ours(handler):
+    return isinstance(handler, dict) and SETUP_MARK in str(handler.get("command", ""))
+
+
+def _has_ours(item):
+    return _ours(item) or (isinstance(item, dict) and isinstance(item.get("hooks"), list) and
+                           any(_ours(h) for h in item["hooks"]))
 
 
 def _hook_entries(fmt, agent_state=True):
@@ -10276,16 +10439,16 @@ def _hook_entries(fmt, agent_state=True):
     marked entry, after Studio Lock's others, so --no-agent-state and undo handle them like any other)."""
     if fmt == "claude-hooks":
         out = [("PreToolUse", {"matcher": "Bash", "hooks": [
-                   {"type": "command", "command": setup_hook_command("claude-pre-tool-use", 5), "timeout": 5}]}),
+                   {"type": "command", "command": setup_hook_command("claude-pre-tool-use"), "timeout": 5}]}),
                ("SessionEnd", {"hooks": [
-                   {"type": "command", "command": setup_hook_command("claude-session-end", 1), "timeout": 1}]})]
+                   {"type": "command", "command": setup_hook_command("claude-session-end"), "timeout": 1}]})]
     elif fmt == "codex-hooks":
         out = [("PreToolUse", {"matcher": "^Bash$", "hooks": [
-                   {"type": "command", "command": setup_hook_command("codex-pre-tool-use", 5), "timeout": 5}]}),
+                   {"type": "command", "command": setup_hook_command("codex-pre-tool-use"), "timeout": 5}]}),
                ("SessionEnd", {"hooks": [
-                   {"type": "command", "command": setup_hook_command("codex-session-end", 1), "timeout": 1}]})]
+                   {"type": "command", "command": setup_hook_command("codex-session-end"), "timeout": 1}]})]
     elif fmt == "cursor-hooks":
-        out = [("sessionStart", {"command": setup_hook_command("cursor-session-start", 5), "timeout": 5})]
+        out = [("sessionStart", {"command": setup_hook_command("cursor-session-start"), "timeout": 5})]
     else:
         raise ValueError(fmt)
     if agent_state:
@@ -10301,150 +10464,248 @@ def _hook_entries(fmt, agent_state=True):
     return out
 
 
-HOOK_ID_RE = re.compile(r"'hook','([\w:.-]+)'")
+HOOK_ID_RE = re.compile(r"\s([\w:.-]+)\s+%s(?:\s|$)|'hook','([\w:.-]+)'" % re.escape(SETUP_MARK))
 
 
 def _hook_ids(item):
     """The Studio Lock hook names (claude-pre-tool-use, agent-state:claude:working, ...) in one hooks-list item."""
     hs = [item] + (item.get("hooks") if isinstance(item, dict) and isinstance(item.get("hooks"), list) else [])
-    return {m.group(1) for h in hs if _ours(h) for m in [HOOK_ID_RE.search(str(h.get("command", "")))] if m}
+    return {m.group(1) or m.group(2) for h in hs if _ours(h) for m in [HOOK_ID_RE.search(str(h.get("command", "")))]
+            if m}
 
 
-def _ours(handler):
-    return isinstance(handler, dict) and SETUP_MARK in str(handler.get("command", ""))
+def _hook_already(items, entry):
+    """True when the list already holds this hook (the same name), or a Studio Lock entry whose name can't be read
+    (an older setup's), which then counts for its whole event."""
+    ids = [_hook_ids(x) for x in items if _has_ours(x)]
+    return any(not i for i in ids) or bool(_hook_ids(entry) & set().union(set(), *ids))
 
 
-def _has_ours(item):
-    return _ours(item) or (isinstance(item, dict) and isinstance(item.get("hooks"), list) and
-                           any(_ours(h) for h in item["hooks"]))
+def setup_json_add(text, fmt, agent_state=True):
+    """(new text, [[offset, inserted text], ...], keys created): Studio Lock's hook entries inserted at the end of each
+    event's list as text; nothing else in the file moves or is rewritten."""
+    spans, created = [], []
 
+    def put(node, value, key=None):
+        nonlocal text
+        off, ins = _jinsert(text, node, value, key)
+        text = text[:off] + ins + text[off:]
+        spans.append([off, ins])
 
-def setup_json_add(data, fmt, agent_state=True):
-    """Adds Studio Lock's hook entries at the end of each event's list (nothing else moves). Returns the keys it had
-    to create, so undo removes them again only if they end up empty. An entry already there (the same hook name) is
-    not added twice; one from an older setup whose name can't be read counts for its whole event."""
-    created = []
-    if fmt == "cursor-hooks" and "version" not in data:
-        data["version"] = 1
-        created.append("version")
-    if fmt == "cursor-hooks" and data.get("version") != 1:
-        raise ValueError("its \"version\" is %r and Studio Lock knows version 1" % data.get("version"))
-    if "hooks" not in data:
-        data["hooks"] = {}
-        created.append("hooks")
-    if not isinstance(data["hooks"], dict):
+    root = setup_jparse(text)
+    if fmt == "cursor-hooks":
+        v = _jget(root, "version")
+        if v is None:
+            put(root, 1, "version")
+            created.append("version")
+            root = setup_jparse(text)
+        elif _jtext_value(text, v) != 1:
+            raise ValueError("its \"version\" is %r and Studio Lock knows version 1" % _jtext_value(text, v))
+    entries = _hook_entries(fmt, agent_state)
+    hooks = _jget(root, "hooks")
+    if hooks is None:
+        grouped = collections.OrderedDict()             # an event can have two entries (PreToolUse: Bash, and state)
+        for e, x in entries:
+            grouped.setdefault(e, []).append(x)
+        put(root, dict(grouped), "hooks")
+        return text, spans, created + ["hooks"] + ["hooks." + e for e in grouped]
+    if hooks.kind != "obj":
         raise ValueError("its \"hooks\" isn't an object")
-    for event, entry in _hook_entries(fmt, agent_state):
-        lst = data["hooks"].get(event)
+    for event, entry in entries:
+        hooks = _jget(setup_jparse(text), "hooks")
+        lst = _jget(hooks, event)
         if lst is None:
-            lst = data["hooks"][event] = []
+            put(hooks, [entry], event)
             created.append("hooks." + event)
-        if not isinstance(lst, list):
+        elif lst.kind != "arr":
             raise ValueError("its hooks.%s isn't a list" % event)
-        ids = [_hook_ids(x) for x in lst if _has_ours(x)]
-        if not (_hook_ids(entry) & set().union(*ids) if ids else False) and not any(not i for i in ids):
-            lst.append(entry)
-    return created
+        elif not _hook_already(_jtext_value(text, lst), entry):
+            put(lst, entry)
+    return text, spans, created
 
 
-def setup_json_remove(data, created=()):
-    """Removes exactly Studio Lock's own hook entries (and a group left empty by that), keeping everyone else's in
-    order; a key Studio Lock created goes too once it is empty."""
-    hooks = data.get("hooks")
-    if isinstance(hooks, dict):
-        for event in list(hooks):
-            lst = hooks[event]
-            if not isinstance(lst, list):
-                continue
-            keep = []
-            for item in lst:
-                if _ours(item):
+def setup_json_remove(text, created=()):
+    """The text without Studio Lock's own hook entries (a group left empty by that goes too), cut out as text, so
+    everyone else's entries keep their order and their formatting; a key Studio Lock created goes once it is empty."""
+    while True:
+        root = setup_jparse(text)
+        hooks = _jget(root, "hooks")
+        cut = None
+        if hooks is not None and hooks.kind == "obj":
+            for event, (_, lst) in zip(hooks.keys, hooks.items):
+                if lst.kind != "arr":
                     continue
-                if isinstance(item, dict) and isinstance(item.get("hooks"), list) and any(_ours(h) for h in
-                                                                                         item["hooks"]):
-                    rest = [h for h in item["hooks"] if not _ours(h)]
-                    if not rest:
-                        continue
-                    item = dict(item, hooks=rest)
-                keep.append(item)
-            hooks[event] = keep
-            if not keep and "hooks." + event in created:
-                del hooks[event]
-        if not hooks and "hooks" in created:
-            del data["hooks"]
-    if "version" in created and set(data) == {"version"}:
-        del data["version"]
-    return data
+                for i, (_, item) in enumerate(lst.items):
+                    v = _jtext_value(text, item)
+                    if _ours(v):
+                        cut = _jcut_item(text, lst, i)
+                    elif _has_ours(v):
+                        inner = _jget(item, "hooks")
+                        if all(_ours(h) for h in v["hooks"]):
+                            cut = _jcut_item(text, lst, i)
+                        else:
+                            j = next(k for k, h in enumerate(v["hooks"]) if _ours(h))
+                            cut = _jcut_item(text, inner, j)
+                    if cut is not None:
+                        break
+                if cut is None and not lst.items and "hooks." + event in created:
+                    cut = _jcut_item(text, hooks, hooks.keys.index(event))
+                if cut is not None:
+                    break
+            if cut is None and not hooks.items and "hooks" in created:
+                cut = _jcut_item(text, root, root.keys.index("hooks"))
+        if cut is None and "version" in created and root.keys == ["version"]:
+            cut = _jcut_item(text, root, 0)
+        if cut is None:
+            return text
+        text = cut
 
+
+# ---- Markdown blocks
 
 def setup_block_add(text):
+    """(new text, [[offset, inserted]], eol, lead): the block appended at the end. eol: the line break added to end
+    the file's last line; lead: the blank line put before the block."""
     if SETUP_BLOCK_BEGIN in text:
-        return text
+        return text, [], "", ""
     nl = "\r\n" if "\r\n" in text else "\n"
-    if text and not text.endswith(("\n", "\r\n")):
-        text += nl
-    return text + (nl if text.strip() else "") + setup_block(newline=nl) + nl
+    eol = nl if text and not text.endswith("\n") else ""
+    lead = nl if text.strip("﻿ \t\r\n") else ""
+    ins = eol + lead + setup_block(newline=nl) + nl
+    return text + ins, [[len(text), ins]], eol, lead
 
 
-def setup_block_remove(text, lead=True):
-    """The text without Studio Lock's marked block (and the blank line setup put before it, when it put one)."""
+def setup_block_remove(text, eol="", lead=""):
+    """The text without Studio Lock's marked block, the line break after it, and the blank line setup put before it
+    (and, when the block was last, the line break setup added to end the file's last line)."""
     i = text.find(SETUP_BLOCK_BEGIN)
-    if i < 0:
-        return text
-    j = text.find(SETUP_BLOCK_END, i)
+    j = text.find(SETUP_BLOCK_END, i) if i >= 0 else -1
     if j < 0:
-        return text                                     # a begin with no end: someone edited it; leave it alone
+        return text                                     # no block, or a begin with no end: leave it alone
     j += len(SETUP_BLOCK_END)
     for nl in ("\r\n", "\n"):
         if text.startswith(nl, j):
             j += len(nl)
             break
-    head = text[:i]
-    for nl in ("\r\n", "\n") if lead else ():
-        if head.endswith(nl + nl) or head == nl:
-            head = head[:-len(nl)]
-            break
-    return head + text[j:]
+    head, tail = text[:i], text[j:]
+    for part in ([lead] + ([eol] if not tail else [])):
+        if part and head.endswith(part):
+            head = head[:-len(part)]
+    return head + tail
 
 
-def setup_new_text(p, fmt, old, agent_state=True):
-    """(the new text or None when nothing changes, the keys created, a note or None)."""
-    if fmt in ("skill", "antigravity-rule", "rule"):
-        if old is not None:
-            if SETUP_MARK in old:
-                return None, [], None
-            return None, [], "a file of someone else's is already there, so it was left alone"
-        if fmt == "skill":
-            return setup_skill_text(), [], None
-        tpl = SETUP_ANTIGRAVITY_RULE if fmt == "antigravity-rule" else SETUP_RULE_FILE
-        return tpl.format(mark=SETUP_MARK, guide=setup_guide()), [], None
-    if fmt == "block":
-        new = setup_block_add(old or "")
-        return (None if new == (old or "") and old is not None else new), (["lead-blank"] if (old or "").strip()
-                                                                             else []), None
+# ---- reading, showing and writing one file
+
+def _sha(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def _read_bytes(p):
     try:
-        data = _json_load(old or "")
-    except ValueError as e:
-        return None, [], ("it isn't plain JSON (%s), so Studio Lock won't rewrite it. To add the hooks yourself, see "
-                          "docs/SETUP.md" % (str(e)[:80]))
+        with open(p, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+SETUP_SECRET_RES = [re.compile(x, re.I) for x in (
+    r"(\"[^\"\n]{0,80}(?:token|secret|passw|api[_-]?key|apikey|credential|authori[sz]ation|bearer|cookie|session|"
+    r"private[_-]?key|access[_-]?key)[^\"\n]{0,80}\"\s*:\s*)\"(?:[^\"\\\n]|\\.){1,4000}\"",
+    r"((?:^|[\s,;{])(?:[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey)[\w.-]*|x-api-key|authorization)"
+    r"\s*[:=]\s*)[^\s\"',;]{2,}",
+    r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|hf|npm)[-_][\w-]{8,}",
+    r"()\bAIza[0-9A-Za-z_-]{30,}", r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+    r"()\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}", r"()https://hooks\.slack\.com/services/[\w/]+",
+    r"(://)[^/\s:@\"']+:[^/\s@\"']+(?=@)", r"(bearer\s+)[\w.~+/=-]{8,}")]
+SETUP_SECRET_KEYS = ("env", "headers", "apiKeyHelper", "http_headers", "env_http_headers")
+
+
+def setup_redact(text):
+    """The text with anything that looks like a key hidden, for showing (a dry run is open to agents): every string
+    under env, headers or apiKeyHelper in a JSON file, then the patterns (named keys, tokens with known prefixes,
+    Google keys, JWTs, Slack webhooks, passwords in URLs)."""
+    if text is None:
+        return None
     try:
-        created = setup_json_add(data, fmt, agent_state)
-    except ValueError as e:
-        return None, [], "%s, so it was left alone" % e
-    new = _json_dump(data, old)
-    return (None if old is not None and new == old else new), created, None
+        root = setup_jparse(text)
+        cuts = []
 
-
-def setup_undo_text(fmt, text, created):
-    if fmt == "block":
-        return setup_block_remove(text, "lead-blank" in created)
-    if fmt.endswith("hooks"):
-        data = setup_json_remove(_json_load(text), created)
-        return _json_dump(data, text)
+        def walk(n, hide):
+            if n.kind == "str" and hide:
+                cuts.append((n.start, n.end))
+            for k, (_, v) in zip(n.keys or [None] * len(n.items), n.items):
+                walk(v, hide or k in SETUP_SECRET_KEYS)
+        walk(root, False)
+        for a, b in sorted(cuts, reverse=True):
+            text = text[:a] + '"***"' + text[b:]
+    except ValueError:
+        pass
+    for rx in SETUP_SECRET_RES:
+        text = rx.sub(lambda m: m.group(1) + ('"***"' if m.group(0)[len(m.group(1)):].startswith('"') else "***"),
+                      text)
     return text
 
 
-def _setup_write(p, data, like=None):
+def _shown(p):
+    """The path as shown, with where a link really leads."""
+    real = os.path.realpath(p)
+    return p if os.path.normcase(real) == os.path.normcase(os.path.abspath(p)) else "%s (link to %s)" % (p, real)
+
+
+def _diff(p, old, new):
+    import difflib
+    a = (setup_redact(old) or "").splitlines(True)
+    b = (setup_redact(new) or "").splitlines(True)
+    lines = list(difflib.unified_diff(a, b, "%s (now)" % p if old is not None else "/dev/null",
+                                      "%s (after)" % p if new is not None else "/dev/null", n=2))
+    return "".join(x if x.endswith("\n") else x + "\n" for x in lines)
+
+
+def _decode(b):
+    """Text from bytes (a byte order mark stays, as the first character, so writing it back keeps it), or None."""
+    try:
+        return b.decode("utf-8") if b is not None else None
+    except UnicodeDecodeError:
+        return None
+
+
+def setup_new_text(p, fmt, old, agent_state=True):
+    """{"new": text or None when nothing changes, "spans", "created", "eol", "lead", "note"}."""
+    r = {"new": None, "spans": [], "created": [], "eol": "", "lead": "", "note": None}
+    if fmt in SETUP_WHOLE:
+        if old is not None:
+            if SETUP_MARK not in old:
+                r["note"] = "a file of someone else's is already there, so it was left alone"
+            return r
+        r["new"] = setup_skill_text() if fmt == "skill" else (
+            SETUP_ANTIGRAVITY_RULE if fmt == "antigravity-rule" else SETUP_RULE_FILE).format(
+                mark=SETUP_MARK, guide=setup_guide())
+        return r
+    if fmt == "block":
+        new, spans, eol, lead = setup_block_add(old or "")
+        if spans:
+            r.update(new=new, spans=spans, eol=eol, lead=lead)
+        return r
+    if old is None or not old.strip("﻿ \t\r\n"):
+        if old:
+            r["note"] = "it holds only blank space; delete it to let setup make it"
+            return r
+        new, spans, created = setup_json_add("{}\n", fmt, agent_state)
+        r.update(new=new, created=created)
+        return r
+    try:
+        new, spans, created = setup_json_add(old, fmt, agent_state)
+    except ValueError as e:
+        r["note"] = ("Studio Lock won't rewrite it (%s). To add the hooks yourself, see docs/SETUP.md" % (
+            str(e)[:100]))
+        return r
+    if spans:
+        r.update(new=new, spans=spans, created=created)
+    return r
+
+
+def _setup_write(p, data):
     """Writes bytes in one go (a temporary file, then a rename), keeping the old file's permissions; a link (dotfiles
     kept elsewhere) is followed, so the link stays."""
     p = os.path.realpath(p)
@@ -10454,7 +10715,7 @@ def _setup_write(p, data, like=None):
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
             f.write(data)
         try:
-            os.chmod(tmp, stat.S_IMODE(os.stat(like or p).st_mode))
+            os.chmod(tmp, stat.S_IMODE(os.stat(p).st_mode))
         except OSError:
             if not IS_WIN:
                 os.chmod(tmp, 0o644 & ~_UMASK.get("job", 0o022))
@@ -10465,15 +10726,6 @@ def _setup_write(p, data, like=None):
         except OSError:
             pass
         raise
-
-
-def _diff(p, old, new):
-    import difflib
-    a = (old or "").splitlines(True)
-    b = (new or "").splitlines(True)
-    lines = list(difflib.unified_diff(a, b, "%s (now)" % p if old is not None else "/dev/null",
-                                      "%s (after)" % p if new is not None else "/dev/null", n=2))
-    return "".join(x if x.endswith("\n") else x + "\n" for x in lines)
 
 
 # ---- the manifest
@@ -10490,11 +10742,17 @@ def setup_manifest():
             return m
     except (OSError, ValueError):
         pass
-    return {"version": 1, "files": {}}
+    return {"version": 2, "files": {}}
 
 
 def setup_save_manifest(m):
     write_json(os.path.join(setup_dir(), "manifest.json"), m, readable=True)
+
+
+def setup_manifest_lock():
+    """Two setups at once never lose each other's records."""
+    os.makedirs(setup_dir(), exist_ok=True)
+    return BoardLock(os.path.join(setup_dir(), "manifest.json.lock"), wait=15)
 
 
 def _setup_key(p):
@@ -10527,6 +10785,14 @@ def _setup_ask_file(p):
     return (got or "").strip().lower() in ("y", "yes")
 
 
+def _made_dirs(p):
+    made, d = [], os.path.dirname(os.path.realpath(p))
+    while d and not os.path.isdir(d):
+        made.append(d)
+        d = os.path.dirname(d)
+    return made
+
+
 def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None, agent_state=True):
     out = out or sys.stdout
     try:
@@ -10550,44 +10816,37 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         print("studio_lock setup: %s" % e, file=out)
         return 2
     m = setup_manifest()
-    changes = []
-    for p, fmt, who, _ in targets:
+    changes, share = [], []
+    for p, fmt, who in targets:
         old_b = _read_bytes(p)
-        try:
-            old = old_b.decode("utf-8") if old_b is not None else None
-        except UnicodeDecodeError:
-            notes.append("%s isn't UTF-8 text, so it was left alone" % p)
+        old = _decode(old_b)
+        if old_b is not None and old is None:
+            notes.append("%s isn't UTF-8 text, so it was left alone" % _shown(p))
             continue
         try:
-            new, created, note = setup_new_text(p, fmt, old, agent_state)
+            r = setup_new_text(p, fmt, old, agent_state)
         except ValueError as e:
             print("studio_lock setup: %s" % e, file=out)
             return 2
-        if note:
-            notes.append("%s: %s" % (p, note))
-        rec = m["files"].get(_setup_key(p))
-        if new is None:
-            if rec is not None and not note:            # already set up: this tool shares it now too
-                rec["tools"] = sorted(set(rec.get("tools", [])) | set(who))
-            elif not note and old is not None and SETUP_MARK in old:
-                m["files"][_setup_key(p)] = {"path": p, "format": fmt, "tools": sorted(who), "kind": "edited",
-                                             "before_sha256": None, "after_sha256": _sha(old_b), "backup": None,
-                                             "created_keys": [], "when": iso(), "note": "found already set up"}
+        if r["note"]:
+            notes.append("%s: %s" % (_shown(p), r["note"]))
             continue
-        changes.append((p, fmt, who, old_b, old, new, created))
-    for p, fmt, who, old_b, old, new, created in changes:
-        print("\n%s (for %s)\n%s" % (p, ", ".join(who), _diff(p, old, new)), end="", file=out)
+        if r["new"] is None:
+            share.append((p, fmt, who, old_b))         # already set up: record that these tools use it too
+            continue
+        changes.append((p, fmt, who, old_b, old, r))
+    for p, fmt, who, old_b, old, r in changes:
+        print("\n%s (for %s)\n%s" % (_shown(p), ", ".join(who), _diff(p, old, r["new"])), end="", file=out)
     hooked = [x for x in chosen if x in AGENT_NAMES]
-    if any(fmt.endswith("-hooks") for _, fmt, *rest in changes) and hooked:
+    if hooked and any(c[1].endswith("-hooks") for c in changes):
         print("\n%s: %s for %s. The hooks above marked agent-state keep only whether a session is working, waiting "
               "for you, done or ended, a hash of its id and its folder's name; to set up without them: setup "
               "--no-agent-state." % (AGENT_STATE_LINE, "yes" if agent_state else "no (--no-agent-state)",
                                      ", ".join(hooked)), file=out)
     for n in notes:
         print("Note: %s." % n, file=out)
-    if not changes:
-        if not dry_run:
-            setup_save_manifest(m)
+    if not changes and not any(_setup_key(p) not in m["files"] or set(who) - set(m["files"][_setup_key(p)].get(
+            "tools", [])) for p, _, who, _ in share):
         print("Nothing to change: Studio Lock is already set up for %s." % ", ".join(chosen), file=out)
         return 0
     if dry_run:
@@ -10599,53 +10858,111 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     ok, why = person_confirms("set up Studio Lock for %s (%d file%s, shown above)" % (
         ", ".join(chosen), len(changes), "" if len(changes) == 1 else "s"), does="changes other programs' settings")
     if not ok:
-        print("Nothing was written: %s. Run it in your own terminal, or add --dry-run to see the changes." % why,
-              file=out)
+        print("Nothing was written: %s. (--dry-run shows the changes without writing.)" % why, file=out)
         return 1
     done = []
-    os.makedirs(os.path.join(setup_dir(), "backups"), exist_ok=True)
-    for p, fmt, who, old_b, old, new, created in changes:
-        if not yes and not _setup_ask_file(p):
-            print("Skipped %s." % p, file=out)
-            continue
-        new_b = new.encode("utf-8")
-        key, backup = _setup_key(p), None
-        if old_b is not None and not setup_looks_secret(old):
-            backup = os.path.join("backups", "%s-%s.bak" % (_sha(key.encode("utf-8"))[:16],
-                                                            time.strftime("%Y%m%d-%H%M%S")))
-            with os.fdopen(os.open(os.path.join(setup_dir(), backup), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
-                           "wb") as f:
-                f.write(old_b)
-        made = []
-        d = os.path.dirname(os.path.realpath(p))
-        while d and not os.path.isdir(d):
-            made.append(d)
-            d = os.path.dirname(d)
-        prev = m["files"].get(key)
-        m["files"][key] = {"path": p, "format": fmt, "tools": sorted(set(who) | set((prev or {}).get("tools", []))),
-                           "kind": "created" if old_b is None else "edited", "before_sha256": _sha(old_b),
-                           "after_sha256": _sha(new_b), "backup": backup, "created_keys": created,
-                           "created_dirs": made, "when": iso(),
-                           "note": None if backup or old_b is None else "no copy kept: the file seems to hold a key"}
-        setup_save_manifest(m)                          # written first: a crash never leaves a change unrecorded
-        try:
-            _setup_write(p, new_b)
-        except OSError as e:
-            del m["files"][key]
-            setup_save_manifest(m)
-            print("Could not write %s (%s); left as it was." % (p, e), file=out)
-            continue
-        done.append(p)
+    try:
+        lock = setup_manifest_lock()
+        lock.__enter__()
+    except BoardError as e:
+        print("Nothing was written: another setup is running (%s). Try again in a moment." % e, file=out)
+        return 1
+    try:
+        m = setup_manifest()                            # fresh, under the lock
+        for p, fmt, who, old_b in share:
+            rec = m["files"].get(_setup_key(p))
+            if rec is not None:
+                rec["tools"] = sorted(set(rec.get("tools", [])) | set(who))
+            else:                                       # set up before, its record lost: entries are still marked
+                m["files"][_setup_key(p)] = {"path": p, "format": fmt, "tools": sorted(who), "kind": "edited",
+                                             "before_sha256": None, "after_sha256": _sha(old_b), "spans": [],
+                                             "created_keys": [], "created_dirs": [], "when": iso(),
+                                             "note": "found already set up"}
+        setup_save_manifest(m)
+        for p, fmt, who, old_b, old, r in changes:
+            if not yes and not _setup_ask_file(_shown(p)):
+                print("Skipped %s." % p, file=out)
+                continue
+            if _sha(_read_bytes(p)) != _sha(old_b):     # changed while the person was reading: never overwrite
+                print("Skipped %s: it changed after the diff was shown. Run setup again to see the new diff." %
+                      _shown(p), file=out)
+                continue
+            new_b = r["new"].encode("utf-8")
+            key = _setup_key(p)
+            prev = m["files"].get(key) or {}
+            m["files"][key] = {"path": p, "format": fmt, "tools": sorted(set(who) | set(prev.get("tools", []))),
+                               "kind": "created" if old_b is None else "edited", "before_sha256": _sha(old_b),
+                               "after_sha256": _sha(new_b), "spans": r["spans"], "created_keys": r["created"],
+                               "eol": r["eol"], "lead": r["lead"], "created_dirs": _made_dirs(p), "when": iso()}
+            if os.path.normcase(os.path.realpath(p)) != os.path.normcase(os.path.abspath(p)):
+                m["files"][key]["link_to"] = os.path.realpath(p)
+            setup_save_manifest(m)                      # first: a crash never leaves a change unrecorded
+            try:
+                _setup_write(p, new_b)
+            except OSError as e:
+                if prev:
+                    m["files"][key] = prev
+                else:
+                    del m["files"][key]
+                setup_save_manifest(m)
+                print("Could not write %s (%s); left as it was." % (p, e), file=out)
+                continue
+            done.append(p)
+    finally:
+        lock.__exit__(None, None, None)
     audit("setup", "set up Studio Lock for %s: %d file%s changed" % (", ".join(chosen), len(done),
                                                                       "" if len(done) == 1 else "s"), files=done)
     print("\nDone: %d file%s changed. `studio_lock setup --undo` takes it back. The record is in %s." % (
         len(done), "" if len(done) == 1 else "s", os.path.join(setup_dir(), "manifest.json")), file=out)
-    if "codex" in chosen and any(x.endswith("hooks.json") and _codex_home() in x for x in done):
+    if any(p == os.path.join(_codex_home(), "hooks.json") for p in done):
         print("Codex runs a new hook only once you review it: type /hooks in Codex.", file=out)
     print("An MCP server is optional (the skill and instructions cover these tools). If a tool needs one, add a "
           "stdio server named studio-lock in its own MCP settings: command %s, arguments %s mcp." % (
               sys.executable, SCRIPT_FILE), file=out)
     return 0
+
+
+def _unsplice(text, spans):
+    """text with the recorded insertions taken out again (last first), or None if any isn't where it was put."""
+    for off, ins in reversed(spans or []):
+        if text[off:off + len(ins)] != ins:
+            return None
+        text = text[:off] + text[off + len(ins):]
+    return text
+
+
+def setup_undo_plan(rec):
+    """(what, new bytes or None, why): restore, remove, entries (cut Studio Lock's own), gone (forget the record) or
+    keep (leave the file and keep the record)."""
+    p, fmt = rec["path"], rec["format"]
+    cur_b = _read_bytes(p)
+    if cur_b is None:
+        return "gone", None, "it is gone already"
+    cur = _decode(cur_b)
+    if cur is None:
+        return "keep", None, "it isn't UTF-8 text now, so it was left alone"
+    unchanged = _sha(cur_b) == rec.get("after_sha256")
+    if unchanged and rec["kind"] == "created":
+        return "remove", None, None
+    if unchanged and rec.get("spans"):
+        back = _unsplice(cur, rec["spans"])
+        if back is not None and _sha(back.encode("utf-8")) == rec.get("before_sha256"):
+            return "restore", back.encode("utf-8"), None
+    if fmt in SETUP_WHOLE:
+        return "gone", None, "it changed since setup, so it was left in place (delete it yourself if you like)"
+    try:
+        if fmt == "block":
+            new = setup_block_remove(cur, rec.get("eol", ""), rec.get("lead", ""))
+        else:
+            new = setup_json_remove(cur, rec.get("created_keys") or [])
+    except ValueError as e:
+        return "keep", None, ("Studio Lock won't rewrite it now (%s); take out the entries marked %s yourself" % (
+            e, SETUP_MARK))
+    if new == cur:
+        return "gone", None, "Studio Lock's entries are no longer in it"
+    if rec["kind"] == "created" and not new.strip("﻿ \t\r\n{}"):
+        return "remove", None, None
+    return "entries", new.encode("utf-8"), None
 
 
 def setup_undo(chosen, dry_run=False, yes=False, out=None):
@@ -10660,58 +10977,20 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None):
         if rest:
             keep_for.append((key, rec, sorted(rest)))
             continue
-        p, fmt = rec["path"], rec["format"]
-        cur_b = _read_bytes(p)
-        if cur_b is None:
-            plan.append((key, rec, None, None, "gone", "it is gone already"))
-            continue
-        try:
-            cur = cur_b.decode("utf-8")
-        except UnicodeDecodeError:
-            plan.append((key, rec, cur_b, None, "keep", "it isn't UTF-8 text now, so it was left alone"))
-            continue
-        unchanged = _sha(cur_b) == rec.get("after_sha256")
-        if unchanged and rec["kind"] == "created":
-            plan.append((key, rec, cur_b, None, "remove", None))
-            continue
-        if unchanged and rec.get("backup"):
-            try:
-                with open(os.path.join(setup_dir(), rec["backup"]), "rb") as f:
-                    back = f.read()
-                if _sha(back) == rec.get("before_sha256"):
-                    plan.append((key, rec, cur_b, back, "restore", None))
-                    continue
-            except OSError:
-                pass
-        if fmt in ("skill", "rule", "antigravity-rule"):
-            plan.append((key, rec, cur_b, None, "gone", "it changed since setup, so it was left in place (delete it "
-                                                       "yourself if you like)"))
-            continue
-        try:
-            new = setup_undo_text(fmt, cur, rec.get("created_keys") or [])
-        except ValueError as e:
-            plan.append((key, rec, cur_b, None, "keep", "it isn't plain JSON now (%s), so it was left alone; take "
-                                                        "out the entries with %s yourself" % (e, SETUP_MARK)))
-            continue
-        if new == cur:
-            plan.append((key, rec, cur_b, None, "gone", "Studio Lock's entries are no longer in it"))
-        elif rec["kind"] == "created" and not new.strip(" \t\r\n{}"):
-            plan.append((key, rec, cur_b, None, "remove", None))
-        else:
-            plan.append((key, rec, cur_b, new.encode("utf-8"), "entries", None))
-    for key, rec, rest in keep_for:
-        print("%s stays: %s still use%s it." % (rec["path"], ", ".join(rest), "s" if len(rest) == 1 else ""),
-              file=out)
-    work = [x for x in plan if x[4] in ("restore", "remove", "entries")]
+        what, new_b, why = setup_undo_plan(rec)
+        plan.append((key, rec, _read_bytes(rec["path"]), new_b, what, why))
     labels = {"restore": "put back exactly as it was before setup", "remove": "removed (setup made it)",
               "entries": "changed since setup, so only Studio Lock's own entries come out"}
+    for key, rec, rest in keep_for:
+        print("%s stays: %s still use%s it." % (_shown(rec["path"]), ", ".join(rest), "s" if len(rest) == 1 else ""),
+              file=out)
     for key, rec, cur_b, new_b, what, why in plan:
         if what not in labels:
-            print("%s: %s." % (rec["path"], why), file=out)
+            print("%s: %s." % (_shown(rec["path"]), why), file=out)
             continue
-        print("\n%s: %s\n%s" % (rec["path"], labels[what], _diff(rec["path"], cur_b.decode("utf-8", "replace"),
-                                                                 None if new_b is None else new_b.decode("utf-8"))),
-              end="", file=out)
+        print("\n%s: %s\n%s" % (_shown(rec["path"]), labels[what], _diff(
+            rec["path"], cur_b.decode("utf-8", "replace"), None if new_b is None else new_b.decode("utf-8"))),
+            end="", file=out)
     if not plan and not keep_for:
         print("Nothing to undo: setup has changed no files%s." % (" for " + ", ".join(chosen) if chosen else ""),
               file=out)
@@ -10719,44 +10998,53 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None):
     if dry_run:
         print("\nDry run: nothing was changed.", file=out)
         return 0
-    if work:
-        ok, why = person_confirms("undo Studio Lock's setup (%d file%s, shown above)" % (
-            len(work), "" if len(work) == 1 else "s"), does="changes other programs' settings")
-        if not ok:
-            print("Nothing was changed: %s. Run it in your own terminal, or add --dry-run to see the changes." % why,
-                  file=out)
-            return 1
-    for key, rec, rest in keep_for:
-        rec["tools"] = rest
+    work = [x for x in plan if x[4] in labels]
+    ok, why = person_confirms("undo Studio Lock's setup (%d file%s to change, shown above)" % (
+        len(work), "" if len(work) == 1 else "s"), does="changes other programs' settings")
+    if not ok:                                          # not even the record changes without the person
+        print("Nothing was changed: %s. (--dry-run shows the changes without changing anything.)" % why, file=out)
+        return 1
     done = []
-    for key, rec, cur_b, new_b, what, why in plan:
-        if what == "keep":
-            continue
-        if what in labels:
-            if not yes and not _setup_ask_file(rec["path"]):
-                print("Skipped %s." % rec["path"], file=out)
+    try:
+        lock = setup_manifest_lock()
+        lock.__enter__()
+    except BoardError as e:
+        print("Nothing was changed: another setup is running (%s). Try again in a moment." % e, file=out)
+        return 1
+    try:
+        m = setup_manifest()                            # fresh, under the lock
+        for key, rec, rest in keep_for:
+            if key in m["files"]:
+                m["files"][key]["tools"] = rest
+        for key, rec, cur_b, new_b, what, why in plan:
+            if what == "keep" or key not in m["files"]:
                 continue
-            try:
-                if new_b is None:
-                    os.remove(os.path.realpath(rec["path"]))
-                    for d in rec.get("created_dirs") or []:
-                        try:
-                            os.rmdir(d)                 # only folders setup made, and only while empty
-                        except OSError:
-                            pass
-                else:
-                    _setup_write(rec["path"], new_b)
-            except OSError as e:
-                print("Could not change %s (%s); the record is kept." % (rec["path"], e), file=out)
-                continue
-            done.append(rec["path"])
-        if rec.get("backup"):
-            try:
-                os.remove(os.path.join(setup_dir(), rec["backup"]))
-            except OSError:
-                pass
-        del m["files"][key]
-    setup_save_manifest(m)
+            if what in labels:
+                if not yes and not _setup_ask_file(_shown(rec["path"])):
+                    print("Skipped %s." % rec["path"], file=out)
+                    continue
+                if _sha(_read_bytes(rec["path"])) != _sha(cur_b):
+                    print("Skipped %s: it changed after the diff was shown. Run undo again to see the new diff." %
+                          _shown(rec["path"]), file=out)
+                    continue
+                try:
+                    if new_b is None:
+                        os.remove(os.path.realpath(rec["path"]))
+                        for d in rec.get("created_dirs") or []:
+                            try:
+                                os.rmdir(d)             # only folders setup made, and only while empty
+                            except OSError:
+                                pass
+                    else:
+                        _setup_write(rec["path"], new_b)
+                except OSError as e:
+                    print("Could not change %s (%s); the record is kept." % (rec["path"], e), file=out)
+                    continue
+                done.append(rec["path"])
+            del m["files"][key]
+        setup_save_manifest(m)
+    finally:
+        lock.__exit__(None, None, None)
     audit("setup_undo", "undid Studio Lock's setup: %d file%s changed" % (len(done), "" if len(done) == 1 else "s"),
           files=done)
     print("\nUndone: %d file%s changed." % (len(done), "" if len(done) == 1 else "s"), file=out)
@@ -10938,7 +11226,7 @@ def _hook_input(seconds=2.0):
     def read():
         try:
             box["data"] = sys.stdin.read(1 << 20)
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             box["data"] = ""
     t = threading.Thread(target=read, daemon=True)
     t.start()
@@ -10965,9 +11253,10 @@ def setup_heavy(command):
 
 
 def hook_main(argv):
-    """`hook EVENT [mark]`: never blocks, never decides a permission. Exit 0 (with a note for the agent, or nothing)
-    on every path, except where Cursor runs a Claude Code PreToolUse hook (it imports them): there exit 1, which
-    Cursor documents as "logged, the action proceeds", where an answer it doesn't expect could block."""
+    """`hook EVENT [mark]`: never blocks, never decides a permission. Returns 0 (with a note for the agent, or
+    nothing) on every path, except where Cursor runs a Claude Code PreToolUse hook (it imports them): there 1, which
+    Cursor documents as "logged, the action proceeds", where an answer it doesn't expect could block. The loader in
+    the hook command turns anything else, an error included, into exit 0."""
     event = argv[0] if argv else ""
     cursor = False
     try:

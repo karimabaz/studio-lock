@@ -18,22 +18,33 @@ Without `--tool`, setup works on the tools it finds: a documented settings folde
 on PATH. It never opens a sign-in file to find out.
 
 **Who may write.** Setup changes how other programs behave, so writing belongs to the person at the computer, like
-installing the service. A real run asks for the typed word at the computer's own terminal (`person_confirms`, the
-same check every person-only command uses); inside an agent it refuses and says to use `--dry-run`. `--yes` only
-skips the file-by-file questions after that word. It can't replace the word, because an agent can type `--yes` as
-easily as a person can.
+installing the service. A real run (setup or undo, even one that would only update the record) asks for the typed
+word at the computer's own terminal (`person_confirms`, the same check every person-only command uses); inside an
+agent it refuses and says to use `--dry-run`. `--yes` only skips the file-by-file questions after that word. It can't
+replace the word, because an agent can type `--yes` as easily as a person can. Setup shares that check's known limit:
+a program running as the same user that starts its own terminal (a pty) could type the word.
 
-**What it keeps.** Studio Lock's home gets `setup/manifest.json`. For each file it lists the tools, whether setup made
-the file or edited it, the file's SHA-256 before and after, the keys it created, and a copy of the file as it was
-(`setup/backups/`, private to this user). If a file seems to hold a key or token, no copy is kept, only the hashes.
-Files are written in one step (a temporary file, then a rename), keep their permissions, and a linked file stays
-linked.
+**What is shown.** Every change is shown as a diff first. Anything that looks like a key is hidden as `***` in what
+is shown (a dry run is open to agents): every string under `env`, `headers` or `apiKeyHelper` in a JSON file, and
+named keys and tokens, `sk-`, `ghp_`, `hf_`, `npm_` and similar prefixes, Google `AIza` keys, JWTs, Slack webhooks and
+passwords in URLs anywhere. A file reached through a link is shown as `PATH (link to REAL PATH)`. Before each write,
+the file is read again; if it changed after its diff was shown, it is skipped with a note, never overwritten.
 
-**Undo.** If a file is unchanged since setup (same hash), undo puts it back exactly as it was, byte for byte, or
-removes it if setup made it. If anything changed it since (the tool itself, or another program such as the B7
-Launcher's PC companion adding its own hooks), undo removes only Studio Lock's own entries, each marked
-`studio-lock:setup`, and shows the diff. Nobody else's entries are removed or moved. A skill or rules file that setup
-made and someone then edited is left in place.
+**What it keeps.** Every edit is an insertion of text: nothing already in a file is rewritten, re-spaced or
+reordered (a one-line JSON file stays one line; tabs, CRLF line endings and a byte order mark stay). Studio Lock's
+home gets `setup/manifest.json`, written under a lock so two setups at once don't lose records. For each file it lists
+the tools, whether setup made the file or edited it, the file's SHA-256 before and after, the keys it created, and
+exactly what text it inserted where. No copy of anyone's file is kept: the record of the insertions plus the hash
+from before is enough to put the file back exactly. Files are written in one step (a temporary file, then a rename)
+and keep their permissions. A link at the user level (dotfiles kept elsewhere) is followed and stays a link. In a
+project (`--project`), any target whose real place, through links, is outside the project folder is refused.
+
+**Undo.** If a file is unchanged since setup (same hash), undo takes the recorded insertions out again, checks the
+result against the hash from before, and so puts the file back exactly as it was, byte for byte (or removes it if
+setup made it). If anything changed it since (the tool itself, or another tool adding its own entries), undo cuts out
+only Studio Lock's own entries, each marked `studio-lock:setup`, as text, and shows the diff. Nobody else's entries
+are removed, moved or reformatted. A skill or rules file that setup made and someone then edited is left in place.
+A record is dropped only after the person's word, even when its file is already gone.
 
 **Markers.** Hook commands carry `studio-lock:setup` as an argument. Markdown blocks sit between
 `<!-- studio-lock:setup begin ... -->` and `<!-- studio-lock:setup end -->`. Skill files carry
@@ -52,10 +63,23 @@ Hooks are added only where a tool documents a hook that can add a note for the a
 | Claude Code, Codex, Cursor | agent state events (next section), timeout 2 s or less | Writes the session's state (working, waiting, done, ended) and prints nothing. Left out with `--no-agent-state`. |
 
 Every hook is fail-open:
-- The hook command is `"<python>" -I -c "..."`. If studio_lock.py is gone, it exits 0 at once. It never exits 2,
-  which Claude Code, Codex and Cursor read as "block". `-I` keeps a project folder from planting a Python module.
-- `studio_lock hook ...` skips the normal argument parser (whose errors exit 2). It catches every error, waits at
-  most 2 seconds for its input, and exits 0.
+- The hook command is `PYTHON -I -c "CODE" "STUDIO_LOCK_PY" EVENT studio-lock:setup`. CODE is a short loader with
+  no quotes or line breaks of its own. It loads studio_lock.py through Python's import system and calls its
+  `hook_main`. If studio_lock.py is missing, older (no `hook_main`; Studio Lock 3 and earlier v4 builds exit 2 on an
+  unknown command), half-written or broken, or anything at all goes wrong, the loader exits 0 and prints nothing:
+  no traceback, never exit 2, which Claude Code, Codex and Cursor read as "block". The only other exit is 1, in the
+  Cursor case below. `-I` keeps the project folder the agent works in from planting a Python module.
+- Python keeps a compiled copy beside studio_lock.py (`__pycache__`) and recompiles it whenever the file changes,
+  so a hook takes about 50 milliseconds. If that folder can't be written, each run compiles the file again (slower,
+  still within the timeouts).
+- `hook_main` waits at most 2 seconds for its input and catches every error.
+- The loader runs Studio Lock in a thread. The agent state hooks add a fifth word, seconds (0.3 s under the tool's
+  timeout): after that the loader exits 0 even if studio_lock.py is stuck. The other hooks leave it out and rely on
+  the tool's own timeout.
+- The same command line runs in sh, bash, Git Bash, cmd and PowerShell: Python's path goes without quotes when it has
+  no spaces (on Windows, its short 8.3 form is used when the full path has spaces). If a path with spaces is left
+  anyway, it is quoted, which sh, bash and cmd accept; PowerShell then fails to start the hook, and that failure is
+  non-blocking in every tool listed here, so the agent goes on without the note.
 - Cursor also runs the hooks in `~/.claude/settings.json` (its "third-party hooks", on by default). There, Studio
   Lock's Claude Code `PreToolUse` hook exits 1. Cursor documents that as "logged, and the action proceeds"; Cursor
   doesn't document what an empty or Claude-shaped answer does, and an unexpected answer can block.
@@ -85,9 +109,10 @@ session drops out after 6 hours without an event, 15 minutes after it ended, or 
 process is gone (Studio Lock reads that from `/proc`; on Windows and macOS there is no cheap check, so a session that
 crashed shows its last state until the 6 hours pass).
 
-**Fast and fail-open.** The state hooks print nothing (Claude Code and Codex add a `UserPromptSubmit` hook's
-standard output to the conversation), never return a decision and never exit 2. Their own work takes well under a
-millisecond; the rest is starting Python. Timeouts are 2 seconds (1 for session end and Codex's `Interrupt`). Inside
+**Fast and fail-open.** The state hooks use the same loader as the others (above) and print nothing (Claude Code and
+Codex add a `UserPromptSubmit` hook's standard output to the conversation), never return a decision and never exit
+2. Their own work takes well under a millisecond; a whole hook takes about 50 ms, nearly all of it starting Python.
+Timeouts are 2 seconds (1 for session end and Codex's `Interrupt`), and the loader gives up 0.3 s before that. Inside
 Cursor, which also runs the hooks in `~/.claude/settings.json`, the Claude Code state hooks exit 1 ("logged, and the
 action proceeds") and write nothing, so a Cursor session isn't counted twice.
 
@@ -113,7 +138,8 @@ Notes on each:
 - **Claude Code** sends `permission_prompt` after a permission question has waited about six seconds and
   `idle_prompt` about 60 seconds after Claude finished, so a finished session shows done for a minute, then waiting.
   The existing `PreToolUse` hook stays as it was (only `Bash`, for the heavy-command note); the state hook is a second
-  entry for every tool, because the first one loads all of Studio Lock for its check. `PermissionRequest` isn't used:
+  entry, for every tool (`*`), so `--no-agent-state` and undo handle it on its own and the `Bash` entry keeps its
+  exact text. `PermissionRequest` isn't used:
   it is a decision event.
 - **Codex can't report waiting.** Its only event for an approval is `PermissionRequest`, a decision hook whose page
   doesn't say what a failing hook does, and it has no notification event. A Codex session shows working until its
