@@ -120,7 +120,8 @@ class Tickets(Base):
         code, out = self.cli("ticket", "log", tid)
         self.assertIn("hello from the job", out)
         t = self.ticket(tid)
-        self.assertEqual((t["state"], t["exit_code"], t["cwd"]), ("failed", 3, self.cwd))
+        self.assertEqual((t["state"], t["exit_code"], os.path.realpath(t["cwd"])), ("failed", 3,
+                                                                                    os.path.realpath(self.cwd)))
         self.assertNotIn("env", t)                       # the environment is never stored
         with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
             self.assertNotIn(self.home, json.dumps([r for r in map(json.loads, f) if r["kind"] == "ticket"]))
