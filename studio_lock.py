@@ -230,8 +230,8 @@ def replace_retry(tmp, dest):
 def write_json(dest, data):
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)                    # this user's alone (0600)
     replace_retry(tmp, dest)
 
 
@@ -243,7 +243,8 @@ def log_event(kind, **row):
         row.setdefault("resource", "pc")
     try:
         os.makedirs(home_dir(), exist_ok=True)
-        with open(history_path(), "a", encoding="utf-8") as f:
+        with os.fdopen(os.open(history_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a",
+                       encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
         if not os.environ.get("STUDIO_LOCK_HISTORY") and os.path.getsize(history_path()) > HISTORY_ROTATE_BYTES:
             rotate_history()                            # never another tool's history (the kit's): it isn't ours
@@ -1403,7 +1404,7 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 2             # 2: adds "learn", the Studio Lock 4 costs by command fingerprint (a v1 cache starts over)
+STATS_VERSION = 3             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
@@ -1428,7 +1429,7 @@ def _num(x):
 def learn_keys(owner, task_type, job, cmd_key):
     """Where Studio Lock 4 looks for what a job costs, most specific first: the command fingerprint, the job name,
     then the owner's jobs of that type."""
-    keys = ["c\n" + cmd_key] if cmd_key else []
+    keys = ["c\n" + redact(cmd_key)] if cmd_key else []          # the kit's rows aren't redacted; ours are
     return keys + ["j\n%s\n%s" % (owner, job_key(job)), "a\n%s\n%s" % (owner, task_type or "other")]
 
 
@@ -3377,7 +3378,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         else:
             import resource
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
-            p = subprocess.Popen(cmd, preexec_fn=lambda: os.nice(5), **streams)
+            p = subprocess.Popen(cmd, preexec_fn=_job_preexec, **streams)
     finally:
         for _, fh, _ in files:                          # the job has its own copy now
             fh.close()
@@ -3943,6 +3944,36 @@ def mark(resource, why=None):
 
 # ================================================================ Studio Lock 4: output that never crashes
 
+_UMASK = {}
+
+
+def private_files():
+    """Studio Lock's own folders and files are this user's alone (umask 077: folders 0700, files 0600), and its own
+    folder ~/.studio-lock is made private if an older version left it open. A job still starts with the umask the
+    caller had (STUDIO_LOCK_UMASK carries it to the runner and the service), so its files are as they always were."""
+    if IS_WIN or not hasattr(os, "umask"):
+        return
+    old = os.umask(0o077)
+    keep = os.environ.get("STUDIO_LOCK_UMASK")
+    if not (keep and re.match(r"^[0-7]{1,4}$", keep)):
+        keep = os.environ["STUDIO_LOCK_UMASK"] = "%03o" % old
+    _UMASK["job"] = int(keep, 8)
+    d = home_dir()
+    try:
+        if os.path.normcase(d) == os.path.normcase(os.path.abspath(os.path.expanduser("~/.studio-lock"))) and \
+                os.stat(d).st_uid == os.getuid() and os.stat(d).st_mode & 0o077:
+            os.chmod(d, 0o700)
+    except (OSError, AttributeError):
+        pass
+
+
+def _job_preexec():
+    """POSIX, in the job's process just before it starts: lower priority, and the caller's own umask."""
+    if "job" in _UMASK:
+        os.umask(_UMASK["job"])
+    os.nice(5)
+
+
 def safe_output():
     """A job name in Arabic or with emoji must never crash a message: piped output on Windows is often cp1252."""
     for stream in (sys.stdout, sys.stderr):
@@ -4338,8 +4369,10 @@ AGENT_SCRIPTS = (("claude-code", "claude"), ("@anthropic-ai/claude", "claude"), 
 
 
 def cmd_fingerprint(cmd):
-    """The folder plus the command with numbers and paths reduced, e.g. 'base: npm run test:e#e'. The same format as
-    the internal kit 3.0.3's cmd_key, so its history teaches Studio Lock 4. Never raises."""
+    """The folder plus the command with numbers and paths reduced, e.g. 'base: npm run test:e#e', with anything that
+    looks like a secret redacted (it goes into the board, tickets and the history). The same format as the internal
+    kit 3.0.3's cmd_key, so its history teaches Studio Lock 4: the kit's rows are unredacted, so learning redacts both
+    sides the same way (learn_keys) and a command without secrets matches exactly. Never raises."""
     try:
         parts = []
         for i, x in enumerate([str(x) for x in cmd[:12]]):
@@ -4348,7 +4381,7 @@ def cmd_fingerprint(cmd):
             if i == 0:
                 x = os.path.splitext(x)[0].lower()
             parts.append(re.sub(r"\d+", "#", x)[:60])
-        return ("%s: %s" % (os.path.basename(os.getcwd()).lower(), " ".join(parts)))[:240]
+        return redact(("%s: %s" % (os.path.basename(os.getcwd()).lower(), " ".join(parts)))[:240])
     except Exception:
         return None
 
@@ -4912,20 +4945,28 @@ def say(text, **data):
     sys.stdout.flush()
 
 
-SECRET_RES = [re.compile(x, re.I) for x in (
+SECRET_RES = [re.compile(x, re.I) for x in (                # every repeat is bounded: linear time on any text
     r"(bearer\s+)\S+", r"(://)[^/\s:@]+:[^/\s@]+@",
-    r"((?:--?|\b)(?:[\w-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth|credential|private[_-]?key)"
-    r"[\w-]*)(?:[=:]\s*|\s+))[^\s&]+",
+    r"((?<![\w-])(?:--?)?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth|credential|"
+    r"private[_-]?key)[\w-]{0,40}(?:[=:]\s*|\s+))[^\s&]+",
+    r"((?<![\w-])--?[\w-]{0,40}key(?:[=:]\s*|\s+))[^\s&]+",   # --key, --access-key, --sse-c-key
     r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|AKIA|ASIA)[-_][\w#-]{8,}",
     r"()[\w+/=#.-]{32,}")]
+MYSQL_RE = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb\w*)(?![\w-])", re.I)
+MYSQL_PASSWORD_RE = re.compile(r"((?<!\S)-p)(?=[^\s*])\S+")      # mysql -pPASSWORD (the password glued on)
+REDACT_MAX = 2000
+JOB_MAX = 200
 
 
 def redact(text):
     """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
-    URL, the value after a token, key or password flag, well-known key prefixes, and any long unbroken string."""
-    text = str(text or "")
+    URL, the value after a token, key or password flag, mysql's -pPASSWORD, well-known key prefixes, and any long
+    unbroken string. Long text is cut first, so this stays fast."""
+    text = str(text or "")[:REDACT_MAX]
     for rx in SECRET_RES:
         text = rx.sub(lambda m: (m.group(1) or "") + "***" + ("@" if m.group(0).endswith("@") else ""), text)
+    if MYSQL_RE.search(text):
+        text = MYSQL_PASSWORD_RE.sub(r"\1***", text)
     return text
 
 
@@ -4985,7 +5026,7 @@ def run_command(cfg, a, command):
         say("ran unbooked because Studio Lock hit an error (%s). Your command runs now without a booking." % why,
             state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command)
+            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
@@ -6530,7 +6571,7 @@ def audit(action, text, done=True, **row):
                         replace_retry(p, p + ".1")
             except (BoardError, OSError):
                 pass
-        with open(p, "a", encoding="utf-8") as f:
+        with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
     except OSError:
         pass
@@ -8681,6 +8722,7 @@ object per Studio Lock line."""
 
 def main(argv=None):
     safe_output()
+    private_files()
     raw = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(prog="studio_lock", formatter_class=raw, description=(
         "Share one computer between many AI agents and the person using it: heavy jobs take turns by memory,\n"
@@ -8707,8 +8749,8 @@ def main(argv=None):
                        "configured device, desktop (mouse and keyboard), clipboard, or port-NNNN (a network port)")
         p.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"),
                        help="who is asking" + (" (default: STUDIO_LOCK_OWNER, else agent@folder)" if zero else ""))
-        p.add_argument("--job", required=not zero, help="a few words on what the job is" + (
-            " (default: the command)" if zero else ""))
+        p.add_argument("--job", required=not zero, type=lambda x: x[:JOB_MAX], help="a few words on what the job "
+                       "is (at most %d characters)" % JOB_MAX + (" (default: the command)" if zero else ""))
         p.add_argument("--minutes", type=float, required=not zero, help="your honest estimate" + (
             " (default: learned from past runs, else the type's usual)" if zero else ""))
         p.add_argument("--type", dest="task_type", choices=sorted(TYPES), default=None if zero else "other",

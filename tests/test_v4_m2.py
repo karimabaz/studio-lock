@@ -159,7 +159,8 @@ class ZeroFlags(Base):
         code, out = self.cli("run", "--json", "--", sys.executable, "-c", "pass", "--password", "hunter2",
                              env=self.v4())
         self.assertNotIn("hunter2", out + json.dumps(self.rows()))
-        self.assertIn("hunter#", json.dumps(self.rows("claimed")[0]["cmd_key"]))   # the fingerprint stays exact
+        self.assertNotIn("hunter", json.dumps(self.rows()))                       # not even with # for digits
+        self.assertIn("--password ***", self.rows("claimed")[0]["cmd_key"])       # the fingerprint is redacted too
 
     def test_named_jobs_outside_the_gate_keep_the_v3_type(self):
         code, out = self.cli("run", "--owner", "kit", "--job", "nightly gates", "--minutes", "5", "--json", "--",

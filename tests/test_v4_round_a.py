@@ -468,5 +468,75 @@ class AgentsKeepToThemselves(Jobs):
         self.assertIsNone(sl.person_level(q, pr))
 
 
+class Secrets(Base):
+    """Security 3 and 10: no secret is stored in plain text, redaction is fast, and the files are private."""
+    def test_the_command_key_is_redacted_everywhere_it_is_stored(self):
+        code, out = self.cli("run", "--owner", "a", "--", *self.py("pass"), "--password=hunter2secret",
+                             "--sse-c-key", "Zk9qVw")
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("start", "--owner", "a", "--", *self.py("pass"), "--access-key", "Zk9qVw")
+        tid = self.ticket_id(out)
+        self.cli("ticket", "status", tid, "--wait", "20")
+        for name in ("history.jsonl", "board.json", os.path.join("tickets", tid + ".json"), "history.stats.json"):
+            p = os.path.join(self.home, name)
+            if os.path.exists(p):
+                with open(p, encoding="utf-8") as f:
+                    text = f.read()
+                self.assertNotIn("hunter2", text, name)
+                self.assertNotIn("Zk9qVw", text, name)
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f]
+        self.assertTrue(any("--password=***" in (r.get("cmd_key") or "") for r in rows))
+
+    def test_the_kits_unredacted_rows_still_teach_the_same_command(self):
+        self.in_home()
+        cmd = [sys.executable, "-c", "pass", "--token", "abc123secret"]
+        raw = sl.cmd_fingerprint(cmd).replace("***", "abc#secret")    # what the kit 3.0.3 writes: unredacted
+        self.assertNotIn("abc", sl.cmd_fingerprint(cmd))
+        with open(os.path.join(self.home, "history.jsonl"), "w", encoding="utf-8") as f:
+            for i in range(3):
+                f.write(json.dumps({"kind": "released", "time": sl.iso(), "app": "kitapp", "task_type": "test",
+                                    "job": "kit job %d" % i, "cmd_key": raw, "peak_mem_gb": 7.5,
+                                    "held_minutes": 4}) + "\n")
+        got = sl.learned_v4("someone", "test", "another name", sl.cmd_fingerprint(cmd))
+        self.assertTrue(got, "the kit's rows didn't match")
+        self.assertIn("this exact command", got["basis"])
+        self.assertNotIn("abc", json.dumps(sl.learned_stats()))       # nor in the stats cache
+
+    def test_the_missing_patterns(self):
+        for text, secret in (("mysql -uroot -pS3cretPass db", "S3cretPass"), ("aws s3 cp --sse-c-key QkVk x", "QkVk"),
+                             ("x --access-key AKIAZZ y", "AKIAZZ"), ("tool --key=abc123 z", "abc123"),
+                             ("mariadb -pPw9 -h h", "Pw9")):
+            self.assertNotIn(secret, sl.redact(text), text)
+        self.assertEqual(sl.redact("mkdir -p dir && docker run -p8080:80 img"), "mkdir -p dir && docker run "
+                                                                                 "-p8080:80 img")
+        self.assertEqual(sl.redact(sl.redact("mysql -pX1")), sl.redact("mysql -pX1"))   # stable when applied twice
+
+    def test_redaction_is_fast_and_job_names_are_capped(self):
+        t0 = time.time()
+        for text in ("a" * 16000, "ab-" * 6000, "--" + "token" * 4000, "x-" * 9000 + "key"):
+            sl.redact(text)
+        self.assertLess(time.time() - t0, 1.0)
+        code, out = self.cli("claim", "--owner", "a", "--job", "j" * 5000, "--minutes", "1", "--pid",
+                             str(os.getpid()), "--mem", "1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.read_board()["holds"][0]["job"]), sl.JOB_MAX)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_files_are_private_and_jobs_keep_their_umask(self):
+        os.chmod(self.home, 0o755)
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        made = os.path.join(self.home, "made-by-job")
+        code, out = self.cli("run", "--owner", "a", "--", *self.py("open(%r, 'w').close()" % made),
+                             env={"HOME": os.path.dirname(self.home)})
+        self.assertEqual(code, 0, out)
+        for name in ("history.jsonl", "board.json", "audit.jsonl"):
+            p = os.path.join(self.home, name)
+            if os.path.exists(p):
+                self.assertEqual(os.stat(p).st_mode & 0o077, 0, name)
+        self.assertEqual(os.stat(made).st_mode & 0o777, 0o644)     # the job's own file: as the caller's umask says
+
+
 if __name__ == "__main__":
     unittest.main()
