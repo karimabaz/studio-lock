@@ -2387,6 +2387,8 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         if "crowd" in h:
             mark_timing(row, h, [x for x in b["holds"] if x.get("gpu")] if h.get("gpu") else [])
             LAST_TIMING[h["id"]] = (row["timing"], row.get("timing_why"))
+            while len(LAST_TIMING) > 64:                # a long-lived process (the MCP mode) releasing for others
+                LAST_TIMING.pop(next(iter(LAST_TIMING)))    # never picks these up: keep only the latest few
         log_event("released", **row)
         if not quiet:
             say("released %r. Nothing else to do." % h.get("job"), state="released", booking=h["id"])
@@ -2981,6 +2983,10 @@ class Sampler:
                 self.tree_peak = max(self.tree_peak, sum(t[p][2] or 0.0 for p in tree if p not in self.names))
                 for p in tree - {root} - set(self.seen):
                     self.seen[p] = (pid_start(p), _sig(t[p][3]))
+                if self.n % 12 == 0:                    # about once a minute: forget the ones that have ended
+                    for p in [p for p in self.seen if p not in t and p not in self.peak]:
+                        del self.seen[p]                # (an ended process is never a leftover; a long build
+                        #                                  starts thousands, so the list stays the live ones)
             self.disk_sample()
             ms = mem_state()
             bad = ms["pressure"] == "critical" or (ms["avail_gb"] is not None and ms["total_gb"] and
@@ -3663,7 +3669,7 @@ def job_env(token=None, width=None):
     Never written to the board, a ticket, a log or the history (the marker's token is: it proves, it grants nothing)."""
     env = dict(os.environ)
     for k in ("STUDIO_LOCK_RUNNER_FORK", "STUDIO_LOCK_WAIT_UNTIL", "STUDIO_LOCK_MEASURED", "STUDIO_LOCK_WSL_BUSY",
-              "STUDIO_LOCK_FROM_WSL", "STUDIO_LOCK_TICKET_NEXT", "STUDIO_LOCK_UMASK"):
+              "STUDIO_LOCK_FROM_WSL", "STUDIO_LOCK_TICKET_NEXT", "STUDIO_LOCK_UMASK", "STUDIO_LOCK_RESTARTED_BY"):
         env.pop(k, None)                                # Studio Lock's own hand-offs stay with Studio Lock
     if token:
         env[JOB_MARK] = token                           # its processes inherit it
@@ -3748,8 +3754,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
     info = {} if info is None else info
     log = log or (getattr(out, "name", None) if isinstance(getattr(out, "name", None), str) else None)
     start, start_awake, _ = clocks()
-    cpu0, loads = _cpu_times(), []                      # for the clean-timing tag: how busy the neighbors were
-    gpu, rates, last = [], [], [time.time(), 0.0]
+    cpu0, loads = _cpu_times(), [0.0, 0]                # for the clean-timing tag: how busy the neighbors were
+    gpu, rates, last = [0.0, 0, 0.0], [], [time.time(), 0.0]   # running totals, so a day-long job keeps no list
     stop, done = threading.Event(), threading.Event()
     job = None
     files, streams = [], dict(stdin=subprocess.DEVNULL if out is not None else None)
@@ -3832,20 +3838,21 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                     sampler.win_pids = lambda: _win_job_pids(job)
                     sampler.gpu_sample(None, sampler.gpu_every)
                 if cpu0 is None and hasattr(os, "getloadavg"):
-                    loads.append(os.getloadavg()[0])    # macOS: no system processor counters to read cheaply
+                    loads[0] += os.getloadavg()[0]      # macOS: no system processor counters to read cheaply
+                    loads[1] += 1
             if job and n % (15 // every) == 0:
                 try:
                     c = _win_job_read(job, close=False)[0]
                     t = time.time()
                     if c is not None and t > last[0]:
-                        rates.append((c - last[1]) / (t - last[0]))
+                        rates[:] = [max(rates + [(c - last[1]) / (t - last[0])])]   # the peak rate so far
                         last[0], last[1] = t, c
                 except (OSError, AttributeError, ValueError):
                     pass
             if gpu_on and n % (30 // every) == 0:
                 g = gpu_percent()
                 if g is not None:
-                    gpu.append(g)
+                    gpu[0], gpu[1], gpu[2] = gpu[0] + g, gpu[1] + 1, max(gpu[2], g)
     t = threading.Thread(target=watch, daemon=True)
     t.start()
     while True:
@@ -3917,8 +3924,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         cpu1, busy = _cpu_times(), None
         if cpu0 and cpu1 and cpu1[1] > cpu0[1]:
             busy = (1 - (cpu1[0] - cpu0[0]) / (cpu1[1] - cpu0[1])) * (os.cpu_count() or 1)
-        elif loads:
-            busy = sum(loads) / len(loads)
+        elif loads[1]:
+            busy = loads[0] / loads[1]
         if busy is not None and v4:
             m["neighbor_cores"] = round(max(0.0, busy - cpu_s / wall), 2)
     if peak is not None:
@@ -3951,8 +3958,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         m["peak_cores"] = round(max(rates), 2)
     if left:
         m["left_running"] = left
-    if gpu:
-        m.update(gpu_avg=round(sum(gpu) / len(gpu)), gpu_max=round(max(gpu)))
+    if gpu[1]:
+        m.update(gpu_avg=round(gpu[0] / gpu[1]), gpu_max=round(gpu[2]))
     return code, m
 
 
@@ -4767,6 +4774,28 @@ def script_changed():
         return False
 
 
+RESTART_HANDBACK = 0x5354      # Windows: "start me again on the new file", told to the process that started this one
+
+
+def _handback():
+    """Windows can't replace a process in place, so a restart starts the new code and waits for it. When that new
+    process must restart too (the file changed again), it doesn't start a third one and wait as well (a long-lived
+    service or dashboard would pile up one waiting process per update); it leaves a mark and ends, and the first
+    process starts the new code itself. Returns only when this process wasn't started by a restart."""
+    me = os.environ.pop("STUDIO_LOCK_RESTARTED_BY", "")
+    try:
+        pid, start, nonce = me.split(":")
+        if int(pid) != os.getppid() or str(pid_start(int(pid))) != start or not re.match(r"^[0-9a-f]{16}$", nonce):
+            return                                      # its starter is gone (or a stray value): restart as usual
+        with open(path("handback-" + nonce), "w"):
+            pass
+    except (ValueError, OSError):
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(RESTART_HANDBACK)
+
+
 def restart(drop=(), **env):
     """Start again on the changed file with the same command line. Returns only if that failed."""
     argv = [a for a in _restart["argv"] if a not in drop]
@@ -4779,13 +4808,27 @@ def restart(drop=(), **env):
         sys.stderr.flush()
         if not IS_WIN:
             os.execv(sys.executable, cmd)
-        p = subprocess.Popen(cmd)
+        _handback()                                     # a process started by a restart: its starter starts the new one
+        nonce = secrets.token_hex(8)
+        os.environ["STUDIO_LOCK_RESTARTED_BY"] = "%d:%s:%s" % (os.getpid(), pid_start(os.getpid()), nonce)
         while True:
-            try:
-                code = p.wait()
+            p = subprocess.Popen(cmd)
+            while True:
+                try:
+                    code = p.wait()
+                    break
+                except KeyboardInterrupt:               # Ctrl+C reaches the new process too; wait for it
+                    continue
+            mark = path("handback-" + nonce)
+            if code % 256 != RESTART_HANDBACK % 256 or not os.path.exists(mark):   # the mark proves it
                 break
-            except KeyboardInterrupt:                   # Ctrl+C reaches the new process too; wait for it
-                continue
+            try:
+                os.remove(mark)
+            except OSError:
+                pass
+            if "STUDIO_LOCK_SERVICE_PID" in os.environ:  # the service that just handed back was that process
+                os.environ["STUDIO_LOCK_SERVICE_PID"] = str(p.pid)
+            log_event("restarted", why="the script file changed again", command=(subcommand(argv)[0] or ""))
         sys.exit(code)
     except OSError as e:
         for k in env:
@@ -7992,9 +8035,15 @@ def disk_busy_refusal(d):
     return None
 
 
-def pdh_values(paths, gap=0.0):
-    """Windows performance counters by their English names: {path: {instance: value}} (two readings `gap` seconds
-    apart for rates), or None. Through pdh.dll, no program started."""
+_PDH = {}
+
+
+def _pdh_api():
+    """pdh.dll with its argument types and structures, set up once per process. Made once on purpose: ctypes keeps
+    every pointer type it ever makes, so a structure defined on each call (and a pointer to it) would stay in memory
+    for good, a few KB every disk or graphics reading."""
+    if _PDH:
+        return _PDH
     import ctypes
     from ctypes import wintypes
     pdh = ctypes.WinDLL("pdh")
@@ -8011,6 +8060,17 @@ def pdh_values(paths, gap=0.0):
                        ("PdhGetFormattedCounterArrayW", [H, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
                                                          ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p])):
         getattr(pdh, name).argtypes, getattr(pdh, name).restype = args, wintypes.DWORD
+    _PDH.update(pdh=pdh, H=H, ITEM=ITEM, P_ITEM=ctypes.POINTER(ITEM))
+    return _PDH
+
+
+def pdh_values(paths, gap=0.0):
+    """Windows performance counters by their English names: {path: {instance: value}} (two readings `gap` seconds
+    apart for rates), or None. Through pdh.dll, no program started."""
+    import ctypes
+    from ctypes import wintypes
+    w = _pdh_api()
+    pdh, H = w["pdh"], w["H"]
     q = H()
     if pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
         return None
@@ -8035,7 +8095,7 @@ def pdh_values(paths, gap=0.0):
             buf = (ctypes.c_byte * size.value)()
             if pdh.PdhGetFormattedCounterArrayW(c, fmt, ctypes.byref(size), ctypes.byref(n), buf) != 0:
                 continue
-            items = ctypes.cast(buf, ctypes.POINTER(ITEM))
+            items = ctypes.cast(buf, w["P_ITEM"])
             out[p] = {items[i].szName: items[i].FmtValue.doubleValue for i in range(n.value)
                       if items[i].FmtValue.CStatus in (0, 1)}
         return out
