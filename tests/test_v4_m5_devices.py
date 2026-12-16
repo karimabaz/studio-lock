@@ -492,13 +492,20 @@ class OneUnitOneDevice(unittest.TestCase):
                 ("HIDClass", "Xbox Wireless Controller", "HID\\VID_045E&PID_028E&IG_01\\3", "")]
         self.assertEqual(self.kinds(rows), [("controller", "Xbox 360 Controller for Windows")])
 
-    def test_a_printer_is_one_device_not_two(self):
+    def test_a_printer_is_one_device_and_a_network_queue_is_another(self):
         rows = [("Printer", "EPSON XP-440 Series", "USB\\VID_04B8&PID_1\\X1", C),
                 ("PrintQueue", "EPSON XP-440 Series (Copy 1)", "SWD\\PRINTENUM\\Q1", C),
                 ("PrintQueue", "Brother HL-L2350DW", "SWD\\PRINTENUM\\Q2", "")]
-        self.assertEqual([k for k, _ in self.kinds(rows)], ["printer"])
-        queue_only = [("PrintQueue", "Brother HL-L2350DW", "SWD\\PRINTENUM\\Q2", "")]
-        self.assertEqual([k for k, _ in self.kinds(queue_only)], ["printer"])      # a network printer still counts
+        self.assertEqual(sorted(n for _, n in self.kinds(rows)), ["Brother HL-L2350DW", "EPSON XP-440 Series"])
+
+    def test_without_a_container_the_parent_device_node_joins_a_units_entries(self):
+        par = "USB\\VID_046D&PID_082D\\SERIAL1"
+        rows = [("Camera", "HD Pro Webcam C920", "USB\\VID_046D&PID_082D&MI_00\\7&1", "", par),
+                ("MEDIA", "USB Audio Device", "USB\\VID_046D&PID_082D&MI_02\\7&2", "", par)]
+        self.assertEqual(len(self.kinds(rows)), 1)
+        two = [rows[0], ("Camera", "HD Pro Webcam C920", "USB\\VID_046D&PID_082D&MI_00\\7&9", "",
+                         "USB\\VID_046D&PID_082D\\SERIAL2")]
+        self.assertEqual(len(self.kinds(two)), 2)                     # same VID/PID, two units
 
     def test_a_wave_3_is_one_microphone_not_two_capture_cards(self):
         rows = [("MEDIA", "Elgato Wave:3", "USB\\VID_0FD9&PID_007D\\A", C),
@@ -653,3 +660,45 @@ class RealThisOS(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MacTwoCameras(unittest.TestCase):
+    def test_two_identical_cameras_stay_two_and_a_unique_name_joins_its_microphone(self):
+        data = {"SPCameraDataType": [{"_name": "USB Webcam", "spcamera_unique-id": "A"},
+                                     {"_name": "USB Webcam", "spcamera_unique-id": "B"},
+                                     {"_name": "FaceTime HD Camera", "spcamera_unique-id": "C"}],
+                "SPAudioDataType": [{"_items": [
+                    {"_name": "USB Webcam", "coreaudio_device_input": 1, "coreaudio_device_transport": "usb"},
+                    {"_name": "FaceTime HD Camera", "coreaudio_device_input": 1,
+                     "coreaudio_device_transport": "coreaudio_device_type_usb"}]}]}
+        got = sl.hw_pick(sl.parse_profiler(data))
+        self.assertEqual(sorted((d["kind"], d["name"]) for d in got),
+                         [("audio", "USB Webcam"), ("camera", "FaceTime HD Camera"), ("camera", "USB Webcam"),
+                          ("camera", "USB Webcam")])        # the microphone of two like cameras is its own
+
+
+class IgnoreList(Base):
+    def test_remove_says_it_is_ignored_and_unignore_brings_it_back(self):
+        self.in_home()
+        cp = os.path.join(self.home, "config.json")
+        with open(cp, "w") as f:
+            json.dump({"auto_detect": False, "resources": {"camera-x": {"auto": True, "hw": "camera",
+                                                                         "hw_id": "abcd1234"}}}, f)
+        code, out = self.cli("remove", "camera-x")
+        self.assertIn("won't come back", out)
+        self.assertEqual(sl.raw_config(cp)["ignored_hw"], {"abcd1234": "camera-x"})
+        code, out = self.cli("unignore", "camera-x")
+        self.assertEqual(sl.raw_config(cp)["ignored_hw"], {})
+        self.assertIn("added again", out)
+        self.assertIn("isn't ignored", self.cli("unignore", "nothing")[1])
+
+
+class ForgetTakesTheLock(Base):
+    def test_no_counting_while_another_process_scans(self):
+        self.in_home()
+        with open(os.path.join(self.home, "hardware.json"), "w") as f:
+            json.dump({"os": sys.platform, "at": time.time(), "found": []}, f)
+        open(os.path.join(self.home, "hardware.lock"), "w").close()
+        res = {"camera-x": {"auto": True, "hw": "camera", "hw_id": "x"}}
+        self.assertEqual(sl.forget_gone(res, set(), set()), [])
+        self.assertNotIn("counted_at", json.load(open(os.path.join(self.home, "hardware.json"))))

@@ -1041,7 +1041,8 @@ def parse_profiler(data, with_iphones=True):
         if isinstance(c, dict) and hw_kind(c.get("_name"), "camera"):
             out.append({"kind": hw_kind(c.get("_name"), "camera"), "name": c.get("_name"), "rank": 0,
                         "id": "cam:" + str(c.get("spcamera_unique-id") or c.get("_name")),
-                        "group": "n:" + slug(str(c.get("_name")))})
+                        "group": "cam:" + str(c.get("spcamera_unique-id") or c.get("_name"))})
+    cams = [d for d in out if d["kind"] in ("camera", "capture-card")]
     for group in data.get("SPAudioDataType") or []:
         for it in (group.get("_items") or []) if isinstance(group, dict) else []:
             if not isinstance(it, dict):
@@ -1053,8 +1054,10 @@ def parse_profiler(data, with_iphones=True):
             if it.get("coreaudio_device_input") or usb:
                 kind = hw_kind(it.get("_name"), "audio")
                 if kind and kind != "midi" or (kind == "midi" and usb):
+                    same = [d for d in cams if slug(d["name"]) == slug(str(it.get("_name")))]
                     out.append({"kind": kind, "name": it.get("_name"), "id": "audio:" + str(it.get("_name")),
-                                "rank": 1, "group": "n:" + slug(str(it.get("_name")))})
+                                "rank": 1,                  # joins a camera only when exactly one has this name
+                                "group": same[0]["group"] if len(same) == 1 else "audio:" + str(it.get("_name"))})
 
     def walk(items):
         for it in items or []:
@@ -1111,11 +1114,13 @@ WIN_RANKS = {"camera": 0, "image": 1, "audioendpoint": 0, "media": 1, "xnacompos
              "xboxgip": 0, "xusb22": 0, "hidclass": 1, "printer": 0, "printqueue": 1}
 
 
-def pnp_group(container, inst):
+def pnp_group(container, inst, parent=""):
     """What one physical device is called across its several Windows entries: its container id (the same for the
     camera, the microphone and the controller of one unit), else its USB vendor and product, else itself."""
     if container and not re.match(r"^\{?0{8}-", str(container)):
         return "c:" + str(container).lower()
+    if parent and parent.upper().startswith(("USB\\", "BTHENUM", "BTH\\")):      # the unit's own device node
+        return "p:" + str(parent)
     m = re.search(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", str(inst).upper())
     return "v:%s%s" % m.groups() if m else "i:" + str(inst)
 
@@ -1125,10 +1130,10 @@ def classify_pnp(rows):
     One physical unit gives one device (see hw_pick): a webcam with a microphone is one camera."""
     out = []
     rows = [tuple(r) for r in rows]
-    has_printer = any(str(r[0]).lower() == "printer" for r in rows)
     for row in rows:
         cls, name, inst = row[:3]
         cont = row[3] if len(row) > 3 else ""
+        parent = row[4] if len(row) > 4 else ""
         c, up = str(cls or "").lower(), str(inst or "").upper()
         low = name.lower()
         kind = None
@@ -1144,7 +1149,7 @@ def classify_pnp(rows):
         elif c in ("hidclass", "xboxcomposite", "xnacomposite", "xboxgip", "xusb22"):
             kind = hw_kind(name, "joystick" if c != "hidclass" else "hid")
         elif c == "printqueue":
-            kind = None if has_printer else hw_kind(name, "printer")
+            kind = hw_kind(name, "printer")                # (its own printer shares its container: one device)
         elif c == "printer":
             kind = hw_kind(name, "printer")
         elif up.startswith(("USB\\", "BTHENUM", "HID\\")):
@@ -1152,7 +1157,7 @@ def classify_pnp(rows):
         if kind:
             rank = WIN_RANKS.get(c, 2) + (3 if re.match(r"hid-compliant", low) else 0)   # a named pad beats a generic
             out.append({"kind": kind, "name": name, "id": "pnp:" + str(inst), "rank": rank,
-                        "group": pnp_group(cont, inst)})
+                        "group": pnp_group(cont, inst, parent)})
     return out
 
 
@@ -1198,7 +1203,12 @@ def _win_setup():
                                                ctypes.POINTER(wintypes.DWORD)]
     sa.SetupDiGetDeviceInstanceIdW.restype = wintypes.BOOL
     sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
-    _SETUP.update(sa=sa, DEVINFO=DEVINFO, P=P)
+    cm = ctypes.WinDLL("cfgmgr32")
+    cm.CM_Get_Parent.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.ULONG]
+    cm.CM_Get_Parent.restype = wintypes.DWORD
+    cm.CM_Get_Device_IDW.argtypes = [wintypes.DWORD, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG]
+    cm.CM_Get_Device_IDW.restype = wintypes.DWORD
+    _SETUP.update(sa=sa, DEVINFO=DEVINFO, P=P, cm=cm)
     return _SETUP
 
 
@@ -1208,13 +1218,13 @@ def _win_pnp_rows():
     import ctypes
     from ctypes import wintypes
     api = _win_setup()
-    sa, DEVINFO = api["sa"], api["DEVINFO"]
+    sa, DEVINFO, cm = api["sa"], api["DEVINFO"], api["cm"]
     h = sa.SetupDiGetClassDevsW(None, None, None, 0x2 | 0x4)       # DIGCF_PRESENT | DIGCF_ALLCLASSES
     if h is None or h == ctypes.c_void_p(-1).value:
         raise OSError("the device list can't be opened (%s)" % ctypes.get_last_error())
     rows = []
     buf, need, kind = ctypes.create_string_buffer(1024), wintypes.DWORD(0), wintypes.DWORD(0)
-    inst = ctypes.create_unicode_buffer(300)
+    inst, pid_buf, par = ctypes.create_unicode_buffer(300), ctypes.create_unicode_buffer(300), wintypes.DWORD(0)
     try:
         di = DEVINFO()
         di.cbSize = ctypes.sizeof(DEVINFO)
@@ -1231,7 +1241,11 @@ def _win_pnp_rows():
                 continue                                            # no id: nothing to tell it apart by
             name = prop(0xC) or prop(0x0)                           # friendly name, else the description
             if name:
-                rows.append((prop(0x7), name, inst.value, prop(0x24)))   # SPDRP_CLASS, SPDRP_BASE_CONTAINERID
+                parent = ""
+                if cm.CM_Get_Parent(ctypes.byref(par), di.DevInst, 0) == 0 and \
+                        cm.CM_Get_Device_IDW(par, pid_buf, 300, 0) == 0:
+                    parent = pid_buf.value
+                rows.append((prop(0x7), name, inst.value, prop(0x24), parent))   # class, container id, parent
     finally:
         sa.SetupDiDestroyDeviceInfoList(h)
     return rows
@@ -1373,6 +1387,15 @@ def forget_gone(res, present, protect):
     c = _hw_cache()
     if not c.get("at") or c.get("err"):
         return []
+    if not _hw_lock():                                  # another process is looking or counting: not now
+        return []
+    try:
+        return _forget_counted(c, res, present, protect)
+    finally:
+        _hw_unlock()
+
+
+def _forget_counted(c, res, present, protect):
     missing, prev = c.get("missing") or {}, c.get("counted_at")
     if prev is None or c["at"] > prev:
         step = 0 if prev is None else min(max(0.0, c["at"] - prev), HW_GAP_CAP)
@@ -3056,7 +3079,18 @@ def project_of(cwd=None):
         if up == cur:
             break
         cur = up
-    name = (os.path.basename((top or d).rstrip("/\\")) or None)
+    base = top or d
+    home = os.path.abspath(os.path.expanduser("~"))
+    name = None if os.path.dirname(base) == base or os.path.normcase(base) == os.path.normcase(home) else \
+        (os.path.basename(base.rstrip("/\\")) or None)
+    if name:
+        try:
+            import getpass
+            mine = {w.lower() for w in re.split(r"[^0-9A-Za-z]+", getpass.getuser()) if len(w) > 2}
+        except Exception:
+            mine = set()
+        if mine & {w.lower() for w in re.split(r"[^0-9A-Za-z]+", name)}:
+            name = None                                 # a folder named after the person is no project name
     name = name[:60] if name else None
     if len(_PROJECTS) > 64:
         _PROJECTS.clear()
@@ -3064,7 +3098,7 @@ def project_of(cwd=None):
     return name
 
 
-def agent_of(owner):
+def agent_of(owner, own=False):
     """claude, codex, antigravity... from the owner's own spelling (claude@folder) or the agent's environment."""
     o = str(owner or "")
     if "@" in o:
@@ -3073,7 +3107,7 @@ def agent_of(owner):
     for a in AGENT_PROGRAMS | {"claude", "codex", "gemini", "cursor", "opencode", "antigravity"}:
         if low == a or low.startswith(a + "-"):
             return a
-    return next((a for k, a in AGENT_ENV if os.environ.get(k)), None)
+    return next((a for k, a in AGENT_ENV if os.environ.get(k)), None) if own else None
 
 
 def by_whom():
@@ -3103,7 +3137,7 @@ def room_snapshot(b, lv, budget_cores, c, wait_id):
     """What room there was when a job was decided on, as plain numbers (memory and the commit limit in MB, free
     cores against the budget, free graphics percent, the line's length) and what the job asked for."""
     out = {"wait_id": wait_id, "queue_depth": len(b.get("queue") or []), "ask_mb": int((c.get("mem_gb") or 0) * 1024),
-           "ask_cores": c.get("cpu")}
+           "ask_cores": c.get("cpu"), "ask_gpu": bool(c.get("gpu"))}
     if lv.get("avail_gb") is not None:
         out["avail_mb"] = int(lv["avail_gb"] * 1024)
     if lv.get("commit_free_gb") is not None:
@@ -3331,7 +3365,7 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
                       mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=got["id"],
                       expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), project=got.get("project"),
-                      agent=agent_of(owner), via=got.get("origin") or via, **dict(room, **extra))
+                      agent=agent_of(owner, own=True), via=got.get("origin") or via, **dict(room, **extra))
             return got
         extra = {"cmd_key": cmd_key} if cmd_key else {}
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
@@ -5273,7 +5307,7 @@ def _metric_group():
             "missed_minutes": 0.0, "_causes": {}, "_waits": {}, "_room": set()}
 
 
-NO_ROOM_CAUSES = ("device_down", "device_taken", "lockdown", "person")   # a wait that room could not have helped
+TURN_CAUSES = ("queue", "overnight")      # only a wait for a turn can be a missed chance; a shortage never is
 
 
 def _measured(r, k):
@@ -5334,10 +5368,13 @@ def metrics_compute(rows, by="owner"):
         elif kind == "busy":
             cause = busy_cause(r.get("why"))
             ask, free, commit = _num(r.get("ask_mb")), _num(r.get("avail_mb")), _num(r.get("commit_free_mb"))
-            room = ask is not None and free is not None and free >= ask and (commit is None or commit >= ask)
+            cores, ask_c, gpu = _num(r.get("cores_free")), _num(r.get("ask_cores")), _num(r.get("gpu_free"))
+            room = (ask is not None and free is not None and free >= ask and (commit is None or commit >= ask)
+                    and cores is not None and ask_c is not None and cores >= ask_c
+                    and (not r.get("ask_gpu") or (gpu is not None and gpu >= 50)))
             for g in each(r):
                 g["_causes"].setdefault(wid(r), set()).add(cause)   # a job retried ten times counts once per cause
-                if room and cause not in NO_ROOM_CAUSES:
+                if room and cause in TURN_CAUSES:
                     g["_room"].add(wid(r))
         elif kind in GUARD_KINDS and not (kind == "guard_relief" and r.get("done") is False):
             for g in (each(r) if r.get("owner") else (every,)):
@@ -5371,7 +5408,7 @@ def _metric_row(name, g, scope):
             "longest_wait_minutes": round(g["longest_wait_minutes"], 1),
             "guard_actions": dict(sorted(g["guard_actions"].items())),
             "missed_opportunities": {"jobs": g["missed_jobs"], "minutes": round(g["missed_minutes"], 1),
-                                     "meaning": "jobs told to wait while the free memory met what they asked for, for a reason other than a device, the lockdown or the person"}}
+                                     "meaning": "jobs told to wait only for a turn (the line or the overnight lane) while free memory, cores and graphics all covered what they asked for"}}
 
 
 def metrics(days=30, as_json=False, by="owner", rows=None):
@@ -5397,27 +5434,30 @@ def metrics(days=30, as_json=False, by="owner", rows=None):
               "learned cost: %s" % (t["measured_jobs"], pct(t["cores_used_of_booked"]),
                                     pct(t["memory_used_of_booked"]), pct(t["share_sized_by_learned_cost"])))
         mo = t["missed_opportunities"]
-        print("  guard actions: %s; waited only for a turn: %d job%s, %.0f min" % (
+        print("  guard actions: %s; held back for a turn although there was room: %d job%s, %.0f min" % (
             ", ".join("%s %d" % kv for kv in t["guard_actions"].items()) or "none", mo["jobs"],
             "" if mo["jobs"] == 1 else "s", mo["minutes"]))
     return 0
 
 
-HOME_PATH = re.compile(r"(?:[A-Za-z]:[\\/]+Users[\\/]+|/Users/+|/home/+)[^\\/\s\"']+", re.I)
+_SEG = r"[^\\/\"']+?(?=[\\/\"']|$)"          # one folder name, spaces allowed, up to a separator or the end
+HOME_PATH = re.compile(r"(?:\\\\[^\\/\s]+[\\/]+(?:Users|home|homes|profiles)[\\/]+|[A-Za-z]:[\\/]+Users[\\/]+|"
+                       r"/mnt/[a-z]/Users/+|/Users/+|/home/+)" + _SEG, re.I)
 
 
 def scrub_home(text):
-    """A name with the person's home folder written as ~ and their account name as <user>."""
+    """A name with the person's home folder written as ~ (also with spaces, WSL and network homes) and every part
+    of their account name as <user>."""
     if text is None:
         return None
     text = HOME_PATH.sub("~", str(text))
     try:
         import getpass
-        user = getpass.getuser()
+        parts = [w for w in re.split(r"[^0-9A-Za-z]+", getpass.getuser()) if len(w) >= 3]
     except Exception:
-        user = ""
-    if len(user) >= 3:
-        text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(user), "<user>", text, flags=re.I)
+        parts = []
+    for w in sorted(parts, key=len, reverse=True):
+        text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(w), "<user>", text, flags=re.I)
     return text
 
 
@@ -5428,7 +5468,7 @@ def export_month(month, out=None):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
     rows = [r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)]
     m = metrics_compute(rows, "owner")
-    jobs = [{"owner": str(r.get("owner") or "?")[:60], "project": scrub_home(r.get("project")),
+    jobs = [{"owner": scrub_home(str(r.get("owner") or "?")[:60]), "project": scrub_home(r.get("project")),
              "job": scrub_home(redact(r.get("job"), names=True))[:80],
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
@@ -5437,7 +5477,7 @@ def export_month(month, out=None):
             for r in rows if r.get("kind") == "released" and r.get("owner")]
     doc = {"schema": METRICS_SCHEMA, "kind": "studio-lock-export", "month": month, "studio_lock": __version__,
            "combined": _metric_row("all", m["combined"], "combined"),
-           "owners": [_metric_row(n, g, "owner") for n, g in sorted(m["groups"].items())], "jobs": jobs}
+           "owners": [_metric_row(scrub_home(n), g, "owner") for n, g in sorted(m["groups"].items())], "jobs": jobs}
     dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
     write_json(dest, doc, readable=True)
     print("studio_lock: wrote %s (%d jobs, owners and job names kept; no times, no secrets, nothing about the person)"
@@ -11279,6 +11319,8 @@ def main(argv=None):
     up.add_argument("resource")
     d = sub.add_parser("detect", help="find shared tools and devices on this computer")
     d.add_argument("--write", action="store_true")
+    ui = sub.add_parser("unignore", help="let detection add a device you removed again")
+    ui.add_argument("name")
     ad = sub.add_parser("add", help="add a device or tool detection didn't find")
     ad.add_argument("name")
     ad.add_argument("--process", action="append")
@@ -11495,9 +11537,29 @@ def main(argv=None):
                 print("studio_lock: %s isn't in the config" % a.name)
                 return 0
             if gone.get("hw_id"):                       # a device found by itself stays removed
-                data["ignored_hw"] = sorted(set(data.get("ignored_hw") or []) | {gone["hw_id"]})
+                ig = data.get("ignored_hw")
+                ig = {k: "" for k in ig} if isinstance(ig, list) else dict(ig or {})
+                data["ignored_hw"] = dict(ig, **{gone["hw_id"]: a.name})
             write_json(cp, data, readable=True)
-            print("studio_lock: removed %s. Set auto_detect to false if detection keeps finding it." % a.name)
+            if gone.get("hw_id"):
+                print("studio_lock: removed %s. It was found by itself and is now ignored, so it won't come back; "
+                      "`studio_lock unignore %s` lets detection add it again." % (a.name, a.name))
+            else:
+                print("studio_lock: removed %s. Set auto_detect to false if detection keeps finding it." % a.name)
+            return 0
+        if a.cmd == "unignore":
+            data = raw_config(cp)
+            ig = data.get("ignored_hw")
+            ig = {k: "" for k in ig} if isinstance(ig, list) else dict(ig or {})
+            hit = [k for k, v in ig.items() if v == a.name or k == a.name]
+            if not hit:
+                print("studio_lock: %s isn't ignored" % a.name)
+                return 0
+            for k in hit:
+                ig.pop(k)
+            data["ignored_hw"] = ig
+            write_json(cp, data, readable=True)
+            print("studio_lock: %s will be added again the next time a device look finds it" % a.name)
             return 0
         if a.cmd == "init":
             if os.path.exists(cp):

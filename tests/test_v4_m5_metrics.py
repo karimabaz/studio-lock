@@ -88,16 +88,26 @@ class Compute(unittest.TestCase):
         self.assertNotIn("?", m["groups"])
 
     def test_room_was_there_but_it_waited(self):
-        rows = [dict(busy("a", "j1", "waiting behind b ('x'), which has waited 3 minutes"), avail_mb=9000,
-                     ask_mb=4096, wait_id="w1"), claimed("a", "j1", 7, wait_id="w1"),
-                dict(busy("a", "j2", "not enough room in the shared memory"), avail_mb=1000, ask_mb=4096,
-                     wait_id="w2"), claimed("a", "j2", 5, wait_id="w2"),
-                dict(busy("a", "j3", "phone is signed out by b for 'x'"), avail_mb=9000, ask_mb=4096, wait_id="w3"),
-                dict(busy("a", "j4", "the person at this computer paused new jobs"), avail_mb=9000, ask_mb=1,
-                     wait_id="w4"),
-                dict(busy("a", "j5", "waiting behind b ('x'), which has waited 3 minutes"), wait_id="w5")]
+        room = dict(avail_mb=9000, ask_mb=4096, cores_free=8, ask_cores=2, gpu_free=90)
+        W = "waiting behind b ('x'), which has waited 3 minutes"
+        rows = [dict(busy("a", "turn", W), wait_id="w1", **room), claimed("a", "turn", 7, wait_id="w1"),     # missed
+                dict(busy("a", "night", "overnight jobs wait until tonight"), wait_id="w2", **room),
+                claimed("a", "night", 20, wait_id="w2"),                                                       # missed
+                dict(busy("a", "short", "not enough room in the shared memory"), wait_id="w3",
+                     **dict(room, avail_mb=1000)), claimed("a", "short", 5, wait_id="w3"),                    # shortage
+                dict(busy("a", "gfx", "the graphics card is taken by b"), wait_id="w4", ask_gpu=True,
+                     **room),                                                                                  # graphics
+                dict(busy("a", "cpu", "the computer is busy right now (processor at 95%)"), wait_id="w5", **room),
+                dict(busy("a", "dev", "phone is signed out by b for 'x'"), wait_id="w6", **room),
+                dict(busy("a", "pers", "the person at this computer paused new jobs"), wait_id="w7", **room),
+                dict(busy("a", "lock", "lockdown: the glass is broken"), wait_id="w8", **room),
+                dict(busy("a", "disk", "too little disk space"), wait_id="w9", **room),
+                dict(busy("a", "cores", W), wait_id="w10", **dict(room, cores_free=1)),                       # cores
+                dict(busy("a", "gpuwait", W), wait_id="w11", ask_gpu=True, **dict(room, gpu_free=10)),        # gpu
+                dict(busy("a", "noinfo", W), wait_id="w12")]                                                  # old row
         c = sl._metric_row("all", sl.metrics_compute(rows)["combined"], "combined")
-        self.assertEqual(c["missed_opportunities"], dict(c["missed_opportunities"], jobs=1, minutes=7.0))
+        self.assertEqual((c["missed_opportunities"]["jobs"], c["missed_opportunities"]["minutes"]), (2, 27.0))
+        self.assertIn("turn", c["missed_opportunities"]["meaning"])
 
     def test_two_waits_of_one_job_are_two_waits(self):
         rows = [dict(busy("a", "same", "waiting behind b ('x')"), wait_id="w1"),
@@ -249,3 +259,34 @@ class Commands(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScrubHome(unittest.TestCase):
+    def test_homes_with_spaces_wsl_and_network_shares(self):
+        with mock.patch("getpass.getuser", return_value="Karim Baz"):
+            f = sl.scrub_home
+            self.assertEqual(f(r"cd C:\Users\Karim Baz\proj\app"), r"cd ~\proj\app")
+            self.assertEqual(f("ls /mnt/c/Users/Karim Baz/x"), "ls ~/x")
+            self.assertEqual(f(r"copy \\nas\Users\kbaz\docs"), r"copy ~\docs")
+            self.assertEqual(f("claude@baz"), "claude@<user>")
+            self.assertEqual(f("karim deploy"), "<user> deploy")
+            self.assertEqual(f("tool /home/someone"), "tool ~")
+
+    def test_the_exports_owner_field_is_scrubbed_too(self):
+        self.assertIn("scrub_home(str(r.get(\"owner\")", open(sl.__file__, encoding="utf-8").read())
+
+
+class ProjectNames(unittest.TestCase):
+    def test_a_home_folder_a_drive_root_and_a_personal_name_give_no_project(self):
+        home = os.path.expanduser("~")
+        self.assertIsNone(sl.project_of(home))
+        self.assertIsNone(sl.project_of(os.path.abspath(os.sep)))
+        d = __import__("tempfile").mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        mine = os.path.join(d, "karim-baz-site")
+        os.makedirs(mine)
+        sl._PROJECTS.clear()
+        with mock.patch("getpass.getuser", return_value="Karim Baz"):
+            self.assertIsNone(sl.project_of(mine))
+            self.assertEqual(sl.project_of(os.path.join(d)), os.path.basename(d))
+        sl._PROJECTS.clear()

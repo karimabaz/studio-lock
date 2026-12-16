@@ -121,6 +121,12 @@ class Rows(Base):
         mb, pressure = sl.avail_mb()
         self.assertTrue(mb is None or mb > 0)
 
+    def test_agent_is_not_guessed_from_the_logging_process_for_another_owner(self):
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            self.assertIsNone(sl.agent_of("plainowner"))
+            self.assertEqual(sl.agent_of("plainowner", own=True), "claude")
+            self.assertEqual(sl.agent_of("codex@app"), "codex")
+
     def test_a_reader_takes_old_rows(self):
         old = [{"time": sl.iso(), "kind": "released", "owner": "a", "job": "x", "held_minutes": 3, "outcome": "ok"}]
         w = sl._week(7, old)
