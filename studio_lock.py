@@ -981,6 +981,9 @@ class BoardError(Exception):
         self.kind = kind  # "locked", "unreadable" (open elsewhere for a moment) or "corrupt"
 
 
+_HELD = {}       # (lock path, thread): the token of a lock this process holds
+
+
 class BoardLock:
     """A short lock on the board. It appears with its holder's pid and a token already in it, it is broken only when
     its holder's process is gone (or after 10 minutes), and a holder only ever removes a lock holding its own token.
@@ -994,9 +997,12 @@ class BoardLock:
 
     @staticmethod
     def _read(p):
+        """The lock's content; "" (no live holder named, so stale after a few seconds) for bytes that aren't text."""
         try:
             with open(p, encoding="utf-8") as f:
                 return f.read().strip()
+        except (UnicodeDecodeError, ValueError):
+            return ""
         except OSError:
             return None
 
@@ -1009,11 +1015,13 @@ class BoardLock:
                 return m
             except FileExistsError:
                 try:
-                    if time.time() - os.path.getmtime(m) > 10:
+                    if abs(time.time() - os.path.getmtime(m)) > 10:     # absolute: a clock set back too
                         os.remove(m)
                         continue
                 except OSError:
                     pass
+            except PermissionError:
+                pass    # Windows: a .break just removed can be "pending delete" for a moment; wait as for a held one
             except OSError:
                 return None
             if time.time() > deadline:
@@ -1068,6 +1076,7 @@ class BoardLock:
                 with open(tmp, "w", encoding="utf-8") as f:
                     f.write(self.token)
                 place(tmp, self.path)
+                _HELD[(self.path, threading.get_ident())] = self.token
                 return self
             except FileExistsError:
                 try:
@@ -1096,11 +1105,32 @@ class BoardLock:
             time.sleep(0.05)
 
     def __exit__(self, *exc):
-        for attempt in range(5):
+        _HELD.pop((self.path, threading.get_ident()), None)
+        for attempt in range(100):                      # about 5 s: Windows can hold a file open for a moment
             held = self._read(self.path)
             if held is not None and held != self.token or self._take_aside(self.token):
                 return
             time.sleep(0.05)
+
+
+RESET_HINT = ("; if it stays this way, the person can run `studio_lock reset-board` (it sets the broken board aside "
+              "and a fresh one starts)")
+
+
+def board_shape_ok(b):
+    """Every field Studio Lock and v3 read has the type they expect, so a mangled board is refused as corrupt
+    (everyone waits) instead of being read as empty (everything running unbooked)."""
+    def num(v):
+        return v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+    if not all(isinstance(b.get(k, d), t) for k, d, t in (("holds", [], list), ("queue", [], list),
+                                                        ("down", {}, dict))):
+        return False
+    for e in b.get("holds", []) + b.get("queue", []):
+        if not isinstance(e, dict) or not num(e.get("cpu")) or not num(e.get("mem_gb")) or \
+                not isinstance(e.get("resources", []), list):
+            return False
+    return all(isinstance(h.get("id"), str) for h in b.get("holds", [])) and \
+        all(isinstance(v, dict) for v in b.get("down", {}).values())
 
 
 def load_board():
@@ -1113,16 +1143,24 @@ def load_board():
             return {"version": 3, "holds": [], "queue": [], "down": {}}
         except (OSError, ValueError) as e:
             if attempt == 9:
-                raise BoardError("the board can't be read (%s)" % type(e).__name__,
-                                 "corrupt" if isinstance(e, ValueError) else "unreadable")
+                corrupt = isinstance(e, ValueError)
+                raise BoardError("the board can't be read (%s)%s" % (type(e).__name__, RESET_HINT if corrupt else ""),
+                                 "corrupt" if corrupt else "unreadable")
             time.sleep(0.1)
             continue
         if not isinstance(b, dict) or b.get("version") != 3:
-            raise BoardError("the board is not a Studio Lock 3 board", "corrupt")
+            raise BoardError("the board is not a Studio Lock 3 board" + RESET_HINT, "corrupt")
+        if not board_shape_ok(b):
+            raise BoardError("the board has fields of the wrong kind" + RESET_HINT, "corrupt")
         return normalize_board(b)
 
 
 def save_board(b):
+    lock = board_path() + ".lock"
+    mine = _HELD.get((lock, threading.get_ident()))
+    if mine is not None and BoardLock._read(lock) != mine:   # broken by another while this process slept
+        raise BoardError("the board lock was taken over while this process held it (a long pause or sleep); nothing "
+                         "was saved, so no booking is lost", "locked")
     try:
         write_json(board_path(), normalize_board(b))
     except OSError as e:

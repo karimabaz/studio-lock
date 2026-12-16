@@ -675,5 +675,73 @@ class FullDisk(Base):
         self.assertEqual([os.path.exists(p) for p in (old, fresh, other)], [False, True, True])
 
 
+class BoardRobust(Base):
+    """Chaos F7, F8, F9, F11, F12 and the board lock nit."""
+    def write(self, data, raw=None):
+        with open(os.path.join(self.home, "board.json"), "wb") as f:
+            f.write(raw if raw is not None else json.dumps(data).encode("utf-8"))
+
+    def test_a_board_of_the_wrong_kinds_is_refused_never_read_as_empty(self):
+        good = {"version": 3, "down": {}, "queue": [], "holds": [self.hold(1)]}
+        for bad in (dict(good, holds=None), dict(good, holds=[dict(self.hold(1), cpu="x")]),
+                    dict(good, holds=[{k: v for k, v in self.hold(1).items() if k != "id"}]),
+                    dict(good, down={"phone": "broken"}), dict(good, queue=[1, 2]),
+                    dict(good, holds=[dict(self.hold(1), resources="phone")])):
+            self.write(bad)
+            code, out = self.cli("run", "--owner", "a", "--", *self.py("print('RAN')"))
+            self.assertEqual(code, 75, (bad, out))
+            self.assertNotIn("RAN", out)
+            self.assertIn("reset-board", out)                         # chaos F9: the way out is named
+        self.write(None, b"\0\0\0")
+        code, out = self.cli("status")
+        self.assertIn("reset-board", out)
+        self.write(good)
+        self.assertEqual(self.cli("status")[0] in (0, 1), True)
+
+    def test_a_lock_that_isnt_text_counts_as_stale(self):
+        self.in_home()
+        lock = os.path.join(self.home, "board.json.lock")
+        with open(lock, "wb") as f:
+            f.write(b"\xff\xfe\x00garbage")
+        os.utime(lock, (time.time() - 30, time.time() - 30))
+        t0 = time.time()
+        with sl.BoardLock(wait=10):
+            pass
+        self.assertLess(time.time() - t0, 5)
+
+    def test_a_save_after_the_lock_was_taken_over_is_refused(self):
+        self.in_home()
+        with self.assertRaises(sl.BoardError):
+            with sl.BoardLock():
+                with open(os.path.join(self.home, "board.json.lock"), "w") as f:
+                    f.write("999999 someone-else")                    # broken by another after a long sleep
+                sl.save_board({"version": 3, "holds": [], "queue": [], "down": {}})
+        self.assertFalse(os.path.exists(os.path.join(self.home, "board.json")))
+
+    def test_a_break_file_from_the_future_is_cleared(self):
+        self.in_home()
+        lock = sl.BoardLock()
+        m = lock.path + ".break"
+        open(m, "w").close()
+        os.utime(m, (time.time() + 3600, time.time() + 3600))
+        self.assertEqual(lock._mutex(wait=1), m)
+        os.remove(m)
+
+    def test_a_break_file_pending_delete_is_waited_for(self):
+        self.in_home()
+        lock, real, calls = sl.BoardLock(), os.open, []
+
+        def flaky(p, *a, **k):
+            if p.endswith(".break") and len(calls) < 3:
+                calls.append(p)
+                raise PermissionError(13, "pending delete")
+            return real(p, *a, **k)
+        with mock.patch.object(sl.os, "open", flaky):
+            m = lock._mutex(wait=2)
+        self.assertEqual(m, lock.path + ".break")
+        self.assertEqual(len(calls), 3)
+        os.remove(m)
+
+
 if __name__ == "__main__":
     unittest.main()
