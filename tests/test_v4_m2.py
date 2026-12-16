@@ -694,10 +694,9 @@ class SharedThings(Base):
         names = {d["name"]: d for d in s["resources"]}
         self.assertEqual(names["desktop"]["held_by"]["owner"], "browser-agent")
         self.assertEqual(names["clipboard"]["held_by"]["owner"], "other")
-        self.assertEqual(s["presence"]["state"], "unknown")             # the agent's input isn't the person's
-        self.assertIn("browser-agent holds the desktop", s["presence"]["why"])
-        self.cli("release", "--owner", "browser-agent")
-        self.assertNotIn("holds the desktop", json.loads(self.cli("status", "--json")[1])["presence"]["why"] or "")
+        self.assertEqual(s["presence"], {"state": "unknown"})            # the agent's input isn't the person's
+        with mock.patch.dict(os.environ, {k: v for k, v in self.env.items() if k.startswith("STUDIO_LOCK")}):
+            self.assertIn("browser-agent holds the desktop", sl.presence(sl.load_board())["why"])
 
     def test_ports(self):
         with socket.socket() as srv:

@@ -564,5 +564,13 @@ class NoTimelineOfThePerson(Base):
                                     "new jobs wait above 70%)"), "the computer is busy right now (processor at 80%)")
 
 
+class DashboardKey(Base):
+    """Security 5: the snapshot carries presence as a state only."""
+    def test_the_snapshot_has_no_idle_time_or_reason(self):
+        self.in_home()
+        s = sl.snapshot(sl.load_config(os.path.join(self.home, "config.json")))
+        self.assertEqual(set(s["presence"]), {"state"})
+
+
 if __name__ == "__main__":
     unittest.main()

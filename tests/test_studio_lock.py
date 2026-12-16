@@ -178,18 +178,27 @@ class StudioLock(unittest.TestCase):
 
     def test_dashboard_is_local_and_the_switch_needs_its_page(self):
         port = 18765 + os.getpid() % 1000
-        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], env=self.env,
+        key = "k" * 32                                  # the page's key, as in the printed address
+        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)],
+                             env=dict(self.env, STUDIO_LOCK_DASHBOARD_TOKEN=key),
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             base = "http://127.0.0.1:%d" % port
             for _ in range(50):
                 try:
-                    page = urllib.request.urlopen(base + "/", timeout=2).read().decode()
+                    page = urllib.request.urlopen(base + "/?t=" + key, timeout=2).read().decode()
                     break
                 except OSError:
                     time.sleep(0.1)
             self.assertIn("The bench", page)
-            self.assertIn("running", json.loads(urllib.request.urlopen(base + "/api/status", timeout=5).read()))
+            for route, headers in (("/", {}), ("/?t=wrong", {}), ("/api/status", {}),
+                                   ("/api/status", {"x-studio-token": "wrong"})):
+                with self.assertRaises(urllib.error.HTTPError):      # every route needs the key
+                    urllib.request.urlopen(urllib.request.Request(base + route, headers=headers), timeout=5)
+            got = urllib.request.urlopen(urllib.request.Request(base + "/api/status", headers={
+                "x-studio-token": key}), timeout=5).read()
+            self.assertIn("running", json.loads(got))
+            self.assertNotIn("idle_seconds", got.decode())
             token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
 
             def post(origin, tok):

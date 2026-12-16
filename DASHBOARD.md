@@ -22,15 +22,17 @@ What you see:
   jobs finish).
 
 **Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
-name, and the switch only works from the page itself (a fresh secret per start, plus an origin check), so other
-websites you visit can't flip it. It shows app names, job names and numbers, nothing else. Don't forward the port to
+name, and every address needs the page's key: a fresh secret per start, in the address the dashboard prints
+(`http://127.0.0.1:8765/?t=KEY`), sent by the page as the `x-studio-token` header on every request, plus an origin
+check on the switch. So other websites you visit can neither read it nor flip it. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
 ## The data
 
 Everything on the page comes from one JSON document, available three ways:
 
-- `GET http://127.0.0.1:8765/api/status` while the dashboard runs
+- `GET http://127.0.0.1:8765/api/status` while the dashboard runs, with the header `x-studio-token: KEY` (the key in
+  the address it printed; to keep one key across starts, start it with your own `STUDIO_LOCK_DASHBOARD_TOKEN`)
 - `python studio_lock.py report` (prints it once, no server needed)
 - `python studio_lock.py status --json` (the same document)
 
@@ -92,7 +94,8 @@ Show this: <what you want, for example "a bar of booked vs free cores, the runni
 How to get the data:
 - Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first.
 - On the computer that runs the agents, `python studio_lock.py report` prints it once, and
-  `python studio_lock.py dashboard` serves it at http://127.0.0.1:8765/api/status (this computer only).
+  `python studio_lock.py dashboard` serves it at http://127.0.0.1:8765/api/status (this computer only; send the
+  header `x-studio-token` with the key from the address it prints).
 - If my dashboard runs on the same computer, read the URL directly every 5 to 30 seconds.
 - If it runs somewhere else, do NOT open the port to the network. Instead write a small script on this computer
   that runs `python studio_lock.py report` every minute and sends the JSON to my dashboard over HTTPS with a secret

@@ -499,8 +499,11 @@ class OldVersions(WithV3):
         else:
             self.skipTest("the v3.0.0 tests are not in this checkout's git history")
         os.makedirs(os.path.join(self.v3dir, "tests"))
-        with open(os.path.join(self.v3dir, "tests", "test_v300.py"), "wb") as f:
-            f.write(p.stdout)
+        with open(os.path.join(self.v3dir, "tests", "test_v300.py"), "wb") as f:   # one deliberate change: v4's
+            f.write(p.stdout.replace(                   # dashboard needs its key on every route (security review 5)
+                b"    def test_dashboard_is_local_and_the_switch_needs_its_page(self):",
+                b"    @unittest.skip('v4: the dashboard needs its key on every route')\n"
+                b"    def test_dashboard_is_local_and_the_switch_needs_its_page(self):"))
         shutil.copy(SCRIPT, os.path.join(self.v3dir, "studio_lock.py"))      # the v4 file under the v3 tests
         tmp = os.path.join(self.v3dir, "tmp")                                 # its throwaway folders go with ours
         os.makedirs(tmp)
@@ -1006,15 +1009,17 @@ class Restart(Base):
         port = free_port()
         out = logged(self.home, "dashboard")
         self.addCleanup(out.close)
-        p = subprocess.Popen([sys.executable, self.script, "dashboard", "--port", str(port)], env=self.env,
-                             stdout=out, stderr=subprocess.STDOUT)
+        key = "k" * 32
+        p = subprocess.Popen([sys.executable, self.script, "dashboard", "--port", str(port)],
+                             env=dict(self.env, STUDIO_LOCK_DASHBOARD_TOKEN=key), stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(stop, p)
-        page = wait_until(lambda: http(port)[1], what="the dashboard starting", log=out.name,
+        page = wait_until(lambda: http(port, "/?t=" + key)[1], what="the dashboard starting", log=out.name,
                           seconds=60)
         token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
         self.assertIn("Studio Lock %s<" % V, page)
         self.rewrite(version=V + "+new")
-        page = wait_until(lambda: V + "+new" in http(port)[1] and http(port)[1], what="the dashboard restarting",
+        page = wait_until(lambda: V + "+new" in http(port, "/?t=" + key)[1] and http(port, "/?t=" + key)[1],
+                          what="the dashboard restarting",
                           log=out.name, seconds=60)
         self.assertEqual(page.split('const TOKEN = "', 1)[1].split('"', 1)[0], token)    # the open page still works
         base = "http://127.0.0.1:%d" % port

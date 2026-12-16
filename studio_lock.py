@@ -3668,7 +3668,7 @@ def snapshot(cfg, offers=False):
         "booked": {"cores": cpu, "memory_gb": round(mem, 1), "gpu": gpu},
         "live": {"cpu_percent": lv["cpu"], "free_memory_gb": lv["avail_gb"], "gpu_percent": lv["gpu"],
                  "memory_pressure": mem_state()["pressure"]},
-        "mode": mode_now(), "presence": presence(b),
+        "mode": mode_now(), "presence": {"state": presence(b)["state"]},   # the state only: never idle time
         "running": [job(h) for h in b["holds"]],
         "waiting": [waiting_job(i, q, sc, parts) for i, (q, sc, parts) in enumerate(order)],
         "resources": devices, "week": week(),
@@ -3793,8 +3793,10 @@ def history(days):
 # ---------------------------------------------------------------- the dashboard: a live page on this computer only
 
 def dashboard(cfg_path, port, open_browser):
+    import hmac
     import http.server
     import socketserver
+    import urllib.parse
     token = os.environ.pop("STUDIO_LOCK_DASHBOARD_TOKEN", "") or secrets.token_urlsafe(24)  # kept across a restart
     page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__)
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
@@ -3824,9 +3826,16 @@ def dashboard(cfg_path, port, open_browser):
         def do_GET(self):
             if not self.host_ok():  # refuses other names that point here (DNS rebinding)
                 return self.send(403, '{"error":"wrong host"}')
-            route = self.path.split("?", 1)[0]
-            if route in ("/", "/index.html"):
+            route, _, query = self.path.partition("?")
+            if route in ("/", "/index.html"):           # the key is in the address Studio Lock printed
+                got = urllib.parse.parse_qs(query).get("t", [""])[0]
+                if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
+                    return self.send(403, "Open the address `studio_lock dashboard` printed: it includes the page's "
+                                          "key.", "text/plain; charset=utf-8")
                 return self.send(200, page, "text/html; charset=utf-8")
+            if not hmac.compare_digest(str(self.headers.get("x-studio-token") or "").encode("utf-8"),
+                                       token.encode("utf-8")):
+                return self.send(403, '{"error":"send the x-studio-token header (the key in the printed address)"}')
             if route == "/api/status":
                 try:
                     return self.send(200, json.dumps(snapshot(load_config(cfg_path))))
@@ -3864,8 +3873,8 @@ def dashboard(cfg_path, port, open_browser):
         threading.Thread(target=s.serve_forever, daemon=True).start()
         return s
     server = serve()
-    url = "http://127.0.0.1:%d/" % port
-    print("Studio Lock dashboard: %s  (only this computer can open it; Ctrl+C stops it)" % url)
+    url = "http://127.0.0.1:%d/?t=%s" % (port, token)
+    print("Studio Lock dashboard: %s  (only this computer can open it, and only with this key; Ctrl+C stops it)" % url)
     sys.stdout.flush()
     if open_browser:
         import webbrowser
@@ -9253,7 +9262,7 @@ footer a { color: inherit; }
   </div>
 </div>
 
-<footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>Raw data: <a href="/api/status">/api/status</a></span><span>Plug it into any dashboard: see DASHBOARD.md</span></footer>
+<footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>Raw data: /api/status (send the x-studio-token header)</span><span>Plug it into any dashboard: see DASHBOARD.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -9361,7 +9370,7 @@ function render(s) {
 
 async function tick() {
   try {
-    const r = await fetch("/api/status", { cache: "no-store" });
+    const r = await fetch("/api/status", { cache: "no-store", headers: { "x-studio-token": TOKEN } });
     if (!r.ok) throw new Error(r.status);
     render(await r.json());
     lastOk = Date.now();
