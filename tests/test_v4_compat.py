@@ -348,6 +348,7 @@ class OwnerGate(Base):
             def broken(*a, **k):
                 raise ValueError("boom")
             studio_lock.best_order = broken
+            studio_lock._PLAN.clear()                   # (the same board would reuse the plan just made)
             self.assertIsNone(studio_lock.planner_refusal(*args))
 
             def slow(*a, **k):

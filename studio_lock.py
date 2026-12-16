@@ -2057,11 +2057,23 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
                         resources=h.get("resources") or [], type=h.get("type"),
                         finish=max(0.5, float(h.get("expected_minutes") or 0) - (minutes_since(h.get("started")) or 0)))
                    for h in b["holds"]]
-        order, sched, _ = best_order(waiting, running, m)
-        took = time.perf_counter() - t0
-        if took > PLANNER_BUDGET_SECONDS:
-            log_event("planner_fallback", owner=me[0], job=me[1], why="the plan took %.0f ms" % (took * 1000))
-            return None
+        key = json.dumps([sorted([[w["id"], w["owner"], w["job"], w["type"], w["cpu"], w["mem_gb"], w["gpu"],
+                                   w["resources"], w["blocked"], round(w["dur"], 3), round(w["weight"], 6),
+                                   int(w["waited"])] for w in waiting], key=str),
+                          sorted([[r["cpu"], r["mem_gb"], r["gpu"], r["resources"], r["type"], int(r["finish"])]
+                                  for r in running], key=str),
+                          [m.get(x) for x in ("budget_cores", "budget_memory_gb", "encoders", "beside")], board_path()],
+                         default=str)
+        if _PLAN.get("key") == key and 0 <= time.time() - _PLAN["t"] < PLAN_REUSE_SECONDS:
+            ids = {w["id"]: w for w in waiting}
+            order, sched = [ids[i] for i in _PLAN["order"]], _PLAN["sched"]
+        else:
+            order, sched, _ = best_order(waiting, running, m)
+            took = time.perf_counter() - t0
+            if took > PLANNER_BUDGET_SECONDS:
+                planner_fallback(me, "the plan took %.0f ms" % (took * 1000))
+                return None
+            _PLAN.update(key=key, t=time.time(), order=[w["id"] for w in order], sched=sched)
         if sched.get("me", (0.0, 0.0))[0] < 0.5:
             return None
         first = next((w for w in order if w["id"] != "me" and sched[w["id"]][0] < 0.5), None)
@@ -2072,8 +2084,22 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
         return "letting %s (%r) start first%s; yours starts in about %s (Studio Lock 4 planner)" % (
             first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
     except Exception as e:
-        log_event("planner_fallback", owner=me[0], job=me[1], why="%s: %s" % (type(e).__name__, e))
+        planner_fallback(me, "%s: %s" % (type(e).__name__, e))
         return None
+
+
+PLAN_REUSE_SECONDS = 10         # the same waiting and running jobs (to the minute) reuse this process's plan this long
+_PLAN = {}
+_FALLBACK = {}
+
+
+def planner_fallback(me, why):
+    """Write down that the planner stepped aside (the v3 rules decided), at most once a minute per reason."""
+    k = (history_path(), re.sub(r"\d+", "#", why))
+    if 0 <= time.time() - _FALLBACK.get(k, -1e9) < 60:
+        return
+    _FALLBACK[k] = time.time()
+    log_event("planner_fallback", owner=me[0], job=me[1], why=why)
 
 
 def ends_at(h):

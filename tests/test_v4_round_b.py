@@ -506,5 +506,59 @@ class StatusCost(Base):
             self.assertEqual(sl.gpu_percent(), 50.5)
 
 
+class PlanCache(Base):
+    """B6: a plan is reused for 10 seconds only while the same jobs wait and run; fallbacks are written down at most
+    once a minute."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        sl._PLAN.clear()
+        self.addCleanup(sl._PLAN.clear)
+        self.m = {"cores": 16, "memory_gb": 64.0, "keep_cores": 4, "keep_memory_gb": 16.0, "budget_cores": 12,
+                  "budget_memory_gb": 48.0}
+
+    def q(self, owner, job):
+        return {"owner": owner, "job": job, "type": "test", "resources": [], "cpu": 2, "mem_gb": 40, "gpu": False,
+                "expected_minutes": 2, "since": ago(5), "seen": sl.iso(), "waiting_on_purpose": True}
+
+    def plan(self, b, real):
+        return sl.planner_refusal(b, ("me", "long export"), "other", {"cpu": 6, "mem_gb": 40, "gpu": False}, [], 60,
+                                  False, sl.Knowledge(), self.m)
+
+    def test_the_plan_follows_the_board(self):
+        real, calls = sl.best_order, []
+
+        def counting(*a, **k):
+            calls.append(1)
+            return real(*a, **k)
+        b = {"holds": [], "queue": [self.q("x", "quick check")], "down": {}}
+        with mock.patch.object(sl, "best_order", counting):
+            first = self.plan(b, real)
+            self.assertIn("letting x", first)
+            self.assertEqual(self.plan(b, real), first)
+            self.assertEqual(len(calls), 1)                             # the same board: reused
+            b["queue"].append(self.q("y", "another"))                   # another job waits: planned again
+            self.plan(b, real)
+            self.assertEqual(len(calls), 2)
+            b["holds"].append(dict(self.hold(4), started=sl.iso()))     # another job runs: planned again
+            self.plan(b, real)
+            self.assertEqual(len(calls), 3)
+            b["queue"].pop()                                            # one left the line: planned again
+            self.plan(b, real)
+            self.assertEqual(len(calls), 4)
+            sl._PLAN["t"] -= 11                                         # older than 10 seconds: planned again
+            self.plan(b, real)
+            self.assertEqual(len(calls), 5)
+
+    def test_fallbacks_are_written_down_once_a_minute(self):
+        sl._FALLBACK.clear()
+        self.addCleanup(sl._FALLBACK.clear)
+        for _ in range(3):
+            sl.planner_fallback(("me", "j"), "the plan took 250 ms")
+        sl.planner_fallback(("me", "j"), "ValueError: boom")
+        self.assertEqual([r["why"] for r in history(self.home) if r["kind"] == "planner_fallback"],
+                         ["the plan took 250 ms", "ValueError: boom"])
+
+
 if __name__ == "__main__":
     unittest.main()
