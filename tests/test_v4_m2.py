@@ -299,7 +299,7 @@ class OwnerSwitch(Base):
         self.assertEqual(code, 75)
         self.assertIn("paused", out)                                    # the stricter of the two counts
         self.assertEqual(self.claim("a", "x", "--mem", "1")[0], 75)      # without the variable: mode.json says using
-        self.assertEqual(self.cli("mode", "normal", env=env)[0], 0)
+        self.assertEqual(self.cli("mode", "normal", env=env)[0], 0)  # an ungated caller: the v3 rules
         self.assertEqual(self.claim("a", "x", "--mem", "1", env=env)[0], 0)
 
 

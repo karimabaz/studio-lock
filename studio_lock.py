@@ -1202,6 +1202,16 @@ def mode_now():
     return max((_read_mode(p) for p in mode_files()), key=lambda o: MODE_RANK.get(o.get("mode"), 0))
 
 
+def mode_loosens(mode, hours=None):
+    """Would this lift some of what holds agents back now: a lower mode, or the same one ending sooner?"""
+    cur = mode_now()
+    have, want = MODE_RANK.get(cur.get("mode"), 0), MODE_RANK.get(mode, 0)
+    if want != have or want == 0:
+        return want < have
+    ends, until = parse_time(cur.get("until")), (now() + datetime.timedelta(hours=hours)) if hours else None
+    return until is not None and (ends is None or until < ends)
+
+
 def set_mode(mode, hours=None, by="command line", failed=None):
     """Write the switch to every mode file. A file that can't be written (the kit's, on a drive that's gone) never
     stops the others: it is added to `failed` (path, why) and the history, and the caller says so."""
@@ -6410,12 +6420,15 @@ def setting(name, pr=None):
 
 
 def observing(cfg=None, pr=None):
-    """Observe-only: every automatic action is written down as "would do" and not done. The person's setting, or
-    "observe": true in the config (the safe direction, so a config file may switch it on), or an end time still ahead
-    (`observe until`, or "observe_until" in the config): then it goes live by itself."""
+    """Observe-only: every automatic action is written down as "would do" and not done. The person's signed setting
+    (on, off, or until a time) when they set one; otherwise "observe": true in the config, or an end time still ahead
+    ("observe_until" in the config): then it goes live by itself."""
     pr = pr or load_priorities()
-    if setting("observe", pr) == "on":
+    signed = (pr["data"].get("settings") or {}).get("observe")
+    if signed == "on":
         return True
+    if signed in ("off", "until"):                      # the person's signed choice wins over the config file
+        return signed == "until" and observe_until(cfg, pr) is not None
     try:
         cfg = cfg if cfg is not None else load_config(config_path())
     except SystemExit:
@@ -8908,6 +8921,12 @@ def main(argv=None):
             if lockdown() and a.mode != "paused":
                 print("studio_lock: not changed: the glass is broken; `studio_lock restore` ends the lockdown.")
                 return 1
+            if mode_loosens(a.mode, a.hours) and v4_owner(infer_owner()):
+                ok, why = person_confirms("mode becomes %s%s (agents may start more)" % (
+                    a.mode, " for %g hours" % a.hours if a.hours and a.mode != "normal" else ""))
+                if not ok:                              # tightening needs no check: anyone may ask for less
+                    print("studio_lock: not changed: %s. Only the person at this computer loosens the mode." % why)
+                    return 1
             o = set_mode(a.mode, a.hours)
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
             return 0

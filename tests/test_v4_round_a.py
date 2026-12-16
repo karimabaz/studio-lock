@@ -366,5 +366,33 @@ class FakeReadings(Base):
         self.assertNotIn("MEMORY CRITICAL", out)
 
 
+class PersonOnly(Base):
+    """Security 6 and 7: an agent can't loosen the mode or switch observe-only back on over the person's off."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_an_agent_can_tighten_the_mode_but_never_loosen_it(self):
+        self.assertEqual(self.cli("mode", "using")[0], 0)              # tightening stays free
+        self.assertEqual(self.cli("mode", "paused", "--hours", "3")[0], 0)
+        code, out = self.cli("mode", "normal")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Only the person at this computer loosens the mode", out)
+        self.assertEqual(self.cli("mode", "using")[0], 1)
+        self.assertEqual(self.cli("mode", "paused", "--hours", "1")[0], 1)   # ending it sooner loosens it too
+        self.assertEqual(sl.mode_now()["mode"], "paused")
+        self.assertEqual(self.cli("mode", "paused")[0], 0)              # for good: tighter still
+        code, out = self.cli("mode", "normal", env={"STUDIO_LOCK_V4_OWNERS": ""})
+        self.assertEqual(code, 0, out)                                  # an ungated caller keeps the v3 rules
+
+    def test_the_persons_signed_observe_off_wins_over_the_config(self):
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"settings": {"observe": "off"}})
+        self.assertFalse(sl.observing({"observe": True}))
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({})
+        self.assertTrue(sl.observing({"observe": True}))               # never set by the person: the config counts
+
+
 if __name__ == "__main__":
     unittest.main()
