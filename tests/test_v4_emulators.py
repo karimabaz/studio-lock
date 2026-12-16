@@ -85,7 +85,8 @@ class NeverPaused(Base):
              505: [500, 500, 0.2, "dart test_runner", 1.0]}
         h = {"job_pid": 500, "job_token": token}
         with mock.patch.object(sl, "marked", side_effect=lambda pids, tok, unread=None: set(pids)), \
-                mock.patch.object(sl, "pid_start", return_value=None):
+                mock.patch.object(sl, "pid_start", return_value=None), \
+                mock.patch.object(sl, "IS_WIN", False):     # the tree rule (Windows reads its job object first)
             got = sl.job_pids(h, t)
         self.assertEqual(sorted(got), [500, 505])
 

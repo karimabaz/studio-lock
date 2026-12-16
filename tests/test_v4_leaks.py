@@ -165,6 +165,7 @@ PARENT_OF = ("import os, subprocess, sys; pp = os.getppid(); print(pp); "
 
 
 @unittest.skipIf(os.name == "nt", "Windows can't start a process again in place")
+@unittest.skipIf(sys.version_info < (3, 10), "before Python 3.10 the interpreter's flags can't be kept, so no lean start")
 class LeanStart(Base):
     """A long-lived command started as a script starts again from the compiled copy, in the same process."""
     def job(self, script):
