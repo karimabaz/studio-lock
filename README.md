@@ -135,10 +135,10 @@ python studio_lock.py selftest                     check every piece on this com
 
 Exit codes: `0` done, `75` busy (try later), anything else is the job's own exit code.
 
-Starting faster: Python compiles the whole file each time it runs `python studio_lock.py`. From the folder that holds
-`studio_lock.py`, `python -m studio_lock status` (and any other command) does the same thing but reuses the compiled
-copy Python keeps in `__pycache__`, so each call starts about a tenth of a second sooner and uses less memory. From
-anywhere else, set `PYTHONPATH` to that folder first. Studio Lock already starts its own helper processes this way.
+Starting faster: Python compiles the whole file each time it runs `python studio_lock.py`. Studio Lock starts its own
+helper processes, and on Mac and Linux any command that stays running (a run, a wait, the service, the dashboard), from
+a compiled copy it keeps in its own folder (`~/.studio-lock/pycache`), never beside the file, so each starts sooner and
+uses about 30 MB less. Nothing to set up.
 
 ## The config
 

@@ -166,18 +166,37 @@ class LeanStart(Base):
         self.assertEqual(lean, "None")                  # the job never sees Studio Lock's own hand-off
         print("\nlean run: %s KB resident while its job ran" % rss)
 
-    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write anywhere")
-    def test_a_folder_it_cant_write_runs_as_before(self):
-        d = tempfile.mkdtemp(prefix="studio-lock-ro-")
+    def copy(self):
+        d = tempfile.mkdtemp(prefix="studio-lock-folder-")
         self.addCleanup(shutil.rmtree, d, True)
         script = os.path.join(d, "studio_lock.py")
         shutil.copy(SCRIPT, script)
+        return d, script
+
+    def test_nothing_is_left_beside_the_file(self):
+        d, script = self.copy()
+        p, (pp, args, rss, lean) = self.job(script)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(args.split()[1], "-c")
+        self.assertEqual(sorted(os.listdir(d)), ["studio_lock.py"])         # no __pycache__ in someone's folder
+        kept = [f for _, _, fs in os.walk(os.path.join(self.home, "pycache")) for f in fs]
+        self.assertTrue(any(f.startswith("studio_lock.") and f.endswith(".pyc") for f in kept), kept)
+
+    def test_the_first_start_after_an_update_is_lean_too(self):
+        d, script = self.copy()                         # a fresh home: no compiled copy yet, as after an update
+        p, (pp, args, rss, lean) = self.job(script)
+        self.assertEqual(args.split()[1], "-c")
+        if rss.strip().isdigit():
+            self.assertLess(int(rss), 40000)            # compiled before the restart, not by the new process
+
+    def test_a_folder_it_cant_write_still_starts_lean(self):
+        d, script = self.copy()
         os.chmod(d, stat.S_IRUSR | stat.S_IXUSR)
         self.addCleanup(os.chmod, d, stat.S_IRWXU)
         p, (pp, args, rss, lean) = self.job(script)
         self.assertEqual(p.returncode, 0)
         self.assertEqual(int(pp), p.pid)
-        self.assertEqual(args.split()[1], script)       # as started: nothing to gain without a compiled copy
+        self.assertEqual(args.split()[1], "-c")         # the compiled copy lives in Studio Lock's own home
 
 
 def listening(pids):

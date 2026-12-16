@@ -4439,12 +4439,16 @@ def safe_output():
 SCRIPT_FILE = os.path.abspath(__file__)
 # Studio Lock starts itself again (a ticket's runner, the memory guard's helper, a restart on a changed file, the
 # service, the Windows side from WSL) through this one line rather than by path: Python then reuses this file's
-# cached bytecode (__pycache__) instead of compiling all of it again, about 110 ms and 30 MB less per process. The
+# compiled copy instead of compiling all of it again, about 110 ms and 30 MB less per process. The compiled copy is
+# kept in Studio Lock's own home (pycache), never beside the file: the file often sits in someone's project folder,
+# and Studio Lock leaves nothing in it. The
 # current folder is dropped from sys.path before anything is imported and the file's own folder goes first, so the
 # module name can only be this file; if it resolves to anything else (or the file isn't named like a module), the
 # file runs by path as before. The interpreter's own flags (-X utf8) are kept for a later restart.
 SELF_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.')]; "
              "import os, runpy, importlib.util; p = os.path.abspath(sys.argv[1]); d, f = os.path.split(p); "
+             "sys.pycache_prefix = getattr(sys, 'pycache_prefix', None) or os.path.join(os.path.abspath("
+             "os.path.expanduser(os.environ.get('STUDIO_LOCK_HOME') or '~/.studio-lock')), 'pycache'); "
              "m = f[:-3] if f.endswith('.py') and f[:-3].isidentifier() else None; sys.path.insert(0, d); "
              "s = importlib.util.find_spec(m) if m else None; same = bool(s and s.origin and "
              "os.path.normcase(os.path.realpath(s.origin)) == os.path.normcase(os.path.realpath(p))); "
@@ -4452,6 +4456,25 @@ SELF_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.
              "sys.orig_argv = (o[:o.index('-c')] if '-c' in o else [sys.executable]) + sys.argv; "
              "runpy.run_module(m, run_name='__main__', alter_sys=True) if same else "
              "runpy.run_path(p, run_name='__main__')")
+
+
+def compile_for_boot():
+    """Write the compiled copy the boot line loads (in Studio Lock's home), when it is missing or older than the file.
+    Called just before this process is replaced (or starts the new code): compiling takes about 38 MB for a moment,
+    and a process that compiles keeps about 30 MB of that for good, so the compiling is done here, where it no longer
+    matters, and the new process starts from the copy. Without this, the first process after every update (often the
+    service, which lives for days) would compile and stay large."""
+    try:
+        import importlib.util
+        import py_compile
+        if getattr(sys, "pycache_prefix", None) is None:
+            sys.pycache_prefix = path("pycache")        # the same place the boot line uses
+        cfile = importlib.util.cache_from_source(SCRIPT_FILE)
+        if os.path.exists(cfile) and os.path.getmtime(cfile) >= os.path.getmtime(SCRIPT_FILE):
+            return
+        py_compile.compile(SCRIPT_FILE, cfile=cfile, doraise=True)
+    except Exception:                                   # the boot line compiles it then, as before
+        pass
 
 
 def self_command(argv, py=None, script=None):
@@ -4751,7 +4774,8 @@ def lean_start(argv):
     """Mac and Linux: a command that can stay running (watching its job, waiting a turn, the service, the dashboard,
     the MCP mode) started as a plain script starts again at once from Python's compiled copy of this file, in the
     same process (same pid, terminal, input and output). Compiling this file from its text leaves about 30 MB behind
-    that Python never gives back; started from the compiled copy, a process needs about 18 MB. Returns if not."""
+    that Python never gives back; started from the compiled copy (kept in Studio Lock's home), a process needs about
+    18 MB. Returns if not."""
     again = os.environ.pop("STUDIO_LOCK_LEAN", None)    # never passed on to a job or another Studio Lock
     if IS_WIN or again or globals().get("__spec__") is not None or subcommand(argv)[0] not in LEAN_COMMANDS:
         return
@@ -4759,19 +4783,16 @@ def lean_start(argv):
     if not (name.endswith(".py") and name[:-3].isidentifier()):
         return
     try:
-        import importlib.util
-        cache = importlib.util.cache_from_source(SCRIPT_FILE)
-        if not os.path.exists(cache) and (sys.dont_write_bytecode or not os.access(
-                os.path.dirname(cache) if os.path.isdir(os.path.dirname(cache)) else os.path.dirname(SCRIPT_FILE),
-                os.W_OK)):
-            return                                      # no compiled copy can be kept here: nothing to gain
+        if sys.dont_write_bytecode and not os.path.isdir(path("pycache")):
+            return                                      # no compiled copy is kept: nothing to gain
         o = list(getattr(sys, "orig_argv", None) or [])
         flags = o[1:len(o) - len(sys.argv)] if o else []
+        compile_for_boot()
         os.environ["STUDIO_LOCK_LEAN"] = "1"
         sys.stdout.flush()
         sys.stderr.flush()
         os.execv(sys.executable, self_command(argv, [sys.executable] + [f for f in flags if f != "-c"]))
-    except (OSError, ValueError, ImportError, NotImplementedError):
+    except (OSError, ValueError, NotImplementedError):
         os.environ.pop("STUDIO_LOCK_LEAN", None)        # carry on as is
 
 
@@ -4835,6 +4856,7 @@ def restart(drop=(), **env):
     flags = getattr(sys, "orig_argv", [])[1:len(getattr(sys, "orig_argv", [])) - len(sys.argv)]   # e.g. -X utf8
     cmd = self_command(argv, [sys.executable] + [f for f in flags if f != "-c"])
     try:
+        compile_for_boot()                              # the new code starts from its compiled copy
         sys.stdout.flush()
         sys.stderr.flush()
         if not IS_WIN:

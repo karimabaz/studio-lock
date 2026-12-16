@@ -356,7 +356,7 @@ class SelfLaunch(Base):
         return p
 
     def run_boot(self, cmd):
-        env = dict(os.environ)
+        env = dict(os.environ, STUDIO_LOCK_HOME=self.home)
         env.pop("PYTHONDONTWRITEBYTECODE", None)
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=self.cwd, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -370,8 +370,9 @@ class SelfLaunch(Base):
         got = self.run_boot(sl.self_command(["a", "--", "b"], script=p))
         self.assertEqual(os.path.realpath(got["file"]), os.path.realpath(p))
         self.assertEqual(got["argv"][1:], ["a", "--", "b"])
-        cache = os.path.join(os.path.dirname(p), "__pycache__")
-        self.assertTrue(any(x.startswith("probe_mod.") for x in os.listdir(cache)))   # bytecode kept for next time
+        kept = [x for _, _, fs in os.walk(os.path.join(self.home, "pycache")) for x in fs]
+        self.assertTrue(any(x.startswith("probe_mod.") for x in kept), kept)   # bytecode kept for next time, in
+        self.assertFalse(os.path.isdir(os.path.join(os.path.dirname(p), "__pycache__")))   # the home, never beside
         self.assertEqual(self.run_boot(sl.self_command(["c"], script=p))["argv"][1:], ["c"])
 
     def test_a_file_not_named_like_a_module_runs_by_path(self):
