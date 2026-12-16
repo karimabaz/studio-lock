@@ -49,6 +49,7 @@ MAX_WAIT_MINUTES = 60         # --wait never waits longer than this in one call
 MAX_HOLD_MINUTES = 240        # a job books at most this long; split longer jobs
 WAIT_STEP_SECONDS = 60
 BUSY_CPU = 85                 # percent: no new job above this (light jobs aside)
+PRESENT_BUSY_CPU = 70         # the same while the person is at the computer (Studio Lock 4)
 LIGHT = (2, 4)                # a light job: at most 2 cores and 4 GB, no graphics
 FAIR_AFTER_MINUTES = 30       # a job that has waited this long keeps its place
 QUEUE_FORGET_MINUTES = 75     # a waiting job that hasn't asked again for this long has left the queue
@@ -677,7 +678,9 @@ def live_v4(with_gpu=False, with_cpu=True):
             "commit_free_gb": a["commit_free_gb"]}
 
 
-def machine(cfg, v4=False):
+def machine(cfg, v4=False, present=False):
+    """The computer's size and the shares. `present` (the person is at the computer): their share grows, so fewer
+    new jobs start; running jobs are never touched."""
     m = cfg.get("machine") or {}
     cores = int(os.environ.get("STUDIO_LOCK_CORES") or m.get("cores") or os.cpu_count() or 2)
     mem = float(os.environ.get("STUDIO_LOCK_MEMORY_GB") or m.get("memory_gb") or _mem()[0] or 8)
@@ -685,8 +688,11 @@ def machine(cfg, v4=False):
     keep_m = float(m.get("keep_memory_gb", max(4.0, round(mem * 0.25))))
     if v4:              # the person's share never drops below 4 GB (half the memory on machines under 8 GB)
         keep_m = max(keep_m, min(4.0, mem / 2))
+    if v4 and present:
+        keep_c, keep_m = max(keep_c, cores // 2), max(keep_m, min(mem / 2, keep_m * 1.5))
     return {"cores": cores, "memory_gb": round(mem, 1), "keep_cores": keep_c, "keep_memory_gb": keep_m,
-            "budget_cores": max(1, cores - keep_c), "budget_memory_gb": max(1.0, round(mem - keep_m, 1))}
+            "budget_cores": max(1, cores - keep_c), "budget_memory_gb": max(1.0, round(mem - keep_m, 1)),
+            "busy_cpu": PRESENT_BUSY_CPU if v4 and present else BUSY_CPU, "present": bool(v4 and present)}
 
 
 # ---------------------------------------------------------------- processes
@@ -1429,9 +1435,10 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
         return why
     gpu, mem = booked(b)[2], sum(counted_mem(h, beside) for h in b["holds"])
     if mem + c["mem_gb"] > m["budget_memory_gb"] + 1e-9:
-        return ("not enough room in the shared memory: this job needs %.1f GB (%s); %.1f GB of %.0f GB is free" %
+        return ("not enough room in the shared memory: this job needs %.1f GB (%s); %.1f GB of %.0f GB is free%s" %
                 (c["mem_gb"], c.get("basis") or c["source"], max(0.0, m["budget_memory_gb"] - mem),
-                 m["budget_memory_gb"]))
+                 m["budget_memory_gb"], " (you are at the computer, so more is kept for you)" if m.get("present")
+                 else ""))
     if c["gpu"] and gpu:
         g = next(h for h in b["holds"] if h.get("gpu"))
         return "the graphics card is taken by %s for %r until about %s" % (g["owner"], g["job"], ends_at(g))
@@ -1447,8 +1454,10 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
         if lv["avail_gb"] - c["mem_gb"] < floor:
             return ("too little free memory right now: %.1f GB free, this job needs %.1f GB and %.1f GB stays free "
                     "for you" % (lv["avail_gb"], c["mem_gb"], floor))
-    if not is_light(c) and lv.get("cpu") is not None and lv["cpu"] > BUSY_CPU:
-        return "the computer is busy right now (processor at %.0f%%)" % lv["cpu"]
+    if not is_light(c) and lv.get("cpu") is not None and lv["cpu"] > m.get("busy_cpu", BUSY_CPU):
+        return "the computer is busy right now (processor at %.0f%%%s)" % (
+            lv["cpu"], "; you are at the computer, so new jobs wait above %d%%" % m["busy_cpu"] if m.get("present")
+            else "")
     elders = elders_before(b, me)
     if elders and not is_light(c):
         e = elders[0]
@@ -1564,7 +1573,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     k = planner_knowledge() if v4 else None
     pr = load_priorities() if v4 else None
     hours = week_hours() if v4 and b["queue"] else {}
-    pres = presence(b) if night or any(q.get("lane") == "overnight" for q in b["queue"]) else None
+    pres = presence(b) if v4 or night or any(q.get("lane") == "overnight" for q in b["queue"]) else None
     with BoardLock():
         b = load_board()
         tidy(b, activity=True)
@@ -1580,8 +1589,9 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             entry.update(since=iso(), queued=first)
         else:
             entry["since"] = first
-        if v4:
-            m = machine(cfg, v4=True)
+        if v4:                                          # the person at the computer: a bigger share is kept for them
+            m = machine(cfg, v4=True, present=(pres or {}).get("state") == "active" and mode["mode"] == "normal"
+                        and not observing(cfg, pr))
             m["beside"] = pr["data"].get("stuck_beside_minutes")
             why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
@@ -3887,35 +3897,155 @@ def port_listening(port):
     return False
 
 
+PRESENT_IDLE_SECONDS = 300
+PRESENCE_CACHE_SECONDS = 15
+
+
 def presence(b):
-    """Is the person at the computer? {"state": active|away|unknown, "idle_seconds", "why"}. While a job holds the
-    desktop, input may be the agent's own, so it reads unknown."""
+    """Is the person at the computer? {"state": active|away|unknown, "idle_seconds", "why"}. Signals, read only and
+    never stored beyond this present/away flag and its reason: keyboard and mouse idle time (Windows, macOS, Linux
+    desktops that report it to logind), a full-screen app, game or presentation (Windows), the camera or microphone
+    in use (Windows; Linux, best effort; not on macOS, where that needs special permission). While a job holds the
+    desktop, input may be the agent's own, so it reads unknown. `presence off` turns it off."""
     h = next((h for h in b["holds"] if "desktop" in (h.get("resources") or [])), None)
     if h:
         return {"state": "unknown", "idle_seconds": None,
                 "why": "%s holds the desktop, so mouse and keyboard input may be the agent's" % h.get("owner")}
-    idle = None
+    pr = load_priorities()
+    if setting("presence", pr) == "off":
+        return {"state": "unknown", "idle_seconds": None, "why": "presence is off (`studio_lock presence on`)"}
+    c = _read_json(path("presence.json"), {}) or {}
+    if c.get("host") == socket.gethostname() and 0 <= time.time() - float(c.get("t") or 0) < PRESENCE_CACHE_SECONDS:
+        return {"state": c.get("state"), "idle_seconds": None, "why": c.get("why")}
+    idle, here = None, []
+    for fn in (_idle_seconds, _screen_busy, _av_in_use):
+        try:
+            got = fn()
+        except Exception:                               # one unreadable signal never hides the others
+            continue
+        if fn is _idle_seconds:
+            idle = got
+            if got is not None and got < PRESENT_IDLE_SECONDS:
+                here.append("keyboard or mouse used in the last 5 minutes")
+        else:
+            here += got or []
+    state = "active" if here else "away" if idle is not None else "unknown"
+    why = "; ".join(here) or ("no keyboard or mouse for 5 minutes" if idle is not None else "this system doesn't say")
+    if c.get("state") and c.get("state") != state:
+        audit("presence", "the person is %s (%s)" % ({"active": "at the computer", "away": "away"}.get(
+            state, "not known to be at the computer"), why), done=not observing(pr=pr))
     try:
-        if IS_WIN:
-            import ctypes
+        write_json(path("presence.json"), {"t": time.time(), "host": socket.gethostname(), "state": state,
+                                           "why": why})
+    except OSError:
+        pass
+    return {"state": state, "idle_seconds": round(idle) if idle is not None else None, "why": why}
 
-            class LII(ctypes.Structure):
-                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-            li = LII()
-            li.cbSize = ctypes.sizeof(li)
-            if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
-                idle = ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
-        elif sys.platform == "darwin":
-            out = subprocess.run([shutil.which("ioreg") or "/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
-                                 capture_output=True, text=True,
-                                 timeout=5).stdout
-            m = re.search(r'"HIDIdleTime" = (\d+)', out)
-            idle = int(m.group(1)) / 1e9 if m else None
-    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-        idle = None
-    if idle is None:
-        return {"state": "unknown", "idle_seconds": None, "why": "this system doesn't say"}
-    return {"state": "active" if idle < 300 else "away", "idle_seconds": round(idle), "why": None}
+
+def _idle_seconds():
+    """Seconds since the last keyboard or mouse input, or None where the system doesn't say."""
+    if IS_WIN:
+        import ctypes
+
+        class LII(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+        li = LII()
+        li.cbSize = ctypes.sizeof(li)
+        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
+            return ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
+        return None
+    if sys.platform == "darwin":
+        out = subprocess.run([shutil.which("ioreg") or "/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
+                             capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r'"HIDIdleTime" = (\d+)', out)
+        return int(m.group(1)) / 1e9 if m else None
+    lc = shutil.which("loginctl")                       # Linux: desktops that keep logind's idle hint
+    if not lc:
+        return None
+    best = None
+    for line in subprocess.run([lc, "list-sessions", "--no-legend"], capture_output=True, text=True,
+                               timeout=5).stdout.splitlines():
+        f = line.split()
+        if len(f) < 2 or not f[1].isdigit() or int(f[1]) != os.getuid():
+            continue
+        p = dict(x.split("=", 1) for x in subprocess.run(
+            [lc, "show-session", f[0], "-p", "Type", "-p", "IdleHint", "-p", "IdleSinceHint"], capture_output=True,
+            text=True, timeout=5).stdout.splitlines() if "=" in x)
+        since = int(p.get("IdleSinceHint") or 0)
+        if p.get("Type") not in ("x11", "wayland", "mir") or since <= 0:
+            continue                                    # not a desktop, or one that never sets the hint
+        idle = max(0.0, time.time() - since / 1e6) if p.get("IdleHint") == "yes" else 0.0
+        best = idle if best is None else min(best, idle)
+    return best
+
+
+def _screen_busy():
+    """Windows: a full-screen app, game or presentation is on."""
+    if not IS_WIN:
+        return []
+    import ctypes
+    st = ctypes.c_int(0)
+    if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(st)) == 0 and st.value in (2, 3, 4):
+        return ["a full-screen app, game or presentation is on"]
+    return []
+
+
+def _av_in_use():
+    """The camera or microphone in use, where that can be read without special permission."""
+    out = []
+    if IS_WIN:
+        import winreg
+        base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
+        for cap, name in (("webcam", "camera"), ("microphone", "microphone")):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + "\\" + cap) as k:
+                    if _win_cap_in_use(winreg, k, True):
+                        out.append("the %s is in use" % name)
+            except OSError:
+                continue
+    elif sys.platform.startswith("linux"):
+        cam = False
+        for d in os.listdir("/proc"):
+            if cam or not d.isdigit():
+                continue
+            try:
+                cam = any(os.readlink("/proc/%s/fd/%s" % (d, fd)).startswith("/dev/video")
+                          for fd in os.listdir("/proc/%s/fd" % d))
+            except OSError:
+                continue
+        if cam:
+            out.append("the camera is in use")
+        import glob
+        for st in glob.glob("/proc/asound/card*/pcm*c/sub*/status"):
+            try:
+                with open(st) as f:
+                    if "RUNNING" in f.read():
+                        out.append("the microphone is in use")
+                        break
+            except OSError:
+                continue
+    return out
+
+
+def _win_cap_in_use(winreg, key, top):
+    """A ConsentStore key: some app has the device open (it started using it and hasn't stopped)."""
+    i = 0
+    while True:
+        try:
+            name = winreg.EnumKey(key, i)
+        except OSError:
+            return False
+        i += 1
+        try:
+            with winreg.OpenKey(key, name) as k:
+                if top and name == "NonPackaged":
+                    if _win_cap_in_use(winreg, k, False):
+                        return True
+                    continue
+                if winreg.QueryValueEx(k, "LastUsedTimeStart")[0] and not winreg.QueryValueEx(k, "LastUsedTimeStop")[0]:
+                    return True
+        except OSError:
+            continue
 
 
 # ================================================================ Studio Lock 4: why a job failed
@@ -6656,6 +6786,11 @@ def main(argv=None):
                    "release, status)")
     rn = sub.add_parser("_runner")
     rn.add_argument("id")
+    for name, what in (("presence", "notice when you are at the computer (on) and keep more for you; new starts only"),
+                       ("observe", "observe-only: write down what Studio Lock would do by itself, do none of it"),
+                       ("width", "size each job's worker count to its share (on), or leave every tool's own")):
+        x = sub.add_parser(name, help=what + " (confirmed at your terminal)")
+        x.add_argument("value", choices=["on", "off"])
     gd = sub.add_parser("guard", help="the memory guard: show, auto, ask, off; resume, stop or allow a paused job",
                         description="show: memory now and any paused job. auto (default): it holds new starts when "
                         "memory is short, unloads idle local models, and pauses (never stops) the fastest-growing job "
@@ -6741,6 +6876,8 @@ def main(argv=None):
         return service_command(a)
     if a.cmd == "guard":
         return guard_command(a)
+    if a.cmd in ("presence", "observe", "width"):
+        return setting_command(a.cmd, a.value)
     if a.cmd == "priority":
         w = list(a.words)
         a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)

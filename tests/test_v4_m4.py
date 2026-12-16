@@ -313,5 +313,71 @@ class Width(Base):
             sl.release_lease({"lease": b})
 
 
+class Presence(Base):
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def signals(self, idle=None, screen=(), av=()):
+        for name, value in (("_idle_seconds", idle), ("_screen_busy", list(screen)), ("_av_in_use", list(av))):
+            p = mock.patch.object(sl, name, lambda value=value: value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fresh(self):
+        p = os.path.join(self.home, "presence.json")
+        if os.path.exists(p):                                         # the last look is old: look again
+            with open(p) as f:
+                d = json.load(f)
+            sl.write_json(p, dict(d, t=0))
+        return sl.presence({"holds": []})
+
+    def test_signals(self):
+        self.signals(idle=12)
+        self.assertEqual(self.fresh()["state"], "active")
+        self.signals(idle=900)
+        self.assertEqual(self.fresh()["state"], "away")
+        self.signals(idle=900, av=["the camera is in use"])          # a video call with hands off the keyboard
+        p = self.fresh()
+        self.assertEqual(p["state"], "active")
+        self.assertIn("camera", p["why"])
+        self.signals(idle=None)
+        self.assertEqual(self.fresh()["state"], "unknown")
+        with open(os.path.join(self.home, "presence.json")) as f:
+            self.assertEqual(sorted(json.load(f)), ["host", "state", "t", "why"])   # nothing else is kept
+        with open(os.path.join(self.home, "audit.jsonl")) as f:
+            self.assertIn("the person is away", f.read())
+
+    def test_off(self):
+        self.signals(idle=1)
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"settings": {"presence": "off"}})
+        self.assertEqual(self.fresh()["state"], "unknown")
+
+    def test_while_you_are_here_fewer_jobs_start_and_none_is_touched(self):
+        cfg = sl.load_config(os.path.join(self.home, "config.json"))
+        away, here = sl.machine(cfg, v4=True), sl.machine(cfg, v4=True, present=True)
+        self.assertLess(here["budget_memory_gb"], away["budget_memory_gb"])
+        self.assertLess(here["busy_cpu"], away["busy_cpu"])
+        self.board()
+        p = mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=60,gpu=0"})
+        p.start()
+        self.addCleanup(p.stop)
+        c = {"cpu": 2, "mem_gb": 44, "gpu": False, "source": "given"}
+        self.signals(idle=5)
+        self.fresh()
+        ok, why = sl.try_book(cfg, "a", "big", 5, os.getpid(), "build", [], c, "claim")
+        self.assertFalse(ok)
+        self.assertIn("you are at the computer, so more is kept for you", why)
+        self.signals(idle=900)
+        self.fresh()
+        ok, why = sl.try_book(cfg, "a", "big", 5, os.getpid(), "build", [], c, "claim")
+        self.assertTrue(ok, why)
+        self.signals(idle=5)                                          # back at the computer: the job keeps running
+        self.fresh()
+        self.assertEqual(len(self.read_board()["holds"]), 1)
+        self.assertNotIn("paused", self.read_board()["holds"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

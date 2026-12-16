@@ -2,6 +2,7 @@
 Each test uses a throwaway folder. Tests that need Studio Lock 3.0.0 load it from git (origin/main) when git and the
 history are there, and skip otherwise."""
 import importlib.util
+from http.client import HTTPException
 import json
 import os
 import shutil
@@ -614,7 +615,7 @@ def wait_until(fn, seconds=30, what="it", log=None):
             v = fn()
             if v:
                 return v
-        except (OSError, ValueError, KeyError, IndexError) as e:
+        except (OSError, ValueError, KeyError, IndexError, HTTPException) as e:   # mid-restart
             last = e
         time.sleep(0.1)
     said = ""
