@@ -157,5 +157,47 @@ class GlassFailOpen(Base):
             self.assertEqual(sl.run_command(sl.load_config(sl.config_path()), a, ["x"]), 75)
 
 
+KIT_COMMANDS = [
+    ["pytest", "tests/test_integration_payment_gateway_v2.py"], ["pytest", "tests/test_checkout_flow_end_to_end.py"],
+    ["./gradlew", "connectedAndroidTest", "--tests", "com.b7collective.lumin.reader.ReaderInstrumentedTest"],
+    ["./gradlew", "connectedAndroidTest", "--tests", "com.b7collective.lumin.vocab.VocabInstrumentedTest"],
+    ["./gradlew", "assembleDebug", "--max-workers=12"], ["npm", "run", "test:e2e"], ["npx", "vite", "build"],
+    ["cargo", "test", "--package", "studio_lock_core_integration_tests"], ["godot", "--headless", "--export-release"],
+    ["python", "-m", "unittest", "tests.test_v4_round_b.Reasons.test_numbers_alone_are_no_change"],
+    ["deploy", "--token", "abc123secret"], ["git", "clone", "https://karim:hunter2@github.com/x/y"],
+    ["curl", "-H", "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789"], ["mysql", "-uroot", "-pS3cret", "db"],
+    ["tool", "--api-key=zzz9"], ["run", "f" * 40], ["x", "GITHUB_TOKEN=ghp_abcdefghijk1"],
+    ["aws", "s3", "cp", "--sse-c-key", "QkVkZXJ", "x"], ["blender", "-b", "scene_final_render_pass.blend"],
+    ["ffmpeg", "-i", "a.mp4", "b.webm"], ["ollama", "run", "llama3"],
+    ["node", "scripts/generate_release_notes_from_changelog.mjs"]]
+
+
+class Fingerprints(Base):
+    """Review 4: file and class names stay in fingerprints; secrets don't; the kit's rows still match."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_names_are_kept_and_secrets_are_not(self):
+        a, b = (sl.cmd_fingerprint(KIT_COMMANDS[i]) for i in (2, 3))
+        self.assertNotEqual(a, b)
+        self.assertIn("ReaderInstrumentedTest", a)
+        self.assertIn("test_checkout_flow_end_to_end.py", sl.cmd_fingerprint(KIT_COMMANDS[1]))
+        for i, secret in ((10, "abc"), (11, "hunter2"), (12, "abcdefghijklmnop"), (13, "S3cret"), (14, "zzz"),
+                          (15, "f" * 40), (16, "ghp_"), (17, "QkVk")):
+            self.assertNotIn(secret, sl.cmd_fingerprint(KIT_COMMANDS[i]), KIT_COMMANDS[i])
+        jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlc2lnbmF0dXJl"
+        self.assertNotIn("eyJ", sl.cmd_fingerprint(["x", jwt]))
+        self.assertEqual(sl.redact("run " + "a_" * 30), "run ***")       # outside fingerprints: the rule as before
+
+    def test_the_kits_unredacted_rows_match_all_22_commands(self):
+        self.assertEqual(len(KIT_COMMANDS), 22)
+        for cmd in KIT_COMMANDS:
+            with mock.patch.object(sl, "redact", lambda text, names=False: str(text)[:sl.REDACT_MAX]):
+                raw = sl.cmd_fingerprint(cmd)          # what the kit 3.0.3 writes: the same format, unredacted
+            mine = sl.cmd_fingerprint(cmd)
+            self.assertEqual(sl.learn_keys("a", "test", "j", raw)[0], sl.learn_keys("a", "test", "j", mine)[0], cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

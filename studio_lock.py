@@ -1581,7 +1581,7 @@ def _num(x):
 def learn_keys(owner, task_type, job, cmd_key):
     """Where Studio Lock 4 looks for what a job costs, most specific first: the command fingerprint, the job name,
     then the owner's jobs of that type."""
-    keys = ["c\n" + redact(cmd_key)] if cmd_key else []          # the kit's rows aren't redacted; ours are
+    keys = ["c\n" + redact(cmd_key, names=True)] if cmd_key else []   # the kit's rows aren't redacted; ours are
     return keys + ["j\n%s\n%s" % (owner, job_key(job)), "a\n%s\n%s" % (owner, task_type or "other")]
 
 
@@ -4619,7 +4619,7 @@ def cmd_fingerprint(cmd):
             if i == 0:
                 x = os.path.splitext(x)[0].lower()
             parts.append(re.sub(r"\d+", "#", x)[:60])
-        return redact(("%s: %s" % (os.path.basename(os.getcwd()).lower(), " ".join(parts)))[:240])
+        return redact(("%s: %s" % (os.path.basename(os.getcwd()).lower(), " ".join(parts)))[:240], names=True)
     except Exception:
         return None
 
@@ -5196,13 +5196,28 @@ REDACT_MAX = 2000
 JOB_MAX = 200
 
 
-def redact(text):
+NAME_BREAKS = re.compile(r"[._/]")
+
+
+def _long(m, names):
+    """The long-string rule. With `names` (fingerprints and learning keys), a file or class name such as
+    test_payment_gateway_v#.py or com.b7collective.ReaderTest is kept when each of its parts between ".", "_" and
+    "/" is shorter than the rule's 32 characters, so different test files don't all become ***."""
+    w = m.group(0)
+    if names and NAME_BREAKS.search(w) and all(len(x) < 32 for x in NAME_BREAKS.split(w)):
+        return w
+    return "***"
+
+
+def redact(text, names=False):
     """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
     URL, the value after a token, key or password flag, mysql's -pPASSWORD, well-known key prefixes, and any long
-    unbroken string. Long text is cut first, so this stays fast."""
+    unbroken string (with `names`, not a file or class name: see _long). Long text is cut first, so this stays
+    fast."""
     text = str(text or "")[:REDACT_MAX]
-    for rx in SECRET_RES:
+    for rx in SECRET_RES[:-1]:
         text = rx.sub(lambda m: (m.group(1) or "") + "***" + ("@" if m.group(0).endswith("@") else ""), text)
+    text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
     if MYSQL_RE.search(text):
         text = MYSQL_PASSWORD_RE.sub(r"\1***", text)
     return text
@@ -5215,7 +5230,7 @@ def zero_flags(a, command):
     if not a.task_type:                                 # v3 callers who name the job keep v3's default type
         a.task_type = infer_type(command) if v4_owner(a.owner) or not (a.job or a.minutes) else "other"
     if not a.job:                                       # the fingerprint itself stays exact (it matches the kit's)
-        a.job = redact(cmd_key or " ".join(command)[:80])
+        a.job = redact(cmd_key or " ".join(command)[:80], names=bool(cmd_key))
     if a.minutes is None:
         got = learned_v4(a.owner, a.task_type, a.job, cmd_key) if v4_owner(a.owner) else None
         if not got:
