@@ -538,5 +538,31 @@ class Secrets(Base):
         self.assertEqual(os.stat(made).st_mode & 0o777, 0o644)     # the job's own file: as the caller's umask says
 
 
+class NoTimelineOfThePerson(Base):
+    """Security 4 and review 6: presence never reaches a timestamped log as words."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_waits_for_presence_are_logged_as_a_neutral_code(self):
+        os.environ["STUDIO_LOCK_FAKE_LIVE"] = "cpu=10,avail=40,idle=5"         # the person is here
+        code, out = self.cli("claim", "--owner", "a", "--job", "night", "--minutes", "5", "--pid", str(os.getpid()),
+                             "--mem", "1", "--overnight", env={"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=40,idle=5"})
+        self.assertEqual(code, 75, out)
+        self.assertIn("you are at the computer", out)                         # the agent still sees the reason
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            text = f.read()
+        for w in sl.PRESENCE_WORDS:
+            self.assertNotIn(w, text)
+        self.assertIn('"why": "presence"', text)
+
+    def test_a_presence_note_inside_another_reason_is_dropped(self):
+        why = ("not enough room in the shared memory: this job needs 9.0 GB (given); 2.0 GB of 40 GB is free (you are "
+               "at the computer, so more is kept for you)")
+        self.assertEqual(sl.neutral(why), why.split(" (you are")[0])
+        self.assertEqual(sl.neutral("the computer is busy right now (processor at 80%; you are at the computer, so "
+                                    "new jobs wait above 70%)"), "the computer is busy right now (processor at 80%)")
+
+
 if __name__ == "__main__":
     unittest.main()
