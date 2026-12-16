@@ -1602,6 +1602,9 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     """One try. `extra` (milestone 3) carries a ticket's id, runner, lane, level and ready-by time onto its queue
     entry and its booking."""
     extra = {x: v for x, v in (extra or {}).items() if v is not None}
+    why = lockdown_refusal()
+    if why:                                             # final: nobody joins the line while the glass is broken
+        return False, why
     v4, night = v4_owner(owner), extra.get("lane") == "overnight"
     slow = not is_light(c) or c["gpu"] or night
     if v4:                                              # memory is always read: it is the hard limit
@@ -1728,6 +1731,9 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
                   **extra)
         LAST_BUSY["why"] = got
+        if lockdown():                                  # final: never waits or queues while the glass is broken
+            say("BUSY, %s. Don't run it again until they do." % got, state="stopped", why=got, exit_code=BUSY)
+            return None
         if time.time() >= deadline and (quiet_busy or os.environ.pop("STUDIO_LOCK_TICKET_NEXT", "")):
             if not quiet_busy:                          # WSL: a ticket is made on the WSL side next
                 say("BUSY, %s." % got, state="busy", why=got, exit_code=BUSY)
@@ -4441,6 +4447,11 @@ def run_command(cfg, a, command):
             return 127
     if not h:
         return BUSY
+    if lockdown():                                      # the glass broke just as it was booked: it never starts
+        release(a.owner, h["id"], outcome="stopped", quiet=True, extra={"why": "break_glass", "learn": False})
+        say("BUSY, %s. Nothing ran; don't run it again until they do." % lockdown_refusal(), state="stopped",
+            exit_code=BUSY)
+        return BUSY
     w, wtext = width_note(cfg, h, a.owner, a.job) if v4 else (None, "")
     say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; nothing to do until it ends.%s"
         % (asked_cpu(h), "" if asked_cpu(h) == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job,
@@ -4486,7 +4497,9 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
             hit = explain_failure(code, info.get("tail"), others, a.resources, cfg, may_mark=v4_owner(a.owner))
         except Exception as e:
             log_event("explain_skipped", why="%s: %s" % (type(e).__name__, e))
-    if lockdown() and code not in (0, None):
+    ld = lockdown()
+    if ld and code not in (0, None) and (parse_time(ld.get("since")) or now()) >= (parse_time(h.get("started"))
+                                                                               or now()):
         hit = {"why_code": "break_glass", "why": "the person at the computer broke the glass and stopped every job",
                "evidence": "break the glass", "next": "don't run it again until they run `studio_lock restore`",
                "down": None}
@@ -5040,7 +5053,15 @@ def read_ticket(tid):
         return None
 
 
+TICKET_FINAL = ("stopped", "canceled")
+
+
 def save_ticket(t):
+    """Save a ticket. A ticket stopped by the person or canceled stays so: a runner or the service holding an older
+    copy in memory never writes it back to waiting or running."""
+    cur = read_ticket(t["id"])
+    if cur and cur.get("state") in TICKET_FINAL and t.get("state") != cur["state"]:
+        t.update({k: cur.get(k) for k in ("state", "why", "ended")})
     write_json(ticket_file(t["id"]), t)
 
 
@@ -5244,9 +5265,8 @@ def run_ticket(tid, command):
     while True:
         if os.path.exists(ticket_file(tid, "cancel")):
             return _ticket_canceled(t)
-        if (read_ticket(tid) or {}).get("state") == "stopped":
-            say("stopped by the person (break the glass); nothing ran.", state="stopped")
-            return 0
+        if (read_ticket(tid) or {}).get("state") == "stopped" or lockdown():
+            return _ticket_stopped(t)
         if not plan and not first and bool(t.get("service")) != bool(service_alive()):   # the service decides
             t = read_ticket(tid) or t                                                       # turns while it runs
             t["service"] = bool(service_alive())
@@ -5271,6 +5291,8 @@ def run_ticket(tid, command):
         ok, got = ticket_book(t, cfg, c)
         if ok:
             break
+        if lockdown():
+            return _ticket_stopped(t)
         if got != last:
             say("waiting: %s" % got, state="waiting", why=got)
             ticket_note(t, got)
@@ -5280,6 +5302,9 @@ def run_ticket(tid, command):
     if os.path.exists(ticket_file(tid, "cancel")):     # canceled just as its turn came: nothing ran
         release(a.owner, h["id"], outcome="stopped", quiet=True)
         return _ticket_canceled(t)
+    if lockdown() or (read_ticket(tid) or {}).get("state") == "stopped":   # the glass broke as its turn came
+        release(a.owner, h["id"], outcome="stopped", quiet=True, extra={"why": "break_glass", "learn": False})
+        return _ticket_stopped(t)
     log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
               mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=h["id"], expected_minutes=a.minutes,
               waited_minutes=round(minutes_since(t.get("since") or t["created"]) or 0, 1), ticket=tid,
@@ -5359,6 +5384,21 @@ def _read_go(tid):
         return h if isinstance(h, dict) and h.get("id") else None
     except (OSError, ValueError):
         return None
+
+
+def _ticket_stopped(t):
+    """The person broke the glass before this ticket's job started: it is stopped for good and leaves the line."""
+    try:
+        with BoardLock():
+            b = load_board()
+            b["queue"] = [q for q in b["queue"] if q.get("ticket") != t["id"]]
+            save_board(b)
+    except BoardError:
+        pass
+    t.update(state="stopped", ended=iso(), why="stopped by the person (break the glass)")
+    save_ticket(t)
+    say("stopped by the person (break the glass); nothing ran.", state="stopped")
+    return 0
 
 
 def _ticket_canceled(t):
@@ -5961,6 +6001,8 @@ def _beat(started):
 
 def service_pass(cfg):
     """One round of turns for the tickets whose runners wait for the service, oldest first."""
+    if lockdown():
+        return                                          # their runners see it and stop themselves
     for t in all_tickets():
         if (t.get("state") != "waiting" or not t.get("service") or not t.get("cost") or not t.get("runner_pid")
                 or t.get("host") not in (None, socket.gethostname())

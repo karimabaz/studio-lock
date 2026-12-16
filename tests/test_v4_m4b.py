@@ -257,5 +257,31 @@ class EmptyProcessList(Base):
         self.assertTrue(sl.item_ended(item, {}))
 
 
+class LockdownIsFinal(Base):
+    """Review of M4a, should-fix 4: while the glass is broken nothing joins the line and nothing starts."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        sl.write_json(sl.person_path("lockdown.json"), {"since": sl.iso(), "by": "the person"})
+
+    def test_nobody_queues_or_waits_and_a_stopped_ticket_stays_stopped(self):
+        t0 = time.time()
+        code, out = self.cli("run", "--owner", "a", "--wait", "5", "--", *self.py("print('RAN')"))
+        self.assertEqual(code, 75, out)
+        self.assertNotIn("RAN", out)
+        self.assertLess(time.time() - t0, 30)                         # final at once, no waiting
+        self.assertEqual(self.read_board()["queue"] if os.path.exists(os.path.join(self.home, "board.json"))
+                         else [], [])
+        ok, why = sl.try_book({"resources": {}}, "a", "j", 5, os.getpid(), "test", [], {"cpu": 1, "mem_gb": 1,
+                                                                                        "gpu": False, "source": "x"},
+                              "run")
+        self.assertFalse(ok)
+        self.assertIn("broke the glass", why)
+        sl.write_json(os.path.join(self.home, "tickets", "t00000001.json"), {"id": "t00000001", "state": "stopped",
+                                                                              "why": "stopped by the person"})
+        sl.save_ticket({"id": "t00000001", "state": "waiting", "why": "old copy"})
+        self.assertEqual(self.ticket("t00000001")["state"], "stopped")   # an old copy never writes it back
+
+
 if __name__ == "__main__":
     unittest.main()
