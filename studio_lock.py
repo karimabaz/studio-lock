@@ -6173,7 +6173,7 @@ def run_command(cfg, a, command):
         why = str(e)                                    # a full disk: the job runs unbooked, as for any trouble
         say("ran unbooked because %s. Your command runs now without a booking." % why, state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
@@ -6188,7 +6188,7 @@ def run_command(cfg, a, command):
         say("ran unbooked because Studio Lock hit an error (%s). Your command runs now without a booking." % why,
             state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
@@ -10672,7 +10672,7 @@ def main(argv=None):
         say("ran unbooked because the config can't be used (%s). Your command runs now without a booking." % why,
             state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
