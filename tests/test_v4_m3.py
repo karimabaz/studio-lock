@@ -565,6 +565,21 @@ class KeepAwake(Base):
         h.wait(20)                                        # it ends by itself with the job, even if nobody releases it
         self.assertIsNotNone(h.returncode)
 
+    def test_wsl_jobs_keep_windows_awake_through_the_stand_in(self):
+        compile(sl.WSL_STAND_IN_AWAKE, "stand-in", "exec")
+        self.assertIn("SetThreadExecutionState(0x80000001)", sl.WSL_STAND_IN_AWAKE)
+        seen = []
+
+        def stand_in(py, stdin, awake=False):
+            seen.append(awake)
+            raise OSError("stop here")
+        with mock.patch.object(sl, "_stand_in", stand_in), mock.patch.dict(os.environ, {
+                "STUDIO_LOCK_V4_OWNERS": "a", "STUDIO_LOCK_HOME": self.home}):
+            for owner in ("a", "b"):
+                with self.assertRaises(OSError):
+                    sl._wsl_run(["py"], "s", ["run", "--owner", owner, "--job", "j", "--minutes", "5", "--", "x"], 0)
+        self.assertEqual(seen, [True, False])
+
     def test_pausable_is_recorded(self):
         code, out = self.cli("claim", "--overnight", "--owner", "n", "--job", "nightly", "--minutes", "30", "--pid",
                              str(os.getpid()), "--mem", "1", env={"STUDIO_LOCK_FAKE_LIVE": "cpu=5,avail=40,gpu=0"})

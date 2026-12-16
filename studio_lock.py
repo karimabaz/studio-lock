@@ -2831,7 +2831,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
             on_start(p.pid)
         except Exception:
             pass
-    awake = keep_awake(p.pid) if v4 and load_config(config_path()).get("keep_awake", True) else None
+    awake = keep_awake(p.pid) if v4 and not in_wsl() and load_config(config_path()).get("keep_awake", True) \
+        else None                                       # in WSL the Windows stand-in holds the computer awake
     tail, lock, pumps, ends = collections.deque(), threading.Lock(), [], {}
     for fp, _, dst in files:
         pumps.append(threading.Thread(target=_follow, args=(fp, dst, tail, lock, done, ends), daemon=True))
@@ -3302,6 +3303,8 @@ def safe_output():
 SCRIPT_FILE = os.path.abspath(__file__)
 WSL_PATH_VARS = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY")
 WSL_STAND_IN = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read()"
+WSL_STAND_IN_AWAKE = ("import ctypes, os, sys; ctypes.windll.kernel32.SetThreadExecutionState(0x80000001); "
+                      "print(os.getpid(), flush=True); sys.stdin.read()")   # keeps Windows awake while it lives
 WSL_NOT_FOUND = (9009, 9009 & 0xFF)   # the exit code of the Microsoft Store's "Python was not found" stand-in
 
 
@@ -3441,9 +3444,10 @@ def wsl_forward(argv, plan=None):
         return None
 
 
-def _stand_in(py, stdin):
-    """A Windows process that lives until its input closes. Returns (the process, its Windows pid)."""
-    p = subprocess.Popen(py + ["-c", WSL_STAND_IN], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+def _stand_in(py, stdin, awake=False):
+    """A Windows process that lives until its input closes (with `awake`, holding Windows awake meanwhile: a WSL
+    job can't do that from inside WSL). Returns (the process, its Windows pid)."""
+    p = subprocess.Popen(py + ["-c", WSL_STAND_IN_AWAKE if awake else WSL_STAND_IN], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          env=wsl_env(), start_new_session=True)
     line = p.stdout.readline()
     p.stdout.close()
@@ -3488,7 +3492,9 @@ def _wsl_run(py, script, argv, i):
                 head = with_option(head, name, value)
     except Exception as e:
         log_event("wsl_forward_failed", why="zero flags: %s: %s" % (type(e).__name__, e))
-    stand, pid = _stand_in(py, subprocess.PIPE)
+    owner = option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER") or ""
+    stand, pid = _stand_in(py, subprocess.PIPE, awake=v4_owner(owner) and load_config(config_path()).get(
+        "keep_awake", True))
     try:
         ask = wsl_args(with_option(head[:i] + ["claim"] + head[i + 1:], "--pid", str(pid)))
         p = subprocess.Popen(py + [script] + ask, stdout=subprocess.PIPE,
