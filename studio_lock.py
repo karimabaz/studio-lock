@@ -6576,6 +6576,8 @@ GUARD_RESUME_SECONDS = 30
 GUARD_RESUME_GAP_SECONDS = 20
 RUNAWAY_PROCS = 200
 RELIEF_MINUTES = 10
+RELIEF_QUIET_SECONDS = 30       # a model server counts as idle after this long with almost no processor use
+_RELIEF = {}
 _LOWMEM = {}
 
 
@@ -6758,17 +6760,17 @@ def _relief(t, b, st, obs, tnow):
     """Step 2: ask an idle local model server to unload its models, through its own command. Idle: it used almost no
     processor since the last look and holds no open connection (no request in flight), and no booking names it."""
     busy_words = {w for h in b["holds"] for w in words(str(h.get("job") or "").split()) + list(h.get("resources") or [])}
-    cpu = st.setdefault("relief_cpu", {})
     for tool, rx in relief_tools():
         name, ls, stop = tool["name"], tool.get("list"), tool["unload"]
         pids = [p for p, r in t.items() if rx.search((r[3] or "").lower())]
         now_cpu = tree_cpu(t, pids) if pids else None
-        before, cpu[name] = cpu.get(name), [now_cpu, tnow] if now_cpu is not None else None
-        if not pids or now_cpu is None or not before or before[0] is None or name in busy_words or \
+        old = [x for x in ((st.get("relief_cpu") or {}).get(name) or []) if isinstance(x, list) and x[0] is not None
+               and tnow - x[1] >= RELIEF_QUIET_SECONDS]
+        if not pids or now_cpu is None or not old or name in busy_words or \
                 name.split("-")[0] in busy_words or shutil.which(stop[0]) is None:
             continue
-        if now_cpu - before[0] > IDLE_CORES * max(1.0, tnow - before[1]):
-            continue                                    # it is working: leave it alone
+        if now_cpu - old[-1][0] > IDLE_CORES * (tnow - old[-1][1]):
+            continue                                    # it worked in the last half minute: leave it alone
         conns = tcp_info(set().union(*[subtree(t, p) for p in pids])) or {}
         inflight = conn_on_ports(set(tool["ports"]) | {x for v in conns.values() for x in v["listen"]})
         if inflight is not False or any(v["conn"] for v in conns.values()):
@@ -6801,6 +6803,8 @@ def guard_tick(force=False, startup=False, cfg=None):
         log_event("guard_skipped", why="%s: %s" % (type(e).__name__, e))
         return None
     mark_paused(marks)
+    if _RELIEF.pop("due", None):
+        spawn_relief()
     return st
 
 
@@ -6914,12 +6918,14 @@ def _guard_tick(force, startup, cfg):
                         v.get("owner"), v.get("job"), "It resumes by itself." if mode != "ask" else
                         "Run `studio_lock guard resume %s` or `guard stop %s`." % (v["id"], v["id"])))
         st["bucket"] = 0.0
-    if level != "normal" and mode != "off" and tnow - float(st.get("short_since") or tnow) >= 4 and \
-            tnow - float(st.get("relief") or 0) >= RELIEF_MINUTES * 60:
-        st["relief"] = tnow
-        _relief(t, b, st, obs, tnow)
-    elif level != "normal" and mode != "off" and t:
+    if level != "normal" and mode != "off" and t:
         _relief_sample(t, st, tnow)
+        if tnow - float(st.get("relief") or 0) >= RELIEF_MINUTES * 60 and any(
+                v and tnow - v[0][1] >= RELIEF_QUIET_SECONDS for v in st["relief_cpu"].values()):
+            st["relief"] = tnow                         # done by a process of its own, outside every lock
+            _RELIEF["due"] = True
+    elif level == "normal":
+        st.pop("relief_cpu", None)
     if keep != items or d.get("items") != keep:
         write_json(path("paused.json"), {"items": keep})
     write_json(path("guard.json"), st)
@@ -6927,11 +6933,43 @@ def _guard_tick(force, startup, cfg):
 
 
 def _relief_sample(t, st, tnow):
+    """Each unloadable server's processor seconds over the last 3 minutes, for the idle check."""
     cpu = st.setdefault("relief_cpu", {})
     for tool, rx in relief_tools():
         pids = [p for p, r in t.items() if rx.search((r[3] or "").lower())]
         c = tree_cpu(t, pids) if pids else None
-        cpu[tool["name"]] = [c, tnow] if c is not None else None
+        keep = [x for x in cpu.get(tool["name"]) or [] if isinstance(x, list) and tnow - x[1] <= 180]
+        cpu[tool["name"]] = keep + [[c, tnow]] if c is not None else []
+
+
+def spawn_relief():
+    """Run the unload step in a detached process of its own, so no lock, booking or job waits on a model server."""
+    if os.environ.get("STUDIO_LOCK_FAKE_LIVE"):
+        return                                          # tests: never a real unload
+    try:
+        q = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        if IS_WIN:
+            q["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000   # detached, own group, no window
+        else:
+            q["start_new_session"] = True
+        subprocess.Popen([sys.executable, SCRIPT_FILE, "_relief"], **q)
+    except OSError as e:
+        log_event("guard_relief", why="%s: %s" % (type(e).__name__, e))
+
+
+def relief_main():
+    """`_relief`: one unload pass (one at a time), from the guard's saved samples."""
+    try:
+        with BoardLock(path("relief.lock"), wait=0):
+            st = _read_json(path("guard.json"), {}) or {}
+            try:
+                b = load_board()
+            except BoardError:
+                b = {"holds": [], "queue": []}
+            _relief(proc_table(), b, st, observing(), time.time())
+    except BoardError:
+        pass
+    return 0
 
 
 def mark_paused(marks):
@@ -7308,6 +7346,7 @@ def main(argv=None):
                    "release, status)")
     rn = sub.add_parser("_runner")
     rn.add_argument("id")
+    sub.add_parser("_relief")
     for name, what in (("presence", "notice when you are at the computer (on) and keep more for you; new starts only"),
                        ("observe", "observe-only: write down what Studio Lock would do by itself, do none of it "
                                    "(until 72h, 3d or a date: then it goes live by itself)"),
@@ -7395,6 +7434,8 @@ def main(argv=None):
             ap.error(str(e))
     if a.cmd == "_runner":
         return runner_main(a.id, command)
+    if a.cmd == "_relief":
+        return relief_main()
     if a.cmd == "agent-help":
         print(AGENT_HELP)
         return 0

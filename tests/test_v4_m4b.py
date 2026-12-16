@@ -123,7 +123,7 @@ class Catalog(Base):
 
     def relief(self, inflight=False, obs=False, cmd="ollama serve"):
         t = {4242: [1, 4242, 3.0, cmd, 5.0]}
-        st = {"relief_cpu": {"ollama": [5.0, time.time() - 30], "lm-studio": [5.0, time.time() - 30]}}
+        st = {"relief_cpu": {"ollama": [[5.0, time.time() - 40]], "lm-studio": [[5.0, time.time() - 40]]}}
         calls = []
 
         def run(c, **k):
@@ -144,6 +144,19 @@ class Catalog(Base):
         rows = audit_rows(self.home)
         self.assertEqual([(r["action"], r["done"]) for r in rows], [("relief", True), ("relief", False)])
         self.assertEqual(self.relief(cmd="LM Studio"), [["lms", "unload", "--all"]])
+
+    def test_the_guard_asks_for_relief_only_after_a_quiet_half_minute_and_outside_its_lock(self):
+        st, t0 = {}, time.time()
+        t = {4242: [1, 4242, 3.0, "ollama serve", 5.0]}
+        sl._relief_sample(t, st, t0)
+        self.assertFalse(any(v and t0 + 5 - v[0][1] >= sl.RELIEF_QUIET_SECONDS for v in st["relief_cpu"].values()))
+        sl._relief_sample(t, st, t0 + 31)
+        self.assertEqual(st["relief_cpu"]["ollama"], [[5.0, t0], [5.0, t0 + 31]])
+        spawned = []
+        with mock.patch.object(sl, "spawn_relief", lambda: spawned.append(1)):
+            sl._RELIEF["due"] = True
+            sl.guard_tick(force=True)
+        self.assertEqual(spawned, [1])                                 # after the guard's lock is let go
 
 
 LOCKER = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport studio_lock as sl\nf = sys.argv[2]\n"
