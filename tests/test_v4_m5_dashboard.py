@@ -385,7 +385,7 @@ class Cleanup(Base):
         self.in_home()
 
     def test_names_never_become_commands(self):
-        bad = ["a;curl x|sh;echo", "a$(id)", "a`id`", "a\nb", "a&b", "a|b", "a'b", 'a"b', "a\u2028b", "a\x1bb"]
+        bad = ["-rf", "--all", "a;curl x|sh;echo", "a$(id)", "a`id`", "a\nb", "a&b", "a|b", "a'b", 'a"b', "a\u2028b", "a\x1bb"]
         for name in bad:
             self.assertIsNone(sl.shell_arg(name), name)
             self.assertIsNone(sl.in_folder(name, "cargo clean"), name)

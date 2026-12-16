@@ -8937,10 +8937,10 @@ def shell_arg(text):
     elsewhere), or None when it holds a control character or a shell metacharacter: a folder or model name can be
     chosen by an agent, so a suggested command must never carry one."""
     text = str(text)
-    if not text or UNSAFE_ARG.search(text) or (not IS_WIN and "\\" in text):
+    if not text or text.startswith("-") or UNSAFE_ARG.search(text) or (not IS_WIN and "\\" in text):
         return None
-    if IS_WIN:
-        return "'" + text.replace("'", "''") + "'"
+    if IS_WIN:                                          # quoted only when it needs it, like shlex.quote
+        return text if re.match(r"^[\w./\\:+=,-]+$", text) else "'" + text.replace("'", "''") + "'"
     import shlex
     return shlex.quote(text)
 
