@@ -635,6 +635,7 @@ class SwapRehearsal(OldVersions):
         self.assertIn(code, (0, 1), out)
         before = {j.get("owner") for j in json.loads(out)["running"]}
         ids_before = [h["id"] for h in self.board()["holds"]]
+        port = self.v3_dashboard()                                          # the v3 dashboard stays open throughout
         runner = self.popen_run("v3-runner", 4, script=self.v3)             # v3 is mid-job when v4 arrives
         self.wait_for_hold("v3-runner")
         self.assertEqual(self.claim("v4-agent", "tests", "--cpu", "1", "--mem", "1")[0], 0)
@@ -647,7 +648,6 @@ class SwapRehearsal(OldVersions):
                 kind="released", time=studio_lock.iso(), owner="v4-agent", job="slept", type="test", held_minutes=90,
                 expected_minutes=10, avg_cores=2.0, peak_mem_gb=1.0, outcome="ok"), 4000))) + "\n")
             f.write(json.dumps({"kind": "planner_fallback", "time": studio_lock.iso(), "why": "rehearsal"}) + "\n")
-        port = self.v3_dashboard()                                          # the v3 dashboard reads it all
         code, body = http(port, "/api/status")
         self.assertEqual(code, 200, body)
         running = {j["owner"] for j in json.loads(body)["running"]}
