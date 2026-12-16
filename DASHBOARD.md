@@ -21,12 +21,20 @@ What you see:
 - **Your switch:** "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new starts; running jobs finish)
   work from the page. Going back to "Share it" is typed in your own terminal (`studio_lock mode normal`), so no page or
   agent can give agents more room. The page tells you the command.
+- **Phone link:** off, or on with how many phones are paired. "Pair a phone" asks you to type a word in the terminal
+  where you started the dashboard; only then does the page show the code to scan with B7 Launcher (once, for 10
+  minutes). A dashboard started by an agent can't pair a phone.
 
 **Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
 name, and every address needs the page's key: a fresh secret per start, in the address the dashboard prints
 (`http://127.0.0.1:8765/?t=KEY`), sent by the page as the `x-studio-token` header on every request, plus an origin
 check on the switch. So other websites you visit can neither read it nor flip it. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
+
+No open ports and nothing sent anywhere without your permission. Turn on Phone link to see Studio Lock in B7 Launcher:
+encrypted, on your own network, and only with phones you pair. While the dashboard runs it also answers paired phones
+(on port 47823, only from your own network's addresses); with Phone link off it opens nothing but the page itself.
+The phone protocol is in [PHONE-LINK.md](PHONE-LINK.md).
 
 ## The data
 
@@ -37,8 +45,8 @@ Everything on the page comes from one JSON document, available three ways:
 - `python studio_lock.py report` (prints it once, no server needed)
 - `python studio_lock.py status --json` (the same document)
 
-**For other programs, use `report`.** It is the supported way to read Studio Lock (a phone app's companion, a
-several-computer view, a script). Don't read the files in Studio Lock's home folder: they are private and can change.
+**For other programs, use `report`.** It is the supported way to read Studio Lock (a several-computer view, a
+script). A phone reads the same report over Phone link (PHONE-LINK.md), with no companion program. Don't read the files in Studio Lock's home folder: they are private and can change.
 
 - `schema` is the report's shape, now `1`. Adding a field keeps the number; removing or renaming one raises it. Readers
   ignore fields they don't know.
@@ -49,7 +57,8 @@ several-computer view, a script). Don't read the files in Studio Lock's home fol
   at most every few seconds.
 
 The example below is the 3.0.0 shape; version 4 adds fields (schema, machine id and name, graphics, disk, guard,
-lockdown, observe, presence, priorities, service, settings, tickets). The full version 4 reference comes with the
+lockdown, observe, phone, presence, priorities, service, settings, tickets). `phone` is `{"on": false, "phones": 0}`:
+whether Phone link is on and how many phones are paired, never their names or keys. The full version 4 reference comes with the
 version 4 release.
 
 ```json
