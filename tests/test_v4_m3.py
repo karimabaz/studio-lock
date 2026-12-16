@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings count only in tests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.abspath(os.path.join(HERE, "..", "studio_lock.py"))

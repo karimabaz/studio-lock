@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_v4_m3 import Base, SCRIPT, sl  # noqa: E402,F401
 from test_v4_m4 import Jobs  # noqa: E402
+os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings count only in tests
 
 
 def audit_rows(home):

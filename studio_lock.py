@@ -108,6 +108,21 @@ def path(name):
     return os.path.join(home_dir(), name)
 
 
+def pinned_reading(name):
+    """A test's pinned reading (STUDIO_LOCK_FAKE_*), or None. Honored only with STUDIO_LOCK_TESTING=1 and a throwaway
+    home and board folder, never the person's own ~/.studio-lock: an agent can't fake a reading (critical memory, a
+    full card) that the shared guard, presence or bookings would act on, and a faked reading is never written to the
+    person's own guard or presence files."""
+    v = os.environ.get(name)
+    if v is None or os.environ.get("STUDIO_LOCK_TESTING") != "1":
+        return None
+    default = os.path.normcase(os.path.realpath(os.path.expanduser("~/.studio-lock")))
+    for d in (home_dir(), os.path.dirname(os.path.abspath(board_path()))):
+        if os.path.normcase(os.path.realpath(d)) == default:
+            return None
+    return v
+
+
 def config_path(explicit=None):
     return explicit or os.environ.get("STUDIO_LOCK_CONFIG") or path("config.json")
 
@@ -733,7 +748,7 @@ def gpu_percent():
 
 
 def live(with_gpu=False):
-    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")  # tests: "cpu=10,avail=40,gpu=0"
+    fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")  # tests: "cpu=10,avail=40,gpu=0"
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
         return {"cpu": float(d["cpu"]), "avail_gb": float(d["avail"]), "gpu": float(d.get("gpu", 0))}
@@ -746,7 +761,7 @@ def live_v4(with_gpu=False, with_cpu=True):
     """The live reading for Studio Lock 4. Memory is read before and after the one-second processor sample and the
     better of the two counts, so a dip lasting under a second is never a reason to wait. Pressure is already a
     smoothed signal (see mem_state)."""
-    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")  # tests: "cpu=10,avail=40,gpu=0[,pressure=critical,commit=2]"
+    fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")  # tests: "cpu=10,avail=40,gpu=0[,pressure=critical,commit=2]"
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
         return {"cpu": float(d["cpu"]), "avail_gb": float(d["avail"]), "gpu": float(d.get("gpu", 0)),
@@ -4528,7 +4543,7 @@ def presence(b):
 
 def _fake_presence():
     """Tests pin the readings with STUDIO_LOCK_FAKE_LIVE; then presence reads only its "idle=" (seconds), if any."""
-    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")
+    fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")
     if fake is None:
         return False, None
     d = dict(p.split("=") for p in fake.split(",") if "=" in p)
@@ -6908,7 +6923,7 @@ _GPU = {}
 
 
 def _fake_gpu():
-    f = os.environ.get("STUDIO_LOCK_FAKE_GPU")         # tests: "nv0:24:2:Name,nv1:12:0" | "unified" | "none"
+    f = pinned_reading("STUDIO_LOCK_FAKE_GPU")         # tests: "nv0:24:2:Name,nv1:12:0" | "unified" | "none"
     if f is None:
         return None
     if f in ("unified", "none"):
@@ -7017,7 +7032,7 @@ def _win_encoders():
 def gpu_procs(pids):
     """{pid: {card id: GB}} of graphics memory these processes use, or None when nothing can be read."""
     pids = set(pids)
-    f = os.environ.get("STUDIO_LOCK_FAKE_GPU_PROCS")   # tests: "pid:card:gb;..."
+    f = pinned_reading("STUDIO_LOCK_FAKE_GPU_PROCS")   # tests: "pid:card:gb;..."
     if f is not None:
         out = {}
         for x in f.split(";") if f else []:
@@ -7198,7 +7213,7 @@ SCAN_SECONDS = 3.0              # the disk report stops counting a folder after 
 
 def disk_state(where=None):
     """{"free_gb", "total_gb", "vol"} of the drive holding `where` (default: this folder), or None."""
-    fake = os.environ.get("STUDIO_LOCK_FAKE_DISK")      # tests: "free=100,total=500"
+    fake = pinned_reading("STUDIO_LOCK_FAKE_DISK")      # tests: "free=100,total=500"
     try:
         where = where or os.getcwd()
         if fake:
@@ -7249,7 +7264,7 @@ def learned_disk(owner, task_type, job, cmd_key):
 def disk_busy():
     """How busy the disk is: {"psi": share of time some task waited on io} on Linux, {"busy": percent} on Windows,
     {} where it can't be read cheaply (macOS)."""
-    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")
+    fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
         return {"busy": float(d["disk"])} if "disk" in d else {}
@@ -7845,7 +7860,7 @@ def _win_low_memory():
 
 def guard_memory():
     """mem_state plus "swap_gb" (swap in use) and "low" (Windows' low-memory signal)."""
-    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")      # tests: "...,avail=2,total=64,pressure=critical,swap=3"
+    fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")      # tests: "...,avail=2,total=64,pressure=critical,swap=3"
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
         return {"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
@@ -7998,7 +8013,7 @@ def wait_key(q):
 
 def notify(text):
     """A desktop notification where it is cheap (macOS, Linux with notify-send). Windows: none (status says it)."""
-    if os.environ.get("STUDIO_LOCK_FAKE_LIVE"):
+    if pinned_reading("STUDIO_LOCK_FAKE_LIVE"):
         return
     try:
         if sys.platform == "darwin":
@@ -8213,7 +8228,7 @@ def _relief_sample(t, st, tnow):
 
 def spawn_relief():
     """Run the unload step in a detached process of its own, so no lock, booking or job waits on a model server."""
-    if os.environ.get("STUDIO_LOCK_FAKE_LIVE"):
+    if pinned_reading("STUDIO_LOCK_FAKE_LIVE"):
         return                                          # tests: never a real unload
     try:
         q = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)

@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_v4_m3 import Base, SCRIPT, ago, sl  # noqa: E402,F401
 from test_v4_m4 import Jobs  # noqa: E402
+os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings count only in tests
 
 
 def sleeper(test, token=None):
@@ -337,6 +338,32 @@ class WindowsNits(Base):
                 mock.patch.object(sl, "_win_rss", lambda p: 0.1):
             got = sl.leaks(t)
         self.assertEqual([x["note"] for x in got if x["pid"] == 20], ["its parent is gone"])
+
+
+class FakeReadings(Base):
+    """Security 2: the test hooks never work outside tests."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        os.environ["STUDIO_LOCK_FAKE_LIVE"] = "cpu=10,avail=0.1,total=64,pressure=critical"
+
+    def test_only_with_the_testing_switch(self):
+        self.assertEqual(sl.guard_memory()["avail_gb"], 0.1)
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "0"}):
+            self.assertNotEqual(sl.guard_memory()["avail_gb"], 0.1)
+            self.assertIsNone(sl.pinned_reading("STUDIO_LOCK_FAKE_LIVE"))
+
+    def test_never_in_the_persons_own_folder(self):
+        default = os.path.join(self.home, "person-home")
+        with mock.patch.dict(os.environ, {"HOME": default, "USERPROFILE": default,
+                                          "STUDIO_LOCK_HOME": os.path.join(default, ".studio-lock")}):
+            self.assertIsNone(sl.pinned_reading("STUDIO_LOCK_FAKE_LIVE"))
+            self.assertNotEqual(sl.guard_memory()["avail_gb"], 0.1)
+            sl.guard_tick(force=True)
+            st = sl._read_json(os.path.join(default, ".studio-lock", "guard.json"), {}) or {}
+            self.assertNotEqual(st.get("level"), "critical")    # nobody is held back by a made-up reading
+        code, out = self.cli("status", env={"STUDIO_LOCK_TESTING": ""})
+        self.assertNotIn("MEMORY CRITICAL", out)
 
 
 if __name__ == "__main__":
