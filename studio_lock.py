@@ -720,6 +720,28 @@ def detect():
     return found
 
 
+DETECT_EVERY_SECONDS = 600     # status, claim, run and start look for new tools and devices at most this often
+
+
+def detect_due(cp):
+    """True when it's time to look for new tools and devices for this config (and the time is noted now)."""
+    stamp = path("detected.stamp")
+    try:
+        with open(stamp, encoding="utf-8") as f:
+            same = f.read() == os.path.abspath(cp)
+        if same and 0 <= time.time() - os.path.getmtime(stamp) < DETECT_EVERY_SECONDS:
+            return False
+    except OSError:
+        pass
+    try:
+        os.makedirs(home_dir(), exist_ok=True)
+        with open(stamp, "w", encoding="utf-8") as f:
+            f.write(os.path.abspath(cp))
+    except OSError:
+        pass
+    return True
+
+
 def merge_detected(p, quiet=False):
     """Add newly found tools and devices. Never removes anything and never changes an entry you wrote yourself."""
     data = raw_config(p)
@@ -9624,7 +9646,8 @@ def main(argv=None):
         os.environ["STUDIO_LOCK_CONFIG"] = a.config
     cp = config_path(a.config)
     try:
-        if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True):
+        if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True) and \
+                detect_due(cp):
             merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
         cfg = load_config(cp)
     except SystemExit as e:                             # a broken config: `run` still runs the job (fail open)

@@ -639,5 +639,29 @@ class TicketScans(Base):
         self.assertTrue(os.path.exists(sl.ticket_file("t000000d3")))
 
 
+class DetectOften(Base):
+    """B9: everyday commands look for new tools and devices at most every 10 minutes."""
+    def test_detection_is_due_every_ten_minutes(self):
+        self.in_home()
+        cp = os.path.join(self.home, "config.json")
+        self.assertTrue(sl.detect_due(cp))
+        self.assertFalse(sl.detect_due(cp))
+        self.assertTrue(sl.detect_due(os.path.join(self.home, "other.json")))   # another config: looked at now
+        self.assertTrue(sl.detect_due(cp))
+        stamp = os.path.join(self.home, "detected.stamp")
+        when = sl.time.time() - 601
+        os.utime(stamp, (when, when))
+        self.assertTrue(sl.detect_due(cp))
+
+    def test_status_finds_new_tools_once_then_waits(self):
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            json.dump({"auto_detect": True, "resources": {}}, f)
+        self.cli("status")
+        self.assertTrue(os.path.exists(os.path.join(self.home, "detected.stamp")))
+        with mock.patch.object(sl, "detect", side_effect=AssertionError("looked again")):
+            self.in_home()
+            self.assertFalse(sl.detect_due(os.path.join(self.home, "config.json")))
+
+
 if __name__ == "__main__":
     unittest.main()
