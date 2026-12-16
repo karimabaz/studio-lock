@@ -58,13 +58,15 @@ class ObserveUntil(Base):
         self.assertEqual(len(rows), 1, rows)                          # written down once, by whoever saw it first
         self.assertIn("ended as planned", rows[0]["what"])
 
-    def test_the_config_can_set_it_too_but_the_persons_off_wins(self):
+    def test_only_the_persons_signed_setting_counts_never_the_config(self):
         later = sl.iso(sl.now() + datetime.timedelta(hours=5))
-        self.assertTrue(sl.observing({"observe_until": later}))
-        self.settings(observe="off")
-        self.assertFalse(sl.observing({"observe_until": later}))
+        self.assertFalse(sl.observing({"observe_until": later}))      # an agent can write the config file
+        self.assertFalse(sl.observing({"observe": True}))
+        self.assertIsNone(sl.observe_until({"observe_until": later}))
         self.settings(observe="on")
-        self.assertTrue(sl.observing({"observe_until": sl.iso(sl.now() - datetime.timedelta(hours=1))}))
+        self.assertTrue(sl.observing({}))
+        self.settings(observe="until", observe_until=later)
+        self.assertTrue(sl.observing({}))
 
     def test_the_command_is_the_persons(self):
         with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):

@@ -385,16 +385,17 @@ class PersonOnly(Base):
         self.assertEqual(self.cli("mode", "paused", "--hours", "1", env=AGENT)[0], 1)   # ending sooner loosens too
         self.assertEqual(sl.mode_now()["mode"], "paused")
         self.assertEqual(self.cli("mode", "paused")[0], 0)              # for good: tighter still
-        code, out = self.cli("mode", "normal", env={"STUDIO_LOCK_V4_OWNERS": ""})
-        self.assertEqual(code, 0, out)                                  # an ungated caller keeps the v3 rules
+        code, out = self.cli("mode", "normal", env=dict(AGENT, STUDIO_LOCK_V4_OWNERS=""))
+        self.assertEqual(code, 1, out)                                  # outside the v4 gate too: only the person
+        self.assertEqual(sl.mode_now()["mode"], "paused")
 
-    def test_the_persons_signed_observe_off_wins_over_the_config(self):
+    def test_the_config_never_turns_observe_only_on(self):
         with mock.patch.object(sl, "parent_agent", lambda: None):
             sl.save_priorities({"settings": {"observe": "off"}})
         self.assertFalse(sl.observing({"observe": True}))
         with mock.patch.object(sl, "parent_agent", lambda: None):
             sl.save_priorities({})
-        self.assertTrue(sl.observing({"observe": True}))               # never set by the person: the config counts
+        self.assertFalse(sl.observing({"observe": True}))              # a forged config line never weakens the guard
 
 
 class CatalogCommands(Base):

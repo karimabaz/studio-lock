@@ -1,5 +1,6 @@
 """Studio Lock 4, efficiency and leak review: long-lived processes stay flat. Run: python -m unittest discover tests.
 Each test uses a throwaway folder; no test signals a process it didn't start or installs a service."""
+import json
 import os
 import shutil
 import socket
@@ -338,6 +339,41 @@ class Measure(Base):
         status = time.perf_counter() - t0
         print("\n%s: process list %.0f ms (%.0f ms of this process's processor, %d processes); status command %.0f ms"
               % (sys.platform, table * 1000, cpu * 1000, len(sl.proc_table()), status * 1000))
+
+
+class PersonOnly(Base):
+    """Pre-launch security pass: an agent can't lift the person's pause by a command, by the dashboard's button, or
+    by a line in the config file."""
+    def test_the_dashboard_only_tightens(self):
+        import time
+        import urllib.request
+        self.in_home()
+        sl.set_mode("paused", by="test")
+        with socket.socket() as s_:
+            s_.bind(("127.0.0.1", 0))
+            port = s_.getsockname()[1]
+        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], env=self.env, cwd=self.cwd,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        line = p.stdout.readline()
+        key = line.split("?t=")[1].split()[0]
+        time.sleep(0.5)
+
+        def post(mode):
+            req = urllib.request.Request("http://127.0.0.1:%d/api/mode" % port, data=json.dumps({"mode": mode}).encode(),
+                                         headers={"x-studio-token": key, "origin": "http://127.0.0.1:%d" % port,
+                                                  "content-type": "application/json"}, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        self.assertEqual(post("normal"), 403)          # an agent that started the page has its key: still no
+        self.assertEqual(sl.mode_now()["mode"], "paused")
+        sl.set_mode("normal", by="test")
+        self.assertEqual(post("paused"), 200)          # asking for less is fine from anyone
+        self.assertEqual(sl.mode_now()["mode"], "paused")
 
 
 if __name__ == "__main__":

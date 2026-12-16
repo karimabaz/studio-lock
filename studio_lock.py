@@ -1505,6 +1505,25 @@ def mode_now():
     return max((_read_mode(p) for p in mode_files()), key=lambda o: MODE_RANK.get(o.get("mode"), 0))
 
 
+def _remove_quiet(p):
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+
+
+def _dashboard_key_kept():
+    """The key a dashboard restarting on a changed file handed over (in a private file named for its process), or
+    "". Read once and removed."""
+    was = os.environ.pop("STUDIO_LOCK_DASHBOARD_KEY_FROM", "")
+    if not was.isdigit():
+        return ""
+    p = path("dashboard.key.%s" % was)
+    key = str((_read_json(p) or {}).get("key") or "")
+    _remove_quiet(p)
+    return key if re.match(r"^[A-Za-z0-9_-]{20,64}$", key) else ""
+
+
 def mode_loosens(mode, hours=None):
     """Would this lift some of what holds agents back now: a lower mode, or the same one ending sooner?"""
     cur = mode_now()
@@ -4270,7 +4289,7 @@ def dashboard(cfg_path, port, open_browser):
     import http.server
     import socketserver
     import urllib.parse
-    token = os.environ.pop("STUDIO_LOCK_DASHBOARD_TOKEN", "") or secrets.token_urlsafe(24)  # kept across a restart
+    token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
     page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__)
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
 
@@ -4321,7 +4340,8 @@ def dashboard(cfg_path, port, open_browser):
         def do_POST(self):
             if not self.host_ok() or self.headers.get("origin") not in origin_ok:
                 return self.send(403, '{"error":"only this page can change the mode"}')
-            if self.path != "/api/mode" or self.headers.get("x-studio-token") != token:
+            if self.path != "/api/mode" or not hmac.compare_digest(
+                    str(self.headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8")):
                 return self.send(403, '{"error":"refused"}')
             n = int(self.headers.get("content-length") or 0)
             try:
@@ -4333,6 +4353,9 @@ def dashboard(cfg_path, port, open_browser):
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
             if lockdown() and mode != "paused":
                 return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+            if mode_loosens(mode):                      # an agent can start this page and read its key, so the
+                return self.send(403, json.dumps({      # page may only ask for less, like any agent may
+                    "error": "loosen", "how": "studio_lock mode %s" % mode}))
             set_mode(mode, by="dashboard")
             return self.send(200, json.dumps(mode_now()))
 
@@ -4362,7 +4385,10 @@ def dashboard(cfg_path, port, open_browser):
             if changed:                                 # the open page keeps working: same address, same token
                 server.shutdown()
                 server.server_close()
-                restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_TOKEN=token)
+                keep = path("dashboard.key.%d" % os.getpid())   # in a private file, never the environment
+                write_json(keep, {"key": token})                 # (other programs can read an environment)
+                restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=str(os.getpid()))
+                _remove_quiet(keep)
                 server = serve()                        # the restart failed: carry on with the code already loaded
     except KeyboardInterrupt:
         pass
@@ -7272,20 +7298,14 @@ def setting(name, pr=None):
 
 
 def observing(cfg=None, pr=None):
-    """Observe-only: every automatic action is written down as "would do" and not done. The person's signed setting
-    (on, off, or until a time) when they set one; otherwise "observe": true in the config, or an end time still ahead
-    ("observe_until" in the config): then it goes live by itself."""
+    """Observe-only: every automatic action is written down as "would do" and not done. Only the person's signed
+    setting turns it on (on, or until a time, then it goes live by itself): it switches the guard to watching, so a
+    line an agent could write in the config file never does."""
     pr = pr or load_priorities()
     signed = (pr["data"].get("settings") or {}).get("observe")
     if signed == "on":
         return True
-    if signed in ("off", "until"):                      # the person's signed choice wins over the config file
-        return signed == "until" and observe_until(cfg, pr) is not None
-    try:
-        cfg = cfg if cfg is not None else load_config(config_path())
-    except SystemExit:
-        cfg = {}
-    return cfg.get("observe") is True or observe_until(cfg, pr) is not None
+    return signed == "until" and observe_until(cfg, pr) is not None
 
 
 def parse_until(text):
@@ -7304,16 +7324,11 @@ def parse_until(text):
 
 
 def observe_until(cfg=None, pr=None):
-    """When observe-only ends by itself (an ISO time still ahead), or None: the person's `observe until`, else
-    "observe_until" in the config (unless the person turned observe off). The first Studio Lock process to see the
-    time pass writes the switch to the audit log, once."""
+    """When observe-only ends by itself (an ISO time still ahead), or None: the person's signed `observe until`
+    (never a line in the config file, which agents can write). The first Studio Lock process to see the time pass
+    writes the switch to the audit log, once."""
     s = (pr or load_priorities())["data"].get("settings") or {}
     when = s.get("observe_until") if s.get("observe") == "until" else None
-    if when is None and s.get("observe") != "off":
-        try:
-            when = (cfg if cfg is not None else load_config(config_path())).get("observe_until")
-        except SystemExit:
-            when = None
     t = parse_time(when) if isinstance(when, str) else None
     if t is None:
         return None
@@ -9931,7 +9946,7 @@ def main(argv=None):
             if lockdown() and a.mode != "paused":
                 print("studio_lock: not changed: the glass is broken; `studio_lock restore` ends the lockdown.")
                 return 1
-            if mode_loosens(a.mode, a.hours) and v4_owner(infer_owner()):
+            if mode_loosens(a.mode, a.hours):           # for every caller, v4 gate or not
                 ok, why = person_confirms("mode becomes %s%s (agents may start more)" % (
                     a.mode, " for %g hours" % a.hours if a.hours and a.mode != "normal" else ""), does="loosens the mode")
                 if not ok:                              # tightening needs no check: anyone may ask for less
@@ -10281,7 +10296,9 @@ async function tick() {
 for (const btn of document.querySelectorAll(".modes button")) btn.addEventListener("click", async () => {
   const r = await fetch("/api/mode", { method: "POST", headers: { "content-type": "application/json", "x-studio-token": TOKEN }, body: JSON.stringify({ mode: btn.dataset.mode }) });
   const t = $("toast");
-  t.textContent = r.ok ? ({ normal: "Agents share the computer again.", using: "Only light jobs start while you use it.", paused: "No new jobs start. Running jobs finish." })[btn.dataset.mode] : "That didn't work. Is Studio Lock still running?";
+  const why = r.ok ? null : await r.json().catch(() => null);
+  t.textContent = r.ok ? ({ normal: "Agents share the computer again.", using: "Only light jobs start while you use it.", paused: "No new jobs start. Running jobs finish." })[btn.dataset.mode]
+    : why && why.error === "loosen" ? "To give agents more room, type " + why.how + " in your own terminal." : "That didn't work. Is Studio Lock still running?";
   t.classList.add("on"); setTimeout(() => t.classList.remove("on"), 2600);
   tick();
 });

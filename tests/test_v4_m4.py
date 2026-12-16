@@ -403,16 +403,16 @@ class Observe(Base):
                 "checked": ago(1), "kids": [child.pid], "cpu": sl.tree_cpu(t, {child.pid}),
                 "host": socket.gethostname()}
         sl.write_json(os.path.join(self.home, "leftovers.json"), {"items": [item]})
-        cfg = {"observe": True}
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"settings": {"observe": "on"}})        # the person's signed setting
+        cfg = {}
         sl.check_leftovers(cfg, force=True)
         self.assertTrue(sl.pid_alive(child.pid))                      # observe-only: never stopped
         with open(os.path.join(self.home, "audit.jsonl")) as f:
             rows = [json.loads(x) for x in f]
         self.assertEqual([(r["action"], r["done"]) for r in rows], [("cleanup", False)])
         self.assertNotIn("sleep(60)", json.dumps(rows))               # never a command line
-        code, out = self.cli("status", env={"STUDIO_LOCK_CONFIG": os.path.join(self.home, "obs.json")})
-        sl.write_json(os.path.join(self.home, "obs.json"), {"auto_detect": False, "observe": True})
-        code, out = self.cli("status", env={"STUDIO_LOCK_CONFIG": os.path.join(self.home, "obs.json")})
+        code, out = self.cli("status")
         self.assertIn("observe-only", out)
 
     def test_every_setting_change_is_written_down(self):
