@@ -17,6 +17,9 @@ from test_v4_m4 import Jobs  # noqa: E402
 os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings count only in tests
 
 
+AGENT = {"CLAUDECODE": "1"}     # inside an agent: the person's check refuses at once (no 60 s wait for a console)
+
+
 def sleeper(test, token=None):
     """A child that sleeps, with this job marker (or none)."""
     env = dict(os.environ)
@@ -375,11 +378,11 @@ class PersonOnly(Base):
     def test_an_agent_can_tighten_the_mode_but_never_loosen_it(self):
         self.assertEqual(self.cli("mode", "using")[0], 0)              # tightening stays free
         self.assertEqual(self.cli("mode", "paused", "--hours", "3")[0], 0)
-        code, out = self.cli("mode", "normal")
+        code, out = self.cli("mode", "normal", env=AGENT)
         self.assertEqual(code, 1, out)
         self.assertIn("Only the person at this computer loosens the mode", out)
-        self.assertEqual(self.cli("mode", "using")[0], 1)
-        self.assertEqual(self.cli("mode", "paused", "--hours", "1")[0], 1)   # ending it sooner loosens it too
+        self.assertEqual(self.cli("mode", "using", env=AGENT)[0], 1)
+        self.assertEqual(self.cli("mode", "paused", "--hours", "1", env=AGENT)[0], 1)   # ending sooner loosens too
         self.assertEqual(sl.mode_now()["mode"], "paused")
         self.assertEqual(self.cli("mode", "paused")[0], 0)              # for good: tighter still
         code, out = self.cli("mode", "normal", env={"STUDIO_LOCK_V4_OWNERS": ""})
@@ -452,7 +455,7 @@ class AgentsKeepToThemselves(Jobs):
         sl.save_ticket({"id": "t000000c1", "state": "waiting", "owner": "a", "job": "j",
                         "runner_pid": r.pid, "runner_start": sl.pid_start(r.pid),
                         "host": socket.gethostname(), "created": sl.iso()})
-        code, out = self.cli("ticket", "cancel", "t000000c1", "--owner", "b")
+        code, out = self.cli("ticket", "cancel", "t000000c1", "--owner", "b", env=AGENT)
         self.assertEqual(code, 1, out)
         self.assertIn("belongs to a", out)
         self.assertFalse(os.path.exists(sl.ticket_file("t000000c1", "cancel")))

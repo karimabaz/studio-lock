@@ -5423,7 +5423,7 @@ def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True):
     if agent:
         return False, ("this runs inside an agent (%s), and only the person at this computer changes priorities. "
                        "Run it in your own terminal" % agent)
-    if check_terminal and not _tty(sys.stdin):
+    if check_terminal and not (_tty(sys.stdin) and (not IS_WIN or _win_console_in())):
         return False, "it has to be typed in your own terminal (standard input isn't one)"
     word = secrets.choice(CONFIRM_WORDS)
     prompt = "Studio Lock: %s.\nType %s and press Enter to confirm you are the person at this computer: " % (
@@ -5461,6 +5461,18 @@ def _ask_tty(prompt, seconds, tty, check_terminal):
         return buf.split(b"\n")[0].decode("utf-8", "replace")
     finally:
         os.close(fd)
+
+
+def _win_console_in():
+    """Windows: is standard input a real console? (NUL also reads as a terminal there.)"""
+    try:
+        import ctypes
+        import msvcrt
+        mode = ctypes.c_ulong(0)
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()),
+                                                          ctypes.byref(mode)))
+    except (OSError, AttributeError, ValueError, ImportError):
+        return False
 
 
 def _ask_console(prompt, seconds):
