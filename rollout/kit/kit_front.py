@@ -382,22 +382,28 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, *a, **k):
         if mine:
             _kit_drop_sheet(p, sheet)
         return ok, got
-    if not mine:                                        # can't happen (the sheet held it back); never two holders
-        release(owner, got.get("id"), outcome="stopped", quiet=True, extra={"why": "kit_phone_sheet"})
-        return False, "the phone's sign-out sheet is changing hands"
-    try:
-        with BoardLock(wait=10):
-            b = load_board()
-            for h in b["holds"]:
-                if h.get("id") == got.get("id"):
-                    h["phone_sheet"] = token
-            save_board(b)
+    tied = False
+    if mine:
+        try:
+            with BoardLock(wait=10):
+                b = load_board()
+                for h in b["holds"]:
+                    if h.get("id") == got.get("id"):
+                        h["phone_sheet"] = token
+                        tied = True
+                if tied:
+                    save_board(b)
+        except BoardError:
+            tied = False
+    if tied and _kit_sheet(p) == sheet and _kit_put_sheet(p, dict(sheet, v4_hold=got.get("id")), replace=True):
         got["phone_sheet"] = token
-    except BoardError:
-        pass                                            # the sheet stays as it is: v3 and v4 still see it held
-    if _kit_sheet(p) == sheet:
-        _kit_put_sheet(p, dict(sheet, v4_hold=got.get("id")), replace=True)
-    return ok, got
+        return ok, got
+    # Fail closed: a booking whose sheet isn't ours, or that couldn't be tied to it, is given back at once (a later
+    # tidy would otherwise drop the sheet while the booking lives, and a v3 agent could take the phone).
+    release(owner, got.get("id"), outcome="stopped", quiet=True, extra={"why": "kit_phone_sheet", "learn": False})
+    if mine and _kit_sheet(p) == sheet:
+        _kit_drop_sheet(p, sheet)
+    return False, "the phone's sign-out sheet is changing hands"
 
 
 _v4_tidy = tidy
@@ -619,8 +625,8 @@ def kit_release(argv, res):
         return argv[:at + 1] + ["--hold", pick[0]["id"]] + argv[at + 1:]
     p = kit_phone_sheet() if res == "phone" else None
     s = _kit_sheet(p) if p else None
-    if isinstance(s, dict) and (s.get("app") or s.get("game")) == owner and _kit_sheet_hold(s, b) is None and \
-            _kit_drop_sheet(p, s):                      # a sheet v3 wrote for this app (before the swap)
+    if isinstance(s, dict) and (s.get("app") or s.get("game")) == owner and not s.get("v4_token") and \
+            _kit_drop_sheet(p, s):                      # a sheet v3 wrote for this app (never a v4 one, booked or not)
         log_event("released", owner=owner, job=s.get("job"), resource="phone", type=s.get("task_type"),
                   outcome="ok", expected_minutes=s.get("expected_minutes"),
                   held_minutes=round(minutes_since(s.get("started")) or 0, 1))

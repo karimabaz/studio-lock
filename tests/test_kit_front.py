@@ -1,7 +1,9 @@
 """The B7 kit edition (rollout/kit): Studio Lock 4 with the kit block, as the kit's shared file. Run: python -m unittest
 discover tests. Each test uses a throwaway folder. Set STUDIO_LOCK_KIT_V3 to the internal kit's v3 file to also run
 the kit's own v3 beside it."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -611,6 +613,103 @@ class KitV3Habits(KitBase):
         self.assertEqual(code, 75, out)                                                   # v4 sees it
         self.assertEqual(v3("release", app="Real World Guardians")[0], 0)
         self.assertEqual(self.claim("Lap Pals", res="phone")[0], 0)
+
+
+class PhoneFailsClosed(unittest.TestCase):
+    """The rollout's final review: a phone booking that can't be tied to its sheet is given back, never kept; and
+    a plain release never drops another agent's Studio Lock 4 sheet that is mid-booking."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="studio-lock-kit-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.file = os.path.join(self.dir, "studio_lock.py")
+        with open(self.file, "w", encoding="utf-8", newline="") as f:
+            f.write(kit_text())
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("STUDIO_", "PHONE_LOCK"))}
+        env.update(STUDIO_DIR=self.dir, STUDIO_CORES="16", STUDIO_MEM_GB="64", STUDIO_FAKE_LIVE="cpu=10,avail=40,gpu=0",
+                   STUDIO_LOCK_TESTING="1", STUDIO_LOCK_WSL_FORWARD="0", STUDIO_LOCK_FAKE_DISK="free=500,total=1000",
+                   STUDIO_APP="Lap Pals", STUDIO_LOCK_LOG=os.path.join(self.dir, "waits.jsonl"),
+                   STUDIO_MY_HOLDS=os.path.join(self.dir, "mine.json"),
+                   PHONE_LOCK=os.path.join(self.dir, "phone_lock.json"),
+                   STUDIO_LOCK=os.path.join(self.dir, "studio_lock.json"))
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.sl = load("studio_lock_kit_fc%d" % id(self), self.file)
+        self.sl.kit_defaults()
+        self.cfg = self.sl.load_config(self.sl.config_path())
+        self.c = {"cpu": 1, "mem_gb": 1.0, "gpu": False, "source": "given"}
+
+    def sheet(self):
+        try:
+            with open(os.path.join(self.dir, "phone_lock.json"), encoding="utf-8") as f:
+                return json.load(f)
+        except OSError:
+            return None
+
+    def holds(self):
+        return self.sl.load_board()["holds"]
+
+    def book(self, owner="Lap Pals"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.sl.try_book(self.cfg, owner, "install", 10, os.getpid(), "install", ["phone"], self.c, "claim")
+
+    def test_a_board_that_cant_be_tied_gives_the_booking_back(self):
+        sl, real = self.sl, self.sl.BoardLock
+        state = {"booked": False, "failed": False}
+
+        class OnceBusy(real):
+            def __enter__(self):
+                if state["booked"] and not state["failed"]:
+                    state["failed"] = True                  # the one lock right after the booking: busy
+                    raise sl.BoardError("the board stayed locked")
+                return real.__enter__(self)
+        orig = sl._v4_try_book
+
+        def booked(*a, **k):
+            got = orig(*a, **k)
+            state["booked"] = True
+            return got
+        with mock.patch.object(sl, "BoardLock", OnceBusy), mock.patch.object(sl, "_v4_try_book", booked):
+            ok, why = self.book()
+        self.assertTrue(state["failed"])
+        self.assertFalse(ok)
+        self.assertIn("changing hands", why)
+        self.assertEqual(self.holds(), [])                  # never a booking without its sheet
+        self.assertIsNone(self.sheet())
+        ok, got = self.book()                               # and the next try books, tied
+        self.assertTrue(ok, got)
+        self.assertEqual(self.sheet()["v4_hold"], got["id"])
+        self.assertEqual(self.holds()[0]["phone_sheet"], self.sheet()["v4_token"])
+
+    def test_a_sheet_lost_after_the_booking_gives_the_booking_back(self):
+        sl, orig = self.sl, self.sl._v4_try_book
+
+        def booked_then_lost(*a, **k):
+            got = orig(*a, **k)
+            os.remove(os.path.join(self.dir, "phone_lock.json"))   # (v3 cleared it, say)
+            return got
+        with mock.patch.object(sl, "_v4_try_book", booked_then_lost):
+            ok, why = self.book()
+        self.assertFalse(ok)
+        self.assertEqual(self.holds(), [])
+
+    def test_a_plain_release_never_drops_a_sheet_mid_booking(self):
+        sl, orig, seen = self.sl, self.sl._v4_try_book, {}
+
+        def release_meanwhile(*a, **k):                     # another agent of the same app releases now
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                seen["argv"] = sl.kit_release(["release"], "phone")
+            seen["out"] = out.getvalue()
+            seen["sheet"] = self.sheet()
+            return orig(*a, **k)
+        with mock.patch.object(sl, "_v4_try_book", release_meanwhile):
+            ok, got = self.book()
+        self.assertIsNone(seen["argv"])
+        self.assertIn("nothing to release", seen["out"])
+        self.assertIsNotNone(seen["sheet"])                 # the booker's sheet stayed
+        self.assertTrue(ok, got)
+        self.assertEqual(self.sheet()["v4_hold"], got["id"])
 
 
 if __name__ == "__main__":
