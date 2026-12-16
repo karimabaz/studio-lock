@@ -8942,7 +8942,7 @@ def _cache_dirs():
 
 
 BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean --manifest-path {file}"),
-              "build": ("build.gradle", "gradle -p {dir} clean"),
+              "build": ("build.gradle", None),       # a Gradle clean runs the folder's own build scripts: no command
               "dist": None, "out": None, ".next": None, ".gradle": None, "__pycache__": None, ".pytest_cache": None,
               ".tox": None, "DerivedData": None, ".build": None}
 
@@ -8950,26 +8950,42 @@ BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean --mani
 UNSAFE_ARG = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029;&|`$<>(){}\"']")   # a name with any of these gets no command at all
 
 
-DASH_LIKE = re.compile("^[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")   # a leading dash reads as an option
+def _invisible(ch):
+    """A character that shows as nothing, or as something else: format and control characters (right-to-left marks,
+    zero-width spaces), unassigned or private ones, and every space but the plain one."""
+    import unicodedata
+    cat = unicodedata.category(ch)
+    return cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or (cat == "Zs" and ch != " ")
 
 
 def _win_safe(ch):
-    """PowerShell: letters and digits (any script), space and . _ - : \\ / ~ only (~ for Windows short names such as
-    RUNNER~1, literal inside the quotes). Quotes of any kind (it reads the curly ones as quotes too), commas (an
-    array), # and dash-like characters other than "-" never pass."""
+    """PowerShell, and the programs it starts (some read the command line in the old Windows code page, where a
+    "best fit" turns lookalikes into real quotes, pipes and carets): letters and digits (Lu, Ll, Lt, Lo, Nd) whose
+    compatibility form holds no punctuation, and space and . _ - : \\ / ~ (~ for short names such as RUNNER~1,
+    literal inside the quotes). Modifier letters (Lm, such as U+02BA or U+02BC), the click letters U+01C0 to U+01C3,
+    quotes of any kind, commas (an array), # and dash-like characters never pass."""
     import unicodedata
-    return ch in " ._-:\\/~" or (ch.isalnum() and unicodedata.category(ch)[0] in "LN")
+    if ch in " ._-:\\/~":
+        return True
+    if unicodedata.category(ch) not in ("Lu", "Ll", "Lt", "Lo", "Nd") or "\u01c0" <= ch <= "\u01c3":
+        return False
+    return all(c.isalnum() or ord(c) > 127 for c in unicodedata.normalize("NFKC", ch))
 
 
 def shell_arg(text):
     """One path or model name, quoted for the shell the person pastes into (PowerShell on Windows, a POSIX shell
-    elsewhere), or None when it holds anything that could change the command: a folder or model name can be chosen
-    by an agent, so a suggested command must never carry one."""
+    elsewhere), or None when it holds anything that could change the command or hide what it does: a folder or
+    model name can be chosen by an agent, so a suggested command must never carry one. A leading dash of any kind
+    (it would read as an option) gets None too."""
+    import unicodedata
     text = str(text)
-    if not text or DASH_LIKE.match(text) or UNSAFE_ARG.search(text):
+    if not text or text[0] in "-\u2212" or unicodedata.category(text[0]) == "Pd" or UNSAFE_ARG.search(text) or \
+            any(_invisible(ch) for ch in text):
         return None
     if IS_WIN:                                          # always quoted, from a short list of safe characters
-        return "'%s'" % text if all(_win_safe(ch) for ch in text) else None
+        if text[-1] in "\\/" and not re.match(r"^[A-Za-z]:[\\/]$", text):
+            text = text.rstrip("\\/")                 # a trailing \ would escape the quote a program reads
+        return "'%s'" % text if text and all(_win_safe(ch) for ch in text) else None
     if "\\" in text:
         return None
     import shlex
@@ -8978,24 +8994,54 @@ def shell_arg(text):
 
 def build_command(folder, rule):
     """A build folder's own clean command, aimed at its project by an argument (never a cd that could fail and
-    leave the command running somewhere else), or None (see shell_arg)."""
+    leave the command running somewhere else), or None (see shell_arg). Only commands that run none of the
+    project's own code (cargo clean --manifest-path doesn't run build.rs); a Gradle clean would run the folder's
+    build scripts, so it is never offered."""
+    if not rule or not rule[1]:
+        return None
     q = shell_arg(os.path.join(folder, rule[0]) if "{file}" in rule[1] else folder)
     return rule[1].replace("{file}", q).replace("{dir}", q) if q else None
 
 
+OLLAMA_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+OLLAMA_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$")
+
+
+def ollama_parse(name):
+    """(host, namespace, model, tag) of a model name, the way Ollama reads one: the tag after the last ":" that
+    follows the last "/", then the model, the namespace and the host from the right, with the defaults
+    registry.ollama.ai, library and latest."""
+    host, ns, tag = "registry.ollama.ai", "library", "latest"
+    i, j = name.rfind(":"), name.rfind("/")
+    if i > j:
+        name, tag = name[:i], name[i + 1:]
+    parts = name.split("/")
+    if len(parts) >= 3:
+        host = "/".join(parts[:-2])
+    if len(parts) >= 2:
+        ns = parts[-2]
+    return host, ns, parts[-1], tag
+
+
 def ollama_name(rel):
-    """A model's name from its manifest's path under manifests/: HOST/NAMESPACE/MODEL/TAG. Ollama's own short form
-    drops only registry.ollama.ai/library/, so another namespace or host is kept (evilns/llama3:latest,
-    hf.co/user/repo:tag) and the command names the very model whose file was found."""
-    parts = [x for x in re.split(r"[\\/]", rel) if x]
-    if len(parts) < 3:
+    """A model's name from its manifest's path under manifests/, which must be exactly HOST/NAMESPACE/MODEL/TAG
+    (split on this system's own separators only). Ollama's short form drops only registry.ollama.ai/library/, so
+    another namespace or host is kept (evilns/llama3:latest, hf.co/user/repo:tag). The name is read back the way
+    Ollama reads it and must give the same four parts, so the command names the very model whose file was found;
+    else None (no command)."""
+    seps = [os.sep] + ([os.altsep] if os.altsep else [])
+    parts = re.split("|".join(re.escape(x) for x in seps), rel)
+    if len(parts) != 4:
         return None
-    host, path, tag = parts[0], parts[1:-1], parts[-1]
+    host, ns, model, tag = parts
+    if not OLLAMA_HOST.match(host) or not all(OLLAMA_PART.match(x) and x not in (".", "..") for x in (ns, model, tag)):
+        return None
     if host == "registry.ollama.ai":
-        name = "/".join(path[1:] if path[0] == "library" and len(path) > 1 else path)
+        name = model if ns == "library" else "%s/%s" % (ns, model)
     else:
-        name = "/".join([host] + path)
-    return "%s:%s" % (name, tag)
+        name = "%s/%s/%s" % (host, ns, model)
+    name = "%s:%s" % (name, tag)
+    return name if ollama_parse(name) == (host, ns, model, tag) else None
 
 
 def disk_report(roots=(), as_json=False, unused_days=30):
@@ -9074,8 +9120,9 @@ def disk_items(roots=(), unused_days=30):
                     if rule and not any(n.startswith(rule[0]) for n in names):
                         continue
                     gb, done = _size(e.path, min(end, time.time() + SCAN_SECONDS))
-                    cmd = build_command(d, rule) if rule else None
-                    add("build output", e.path, gb, done, cmd, unsafe=bool(rule) and cmd is None)
+                    cmd = build_command(d, rule)
+                    add("build output", e.path, gb, done, cmd, "delete it yourself, or run your build tool's clean"
+                        if rule and not rule[1] else None, unsafe=bool(rule and rule[1]) and cmd is None)
                 elif depth < 4:
                     stack.append((e.path, depth + 1))
         if stack:
@@ -9105,11 +9152,11 @@ def disk_items(roots=(), unused_days=30):
                         continue
                     model = ollama_name(os.path.relpath(mp, man))
                     if days is not None and days >= unused_days:
-                        q = shell_arg(model)
+                        q = shell_arg(model) if model else None
                         add(kind, mp, gb, True, " ".join(x.replace("{model}", q) for x in tool["remove"])
-                            if q and tool.get("remove") else None, "%s model %s, %s" % (
-                                tool["friendly"], model if q else "(a name with unusual characters)",
-                                _age_words(days)), unsafe=q is None)
+                            if q and tool.get("remove") else None, "%s model %s, %s; size as its manifest reports it"
+                            % (tool["friendly"], model if q else "(a name Studio Lock can't vouch for)",
+                               _age_words(days)), unsafe=q is None)
             elif os.path.isdir(folder):
                 for mp in _files(folder, end):
                     if mp is None:

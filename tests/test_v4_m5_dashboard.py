@@ -403,8 +403,12 @@ class Cleanup(Base):
         if os.name != "nt":
             self.assertEqual(sl.build_command("/x/my proj", ("Cargo.toml", "cargo clean --manifest-path {file}")),
                              "cargo clean --manifest-path '/x/my proj/Cargo.toml'")
-            self.assertEqual(sl.build_command("/x/app", ("build.gradle", "gradle -p {dir} clean")),
-                             "gradle -p /x/app clean")
+        self.assertIsNone(sl.build_command(os.path.join("x", "app"), sl.BUILD_DIRS["build"]))   # runs their scripts
+        for name in ("\u2e3arf", "\u301cx", "\u058ax", "\ufe63x", "a\u202eb", "a\u2066b", "a\u200bb",
+                     "a\ufeffb", "a\u061cb", "a\u00a0b", "a\u3000b"):
+            for win in (False, True):
+                with mock.patch.object(sl, "IS_WIN", win):
+                    self.assertIsNone(sl.shell_arg(name), (ascii(name), win))
 
     def test_powershell_gets_only_safe_quoted_names(self):
         with mock.patch.object(sl, "IS_WIN", True):
@@ -415,6 +419,13 @@ class Cleanup(Base):
             self.assertEqual(sl.shell_arg("C:\\Users\\RUNNER~1\\x"), "'C:\\Users\\RUNNER~1\\x'")   # short names
             self.assertEqual(sl.shell_arg("C:\\x\\my proj"), "'C:\\x\\my proj'")
             self.assertEqual(sl.shell_arg("caf\u00e9-mod\u00e8le"), "'caf\u00e9-mod\u00e8le'")
+            for ch in ("\u02ba", "\u02b9", "\u02bc", "\u02c8", "\u01c0", "\u01c1", "\u01c2", "\u01c3", "\u02cb",
+                       "\u02c6", "\u02c7", "\uff02", "\uff07", "\uff5c"):        # best-fit lookalikes of " ' | ! ` ^
+                self.assertIsNone(sl.shell_arg("a" + ch + "b"), ascii(ch))
+            self.assertEqual(sl.shell_arg("\u6a21\u578b"), "'\u6a21\u578b'")        # other scripts stay
+            self.assertEqual(sl.shell_arg("C:\\x\\"), "'C:\\x'")                      # no trailing backslash
+            self.assertEqual(sl.shell_arg("C:\\"), "'C:\\'")
+            self.assertEqual(sl.shell_arg("\\\\server\\share\\"), "'\\\\server\\share'")
 
     def test_the_model_named_is_the_one_found(self):
         j = lambda *p: os.path.join(*p)
@@ -422,6 +433,18 @@ class Cleanup(Base):
         self.assertEqual(sl.ollama_name(j("registry.ollama.ai", "evilns", "llama3", "latest")), "evilns/llama3:latest")
         self.assertEqual(sl.ollama_name(j("hf.co", "user", "repo-GGUF", "Q4_K_M")), "hf.co/user/repo-GGUF:Q4_K_M")
         self.assertIsNone(sl.ollama_name("8b"))
+        for parts in (("llama3", "8b"), ("registry.ollama.ai", "phi3", "latest"),            # 2 and 3 parts
+                      ("registry.ollama.ai", "library", "registry.ollama.ai", "library", "mistral", "latest"),
+                      ("registry.ollama.ai", "..", "llama3", "latest"), ("registry.ollama.ai", "library", ".", "x"),
+                      ("registry.ollama.ai", "a:b", "llama3", "latest"), ("registry.ollama.ai", "ns", "m", "t:1"),
+                      ("evil host", "ns", "m", "t")):
+            self.assertIsNone(sl.ollama_name(j(*parts)), parts)
+        if os.name != "nt":                                 # a backslash is part of a folder's name here, not a split
+            self.assertIsNone(sl.ollama_name(j("registry.ollama.ai", "library\\llama3", "latest")))
+            self.assertIsNone(sl.ollama_name("registry.ollama.ai\\library\\llama3\\latest"))
+        for name in ("llama3:8b", "evilns/llama3:latest", "hf.co/user/repo-GGUF:Q4_K_M"):  # read back the same
+            host, ns, model, tag = sl.ollama_parse(name)
+            self.assertEqual(sl.ollama_name(j(host, ns, model, tag)), name)
 
     def test_the_page_shows_a_safe_way_to_run_it(self):
         with mock.patch.object(sl, "SCRIPT_FILE", os.path.join(self.home, "odd'name", "studio_lock.py")):
@@ -443,8 +466,8 @@ class Cleanup(Base):
         with open(os.path.join(proj, "target", "big.bin"), "wb") as f:
             f.write(b"x" * 20 * 2 ** 20)
         models = os.path.join(self.home, "ollama-models")
-        for name in ("llama3;curl x|sh;echo", "fine"):
-            man = os.path.join(models, "manifests", "registry.ollama.ai", "library", name)
+        for where in ("library/llama3;curl x|sh;echo", "library/fine", "phi3"):   # phi3: only three parts
+            man = os.path.join(models, "manifests", "registry.ollama.ai", *where.split("/"))
             os.makedirs(man)
             sl.write_json(os.path.join(man, "8b"), {"layers": [{"size": 2 ** 30}]})
             old = time.time() - 40 * 86400
@@ -457,7 +480,7 @@ class Cleanup(Base):
         cmds = [x["command"] for x in out["items"] if x["command"]]
         self.assertEqual(cmds, ["ollama rm fine:8b"], out)
         bad = [x for x in out["items"] if x["kind"] in ("build output", "unused model") and not x["command"]]
-        self.assertEqual(len(bad), 2)
+        self.assertEqual(len(bad), 3)
         for x in bad:
             self.assertIn("remove it yourself", x["note"])
             self.assertNotIn("curl", x["note"])
