@@ -226,7 +226,8 @@ class Guard(Jobs):
     def test_never_a_daemon_or_an_agent_in_the_tree(self):
         t = {100: [1, None, 0.1, "bash"], 101: [100, None, 1.0, "java GradleDaemon"], 102: [101, None, 0.1, "x"],
              103: [100, None, 0.1, "node /usr/lib/@anthropic-ai/claude-code/cli.js"], 104: [100, None, 0.1, "cc"]}
-        self.assertEqual(sorted(sl.job_pids({"job_pid": 100}, t)), [100, 104])
+        with mock.patch.object(sl, "pid_start", lambda p: 1):         # Windows checks each child's start time
+            self.assertEqual(sorted(sl.job_pids({"job_pid": 100}, t)), [100, 104])
 
 
 class Urgent(Jobs):

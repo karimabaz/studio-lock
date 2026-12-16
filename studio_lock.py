@@ -5067,11 +5067,16 @@ def ticket_file(tid, ext="json"):
 
 
 def read_ticket(tid):
-    try:
-        with open(ticket_file(tid), encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
+    """A ticket, or None. Windows: a file being replaced can't be opened for a moment, so that is retried."""
+    for attempt in range(20):
+        try:
+            with open(ticket_file(tid), encoding="utf-8") as f:
+                return json.load(f)
+        except PermissionError:
+            time.sleep(0.05)
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 TICKET_FINAL = ("stopped", "canceled")

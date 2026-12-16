@@ -131,6 +131,7 @@ class Catalog(Base):
             calls.append(list(c))
             return subprocess.CompletedProcess(c, 0, "NAME ID SIZE\nllama3:8b abc 5 GB\n", "")
         with mock.patch.object(sl, "tcp_info", lambda pids: {4242: {"listen": [11434], "conn": 0}}), \
+                mock.patch.object(sl, "tree_cpu", lambda t, pids: 5.0), \
                 mock.patch.object(sl, "conn_on_ports", lambda ports: inflight), \
                 mock.patch.object(sl.shutil, "which", lambda x: "/bin/" + x), \
                 mock.patch.object(sl.subprocess, "run", run):
@@ -149,6 +150,9 @@ class Catalog(Base):
     def test_the_guard_asks_for_relief_only_after_a_quiet_half_minute_and_outside_its_lock(self):
         st, t0 = {}, time.time()
         t = {4242: [1, 4242, 3.0, "ollama serve", 5.0]}
+        p = mock.patch.object(sl, "tree_cpu", lambda t, pids: 5.0)       # Windows reads real processes' times
+        p.start()
+        self.addCleanup(p.stop)
         sl._relief_sample(t, st, t0)
         self.assertFalse(any(v and t0 + 5 - v[0][1] >= sl.RELIEF_QUIET_SECONDS for v in st["relief_cpu"].values()))
         sl._relief_sample(t, st, t0 + 31)
