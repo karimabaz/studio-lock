@@ -893,7 +893,8 @@ def tidy(b):
         if why:
             log_event("stale_cleared", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), why=why,
                       held_minutes=round(minutes_since(h.get("started")) or 0, 1))
-            say("cleared a booking by %s (%r) because %s" % (h.get("owner"), h.get("job"), why), state="cleared")
+            say("cleared a booking by %s (%r) because %s. Nothing to do." % (h.get("owner"), h.get("job"), why),
+                state="cleared")
         else:
             keep.append(h)
     b["holds"] = keep
@@ -1505,7 +1506,8 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
                 exit_code=BUSY, next="do other work, then run the same command again" if not wait else
                 "run the same command again later")
             return None
-        say("waiting on purpose, %s; checking again in a minute." % got, state="waiting", why=got)
+        say("waiting on purpose, %s; checking again in a minute. Nothing to do: it starts by itself." % got,
+            state="waiting", why=got)
         nap(min(WAIT_STEP_SECONDS, max(1, deadline - time.time())), deadline)
 
 
@@ -2035,7 +2037,8 @@ def proc_table():
                 text = ("%s %s" % (exe, _win_cmdline(pid))).strip() if low in WIN_FULL_TEXT else exe
                 t[pid] = [ppid, None, _win_rss(pid) if daemon_name(text) else None, text]
         elif sys.platform == "darwin":
-            out = subprocess.run(["ps", "-Ao", "pid=,ppid=,pgid=,rss=,args="], capture_output=True, text=True,
+            out = subprocess.run([shutil.which("ps") or "/bin/ps", "-Ao", "pid=,ppid=,pgid=,rss=,args="],
+                                 capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=10).stdout
             for line in out.splitlines():
                 f = line.split(None, 4)
@@ -3250,7 +3253,8 @@ def presence(b):
             if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
                 idle = ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
         elif sys.platform == "darwin":
-            out = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True,
+            out = subprocess.run([shutil.which("ioreg") or "/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
+                                 capture_output=True, text=True,
                                  timeout=5).stdout
             m = re.search(r'"HIDIdleTime" = (\d+)', out)
             idle = int(m.group(1)) / 1e9 if m else None
@@ -3442,7 +3446,7 @@ def run_command(cfg, a, command):
             return 127
     if not h:
         return BUSY
-    say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; the booking ends when it does."
+    say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; nothing to do until it ends."
         % (h["cpu"], "" if h["cpu"] == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job, h["id"],
            a.owner), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
         cpu=h["cpu"], mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"))
