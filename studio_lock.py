@@ -646,11 +646,12 @@ def _win_stop(pid):
         k.CloseHandle(h)
 
 
-def untracked_users(words, skip_pids=()):
-    """Running processes that match these words and that no booking accounts for."""
+def untracked_users(words, skip_pids=(), procs=None):
+    """Running processes that match these words and that no booking accounts for. `procs`: a process list already
+    read (one list for all of a job's resources)."""
     if not words:
         return []
-    procs = list_processes()
+    procs = list_processes() if procs is None else procs
     skip = {os.getpid(), os.getppid()} | {int(p) for p in skip_pids if p}
     grew = True
     while grew:
@@ -2153,7 +2154,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         b = load_board()
         tidy(b)
         mine = [h.get("pid") for h in b["holds"]]
-    untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid])
+    procs = list_processes() if any((cfg["resources"].get(n) or {}).get("processes") for n in names) else []
+    untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid], procs)
                  for n in names}
     for n in names:                                     # a port named as a resource: is something already on it?
         if port_of(n) and port_listening(port_of(n)):
@@ -5148,8 +5150,9 @@ def _av_in_use():
             except OSError:
                 continue
     elif sys.platform.startswith("linux"):
+        import glob
         cam = False
-        for d in os.listdir("/proc"):
+        for d in os.listdir("/proc") if glob.glob("/dev/video*") else ():   # no camera device: nothing to walk
             if cam or not d.isdigit():
                 continue
             try:
@@ -5159,7 +5162,6 @@ def _av_in_use():
                 continue
         if cam:
             out.append("the camera is in use")
-        import glob
         for st in glob.glob("/proc/asound/card*/pcm*c/sub*/status"):
             try:
                 with open(st) as f:

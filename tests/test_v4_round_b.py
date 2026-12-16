@@ -699,5 +699,32 @@ class GraphicsSampling(Base):
         self.assertFalse(got["sample_gpu"] and not got.get("gpu"))
 
 
+class NiceLater(Base):
+    """Round B, nice later: one process list for all of a job's resources; no camera walk without a camera."""
+    def test_one_process_list_for_all_resources(self):
+        self.in_home()
+        cfg = {"resources": {"phone": {"processes": ["adb"]}, "blender": {"processes": ["blender"]}}, "machine": {},
+               "auto_detect": False}
+        calls = []
+        with mock.patch.object(sl, "list_processes", lambda: calls.append(1) or [(999999, 1, "blender -b x")]):
+            ok, why = sl.try_book(cfg, "a", "j", 5.0, os.getpid(), "other", ["blender", "phone"],
+                                  {"cpu": 1, "mem_gb": 1.0, "gpu": False, "source": "given"}, "claim")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(ok)
+        self.assertIn("blender", why)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the Linux camera check")
+    def test_no_camera_no_walk(self):
+        real = os.listdir
+
+        def listdir(p="."):
+            if p == "/proc":
+                raise AssertionError("walked every process")
+            return real(p)
+        with mock.patch.object(sl.os, "listdir", listdir), mock.patch("glob.glob", lambda pattern: []), \
+                mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "0"}):
+            self.assertEqual(sl._av_in_use(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
