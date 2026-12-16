@@ -1580,7 +1580,8 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 3             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted
+STATS_VERSION = 4             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+#                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 

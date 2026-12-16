@@ -320,6 +320,19 @@ class StatsCache(Base):
         self.assertIn("b|test|new", st["runs"])
         self.assertNotIn("a|test|old", st["runs"])
 
+    def test_a_cache_keyed_the_old_way_is_rebuilt(self):
+        key = "app: gradlew connectedAndroidTest --tests com.b#collective.lumin.reader.ReaderInstrumentedTest"
+        for i in range(3):
+            sl.log_event("released", owner="a", job="j", type="test", held_minutes=2.0, outcome="ok",
+                         peak_mem_gb=5.0, cmd_key=key)
+        hp = os.path.join(self.home, "history.jsonl")
+        info = os.stat(hp)
+        sl.write_json(os.path.join(self.home, "history.stats.json"), {   # version 3: the name was *** in its keys
+            "v": 3, "size": info.st_size, "mtime": info.st_mtime, "head_len": 0, "head": "",
+            "stats": dict(sl._stats_fresh(), learn={"c\napp: gradlew connectedAndroidTest --tests ***": []})})
+        sl._STATS.clear()
+        self.assertIn(sl.learn_keys("a", "test", "j", key)[0], sl.learned_stats()["learn"])
+
     def test_json_files_are_compact_but_the_config_stays_readable(self):
         p = os.path.join(self.home, "x.json")
         sl.write_json(p, {"a": [1, 2]})
