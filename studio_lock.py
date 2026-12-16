@@ -4934,6 +4934,9 @@ def ticket_view(t, with_tail=True):
                     d.update(position=i + 1, waiting=len(rows), score=round(sc, 1), priority=explain(parts))
         except Exception:
             pass
+    if t["state"] == "lost" and t.get("job_pid"):      # its runner stopped after the job started
+        d["job_running"] = t.get("host") in (None, socket.gethostname()) and not proc_gone(
+            t["job_pid"], t.get("job_pid_start"))
     if with_tail and t["state"] not in TICKET_LIVE:
         d["tail"] = log_tail(t["id"], 20)
     return d
@@ -4976,7 +4979,7 @@ def log_tail(tid, lines):
 
 
 def ticket_exit(d):
-    if d["state"] in TICKET_LIVE:
+    if d["state"] in TICKET_LIVE or d.get("job_running"):
         return BUSY
     code = d.get("exit_code")
     if d["state"] in ("done", "failed") and isinstance(code, int):
@@ -5021,6 +5024,14 @@ def say_ticket(d):
                    " Why: %s. Next: %s" % (d["explanation"], d["next"]) if d.get("explanation") else "", tid)
     elif s == "canceled":
         text = "ticket %s was canceled before it started; nothing ran. Nothing to do." % tid
+    elif d.get("job_running"):
+        text = "ticket %s lost its runner, but its job (process %s) is still running. Don't start it again. Next: " \
+               "ask again later with %s; its output is in `studio_lock ticket log %s`." % (tid, d.get("job_pid"),
+                                                                                          again, tid)
+    elif d.get("job_pid"):
+        text = "ticket %s lost its runner while its job ran; the job has ended, but its exit code is unknown. Next: " \
+               "read `studio_lock ticket log %s` and start it again only if the output shows it didn't finish." % (
+                   tid, tid)
     else:
         text = "ticket %s is lost: %s. Next: start the job again (`studio_lock start -- ...`)." % (tid, d.get("why"))
     say(text, **dict({x: v for x, v in d.items() if x not in ("id", "state")}, ticket=tid, ticket_state=s))

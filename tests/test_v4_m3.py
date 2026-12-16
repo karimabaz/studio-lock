@@ -282,6 +282,21 @@ class Tickets(Base):
                 self.assertEqual(sl.script_changed(), ok, argv)
 
 
+    def test_a_lost_ticket_whose_job_runs_is_never_started_again(self):
+        self.in_home()
+        dead = subprocess.Popen(self.py("pass"))
+        dead.wait()
+        job = subprocess.Popen(self.py("import time; time.sleep(30)"))
+        self.addCleanup(job.kill)
+        sl.save_ticket({"id": "t0000abcf", "state": "running", "owner": "a", "job": "x", "runner_pid": dead.pid,
+                        "job_pid": job.pid, "job_pid_start": sl.pid_start(job.pid), "host": socket.gethostname(),
+                        "created": ago(5)})
+        code, out = self.cli("ticket", "status", "t0000abcf")
+        self.assertEqual(code, 75, out)
+        self.assertIn("still running. Don't start it again", out)
+        self.assertNotIn("start the job again", out)
+
+
 class TurnOrder(Base):
     def test_the_queue_decides_not_whoever_asks_first(self):
         self.in_home()
