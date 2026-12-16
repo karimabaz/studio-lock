@@ -292,7 +292,7 @@ def sweep_tmp():
     except OSError:
         pass
     n = 0
-    for d in {home_dir(), os.path.dirname(os.path.abspath(board_path()))}:
+    for d in {home_dir(), os.path.dirname(os.path.abspath(board_path())), agents_dir()}:
         try:
             names = os.listdir(d)
         except OSError:
@@ -4289,7 +4289,16 @@ def snapshot(cfg, offers=False):
         "observe_until": observe_until(cfg, pr), "lockdown": lockdown(),
         "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
                     (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
+        "agents": _agents_safe(),
     }
+
+
+def _agents_safe():
+    try:
+        return agents_now()
+    except Exception as e:                              # extra: the report never fails for it
+        log_event("agents_skipped", why=type(e).__name__)
+        return []
 
 
 def status_text(cfg):
@@ -4365,6 +4374,9 @@ def status_text(cfg):
     for x in s["leaks"]:
         lines.append("  left running: %s %s (process %s%s): %s. Nothing is stopped by Studio Lock." % (
             x["class"], x["what"], x["pid"], ", %.1f GB" % x["memory_gb"] if x["memory_gb"] else "", x["note"]))
+    for a in s.get("agents") or []:
+        lines.append("  agent    %-16s %s, %s since %s" % (a["owner"], a["agent"], {"waiting": "waiting for you"}.get(
+            a["state"], a["state"]), time.strftime("%H:%M", time.localtime(a["since"]))))
     for d in s["resources"]:
         state = "down: %s" % d["down"] if d["down"] else "signed out by %s" % d["held_by"]["owner"] if d["held_by"] \
             else "free"
@@ -10079,17 +10091,22 @@ def setup_skill_text(how=None):
     return SETUP_SKILL.format(mark=SETUP_MARK, guide=setup_guide(how))
 
 
-def setup_hook_command(event):
+def setup_hook_command(event, timeout=5):
     """The command a hook runs. `python -I -c`: the project folder the agent works in can't plant a module, a missing
     Studio Lock file exits 0 at once (never 2, which some tools read as "block"), and no shell syntax beyond two double
-    quoted words, so sh, bash, Git Bash and cmd all read it the same way. Paths with quotes or $ are refused."""
+    quoted words, so sh, bash, Git Bash and cmd all read it the same way. Paths with quotes or $ are refused. Studio
+    Lock runs in a thread the wrapper waits on for a little less than the tool's timeout: an error, a broken or slow
+    Studio Lock all end in exit 0 (only the hook's own 0 or 1 passes through, never 2)."""
     exe, script = sys.executable.replace("\\", "/"), SCRIPT_FILE.replace("\\", "/")
     for p in (exe, script):
         if any(c in p for c in "\"'$`!%\n\r"):
             raise ValueError("the path %r has a character a hook command can't hold safely (a quote, $, `, ! or %%); "
                              "move Python or studio_lock.py to a plain folder and run setup again" % p)
-    code = ("import os,sys,runpy;p='%s';os.path.isfile(p) or sys.exit(0);sys.argv=[p,'hook','%s','%s'];"
-            "runpy.run_path(p,run_name='__main__')" % (script, event, SETUP_MARK))
+    code = ("import os,sys,runpy,threading;p='%s';os.path.isfile(p) or sys.exit(0);sys.argv=[p,'hook','%s','%s'];"
+            "r=[0];threading.excepthook=lambda a:r.__setitem__(0,a.exc_value.code if a.exc_type is SystemExit and "
+            "a.exc_value.code in (0,1) else 0);t=threading.Thread(target=lambda:runpy.run_path(p,run_name='__main__'),"
+            "daemon=True);t.start();t.join(%g);os._exit(r[0])" % (script, event, SETUP_MARK,
+                                                                   max(0.5, round(timeout - 0.3, 1))))
     return '"%s" -I -c "%s"' % (exe, code)
 
 
@@ -10254,21 +10271,43 @@ def _json_dump(data, like):
     return text + (nl if not like or like.endswith(("\n", "\r\n")) else "")
 
 
-def _hook_entries(fmt):
-    """[(event, the entry to add)] for one hooks file."""
+def _hook_entries(fmt, agent_state=True):
+    """[(event, the entry to add)] for one hooks file; with `agent_state`, also the agent state entries (each its own
+    marked entry, after Studio Lock's others, so --no-agent-state and undo handle them like any other)."""
     if fmt == "claude-hooks":
-        return [("PreToolUse", {"matcher": "Bash", "hooks": [
-                    {"type": "command", "command": setup_hook_command("claude-pre-tool-use"), "timeout": 5}]}),
-                ("SessionEnd", {"hooks": [
-                    {"type": "command", "command": setup_hook_command("claude-session-end"), "timeout": 1}]})]
-    if fmt == "codex-hooks":
-        return [("PreToolUse", {"matcher": "^Bash$", "hooks": [
-                    {"type": "command", "command": setup_hook_command("codex-pre-tool-use"), "timeout": 5}]}),
-                ("SessionEnd", {"hooks": [
-                    {"type": "command", "command": setup_hook_command("codex-session-end"), "timeout": 1}]})]
-    if fmt == "cursor-hooks":
-        return [("sessionStart", {"command": setup_hook_command("cursor-session-start"), "timeout": 5})]
-    raise ValueError(fmt)
+        out = [("PreToolUse", {"matcher": "Bash", "hooks": [
+                   {"type": "command", "command": setup_hook_command("claude-pre-tool-use", 5), "timeout": 5}]}),
+               ("SessionEnd", {"hooks": [
+                   {"type": "command", "command": setup_hook_command("claude-session-end", 1), "timeout": 1}]})]
+    elif fmt == "codex-hooks":
+        out = [("PreToolUse", {"matcher": "^Bash$", "hooks": [
+                   {"type": "command", "command": setup_hook_command("codex-pre-tool-use", 5), "timeout": 5}]}),
+               ("SessionEnd", {"hooks": [
+                   {"type": "command", "command": setup_hook_command("codex-session-end", 1), "timeout": 1}]})]
+    elif fmt == "cursor-hooks":
+        out = [("sessionStart", {"command": setup_hook_command("cursor-session-start", 5), "timeout": 5})]
+    else:
+        raise ValueError(fmt)
+    if agent_state:
+        agent = fmt[:-len("-hooks")]
+        for event, matcher, state, timeout in AGENT_STATE_HOOKS[fmt]:
+            cmd = setup_hook_command("agent-state:%s:%s" % (agent, state), timeout)
+            if fmt == "cursor-hooks":
+                out.append((event, {"command": cmd, "timeout": timeout}))
+            else:
+                entry = {"matcher": matcher} if matcher else {}
+                entry["hooks"] = [{"type": "command", "command": cmd, "timeout": timeout}]
+                out.append((event, entry))
+    return out
+
+
+HOOK_ID_RE = re.compile(r"'hook','([\w:.-]+)'")
+
+
+def _hook_ids(item):
+    """The Studio Lock hook names (claude-pre-tool-use, agent-state:claude:working, ...) in one hooks-list item."""
+    hs = [item] + (item.get("hooks") if isinstance(item, dict) and isinstance(item.get("hooks"), list) else [])
+    return {m.group(1) for h in hs if _ours(h) for m in [HOOK_ID_RE.search(str(h.get("command", "")))] if m}
 
 
 def _ours(handler):
@@ -10280,9 +10319,10 @@ def _has_ours(item):
                            any(_ours(h) for h in item["hooks"]))
 
 
-def setup_json_add(data, fmt):
+def setup_json_add(data, fmt, agent_state=True):
     """Adds Studio Lock's hook entries at the end of each event's list (nothing else moves). Returns the keys it had
-    to create, so undo removes them again only if they end up empty."""
+    to create, so undo removes them again only if they end up empty. An entry already there (the same hook name) is
+    not added twice; one from an older setup whose name can't be read counts for its whole event."""
     created = []
     if fmt == "cursor-hooks" and "version" not in data:
         data["version"] = 1
@@ -10294,14 +10334,15 @@ def setup_json_add(data, fmt):
         created.append("hooks")
     if not isinstance(data["hooks"], dict):
         raise ValueError("its \"hooks\" isn't an object")
-    for event, entry in _hook_entries(fmt):
+    for event, entry in _hook_entries(fmt, agent_state):
         lst = data["hooks"].get(event)
         if lst is None:
             lst = data["hooks"][event] = []
             created.append("hooks." + event)
         if not isinstance(lst, list):
             raise ValueError("its hooks.%s isn't a list" % event)
-        if not any(_has_ours(x) for x in lst):
+        ids = [_hook_ids(x) for x in lst if _has_ours(x)]
+        if not (_hook_ids(entry) & set().union(*ids) if ids else False) and not any(not i for i in ids):
             lst.append(entry)
     return created
 
@@ -10366,7 +10407,7 @@ def setup_block_remove(text, lead=True):
     return head + text[j:]
 
 
-def setup_new_text(p, fmt, old):
+def setup_new_text(p, fmt, old, agent_state=True):
     """(the new text or None when nothing changes, the keys created, a note or None)."""
     if fmt in ("skill", "antigravity-rule", "rule"):
         if old is not None:
@@ -10387,7 +10428,7 @@ def setup_new_text(p, fmt, old):
         return None, [], ("it isn't plain JSON (%s), so Studio Lock won't rewrite it. To add the hooks yourself, see "
                           "docs/SETUP.md" % (str(e)[:80]))
     try:
-        created = setup_json_add(data, fmt)
+        created = setup_json_add(data, fmt, agent_state)
     except ValueError as e:
         return None, [], "%s, so it was left alone" % e
     new = _json_dump(data, old)
@@ -10486,7 +10527,7 @@ def _setup_ask_file(p):
     return (got or "").strip().lower() in ("y", "yes")
 
 
-def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None):
+def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None, agent_state=True):
     out = out or sys.stdout
     try:
         chosen = setup_tools_from(tools)
@@ -10518,7 +10559,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
             notes.append("%s isn't UTF-8 text, so it was left alone" % p)
             continue
         try:
-            new, created, note = setup_new_text(p, fmt, old)
+            new, created, note = setup_new_text(p, fmt, old, agent_state)
         except ValueError as e:
             print("studio_lock setup: %s" % e, file=out)
             return 2
@@ -10536,6 +10577,12 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         changes.append((p, fmt, who, old_b, old, new, created))
     for p, fmt, who, old_b, old, new, created in changes:
         print("\n%s (for %s)\n%s" % (p, ", ".join(who), _diff(p, old, new)), end="", file=out)
+    hooked = [x for x in chosen if x in AGENT_NAMES]
+    if any(fmt.endswith("-hooks") for _, fmt, *rest in changes) and hooked:
+        print("\n%s: %s for %s. The hooks above marked agent-state keep only whether a session is working, waiting "
+              "for you, done or ended, a hash of its id and its folder's name; to set up without them: setup "
+              "--no-agent-state." % (AGENT_STATE_LINE, "yes" if agent_state else "no (--no-agent-state)",
+                                     ", ".join(hooked)), file=out)
     for n in notes:
         print("Note: %s." % n, file=out)
     if not changes:
@@ -10545,8 +10592,9 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         return 0
     if dry_run:
         print("\nDry run: nothing was written. To make these changes, the person at this computer runs: "
-              "studio_lock setup%s%s" % ("".join(" --tool " + t for t in (tools and chosen) or []),
-                                          (" --project %s" % project) if project else ""), file=out)
+              "studio_lock setup%s%s%s" % ("".join(" --tool " + t for t in (tools and chosen) or []),
+                                            (" --project %s" % project) if project else "",
+                                            "" if agent_state else " --no-agent-state"), file=out)
         return 0
     ok, why = person_confirms("set up Studio Lock for %s (%d file%s, shown above)" % (
         ", ".join(chosen), len(changes), "" if len(changes) == 1 else "s"), does="changes other programs' settings")
@@ -10715,6 +10763,172 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None):
     return 0
 
 
+# ---- agent state: which AI agent sessions are active here, and whether each is working, waiting for you, done or
+# ended. State only: from a hook's input Studio Lock keeps the event (fixed by the hook entry itself), a hash of the
+# session id and the working folder's last name; the prompt, tool input, chat text and transcript path are read only as
+# part of the JSON the tool sends and are never kept, written or logged. One small file per session in
+# STUDIO_LOCK_HOME/agents (replaced in one step, never shared by two sessions, so hooks never wait for each other or
+# for the board), no history of sessions, and stale ones drop out. docs/SETUP.md has the events per tool and sources.
+
+AGENT_STATES = ("working", "waiting", "done", "ended")
+AGENT_STALE_SECONDS = 6 * 3600                  # no event for this long: the session drops out
+AGENT_ENDED_SECONDS = 15 * 60                   # an ended session shows this long, then drops out
+AGENT_NAMES = {"claude": "claude-code", "codex": "codex", "cursor": "cursor"}
+AGENT_SHELLS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "mksh", "busybox", "env", "timeout", "nice"}
+AGENT_FILE_RE = re.compile(r"^[0-9a-f]{24}\.json$")
+# (event, matcher or None, state, timeout seconds) per hooks file. Notification's matcher keeps only the types that
+# mean "waiting for you", so the hook itself never needs to read the notification. Codex and Cursor have no
+# documented event for "waiting for you" that is safe to hook (docs/SETUP.md says why).
+AGENT_STATE_HOOKS = {
+    "claude-hooks": [("UserPromptSubmit", None, "working", 2), ("PreToolUse", "*", "working", 2),
+                     ("Notification", "permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog",
+                      "waiting", 2),
+                     ("Stop", None, "done", 2), ("StopFailure", None, "done", 2), ("Interrupt", None, "done", 2),
+                     ("SessionEnd", None, "ended", 1)],
+    "codex-hooks": [("UserPromptSubmit", None, "working", 2), ("PreToolUse", "*", "working", 2),
+                    ("Stop", None, "done", 2), ("Interrupt", None, "done", 1), ("SessionEnd", None, "ended", 1)],
+    "cursor-hooks": [("beforeSubmitPrompt", None, "working", 2), ("stop", None, "done", 2),
+                     ("sessionEnd", None, "ended", 1)],
+}
+AGENT_STATE_LINE = ("Share agent state with Studio Lock (working, waiting, done; never what you or the agent wrote)")
+
+
+def agents_dir():
+    return path("agents")
+
+
+def _agent_pid():
+    """(pid, start) of the agent that ran this hook, on Linux only, where /proc makes it cheap: the first parent that
+    isn't a shell. None elsewhere (there a session drops out by its SessionEnd or after AGENT_STALE_SECONDS)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    pid = os.getppid()
+    for _ in range(4):
+        try:
+            with open("/proc/%d/stat" % pid, "rb") as f:
+                st = f.read().decode("utf-8", "replace")
+            comm, rest = st[st.find("(") + 1:st.rfind(")")], st[st.rfind(")") + 2:].split()
+        except (OSError, ValueError):
+            return None
+        if comm not in AGENT_SHELLS:
+            return pid, int(rest[19])
+        pid = int(rest[1])
+        if pid <= 1:
+            return None
+    return None
+
+
+def _agent_pid_gone(rec):
+    """True only when the agent's recorded process is certainly gone (Linux, where it was recorded)."""
+    pid, start = rec.get("pid"), rec.get("pid_start")
+    if not isinstance(pid, int) or not isinstance(start, int) or not sys.platform.startswith("linux"):
+        return False
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            st = f.read().decode("utf-8", "replace")
+        return int(st[st.rfind(")") + 2:].split()[19]) != start     # the number was reused by another process
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def agent_state_record(agent, state, data, t=None):
+    """Writes one session's state from a hook's input. Takes three things from `data` and nothing else: the session
+    id (only its hash is kept), the working folder (only its last name is kept, as the owner label agent@folder) and,
+    for Cursor, the first workspace folder when there is no cwd. Returns the file written, or None."""
+    if agent not in AGENT_NAMES or state not in AGENT_STATES or not isinstance(data, dict):
+        return None
+    sid = data.get("session_id") or data.get("conversation_id")
+    if not isinstance(sid, str) or not sid.strip() or len(sid) > 512:
+        return None
+    folder = data.get("cwd")
+    if not isinstance(folder, str) or not folder:
+        roots = data.get("workspace_roots")
+        folder = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else ""
+    import hashlib
+    # the label infer_owner gives a job's owner (agent@folder), so a session and its jobs read the same
+    name = re.sub(r"[\x00-\x1f\x7f]", "", os.path.basename(folder.rstrip("/\\")).lower())[:64] or "home"
+    key = hashlib.sha256(("studio-lock-agent\0%s\0%s" % (agent, sid)).encode("utf-8", "replace")).hexdigest()[:24]
+    d = agents_dir()
+    p = os.path.join(d, key + ".json")
+    t = int(t if t is not None else time.time())
+    since = t
+    try:
+        with open(p, encoding="utf-8") as f:
+            old = json.load(f)
+        if isinstance(old, dict) and old.get("state") == state and isinstance(old.get("since"), int):
+            since = old["since"]                        # the same state again (each tool call): it began earlier
+    except (OSError, ValueError):
+        pass
+    rec = {"agent": AGENT_NAMES[agent], "owner": "%s@%s" % (agent, name), "state": state, "since": since, "seen": t}
+    proc = _agent_pid() if state != "ended" else None
+    if proc:
+        rec["pid"], rec["pid_start"] = proc
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    write_json(p, rec)
+    return p
+
+
+def agents_now(t=None, tidy_files=True):
+    """[{agent, owner, state, since}] for the sessions active on this computer (the report's "agents"), newest first.
+    Sessions with no event for AGENT_STALE_SECONDS, ended over AGENT_ENDED_SECONDS ago, or whose agent process is
+    gone (where that can be checked) drop out, and their files are removed."""
+    t = time.time() if t is None else t
+    d = agents_dir()
+    try:
+        names = [n for n in os.listdir(d) if AGENT_FILE_RE.match(n)]
+    except OSError:
+        return []
+    out = []
+    for n in names[:500]:
+        p = os.path.join(d, n)
+        try:
+            with open(p, encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue                                    # mid-replace on Windows, or gone: next time
+        ok = (isinstance(rec, dict) and rec.get("state") in AGENT_STATES and rec.get("agent") in AGENT_NAMES.values()
+              and isinstance(rec.get("since"), int) and isinstance(rec.get("seen"), int)
+              and isinstance(rec.get("owner"), str))
+        drop = not ok or t - rec["seen"] > AGENT_STALE_SECONDS or (
+            rec["state"] == "ended" and t - rec["since"] > AGENT_ENDED_SECONDS) or (
+            rec["state"] != "ended" and _agent_pid_gone(rec))
+        if drop:
+            if tidy_files:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            continue
+        out.append({"agent": rec["agent"], "owner": rec["owner"], "state": rec["state"], "since": rec["since"]})
+    out.sort(key=lambda a: (-a["since"], a["owner"]))
+    return out
+
+
+def agents_text(agents, t=None):
+    t = time.time() if t is None else t
+    words_ = {"working": "working", "waiting": "waiting for you", "done": "done, idle", "ended": "ended"}
+    if not agents:
+        return ("No AI agent sessions are reporting here. `studio_lock setup` turns on agent state for Claude Code, "
+                "Codex and Cursor.")
+    lines = []
+    for a in agents:
+        m = max(0, int((t - a["since"]) // 60))
+        lines.append("  %-24s %-12s %s for %s" % (a["owner"][:24], a["agent"], words_[a["state"]],
+                                                   "%d min" % m if m < 120 else "%.1f h" % (m / 60)))
+    return "\n".join(lines)
+
+
+def agents_command(as_json=False):
+    a = agents_now()
+    if as_json:
+        print(json.dumps({"schema": REPORT_SCHEMA, "agents": a}, indent=1))
+    else:
+        print(agents_text(a))
+    return 0
+
+
 # ---- the hooks themselves (each runs in the agent tool, with its input as JSON on standard input)
 
 def _hook_input(seconds=2.0):
@@ -10765,6 +10979,12 @@ def hook_main(argv):
         data = data if isinstance(data, dict) else {}
         cursor = "cursor_version" in data or bool(os.environ.get("CURSOR_VERSION") and not
                                                   os.environ.get("CLAUDECODE"))
+        if event.startswith("agent-state:"):
+            _, agent, state = (event.split(":") + ["", ""])[:3]
+            if agent == "claude" and cursor:
+                return 1                                # Cursor imports Claude hooks: "logged, proceeds"; its own
+            agent_state_record(agent, state, data)      # hooks report a Cursor session, so nothing is written here
+            return 0                                    # nothing on standard output, ever (some tools read it)
         if event in ("claude-pre-tool-use", "codex-pre-tool-use"):
             if cursor and event == "claude-pre-tool-use":
                 return 1
@@ -10943,6 +11163,11 @@ def main(argv=None):
                                                        "asking file by file")
     su.add_argument("--undo", action="store_true", help="take setup back: a file unchanged since is put back byte "
                                                         "for byte; otherwise only Studio Lock's own entries come out")
+    su.add_argument("--no-agent-state", action="store_true", help="leave out the agent state hooks (working, "
+                    "waiting, done; never what you or the agent wrote) that let `report` and the phone show sessions")
+    ag = sub.add_parser("agents", help="the AI agent sessions on this computer: working, waiting for you, done or "
+                        "ended (from setup's hooks; state only, never what anyone wrote)")
+    ag.add_argument("--json", action="store_true")
     sub.add_parser("mcp", help="a tiny MCP server on standard input and output (tools: start_job, job_status, "
                    "release, status)")
     rn = sub.add_parser("_runner")
@@ -11051,8 +11276,10 @@ def main(argv=None):
         return 0
     if a.cmd == "mcp":
         return mcp_main()
+    if a.cmd == "agents":
+        return agents_command(a.json)
     if a.cmd == "setup":
-        return setup_command(a.tool, a.project, a.dry_run, a.yes, a.undo)
+        return setup_command(a.tool, a.project, a.dry_run, a.yes, a.undo, agent_state=not a.no_agent_state)
     if a.cmd == "service":
         return service_command(a)
     if a.cmd == "break-glass":
@@ -11344,6 +11571,7 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 24px; ma
 .rows .s { text-align: right; font-weight: 650; font-size: 14px; }
 .rows .d { grid-column: 1 / -1; color: var(--soft); font-size: 13px; }
 .s.free { color: var(--ok); } .s.held { color: var(--warn); } .s.down { color: var(--bad); }
+.s.working { color: var(--warn); } .s.waiting { color: var(--bad); } .s.done { color: var(--ok); } .s.ended { color: var(--soft); }
 .wk { display: grid; gap: 14px; }
 .wk .top { display: flex; justify-content: space-between; gap: 12px; font-weight: 700; }
 .wk .bar { height: 8px; border-radius: 8px; background: var(--rail); overflow: hidden; margin: 6px 0 4px; }
@@ -11385,6 +11613,7 @@ footer a { color: inherit; }
   </div>
   <div class="stack">
     <section class="card" aria-labelledby="h-dev"><h2 id="h-dev">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
+    <section class="card" aria-labelledby="h-agents"><h2 id="h-agents">Agents <span id="agents-n"></span></h2><ul class="rows" id="agents"></ul></section>
     <section class="card" aria-labelledby="h-week"><h2 id="h-week">Last 7 days</h2><div class="wk" id="week"></div></section>
   </div>
 </div>
@@ -11481,6 +11710,13 @@ function render(s) {
     li.append(el("span", "n", d.name), el("span", "s " + state[0], state[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
   }) : [el("li", "empty", "No devices or tools yet. Run: python studio_lock.py detect --write")]));
+  const ag = s.agents || [], says = {working: "Working", waiting: "Waiting for you", done: "Done", ended: "Ended"};
+  $("agents-n").textContent = ag.length || "";
+  $("agents").replaceChildren(...(ag.length ? ag.map((a) => {
+    const li = el("li"), st = says[a.state] ? a.state : "ended";
+    li.append(el("span", "n", a.owner), el("span", "s " + st, says[st]), el("span", "d", a.agent + ", since " + new Date(a.since * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})));
+    return li;
+  }) : [el("li", "empty", "No agent sessions reporting. Run: python studio_lock.py setup")]));
   const owners = Object.entries(s.week.owners).sort((a, b2) => b2[1].hours - a[1].hours);
   const most = Math.max(0.1, ...owners.map(([, o]) => o.hours));
   $("week").replaceChildren(...(owners.length ? owners.map(([name, o]) => {

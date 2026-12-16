@@ -48,9 +48,30 @@ several-computer view, a script). Don't read the files in Studio Lock's home fol
 - To notice changes without asking all the time, watch Studio Lock's home folder for changes, then run `report` once,
   at most every few seconds.
 
+**`agents`** (added December 2026, schema still `1`): the AI agent sessions active on this computer, newest first,
+from the hooks `studio_lock setup` adds (docs/SETUP.md; `setup --no-agent-state` leaves them out, and then the list
+is empty). State only: nothing anyone wrote is ever in it. `python studio_lock.py agents --json` prints the same list.
+
+```json
+"agents": [
+  {"agent": "claude-code", "owner": "claude@my-app", "state": "waiting", "since": 1797447961},
+  {"agent": "codex", "owner": "codex@website", "state": "working", "since": 1797447420}
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `agent` | The tool: `claude-code`, `codex` or `cursor`. Readers show unknown values as they are. |
+| `owner` | The same label jobs carry (`agent@folder`, the working folder's last name, lowercase). |
+| `state` | `working` (a prompt or tool call is under way), `waiting` (waiting for you: a permission question, a form, or idle a minute after finishing; Claude Code only), `done` (the turn finished or was interrupted; idle) or `ended` (the session closed; shown for 15 minutes). |
+| `since` | When this state began, in Unix seconds. |
+
+Several sessions can share an owner label (two sessions in one folder). A session with no event for 6 hours drops out,
+and on Linux one whose agent process is gone drops out at once.
+
 The example below is the 3.0.0 shape; version 4 adds fields (schema, machine id and name, graphics, disk, guard,
-lockdown, observe, presence, priorities, service, settings, tickets). The full version 4 reference comes with the
-version 4 release.
+lockdown, observe, presence, priorities, service, settings, tickets, agents). The full version 4 reference comes with
+the version 4 release.
 
 ```json
 {
