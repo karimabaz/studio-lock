@@ -5258,6 +5258,8 @@ def run_command(cfg, a, command):
     except BoardError as e:
         if e.kind != "disk":
             raise
+        if glass_busy():
+            return BUSY
         why = str(e)                                    # a full disk: the job runs unbooked, as for any trouble
         say("ran unbooked because %s. Your command runs now without a booking." % why, state="ran_unbooked", why=why)
         try:
@@ -5266,6 +5268,8 @@ def run_command(cfg, a, command):
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
     except Exception as e:                              # Studio Lock's own trouble never stops the job
+        if glass_busy():
+            return BUSY
         why = "%s: %s" % (type(e).__name__, e)
         try:
             log_event("ran_unbooked", owner=a.owner, job=a.job, why=why)
@@ -8852,6 +8856,19 @@ def lockdown():
     return d if d and d.get("since") else None
 
 
+def glass_busy():
+    """Before any fail-open start (a broken config, a full disk, Studio Lock's own error): while the glass is broken
+    nothing starts, booked or not. True after saying BUSY."""
+    try:
+        why = lockdown_refusal()
+    except Exception:
+        return False
+    if why:
+        say("BUSY, %s. Nothing ran; don't run it again until they do." % why, state="stopped", why=why,
+            exit_code=BUSY)
+    return bool(why)
+
+
 def lockdown_refusal():
     d = lockdown()
     return ("the person broke the glass at %s: every job was stopped and nothing new starts until they run "
@@ -9347,6 +9364,8 @@ def main(argv=None):
     except SystemExit as e:                             # a broken config: `run` still runs the job (fail open)
         if a.cmd != "run" or not command or not isinstance(e.code, str):
             raise
+        if glass_busy():
+            return BUSY
         why = e.code.replace("studio_lock: ", "", 1)
         say("ran unbooked because the config can't be used (%s). Your command runs now without a booking." % why,
             state="ran_unbooked", why=why)

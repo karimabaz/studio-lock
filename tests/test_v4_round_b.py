@@ -130,5 +130,32 @@ class Resume(Base):
         self.assertTrue(stopped(p.pid))
 
 
+class GlassFailOpen(Base):
+    """Review 3: while the glass is broken, no fail-open branch starts a job (a broken config, Studio Lock's error)."""
+    def test_a_broken_config_never_runs_a_job_in_lockdown(self):
+        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso()})
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            f.write("{not json")
+        marker = os.path.join(self.home, "ran")
+        code, out = self.cli("run", "--", *self.py("open(%r, 'w').close()" % marker))
+        self.assertEqual(code, 75, out)
+        self.assertIn("broke the glass", out)
+        self.assertFalse(os.path.exists(marker))
+        os.remove(os.path.join(self.home, "lockdown.json"))
+        code, out = self.cli("run", "--", *self.py("open(%r, 'w').close()" % marker))
+        self.assertEqual(code, 0, out)                  # without the lockdown it still fails open
+        self.assertIn("ran unbooked", out)
+
+    def test_studio_locks_own_error_never_runs_a_job_in_lockdown(self):
+        self.in_home()
+        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso()})
+        a = mock.Mock(owner="a", job="j", minutes=1.0, task_type="other", resources=[], cpu=None, mem=None,
+                      gpu=False, wait=0, ticket=False)
+        with mock.patch.object(sl, "claim", side_effect=RuntimeError("boom")), \
+                mock.patch.object(sl, "zero_flags", return_value=None), \
+                mock.patch.object(sl.subprocess, "call", side_effect=AssertionError("the job ran")):
+            self.assertEqual(sl.run_command(sl.load_config(sl.config_path()), a, ["x"]), 75)
+
+
 if __name__ == "__main__":
     unittest.main()
