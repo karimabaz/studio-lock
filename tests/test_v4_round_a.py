@@ -418,5 +418,55 @@ class CatalogCommands(Base):
         self.assertEqual([x[0]["name"] for x in sl.relief_tools()], ["ollama", "lm-studio"])
 
 
+class AgentsKeepToThemselves(Jobs):
+    """Security 9 and 16: no runaway tickets, and agents can't undo each other's work or reach Urgent."""
+    def test_tickets_are_capped_per_owner_and_overall(self):
+        r = sleeper(self)                                 # a stand-in runner (the tests stop it afterwards)
+        for i in range(sl.TICKETS_PER_OWNER):
+            sl.save_ticket({"id": "t%08x" % (0xa0 + i), "state": "waiting", "owner": "a", "job": "j%d" % i,
+                            "runner_pid": r.pid, "runner_start": sl.pid_start(r.pid),
+                            "host": socket.gethostname(), "created": sl.iso()})
+        code, out = self.cli("start", "--owner", "a", "--", *self.py("pass"))
+        self.assertEqual(code, 75, out)
+        self.assertIn("already has 8 tickets", out)
+        with mock.patch.object(sl, "TICKETS_TOTAL", 8):
+            from io import StringIO
+            with mock.patch("sys.stdout", new_callable=StringIO) as out:
+                got = sl._start_ticket({}, mock.Mock(owner="b", job="x"), ["true"], None, None)
+        self.assertIsNone(got)
+        self.assertIn("8 tickets already wait or run", out.getvalue())
+
+    def test_another_agent_cant_release_a_running_job(self):
+        p, f, h = self.job()
+        self.board(holds=[dict(h, pid=p.pid, pid_start=sl.pid_start(p.pid))])
+        code, out = self.cli("release", "--owner", "a", "--hold", h["id"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("its own run releases it", out)
+        self.assertEqual(len(self.read_board()["holds"]), 1)
+        claimed = self.hold(2, id="c1", owner="a", job="manual", via="claim")
+        self.board(holds=[claimed])
+        self.assertEqual(self.cli("release", "--owner", "a", "--hold", "c1")[0], 0)   # a claim: as in v3
+
+    def test_only_its_owner_cancels_a_ticket(self):
+        r = sleeper(self)
+        sl.save_ticket({"id": "t000000c1", "state": "waiting", "owner": "a", "job": "j",
+                        "runner_pid": r.pid, "runner_start": sl.pid_start(r.pid),
+                        "host": socket.gethostname(), "created": sl.iso()})
+        code, out = self.cli("ticket", "cancel", "t000000c1", "--owner", "b")
+        self.assertEqual(code, 1, out)
+        self.assertIn("belongs to a", out)
+        self.assertFalse(os.path.exists(sl.ticket_file("t000000c1", "cancel")))
+        code, out = self.cli("ticket", "cancel", "t000000c1", "--owner", "a")
+        self.assertTrue(os.path.exists(sl.ticket_file("t000000c1", "cancel")), out)
+
+    def test_a_ready_by_time_never_reaches_urgent_or_pauses_others(self):
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"ready_by": "urgent"})
+        pr = sl.load_priorities()
+        q = {"owner": "x", "job": "j", "ready_by": sl.iso(), "expected_minutes": 5}
+        self.assertEqual(sl.level_of(q, pr)[0], "high")
+        self.assertIsNone(sl.person_level(q, pr))
+
+
 if __name__ == "__main__":
     unittest.main()

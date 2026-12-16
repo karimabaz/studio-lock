@@ -217,7 +217,7 @@ class Tickets(Base):
         self.board(holds=[self.hold(47)])
         code, out = self.cli("start", "--owner", "a", "--mem", "4", "--", *self.py("pass"))
         tid = self.ticket_id(out)
-        code, out = self.cli("ticket", "cancel", tid)
+        code, out = self.cli("ticket", "cancel", tid, "--owner", "a")     # its owner (security 16)
         self.assertEqual(code, 0, out)
         code, out = self.cli("ticket", "status", tid, "--wait", "20")
         self.assertIn("canceled", out)
@@ -229,7 +229,7 @@ class Tickets(Base):
             if self.cli("ticket", "status", tid)[1].find("running") >= 0:
                 break
             time.sleep(0.2)
-        code, out = self.cli("ticket", "cancel", tid)
+        code, out = self.cli("ticket", "cancel", tid, "--owner", "a")
         self.assertEqual(code, 1)
         self.assertIn("never stops a running job", out)
 

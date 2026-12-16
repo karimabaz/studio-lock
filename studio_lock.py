@@ -1979,6 +1979,14 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
         nap(min(WAIT_STEP_SECONDS, max(1, deadline - time.time())), deadline)
 
 
+def release_ok(h):
+    """May this process release the booking? A gated owner's run or ticket booking whose job still runs is released
+    only by its own run (the process that booked it), so one agent can't free another's room while its job runs."""
+    if h.get("via") not in ("run", "ticket") or h.get("stand_in") or not v4_owner(h.get("owner")) or hold_stale(h):
+        return True
+    return os.getpid() in {int(x) for x in (h.get("pid"), h.get("runner_pid")) if str(x or "").isdigit()}
+
+
 def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None, measured=None, extra=None,
             quiet=False):
     for attempt in range(6):
@@ -1991,6 +1999,8 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
                 elif not everything:
                     claims = [h for h in mine if h.get("via") == "claim"]
                     mine = sorted(claims or mine, key=lambda h: h["started"])[-1:]
+                held = [h for h in mine if not release_ok(h)]
+                mine = [h for h in mine if release_ok(h)]
                 gone = {h["id"] for h in mine}
                 b["holds"] = [h for h in b["holds"] if h["id"] not in gone]
                 tidy(b)
@@ -2003,6 +2013,10 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
                     state="release_later")
                 return 1
             time.sleep(5)
+    if held and not mine and not quiet:
+        say("not released: %s's %r is a job Studio Lock runs (booking %s); its own run releases it when the job ends. "
+            "Nothing to do." % (owner, held[0].get("job"), held[0]["id"]), state="not_released", booking=held[0]["id"])
+        return 1
     if not mine and not quiet:
         say("%s has nothing booked%s. Nothing to release." % (owner, " as %s" % hold_id if hold_id else ""),
             state="nothing_booked")
@@ -5258,6 +5272,9 @@ def _hours_match(span, hour):
     return a <= hour < b if a < b else (hour >= a or hour < b)
 
 
+READY_BY_WHY = "close to its ready-by time, set by you"
+
+
 def level_of(q, pr):
     """(level, where it came from) for a waiting job or booking. The most specific setting wins: the person's for
     this job; its agent's own (Low or Normal only); the person's for jobs within an hour of their ready-by time; for
@@ -5272,7 +5289,8 @@ def level_of(q, pr):
     rb = parse_time(q.get("ready_by"))
     if rb and d.get("ready_by") in LEVELS and (
             (rb - now()).total_seconds() / 60 - float(q.get("expected_minutes") or 0)) < 60:
-        return d["ready_by"], "close to its ready-by time, set by you"
+        return LEVELS[min(LEVELS.index(d["ready_by"]), LEVELS.index("high"))], READY_BY_WHY   # an agent picks the
+        #                                                                       time: never Urgent from that alone
     for kind, val in (("owners", q.get("owner")), ("types", q.get("type"))):
         lvl = (d.get(kind) or {}).get(val)
         if lvl in LEVELS:
@@ -5684,11 +5702,25 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
         return _start_ticket(cfg, a, command, cmd_key, busy_why)
 
 
+TICKETS_PER_OWNER = 8           # live (waiting or running) tickets one owner may have
+TICKETS_TOTAL = 64              # and everyone together: each is a process of its own
+
+
 def _start_ticket(cfg, a, command, cmd_key, busy_why):
     cwd = os.getcwd()
     t = live_ticket(a.owner, command)
     if t:
         return t
+    live = [x for x in (ticket_check(x) for x in all_tickets()) if x and x.get("state") in TICKET_LIVE]
+    mine = [x for x in live if x.get("owner") == a.owner]
+    if len(mine) >= TICKETS_PER_OWNER or len(live) >= TICKETS_TOTAL:
+        why = ("%s already has %d tickets waiting or running (at most %d)" % (a.owner, len(mine), TICKETS_PER_OWNER)
+               if len(mine) >= TICKETS_PER_OWNER else "%d tickets already wait or run on this computer (at most %d)"
+               % (len(live), TICKETS_TOTAL))
+        say("BUSY, %s. Nothing was queued. Do other work, then try again when one of yours is done (`studio_lock "
+            "ticket list`)." % why, state="busy", why=why, exit_code=BUSY)
+        log_event("busy", owner=a.owner, job=a.job, why="ticket cap")
+        return None
     gpu = bool(a.gpu) or "gpu" in (a.resources or [])
     names = sorted(set(check_name(n) for n in (a.resources or []) if n != "gpu"))
     t = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": a.owner, "job": a.job, "type": a.task_type,
@@ -6176,6 +6208,14 @@ def ticket_command(a, cfg):
             lines = lines[-200:]
         print("\n".join(lines))
         return 0
+    t = read_ticket(a.id)
+    me = getattr(a, "owner", None) or infer_owner()
+    if t and t.get("owner") != me and v4_owner(t.get("owner")):
+        ok, why = person_confirms("cancel %s's ticket %s (%r)" % (t.get("owner"), a.id, t.get("job")))
+        if not ok:
+            say("not canceled: ticket %s belongs to %s, and only its owner (or the person) cancels it: %s. Nothing to "
+                "do." % (a.id, t.get("owner"), why), state="not_canceled", ticket=a.id)
+            return 1
     t, why = ticket_cancel(a.id)
     if t is None or why:
         say("not canceled: %s. Nothing to do." % why, state="not_canceled", ticket=a.id)
@@ -7740,8 +7780,8 @@ def width_note(cfg, h, owner, job, command=None):
 # without swap only the first step applies.
 
 def person_level(q, pr):
-    lvl, src = level_of(q, pr)
-    return lvl if lvl in ("high", "urgent") and src and "set by you" in src else None
+    lvl, src = level_of(q, pr)       # a ready-by time is the agent's choice: it never holds or pauses others
+    return lvl if lvl in ("high", "urgent") and src and "set by you" in src and src != READY_BY_WHY else None
 
 
 def urgent_refusal(b, me, m, pr):
@@ -8628,6 +8668,7 @@ Every line it prints says what to do next.
       Waits up to 40 seconds. Exit 75: not finished yet, ask again. Otherwise the exit code is the job's own (1 if
       it was canceled or lost, 2 for an unknown ticket), and the last lines of its output are shown.
   python studio_lock.py ticket log <ticket>      the job's output    |    ticket cancel <ticket>   take it out of line
+      (only its owner cancels it: add the same --owner you started it with, if you gave one)
   python studio_lock.py status                   what is running and waiting, and why
 
 Before the -- you may name things only one job can use at a time: a configured phone, desktop (mouse and keyboard),
@@ -8714,6 +8755,8 @@ def main(argv=None):
     tk.add_argument("--wait", type=float, nargs="?", const=TICKET_WAIT_SECONDS, default=0,
                     help="seconds to wait for it to finish (default 40 when given without a number; at most 40)")
     tk.add_argument("--all", action="store_true", help="the whole log")
+    tk.add_argument("--owner", help="who is asking (default: $STUDIO_LOCK_OWNER, else the agent and folder); only a "
+                                    "ticket's owner cancels it")
     tk.add_argument("--json", action="store_true", help="one JSON object")
     pq = sub.add_parser("priority", help="the person's priorities (each change is confirmed at your own terminal)",
                         formatter_class=raw, description=(
