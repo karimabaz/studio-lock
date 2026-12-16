@@ -5963,10 +5963,15 @@ def audit(action, text, done=True, **row):
     row = {k: (redact(v) if isinstance(v, str) else v) for k, v in row.items() if v is not None}
     row = dict({"time": iso(), "action": action, "done": bool(done), "what": redact(text)}, **row)
     try:
-        p = path("audit.jsonl")
-        os.makedirs(home_dir(), exist_ok=True)
+        p = person_path("audit.jsonl")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
         if os.path.exists(p) and os.path.getsize(p) > AUDIT_ROTATE_BYTES:
-            replace_retry(p, p + ".1")
+            try:
+                with BoardLock(p + ".lock", wait=2):     # two processes never rotate it twice (losing the first)
+                    if os.path.getsize(p) > AUDIT_ROTATE_BYTES:
+                        replace_retry(p, p + ".1")
+            except (BoardError, OSError):
+                pass
         with open(p, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
     except OSError:
@@ -6655,8 +6660,8 @@ def make_room(b, me, c, m, pr, pick):
             audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), done=False)
         return False
     try:
-        with BoardLock(path("guard.lock"), wait=5):
-            d = _read_json(path("paused.json"), {}) or {}
+        with BoardLock(person_path("guard.lock"), wait=5):
+            d = _read_json(person_path("paused.json"), {}) or {}
             t, done = proc_table(), []
             for h in pick:
                 x = pause_job(h, t, "priority", why, for_key=wait_key(me), level=level_of(h, pr)[0])
@@ -6666,7 +6671,7 @@ def make_room(b, me, c, m, pr, pick):
                     audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), owner=h.get("owner"),
                           job=h.get("job"), ticket=h.get("ticket"))
                     log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why)
-            write_json(path("paused.json"), {"items": (d.get("items") or []) + done})
+            write_json(person_path("paused.json"), {"items": (d.get("items") or []) + done})
     except BoardError:
         return False
     for x in done:
@@ -6926,7 +6931,7 @@ def guard_tick(force=False, startup=False, cfg=None):
     """One look by the memory guard (at most every 2 seconds, by whichever Studio Lock process gets there first).
     Returns its state, or None when another process is looking right now or something went wrong."""
     try:
-        with BoardLock(path("guard.lock"), wait=1):
+        with BoardLock(person_path("guard.lock"), wait=1):
             st, marks = _guard_tick(force, startup, cfg)
     except BoardError:
         return None
@@ -6941,7 +6946,7 @@ def guard_tick(force=False, startup=False, cfg=None):
 
 def _guard_tick(force, startup, cfg):
     tnow, host = time.time(), socket.gethostname()
-    st = _read_json(path("guard.json"), {}) or {}
+    st = _read_json(person_path("guard.json"), {}) or {}
     if not force and tnow - float(st.get("t") or 0) < GUARD_TICK_SECONDS:
         return st, []
     pr = load_priorities()
@@ -6960,12 +6965,12 @@ def _guard_tick(force, startup, cfg):
         b = {"holds": [], "queue": [], "down": {}}
     holds = [h for h in b["holds"] if h.get("host") in (None, host) and v4_owner(h.get("owner"))
              and h.get("job_pid") and h.get("via") in ("run", "ticket") and not h.get("stand_in")]
-    d = _read_json(path("paused.json"), {}) or {}
+    d = _read_json(person_path("paused.json"), {}) or {}
     items = [x for x in d.get("items") or [] if isinstance(x, dict) and x.get("procs")]
     t = proc_table() if holds or items or level != "normal" else {}
     if not t and (holds or items):                      # the process list couldn't be read: change nothing now
         st.update(t=tnow, time=iso(), level=level, why=why)
-        write_json(path("guard.json"), st)
+        write_json(person_path("guard.json"), st)
         return st, []
     trees = {}
     for h in holds:                                     # each job tree's size over the last minute
@@ -7065,8 +7070,8 @@ def _guard_tick(force, startup, cfg):
     elif level == "normal":
         st.pop("relief_cpu", None)
     if keep != items or d.get("items") != keep:
-        write_json(path("paused.json"), {"items": keep})
-    write_json(path("guard.json"), st)
+        write_json(person_path("paused.json"), {"items": keep})
+    write_json(person_path("guard.json"), st)
     return st, marks
 
 
@@ -7099,7 +7104,7 @@ def relief_main():
     """`_relief`: one unload pass (one at a time), from the guard's saved samples."""
     try:
         with BoardLock(path("relief.lock"), wait=0):
-            st = _read_json(path("guard.json"), {}) or {}
+            st = _read_json(person_path("guard.json"), {}) or {}
             try:
                 b = load_board()
             except BoardError:
@@ -7135,13 +7140,13 @@ def mark_paused(marks):
 
 
 def paused_item(hold_id):
-    return next((x for x in (_read_json(path("paused.json"), {}) or {}).get("items") or []
+    return next((x for x in (_read_json(person_path("paused.json"), {}) or {}).get("items") or []
                  if x.get("hold") == hold_id), None)
 
 
 def guard_hold(cfg=None):
     """Why the memory guard holds new starts right now, or None."""
-    st = _read_json(path("guard.json"), {}) or {}
+    st = _read_json(person_path("guard.json"), {}) or {}
     if st.get("level") not in ("tight", "critical") or time.time() - float(st.get("t") or 0) > 30:
         return None
     pr = load_priorities()
@@ -7154,12 +7159,12 @@ def guard_hold(cfg=None):
 
 
 def guard_status():
-    st = _read_json(path("guard.json"), {}) or {}
+    st = _read_json(person_path("guard.json"), {}) or {}
     fresh = time.time() - float(st.get("t") or 0) <= 30
     return {"mode": setting("guard"), "level": st.get("level") if fresh else None,
             "why": st.get("why") if fresh else None, "growing": st.get("growing") if fresh else None,
             "paused": [{x: i.get(x) for x in ("hold", "owner", "job", "ticket", "kind", "why", "ask", "time")}
-                       for i in (_read_json(path("paused.json"), {}) or {}).get("items") or []]}
+                       for i in (_read_json(person_path("paused.json"), {}) or {}).get("items") or []]}
 
 
 def guard_command(a):
@@ -7183,8 +7188,8 @@ def guard_command(a):
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
-    with BoardLock(path("guard.lock"), wait=30):
-        d = _read_json(path("paused.json"), {}) or {}
+    with BoardLock(person_path("guard.lock"), wait=30):
+        d = _read_json(person_path("paused.json"), {}) or {}
         item = next((i for i in d.get("items") or [] if i.get("hold") == x["hold"]), None)
         if item:
             t = proc_table()
@@ -7195,7 +7200,7 @@ def guard_command(a):
             if a.action == "stop":                      # the person's own decision, at their terminal
                 _stop_tree({p: (s, g) for p, s, g in item["procs"]})
             d["items"] = [i for i in d["items"] if i is not item]
-            write_json(path("paused.json"), d)
+            write_json(person_path("paused.json"), d)
     mark_paused([(x, None)])
     if a.action == "allow":
         with BoardLock():
@@ -7303,13 +7308,13 @@ def break_glass():
             save_board(b)
     except BoardError:
         board_ok, keep = False, [h for h in b["holds"] if h not in mine]
-    items = (_read_json(path("paused.json"), {}) or {}).get("items") or []
+    items = (_read_json(person_path("paused.json"), {}) or {}).get("items") or []
     for x in items:                                     # a paused job is resumed first, so it can end cleanly
         resume_item(x, t)
     if t:
         try:
-            with BoardLock(path("guard.lock"), wait=90):
-                write_json(path("paused.json"), {"items": []})
+            with BoardLock(person_path("guard.lock"), wait=90):
+                write_json(person_path("paused.json"), {"items": []})
         except BoardError:
             pass                                        # the guard drops them by itself once their processes end
     for tk in all_tickets():
