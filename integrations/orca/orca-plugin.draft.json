@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "data",
+  "id": "studio-lock",
+  "name": "Studio Lock by B7",
+  "version": "4.0.0",
+  "description": "Shares one computer between many AI agents: heavy jobs take turns by memory, graphics card and shared devices.",
+  "author": {
+    "name": "B7 Collective LLC"
+  },
+  "repository": "https://github.com/karimabaz/studio-lock",
+  "license": "Apache-2.0",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "contributes": {
+    "skills": [],
+    "mcpServers": [],
+    "hooks": []
+  }
+}

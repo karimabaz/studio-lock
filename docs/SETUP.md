@@ -1,0 +1,129 @@
+# Setting up AI agent tools for Studio Lock
+
+`studio_lock setup` tells the AI agent tools on a computer about Studio Lock in one step, and `studio_lock setup
+--undo` takes it back. This page says what it changes for each tool, where, and which official page says that the
+tool reads that file.
+
+## How to use it
+
+```
+python3 studio_lock.py setup --dry-run              # anyone (an agent too): show every change as a diff, write nothing
+python3 studio_lock.py setup                        # the person: the same diff, then the typed word, then file by file
+python3 studio_lock.py setup --yes                  # the person: after the typed word, every shown file at once
+python3 studio_lock.py setup --tool claude --tool codex --project ~/code/my-app
+python3 studio_lock.py setup --undo [--tool NAME]   # take it back (also shown first; --dry-run works here too)
+```
+
+Without `--tool`, setup works on the tools it finds: a documented settings folder exists, or the tool's program is
+on PATH. It never opens a sign-in file to find out.
+
+**Who may write.** Setup changes how other programs behave, so writing belongs to the person at the computer, like
+installing the service. A real run asks for the typed word at the computer's own terminal (`person_confirms`, the
+same check every person-only command uses); inside an agent it refuses and says to use `--dry-run`. `--yes` only
+skips the file-by-file questions after that word. It can't replace the word, because an agent can type `--yes` as
+easily as a person can.
+
+**What it keeps.** Studio Lock's home gets `setup/manifest.json`. For each file it lists the tools, whether setup made
+the file or edited it, the file's SHA-256 before and after, the keys it created, and a copy of the file as it was
+(`setup/backups/`, private to this user). If a file seems to hold a key or token, no copy is kept, only the hashes.
+Files are written in one step (a temporary file, then a rename), keep their permissions, and a linked file stays
+linked.
+
+**Undo.** If a file is unchanged since setup (same hash), undo puts it back exactly as it was, byte for byte, or
+removes it if setup made it. If anything changed it since (the tool itself, or another program such as the B7
+Launcher's PC companion adding its own hooks), undo removes only Studio Lock's own entries, each marked
+`studio-lock:setup`, and shows the diff. Nobody else's entries are removed or moved. A skill or rules file that setup
+made and someone then edited is left in place.
+
+**Markers.** Hook commands carry `studio-lock:setup` as an argument. Markdown blocks sit between
+`<!-- studio-lock:setup begin ... -->` and `<!-- studio-lock:setup end -->`. Skill files carry
+`managed-by: studio-lock:setup` in their metadata, and rules files carry a marker comment.
+
+## The hooks, and why they never block
+
+Hooks are added only where a tool documents a hook that can add a note for the agent without deciding anything:
+
+| Tool | Event | What Studio Lock's hook does |
+|---|---|---|
+| Claude Code | `PreToolUse` (matcher `Bash`), timeout 5 s | If the command looks heavy (a build, test suite, render or local AI model) and doesn't already go through Studio Lock, it returns `additionalContext` suggesting `studio_lock run`. It never returns a `permissionDecision` and never changes the command. |
+| Claude Code | `SessionEnd`, timeout 1 s | Clears bookings whose processes are gone and places in line whose runners died (as any Studio Lock command does). It stops nothing. |
+| Codex | `PreToolUse` (matcher `^Bash$`), `SessionEnd` | The same. Codex runs a new hook only after the person reviews it in `/hooks`. |
+| Cursor | `sessionStart`, timeout 5 s | Returns `additional_context` with the short guide (Cursor keeps user rules in its settings, not in a file). |
+
+Every hook is fail-open:
+- The hook command is `"<python>" -I -c "..."`. If studio_lock.py is gone, it exits 0 at once. It never exits 2,
+  which Claude Code, Codex and Cursor read as "block". `-I` keeps a project folder from planting a Python module.
+- `studio_lock hook ...` skips the normal argument parser (whose errors exit 2). It catches every error, waits at
+  most 2 seconds for its input, and exits 0.
+- Cursor also runs the hooks in `~/.claude/settings.json` (its "third-party hooks", on by default). There, Studio
+  Lock's Claude Code `PreToolUse` hook exits 1. Cursor documents that as "logged, and the action proceeds"; Cursor
+  doesn't document what an empty or Claude-shaped answer does, and an unexpected answer can block.
+- Hooks are only ever written at the user level. A project's `.claude/settings.json` is also read by Copilot CLI,
+  whose `preToolUse` command hooks deny the tool call when the hook crashes (for example, when Python is missing).
+- No hook for Copilot CLI (its `preToolUse` fails closed), Antigravity (its `PreToolUse` returns only decisions, with no
+  context field), OpenCode (its hooks are JavaScript plugins), Cline or Amp. Instructions and skills cover them.
+
+An MCP server is optional. Setup doesn't write MCP settings, because those files often hold other servers' tokens. If
+a tool needs one, add a stdio server named `studio-lock` that runs `<python> <path>/studio_lock.py mcp`.
+
+## What setup writes for each tool
+
+User level is the default. `--project DIR` also adds the project's files (last table).
+
+| Tool | File (user level) | Mechanism | OS paths | Source | Checked |
+|---|---|---|---|---|---|
+| Claude Code | `~/.claude/skills/studio-lock/SKILL.md` | skill (made) | `~` is HOME, or the user profile on Windows | [code.claude.com/docs/en/skills](https://code.claude.com/docs/en/skills) | 2026-12-16 |
+| Claude Code | `~/.claude/settings.json` | hooks (marked entries) | same | [code.claude.com/docs/en/hooks](https://code.claude.com/docs/en/hooks) | 2026-12-16 |
+| Codex | `~/.agents/skills/studio-lock/SKILL.md` | skill (made, shared) | same | [learn.chatgpt.com/docs/build-skills](https://learn.chatgpt.com/docs/build-skills.md) | 2026-12-16 |
+| Codex | `$CODEX_HOME/AGENTS.md` (`AGENTS.override.md` if that is in use) | marked block | `~/.codex` by default | [learn.chatgpt.com/docs/agent-configuration/agents-md](https://learn.chatgpt.com/docs/agent-configuration/agents-md.md) | 2026-12-16 |
+| Codex | `$CODEX_HOME/hooks.json` (skipped if `config.toml` has a `[hooks]` table) | hooks (marked entries) | `~/.codex`, `%USERPROFILE%\.codex` | [learn.chatgpt.com/docs/hooks](https://learn.chatgpt.com/docs/hooks.md) | 2026-12-16 |
+| Antigravity | `~/.gemini/config/rules/studio-lock.md` (`trigger: always_on`) | rules file (made) | `%USERPROFILE%\.gemini\config` on Windows | [antigravity.google/docs/customization-discovery](https://antigravity.google/docs/customization-discovery/), [rules](https://www.antigravity.google/docs/ide/rules) | 2026-12-16 |
+| Antigravity | `~/.agents/skills/studio-lock/SKILL.md` | skill (shared) | same | [antigravity.google/docs/customization-discovery](https://antigravity.google/docs/customization-discovery/) | 2026-12-16 |
+| Cursor | `~/.agents/skills/studio-lock/SKILL.md` | skill (shared) | same | [cursor.com/docs/skills](https://docs.grok.com/build/agents-window/skills.md) (cursor.com now redirects there) | 2026-12-16 |
+| Cursor | `~/.cursor/hooks.json` | `sessionStart` hook (marked entry) | same | [cursor.com/docs/hooks](https://docs.grok.com/build/agents-window/hooks.md), [third-party hooks](https://docs.grok.com/build/agents-window/reference/third-party-hooks.md) | 2026-12-16 |
+| Copilot CLI | `$COPILOT_HOME/copilot-instructions.md` | marked block | `~/.copilot` by default | [docs.github.com: add custom instructions](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions) | 2026-12-16 |
+| Copilot CLI | `~/.agents/skills/studio-lock/SKILL.md` | skill (shared) | same | [docs.github.com: customization cheat sheet](https://docs.github.com/en/copilot/reference/customization-cheat-sheet) | 2026-12-16 |
+| OpenCode | `~/.config/opencode/AGENTS.md` (not made if it is missing while `~/.claude/CLAUDE.md` exists, since OpenCode reads that file only then) | marked block | `~/.config/opencode` | [opencode.ai/docs/rules](https://opencode.ai/docs/rules/) | 2026-12-16 |
+| OpenCode | `~/.agents/skills/studio-lock/SKILL.md` | skill (shared) | same | [opencode.ai/docs/skills](https://opencode.ai/docs/skills/) | 2026-12-16 |
+| Cline | `~/.cline/skills/studio-lock/SKILL.md` | skill (made) | `C:\Users\NAME\.cline\skills` on Windows | [docs.cline.bot/customization/skills](https://docs.cline.bot/customization/skills.md) | 2026-12-16 |
+| Cline | `~/Documents/Cline/Rules/studio-lock.md` | rules file (made) | `Documents\Cline\Rules` on Windows | [docs.cline.bot/customization/cline-rules](https://docs.cline.bot/customization/cline-rules.md) | 2026-12-16 |
+| Amp | `~/.config/amp/AGENTS.md` | marked block | `$HOME/.config/amp` | [ampcode.com/docs/customize/agents-md](https://ampcode.com/docs/customize/agents-md) | 2026-12-16 |
+| Amp | `~/.agents/skills/studio-lock/SKILL.md` | skill (shared) | same | [ampcode.com/manual/agent-skills](https://ampcode.com/manual/agent-skills.md) | 2026-12-16 |
+
+A shared file (`~/.agents/skills/studio-lock/SKILL.md`) is removed only when the last tool that uses it is undone.
+
+| `--project DIR` | Read by | Mechanism |
+|---|---|---|
+| `DIR/AGENTS.md` (not made if the folder has `CLAUDE.md` or `AGENT.md` but no `AGENTS.md`, since Amp and OpenCode read those only without one) | Codex, Antigravity, Cursor, Copilot CLI, OpenCode, Cline, Amp | marked block |
+| `DIR/.agents/skills/studio-lock/SKILL.md` | Codex, Antigravity, Cursor, Copilot CLI, OpenCode, Amp | skill (made) |
+| `DIR/.claude/skills/studio-lock/SKILL.md` (with Claude Code or Cline) | Claude Code, Cline, Copilot CLI, OpenCode, Amp | skill (made) |
+
+The skill follows the open Agent Skills format ([agentskills.io/specification](https://agentskills.io/specification)):
+a folder named `studio-lock` with `SKILL.md`, and frontmatter `name`, `description`, `license` and `metadata`. The
+repository's copy is `skills/studio-lock/SKILL.md`, and the block's template is `docs/AGENTS-block.md`. Setup writes
+the same text with this computer's own Python and studio_lock.py paths filled in.
+
+## Other catalogs
+
+- **OpenClaw**: `integrations/openclaw/studio-lock/SKILL.md` follows OpenClaw's skill format
+  ([docs.openclaw.ai/tools/creating-skills](https://docs.openclaw.ai/tools/creating-skills.md), checked 2026-12-16).
+  Its single-line `metadata` asks for `python3`, `python` or `py` on PATH. To use it, copy the folder into an OpenClaw
+  skills folder (for example `~/.openclaw/workspace/skills/`). Setup doesn't install it.
+- **Orca**: `integrations/orca/orca-plugin.draft.json` is a draft, not at the repository root on purpose. Its fields
+  follow Orca's manifest reference ([plugin-manifest.md](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-manifest.md)
+  and [orca.dev/plugins/add](https://orca.dev/plugins/add), checked 2026-12-16). Orca reserves the `skills`,
+  `mcpServers` and `hooks` contribution keys, which must stay empty until their formats ship, so a Studio Lock
+  plugin has nothing to contribute yet. It hasn't been run through `pnpm validate:plugin`. Listing it would also
+  mean adding the `orca-plugin` topic to the repository and pushing a version tag; that is the owner's call. Move it
+  to `orca-plugin.json` at the root once Orca ships skills or MCP servers.
+
+## Not verified
+
+- Cursor doesn't document what an empty answer from a `preToolUse` hook does (hence the exit 1 above), and it doesn't
+  say whether `permission` is optional.
+- Copilot CLI's custom instructions page doesn't mention `~/.agents/skills`; its customization cheat sheet lists it
+  as a personal skill location without naming the CLI.
+- Cline's skills page doesn't mention `~/.agents/skills`, so Cline gets its own skill copy.
+- Antigravity's hooks page doesn't say whether it runs Claude Code's hooks.
+- OpenCode and Amp state `~/.config/...` paths without a separate Windows path; setup uses the same path under the
+  user profile.
