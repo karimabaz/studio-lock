@@ -56,6 +56,16 @@ class SamplerForgets(Base):
         self.assertIn(5047, s.seen)                     # the newest is still there between looks
         self.assertLessEqual(len(s.seen), 13)           # not all 48
 
+    def test_a_failed_reading_forgets_nothing(self):
+        self.in_home()
+        with mock.patch.object(sl, "proc_table", return_value={}):
+            s = sl.Sampler(["make"])
+        s.gpu_on, s.disk0, s.n = False, None, 11
+        s.seen.update({4001: (1, "x"), 4002: (1, "y")})
+        with mock.patch.object(sl, "proc_table", return_value={}):   # ps timed out under a heavy build
+            s.sample(4000)
+        self.assertEqual(sorted(s.seen), [4001, 4002])
+
 
 class TimingKept(Base):
     """Leak 3: timing tags kept for runs another process released (the MCP mode releases for agents)."""
@@ -80,14 +90,14 @@ n = int(open(c).read()) if os.path.exists(c) else 0
 open(c, "w").write(str(n + 1))
 with open(c + ".ppid", "a") as f:
     f.write("%d\n" % os.getppid())
-if n == 0 and sys.argv[3] == "handback":
+if n == 0 and sys.argv[3] in ("handback", "stale"):
     sl._handback()                    # started by a restart: hands back to its starter and ends here
     sys.exit(98)
 sys.exit(int(sys.argv[4]))
 """
 
 PARENT = r"""
-import sys
+import os, sys
 sys.path.insert(0, sys.argv[1])
 import studio_lock as sl
 sl.IS_WIN = True                      # the Windows path: start the new code and wait for it
@@ -107,6 +117,9 @@ if sys.platform != "win32":
 sl._restart.update(argv=["status"])
 child = [sys.executable, "-c", sys.argv[2], sys.argv[1], sys.argv[3], sys.argv[4], sys.argv[5]]
 sl.self_command = lambda argv, py=None, script=None: child
+if sys.argv[4] == "stale":            # the mark can't be removed (an antivirus holding the new file, say)
+    real_remove = os.remove
+    os.remove = lambda p: (_ for _ in ()).throw(OSError("locked")) if "handback-" in p else real_remove(p)
 sl.restart()
 """
 
@@ -130,9 +143,14 @@ class HandBack(Base):
         self.assertFalse([n for n in os.listdir(self.home) if n.startswith("handback-")])
 
     def test_a_job_exit_code_that_looks_alike_never_starts_it_again(self):
-        p, ppids = self.go("plain", sl.RESTART_HANDBACK % 256)
-        self.assertEqual(p.returncode, sl.RESTART_HANDBACK % 256)
+        p, ppids = self.go("plain", sl.RESTART_CODE)
+        self.assertEqual(p.returncode, sl.RESTART_CODE)
         self.assertEqual(len(ppids), 1)                 # no mark: an ordinary exit code, passed on
+
+    def test_a_mark_left_behind_never_counts_for_the_next_start(self):
+        p, ppids = self.go("stale", sl.RESTART_CODE)   # handed back once, then the job itself exits alike
+        self.assertEqual(p.returncode, sl.RESTART_CODE, p.stderr)
+        self.assertEqual(len(ppids), 2)                 # never a third start: the job never runs twice
 
     def test_a_stray_value_is_ignored(self):
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_RESTARTED_BY": "1:2:zz"}):
@@ -188,6 +206,23 @@ class LeanStart(Base):
         self.assertEqual(args.split()[1], "-c")
         if rss.strip().isdigit():
             self.assertLess(int(rss), 40000)            # compiled before the restart, not by the new process
+
+    def test_a_new_home_is_this_users_alone(self):
+        home = os.path.join(self.home, "fresh-home")
+        old = os.umask(0o022)
+        try:
+            p = subprocess.run([sys.executable, SCRIPT, "run", "--owner", "a", "--job", "j", "--minutes", "1",
+                                "--type", "install", "--", sys.executable, "-c", "pass"], cwd=self.cwd,
+                               env=dict(self.env, STUDIO_LOCK_HOME=home), capture_output=True, text=True, timeout=120)
+        finally:
+            os.umask(old)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(stat.S_IMODE(os.stat(home).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(home, "pycache")).st_mode), 0o700)
+
+    def test_an_empty_home_setting_means_the_usual_home(self):
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": ""}):
+            self.assertEqual(sl.home_dir(), os.path.abspath(os.path.expanduser("~/.studio-lock")))
 
     def test_a_folder_it_cant_write_still_starts_lean(self):
         d, script = self.copy()

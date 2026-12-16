@@ -102,7 +102,7 @@ NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # ---------------------------------------------------------------- places and small helpers
 
 def home_dir():
-    return os.path.abspath(os.path.expanduser(os.environ.get("STUDIO_LOCK_HOME", "~/.studio-lock")))
+    return os.path.abspath(os.path.expanduser(os.environ.get("STUDIO_LOCK_HOME") or "~/.studio-lock"))
 
 
 def path(name):
@@ -688,6 +688,17 @@ def parse_adb(out):
     return found
 
 
+def emulator_avd(serial):
+    """A running Android emulator's AVD name (its stable name, unlike its port), or ""."""
+    try:
+        out = subprocess.run(["adb", "-s", serial, "emu", "avd", "name"], capture_output=True, text=True,
+                             timeout=10).stdout.splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    name = (out[0].strip() if out else "")
+    return "" if name in ("", "OK") or name.startswith("KO") else name
+
+
 def parse_simctl(out):
     """[(udid, name)] of the booted iOS Simulators, from `xcrun simctl list devices booted -j`."""
     try:
@@ -736,14 +747,15 @@ def detect():
                 found[t["name"]]["gpu"] = True
     for serial, model in adb_devices():
         if serial.startswith("emulator-"):              # a running Android emulator: one job at a time, like a phone
-            found["emulator-" + slug(model or serial)] = {"note": "Android emulator (%s, %s)." % (
-                model or "emulator", serial), "adb_serial": serial, "auto": True}
+            avd = emulator_avd(serial)                  # named by its AVD (stable; two emulators share a model)
+            found["emulator-" + slug(avd or serial)] = {"note": "Android emulator (%s)." % (avd or model or serial),
+                                                       "adb_serial": serial, "auto": True}
             continue
         found["phone-" + slug(model or serial)] = {"note": "Android device over adb (%s)." % (model or serial),
                                                    "adb_serial": serial, "auto": True}
     for udid, name in simulators():
-        found["simulator-" + slug(name or udid[-8:])] = {"note": "iOS Simulator (%s)." % (name or udid),
-                                                         "sim_udid": udid, "auto": True}
+        found["simulator-%s-%s" % (slug(name or "device")[:30], slug(udid[:8]))] = {
+            "note": "iOS Simulator (%s, %s)." % (name or "device", udid), "sim_udid": udid, "auto": True}
     for udid in ios_devices():
         found["ios-" + slug(udid[-8:])] = {"note": "iPhone or iPad (%s)." % udid, "ios_udid": udid, "auto": True}
     return found
@@ -786,6 +798,9 @@ def merge_detected(p, quiet=False):
             if new != sorted(mine.get("processes", [])):
                 mine["processes"] = new
                 grown.append(name)
+        elif mine.get("auto") and entry.get("adb_serial") and mine.get("adb_serial") != entry["adb_serial"]:
+            mine["adb_serial"] = entry["adb_serial"]    # an emulator started again on another port
+            grown.append(name)
     if added or grown:
         write_json(p, data, readable=True)
     if not quiet:
@@ -2893,7 +2908,7 @@ DAEMONS = (("gradle", r"gradledaemon"), ("kotlin", r"kotlincompiledaemon"),
            ("ollama", r"(^|[\\/\s])ollama([\s._]|$)"),
            ("docker", r"(^|[\\/\s])(dockerd|com\.docker\.backend|vmmem|vmmemwsl)(\.exe)?(\s|$)|virtualization\.virtualmachine"),
            ("emulator", r"qemu-system|(^|[\\/\s])emulator(64)?(\.exe)?(\s|$)"),
-           ("simulator", r"coresimulator|simulator\.app/"),   # every process of a booted iOS Simulator (macOS)
+           ("simulator", r"coresimulator|[\\/]simulator\.app/"),   # every process of a booted iOS Simulator (macOS)
            ("dotnet", r"vbcscompiler|/nodemode:|(^|[\\/\s])msbuild(\.exe|\.dll)? .*nodereuse:true"),
            ("sccache", r"(^|[\\/\s])sccache(\.exe)?(\s|$)"))
 DAEMON_RE = [(n, re.compile(rx)) for n, rx in DAEMONS]
@@ -3023,7 +3038,7 @@ class Sampler:
                 self.tree_peak = max(self.tree_peak, sum(t[p][2] or 0.0 for p in tree if p not in self.names))
                 for p in tree - {root} - set(self.seen):
                     self.seen[p] = (pid_start(p), _sig(t[p][3]))
-                if self.n % 12 == 0:                    # about once a minute: forget the ones that have ended
+                if t and self.n % 12 == 0:              # about once a minute (on a real reading): forget the ended
                     for p in [p for p in self.seen if p not in t and p not in self.peak]:
                         del self.seen[p]                # (an ended process is never a leftover; a long build
                         #                                  starts thousands, so the list stays the live ones)
@@ -4487,8 +4502,10 @@ SCRIPT_FILE = os.path.abspath(__file__)
 # file runs by path as before. The interpreter's own flags (-X utf8) are kept for a later restart.
 SELF_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.')]; "
              "import os, runpy, importlib.util; p = os.path.abspath(sys.argv[1]); d, f = os.path.split(p); "
-             "sys.pycache_prefix = getattr(sys, 'pycache_prefix', None) or os.path.join(os.path.abspath("
-             "os.path.expanduser(os.environ.get('STUDIO_LOCK_HOME') or '~/.studio-lock')), 'pycache'); "
+             "h = os.path.abspath(os.path.expanduser(os.environ.get('STUDIO_LOCK_HOME') or '~/.studio-lock')); "
+             "[os.makedirs(x, 0o700, exist_ok=True) for x in (h, os.path.join(h, 'pycache'))] if not getattr(sys, "
+             "'pycache_prefix', None) and os.path.isdir(os.path.dirname(h)) else None; "
+             "sys.pycache_prefix = getattr(sys, 'pycache_prefix', None) or os.path.join(h, 'pycache'); "
              "m = f[:-3] if f.endswith('.py') and f[:-3].isidentifier() else None; sys.path.insert(0, d); "
              "s = importlib.util.find_spec(m) if m else None; same = bool(s and s.origin and "
              "os.path.normcase(os.path.realpath(s.origin)) == os.path.normcase(os.path.realpath(p))); "
@@ -4508,13 +4525,23 @@ def compile_for_boot():
         import importlib.util
         import py_compile
         if getattr(sys, "pycache_prefix", None) is None:
+            for d in (home_dir(), path("pycache")):    # in the home, this user's alone like the rest
+                os.makedirs(d, 0o700, exist_ok=True)
             sys.pycache_prefix = path("pycache")        # the same place the boot line uses
         cfile = importlib.util.cache_from_source(SCRIPT_FILE)
-        if os.path.exists(cfile) and os.path.getmtime(cfile) >= os.path.getmtime(SCRIPT_FILE):
-            return
-        py_compile.compile(SCRIPT_FILE, cfile=cfile, doraise=True)
-    except Exception:                                   # the boot line compiles it then, as before
-        pass
+        with open(SCRIPT_FILE, "rb") as f:
+            want = importlib.util.source_hash(f.read())
+        try:
+            with open(cfile, "rb") as f:
+                head = f.read(16)
+            if len(head) == 16 and int.from_bytes(head[4:8], "little") & 1 and head[8:16] == want:
+                return                                  # a copy of exactly this file's text: nothing to do
+        except OSError:
+            pass
+        py_compile.compile(SCRIPT_FILE, cfile=cfile, doraise=True,   # checked by the text's hash, not its time:
+                           invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)   # a copy with an old
+    except Exception:                                   # time or the same size never loads the wrong code; on any
+        pass                                            # trouble the boot line compiles it, as before
 
 
 def self_command(argv, py=None, script=None):
@@ -4807,7 +4834,8 @@ def needs_v4(argv):
                 "STUDIO_LOCK_OWNER")))
 
 
-LEAN_COMMANDS = {"run", "claim", "ticket", "service", "dashboard", "mcp"}    # the ones that can stay running a while
+LEAN_COMMANDS = {"run", "service", "dashboard", "mcp"}  # the ones that can stay running a while
+LEAN_IF_WAITING = {"claim", "ticket"}                   # these only with --wait
 
 
 def lean_start(argv):
@@ -4817,20 +4845,25 @@ def lean_start(argv):
     that Python never gives back; started from the compiled copy (kept in Studio Lock's home), a process needs about
     18 MB. Returns if not."""
     again = os.environ.pop("STUDIO_LOCK_LEAN", None)    # never passed on to a job or another Studio Lock
-    if IS_WIN or again or globals().get("__spec__") is not None or subcommand(argv)[0] not in LEAN_COMMANDS:
-        return
+    cmd = subcommand(argv)[0]
+    if IS_WIN or again or globals().get("__spec__") is not None or not getattr(sys, "orig_argv", None) or not (
+            cmd in LEAN_COMMANDS or cmd in LEAN_IF_WAITING and option(argv, "--wait") not in (None, "0")):
+        return                                          # (before Python 3.10 the interpreter's flags can't be kept)
     name = os.path.basename(SCRIPT_FILE)
     if not (name.endswith(".py") and name[:-3].isidentifier()):
         return
     try:
         if sys.dont_write_bytecode and not os.path.isdir(path("pycache")):
             return                                      # no compiled copy is kept: nothing to gain
-        o = list(getattr(sys, "orig_argv", None) or [])
-        flags = o[1:len(o) - len(sys.argv)] if o else []
+        o = list(sys.orig_argv)
+        flags = o[1:len(o) - len(sys.argv)]
         compile_for_boot()
         os.environ["STUDIO_LOCK_LEAN"] = "1"
-        sys.stdout.flush()
-        sys.stderr.flush()
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except (AttributeError, OSError, ValueError):
+                pass
         os.execv(sys.executable, self_command(argv, [sys.executable] + [f for f in flags if f != "-c"]))
     except (OSError, ValueError, NotImplementedError):
         os.environ.pop("STUDIO_LOCK_LEAN", None)        # carry on as is
@@ -4867,6 +4900,7 @@ def script_changed():
 
 
 RESTART_HANDBACK = 0x5354      # Windows: "start me again on the new file", told to the process that started this one
+RESTART_CODE = RESTART_HANDBACK if os.name == "nt" else RESTART_HANDBACK % 256   # as the starter sees it
 
 
 def _handback():
@@ -4902,9 +4936,10 @@ def restart(drop=(), **env):
         if not IS_WIN:
             os.execv(sys.executable, cmd)
         _handback()                                     # a process started by a restart: its starter starts the new one
-        nonce = secrets.token_hex(8)
-        os.environ["STUDIO_LOCK_RESTARTED_BY"] = "%d:%s:%s" % (os.getpid(), pid_start(os.getpid()), nonce)
+        me = "%d:%s" % (os.getpid(), pid_start(os.getpid()))
         while True:
+            nonce = secrets.token_hex(8)                # a new mark for each start: an old one can never count
+            os.environ["STUDIO_LOCK_RESTARTED_BY"] = "%s:%s" % (me, nonce)
             p = subprocess.Popen(cmd)
             while True:
                 try:
@@ -4913,7 +4948,7 @@ def restart(drop=(), **env):
                 except KeyboardInterrupt:               # Ctrl+C reaches the new process too; wait for it
                     continue
             mark = path("handback-" + nonce)
-            if code % 256 != RESTART_HANDBACK % 256 or not os.path.exists(mark):   # the mark proves it
+            if code != RESTART_CODE or not os.path.exists(mark):    # the exact code and this start's own mark
                 break
             try:
                 os.remove(mark)
@@ -4924,7 +4959,7 @@ def restart(drop=(), **env):
             log_event("restarted", why="the script file changed again", command=(subcommand(argv)[0] or ""))
         sys.exit(code)
     except OSError as e:
-        for k in env:
+        for k in list(env) + ["STUDIO_LOCK_RESTARTED_BY"]:
             os.environ.pop(k, None)
         _restart["bad"] = _file_stamp()
         log_event("restart_skipped", why="%s: %s" % (type(e).__name__, e))
@@ -5457,12 +5492,13 @@ def leaks(t=None):
                         "note": "started by an agent" if p in under else "an automated browser; close it if no agent "
                         "uses it"})
     for p, r in sorted(t.items()):                      # booted phone emulators and iOS Simulators: heavy while up
-        kind = daemon_name(r[3])
-        if p in seen or kind not in EMULATOR_DAEMONS or daemon_name((t.get(r[0]) or [0, 0, 0, ""])[3]) == kind:
-            continue                                    # only the root of each one
-        low = r[3].lower()
+        kind, low = daemon_name(r[3]), r[3].lower()
+        if p in seen or kind not in EMULATOR_DAEMONS:
+            continue
         if kind == "simulator" and "launchd_sim" not in low:
-            continue                                    # a Simulator's root is its launchd_sim
+            continue                                    # each booted Simulator's root is its own launchd_sim
+        if kind == "emulator" and daemon_name((t.get(r[0]) or [0, 0, 0, ""])[3]) == kind:
+            continue                                    # only the root of each emulator
         tree = subtree(t, p)
         seen |= tree
         if kind == "emulator":
