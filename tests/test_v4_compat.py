@@ -201,6 +201,75 @@ class Sleep(unittest.TestCase):
         row = studio_lock.mark_sleep(dict(m, held_minutes=10, expected_minutes=5), None)
         self.assertIs(row["learn"], False)
 
+class LearnedStats(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="studio-lock-stats-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.saved = (dict(os.environ), studio_lock.HISTORY_ROTATE_BYTES, studio_lock._stats_add)
+        os.environ["STUDIO_LOCK_HOME"] = self.home
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        os.environ.clear()
+        os.environ.update(self.saved[0])
+        studio_lock.HISTORY_ROTATE_BYTES, studio_lock._stats_add = self.saved[1], self.saved[2]
+
+    def released(self, n, job="unit tests 1.2.%d", cores=2.0, mem=3.0):
+        for i in range(n):
+            studio_lock.log_event("busy", owner="a", job=job % i, type="test", why="full")
+            studio_lock.log_event("claimed", owner="a", job=job % i, type="test", hold="h%d" % i)
+            studio_lock.log_event("released", owner="a", job=job % i, type="test", hold="h%d" % i,
+                                  job_key=studio_lock.job_key(job % i), held_minutes=10, expected_minutes=5,
+                                  avg_cores=cores, peak_mem_gb=mem, outcome="ok")
+
+    def counting(self):
+        seen = []
+        real = self.saved[2]
+        studio_lock._stats_add = lambda st, r: (seen.append(r["kind"]), real(st, r))
+        return seen
+
+    def test_claims_read_only_what_is_new(self):
+        self.released(3)
+        self.assertEqual(studio_lock.learned_cost("a", "test", "unit tests 9.9.9"), (3, 5.0, False))
+        self.assertTrue(os.path.exists(os.path.join(self.home, "history.stats.json")))
+        seen = self.counting()
+        self.assertEqual(studio_lock.learned_cost("a", "test", "unit tests 9.9.9"), (3, 5.0, False))
+        self.assertEqual(seen, [])                                       # nothing new: the history isn't read
+        self.released(1, job="other %d")
+        studio_lock.learned_stats()
+        self.assertEqual(seen, ["busy", "claimed", "released"])         # only the three new lines
+        studio_lock.log_event("busy", owner="a", job="waits", type="test")
+        self.assertGreaterEqual(studio_lock.waited_minutes("a", "waits"), 0.0)
+        self.assertIn("a\nwaits", studio_lock.learned_stats()["asked"])
+        k = studio_lock.Knowledge.from_stats(studio_lock.learned_stats())
+        self.assertEqual(k.minutes(studio_lock.fingerprint("a", "test", "unit tests 1.2.0"), "a", "test", 5)[0], 10)
+
+    def test_rotation_keeps_what_was_learned(self):
+        studio_lock.HISTORY_ROTATE_BYTES = 3000
+        self.released(3)
+        for i in range(60):
+            studio_lock.log_event("busy", owner="b", job="filler %d" % i, why="x" * 40)
+        hp = os.path.join(self.home, "history.jsonl")
+        self.assertTrue(os.path.exists(hp + ".1"))
+        self.assertLess(os.path.getsize(hp), 3000 + 400)
+        for i in range(60):                                              # a second rotation drops the first file
+            studio_lock.log_event("busy", owner="b", job="more %d" % i, why="x" * 40)
+        with open(hp + ".1", encoding="utf-8") as f:
+            self.assertNotIn('"released"', f.read())
+        self.assertEqual(studio_lock.learned_cost("a", "test", "unit tests 4.4.4"), (3, 5.0, False))
+        self.assertFalse(os.path.exists(hp + ".rotating"))
+        with open(hp + ".1", encoding="utf-8") as f:
+            oldest = json.loads(f.readline())["job"]
+        jobs = [r.get("job") for r in studio_lock.read_history()]
+        self.assertEqual((jobs[0], jobs[-1]), (oldest, "more 59"))      # the dashboard still sees both files
+
+    def test_a_missing_or_broken_cache_starts_over(self):
+        self.released(3)
+        studio_lock.learned_stats()
+        with open(os.path.join(self.home, "history.stats.json"), "w") as f:
+            f.write("{not json")
+        self.assertEqual(studio_lock.learned_cost("a", "test", "unit tests 0.0.1"), (3, 5.0, False))
+
 def v3_source():
     """Studio Lock 3.0.0 as released (the v3.0.0 tag, else origin/main), or None when git or the history is missing."""
     for ref in ("v3.0.0", "origin/main"):

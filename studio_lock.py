@@ -182,29 +182,40 @@ def log_event(kind, **row):
         os.makedirs(home_dir(), exist_ok=True)
         with open(path("history.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
+        if os.path.getsize(path("history.jsonl")) > HISTORY_ROTATE_BYTES:
+            rotate_history()
     except OSError:
         pass
 
 
 def read_history(days=None, tail_bytes=8_000_000):
+    """The newest tail_bytes of the history, reaching into the previous file (history.jsonl.1) when needed."""
     rows, since = [], (now() - datetime.timedelta(days=days)) if days else None
+    hp = path("history.jsonl")
     try:
-        with open(path("history.jsonl"), "rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - tail_bytes))
-            if size > tail_bytes:
-                f.readline()
-            for line in f:
-                try:
-                    r = json.loads(line.decode("utf-8"))
-                except ValueError:
-                    continue
-                t = parse_time(r.get("time"))
-                if since is None or (t and t >= since):
-                    rows.append(r)
+        main = os.path.getsize(hp)
     except OSError:
-        pass
+        main = 0
+    for p, budget in ((hp + ".1", tail_bytes - main), (hp, tail_bytes)):
+        if budget <= 0:
+            continue
+        try:
+            with open(p, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - budget))
+                if size > budget:
+                    f.readline()
+                for line in f:
+                    try:
+                        r = json.loads(line.decode("utf-8"))
+                    except ValueError:
+                        continue
+                    t = parse_time(r.get("time"))
+                    if since is None or (t and t >= since):
+                        rows.append(r)
+        except OSError:
+            pass
     return rows
 
 
@@ -876,17 +887,12 @@ def job_key(job):
 
 
 def learned_cost(owner, task_type, job):
-    key, runs = job_key(job), []
-    for r in read_history(tail_bytes=3_000_000):
-        if (r.get("kind") == "released" and r.get("owner") == owner and r.get("type") == task_type
-                and r.get("job_key") == key and r.get("avg_cores") is not None and r.get("peak_mem_gb") is not None):
-            runs.append(r)
-    runs = runs[-5:]
+    runs = learned_stats()["costs"].get("%s|%s|%s" % (owner, task_type, job_key(job)), [])[-5:]
     if len(runs) < 3:
         return None
-    cpu = max(1, math.ceil(max(float(r.get("peak_cores") or r["avg_cores"]) for r in runs) * 1.25))
-    mem = math.ceil(max(float(r["peak_mem_gb"]) for r in runs) * 1.25 + 0.5)
-    return cpu, float(mem), any(float(r.get("gpu_max") or 0) >= 50 for r in runs)
+    cpu = max(1, math.ceil(max(r[0] for r in runs) * 1.25))
+    mem = math.ceil(max(r[1] for r in runs) * 1.25 + 0.5)
+    return cpu, float(mem), any(r[2] >= 50 for r in runs)
 
 
 def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False):
@@ -903,6 +909,143 @@ def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False):
     return {"cpu": min(m["budget_cores"], max(1, int(cpu if cpu is not None else d_cpu))),
             "mem_gb": min(m["budget_memory_gb"], max(0.5, float(mem if mem is not None else d_mem))),
             "gpu": bool(gpu or d_gpu or named_gpu), "source": src}
+
+
+# ================================================================ Studio Lock 4: learned stats, cached; history rotation
+# A claim used to re-read megabytes of history. Now a small cache file next to the history keeps what was learned
+# (costs, run times, failures, first asks) and reads only the lines added since; it starts over when the history file
+# changes in any other way. Past 8 MB the history moves to history.jsonl.1 (one old file is kept) and the cache keeps
+# everything learned from it.
+
+HISTORY_ROTATE_BYTES = 8_000_000
+STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
+
+
+def _stats_fresh():
+    return {"costs": {}, "runs": {}, "fails": {}, "ratio": {}, "by_type": {}, "asked": {}}
+
+
+def _remember(d, key, value, keep):
+    v = d.pop(key, [])                                  # re-inserted last: the dict keeps the most recent at the end
+    d[key] = (v + [value])[-keep:]
+    while len(d) > STATS_KEYS:
+        d.pop(next(iter(d)))
+
+
+def _stats_add(st, r):
+    kind, owner, job = r.get("kind"), r.get("owner"), r.get("job")
+    if kind == "busy":
+        st["asked"].setdefault("%s\n%s" % (owner, job), r.get("time"))
+        while len(st["asked"]) > STATS_KEYS:
+            st["asked"].pop(next(iter(st["asked"])))
+    elif kind == "claimed":
+        st["asked"].pop("%s\n%s" % (owner, job), None)
+    if kind != "released" or r.get("learn") is False:
+        return
+    try:
+        if r.get("avg_cores") is not None and r.get("peak_mem_gb") is not None:
+            _remember(st["costs"], "%s|%s|%s" % (owner, r.get("type"), r.get("job_key")),
+                      [float(r.get("peak_cores") or r["avg_cores"]), float(r["peak_mem_gb"]),
+                       float(r.get("gpu_max") or 0)], 5)
+        if r.get("held_minutes") is not None:
+            mins, fp = max(0.05, float(r["held_minutes"])), fingerprint(owner, r.get("type"), job)
+            _remember(st["runs"], fp, mins, 20)
+            _remember(st["by_type"], r.get("type") or "other", mins, 20)
+            f = st["fails"].pop(fp, [0, 0])
+            f[0 if (r.get("outcome") or "ok") == "ok" else 1] += 1
+            st["fails"][fp] = f
+            if r.get("expected_minutes"):
+                _remember(st["ratio"], str(owner), mins / float(r["expected_minutes"]), 20)
+    except (TypeError, ValueError):
+        pass
+
+
+def _head(p, n):
+    try:
+        with open(p, "rb") as f:
+            return f.read(n).hex()
+    except OSError:
+        return None
+
+
+def _fold(st, p, start):
+    """Add the whole lines of p from byte `start`; returns where the next read starts."""
+    try:
+        with open(p, "rb") as f:
+            f.seek(start)
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break                               # a line still being written: next time
+                start += len(line)
+                try:
+                    _stats_add(st, json.loads(line.decode("utf-8")))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return start
+
+
+def learned_stats():
+    """What the history has taught so far, read from the cache and brought up to date."""
+    hp, cp = path("history.jsonl"), path("history.stats.json")
+    try:
+        with open(cp, encoding="utf-8") as f:
+            cache = json.load(f)
+        if cache.get("v") != 1 or not isinstance(cache.get("stats"), dict):
+            cache = {}
+    except (OSError, ValueError, AttributeError):
+        cache = {}
+    try:
+        info = os.stat(hp)
+    except OSError:
+        return cache.get("stats") or _stats_fresh()
+    if cache.get("size") == info.st_size and cache.get("mtime") == info.st_mtime:
+        return cache["stats"]
+    st, n = cache.get("stats") or _stats_fresh(), int(cache.get("head_len") or 0)
+    if cache and n and _head(hp, n) == cache.get("head") and cache.get("size", 0) <= info.st_size:
+        start = cache["size"]                           # the same file, grown: read only the new lines
+    elif cache and n and _head(hp + ".1", n) == cache.get("head"):
+        _fold(st, hp + ".1", cache.get("size", 0))      # it was rotated: finish the old file, then the new one
+        start = 0
+    else:
+        st = _stats_fresh()                             # anything else: start over from both files
+        _fold(st, hp + ".1", 0)
+        start = 0
+    end = _fold(st, hp, start)
+    n = min(256, end)
+    try:
+        write_json(cp, {"v": 1, "size": end, "mtime": info.st_mtime if end == info.st_size else None,
+                        "head_len": n, "head": _head(hp, n), "stats": st})
+    except OSError:
+        pass
+    return st
+
+
+def rotate_history():
+    """Move a history past 8 MB to history.jsonl.1, after folding it into the learned stats."""
+    hp = path("history.jsonl")
+    flag = hp + ".rotating"
+    try:
+        os.close(os.open(flag, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except OSError:
+        try:
+            if time.time() - os.path.getmtime(flag) > 120:
+                os.remove(flag)                         # left behind by a process that stopped mid-rotation
+        except OSError:
+            pass
+        return
+    try:
+        if os.path.getsize(hp) > HISTORY_ROTATE_BYTES:
+            learned_stats()
+            os.replace(hp, hp + ".1")                   # on Windows this fails while another write is open: next time
+    except OSError:
+        pass
+    finally:
+        try:
+            os.remove(flag)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- booking
@@ -996,16 +1139,9 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via):
 
 
 def waited_minutes(owner, job):
-    first = None
-    for r in read_history(days=2, tail_bytes=2_000_000):
-        if r.get("owner") != owner or r.get("job") != job:
-            continue
-        if r.get("kind") == "claimed":
-            first = None
-        elif r.get("kind") == "busy" and first is None:
-            first = r.get("time")
+    first = learned_stats()["asked"].get("%s\n%s" % (owner, job))
     m = minutes_since(first) if first else None
-    return round(m, 1) if m is not None else 0.0
+    return round(m, 1) if m is not None and m <= 2 * 24 * 60 else 0.0
 
 
 def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, gpu=False, wait=0, via="claim"):
@@ -1145,6 +1281,13 @@ class Knowledge:
                 self.alone.setdefault(j["fp"], []).append(j["minutes"])
             for t in others:
                 self.paired.setdefault((j["fp"], t), []).append(j["minutes"])
+
+    @classmethod
+    def from_stats(cls, st):
+        """Built from the cached stats (no slowdowns: those need the full timeline)."""
+        k = cls()
+        k.runs, k.by_type, k.fails, k.ratio = st["runs"], st["by_type"], st["fails"], st["ratio"]
+        return k
 
     def minutes(self, fp, owner, task_type, stated):
         """Expected minutes as (typical, worst likely) and where the number came from."""
