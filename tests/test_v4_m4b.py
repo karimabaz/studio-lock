@@ -335,5 +335,33 @@ class GuardOnlyWhenItHelps(Jobs):
         self.assertIsNone(sl.paused_item(h["id"]))
 
 
+class WidthLeavesHowJobsRun(Base):
+    """Review of M4a, should-fix 7: right-sizing never makes a serial build parallel or overrides a project's own."""
+    def test_only_parallel_tools_join_the_jobserver_and_without_a_j(self):
+        self.assertTrue(sl.jobserver_fits(["ninja", "-C", "out"]))
+        self.assertTrue(sl.jobserver_fits(["/usr/bin/cargo", "build"]))
+        self.assertTrue(sl.jobserver_fits(["cmake", "--build", "b"]))
+        for cmd in (["make"], ["make", "all"], ["cmake", "-S", "."], ["sh", "-c", "make"], []):
+            self.assertFalse(sl.jobserver_fits(cmd), cmd)
+        self.in_home()
+        with mock.patch.object(sl, "make_ok", lambda: True), mock.patch.object(sl, "jobserver_lease", lambda n: {
+                "flags": " --jobserver-auth=fifo:/x", "tokens": 3}):
+            w = sl.job_width({}, {"owner": "a"}, ["make"])
+            self.assertNotIn("MAKEFLAGS", w["vars"])
+            w = sl.job_width({}, {"owner": "a"}, ["ninja"])
+            self.assertEqual(w["vars"]["MAKEFLAGS"], " --jobserver-auth=fifo:/x")
+
+    def test_a_cargo_config_that_sets_jobs_wins(self):
+        self.in_home()
+        os.makedirs(os.path.join(self.cwd, ".cargo"))
+        with open(os.path.join(self.cwd, ".cargo", "config.toml"), "w") as f:
+            f.write("[build]\njobs = 2\n")
+        self.assertTrue(sl.cargo_sets_jobs(self.cwd))
+        code, out = self.cli("run", "--owner", "a", "--", *self.py(
+            "import os; print('SEEN', os.environ.get('CARGO_BUILD_JOBS'), os.environ.get('OMP_NUM_THREADS'))"),
+            env={"PATH": ""})
+        self.assertIn("SEEN None 12", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4452,7 +4452,7 @@ def run_command(cfg, a, command):
         say("BUSY, %s. Nothing ran; don't run it again until they do." % lockdown_refusal(), state="stopped",
             exit_code=BUSY)
         return BUSY
-    w, wtext = width_note(cfg, h, a.owner, a.job) if v4 else (None, "")
+    w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
     say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; nothing to do until it ends.%s"
         % (asked_cpu(h), "" if asked_cpu(h) == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job,
            h["id"], a.owner, wtext), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
@@ -5311,7 +5311,7 @@ def run_ticket(tid, command):
               **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {}))
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
-    w, wtext = width_note(cfg, h, a.owner, a.job) if v4 else (None, "")
+    w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
     say("started %r (booking %s).%s" % (a.job, h["id"], wtext), state="started", booking=h["id"],
         width=w["set"] if w else None)
 
@@ -6348,11 +6348,10 @@ def width_vars():
 # The variables come from the tool catalog's width knobs.
 
 def make_ok():
-    """True unless a GNU make on PATH would stop on the jobserver (4.2 and 4.3 on Linux and macOS). No make at all is
-    fine (Ninja and Cargo still join). Cached by the programs' paths and times."""
-    if IS_WIN:
-        return True                                     # every Windows GNU make reads (or ignores) the semaphore
-    found = sorted({os.path.realpath(p) for p in (shutil.which(n) for n in ("make", "gmake")) if p})
+    """True unless a GNU make on PATH would stop on the jobserver: 4.2 and 4.3 on Linux and macOS (a fifo), and on
+    Windows any make that isn't a native Windows build (MSYS2's or Cygwin's make treats a semaphore name as fatal).
+    No make at all is fine (Ninja and Cargo still join). Cached by the programs' paths and times."""
+    found = sorted({os.path.realpath(p) for p in (shutil.which(n) for n in ("make", "gmake", "mingw32-make")) if p})
     try:
         key = [[p, os.path.getmtime(p)] for p in found]
     except OSError:
@@ -6370,7 +6369,11 @@ def make_ok():
             ok = False
             break
         m = re.search(r"GNU Make (\d+)\.(\d+)", out)
-        if not m or (4, 2) <= (int(m.group(1)), int(m.group(2))) < (4, 4):
+        if IS_WIN:
+            if not m or re.search(r"msys|cygwin|linux|darwin", out, re.I):
+                ok = False
+                break
+        elif not m or (4, 2) <= (int(m.group(1)), int(m.group(2))) < (4, 4):
             ok = False
             break
     try:
@@ -6396,7 +6399,7 @@ def jobserver_lease(cores):
             k.CreateSemaphoreW.argtypes = [ctypes.c_void_p, wintypes.LONG, wintypes.LONG, wintypes.LPCWSTR]
             name = "studio_lock_jobserver_" + hashlib.sha1(home_dir().lower().encode("utf-8")).hexdigest()[:8]
             h = k.CreateSemaphoreW(None, tokens, tokens, name)     # an existing one keeps its count
-            return {"handle": h, "flags": " -j%d --jobserver-auth=%s" % (tokens + 1, name), "tokens": tokens} \
+            return {"handle": h, "flags": " --jobserver-auth=%s" % name, "tokens": tokens} \
                 if h else None
         import stat
         fifo = path("jobserver.fifo")
@@ -6424,7 +6427,7 @@ def jobserver_lease(cores):
             write_json(path("jobserver.json"), {"holders": holders + [[me, pid_start(me)]],
                                                 "tokens": d.get("tokens", tokens)})
         n = int(d.get("tokens", tokens))
-        return {"fds": (r, w), "flags": " -j%d --jobserver-auth=fifo:%s" % (n + 1, fifo), "tokens": n}
+        return {"fds": (r, w), "flags": " --jobserver-auth=fifo:%s" % fifo, "tokens": n}
     except (OSError, BoardError, AttributeError, ValueError, ImportError):
         return None
 
@@ -6452,7 +6455,39 @@ def release_lease(w):
                 pass
 
 
-def job_width(cfg, h):
+JOBSERVER_TOOLS = ("ninja", "cargo")                    # parallel by themselves; `cmake --build` too
+
+
+def jobserver_fits(command):
+    """Only commands already parallel by default join the shared jobserver: a bare make would turn parallel (and a
+    makefile that isn't parallel-safe would break)."""
+    w = words(command or [])
+    return bool(w) and (w[0] in JOBSERVER_TOOLS or (w[0] == "cmake" and "--build" in w))
+
+
+def cargo_sets_jobs(cwd=None):
+    """True when a Cargo config the job would read (this folder and up, then CARGO_HOME) sets build.jobs."""
+    d = os.path.abspath(cwd or os.getcwd())
+    dirs = []
+    while True:
+        dirs.append(os.path.join(d, ".cargo"))
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    dirs.append(os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo"))
+    for x in dirs:
+        for name in ("config.toml", "config"):
+            try:
+                with open(os.path.join(x, name), encoding="utf-8", errors="replace") as f:
+                    if re.search(r"(?m)^\s*(jobs\s*=|build\.jobs\s*=)", f.read(200_000)):
+                        return True
+            except OSError:
+                continue
+    return False
+
+
+def job_width(cfg, h, command=None):
     """The width settings for a gated owner's job, or None. job_env applies them (only where the caller set none)."""
     if not v4_owner(h.get("owner")) or cfg.get("width") is False:
         return None
@@ -6467,7 +6502,9 @@ def job_width(cfg, h):
     width = max(1, m["budget_cores"] // n)
     w = {"n": width, "of": m["budget_cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,
          "vars": {k: str(width) for k in width_vars()}}
-    if "MAKEFLAGS" not in os.environ:
+    if "CARGO_BUILD_JOBS" in w["vars"] and cargo_sets_jobs():
+        w["vars"].pop("CARGO_BUILD_JOBS")               # the project's own Cargo setting wins
+    if "MAKEFLAGS" not in os.environ and jobserver_fits(command):
         lease = None if w["observe"] else jobserver_lease(m["budget_cores"])
         if lease:
             w["lease"], w["vars"]["MAKEFLAGS"] = lease, lease["flags"]
@@ -6487,10 +6524,10 @@ def width_text(w):
         "; ".join(bits) or "nothing to set", "; left as you set them: %s" % ", ".join(left) if left else "")
 
 
-def width_note(cfg, h, owner, job):
+def width_note(cfg, h, owner, job, command=None):
     """(the width settings or None, a sentence for the job's start line). Audited."""
     try:
-        w = job_width(cfg, h)
+        w = job_width(cfg, h, command)
     except Exception as e:                              # sizing never stops a job
         log_event("width_skipped", why="%s: %s" % (type(e).__name__, e))
         return None, ""
