@@ -3608,6 +3608,7 @@ def _follow(src, dst, tail, lock, done, ends=None):
         hole = open(src, "r+b")                         # its own handle: punching needs write access
     except OSError:
         hole = None
+    idle = 0.05
     with f:
         while True:
             n = 65536
@@ -3620,8 +3621,10 @@ def _follow(src, dst, tail, lock, done, ends=None):
             if not chunk:
                 if done.is_set():
                     break
-                time.sleep(0.05)
+                time.sleep(idle)                        # quiet output: look less often, up to 4 times a second
+                idle = min(0.25, idle * 2)
                 continue
+            idle = 0.05
             try:
                 if out is not None:
                     out.write(chunk)
