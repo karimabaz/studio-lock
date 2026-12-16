@@ -50,12 +50,13 @@ puts the old one back by itself if anything looks wrong. You get a message when 
 
 ### 2. Swap: BASE first
 
-Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit`, `aeb12d9` ("Kit:
-Studio Lock 4, fix round after the rollout review, BASE first"), with Karim's standing rollout yes. The PC
-syncs it within the hour; for an exact moment the coordinator also writes the new file over the live one through its
-file bridge: the kit file with a BOM and CRLF line endings (as the sync writes it, size and SHA-256 in the
-coordinator's report), written to a temporary file in the same folder and then renamed over the live one, so no
-agent ever reads a half-written file. If `claude/claude-code-kit` has moved on since the branch was made, merge it into
+Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit`, `9603cc4` ("Kit:
+Studio Lock 4, re-review round, BASE first", built from claude/v4 02faa18), with Karim's standing rollout yes. The PC
+syncs it within the hour. For an exact moment the coordinator also writes the new file over the live one through its
+file bridge, as the sync writes it: with a BOM and CRLF line endings, 717,371 bytes, SHA-256
+`219821107afbeaa1d139db1afa1a7bf811b6958945282911dc51d11a56068e5e` (in git, LF and no BOM: 704,021 bytes). It is
+written to a temporary file in the same folder and then renamed over the live one, so no agent ever reads a
+half-written file. If `claude/claude-code-kit` has moved on since the branch was made, merge it into
 `claude/studio-lock-v4-kit` first (no rebase) so the step stays a fast-forward. Then message Karim that it is live.
 
 ### 3. Watch (the coordinator, at every check-in for the first day)
@@ -74,7 +75,7 @@ Revert (REVERT.md) at the first sign of trouble, without Karim.
 
 ### 4. Every chat
 
-After a few quiet hours, fast-forward `claude/claude-code-kit` to the **every chat** commit, `e682ed5` (one line:
+After a few quiet hours, fast-forward `claude/claude-code-kit` to the **every chat** commit, `406888f` (one line:
 `KIT_V4_OWNERS = "*"`). Watch as in step 3, now for every app. Message Karim.
 
 ### What the kit branch holds
