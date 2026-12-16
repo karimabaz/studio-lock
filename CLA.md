@@ -1,7 +1,10 @@
-# Contributor agreement (retired)
+# Contributor agreement
 
-Studio Lock no longer uses a contributor agreement. There is nothing to sign and nothing to reply.
+Studio Lock's contribution terms are short:
 
-Contributions are welcome under the simple terms in [CONTRIBUTING.md](CONTRIBUTING.md): by opening a pull request, your contribution is licensed under the Apache License 2.0 and the MIT License.
+- Your contribution is licensed under the Apache License 2.0 (this project's license) and also under the MIT License.
+- You have the right to contribute it. If any part isn't your own work, you say where it came from and its license.
 
-If you already replied "I agree" on a pull request, thank you. Nothing more is needed.
+Opening a pull request means you agree to these terms. Replying "I agree" on your pull request confirms it.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for everything else.
