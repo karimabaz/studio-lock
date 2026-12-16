@@ -348,12 +348,11 @@ class Presence(Base):
         p = self.fresh()
         self.assertEqual(p["state"], "active")
         self.assertIn("camera", p["why"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, "audit.jsonl")))   # never a timeline of the person
         self.signals(idle=None)
         self.assertEqual(self.fresh()["state"], "unknown")
         with open(os.path.join(self.home, "presence.json")) as f:
             self.assertEqual(sorted(json.load(f)), ["host", "state", "t", "why"])   # nothing else is kept
-        with open(os.path.join(self.home, "audit.jsonl")) as f:
-            self.assertIn("the person is away", f.read())
 
     def test_off(self):
         self.signals(idle=1)

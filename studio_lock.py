@@ -4099,7 +4099,9 @@ def presence(b):
     never stored beyond this present/away flag and its reason: keyboard and mouse idle time (Windows, macOS, Linux
     desktops that report it to logind), a full-screen app, game or presentation (Windows), the camera or microphone
     in use (Windows; Linux, best effort; not on macOS, where that needs special permission). While a job holds the
-    desktop, input may be the agent's own, so it reads unknown. `presence off` turns it off."""
+    desktop, input may be the agent's own, so it reads unknown. `presence off` turns it off. A change is never written
+    to the audit log or the history (that would be a timeline of the person): presence.json keeps only the current
+    value."""
     h = next((h for h in b["holds"] if "desktop" in (h.get("resources") or [])), None)
     if h:
         return {"state": "unknown", "idle_seconds": None,
@@ -4124,10 +4126,7 @@ def presence(b):
             here += got or []
     state = "active" if here else "away" if idle is not None else "unknown"
     why = "; ".join(here) or ("no keyboard or mouse for 5 minutes" if idle is not None else "this system doesn't say")
-    if c.get("state") and c.get("state") != state:
-        audit("presence", "the person is %s (%s)" % ({"active": "at the computer", "away": "away"}.get(
-            state, "not known to be at the computer"), why), done=not observing(pr=pr))
-    try:
+    try:                                                # only the current value: never a timeline of the person
         write_json(path("presence.json"), {"t": time.time(), "host": socket.gethostname(), "state": state,
                                            "why": why})
     except OSError:
