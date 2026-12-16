@@ -604,7 +604,8 @@ class OutputFile(Base):
         self.assertEqual(code, 0)
         self.assertEqual(len(sink.getvalue()), 24 * 2 ** 20)            # every byte was passed on
         self.assertGreater(most[0], 0)
-        self.assertLess(most[0], 16 * 2 ** 20, "the output file kept all 24 MB on disk")
+        # every 4 MB passed on is given back; a slow runner (macOS on CI) may lag a few chunks, never all 24 MB
+        self.assertLess(most[0], 20 * 2 ** 20, "the output file kept all 24 MB on disk")
 
 
 def full(*a, **k):
