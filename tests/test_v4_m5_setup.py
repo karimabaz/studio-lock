@@ -325,6 +325,66 @@ class Links(SetupBase):
 
 
 class SetupAndUndoMore(SetupBase):
+    def test_an_empty_settings_file_comes_back_empty(self):
+        p = self.h(".claude", "settings.json")
+        self.write(p, "")
+        self.assertEqual(self.run_setup(tools=["claude"], yes=True)[0], 0)
+        self.assertIn(sl.SETUP_MARK, self.read(p))
+        self.run_setup(undo=True, yes=True)
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), b"")
+
+    def test_more_keys_are_hidden_in_dry_runs(self):
+        self.write(self.h(".claude", "settings.json"), json.dumps({"mcpServers": {"x": {
+            "url": "https://host/x?api_key=urlkey0001&token=urltoken0001",
+            "args": ["serve", "--token", "argtoken0001", "--api-key=argkey0001"],
+            "command": "run --password cmdpass0001 -H X-Auth: hdrauth0001"}}}, indent=2) + "\n")
+        code, out = self.run_setup(tools=["claude"], dry_run=True)
+        for secret in ("urlkey0001", "urltoken0001", "argtoken0001", "argkey0001", "cmdpass0001", "hdrauth0001"):
+            self.assertNotIn(secret, out)
+
+    def test_a_large_settings_file_is_quick(self):
+        big = {"extra": {"k%d" % i: i for i in range(20000)}}
+        p = self.h(".claude", "settings.json")
+        self.write(p, json.dumps(big, indent=2) + "\n")
+        t = time.time()
+        self.run_setup(tools=["claude"], yes=True)
+        self.write(p, self.read(p).replace('"k0": 0', '"k0": 1'))                # changed since: the cutting path
+        self.run_setup(undo=True, yes=True)
+        self.assertLess(time.time() - t, 60)
+        self.assertNotIn(sl.SETUP_MARK, self.read(p))
+        self.assertEqual(json.loads(self.read(p))["extra"]["k0"], 1)
+
+    def test_a_lost_record_still_undoes_cleanly(self):
+        self.write(self.h(".claude", "settings.json"), '{\n  "model": "x"\n}\n')
+        self.run_setup(tools=["claude"], yes=True)
+        os.remove(os.path.join(sl.setup_dir(), "manifest.json"))
+        code, out = self.run_setup(tools=["claude"], yes=True)                   # setup again: records made again
+        self.assertEqual(code, 0, out)
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(self.h(".claude", "skills", "studio-lock", "SKILL.md")))
+        self.assertEqual(json.loads(self.read(self.h(".claude", "settings.json"))), {"model": "x"})
+
+    def test_a_block_without_its_end_marker_is_reported_and_kept(self):
+        p = self.h(".config", "amp", "AGENTS.md")
+        self.run_setup(tools=["amp"], yes=True)
+        self.write(p, self.read(p).replace(sl.SETUP_BLOCK_END, "") + "theirs\n")
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertIn("lost its end marker", out)
+        self.assertIn(sl._setup_key(p), sl.setup_manifest()["files"])
+        self.assertIn(sl.SETUP_BLOCK_BEGIN, self.read(p))
+
+    def test_hooks_load_a_hash_checked_compiled_copy(self):
+        import importlib.util
+        self.run_setup(tools=["claude"], yes=True)
+        pyc = importlib.util.cache_from_source(sl.SCRIPT_FILE)
+        if not os.access(os.path.dirname(pyc), os.W_OK):
+            self.skipTest("the folder beside studio_lock.py can't be written here")
+        with open(pyc, "rb") as f:
+            head = f.read(8)
+        self.assertEqual(int.from_bytes(head[4:8], "little"), 3)               # hash-based, checked on every load
+
     def test_files_it_cant_read_safely_are_left_alone(self):
         jsonc = '{\n  // a comment\n  "hooks": {}\n}\n'
         self.write(self.h(".claude", "settings.json"), jsonc)
@@ -457,6 +517,47 @@ class Hooks(SetupBase):
                                text=True, timeout=120)
             self.assertEqual(p.returncode, 0, (sh, p.stdout, p.stderr))
             self.assertEqual(set(json.loads(p.stdout)), {"additional_context"}, sh)
+
+    def test_a_python_path_with_shell_characters_never_blocks(self):
+        if os.name == "nt":
+            self.skipTest("making links to python.exe needs rights the Windows runners don't have")
+        real = os.path.realpath(sys.executable)
+        shells = [[x, "-c"] for x in ("sh", "bash", "dash") if shutil.which(x)]
+        for i, ch in enumerate(("'", "(", ")", "&", ";", "|", "<", "*", "\\", " ")):
+            d = os.path.join(self.root, "exe%d" % i, "a%sb" % ch)
+            os.makedirs(d)
+            exe = os.path.join(d, "python3")
+            os.symlink(real, exe)
+            with mock.patch.object(sl.sys, "executable", exe):
+                cmd = sl.setup_hook_command("cursor-session-start")
+            for sh in shells:
+                p = subprocess.run(sh + [cmd], input="{}", capture_output=True, text=True, timeout=120)
+                self.assertEqual(p.returncode, 0, (ch, sh, cmd, p.stderr))
+                self.assertEqual(set(json.loads(p.stdout)), {"additional_context"}, (ch, sh))
+
+    def test_a_studio_lock_path_with_a_backslash_is_kept_off_windows(self):
+        if os.name == "nt":
+            self.skipTest("on Windows a backslash is a folder separator")
+        d = os.path.join(self.root, "a\\b")
+        os.makedirs(d)
+        copy = os.path.join(d, "studio_lock.py")
+        shutil.copy(sl.SCRIPT_FILE, copy)
+        with mock.patch.object(sl, "SCRIPT_FILE", copy):
+            cmd = sl.setup_hook_command("cursor-session-start")
+        for sh in [[x, "-c"] for x in ("sh", "bash", "dash") if shutil.which(x)]:
+            p = subprocess.run(sh + [cmd], input="{}", capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 0, (sh, p.stderr))
+            self.assertEqual(set(json.loads(p.stdout)), {"additional_context"}, sh)   # it found the file
+
+    def test_cursor_with_an_older_studio_lock_still_gets_its_documented_exit(self):
+        p = os.path.join(self.root, "old", "studio_lock.py")
+        self.write(p, "def main():\n    return 2\n")
+        cmd = sl.setup_hook_command("claude-pre-tool-use").replace(sl.SCRIPT_FILE.replace("\\", "/") if os.name ==
+                                                                   "nt" else sl.SCRIPT_FILE, p.replace("\\", "/"))
+        code, out, _ = self.hook("claude-pre-tool-use", "{}", env={"CURSOR_VERSION": "2"}, command=cmd)
+        self.assertEqual((code, out), (1, ""))
+        code, out, _ = self.hook("claude-pre-tool-use", "{}", command=cmd)
+        self.assertEqual((code, out), (0, ""))
 
     def test_cursor_session_start_gives_context_only(self):
         code, out, _ = self.hook("cursor-session-start", {"hook_event_name": "sessionStart"})

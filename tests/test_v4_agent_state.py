@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -47,10 +48,15 @@ def entries(settings, event):
 
 
 class AgentStateBase(SetupBase):
+    CLAUDE = (2, 1, 340)
+
     def setUp(self):
         super().setUp()
         for d in (".claude", ".codex", ".cursor"):
             os.makedirs(self.h(d), exist_ok=True)
+        self.version = mock.patch.object(sl, "setup_claude_version", lambda: self.CLAUDE)
+        self.version.start()
+        self.addCleanup(self.version.stop)
 
     def install(self, *tools, agent_state=True):
         code, out = self.run_setup(tools=list(tools) or ["claude", "codex", "cursor"], yes=True,
@@ -85,7 +91,7 @@ class EventsMapToStates(AgentStateBase):
         out = self.install()
         self.assertIn(sl.AGENT_STATE_LINE, out)
         for tool, fmt in (("claude", "claude-hooks"), ("codex", "codex-hooks"), ("cursor", "cursor-hooks")):
-            for event, matcher, state, timeout in sl.AGENT_STATE_HOOKS[fmt]:
+            for event, matcher, state, timeout, need in sl.AGENT_STATE_HOOKS[fmt]:
                 cmd = self.state_command(tool, event)
                 sid = "%s-%s" % (tool, event)
                 payload = {"session_id": sid, "cwd": "/x/Proj", "hook_event_name": event}
@@ -105,7 +111,11 @@ class EventsMapToStates(AgentStateBase):
         self.assertEqual([m for m, c, t in entries(claude, "PreToolUse")], ["Bash", "*"])   # the old one stays first
         self.assertIn("claude-pre-tool-use", entries(claude, "PreToolUse")[0][1])
         self.assertEqual(entries(claude, "Notification")[0][0],
-                         "permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog")
+                         "permission_prompt|elicitation_dialog|elicitation_url_dialog")   # idle is just "done"
+        state_cmds = [c for e in claude["hooks"] for m, c, t in entries(claude, e) if "agent-state:" in c]
+        for c in state_cmds:
+            self.assertNotIn("studio_lock.py", c)                       # the light path: Studio Lock isn't loaded
+            self.assertIn(" -S -c ", c)
         for name in ("claude", "codex", "cursor"):
             for event, items in self.settings(name)["hooks"].items():
                 for m, c, t in entries(self.settings(name), event):
@@ -120,6 +130,9 @@ class EventsMapToStates(AgentStateBase):
     def test_state_changes_and_since(self):
         d = {"session_id": "s", "cwd": "/a/Web"}
         sl.agent_state_record("claude", "working", d, t=1000)
+        p = sl.agent_state_record("claude", "working", d, t=1030)       # under a minute later: not written again
+        with open(p) as f:
+            self.assertEqual(json.load(f)["seen"], 1000)
         sl.agent_state_record("claude", "working", d, t=1060)          # another tool call: the state began at 1000
         a = sl.agents_now(t=1100)
         self.assertEqual(a, [{"agent": "claude-code", "owner": "claude@web", "state": "working", "since": 1000}])
@@ -147,7 +160,7 @@ class EventsMapToStates(AgentStateBase):
         self.assertEqual(json.loads(p.stdout)["agents"], rep["agents"])
         p = subprocess.run([sys.executable, SCRIPT, "agents"], capture_output=True, text=True, env=env, timeout=120)
         self.assertIn("claude@web", p.stdout)
-        self.assertIn("waiting for you", p.stdout)
+        self.assertIn("needs you", p.stdout)
         self.assertIn('id="agents"', sl.DASHBOARD_HTML)
 
 
@@ -155,7 +168,7 @@ class Privacy(AgentStateBase):
     def test_nothing_but_state_reaches_disk(self):
         self.install()
         for tool, fmt in (("claude", "claude-hooks"), ("codex", "codex-hooks"), ("cursor", "cursor-hooks")):
-            for event, matcher, state, timeout in sl.AGENT_STATE_HOOKS[fmt]:
+            for event, matcher, state, timeout, need in sl.AGENT_STATE_HOOKS[fmt]:
                 data = dict(CANARIES, hook_event_name=event, conversation_id=CANARIES["session_id"])
                 code, stdout, _ = self.run_hook(self.state_command(tool, event), data, env={"CURSOR_VERSION": ""})
                 self.assertEqual((code, stdout), (0, ""))
@@ -221,38 +234,91 @@ class StaleSessions(AgentStateBase):
 
 
 class FailOpen(AgentStateBase):
-    def fake_script(self, body):
-        d = os.path.join(self.root, "fake")
-        os.makedirs(d, exist_ok=True)
-        p = os.path.join(d, "studio_lock.py")
-        with open(p, "w") as f:
-            f.write(body)
-        return sl.setup_hook_command("agent-state:claude:working", 2).replace(
-            sl.SCRIPT_FILE.replace("\\", "/"), p.replace("\\", "/"))
+    def setUp(self):
+        super().setUp()
+        os.makedirs(self.sl_home, exist_ok=True)               # as setup leaves it
 
-    def test_missing_raising_or_slow_studio_lock_still_exits_0_quickly(self):
-        missing = sl.setup_hook_command("agent-state:claude:working", 2).replace("studio_lock.py", "gone_away.py")
-        raising = self.fake_script("raise RuntimeError('broken')\n")
-        exits_2 = self.fake_script("import sys\nsys.exit(2)\n")
-        slow = self.fake_script("import time\ntime.sleep(30)\n")
-        for name, cmd in (("missing", missing), ("raising", raising), ("exit 2", exits_2), ("slow", slow)):
-            code, stdout, took = self.run_hook(cmd, CANARIES)
-            self.assertEqual((code, stdout), (0, ""), name)
-            self.assertLess(took, 10 if name == "slow" else 20, name)   # the wrapper gives up just inside the timeout
-        code, stdout, took = self.run_hook(sl.setup_hook_command("agent-state:claude:working", 2), "not json")
+    def cmd(self, state="working", timeout=2):
+        return sl.setup_agent_state_command("agent-state:claude:%s" % state, timeout)
+
+    def test_it_never_needs_studio_lock_py_and_exits_0_on_anything(self):
+        for data in ("", "not json", "[1,2]", '{"session_id": 5}', "\xff\xfe garbage"):
+            code, stdout, _ = self.run_hook(self.cmd(), data)
+            self.assertEqual((code, stdout), (0, ""), data)
+        shutil.rmtree(self.sl_home, True)                       # Studio Lock removed: nothing is written, exit 0
+        code, stdout, _ = self.run_hook(self.cmd(), {"session_id": "s", "cwd": "/a"})
         self.assertEqual((code, stdout), (0, ""))
+        self.assertFalse(os.path.exists(self.sl_home))
 
-    def test_the_work_itself_is_quick(self):
+    def test_a_tool_that_never_closes_input_still_gets_exit_0_by_the_deadline(self):
+        t = time.time()
+        p = subprocess.Popen(self.cmd(timeout=1), shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p.stdin.write(b'{"session_id": "s"')
+        p.stdin.flush()
+        out = p.stdout.read()                                   # the input stays open: only the deadline ends it
+        p.wait(timeout=30)
+        p.stdin.close()
+        p.stdout.close()
+        self.assertEqual((p.returncode, out), (0, b""))
+        self.assertLess(time.time() - t, 10)
+
+    def test_a_large_payload_is_read_whole_and_still_recorded(self):
+        big = dict(CANARIES, session_id="big", cwd="/x/Big", tool_input={"content": "x" * (3 << 20)})
+        code, stdout, _ = self.run_hook(self.cmd(), big)        # the writer gets no broken pipe
+        self.assertEqual((code, stdout), (0, ""))
+        self.assertEqual([a["owner"] for a in self.agents()], ["claude@big"])
+        huge = {"session_id": "huge", "cwd": "/x/Huge", "tool_input": {"content": "y" * (10 << 20)}}
+        code, stdout, _ = self.run_hook(self.cmd(timeout=5), huge)   # past what is kept: the head still names it
+        self.assertEqual((code, stdout), (0, ""))
+        self.assertIn("claude@huge", [a["owner"] for a in self.agents()])
+
+    def test_a_state_hook_is_quick(self):
+        cmd = self.cmd()
+        took = min(self.run_hook(cmd, {"session_id": "s%d" % i, "cwd": "/a"})[2] for i in range(5))
+        self.assertLess(took, 2.0)                              # about 20 ms on Linux; generous for CI machines
         d = {"session_id": "s", "cwd": "/a"}
         t = time.perf_counter()
-        for _ in range(20):
-            sl.agent_state_record("claude", "working", d)
-        self.assertLess((time.perf_counter() - t) / 20, 0.05)      # well under 50 ms each (about 0.2 ms here)
+        for i in range(20):
+            sl.agent_state_record("claude", "working" if i % 2 else "done", d)
+        self.assertLess((time.perf_counter() - t) / 20, 0.05)  # the work itself: well under 50 ms
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the agent's process is read on Linux only")
+    def test_a_process_that_isnt_an_agent_is_never_tracked(self):
+        self.run_hook(self.cmd(), {"session_id": "s", "cwd": "/a"})    # its parent is this test's Python
+        with open(os.path.join(sl.agents_dir(), os.listdir(sl.agents_dir())[0])) as f:
+            self.assertNotIn("pid", json.load(f))
+
+    def test_the_state_command_runs_in_every_shell_here(self):
+        shells = []
+        for x in ("sh", "bash", "dash"):
+            found = shutil.which(x)
+            if found and not (os.name == "nt" and "system32" in found.lower()):    # not WSL's launcher
+                shells.append([found, "-c"])
+        git_bash = os.path.join(os.environ.get("ProgramFiles", "C:\\Program Files"), "Git", "bin", "bash.exe")
+        if os.name == "nt" and os.path.isfile(git_bash):
+            shells.append([git_bash, "-c"])
+        if " " not in sl._short_path(sys.executable):
+            shells += [[x, "-NoProfile", "-NonInteractive", "-Command"] for x in ("powershell", "pwsh")
+                       if shutil.which(x)]
+        if os.name == "nt":
+            shells.append(None)                                                # cmd
+        for i, sh in enumerate(shells):
+            cmd = self.cmd()
+            p = subprocess.run(cmd if sh is None else sh + [cmd], shell=sh is None, capture_output=True, text=True,
+                               input=json.dumps({"session_id": "shell%d" % i, "cwd": "/x/shell%d" % i}), timeout=120)
+            self.assertEqual((p.returncode, p.stdout), (0, ""), (sh, p.stderr))
+            self.assertIn("claude@shell%d" % i, [a["owner"] for a in self.agents()], (sh, p.stderr))
+
+    def test_hook_main_still_handles_the_event_name(self):
+        p = subprocess.run([sys.executable, SCRIPT, "hook", "agent-state:codex:done", "studio-lock:setup"],
+                           input=json.dumps({"session_id": "s", "cwd": "/a/B"}), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+        self.assertEqual([(a["owner"], a["state"]) for a in self.agents()], [("codex@b", "done")])
 
     def test_twenty_sessions_at_once_never_corrupt_the_state(self):
-        # the same command setup writes, with a longer wait: this is about never corrupting, not about speed (20
-        # Pythons starting at once on a small CI machine can take longer than the real 2 s timeout)
-        cmd = sl.setup_hook_command("agent-state:claude:working", 30)
+        self.install("claude")
+        cmd = self.state_command("claude", "PreToolUse")                # the real command, with its real deadline
         procs = []
         for i in range(20):
             data = json.dumps({"session_id": "s%d" % i, "cwd": "/p/app%d" % i, "hook_event_name": "PreToolUse"})
@@ -338,6 +404,99 @@ class OptInAndUndo(AgentStateBase):
         self.assertEqual(len(entries(claude, "PreToolUse")), 2)
         self.assertEqual(len(entries(claude, "SessionEnd")), 2)
         self.assertTrue(re.search("agent-state:claude:ended", json.dumps(claude)))
+
+    # B2 of the agent state review: a second setup replaces the first one's record, so undo leaves the first setup's
+    # entries and files. The fix belongs to claude/v4-m5-setup; take this mark off when that lands here.
+    @unittest.expectedFailure
+    def test_undo_after_two_setups_puts_everything_back(self):
+        before = tree(self.home)
+        self.install(agent_state=False)
+        self.install()
+        self.assertEqual(self.run_setup(undo=True, yes=True)[0], 0)         # both setups come out, byte for byte
+        self.assertEqual(tree(self.home), before)
+
+
+class ClaudeVersions(AgentStateBase):
+    def events_for(self, version):
+        sl._CLAUDE_VERSION.clear()
+        self.version.stop()
+        with mock.patch.object(sl, "setup_claude_version", lambda: version):
+            code, out = self.run_setup(tools=["claude"], yes=True)
+            self.assertEqual(code, 0, out)
+            names = set(self.settings("claude")["hooks"])
+            rec = next(r for r in sl.setup_manifest()["files"].values() if r["format"] == "claude-hooks")
+            self.assertEqual(self.run_setup(tools=["claude"], undo=True, yes=True)[0], 0)
+        self.version.start()
+        return names, rec["agent_state"], out
+
+    def test_events_are_written_only_for_a_claude_code_that_knows_them(self):
+        names, rec, out = self.events_for(None)                 # claude not on PATH: the old events only
+        self.assertFalse(names & {"StopFailure", "Interrupt", "Notification"})
+        self.assertTrue({"UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd"} <= names)
+        self.assertEqual(rec, {"claude_version": None, "left_out": ["Notification", "StopFailure", "Interrupt"]})
+        self.assertIn("didn't tell its version", out)
+        names, rec, out = self.events_for((2, 0, 10))
+        self.assertFalse(names & {"StopFailure", "Interrupt", "Notification"})
+        names, rec, out = self.events_for((2, 1, 101))
+        self.assertTrue({"Notification", "StopFailure"} <= names)
+        self.assertNotIn("Interrupt", names)
+        self.assertEqual(rec["claude_version"], "2.1.101")
+        self.assertIn("Interrupt hook was left out", out)
+        names, rec, out = self.events_for((2, 1, 335))
+        self.assertTrue({"Notification", "StopFailure", "Interrupt"} <= names)
+        self.assertEqual(rec["left_out"], [])
+
+    def test_the_version_comes_from_claude_version(self):
+        sl._CLAUDE_VERSION.clear()
+        self.version.stop()
+        try:
+            with mock.patch.object(sl, "_which", lambda n: "/bin/claude"), \
+                    mock.patch.object(sl.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+                        a, 0, "2.1.341 (Claude Code)\n", "")):
+                self.assertEqual(sl.setup_claude_version(), (2, 1, 341))
+            sl._CLAUDE_VERSION.clear()
+            self.assertIsNone(sl.setup_claude_version())        # _which finds nothing here
+        finally:
+            sl._CLAUDE_VERSION.clear()
+            self.version.start()
+
+
+class Housekeeping(AgentStateBase):
+    def test_owner_aliases_rename_a_folder_for_sessions_and_jobs(self):
+        os.makedirs(self.sl_home, exist_ok=True)
+        with open(os.path.join(self.sl_home, "config.json"), "w") as f:
+            json.dump({"owner_aliases": {"secret-client": "client-a", "bad": 5}}, f)
+        sl.agent_state_record("claude", "working", {"session_id": "s", "cwd": "/p/Secret-Client"})
+        self.assertEqual([a["owner"] for a in self.agents()], ["claude@client-a"])
+        d = os.path.join(self.root, "Secret-Client")
+        os.makedirs(d)
+        old = os.getcwd()
+        os.chdir(d)
+        try:
+            self.assertEqual(sl.infer_owner({"CLAUDECODE": "1"}), "claude@client-a")
+        finally:
+            os.chdir(old)
+
+    def test_only_the_newest_files_are_read_and_old_ones_are_removed_unread(self):
+        now = time.time()
+        for i, age in enumerate((10, 20, 7 * 3600)):
+            p = sl.agent_state_record("codex", "working", {"session_id": "s%d" % i, "cwd": "/a%d" % i}, t=now - age)
+            os.utime(p, (now - age, now - age))
+        got = sl.agents_now(t=now, limit=2)
+        self.assertEqual(sorted(a["owner"] for a in got), ["codex@a0", "codex@a1"])
+        self.assertEqual(len(os.listdir(sl.agents_dir())), 2)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_an_open_agents_folder_is_made_private(self):
+        os.makedirs(sl.agents_dir())
+        os.chmod(sl.agents_dir(), 0o755)
+        sl.agent_state_record("claude", "working", {"session_id": "s", "cwd": "/a"})
+        self.assertEqual(os.stat(sl.agents_dir()).st_mode & 0o777, 0o700)
+
+    def test_the_hook_code_holds_no_character_a_shell_would_read(self):
+        for c in '"$`!%':
+            self.assertNotIn(c, sl.AGENT_STATE_HOOK_CODE)
+        self.assertNotIn("\\\\", sl.AGENT_STATE_HOOK_CODE)
 
 
 if __name__ == "__main__":

@@ -45,8 +45,8 @@ several-computer view, a script). Don't read the files in Studio Lock's home fol
 - `machine.id` is this computer's lasting id: random, made once, kept in `machine.json` in Studio Lock's home, never
   tied to the computer's name or hardware. `machine.name` is what to show: `machine.name` in config.json if set, else
   the computer's name. Group several computers by the id, not the name.
-- To notice changes without asking all the time, watch Studio Lock's home folder for changes, then run `report` once,
-  at most every few seconds.
+- To notice changes without asking all the time, watch Studio Lock's home folder and its `agents` folder for
+  changes, then run `report` once, at most every few seconds.
 
 **`agents`** (added December 2026, schema still `1`): the AI agent sessions active on this computer, newest first,
 from the hooks `studio_lock setup` adds (docs/SETUP.md; `setup --no-agent-state` leaves them out, and then the list
@@ -63,11 +63,13 @@ is empty). State only: nothing anyone wrote is ever in it. `python studio_lock.p
 |---|---|
 | `agent` | The tool: `claude-code`, `codex` or `cursor`. Readers show unknown values as they are. |
 | `owner` | The same label jobs carry (`agent@folder`, the working folder's last name, lowercase). |
-| `state` | `working` (a prompt or tool call is under way), `waiting` (waiting for you: a permission question, a form, or idle a minute after finishing; Claude Code only), `done` (the turn finished or was interrupted; idle) or `ended` (the session closed; shown for 15 minutes). |
+| `state` | `working` (a prompt or tool call is under way), `waiting` (show as "Needs you: question or permission": a permission question or a form waits for the person; Claude Code only), `done` (show as "Done, ready for you": the turn finished, failed or was interrupted) or `ended` (the session closed; shown for 15 minutes). |
 | `since` | When this state began, in Unix seconds. |
 
 Several sessions can share an owner label (two sessions in one folder). A session with no event for 6 hours drops out,
-and on Linux one whose agent process is gone drops out at once.
+and on Linux one whose agent process is gone drops out at once. `owner_aliases` in config.json can show another name
+for a folder (docs/SETUP.md). To notice changes, watch Studio Lock's home folder and its `agents` folder (each session
+is a file there), then run `report` once.
 
 The example below is the 3.0.0 shape; version 4 adds fields (schema, machine id and name, graphics, disk, guard,
 lockdown, observe, presence, priorities, service, settings, tickets, agents). The full version 4 reference comes with

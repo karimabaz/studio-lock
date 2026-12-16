@@ -4375,8 +4375,8 @@ def status_text(cfg):
         lines.append("  left running: %s %s (process %s%s): %s. Nothing is stopped by Studio Lock." % (
             x["class"], x["what"], x["pid"], ", %.1f GB" % x["memory_gb"] if x["memory_gb"] else "", x["note"]))
     for a in s.get("agents") or []:
-        lines.append("  agent    %-16s %s, %s since %s" % (a["owner"], a["agent"], {"waiting": "waiting for you"}.get(
-            a["state"], a["state"]), time.strftime("%H:%M", time.localtime(a["since"]))))
+        lines.append("  agent    %-16s %s, %s since %s" % (a["owner"], a["agent"], AGENT_LABELS[a["state"]].lower(),
+                                                       time.strftime("%H:%M", time.localtime(a["since"]))))
     for d in s["resources"]:
         state = "down: %s" % d["down"] if d["down"] else "signed out by %s" % d["held_by"]["owner"] if d["held_by"] \
             else "free"
@@ -5288,6 +5288,7 @@ def infer_owner(env=None):
         folder = os.path.basename(os.getcwd().rstrip("/\\")).lower() or "home"
     except OSError:
         folder = "home"
+    folder = owner_aliases().get(folder, folder)       # config "owner_aliases": a name to show for a folder
     agent = next((a for k, a in AGENT_ENV if env.get(k)), None) or parent_agent()
     return "%s@%s" % (agent, folder) if agent else folder
 
@@ -10076,8 +10077,8 @@ SETUP_RULE_FILE = """<!-- {mark}: added by `studio_lock setup`; `studio_lock set
 def setup_how():
     """How an agent starts this Studio Lock: this Python and this file, with forward slashes (Python takes them on
     Windows too)."""
-    exe, script = sys.executable.replace("\\", "/"), SCRIPT_FILE.replace("\\", "/")
-    return '"%s" "%s"' % (exe, script) if " " in exe + script else "%s %s" % (exe, script)
+    exe, script = _slashes(sys.executable), _slashes(SCRIPT_FILE)
+    return " ".join(x if _shell_safe(x) else _dq(x) for x in (exe, script))
 
 
 def setup_guide(how=None):
@@ -10097,18 +10098,36 @@ def setup_skill_text(how=None):
 # escapes), so sh, bash, Git Bash, cmd and PowerShell all pass it through unchanged. It loads Studio Lock through
 # Python's import system, which keeps a compiled copy beside the file (__pycache__) and recompiles it whenever the file
 # changes, so a hook costs tens of milliseconds, not the hundreds of compiling the whole file. Fail-open by design: a
-# missing, older (no hook_main), half-written or broken studio_lock.py, or any error at all, ends in exit 0 with
+# missing, older (no hook_main), half-written or broken studio_lock.py, or any exception it raises, ends in exit 0 with
 # nothing on standard output; the only other exit is 1, which hook_main asks for where Cursor runs Claude Code's
-# hooks. Never 2 (read as "block" by Claude Code, Codex and Cursor) and never a traceback. `-I` keeps the project
-# folder the agent works in from planting a module. Studio Lock runs in a thread the loader waits on: with a fourth
-# argument (seconds, a little under the tool's own timeout) a slow or stuck studio_lock.py also ends in exit 0 then.
-SETUP_HOOK_CODE = ("exec('import sys,os,threading\\nr=[0]\\ndef f():\\n try:\\n  import importlib.util as u\\n"
-                   "  p=sys.argv[1]\\n  s=u.spec_from_file_location(p,p)\\n  m=u.module_from_spec(s)\\n"
-                   "  s.loader.exec_module(m)\\n  c=m.hook_main(sys.argv[2:])\\n  sys.stdout.flush()\\n"
-                   "  r[0]=1 if c==1 else 0\\n except BaseException:\\n  pass\\n"
-                   "t=threading.Thread(target=f,daemon=True)\\nt.start()\\n"
-                   "w=sys.argv[4] if len(sys.argv)>4 else 600\\n"
-                   "t.join(float(w) if str(w).replace(chr(46),chr(48),1).isdigit() else 600)\\nos._exit(r[0])')")
+# hooks. Never 2 (read as "block" by Claude Code, Codex and Cursor) and never a traceback (code that ends the process
+# itself, os._exit, is beyond any loader in the same process; Studio Lock has none on this path). `-I` keeps the project
+# folder the agent works in from planting a module.
+SETUP_HOOK_CODE = ("exec('import sys,os\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
+                   " s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n s.loader.exec_module(m)\\n"
+                   " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n"
+                   " c=1 if sys.argv[2:3]==[\\'claude-pre-tool-use\\'] and os.environ.get(\\'CURSOR_VERSION\\')"
+                   " and not os.environ.get(\\'CLAUDECODE\\') else 0\\nsys.exit(1 if c==1 else 0)')")
+
+
+SETUP_SHELL_SAFE = re.compile(r"^[A-Za-z0-9_./:~+-]+$")
+
+
+def _shell_safe(p):
+    """True if p needs no quotes in sh, bash, dash, cmd or PowerShell: plain letters, digits and _ . / : ~ + -, and
+    letters beyond ASCII."""
+    return bool(p) and all(SETUP_SHELL_SAFE.match(c) or (ord(c) > 127 and c.isalpha()) for c in p)
+
+
+def _slashes(p):
+    """Windows paths with forward slashes (Python takes them, and no shell reads them as escapes); others as they
+    are."""
+    return p.replace("\\", "/") if IS_WIN else p
+
+
+def _dq(p):
+    """p in double quotes. Off Windows a backslash is doubled, which sh, bash and dash read back as one."""
+    return '"%s"' % (p if IS_WIN else p.replace("\\", "\\\\"))
 
 
 def _short_path(p):
@@ -10124,19 +10143,19 @@ def _short_path(p):
         return p
 
 
-def setup_hook_command(event, timeout=None):
-    """The command a hook runs: PYTHON -I -c CODE "STUDIO_LOCK_PY" EVENT studio-lock:setup [SECONDS]. With `timeout`
-    (the tool's own, for the agent state hooks), the loader gives up 0.3 s before it. Python goes unquoted when
-    its path has no spaces (after the Windows short form), so the same line runs in sh, bash, cmd and PowerShell; a
-    path with spaces is quoted, which sh, bash and cmd read and PowerShell refuses (then the hook fails, and fails
-    open). Paths holding a double quote, $, `, %, ! or a line break are refused."""
-    exe, script = _short_path(sys.executable).replace("\\", "/"), SCRIPT_FILE.replace("\\", "/")
+def setup_hook_command(event):
+    """The command a hook runs: PYTHON -I -c CODE "STUDIO_LOCK_PY" EVENT studio-lock:setup. Python goes unquoted when
+    its path holds only letters, digits and _ . / : ~ + - (after the Windows short form), so the same line runs in sh,
+    bash, cmd and PowerShell. Any other path (a space, an apostrophe, a parenthesis, &, ;, |, <, *, a backslash) is
+    quoted, which sh, bash, dash and cmd read and PowerShell refuses (a non-blocking failure). Paths holding a double
+    quote, $, `, %, ! or a line break are refused."""
+    exe, script = _slashes(_short_path(sys.executable)), _slashes(SCRIPT_FILE)
     for p in (exe, script):
         if any(c in p for c in "\"$`!%\n\r"):
             raise ValueError("the path %r has a character a hook command can't hold safely (a double quote, $, `, ! or "
                              "%%); move Python or studio_lock.py to a plain folder and run setup again" % p)
-    return '%s -I -c "%s" "%s" %s %s%s' % ('"%s"' % exe if " " in exe else exe, SETUP_HOOK_CODE, script, event,
-                                           SETUP_MARK, "" if timeout is None else " %g" % max(0.5, timeout - 0.3))
+    return '%s -I -c "%s" %s %s %s' % (exe if _shell_safe(exe) else _dq(exe), SETUP_HOOK_CODE, _dq(script), event,
+                                       SETUP_MARK)
 
 
 # ---- where each tool reads things (docs/SETUP.md has the source of each path)
@@ -10275,10 +10294,10 @@ def _codex_toml_has_hooks(p):
 # ---- JSON as text: a small parser that keeps where everything is, so an edit is an insertion and an undo a cut
 
 class _JNode:
-    __slots__ = ("kind", "start", "end", "items", "keys")
+    __slots__ = ("kind", "start", "end", "items", "keys", "index")
 
     def __init__(self, kind, start):
-        self.kind, self.start, self.end, self.items, self.keys = kind, start, start, [], []
+        self.kind, self.start, self.end, self.items, self.keys, self.index = kind, start, start, [], [], {}
 
 
 _JNUM = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
@@ -10310,13 +10329,14 @@ def _jvalue(text, i, depth):
                 if not m:
                     raise ValueError("a key isn't a string at character %d" % i)
                 key = json.loads(m.group(0))
-                if key in n.keys:
+                if key in n.index:
                     raise ValueError("the key %r appears twice" % key)
                 ks = i
                 i = _jws(text, m.end())
                 if i >= len(text) or text[i] != ":":
                     raise ValueError("a colon is missing at character %d" % i)
                 v, i = _jvalue(text, _jws(text, i + 1), depth + 1)
+                n.index[key] = len(n.keys)
                 n.keys.append(key)
                 n.items.append((ks, v))
             else:
@@ -10357,7 +10377,7 @@ def setup_jparse(text):
 
 
 def _jget(node, key):
-    return node.items[node.keys.index(key)][1] if node.kind == "obj" and key in node.keys else None
+    return node.items[node.index[key]][1] if node.kind == "obj" and key in node.index else None
 
 
 def _jtext_value(text, node):
@@ -10453,8 +10473,8 @@ def _hook_entries(fmt, agent_state=True):
         raise ValueError(fmt)
     if agent_state:
         agent = fmt[:-len("-hooks")]
-        for event, matcher, state, timeout in AGENT_STATE_HOOKS[fmt]:
-            cmd = setup_hook_command("agent-state:%s:%s" % (agent, state), timeout)
+        for event, matcher, state, timeout in agent_state_events(fmt)[0]:
+            cmd = setup_agent_state_command("agent-state:%s:%s" % (agent, state), timeout)
             if fmt == "cursor-hooks":
                 out.append((event, {"command": cmd, "timeout": timeout}))
             else:
@@ -10527,6 +10547,7 @@ def setup_json_add(text, fmt, agent_state=True):
 def setup_json_remove(text, created=()):
     """The text without Studio Lock's own hook entries (a group left empty by that goes too), cut out as text, so
     everyone else's entries keep their order and their formatting; a key Studio Lock created goes once it is empty."""
+    emptied = set()
     while True:
         root = setup_jparse(text)
         hooks = _jget(root, "hooks")
@@ -10537,23 +10558,23 @@ def setup_json_remove(text, created=()):
                     continue
                 for i, (_, item) in enumerate(lst.items):
                     v = _jtext_value(text, item)
-                    if _ours(v):
+                    if _ours(v) or (_has_ours(v) and all(_ours(h) for h in v["hooks"])):
                         cut = _jcut_item(text, lst, i)
+                        if len(lst.items) == 1:
+                            emptied.add(event)          # emptied by taking Studio Lock's own out: the key goes too
                     elif _has_ours(v):
-                        inner = _jget(item, "hooks")
-                        if all(_ours(h) for h in v["hooks"]):
-                            cut = _jcut_item(text, lst, i)
-                        else:
-                            j = next(k for k, h in enumerate(v["hooks"]) if _ours(h))
-                            cut = _jcut_item(text, inner, j)
+                        j = next(k for k, h in enumerate(v["hooks"]) if _ours(h))
+                        cut = _jcut_item(text, _jget(item, "hooks"), j)
                     if cut is not None:
                         break
-                if cut is None and not lst.items and "hooks." + event in created:
-                    cut = _jcut_item(text, hooks, hooks.keys.index(event))
+                if cut is None and not lst.items and ("hooks." + event in created or event in emptied):
+                    cut = _jcut_item(text, hooks, hooks.index[event])
+                    if not [k for k in hooks.keys if k != event]:
+                        emptied.add("hooks")
                 if cut is not None:
                     break
-            if cut is None and not hooks.items and "hooks" in created:
-                cut = _jcut_item(text, root, root.keys.index("hooks"))
+            if cut is None and not hooks.items and ("hooks" in created or "hooks" in emptied):
+                cut = _jcut_item(text, root, root.index["hooks"])
         if cut is None and "version" in created and root.keys == ["version"]:
             cut = _jcut_item(text, root, 0)
         if cut is None:
@@ -10612,8 +10633,11 @@ def _read_bytes(p):
 SETUP_SECRET_RES = [re.compile(x, re.I) for x in (
     r"(\"[^\"\n]{0,80}(?:token|secret|passw|api[_-]?key|apikey|credential|authori[sz]ation|bearer|cookie|session|"
     r"private[_-]?key|access[_-]?key)[^\"\n]{0,80}\"\s*:\s*)\"(?:[^\"\\\n]|\\.){1,4000}\"",
-    r"((?:^|[\s,;{])(?:[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey)[\w.-]*|x-api-key|authorization)"
-    r"\s*[:=]\s*)[^\s\"',;]{2,}",
+    r"((?:^|[\s,;{?&])(?:[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey)[\w.-]*|x-[\w-]*(?:auth|key|token)"
+    r"[\w-]*|authorization)\s*[:=]\s*)[^\s\"',;&]{2,}",
+    r"((?:^|[\s\"'])--?(?:token|api[_-]?key|apikey|secret|password|passwd|pass|auth)[\w-]*(?:\s+|=))"
+    r"[^\s\"',]{2,}",
+    r"(\"--?(?:token|api[_-]?key|apikey|secret|password|passwd|pass|auth)[\w-]*\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
     r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|hf|npm)[-_][\w-]{8,}",
     r"()\bAIza[0-9A-Za-z_-]{30,}", r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
     r"()\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}", r"()https://hooks\.slack\.com/services/[\w/]+",
@@ -10692,7 +10716,7 @@ def setup_new_text(p, fmt, old, agent_state=True):
             r["note"] = "it holds only blank space; delete it to let setup make it"
             return r
         new, spans, created = setup_json_add("{}\n", fmt, agent_state)
-        r.update(new=new, created=created)
+        r.update(new=new, created=created, spans=[[0, new]] if old == "" else [])   # an empty file comes back empty
         return r
     try:
         new, spans, created = setup_json_add(old, fmt, agent_state)
@@ -10843,6 +10867,17 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
               "for you, done or ended, a hash of its id and its folder's name; to set up without them: setup "
               "--no-agent-state." % (AGENT_STATE_LINE, "yes" if agent_state else "no (--no-agent-state)",
                                      ", ".join(hooked)), file=out)
+    if agent_state and "claude" in chosen and agent_state_events("claude-hooks")[1]:
+        v = setup_claude_version()
+        notes.append("Claude Code %s, so its %s hook%s left out (an older Claude Code ignores a settings file that "
+                     "names an event it doesn't know). Run setup again after updating Claude Code" % (
+                         "is %s" % ".".join(map(str, v)) if v else "didn't tell its version (`claude --version`)",
+                         " and ".join(agent_state_events("claude-hooks")[1]),
+                         " was" if len(agent_state_events("claude-hooks")[1]) == 1 else "s were"))
+    if IS_WIN and any(fmt.endswith("hooks") for _, fmt, _, _, _, _ in changes) and \
+            not _shell_safe(_slashes(_short_path(sys.executable))):
+        notes.append("Python's path (%s) still needs quotes in a command, so a hook started through PowerShell "
+                     "fails (without blocking anything); cmd and Git Bash run it" % sys.executable)
     for n in notes:
         print("Note: %s." % n, file=out)
     if not changes and not any(_setup_key(p) not in m["files"] or set(who) - set(m["files"][_setup_key(p)].get(
@@ -10896,6 +10931,10 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
                                "eol": r["eol"], "lead": r["lead"], "created_dirs": _made_dirs(p), "when": iso()}
             if os.path.normcase(os.path.realpath(p)) != os.path.normcase(os.path.abspath(p)):
                 m["files"][key]["link_to"] = os.path.realpath(p)
+            if fmt == "claude-hooks" and agent_state:   # what the agent state hooks were chosen by (undo ignores it)
+                v = setup_claude_version()
+                m["files"][key]["agent_state"] = {"claude_version": ".".join(map(str, v)) if v else None,
+                                                  "left_out": agent_state_events(fmt)[1]}
             setup_save_manifest(m)                      # first: a crash never leaves a change unrecorded
             try:
                 _setup_write(p, new_b)
@@ -10910,6 +10949,8 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
             done.append(p)
     finally:
         lock.__exit__(None, None, None)
+    if any(m_fmt.endswith("hooks") for _, m_fmt, _, _, _, _ in changes):
+        setup_compile()
     audit("setup", "set up Studio Lock for %s: %d file%s changed" % (", ".join(chosen), len(done),
                                                                       "" if len(done) == 1 else "s"), files=done)
     print("\nDone: %d file%s changed. `studio_lock setup --undo` takes it back. The record is in %s." % (
@@ -10920,6 +10961,18 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
           "stdio server named studio-lock in its own MCP settings: command %s, arguments %s mcp." % (
               sys.executable, SCRIPT_FILE), file=out)
     return 0
+
+
+def setup_compile():
+    """Compiles studio_lock.py for the hooks, with a copy that Python checks against the file's own hash (not its
+    time) each time a hook loads it, so an edited file is never run stale. A failure here only makes hooks slower."""
+    try:
+        import importlib.util
+        import py_compile
+        py_compile.compile(SCRIPT_FILE, cfile=importlib.util.cache_from_source(SCRIPT_FILE), doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    except Exception:
+        pass
 
 
 def _unsplice(text, spans):
@@ -10949,7 +11002,12 @@ def setup_undo_plan(rec):
         if back is not None and _sha(back.encode("utf-8")) == rec.get("before_sha256"):
             return "restore", back.encode("utf-8"), None
     if fmt in SETUP_WHOLE:
+        if cur == setup_new_text(p, fmt, None)["new"]:
+            return "remove", None, None                 # exactly Studio Lock's own text (a record made again)
         return "gone", None, "it changed since setup, so it was left in place (delete it yourself if you like)"
+    if fmt == "block" and SETUP_BLOCK_BEGIN in cur and SETUP_BLOCK_END not in cur[cur.find(SETUP_BLOCK_BEGIN):]:
+        return "keep", None, ("its Studio Lock block has lost its end marker, so Studio Lock won't guess where the "
+                              "block ends; take it out yourself (from the line with %s begin)" % SETUP_MARK)
     try:
         if fmt == "block":
             new = setup_block_remove(cur, rec.get("eol", ""), rec.get("lead", ""))
@@ -11059,51 +11117,247 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None):
 # for the board), no history of sessions, and stale ones drop out. docs/SETUP.md has the events per tool and sources.
 
 AGENT_STATES = ("working", "waiting", "done", "ended")
+AGENT_LABELS = {"working": "Working", "waiting": "Needs you: question or permission", "done": "Done, ready for you",
+                "ended": "Ended"}
 AGENT_STALE_SECONDS = 6 * 3600                  # no event for this long: the session drops out
 AGENT_ENDED_SECONDS = 15 * 60                   # an ended session shows this long, then drops out
 AGENT_NAMES = {"claude": "claude-code", "codex": "codex", "cursor": "cursor"}
-AGENT_SHELLS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "mksh", "busybox", "env", "timeout", "nice"}
 AGENT_FILE_RE = re.compile(r"^[0-9a-f]{24}\.json$")
-# (event, matcher or None, state, timeout seconds) per hooks file. Notification's matcher keeps only the types that
-# mean "waiting for you", so the hook itself never needs to read the notification. Codex and Cursor have no
-# documented event for "waiting for you" that is safe to hook (docs/SETUP.md says why).
+# (event, matcher or None, state, timeout seconds, the oldest Claude Code that may be given the event or None).
+# Claude Code before 2.1.101 ignores a whole settings.json that names an event it doesn't know (the person's
+# permission rules included) and later versions up to about 2.1.334 complain at every start, so StopFailure (2.1.78)
+# and Interrupt (2.1.335) are written only for a Claude Code new enough, and Notification's matcher values need 2.0.37.
+# The Notification matcher keeps only the types that mean "a question or permission needs you", so the hook never
+# reads the notification; idle_prompt is left out (it only says again that the turn is done).
 AGENT_STATE_HOOKS = {
-    "claude-hooks": [("UserPromptSubmit", None, "working", 2), ("PreToolUse", "*", "working", 2),
-                     ("Notification", "permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog",
-                      "waiting", 2),
-                     ("Stop", None, "done", 2), ("StopFailure", None, "done", 2), ("Interrupt", None, "done", 2),
-                     ("SessionEnd", None, "ended", 1)],
-    "codex-hooks": [("UserPromptSubmit", None, "working", 2), ("PreToolUse", "*", "working", 2),
-                    ("Stop", None, "done", 2), ("Interrupt", None, "done", 1), ("SessionEnd", None, "ended", 1)],
-    "cursor-hooks": [("beforeSubmitPrompt", None, "working", 2), ("stop", None, "done", 2),
-                     ("sessionEnd", None, "ended", 1)],
+    "claude-hooks": [("UserPromptSubmit", None, "working", 2, None), ("PreToolUse", "*", "working", 2, None),
+                     ("Notification", "permission_prompt|elicitation_dialog|elicitation_url_dialog", "waiting", 2,
+                      (2, 0, 37)),
+                     ("Stop", None, "done", 2, None), ("StopFailure", None, "done", 2, (2, 1, 101)),
+                     ("Interrupt", None, "done", 2, (2, 1, 335)), ("SessionEnd", None, "ended", 1, None)],
+    "codex-hooks": [("UserPromptSubmit", None, "working", 2, None), ("PreToolUse", "*", "working", 2, None),
+                    ("Stop", None, "done", 2, None), ("Interrupt", None, "done", 1, None),
+                    ("SessionEnd", None, "ended", 1, None)],
+    "cursor-hooks": [("beforeSubmitPrompt", None, "working", 2, None), ("stop", None, "done", 2, None),
+                     ("sessionEnd", None, "ended", 1, None)],
 }
-AGENT_STATE_LINE = ("Share agent state with Studio Lock (working, waiting, done; never what you or the agent wrote)")
+AGENT_STATE_LINE = "Share agent state with Studio Lock (working, waiting, done; never what you or the agent wrote)"
+
+# The state hook's own code. It runs inside Studio Lock (agent_state_record) and, with AGENT_STATE_RUN, as the whole
+# hook command (setup_agent_state_command): a few standard modules and no studio_lock.py at all, so a state hook takes
+# about 20 ms and works while studio_lock.py is missing, broken or being replaced. Written without double quotes, $,
+# backticks, %, ! or backslashes, so it goes into a command line unchanged in sh, bash, cmd and PowerShell.
+AGENT_STATE_SRC = r"""
+import os, sys, json, time, hashlib
+NAMES = {'claude': 'claude-code', 'codex': 'codex', 'cursor': 'cursor'}
+STATES = ('working', 'waiting', 'done', 'ended')
+SHELLS = ('sh', 'bash', 'dash', 'zsh', 'fish', 'ksh', 'mksh', 'busybox', 'env', 'timeout', 'nice')
+AGENTS = ('claude', 'node', 'codex', 'cursor', 'cursor-agent', 'bun', 'deno')
+
+
+def agent_pid():
+    if not sys.platform.startswith('linux'):
+        return None
+    pid = os.getppid()
+    for _ in range(4):
+        try:
+            with open('/proc/' + str(pid) + '/stat', 'rb') as f:
+                st = f.read().decode('utf-8', 'replace')
+            comm, rest = st[st.find('(') + 1:st.rfind(')')], st[st.rfind(')') + 2:].split()
+        except (OSError, ValueError):
+            return None
+        if comm in AGENTS:
+            return pid, int(rest[19])
+        if comm not in SHELLS:
+            return None
+        pid = int(rest[1])
+        if pid <= 1:
+            return None
+    return None
+
+
+def record(home, agent, state, data, t=None, make_home=False):
+    if agent not in NAMES or state not in STATES or not isinstance(data, dict):
+        return None
+    sid = data.get('session_id') or data.get('conversation_id')
+    if not isinstance(sid, str) or not sid.strip() or len(sid) > 512:
+        return None
+    folder = data.get('cwd')
+    if not isinstance(folder, str) or not folder:
+        roots = data.get('workspace_roots')
+        folder = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else ''
+    name = os.path.basename(folder.rstrip('/' + chr(92))).lower()
+    name = ''.join(c for c in name if ord(c) > 31 and not ord(c) == 127)[:64] or 'home'
+    if not os.path.isdir(home):
+        if not make_home:
+            return None
+        os.makedirs(home, exist_ok=True)
+    d = os.path.join(home, 'agents')
+    key = hashlib.sha256(('studio-lock-agent' + chr(0) + agent + chr(0) + sid).encode('utf-8', 'replace'))
+    p = os.path.join(d, key.hexdigest()[:24] + '.json')
+    t = int(time.time() if t is None else t)
+    since = t
+    try:
+        with open(p, encoding='utf-8') as f:
+            old = json.load(f)
+        if isinstance(old, dict) and old.get('state') == state and isinstance(old.get('since'), int):
+            since = old['since']
+            if isinstance(old.get('seen'), int) and 0 <= t - old['seen'] < 60:
+                return p
+    except (OSError, ValueError):
+        pass
+    rec = {'agent': NAMES[agent], 'owner': agent + '@' + name, 'state': state, 'since': since, 'seen': t}
+    proc = None if state == 'ended' else agent_pid()
+    if proc:
+        rec['pid'], rec['pid_start'] = proc
+    try:
+        os.mkdir(d, 0o700)
+    except FileExistsError:
+        if os.name == 'posix' and os.stat(d).st_mode & 0o077:
+            os.chmod(d, 0o700)
+    tmp = p + '.tmp.' + str(os.getpid()) + '.' + os.urandom(3).hex()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(rec, separators=(',', ':')))
+        for i in range(20):
+            try:
+                os.replace(tmp, p)
+                break
+            except PermissionError:
+                if i == 19:
+                    raise
+                time.sleep(0.05)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return p
+"""
+# The rest of the hook command: read the input (at most 1 MB is kept, the rest is read and thrown away so the tool's
+# write never fails), skip Cursor's run of Claude Code's hooks (exit 1, "logged, the action proceeds"; Cursor's own
+# hooks report its sessions), record, and exit 0 by the deadline (the last argument) whatever happens inside Python.
+AGENT_STATE_RUN = r"""
+import threading
+
+
+def hook_run():
+    a = sys.argv
+    agent, state = (a[2].split(':') + ['', ''])[1:3]
+    raw = sys.stdin.buffer.read(1 << 23).decode('utf-8', 'replace')
+    while sys.stdin.buffer.read(1 << 16):
+        pass
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        data = {}
+        for k in ('session_id', 'conversation_id', 'cwd'):
+            i = raw.find(chr(34) + k + chr(34) + ':', 0, 65536)
+            if i < 0:
+                i = raw.find(chr(34) + k + chr(34) + ' :', 0, 65536)
+            try:
+                j = raw.index(chr(34), raw.index(':', i))
+                data[k] = json.JSONDecoder().raw_decode(raw, j)[0] if i >= 0 else None
+            except ValueError:
+                pass
+    data = data if isinstance(data, dict) else {}
+    if agent == 'claude' and ('cursor_version' in data or (os.environ.get('CURSOR_VERSION') and not
+                                                           os.environ.get('CLAUDECODE'))):
+        return 1
+    record(a[1], agent, state, data)
+    return 0
+
+
+r = [0]
+
+
+def go():
+    try:
+        r[0] = 1 if hook_run() == 1 else 0
+    except BaseException:
+        r[0] = 0
+
+
+th = threading.Thread(target=go, daemon=True)
+th.start()
+try:
+    w = float(sys.argv[4])
+except (IndexError, ValueError):
+    w = 1.7
+th.join(w)
+os._exit(r[0])
+"""
+
+
+def _agent_code(src):
+    """Source as one exec('...') argument: no blank or comment lines, one space per indent level, quotes and line
+    breaks escaped. Refuses a character a command line can't carry unchanged."""
+    lines = [x for x in src.split("\n") if x.strip() and not x.strip().startswith("#")]
+    lines = [" " * ((len(x) - len(x.lstrip(" "))) // 4) + x.lstrip(" ") for x in lines]
+    body = "\n".join(lines)
+    bad = [c for c in "\"$`!%\\\r" if c in body]
+    if bad:
+        raise ValueError("agent state code holds %r" % bad)
+    return "exec('%s')" % body.replace("'", "\\'").replace("\n", "\\n")
+
+
+_AGENT_NS = {"__name__": "studio_lock_agent_state"}
+exec(compile(AGENT_STATE_SRC, "<studio_lock agent state>", "exec"), _AGENT_NS)
+AGENT_STATE_HOOK_CODE = _agent_code(AGENT_STATE_SRC + AGENT_STATE_RUN)
+
+
+def setup_agent_state_command(event, timeout):
+    """The command an agent state hook runs: PYTHON -I -S -c CODE STUDIO_LOCK_HOME EVENT studio-lock:setup SECONDS.
+    CODE is AGENT_STATE_SRC and AGENT_STATE_RUN; it never loads studio_lock.py. SECONDS is 0.3 s under the tool's
+    timeout. Quoting follows setup_hook_command."""
+    exe, home = _slashes(_short_path(sys.executable)), _slashes(home_dir())
+    for p in (exe, home):
+        if any(c in p for c in "\"$`!%\n\r"):
+            raise ValueError("the path %r has a character a hook command can't hold safely (a double quote, $, `, ! or "
+                             "%%); move it to a plain folder and run setup again" % p)
+    return '%s -I -S -c "%s" %s %s %s %g' % (exe if _shell_safe(exe) else _dq(exe), AGENT_STATE_HOOK_CODE,
+                                              home if _shell_safe(home) else _dq(home), event, SETUP_MARK,
+                                              max(0.5, timeout - 0.3))
 
 
 def agents_dir():
     return path("agents")
 
 
-def _agent_pid():
-    """(pid, start) of the agent that ran this hook, on Linux only, where /proc makes it cheap: the first parent that
-    isn't a shell. None elsewhere (there a session drops out by its SessionEnd or after AGENT_STALE_SECONDS)."""
-    if not sys.platform.startswith("linux"):
-        return None
-    pid = os.getppid()
-    for _ in range(4):
+_CLAUDE_VERSION = {}
+
+
+def setup_claude_version():
+    """Claude Code's version as a tuple, from `claude --version`, or None when claude isn't on PATH or doesn't say.
+    Asked once per process."""
+    if "v" not in _CLAUDE_VERSION:
+        v = None
         try:
-            with open("/proc/%d/stat" % pid, "rb") as f:
-                st = f.read().decode("utf-8", "replace")
-            comm, rest = st[st.find("(") + 1:st.rfind(")")], st[st.rfind(")") + 2:].split()
-        except (OSError, ValueError):
-            return None
-        if comm not in AGENT_SHELLS:
-            return pid, int(rest[19])
-        pid = int(rest[1])
-        if pid <= 1:
-            return None
-    return None
+            prog = _which("claude")
+            if prog:
+                out = subprocess.run([prog, "--version"], capture_output=True, text=True, encoding="utf-8",
+                                     errors="replace", timeout=15, stdin=subprocess.DEVNULL).stdout
+                m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", out or "")
+                v = tuple(int(x) for x in m.groups()) if m else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            v = None
+        _CLAUDE_VERSION["v"] = v
+    return _CLAUDE_VERSION["v"]
+
+
+def agent_state_events(fmt):
+    """[(event, matcher, state, timeout)] for one hooks file, without the events this Claude Code is too old for (or
+    whose version can't be read), and [the events left out]."""
+    v = setup_claude_version() if fmt == "claude-hooks" else None
+    keep, out = [], []
+    for event, matcher, state, timeout, need in AGENT_STATE_HOOKS[fmt]:
+        if need and (v is None or v < need):
+            out.append(event)
+        else:
+            keep.append((event, matcher, state, timeout))
+    return keep, out
 
 
 def _agent_pid_gone(rec):
@@ -11122,55 +11376,63 @@ def _agent_pid_gone(rec):
 
 
 def agent_state_record(agent, state, data, t=None):
-    """Writes one session's state from a hook's input. Takes three things from `data` and nothing else: the session
-    id (only its hash is kept), the working folder (only its last name is kept, as the owner label agent@folder) and,
-    for Cursor, the first workspace folder when there is no cwd. Returns the file written, or None."""
-    if agent not in AGENT_NAMES or state not in AGENT_STATES or not isinstance(data, dict):
-        return None
-    sid = data.get("session_id") or data.get("conversation_id")
-    if not isinstance(sid, str) or not sid.strip() or len(sid) > 512:
-        return None
-    folder = data.get("cwd")
-    if not isinstance(folder, str) or not folder:
-        roots = data.get("workspace_roots")
-        folder = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else ""
-    import hashlib
-    # the label infer_owner gives a job's owner (agent@folder), so a session and its jobs read the same
-    name = re.sub(r"[\x00-\x1f\x7f]", "", os.path.basename(folder.rstrip("/\\")).lower())[:64] or "home"
-    key = hashlib.sha256(("studio-lock-agent\0%s\0%s" % (agent, sid)).encode("utf-8", "replace")).hexdigest()[:24]
-    d = agents_dir()
-    p = os.path.join(d, key + ".json")
-    t = int(t if t is not None else time.time())
-    since = t
+    """Writes one session's state from a hook's input (the same code the hook command runs). Takes three things from
+    `data` and nothing else: the session id (only its hash is kept), the working folder (only its last name, as the
+    owner label agent@folder) and, for Cursor, the first workspace folder when there is no cwd. Returns the file, or
+    None."""
+    return _AGENT_NS["record"](home_dir(), agent, state, data, t, True)
+
+
+_ALIASES = {}
+
+
+def owner_aliases():
+    """{folder name: what to show instead} from config.json's optional "owner_aliases", for jobs' owners and agent
+    sessions alike (off unless set). Read again when the file changes."""
+    p = config_path()
     try:
-        with open(p, encoding="utf-8") as f:
-            old = json.load(f)
-        if isinstance(old, dict) and old.get("state") == state and isinstance(old.get("since"), int):
-            since = old["since"]                        # the same state again (each tool call): it began earlier
-    except (OSError, ValueError):
-        pass
-    rec = {"agent": AGENT_NAMES[agent], "owner": "%s@%s" % (agent, name), "state": state, "since": since, "seen": t}
-    proc = _agent_pid() if state != "ended" else None
-    if proc:
-        rec["pid"], rec["pid_start"] = proc
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    write_json(p, rec)
-    return p
+        key = (p, os.path.getmtime(p))
+    except OSError:
+        return {}
+    if _ALIASES.get("key") != key:
+        try:
+            with open(p, encoding="utf-8") as f:
+                a = json.load(f).get("owner_aliases")
+        except (OSError, ValueError, AttributeError):
+            a = None
+        _ALIASES.update(key=key, map={str(k).lower(): v.strip()[:64] for k, v in a.items() if isinstance(v, str)
+                                      and v.strip()} if isinstance(a, dict) else {})
+    return _ALIASES["map"]
 
 
-def agents_now(t=None, tidy_files=True):
+def agents_now(t=None, tidy_files=True, limit=500):
     """[{agent, owner, state, since}] for the sessions active on this computer (the report's "agents"), newest first.
     Sessions with no event for AGENT_STALE_SECONDS, ended over AGENT_ENDED_SECONDS ago, or whose agent process is
-    gone (where that can be checked) drop out, and their files are removed."""
+    gone (where that can be checked) drop out, and their files are removed. At most `limit` of the newest files are
+    read; older ones past the stale age are removed unread."""
     t = time.time() if t is None else t
     d = agents_dir()
+    files = []
     try:
-        names = [n for n in os.listdir(d) if AGENT_FILE_RE.match(n)]
+        with os.scandir(d) as it:
+            for e in it:
+                if AGENT_FILE_RE.match(e.name):
+                    try:
+                        files.append((e.stat().st_mtime, e.path))
+                    except OSError:
+                        pass
     except OSError:
         return []
-    out = []
-    for n in names[:500]:
-        p = os.path.join(d, n)
+    files.sort(reverse=True)
+    aliases, out = owner_aliases(), []
+    for i, (mt, p) in enumerate(files):
+        if i >= limit:
+            if tidy_files and t - mt > AGENT_STALE_SECONDS:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            continue
         try:
             with open(p, encoding="utf-8") as f:
                 rec = json.load(f)
@@ -11189,21 +11451,22 @@ def agents_now(t=None, tidy_files=True):
                 except OSError:
                     pass
             continue
-        out.append({"agent": rec["agent"], "owner": rec["owner"], "state": rec["state"], "since": rec["since"]})
+        who, _, folder = rec["owner"].partition("@")
+        owner = "%s@%s" % (who, aliases[folder]) if folder in aliases else rec["owner"]
+        out.append({"agent": rec["agent"], "owner": owner, "state": rec["state"], "since": rec["since"]})
     out.sort(key=lambda a: (-a["since"], a["owner"]))
     return out
 
 
 def agents_text(agents, t=None):
     t = time.time() if t is None else t
-    words_ = {"working": "working", "waiting": "waiting for you", "done": "done, idle", "ended": "ended"}
     if not agents:
         return ("No AI agent sessions are reporting here. `studio_lock setup` turns on agent state for Claude Code, "
                 "Codex and Cursor.")
     lines = []
     for a in agents:
         m = max(0, int((t - a["since"]) // 60))
-        lines.append("  %-24s %-12s %s for %s" % (a["owner"][:24], a["agent"], words_[a["state"]],
+        lines.append("  %-24s %-12s %s for %s" % (a["owner"][:24], a["agent"], AGENT_LABELS[a["state"]].lower(),
                                                    "%d min" % m if m < 120 else "%.1f h" % (m / 60)))
     return "\n".join(lines)
 
@@ -11226,8 +11489,10 @@ def _hook_input(seconds=2.0):
     def read():
         try:
             box["data"] = sys.stdin.read(1 << 20)
-        except (OSError, ValueError, AttributeError):
-            box["data"] = ""
+            while sys.stdin.read(1 << 16):              # the rest is read and dropped, so the tool's write never
+                pass                                    # fails (a large Write or Edit payload)
+        except (OSError, ValueError, AttributeError, UnicodeDecodeError):
+            box.setdefault("data", "")
     t = threading.Thread(target=read, daemon=True)
     t.start()
     t.join(seconds)
@@ -11999,7 +12264,7 @@ function render(s) {
     li.append(el("span", "n", d.name), el("span", "s " + state[0], state[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
   }) : [el("li", "empty", "No devices or tools yet. Run: python studio_lock.py detect --write")]));
-  const ag = s.agents || [], says = {working: "Working", waiting: "Waiting for you", done: "Done", ended: "Ended"};
+  const ag = s.agents || [], says = {working: "Working", waiting: "Needs you: question or permission", done: "Done, ready for you", ended: "Ended"};
   $("agents-n").textContent = ag.length || "";
   $("agents").replaceChildren(...(ag.length ? ag.map((a) => {
     const li = el("li"), st = says[a.state] ? a.state : "ended";
