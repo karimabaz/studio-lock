@@ -4065,7 +4065,7 @@ def snapshot(cfg, offers=False):
         "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
         "observe_until": observe_until(cfg, pr), "lockdown": lockdown(),
         "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
-                    (ticket_check(t_) for t_ in all_tickets()) if t_.get("state") in TICKET_LIVE],
+                    (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
     }
 
 
@@ -6153,13 +6153,33 @@ def save_ticket(t):
     write_json(ticket_file(t["id"]), t)
 
 
-def all_tickets():
+TICKET_DONE = ("done", "failed", "lost") + TICKET_FINAL
+HEAD_STATE = re.compile(rb'^\{\s*"id"\s*:\s*"t[0-9a-f]{8}"\s*,\s*"state"\s*:\s*"([a-z]+)"')   # how tickets start
+
+
+def ticket_head_state(tid):
+    """A finished ticket's state, read from the first bytes of its file (every ticket starts with its id and state),
+    or None: live, or not written that way (then the whole ticket is read)."""
+    try:
+        with open(ticket_file(tid), "rb") as f:
+            m = HEAD_STATE.match(f.read(256))
+    except OSError:
+        return None
+    state = m.group(1).decode("ascii") if m else None
+    return state if state in TICKET_DONE else None
+
+
+def all_tickets(live_only=False):
+    """Every ticket, oldest first. live_only: only those still waiting or running (finished ones, told apart by the
+    first bytes of their files, aren't read whole)."""
     try:
         names = os.listdir(path("tickets"))
     except OSError:
         return []
-    out = [read_ticket(n[:-5]) for n in names if n.endswith(".json") and TICKET_RE.match(n[:-5])]
-    return sorted([t for t in out if t], key=lambda t: t.get("created") or "")
+    out = [read_ticket(n[:-5]) for n in names if n.endswith(".json") and TICKET_RE.match(n[:-5]) and not
+           (live_only and ticket_head_state(n[:-5]))]
+    return sorted([t for t in out if t and (not live_only or t.get("state") in TICKET_LIVE)],
+                  key=lambda t: t.get("created") or "")
 
 
 def ticket_check(t):
@@ -6180,14 +6200,30 @@ def ticket_check(t):
     return t
 
 
+TICKET_PRUNE_SECONDS = 3600     # finished tickets past TICKET_KEEP_DAYS are removed at most this often
+
+
 def prune_tickets():
+    stamp = path("tickets.pruned")
+    try:
+        if 0 <= time.time() - os.path.getmtime(stamp) < TICKET_PRUNE_SECONDS:
+            return
+    except OSError:
+        pass
+    try:
+        with open(stamp, "w"):
+            pass
+    except OSError:
+        pass
+    state = {}
     try:
         for n in os.listdir(path("tickets")):
             p = os.path.join(path("tickets"), n)
             tid = n.split(".")[0]
-            t = ticket_check(read_ticket(tid)) if TICKET_RE.match(tid) else None   # a dead one reads "lost"
-            if (t is None or t.get("state") not in TICKET_LIVE) and time.time() - os.path.getmtime(p) > \
-                    TICKET_KEEP_DAYS * 86400:
+            if tid not in state:                        # once per ticket (its .json, .log, .go ... share it)
+                state[tid] = TICKET_RE.match(tid) and (ticket_head_state(tid) or (
+                    ticket_check(read_ticket(tid)) or {}).get("state"))   # a dead one reads "lost"
+            if state[tid] not in TICKET_LIVE and time.time() - os.path.getmtime(p) > TICKET_KEEP_DAYS * 86400:
                 os.remove(p)
     except OSError:
         pass
@@ -6203,7 +6239,7 @@ def command_hash(command, cwd=None):
 
 def live_ticket(owner, command):
     """This owner's ticket for this command in this folder that is still waiting or running, or None."""
-    for t in all_tickets():
+    for t in all_tickets(live_only=True):
         if (ticket_check(t) or {}).get("state") in TICKET_LIVE and t.get("owner") == owner and t.get(
                 "command_hash") == command_hash(command):
             say("this command is already %s as ticket %s, so no second copy was queued. Next: `studio_lock ticket "
@@ -6246,7 +6282,7 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
     t = live_ticket(a.owner, command)
     if t:
         return t
-    live = [x for x in (ticket_check(x) for x in all_tickets()) if x and x.get("state") in TICKET_LIVE]
+    live = [x for x in (ticket_check(x) for x in all_tickets(live_only=True)) if x and x.get("state") in TICKET_LIVE]
     mine = [x for x in live if x.get("owner") == a.owner]
     if len(mine) >= TICKETS_PER_OWNER or len(live) >= TICKETS_TOTAL:
         why = ("%s already has %d tickets waiting or running (at most %d)" % (a.owner, len(mine), TICKETS_PER_OWNER)
@@ -7170,7 +7206,7 @@ def service_pass(cfg):
     """One round of turns for the tickets whose runners wait for the service, oldest first."""
     if lockdown():
         return                                          # their runners see it and stop themselves
-    for t in all_tickets():
+    for t in all_tickets(live_only=True):
         if (t.get("state") != "waiting" or not t.get("service") or not t.get("cost") or not t.get("runner_pid")
                 or t.get("host") not in (None, socket.gethostname())
                 or os.path.exists(ticket_file(t["id"], "cancel")) or os.path.exists(ticket_file(t["id"], "go"))
@@ -9201,7 +9237,7 @@ def break_glass():
     except BoardError:
         board_ok, keep = False, [h for h in b["holds"] if not (t and _glass_ours(h, host))]
         released = [h for h in b["holds"] if t and _glass_ours(h, host)]
-    live = [tk for tk in all_tickets() if tk.get("state") in TICKET_LIVE and tk.get("host") in (None, host)]
+    live = [tk for tk in all_tickets(live_only=True) if tk.get("host") in (None, host)]
     tree, whose = _glass_targets(released or mine if t else [], live, t) if t else ({}, {})
     if t:
         items = (_read_json(person_path("paused.json"), {}) or {}).get("items") or []
@@ -9307,7 +9343,7 @@ def revert_check():
             x.get("owner"), x.get("job"), x.get("kind"), x.get("hold")))
     if lockdown():
         todo.append("the glass is broken: `studio_lock restore` (Studio Lock 3 would stay paused)")
-    live = [t for t in (ticket_check(t) for t in all_tickets()) if t.get("state") in TICKET_LIVE]
+    live = [t for t in (ticket_check(t) for t in all_tickets(live_only=True)) if t.get("state") in TICKET_LIVE]
     if live:
         todo.append("%d ticket(s) wait or run (%s): they finish on Studio Lock 4's code; waiting ones keep their "
                     "place only while their runner lives, so wait for them or cancel the waiting ones" % (

@@ -587,5 +587,57 @@ class SeenSaves(Base):
         self.assertEqual(self.read_board()["queue"][0]["mem_gb"], 39.0)
 
 
+class TicketScans(Base):
+    """B8: scans for live tickets don't parse finished ones; pruning runs at most hourly."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def put(self, tid, state, old_days=0, layout=None):
+        t = {"id": tid, "state": state, "owner": "a", "job": "j", "created": sl.iso(), "host": socket.gethostname()}
+        p = sl.ticket_file(tid)
+        if layout:                                      # not written the usual way: state far from the start
+            t = dict(sorted(t.items()), **{"note": "x" * 300})
+            t.pop("state")
+            t["state"] = state
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(t, f)
+        else:
+            sl.write_json(p, t)
+        if old_days:
+            when = sl.time.time() - old_days * 86400
+            os.utime(p, (when, when))
+
+    def test_finished_tickets_are_not_read_whole(self):
+        runner = sleeper(self)
+        for i, st in enumerate(("done", "failed", "canceled")):
+            self.put("t000000a%d" % i, st)
+        self.put("t000000b1", "done", layout="other")
+        sl.save_ticket({"id": "t000000c1", "state": "waiting", "owner": "a", "job": "j", "created": sl.iso(),
+                        "host": socket.gethostname(), "runner_pid": runner.pid,
+                        "runner_start": sl.pid_start(runner.pid)})
+        real, read = sl.read_ticket, []
+        with mock.patch.object(sl, "read_ticket", lambda tid: read.append(tid) or real(tid)):
+            got = sl.all_tickets(live_only=True)
+        self.assertEqual([t["id"] for t in got], ["t000000c1"])
+        self.assertEqual(sorted(read), ["t000000b1", "t000000c1"])     # the other layout: read whole, then dropped
+        self.assertEqual(len(sl.all_tickets()), 5)
+
+    def test_pruning_runs_at_most_hourly(self):
+        self.put("t000000d1", "done", old_days=8)
+        sl.prune_tickets()
+        self.assertFalse(os.path.exists(sl.ticket_file("t000000d1")))
+        self.put("t000000d2", "done", old_days=8)
+        sl.prune_tickets()
+        self.assertTrue(os.path.exists(sl.ticket_file("t000000d2")))   # within the hour: left for next time
+        stamp = os.path.join(self.home, "tickets.pruned")
+        when = sl.time.time() - 3601
+        os.utime(stamp, (when, when))
+        self.put("t000000d3", "waiting", old_days=8)                     # a live ticket is never pruned
+        sl.prune_tickets()
+        self.assertFalse(os.path.exists(sl.ticket_file("t000000d2")))
+        self.assertTrue(os.path.exists(sl.ticket_file("t000000d3")))
+
+
 if __name__ == "__main__":
     unittest.main()
