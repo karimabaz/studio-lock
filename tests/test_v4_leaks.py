@@ -2,6 +2,7 @@
 Each test uses a throwaway folder; no test signals a process it didn't start or installs a service."""
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -177,6 +178,90 @@ class LeanStart(Base):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(int(pp), p.pid)
         self.assertNotIn(" -c ", " %s " % args)
+
+
+def listening(pids):
+    """Every listening TCP socket and bound UDP socket owned by these processes: [(protocol, local address)]."""
+    pids = {int(x) for x in pids}
+    out = []
+    if sys.platform.startswith("linux"):
+        inodes = set()
+        for pid in pids:
+            try:
+                for fd in os.listdir("/proc/%d/fd" % pid):
+                    try:
+                        link = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+                    except OSError:
+                        continue
+                    if link.startswith("socket:["):
+                        inodes.add(link[8:-1])
+            except OSError:
+                continue
+        for name in ("tcp", "tcp6", "udp", "udp6"):
+            try:
+                with open("/proc/net/" + name) as f:
+                    rows = f.read().splitlines()[1:]
+            except OSError:
+                continue
+            for row in rows:
+                x = row.split()
+                if len(x) > 9 and x[9] in inodes and (name.startswith("udp") or x[3] == "0A"):
+                    out.append((name, x[1]))
+    elif sys.platform == "darwin":
+        for flag in ("-iTCP -sTCP:LISTEN", "-iUDP"):
+            r = subprocess.run(["lsof", "-nP", "-a", "-p", ",".join(map(str, pids))] + flag.split(),
+                               capture_output=True, text=True)
+            out += [("lsof", line) for line in r.stdout.splitlines()[1:]]
+    else:
+        r = subprocess.run(["netstat", "-ano"], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            x = line.split()
+            if len(x) >= 4 and x[0] in ("TCP", "UDP") and x[-1].isdigit() and int(x[-1]) in pids and (
+                    x[0] == "UDP" or "LISTENING" in line):
+                out.append((x[0], x[1]))
+    return out
+
+
+class NoOpenDoors(Base):
+    """Studio Lock opens no port by default: the service, a waiting run, a running job's watcher and the MCP mode
+    listen on nothing. Only the dashboard listens, when the person starts it, on 127.0.0.1 alone."""
+    def spawn(self, *args, **kw):
+        p = subprocess.Popen([sys.executable, SCRIPT] + list(args), env=self.env, cwd=self.cwd,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_no_port_by_default(self):
+        import time
+        procs = [self.spawn("service", "run", "--seconds", "30", stdin=subprocess.DEVNULL),
+                 self.spawn("mcp", stdin=subprocess.PIPE),
+                 self.spawn("run", "--owner", "a", "--job", "long", "--minutes", "5", "--mem", "40", "--", sys.executable,
+                            "-c", "import time; time.sleep(25)", stdin=subprocess.DEVNULL)]
+        time.sleep(4)
+        procs.append(self.spawn("run", "--owner", "b", "--job", "waits", "--minutes", "5", "--mem", "40", "--wait",
+                                "1", "--", sys.executable, "-c", "pass", stdin=subprocess.DEVNULL))
+        time.sleep(4)
+        alive = [p.pid for p in procs if p.poll() is None]
+        self.assertGreaterEqual(len(alive), 3)
+        self.assertEqual(listening(alive), [])
+
+    def test_the_dashboard_listens_on_this_computer_only(self):
+        import time
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        p = self.spawn("dashboard", "--port", str(port), stdin=subprocess.DEVNULL)
+        time.sleep(4)
+        got = listening([p.pid])
+        self.assertTrue(got, "the dashboard should be listening")
+        for proto, local in got:
+            if sys.platform.startswith("linux"):
+                self.assertEqual(local, "0100007F:%04X" % port)       # 127.0.0.1, this port, nothing else
+            elif sys.platform == "darwin":
+                self.assertIn("127.0.0.1:%d" % port, local)
+            else:
+                self.assertEqual(local, "127.0.0.1:%d" % port)
 
 
 if __name__ == "__main__":

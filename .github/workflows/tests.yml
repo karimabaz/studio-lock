@@ -32,3 +32,39 @@ jobs:
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64   # Studio Lock 4 supports Apple Silicon Macs only
       - run: python -m unittest discover tests -v
+  linux-distros:
+    # Every major Linux family, each with the Python it ships, run as an ordinary user (never root), as a person would.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian
+            image: debian:stable
+            setup: apt-get update -qq && apt-get install -y -qq python3 git procps >/dev/null
+          - name: fedora
+            image: fedora:latest
+            setup: dnf -y -q install python3 git procps-ng util-linux shadow-utils
+          - name: rhel-family
+            image: rockylinux/rockylinux:9
+            setup: dnf -y -q install python3 git procps-ng util-linux shadow-utils
+          - name: arch
+            image: archlinux:latest
+            setup: pacman -Sy --noconfirm --needed python git procps-ng util-linux >/dev/null
+          - name: opensuse
+            image: opensuse/tumbleweed:latest
+            setup: zypper -n -q in python3 git procps util-linux shadow
+    name: linux (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    steps:
+      - run: ${{ matrix.setup }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the compatibility tests load Studio Lock 3.0.0 from the v3.0.0 tag
+      - name: tests, as an ordinary user
+        run: |
+          python3 --version
+          useradd -m tester
+          chown -R tester "$GITHUB_WORKSPACE"
+          runuser -u tester -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          runuser -u tester -- python3 -m unittest discover tests -v
