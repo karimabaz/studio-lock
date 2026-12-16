@@ -2973,6 +2973,7 @@ class Sampler:
         self.hold, self.disk_shared, ds = None, False, disk_state()
         self.gpu_peak, self.gpu_cards_used, self.gpu_read, self.win_pids, self.n = 0.0, set(), False, None, 0
         self.gpu_every, self.gpu_job, self.gpu_neighbor = 6, False, False   # another graphics job beside it, seen
+        self.gpu_on = True                              # graphics measured at all for this job (gpu_worth_sampling)
         self.disk0 = self.disk_min = ds["free_gb"] if ds else None          # at any sample during the run
         self.vol = ds["vol"] if ds else None
         try:
@@ -3009,7 +3010,7 @@ class Sampler:
 
     def gpu_sample(self, tree, every=6):
         """The job tree's graphics memory, every `every` samples (each 5 s): its peak, and which cards it used."""
-        if self.n % every != 1 or (not tree and not self.win_pids):
+        if not self.gpu_on or self.n % every != 1 or (not tree and not self.win_pids):
             return
         pids = set(tree or ()) | set(self.win_pids() if self.win_pids else ())
         got = gpu_procs(pids)
@@ -3735,6 +3736,21 @@ def _subreaper():
         pass
 
 
+def gpu_worth_sampling(owner, task_type, job, cmd_key):
+    """Is this job's graphics use worth measuring while it runs (every 30 s, a program started each time on some
+    systems)? Yes for its first 3 runs and while any of its last 10 measured runs used graphics; a job that booked
+    graphics is always measured. Learning a job's graphics need (learned_v4) reads these measurements."""
+    try:
+        learn = learned_stats().get("learn", {})
+        for key in learn_keys(owner, task_type, job, cmd_key):
+            rows = learn.get(key, [])
+            if len(rows) >= 3:
+                return any((r[4] or 0) > 0 or (len(r) > 5 and (r[5] or 0) > 0) for r in rows[-10:])
+    except Exception:
+        pass
+    return True
+
+
 def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, width=None):
     """Run the job at lower priority and measure what it really used. Returns (exit code, measurements).
     The job keeps the terminal experience: it stays in Studio Lock's process group (so a terminal's Ctrl+C, Ctrl+Z
@@ -3761,10 +3777,12 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                 files.append((fp, fh, dst))
                 streams[n] = fh
     sampler = Sampler(cmd) if v4 else None
+    gpu_on = bool(info.get("gpu")) or info.get("sample_gpu", True)
     if sampler:
         sampler.hold = info.get("hold")
         sampler.gpu_every = 2 if info.get("gpu") else 6   # graphics jobs every 10 s, others every 30 s
         sampler.gpu_job = bool(info.get("gpu"))
+        sampler.gpu_on = gpu_on
     token = job_token() if v4 else None
     info["token"] = token
     streams["env"] = job_env(token, width)
@@ -3839,7 +3857,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                         last[0], last[1] = t, c
                 except (OSError, AttributeError, ValueError):
                     pass
-            if n % (30 // every) == 0:
+            if gpu_on and n % (30 // every) == 0:
                 g = gpu_percent()
                 if g is not None:
                     gpu.append(g)
@@ -5532,7 +5550,8 @@ def run_command(cfg, a, command):
            h["id"], a.owner, wtext), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
         cpu=asked_cpu(h), mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"),
         width=w["set"] if w else None)
-    info = {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu")}
+    info = {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu"),
+            "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key)}
     code, measured, outcome, t0 = None, None, "stopped", time.time()
     try:
         code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid, info.get("token")),
@@ -6495,7 +6514,9 @@ def run_ticket(tid, command):
                     x.update(job_pid=pid, job_pid_start=t["job_pid_start"], pid=pid, pid_start=t["job_pid_start"],
                              job_token=t["job_token"])
             save_board(b)
-    info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu")}, None, \
+    info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu"),
+                                         "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job,
+                                                                          t.get("cmd_key"))}, None, \
         None, "stopped", \
         time.time()
     out = os.fdopen(append_fd(ticket_file(tid, "log")), "ab")

@@ -663,5 +663,41 @@ class DetectOften(Base):
             self.assertFalse(sl.detect_due(os.path.join(self.home, "config.json")))
 
 
+class GraphicsSampling(Base):
+    """B10: graphics use is measured for a job's first 3 runs, while it shows graphics use, or when it booked
+    graphics; not for every job every 30 seconds."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def runs(self, n, gpu_max=0, gpu_mem=None):
+        for i in range(n):
+            sl.log_event("released", owner="a", job="export", type="build", held_minutes=2.0, outcome="ok",
+                         peak_mem_gb=1.0, gpu_max=gpu_max, gpu_mem_gb=gpu_mem, cmd_key="app: make all")
+
+    def test_only_while_it_is_worth_it(self):
+        worth = lambda: sl.gpu_worth_sampling("a", "build", "export", "app: make all")   # noqa: E731
+        self.assertTrue(worth())                        # never run: measured
+        self.runs(2)
+        self.assertTrue(worth())                        # fewer than 3 runs: measured
+        self.runs(1)
+        self.assertFalse(worth())                       # 3 runs, no graphics at all: not measured
+        self.runs(1, gpu_max=30)
+        self.assertTrue(worth())                        # it used graphics: measured again
+
+    def test_the_run_passes_it_on(self):
+        self.runs(3)
+        got = {}
+
+        def fake(cmd, v4=False, info=None, **k):
+            got.update(info)
+            return 0, {}
+        with mock.patch.object(sl, "run_watched", fake), mock.patch("sys.stdout", new_callable=__import__("io").StringIO):
+            sl.main(["run", "--owner", "a", "--job", "export", "--type", "build", "--minutes", "1", "--", "make",
+                     "all"])
+        self.assertIn("sample_gpu", got)
+        self.assertFalse(got["sample_gpu"] and not got.get("gpu"))
+
+
 if __name__ == "__main__":
     unittest.main()
