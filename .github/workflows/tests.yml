@@ -22,6 +22,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the compatibility tests load Studio Lock 3.0.0 from the v3.0.0 tag
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}

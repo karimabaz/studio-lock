@@ -533,7 +533,7 @@ class BoardLock:
     """A short lock on the board. It appears with its holder's pid and a token already in it, it is broken only when
     its holder's process is gone (or after 10 minutes), and a holder only ever removes a lock holding its own token."""
     def __init__(self):
-        self.path = path("board.json.lock")
+        self.path = board_path() + ".lock"
         self.token = "%d %s" % (os.getpid(), uuid.uuid4().hex)
 
     @staticmethod
@@ -605,7 +605,7 @@ def load_board():
     """A missing board is empty. A board that can't be read is retried briefly, then refused, never wiped."""
     for attempt in range(10):
         try:
-            with open(path("board.json"), encoding="utf-8") as f:
+            with open(board_path(), encoding="utf-8") as f:
                 b = json.load(f)
         except FileNotFoundError:
             return {"version": 3, "holds": [], "queue": [], "down": {}}
@@ -617,13 +617,41 @@ def load_board():
             continue
         if not isinstance(b, dict) or b.get("version") != 3:
             raise BoardError("the board is not a Studio Lock 3 board", "corrupt")
-        for k, v in (("holds", []), ("queue", []), ("down", {})):
-            b.setdefault(k, v)
-        return b
+        return normalize_board(b)
 
 
 def save_board(b):
-    write_json(path("board.json"), b)
+    write_json(board_path(), normalize_board(b))
+
+
+# ================================================================ Studio Lock 4: board compatibility
+# The board file stays "version": 3 and Studio Lock 4 only ADDS fields that version 3 ignores, so v3 processes that
+# are still running (and a one-line revert to v3) keep working. The internal B7 kit v3 names the owner "app" and the
+# type "task_type"; every entry carries both spellings, so each copy reads the other's bookings.
+
+BOARD_ALIASES = (("owner", "app"), ("type", "task_type"))
+
+
+def board_path():
+    return os.environ.get("STUDIO_LOCK_BOARD") or path("board.json")
+
+
+def normalize_board(b):
+    for k, v in (("holds", []), ("queue", []), ("down", {})):
+        b.setdefault(k, v)
+    b["holds"] = [e for e in b["holds"] if isinstance(e, dict)]
+    b["queue"] = [e for e in b["queue"] if isinstance(e, dict)]
+    for e in b["holds"] + b["queue"]:
+        for a, k in BOARD_ALIASES:
+            if e.get(a) is None and e.get(k) is not None:
+                e[a] = e[k]
+            elif e.get(k) is None and e.get(a) is not None:
+                e[k] = e[a]
+        e.setdefault("owner", "unknown")
+        e.setdefault("app", e["owner"])
+        e.setdefault("job", "?")
+        e.setdefault("resources", [])
+    return b
 
 
 def hold_stale(h):
@@ -1697,7 +1725,7 @@ def reset_board():
             if e.kind != "corrupt":
                 print("studio_lock: not reset; %s. Try again in a minute." % e)
                 return 1
-        p = path("board.json")
+        p = board_path()
         if os.path.exists(p):
             kept = p + ".set-aside-" + now().strftime("%Y%m%d-%H%M%S")
             try:

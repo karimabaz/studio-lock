@@ -54,5 +54,212 @@ class GraphicsCard(Base):
         self.assertIn("graphics card is taken", out)
 
 
+
+def v3_source():
+    """Studio Lock 3.0.0 as released (the v3.0.0 tag, else origin/main), or None when git or the history is missing."""
+    for ref in ("v3.0.0", "origin/main"):
+        try:
+            p = subprocess.run(["git", "-C", ROOT, "show", ref + ":studio_lock.py"], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if p.returncode == 0 and b'__version__ = "3.0.0"' in p.stdout:
+            return p.stdout
+    return None
+
+
+def sleeper(seconds):
+    return [sys.executable, "-c", "import time; time.sleep(%s)" % seconds]
+
+
+class OldVersions(Base):
+    """v3 and v4 on one board, both ways: the swap in, and the one-line revert."""
+
+    def setUp(self):
+        super().setUp()
+        src = v3_source()
+        if src is None:
+            self.skipTest("Studio Lock 3.0.0 is not in this checkout's git history")
+        self.v3dir = tempfile.mkdtemp(prefix="studio-lock-v3-")
+        self.addCleanup(shutil.rmtree, self.v3dir, True)
+        self.v3 = os.path.join(self.v3dir, "studio_lock.py")
+        with open(self.v3, "wb") as f:
+            f.write(src)
+
+    def v3_module(self):
+        spec = importlib.util.spec_from_file_location("studio_lock_v300", self.v3)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def wait_for_hold(self, owner, present=True):
+        for _ in range(200):
+            try:
+                holds = [h for h in self.board()["holds"] if h.get("owner") == owner]
+            except (OSError, ValueError):
+                holds = []
+            if bool(holds) == present:
+                return holds
+            import time
+            time.sleep(0.05)
+        self.fail("the booking by %s never %s" % (owner, "appeared" if present else "went away"))
+
+    def popen_run(self, owner, seconds, script=SCRIPT):
+        p = subprocess.Popen([sys.executable, script, "run", "--owner", owner, "--job", "slow job", "--minutes", "5",
+                              "--cpu", "2", "--mem", "2", "--"] + sleeper(seconds), env=self.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def test_v4_reads_and_adopts_a_v3_board(self):
+        self.assertEqual(self.claim("old", "export", "--cpu", "8", "--mem", "8", script=self.v3)[0], 0)
+        self.assertEqual(self.claim("waiter", "big", "--cpu", "8", script=self.v3)[0], 75)
+        runner = self.popen_run("v3-runner", 3, script=self.v3)
+        self.wait_for_hold("v3-runner")
+        code, out = self.cli("status", "--json")
+        s = json.loads(out)
+        self.assertEqual(sorted(j["owner"] for j in s["running"]), ["old", "v3-runner"])
+        self.assertEqual([j["owner"] for j in s["waiting"]], ["waiter"])
+        self.assertEqual(self.claim("new", "build", "--cpu", "4")[0], 75)       # 10 of 12 cores already booked
+        self.assertEqual(self.claim("new", "small", "--cpu", "2", "--mem", "2")[0], 0)
+        self.assertEqual(self.cli("release", "--owner", "old")[0], 0)           # v4 releases a v3 booking
+        self.assertEqual(runner.wait(60), 0)                                    # v3's wrapper releases on a v4 board
+        owners = [h["owner"] for h in self.board()["holds"]]
+        self.assertEqual(owners, ["new"])
+        self.assertEqual(self.board()["version"], 3)
+
+    def test_v3_reads_claims_and_releases_on_a_v4_board(self):
+        self.assertEqual(self.claim("a", "tests", "--cpu", "4", "--mem", "4")[0], 0)
+        self.assertEqual(self.claim("b", "huge", "--cpu", "12")[0], 75)
+        runner = self.popen_run("v4-runner", 3)
+        self.wait_for_hold("v4-runner")
+        code, out = self.cli("report", script=self.v3)
+        self.assertEqual(code, 0, out)
+        s = json.loads(out)
+        self.assertEqual(sorted(j["owner"] for j in s["running"]), ["a", "v4-runner"])
+        self.assertEqual(self.claim("c", "capture", "--cpu", "2", "--mem", "2", script=self.v3)[0], 0)
+        self.assertEqual(self.cli("release", "--owner", "c", script=self.v3)[0], 0)
+        self.assertEqual(self.cli("release", "--owner", "a", script=self.v3)[0], 0)
+        old = dict(os.environ)
+        os.environ.update({k: v for k, v in self.env.items() if k.startswith("STUDIO_LOCK")})
+        try:
+            mod = self.v3_module()
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                snap = mod.snapshot(mod.load_config(os.path.join(self.home, "config.json")))
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertEqual([j["owner"] for j in snap["running"]], ["v4-runner"])
+        self.assertEqual([j["owner"] for j in snap["waiting"]], ["b"])
+        self.assertEqual(runner.wait(60), 0)
+        self.assertEqual(self.board()["holds"], [])
+
+    def test_revert_rehearsal(self):
+        self.assertEqual(self.claim("keeper", "tests", "--cpu", "2", "--mem", "2")[0], 0)
+        runner = self.popen_run("v4-runner", 3)
+        self.wait_for_hold("v4-runner")
+        self.assertEqual(self.claim("queued", "export", "--cpu", "12")[0], 75)
+        gone = subprocess.Popen(sleeper(0))
+        gone.wait()
+        self.assertEqual(self.cli("claim", "--owner", "crashed", "--job", "x", "--minutes", "5", "--pid",
+                                  str(gone.pid), "--cpu", "6")[0], 0)
+        # The revert: from here on, only v3.0.0 runs. The v4 wrapper above is still running its job.
+        code, out = self.claim("v3-agent", "build", "--cpu", "4", script=self.v3)
+        self.assertEqual(code, 0, out)                       # the crashed booking was cleared, the rest still count
+        self.assertIn("cleared a booking by crashed", out)
+        self.assertEqual(self.claim("v3-agent2", "build", "--cpu", "6", script=self.v3)[0], 75)
+        self.assertEqual(runner.wait(60), 0)
+        for owner in ("keeper", "v3-agent"):
+            self.assertEqual(self.cli("release", "--owner", owner, script=self.v3)[0], 0)
+        self.assertEqual(self.board()["holds"], [])
+        self.assertEqual(self.claim("queued", "export", "--cpu", "12", script=self.v3)[0], 0)  # never busy forever
+        self.assertFalse(os.path.exists(os.path.join(self.home, "board.json.lock")))
+        self.assertEqual(self.cli("history", script=self.v3)[0], 0)
+        self.assertEqual(self.cli("status", script=self.v3)[0] in (0, 1), True)
+
+    def test_the_v3_suite_passes_against_v4(self):
+        p = subprocess.run(["git", "-C", ROOT, "show", "v3.0.0:tests/test_studio_lock.py"], capture_output=True,
+                           timeout=30)
+        if p.returncode != 0:
+            self.skipTest("the v3.0.0 tests are not in this checkout's git history")
+        os.makedirs(os.path.join(self.v3dir, "tests"))
+        with open(os.path.join(self.v3dir, "tests", "test_v300.py"), "wb") as f:
+            f.write(p.stdout)
+        shutil.copy(SCRIPT, os.path.join(self.v3dir, "studio_lock.py"))      # the v4 file under the v3 tests
+        r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=self.v3dir,
+                           capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+KIT_BOARD = {"version": 3, "queue": [
+    {"app": "Lap Pals", "kind": "game", "job": "godot export", "task_type": "build", "cpu": 6, "mem_gb": 8,
+     "gpu": False, "since": "2026-12-15T09:00:00+00:00", "seen": None}],
+    "holds": [{"id": "kit0000001", "app": "B7 BASE", "kind": "professional", "job": "2.6.0 full gates",
+               "task_type": "test", "by": "builder", "started": "2026-12-15T09:00:00+00:00", "expected_minutes": 40,
+               "pid": os.getpid(), "machine": socket.gethostname(), "commit": "abc1234", "pid_start": None,
+               "cpu": 8, "mem_gb": 8, "gpu": True, "cost_source": "default", "via": "run"}]}
+
+
+class KitBoard(Base):
+    """The internal B7 kit v3 keeps its board elsewhere and spells two fields differently."""
+
+    def setUp(self):
+        super().setUp()
+        self.kit_board = os.path.join(self.home, "kit", "studio_board.json")
+        os.makedirs(os.path.dirname(self.kit_board))
+        b = json.loads(json.dumps(KIT_BOARD))
+        b["queue"][0]["seen"] = studio_lock.iso()
+        with open(self.kit_board, "w") as f:
+            json.dump(b, f)
+        self.env["STUDIO_LOCK_BOARD"] = self.kit_board
+
+    def kit(self):
+        with open(self.kit_board, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_v4_adopts_kit_holds(self):
+        s = json.loads(self.cli("status", "--json")[1])
+        self.assertEqual([j["owner"] for j in s["running"]], ["B7 BASE"])
+        self.assertEqual([j["type"] for j in s["running"]], ["test"])
+        self.assertEqual(s["booked"], {"cores": 8, "memory_gb": 8.0, "gpu": True})
+        code, out = self.claim("agent", "render", "--cpu", "2", "--mem", "2", "--gpu")
+        self.assertEqual(code, 75)
+        self.assertIn("taken by B7 BASE", out)
+        self.assertEqual(self.claim("agent", "tests", "--cpu", "2", "--mem", "2")[0], 0)
+        b = self.kit()
+        new = next(h for h in b["holds"] if h["owner"] == "agent")
+        self.assertEqual((new["app"], new["task_type"]), ("agent", "other"))     # readable by the kit
+        old = next(h for h in b["holds"] if h["id"] == "kit0000001")
+        self.assertEqual((old["app"], old["machine"], old["commit"]), ("B7 BASE", socket.gethostname(), "abc1234"))
+        self.assertEqual(b["queue"][0]["app"], "Lap Pals")
+        self.assertEqual(self.cli("release", "--owner", "B7 BASE", "--all")[0], 0)
+        self.assertEqual([h["owner"] for h in self.kit()["holds"]], ["agent"])
+
+    def test_the_real_kit_reads_a_v4_board(self):
+        kit = os.environ.get("STUDIO_LOCK_KIT_V3")              # optional: path to the internal kit's studio_lock.py
+        if not kit or not os.path.isfile(kit):
+            self.skipTest("set STUDIO_LOCK_KIT_V3 to the internal kit v3 file to run this")
+        self.assertEqual(self.claim("agent", "tests", "--cpu", "1", "--mem", "1")[0], 0)
+        d = os.path.dirname(self.kit_board)
+        env = dict(self.env, STUDIO_BOARD=self.kit_board, STUDIO_DIR=d, STUDIO_HISTORY=os.path.join(d, "h.jsonl"),
+                   STUDIO_OWNER=os.path.join(d, "owner.json"), STUDIO_LOCK=os.path.join(d, "pc.json"),
+                   PHONE_LOCK=os.path.join(d, "phone.json"), STUDIO_APP="Kit Test",
+                   STUDIO_LOCK_LOG=os.path.join(d, "waits.jsonl"), STUDIO_MY_HOLDS=os.path.join(d, "mine.json"),
+                   STUDIO_CORES="16", STUDIO_MEM_GB="64")
+        run = lambda *a: subprocess.run([sys.executable, "-I", kit] + list(a), capture_output=True, text=True,
+                                        env=env, timeout=120, cwd=d)
+        p = run("--for", "pc", "status")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertIn("agent", p.stdout)
+        p = run("--for", "pc", "claim", "--job", "kit job", "--minutes", "5", "--pid", self.pid, "--cpu", "1",
+                "--mem", "1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        s = json.loads(self.cli("status", "--json")[1])
+        self.assertIn("Kit Test", [j["owner"] for j in s["running"]])
+        p = run("--for", "pc", "release")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertNotIn("Kit Test", [h["owner"] for h in self.kit()["holds"]])
+
 if __name__ == "__main__":
     unittest.main()
