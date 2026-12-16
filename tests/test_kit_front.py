@@ -1,0 +1,225 @@
+"""The B7 kit edition (rollout/kit): Studio Lock 4 with the kit block, as the kit's shared file. Run: python -m unittest
+discover tests. Each test uses a throwaway folder. Set STUDIO_LOCK_KIT_V3 to the internal kit's v3 file to also run
+the kit's own v3 beside it."""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings count only in tests
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, ".."))
+SCRIPT = os.path.join(ROOT, "studio_lock.py")
+KIT = os.path.join(ROOT, "rollout", "kit")
+
+
+def load(name, p):
+    spec = importlib.util.spec_from_file_location(name, p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+mk = load("make_kit_file", os.path.join(KIT, "make_kit_file.py"))
+
+
+def kit_text(owners="B7 BASE"):
+    with open(SCRIPT, encoding="utf-8", newline="") as f:
+        v4 = f.read()
+    with open(os.path.join(KIT, "kit_front.py"), encoding="utf-8", newline="") as f:
+        return mk.build(v4, f.read(), owners)
+
+
+class Build(unittest.TestCase):
+    def test_everything_above_the_kit_block_is_studio_lock_4_unchanged(self):
+        with open(SCRIPT, encoding="utf-8", newline="") as f:
+            v4 = f.read()
+        text = kit_text()
+        self.assertTrue(text.startswith(v4[:-len(mk.TAIL)]))
+        self.assertTrue(text.endswith(mk.KIT_TAIL))
+        self.assertIn('if __name__ == "__main__":', text[-400:])        # a restart looks for its ending there
+        self.assertIn(b"def v4_owner(", text.encode())                   # and knows it for Studio Lock 4
+        compile(text, "kit", "exec")
+        self.assertIn('KIT_V4_OWNERS = "*"', kit_text("*"))
+
+    def test_windows_line_endings_are_kept(self):
+        with open(SCRIPT, encoding="utf-8", newline="") as f:
+            v4 = f.read().replace("\r\n", "\n").replace("\n", "\r\n")
+        with open(os.path.join(KIT, "kit_front.py"), encoding="utf-8", newline="") as f:
+            text = mk.build(v4, f.read())
+        self.assertNotIn("\n", text.replace("\r\n", ""))
+        self.assertTrue(text.endswith(mk.KIT_TAIL.replace("\n", "\r\n")))
+
+    def test_a_file_that_doesnt_end_as_studio_lock_4_is_refused(self):
+        with open(os.path.join(KIT, "kit_front.py"), encoding="utf-8") as f:
+            front = f.read()
+        with self.assertRaises(ValueError):
+            mk.build("print('not studio lock')\n", front)
+        with self.assertRaises(ValueError):
+            mk.build(kit_text(), front, 'x" + "y')
+
+
+class Words(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="studio-lock-kit-")
+        cls.file = os.path.join(cls.dir, "studio_lock.py")
+        with open(cls.file, "w", encoding="utf-8", newline="") as f:
+            f.write(kit_text())
+        cls.sl = load("studio_lock_kit", cls.file)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, True)
+
+    def test_the_kits_command_lines(self):
+        k = self.sl.kit_argv
+        run = ["--job", "gates", "--type", "test", "--minutes", "40"]
+        self.assertEqual(k(["--for", "pc", "run"] + run + ["--", "npm", "test", "--for", "x"]),
+                         ["run"] + run + ["--", "npm", "test", "--for", "x"])        # the job's own words untouched
+        self.assertEqual(k(["--for", "phone", "run"] + run + ["--", "adb", "install"]),
+                         ["run", "phone"] + run + ["--", "adb", "install"])
+        self.assertEqual(k(["--for=phone", "claim", "--job", "x", "--minutes", "5", "--pid", "9"]),
+                         ["claim", "phone", "--job", "x", "--minutes", "5", "--pid", "9"])
+        self.assertEqual(k(["run"] + run + ["npm", "test"]), ["run"] + run + ["--", "npm", "test"])   # no "--"
+        self.assertEqual(k(["owner", "using", "--hours", "2"]), ["mode", "using", "--hours", "2"])
+        self.assertEqual(k(["--for", "pc", "waits", "--days", "7"]), ["history", "--days", "7"])
+        self.assertEqual(k(["--for", "phone", "down", "--why", "cable"]), ["down", "phone", "--why", "cable"])
+        self.assertEqual(k(["up"]), ["up", "pc"])
+        self.assertEqual(k(["version"]), ["--version"])
+        self.assertEqual(k(["--for", "pc", "release", "--outcome", "failed"]), ["release", "--outcome", "failed"])
+        with self.assertRaises(SystemExit):
+            k(["report", "--url", "https://admin.b7collective.com/api/studio/report", "--every", "60"])
+
+    def test_studio_lock_4s_own_words_pass_unchanged(self):
+        for argv in (["run", "--owner", "a", "--", "x"], ["_runner", "abc", "--", "python", "-c", "pass"],
+                     ["status", "--json"], ["down", "phone", "--why", "x"], ["mode", "normal"], ["revert-check"],
+                     ["observe", "until", "72h"], ["break-glass"], ["--version"], []):
+            self.assertEqual(self.sl.kit_argv(argv), argv)
+
+    def test_places_come_from_the_kits_own_variables(self):
+        env = {"STUDIO_DIR": "/k", "STUDIO_APP": "Lap Pals", "STUDIO_BOARD": "/k/b.json"}
+        p = self.sl.kit_places(env)
+        self.assertEqual(p["STUDIO_LOCK_BOARD"], "/k/b.json")
+        self.assertEqual(p["STUDIO_LOCK_HISTORY"], os.path.join("/k", "studio_history.jsonl"))
+        self.assertEqual(p["STUDIO_LOCK_OWNER_FILE"], os.path.join("/k", "studio_owner.json"))
+        self.assertEqual(p["STUDIO_LOCK_HOME"], os.path.join("/k", "studio-lock-4"))
+        self.assertEqual(p["STUDIO_LOCK_OWNER"], "Lap Pals")
+        self.assertEqual(p["STUDIO_LOCK_V4_OWNERS"], "B7 BASE")
+        self.assertEqual(int(p["STUDIO_LOCK_CORES"]), max(1, (os.cpu_count() or 2) // 2))   # the kit's count
+        d = self.sl.kit_places({})
+        self.assertEqual(d["STUDIO_LOCK_BOARD"], os.path.join("C:\\B7Dev", "studio_board.json"))
+        self.assertEqual(d["STUDIO_LOCK_OWNER"], "B7 BASE")
+        c = self.sl.kit_config(env)
+        self.assertEqual(c["legacy_pc_sheet"], os.path.join("/k", "studio_lock.json"))
+        self.assertEqual(c["resources"]["phone"]["legacy_sheet"], os.path.join("/k", "phone_lock.json"))
+        self.assertEqual((c["machine"]["name"], c["machine"]["keep_cores"], c["machine"]["keep_memory_gb"]),
+                         ("Studio PC", 4, 16.0))
+        self.assertIs(c["auto_detect"], False)
+
+    def test_a_job_never_inherits_what_the_kit_block_filled_in(self):
+        with mock.patch.dict(os.environ, {"STUDIO_DIR": self.dir, "STUDIO_LOCK_OWNER": "mine"}, clear=False):
+            for k in ("STUDIO_LOCK_BOARD", "STUDIO_LOCK_HOME", "STUDIO_LOCK_HISTORY", "STUDIO_LOCK_KIT_ADDED"):
+                os.environ.pop(k, None)
+            self.sl.KIT_ADDED.clear()
+            self.sl.kit_defaults()
+            self.assertEqual(os.environ["STUDIO_LOCK_BOARD"], os.path.join(self.dir, "studio_board.json"))
+            env = self.sl.job_env()
+            for k in ("STUDIO_LOCK_BOARD", "STUDIO_LOCK_HOME", "STUDIO_LOCK_HISTORY", "STUDIO_LOCK_KIT_ADDED"):
+                self.assertNotIn(k, env)
+            self.assertEqual(env["STUDIO_LOCK_OWNER"], "mine")           # set by someone else: kept
+            self.assertTrue(os.path.isfile(os.path.join(self.dir, "studio-lock-4", "config.json")))
+            self.sl.KIT_ADDED.clear()
+
+
+class Kit(unittest.TestCase):
+    """The kit edition on a kit board, through the kit's command line, as the launchers run it."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="studio-lock-kit-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.file = os.path.join(self.dir, "BASE", "studio_lock.py")
+        os.makedirs(os.path.dirname(self.file))
+        with open(self.file, "w", encoding="utf-8", newline="") as f:
+            f.write(kit_text())
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("STUDIO_", "PHONE_LOCK"))}
+        d = self.dir
+        self.env.update(STUDIO_DIR=d, STUDIO_LOCK=os.path.join(d, "studio_lock.json"),
+                        PHONE_LOCK=os.path.join(d, "phone_lock.json"), STUDIO_CORES="16", STUDIO_MEM_GB="64",
+                        STUDIO_FAKE_LIVE="cpu=10,avail=40,gpu=0", STUDIO_LOCK_TESTING="1",
+                        STUDIO_LOCK_WSL_FORWARD="0", STUDIO_LOCK_FAKE_DISK="free=500,total=1000",
+                        STUDIO_LOCK_LOG=os.path.join(d, "waits.jsonl"), STUDIO_MY_HOLDS=os.path.join(d, "mine.json"))
+        self.pid = str(os.getpid())
+
+    def cli(self, *args, app=None, script=None):
+        env = dict(self.env, **({"STUDIO_APP": app} if app else {}))
+        p = subprocess.run([sys.executable, "-I", script or self.file] + list(args), capture_output=True,
+                           encoding="utf-8", errors="replace", env=env, timeout=120, cwd=self.dir,
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout + p.stderr
+
+    def board(self):
+        with open(os.path.join(self.dir, "studio_board.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_the_kits_commands_book_on_the_kits_board(self):
+        code, out = self.cli("--for", "pc", "claim", "--job", "gates", "--minutes", "30", "--pid", self.pid,
+                             "--cpu", "8", "--mem", "4", app="Real World Guardians")
+        self.assertEqual(code, 0, out)
+        h = self.board()["holds"][0]
+        self.assertEqual((h["app"], h["owner"], h["task_type"], h["cpu"]), ("Real World Guardians",) * 2 +
+                         ("other", 8))
+        code, out = self.cli("--for", "pc", "claim", "--job", "export", "--minutes", "30", "--pid", self.pid,
+                             "--cpu", "6", app="SchoolOpEx")
+        self.assertEqual(code, 75, out)                                     # 8 of 12 shared cores booked
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, "studio-lock-4", "config.json")))
+        code, out = self.cli("--for", "pc", "run", "--job", "quick", "--type", "test", "--minutes", "1", "--",
+                             sys.executable, "-c", "import os; print(sorted(k for k in os.environ "
+                             "if k.startswith('STUDIO_LOCK_')))")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("STUDIO_LOCK_BOARD", out)
+        rows = [json.loads(x) for x in open(os.path.join(self.dir, "studio_history.jsonl"), encoding="utf-8")]
+        self.assertIn("B7 BASE", {r.get("app") for r in rows if r.get("kind") == "released"})   # BASE by default
+        code, out = self.cli("--for", "pc", "release", app="Real World Guardians")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.board()["holds"], [])
+        code, out = self.cli("version", app="Lumin Literacy Core")
+        self.assertIn("B7 kit edition", out)
+        self.assertIn("Lumin Literacy Core", out)
+        code, out = self.cli("--for", "phone", "down", "--why", "cable")
+        self.assertEqual(code, 0, out)
+        self.assertIn("phone", self.board()["down"])
+
+    def test_the_real_kit_v3_beside_it(self):
+        kit = os.environ.get("STUDIO_LOCK_KIT_V3")
+        if not kit or not os.path.isfile(kit):
+            self.skipTest("set STUDIO_LOCK_KIT_V3 to the internal kit's v3 file to run this")
+        code, out = self.cli("--for", "pc", "claim", "--job", "v3 job", "--minutes", "30", "--pid", self.pid,
+                             "--cpu", "6", "--mem", "4", app="Palsadia: The Millennium Race", script=kit)
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("--for", "pc", "claim", "--job", "v4 job", "--minutes", "30", "--pid", self.pid,
+                             "--cpu", "6", "--mem", "30", app="B7 BASE")
+        self.assertEqual(code, 0, out)
+        h = next(h for h in self.board()["holds"] if h["app"] == "B7 BASE")
+        self.assertEqual((h["cpu"], h["soft_cpu"]), (0, 6))                 # BASE first: its cores are soft
+        code, out = self.cli("--for", "pc", "claim", "--job", "too much", "--minutes", "30", "--pid", self.pid,
+                             "--cpu", "1", "--mem", "15", app="SchoolOpEx", script=kit)
+        self.assertEqual(code, 75, out)                                     # 34 of 48 GB booked: v3 sees v4's memory
+        code, out = self.cli("--for", "pc", "claim", "--job", "small", "--minutes", "30", "--pid", self.pid,
+                             "--cpu", "6", "--mem", "4", app="SchoolOpEx", script=kit)
+        self.assertEqual(code, 0, out)                                      # and the cores BASE left soft
+        self.assertEqual(self.cli("--for", "pc", "release", app="SchoolOpEx", script=kit)[0], 0)
+        code, out = self.cli("--for", "pc", "status", script=kit)
+        self.assertIn("B7 BASE", out)
+        self.assertEqual(self.cli("--for", "pc", "release", app="B7 BASE")[0], 0)
+        self.assertEqual(self.cli("--for", "pc", "release", app="Palsadia: The Millennium Race")[0], 0)
+        self.assertEqual(self.board()["holds"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

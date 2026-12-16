@@ -1,4 +1,4 @@
-# ================================================================ The B7 kit edition: Studio Lock 4 under the kit's name
+# ================================================================ The B7 kit edition: Studio Lock 4 as the kit's file
 # This block is not part of Studio Lock 4 itself. rollout/kit/make_kit_file.py puts it, unchanged, just above the
 # last lines of studio_lock.py to make the B7 kit's shared file (kit/studio_lock.py, run by every app's launcher on the
 # studio PC). Everything above it is Studio Lock 4 exactly as released. It does three things and nothing else:
@@ -158,6 +158,9 @@ def kit_main(original):
         return 0
     lean_start(original)
     restartable(original)
+    oa = getattr(sys, "orig_argv", None)                # Studio Lock 4 reads the interpreter's own flags (-I) off
+    if oa and len(oa) > len(original):                  # the front of this, so it must end with what main() reads
+        sys.orig_argv = oa[:len(oa) - len(original)] + argv
     sys.argv[1:] = argv
     return main_quiet_pipe()
 
