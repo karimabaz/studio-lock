@@ -162,7 +162,7 @@ class LeanStart(Base):
         p, (pp, args, rss, lean) = self.job(SCRIPT)
         self.assertEqual(p.returncode, 0)
         self.assertEqual(int(pp), p.pid)                # the same process the agent started
-        self.assertIn(" -c ", " %s " % args)          # now running from the compiled copy
+        self.assertEqual(args.split()[1], "-c")         # now running from the compiled copy (the boot line)
         self.assertEqual(lean, "None")                  # the job never sees Studio Lock's own hand-off
         print("\nlean run: %s KB resident while its job ran" % rss)
 
@@ -177,7 +177,7 @@ class LeanStart(Base):
         p, (pp, args, rss, lean) = self.job(script)
         self.assertEqual(p.returncode, 0)
         self.assertEqual(int(pp), p.pid)
-        self.assertNotIn(" -c ", " %s " % args)
+        self.assertEqual(args.split()[1], script)       # as started: nothing to gain without a compiled copy
 
 
 def listening(pids):
@@ -262,6 +262,27 @@ class NoOpenDoors(Base):
                 self.assertIn("127.0.0.1:%d" % port, local)
             else:
                 self.assertEqual(local, "127.0.0.1:%d" % port)
+
+
+class Measure(Base):
+    """Not a check: prints what Studio Lock's own steps cost on this system, so CI logs keep a record per system."""
+    def test_print_costs(self):
+        import time
+        self.in_home()
+        sl.proc_table()
+        t0 = time.perf_counter()
+        for _ in range(5):
+            sl.proc_table()
+        table = (time.perf_counter() - t0) / 5
+        t0 = time.process_time()
+        for _ in range(5):
+            sl.proc_table()
+        cpu = (time.process_time() - t0) / 5
+        t0 = time.perf_counter()
+        code, _ = self.cli("status")
+        status = time.perf_counter() - t0
+        print("\n%s: process list %.0f ms (%.0f ms of this process's processor, %d processes); status command %.0f ms"
+              % (sys.platform, table * 1000, cpu * 1000, len(sl.proc_table()), status * 1000))
 
 
 if __name__ == "__main__":
