@@ -1343,6 +1343,9 @@ def rotate_history():
 
 def refusal(b, me, c, names, lv, untracked, mode, cfg):
     m = machine(cfg)
+    why = lockdown_refusal()
+    if why:
+        return why
     if mode["mode"] == "paused":
         return "the person at this computer paused new jobs"
     if mode["mode"] == "using" and not is_light(c):
@@ -1424,6 +1427,9 @@ def free_after_floor(m, lv, b):
 
 
 def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
+    why = lockdown_refusal()
+    if why:
+        return why
     if mode["mode"] == "paused":
         return "the person at this computer paused new jobs"
     why = guard_hold()
@@ -3099,7 +3105,7 @@ def snapshot(cfg, offers=False):
                        "stuck_beside_minutes": beside},
         "offers": [o["text"] for o in offers_now(pr)] if offers else [],
         "guard": guard_status(), "service": {"running": bool(service_alive())},
-        "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
+        "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr), "lockdown": lockdown(),
         "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
                     (ticket_check(t_) for t_ in all_tickets()) if t_.get("state") in TICKET_LIVE],
     }
@@ -3129,6 +3135,9 @@ def status_text(cfg):
             j["position"], j["owner"], j["job"], j["minutes"], j["name"], " (overnight lane)" if j.get("lane") ==
             "overnight" else ""))
         lines.append("           priority %.1f: %s" % (j["score"], j["priority"]))
+    if s.get("lockdown"):
+        lines.insert(2, "  LOCKED DOWN: the glass was broken at %s; nothing new starts. To end it: `studio_lock "
+                        "restore`" % s["lockdown"]["since"][11:16])
     g = s["guard"]
     if g["level"] in ("tight", "critical"):
         lines.append("  MEMORY %s: %s. New jobs wait; running ones go on.%s" % (
@@ -3240,6 +3249,8 @@ def dashboard(cfg_path, port, open_browser):
             mode = body.get("mode")
             if mode not in ("normal", "using", "paused"):
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
+            if lockdown() and mode != "paused":
+                return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
             set_mode(mode, by="dashboard")
             return self.send(200, json.dumps(mode_now()))
 
@@ -4330,6 +4341,10 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
             hit = explain_failure(code, info.get("tail"), others, a.resources, cfg, may_mark=v4_owner(a.owner))
         except Exception as e:
             log_event("explain_skipped", why="%s: %s" % (type(e).__name__, e))
+    if lockdown() and code not in (0, None):
+        hit = {"why_code": "break_glass", "why": "the person at the computer broke the glass and stopped every job",
+               "evidence": "break the glass", "next": "don't run it again until they run `studio_lock restore`",
+               "down": None}
     extra = {"why": hit["why_code"]} if hit else {}
     try:                                                # a board trouble here never changes the job's exit code
         release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
@@ -4948,6 +4963,11 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
     """Make a ticket for this job, start its runner, say so. Returns the ticket."""
     if a.minutes is not None and float(a.minutes) > MAX_HOLD_MINUTES:
         sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
+    if lockdown():
+        why = lockdown_refusal()
+        say("BUSY, %s. Nothing was queued. Do other work; ask `studio_lock status` later." % why, state="busy",
+            why=why, exit_code=BUSY)
+        return None
     try:
         with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
             return _start_ticket(cfg, a, command, cmd_key, busy_why)
@@ -5079,6 +5099,9 @@ def run_ticket(tid, command):
     while True:
         if os.path.exists(ticket_file(tid, "cancel")):
             return _ticket_canceled(t)
+        if (read_ticket(tid) or {}).get("state") == "stopped":
+            say("stopped by the person (break the glass); nothing ran.", state="stopped")
+            return 0
         if not plan and not first and bool(t.get("service")) != bool(service_alive()):   # the service decides
             t = read_ticket(tid) or t                                                       # turns while it runs
             t["service"] = bool(service_alive())
@@ -5147,6 +5170,8 @@ def run_ticket(tid, command):
         hit = finish_run(cfg, a, h, code, measured, outcome, info, time.time() - t0)
         t.update(state="done" if code == 0 else "failed", exit_code=code, ended=iso(),
                  minutes_ran=round((time.time() - t0) / 60, 1))
+        if (read_ticket(tid) or {}).get("state") == "stopped":
+            t.update(state="stopped", why="stopped by the person (break the glass)")
         if hit:
             t.update(explanation=hit["why"], next=hit["next"], why_code=hit["why_code"])
         save_ticket(t)
@@ -5328,6 +5353,9 @@ def say_ticket(d):
                    " Why: %s. Next: %s" % (d["explanation"], d["next"]) if d.get("explanation") else "", tid)
     elif s == "canceled":
         text = "ticket %s was canceled before it started; nothing ran. Nothing to do." % tid
+    elif s == "stopped":
+        text = "ticket %s was stopped by the person at the computer (break the glass). Don't start it again until " \
+               "they say so; `studio_lock status` shows when new jobs may start." % tid
     elif d.get("job_running"):
         text = "ticket %s lost its runner, but its job (process %s) is still running. Don't start it again. Next: " \
                "ask again later with %s; its output is in `studio_lock ticket log %s`." % (tid, d.get("job_pid"),
@@ -5585,6 +5613,8 @@ def mcp_call(name, args):
                                        priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
                                        ready_by=parse_ready_by(args.get("ready_by")))
                 t = start_ticket(cfg, a, command, zero_flags(a, command))
+                if t is None:
+                    raise ValueError(lockdown_refusal() or "not queued")
             finally:
                 os.chdir(here)
             data = ticket_view(t, with_tail=False)
@@ -6675,10 +6705,137 @@ def guard_command(a):
     return 0
 
 
+# ================================================================ Studio Lock 4, milestone 4a: break the glass
+# For the person only, when they want the computer back now. `break-glass` stops every job Studio Lock started (each
+# job's own processes: politely, then for good after a few seconds; a paused one is resumed first so it can end
+# cleanly), releases their bookings, empties the line and marks every waiting or running ticket "stopped by the
+# person". Then it locks the computer down: no new booking from anyone starts until the person runs `restore`
+# (Studio Lock 4 reads lockdown.json beside the board; v3 and the kit see the "paused" mode, in the kit's owner file
+# too). It never touches a process Studio Lock didn't start, an agent's own process, a shared daemon or the person's
+# apps; jobs booked with `claim` (started some other way) keep running and keep their booking. It asks for a word
+# typed back at the person's own terminal, is refused inside an agent, and is not an MCP tool.
+
+def lockdown():
+    d = _read_json(person_path("lockdown.json"))
+    return d if d and d.get("since") else None
+
+
+def lockdown_refusal():
+    d = lockdown()
+    return ("the person broke the glass at %s: every job was stopped and nothing new starts until they run "
+            "`studio_lock restore`" % (d["since"][11:16])) if d else None
+
+
+def started_tree(h, t):
+    """The processes of a job Studio Lock started for a booking (Studio Lock 4: from the job's own process; an older
+    version's run: the children of its Studio Lock process). {} for anything else."""
+    if h.get("job_pid"):
+        return job_pids(h, t)
+    try:
+        pid = int(h.get("pid"))
+    except (TypeError, ValueError):
+        return {}
+    if h.get("via") != "run" or h.get("stand_in") or pid not in t or pid == os.getpid():
+        return {}
+    out = {}
+    for p in subtree(t, pid) - {pid}:
+        if not (daemon_name(t[p][3]) or agent_in(t[p][3])):
+            out[p] = (pid_start(p), _sig(t[p][3]))
+    for p in list(out):                                 # never inside a daemon's or an agent's subtree
+        if any(daemon_name(t[q][3]) or agent_in(t[q][3]) for q in _ancestors(t, p, pid)):
+            out.pop(p)
+    return out
+
+
+def _ancestors(t, p, stop):
+    out = []
+    while p in t and t[p][0] != stop and len(out) < 64:
+        p = t[p][0]
+        out.append(p)
+    return out
+
+
+def break_glass():
+    try:
+        b = load_board()
+    except BoardError as e:
+        print("studio_lock: the board can't be read (%s); try again in a moment." % e)
+        return 1
+    host = socket.gethostname()
+    mine = [h for h in b["holds"] if h.get("host") in (None, host) and h.get("via") in ("run", "ticket")
+            and not h.get("stand_in")]
+    ok, why = person_confirms(
+        "BREAK THE GLASS. This stops every job Studio Lock started (%d running now), empties the line (%d waiting) "
+        "and lets nothing new start until you run `studio_lock restore`. Your apps, the agents and shared daemons "
+        "are not touched" % (len(mine), len(b["queue"])))
+    if not ok:
+        print("studio_lock: the glass is intact: %s." % why)
+        return 1
+    write_json(person_path("lockdown.json"), {"since": iso(), "by": "the person"})
+    set_mode("paused", by="break the glass")            # v3 and the kit honor this; v4 reads lockdown.json too
+    stopped, cleared, tree = [], 0, {}
+    with BoardLock():
+        b = load_board()
+        t = proc_table()
+        keep = []
+        for h in b["holds"]:
+            if h.get("host") in (None, host) and h.get("via") in ("run", "ticket") and not h.get("stand_in"):
+                tree.update(started_tree(h, t))
+                stopped.append(h)
+            else:
+                keep.append(h)
+        cleared, b["holds"], b["queue"] = len(b["queue"]), keep, []
+        save_board(b)
+    with BoardLock(path("guard.lock"), wait=10):        # a paused job is resumed first, so it can end cleanly
+        for x in (_read_json(path("paused.json"), {}) or {}).get("items") or []:
+            resume_item(x, t)
+        write_json(path("paused.json"), {"items": []})
+    for tk in all_tickets():
+        if tk.get("state") in TICKET_LIVE and tk.get("host") in (None, host):
+            tk.update(state="stopped", ended=iso(), why="stopped by the person (break the glass)")
+            save_ticket(tk)
+    _stop_tree(tree)                                    # politely, then for good after a few seconds
+    for h in stopped:
+        log_event("released", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), outcome="stopped",
+                  why="break_glass", learn=False)
+    text = "broke the glass: stopped %d job%s (%s), cleared %d waiting, locked down until restore" % (
+        len(stopped), "" if len(stopped) == 1 else "s", ", ".join("%s's %r" % (h.get("owner"), h.get("job"))
+                                                                  for h in stopped[:8]) or "none", cleared)
+    audit("break-glass", text, by="the person")
+    log_event("break_glass", stopped=len(stopped), cleared=cleared)
+    left = [h for h in keep if h.get("via") == "claim"]
+    print("studio_lock: *crash* Glass broken. Stopped %d job%s, cleared %d waiting, and nothing new starts.%s The "
+          "computer is all yours. When you're ready: `studio_lock restore`." % (
+              len(stopped), "" if len(stopped) == 1 else "s", cleared,
+              " Left alone (not started by Studio Lock): %s." % ", ".join("%s's %r" % (h.get("owner"), h.get("job"))
+                                                                        for h in left[:5]) if left else ""))
+    return 0
+
+
+def restore():
+    if not lockdown():
+        print("studio_lock: nothing to restore: the glass is intact.")
+        return 0
+    ok, why = person_confirms("restore: agents may book jobs again (the line starts empty)")
+    if not ok:
+        print("studio_lock: still locked down: %s." % why)
+        return 1
+    try:
+        os.remove(person_path("lockdown.json"))
+    except OSError:
+        pass
+    set_mode("normal", by="restore")
+    audit("restore", "restored after breaking the glass: agents may book again", by="the person")
+    log_event("restore")
+    print("studio_lock: Glass swept up, new pane in. Agents may book jobs again.")
+    return 0
+
+
 AGENT_HELP = """Studio Lock shares this computer between several AI agents and the person using it. Run every heavy
 command (builds, test suites, renders, local AI models, installs to a phone) through it, so jobs take turns and the
-computer stays usable. It never stops a job. If memory runs critically short it may pause (suspend) the fastest-
-growing job it started and resumes it by itself; your output and `ticket status` say so. Nothing to do then.
+computer stays usable. It never stops a job by itself (only the person can, by breaking the glass). If memory runs
+critically short it may pause (suspend) the fastest-growing job it started and resumes it by itself; your output and
+`ticket status` say so. Nothing to do then.
 Every line it prints says what to do next.
 
   python studio_lock.py run -- <command>
@@ -6708,7 +6865,7 @@ def main(argv=None):
     raw = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(prog="studio_lock", formatter_class=raw, description=(
         "Share one computer between many AI agents and the person using it: heavy jobs take turns by memory,\n"
-        "graphics card and shared devices, the computer stays usable, and Studio Lock never stops a job."), epilog=(
+        "graphics card and shared devices, the computer stays usable, and Studio Lock never stops a job by itself."), epilog=(
         "For agents (the whole guide: `studio_lock agent-help`):\n"
         "  run -- CMD             run a heavy command when there is room; exit 75 = busy, do other work, retry later\n"
         "  run --ticket -- CMD    the same, but if it must wait it returns at once with a ticket and runs by itself\n"
@@ -6814,6 +6971,9 @@ def main(argv=None):
                         "good; allow resumes it and never pauses it again). Changes are confirmed at your terminal.")
     gd.add_argument("action", choices=["show", "auto", "ask", "off", "resume", "stop", "allow"])
     gd.add_argument("id", nargs="?")
+    sub.add_parser("break-glass", help="the person only: stop every job Studio Lock started, empty the line, and "
+                   "lock down until `restore` (confirmed at your own terminal)")
+    sub.add_parser("restore", help="the person only: end a break-the-glass lockdown")
     sv = sub.add_parser("service", help="the background service (install and uninstall are the person's)",
                         description="install: start it at each login (Windows Scheduled Task, macOS LaunchAgent, Linux "
                         "systemd user service; confirmed at your own terminal). uninstall: remove it. status: is it "
@@ -6889,6 +7049,10 @@ def main(argv=None):
         return mcp_main()
     if a.cmd == "service":
         return service_command(a)
+    if a.cmd == "break-glass":
+        return break_glass()
+    if a.cmd == "restore":
+        return restore()
     if a.cmd == "guard":
         return guard_command(a)
     if a.cmd in ("presence", "observe", "width"):
@@ -6942,7 +7106,7 @@ def main(argv=None):
             if not command:
                 sys.exit("studio_lock: put the command to run after --, for example: studio_lock start -- npm test")
             t = start_ticket(cfg, a, command, zero_flags(a, command))
-            return 1 if t.get("state") == "lost" else 0
+            return BUSY if t is None else 1 if t.get("state") == "lost" else 0
         if a.cmd == "ticket":
             return ticket_command(a, cfg)
         if a.cmd == "sweep":
@@ -6953,6 +7117,9 @@ def main(argv=None):
         if a.cmd == "dashboard":
             return dashboard(cp, a.port, a.open)
         if a.cmd == "mode":
+            if lockdown() and a.mode != "paused":
+                print("studio_lock: not changed: the glass is broken; `studio_lock restore` ends the lockdown.")
+                return 1
             o = set_mode(a.mode, a.hours)
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
             return 0

@@ -421,5 +421,51 @@ class Observe(Base):
             self.assertIn("token=***", f.read())                           # redacted
 
 
+class BreakGlass(Jobs):
+    def test_only_the_person_breaks_it(self):
+        code, out = self.cli("break-glass")
+        self.assertEqual(code, 1, out)
+        self.assertIn("the glass is intact", out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "lockdown.json")))
+
+    def test_stops_what_studio_lock_started_and_locks_down_until_restore(self):
+        p, f, h = self.job()
+        other = subprocess.Popen(self.py("import time; time.sleep(60)"))     # started some other way (claimed)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        claimed = self.hold(5, id="c1", owner="b", job="manual", via="claim", pid=other.pid)
+        q = {"owner": "c", "job": "waiting", "since": sl.iso(), "seen": sl.iso(), "mem_gb": 1, "resources": []}
+        self.board(holds=[h, claimed], queue=[q])
+        sl.save_ticket({"id": "t0000abd1", "state": "waiting", "owner": "c", "job": "waiting",
+                        "runner_pid": other.pid, "runner_start": sl.pid_start(other.pid),
+                        "host": socket.gethostname(), "created": sl.iso()})
+        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+            self.assertEqual(sl.break_glass(), 0)
+        p.wait(10)                                        # the job Studio Lock started is stopped
+        self.assertTrue(sl.pid_alive(other.pid))          # what it didn't start is left alone
+        b = self.read_board()
+        self.assertEqual([x["id"] for x in b["holds"]], ["c1"])
+        self.assertEqual(b["queue"], [])
+        self.assertEqual(self.ticket("t0000abd1")["state"], "stopped")
+        self.assertEqual(sl.mode_now()["mode"], "paused")  # what v3 and the kit honor
+        code, out = self.cli("claim", "--owner", "x", "--job", "y", "--minutes", "1", "--pid", str(os.getpid()),
+                             "--mem", "1", env={"STUDIO_LOCK_V4_OWNERS": ""})
+        self.assertEqual(code, 75, out)
+        self.assertIn("broke the glass", out)
+        code, out = self.cli("start", "--owner", "x", "--", *self.py("pass"))
+        self.assertEqual(code, 75, out)
+        self.assertIn("Nothing was queued", out)
+        self.assertIn("LOCKED DOWN", self.cli("status")[1])
+        self.assertEqual(self.cli("mode", "normal")[0], 1)     # only restore ends it
+        with open(os.path.join(self.home, "audit.jsonl")) as a:
+            self.assertIn("broke the glass: stopped 1 job", a.read())
+        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+            self.assertEqual(sl.restore(), 0)
+        self.assertEqual(sl.mode_now()["mode"], "normal")
+        code, out = self.cli("claim", "--owner", "x", "--job", "y", "--minutes", "1", "--pid", str(os.getpid()),
+                             "--mem", "1")
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == "__main__":
     unittest.main()
