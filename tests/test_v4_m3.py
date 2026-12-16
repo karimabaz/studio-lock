@@ -264,6 +264,24 @@ class Tickets(Base):
         self.assertEqual(self.ticket("t0000abce")["state"], "lost")
 
 
+    def test_a_revert_to_v3_never_strands_a_waiting_runner(self):
+        self.in_home()
+        self.assertTrue(sl.needs_v4(["_runner", "t12345678", "--", "make"]))
+        self.assertTrue(sl.needs_v4(["run", "--", "make"]))                              # zero flags
+        self.assertTrue(sl.needs_v4(["run", "--owner", "a", "--job", "j", "--minutes", "5", "--overnight"]))
+        v3ok = ["run", "--owner", "a", "--job", "j", "--minutes", "5", "--wait", "9", "--", "make"]
+        self.assertFalse(sl.needs_v4(v3ok))
+        old = os.path.join(self.home, "old_v3.py")
+        with open(old, "w") as f:
+            f.write('x = 1\nif __name__ == "__main__":\n    pass\n')
+        saved = dict(sl._restart)
+        self.addCleanup(sl._restart.update, saved)
+        with mock.patch.object(sl, "SCRIPT_FILE", old):
+            for argv, ok in ((["_runner", "t12345678", "--", "make"], False), (v3ok, True)):
+                sl._restart.update(argv=argv, stamp=(0, 0), seen=sl._file_stamp(), bad=None)
+                self.assertEqual(sl.script_changed(), ok, argv)
+
+
 class TurnOrder(Base):
     def test_the_queue_decides_not_whoever_asks_first(self):
         self.in_home()

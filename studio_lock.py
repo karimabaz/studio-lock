@@ -3564,6 +3564,20 @@ def _file_stamp():
         return None
 
 
+V3_WAIT_FLAGS = {"--config", "--owner", "--job", "--minutes", "--type", "--cpu", "--mem", "--gpu", "--wait", "--pid"}
+V4_MARK = b"def v4_owner("                         # in every Studio Lock 4 file, in no Studio Lock 3 file
+
+
+def needs_v4(argv):
+    """True when this command line only works on Studio Lock 4: a ticket runner, or a run or claim with a flag v3
+    doesn't know or without the --owner, --job and --minutes v3 requires."""
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    flags = {x.split("=")[0] for x in head if x.startswith("--")}
+    return (subcommand(argv)[0] not in ("run", "claim") or not flags <= V3_WAIT_FLAGS
+            or not {"--job", "--minutes"} <= flags or ("--owner" not in flags and not os.environ.get(
+                "STUDIO_LOCK_OWNER")))
+
+
 def restartable(argv):
     """Called when this file runs as a program: remember how to start it again."""
     _restart.update(argv=list(argv), stamp=_file_stamp(), seen=None, bad=None)
@@ -3584,6 +3598,8 @@ def script_changed():
         compile(code, SCRIPT_FILE, "exec")
         if b'if __name__ == "__main__":' not in code[-400:]:   # the end of the file is there, not just a part
             raise ValueError("the file has no ending; perhaps still being written")
+        if V4_MARK not in code and needs_v4(r["argv"]):         # a revert to v3: finish on the loaded code
+            raise ValueError("the new file is an older Studio Lock that can't run this command; it finishes here")
         return True
     except Exception as e:                              # a broken file: keep running the code already loaded
         r["bad"] = stamp
