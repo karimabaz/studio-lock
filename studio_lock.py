@@ -6174,7 +6174,7 @@ def run_ticket(tid, command):
             break
         if lockdown():
             return _ticket_stopped(t)
-        if got != last:
+        if reason_changed(last, got):                   # live numbers alone (4.4 GB, then 4.3 GB) are no change
             say("waiting: %s" % got, state="waiting", why=got)
             ticket_note(t, got)
             last = got
@@ -6248,6 +6248,18 @@ def ticket_book(t, cfg, c):
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
     except BoardError as e:
         return False, str(e)
+
+
+NUMBER = re.compile(r"(?<![\w.-])\d+(?:\.\d+)?(?![\w-])")     # 4.4 or 97, never the 2 in agent2 or port-3000
+QUOTED = re.compile(r"('[^']*'|\"[^\"]*\")")                  # a job's name, shown quoted, is kept whole
+
+
+def reason_changed(old, new):
+    """A waiting job's reason changed in words, not only in its live numbers (free memory, the processor's load):
+    only then is it written to the ticket, its log and the history, so a waiting job doesn't write on every try."""
+    def shape(why):
+        return "".join(x if i % 2 else NUMBER.sub("#", x) for i, x in enumerate(QUOTED.split(str(why))))
+    return old is None or new is None or shape(old) != shape(new)
 
 
 def ticket_note(t, why):
@@ -6934,7 +6946,7 @@ def service_pass(cfg):
         ok, got = ticket_book(t, cfg, t["cost"])
         if ok:
             write_json(ticket_file(t["id"], "go"), got)     # its runner starts the job (it has the command)
-        elif got != t.get("why"):
+        elif reason_changed(t.get("why"), got):
             try:
                 with os.fdopen(append_fd(ticket_file(t["id"], "log")), "ab") as f:
                     f.write(("studio_lock: waiting: %s\n" % got).encode("utf-8"))
