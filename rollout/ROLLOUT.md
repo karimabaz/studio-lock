@@ -23,7 +23,8 @@ For Karim. Plain English first; the exact commands for whoever does each step ar
 
 ## The one line you type
 
-In **Windows Terminal, PowerShell or cmd** (not Git Bash), once, before the swap:
+In **Windows Terminal, PowerShell or cmd** (not Git Bash), once, on the day of the swap, just before it (the 72 hours
+start when you type it):
 
 ```
 python "C:\B7Dev\studio-lock-4\studio_lock_v4.py" observe until 72h
