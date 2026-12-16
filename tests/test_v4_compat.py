@@ -471,9 +471,12 @@ class OldVersions(Base):
         self.assertEqual(self.cli("status", script=self.v3)[0] in (0, 1), True)
 
     def test_the_v3_suite_passes_against_v4(self):
-        p = subprocess.run(["git", "-C", ROOT, "show", "v3.0.0:tests/test_studio_lock.py"], capture_output=True,
-                           timeout=30)
-        if p.returncode != 0:
+        for ref in ("v3.0.0", "origin/main"):          # CI has no tags, but main's tests are still the 3.0.0 tests
+            p = subprocess.run(["git", "-C", ROOT, "show", ref + ":tests/test_studio_lock.py"], capture_output=True,
+                               timeout=30)
+            if p.returncode == 0:
+                break
+        else:
             self.skipTest("the v3.0.0 tests are not in this checkout's git history")
         os.makedirs(os.path.join(self.v3dir, "tests"))
         with open(os.path.join(self.v3dir, "tests", "test_v300.py"), "wb") as f:
@@ -552,6 +555,429 @@ class KitBoard(Base):
         p = run("--for", "pc", "release")
         self.assertNotIn("Traceback", p.stdout + p.stderr)
         self.assertNotIn("Kit Test", [h["owner"] for h in self.kit()["holds"]])
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def http(port, route="/", data=None, headers=None):
+    """(status, body) from a dashboard on this computer."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, route), data=data, headers=headers or {},
+                                 method="POST" if data is not None else "GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=5) as r:
+            return r.status, r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8")
+
+
+def stop(p):
+    """Stop a test process and anything it started (on Windows a restart leaves the new process as a child)."""
+    if p.poll() is None:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        else:
+            p.kill()
+    p.wait(30)
+
+
+def wait_until(fn, seconds=30, what="it"):
+    import time
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            v = fn()
+            if v:
+                return v
+        except (OSError, ValueError, KeyError, IndexError):
+            pass
+        time.sleep(0.1)
+    raise AssertionError("%s never happened" % what)
+
+
+class SwapRehearsal(OldVersions):
+    """The M1 "done" line: on a copy of a live board, swap v4 in next to a v3 process that is still running (it must
+    release), let the v3 dashboard read the board and history v4 wrote, then revert to v3 with one line.
+    Set STUDIO_LOCK_LIVE_COPY to a folder holding a copy of the real board.json (and history.jsonl) to rehearse on it;
+    otherwise the rehearsal runs on a busy day that v3.0.0 itself writes first."""
+
+    def history_rows(self):
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def v3_dashboard(self):
+        port = free_port()
+        p = subprocess.Popen([sys.executable, self.v3, "dashboard", "--port", str(port)], env=self.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(stop, p)
+        wait_until(lambda: http(port)[0] == 200, what="the v3 dashboard starting")
+        return port
+
+    def rehearse(self):
+        self.env.update(STUDIO_LOCK_CORES="512", STUDIO_LOCK_MEMORY_GB="4096")   # the copy's bookings never block
+        code, out = self.cli("status", "--json")
+        self.assertIn(code, (0, 1), out)
+        before = {j.get("owner") for j in json.loads(out)["running"]}
+        ids_before = [h["id"] for h in self.board()["holds"]]
+        runner = self.popen_run("v3-runner", 4, script=self.v3)             # v3 is mid-job when v4 arrives
+        self.wait_for_hold("v3-runner")
+        self.assertEqual(self.claim("v4-agent", "tests", "--cpu", "1", "--mem", "1")[0], 0)
+        self.assertEqual(self.cli("run", "--owner", "v4-run", "--job", "quick", "--minutes", "1", "--cpu", "1",
+                                  "--mem", "1", "--", sys.executable, "-c", "pass")[0], 0)
+        self.assertEqual(self.claim("v4-planned", "tests", "--cpu", "1", "--mem", "1",
+                                    env={"STUDIO_LOCK_V4_OWNERS": "*"})[0], 0)
+        with open(os.path.join(self.home, "history.jsonl"), "a", encoding="utf-8") as f:   # v4-only rows
+            f.write(json.dumps(dict(studio_lock.mark_sleep(dict(
+                kind="released", time=studio_lock.iso(), owner="v4-agent", job="slept", type="test", held_minutes=90,
+                expected_minutes=10, avg_cores=2.0, peak_mem_gb=1.0, outcome="ok"), 4000))) + "\n")
+            f.write(json.dumps({"kind": "planner_fallback", "time": studio_lock.iso(), "why": "rehearsal"}) + "\n")
+        port = self.v3_dashboard()                                          # the v3 dashboard reads it all
+        code, body = http(port, "/api/status")
+        self.assertEqual(code, 200, body)
+        running = {j["owner"] for j in json.loads(body)["running"]}
+        self.assertTrue({"v3-runner", "v4-agent", "v4-planned"} | before <= running | {"v4-run"}, running)
+        code, body = http(port, "/api/history")
+        self.assertEqual(code, 200, body)
+        self.assertIsInstance(json.loads(body), dict)
+        self.assertEqual(http(port)[0], 200)
+        self.assertEqual(runner.wait(60), 0)                                # the v3 wrapper releases on v4's board
+        self.wait_for_hold("v3-runner", present=False)
+        for owner in ("v4-agent", "v4-planned"):
+            self.assertEqual(self.cli("release", "--owner", owner)[0], 0)
+        # The revert: one line puts v3.0.0 back, and it works on everything v4 left.
+        code, out = self.claim("after-revert", "build", "--cpu", "1", "--mem", "1", script=self.v3)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.cli("release", "--owner", "after-revert", script=self.v3)[0], 0)
+        for args in (("status",), ("report",), ("history",)):
+            code, out = self.cli(*args, script=self.v3)
+            self.assertIn(code, (0, 1), out)
+            self.assertNotIn("Traceback", out)
+        b = self.board()
+        self.assertEqual(b["version"], 3)
+        cleared = {r.get("hold") for r in self.history_rows() if r["kind"] == "stale_cleared"}
+        self.assertEqual([i for i in ids_before if i not in cleared], [h["id"] for h in b["holds"]])
+
+    def test_swap_and_revert_on_a_busy_v3_day(self):
+        self.assertEqual(self.claim("render-agent", "export", "--cpu", "4", "--mem", "8", "phone",
+                                    script=self.v3)[0], 0)
+        self.assertEqual(self.claim("waiting-agent", "huge", "--cpu", "12", script=self.v3)[0], 75)
+        self.assertEqual(self.cli("down", "tablet", "--why", "cable", script=self.v3)[0], 0)
+        self.assertEqual(self.cli("run", "--owner", "v3-done", "--job", "done", "--minutes", "1", "--cpu", "1",
+                                  "--mem", "1", "--", sys.executable, "-c", "pass", script=self.v3)[0], 0)
+        self.rehearse()
+        self.assertEqual([h["owner"] for h in self.board()["holds"]], ["render-agent"])
+        self.assertIn("tablet", self.board()["down"])
+
+    def test_swap_and_revert_on_a_copy_of_the_live_board(self):
+        src = os.environ.get("STUDIO_LOCK_LIVE_COPY")
+        if not src or not os.path.isfile(os.path.join(src, "board.json")):
+            self.skipTest("set STUDIO_LOCK_LIVE_COPY to a folder with a copy of the live board.json to run this")
+        for name in ("board.json", "history.jsonl", "history.jsonl.1"):    # never the live folder itself
+            if os.path.isfile(os.path.join(src, name)):
+                shutil.copy(os.path.join(src, name), os.path.join(self.home, name))
+        self.rehearse()
+
+
+class WslDetection(unittest.TestCase):
+    """WSL forwarding, decided with stand-ins for WSL: CI never needs WSL."""
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        self.dir = tempfile.mkdtemp(prefix="studio-lock-wsl-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        env = mock.patch.dict(os.environ, {"WSLENV": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        for k in ("STUDIO_LOCK_WSL_FORWARD", "STUDIO_LOCK_WSL_PYTHON"):
+            os.environ.pop(k, None)
+
+    def version_file(self, text, name="version"):
+        p = os.path.join(self.dir, name)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def test_wsl_is_found_from_proc_version(self):
+        wsl = self.version_file("Linux version 5.15.167.4-microsoft-standard-WSL2 (root@x) #1 SMP")
+        plain = self.version_file("Linux version 6.8.0-49-generic (buildd@lcy02) #49-Ubuntu SMP", "plain")
+        with self.mock.patch.object(studio_lock.sys, "platform", "linux"):
+            self.assertTrue(studio_lock.in_wsl(wsl))
+            self.assertFalse(studio_lock.in_wsl(plain))
+            self.assertFalse(studio_lock.in_wsl(os.path.join(self.dir, "missing")))
+        with self.mock.patch.object(studio_lock.sys, "platform", "win32"):
+            self.assertFalse(studio_lock.in_wsl(wsl))
+
+    def test_which_windows_python(self):
+        real = "/mnt/c/Python313/python.exe"
+        store = "/mnt/c/Users/k/AppData/Local/Microsoft/WindowsApps/python.exe"
+        launcher = "/mnt/c/Windows/py.exe"
+        for found, want in (({"python.exe": real, "py.exe": launcher}, [real]),
+                            ({"python.exe": store, "py.exe": launcher}, [launcher, "-3"]),
+                            ({"python.exe": store}, [store]),
+                            ({}, None)):
+            with self.mock.patch.object(studio_lock.shutil, "which", lambda n, f=found: f.get(n)):
+                self.assertEqual(studio_lock.windows_python(), want, found)
+        os.environ["STUDIO_LOCK_WSL_PYTHON"] = "/mnt/d/py/python.exe"
+        self.assertEqual(studio_lock.windows_python(), ["/mnt/d/py/python.exe"])
+
+    def test_the_forwarding_decision(self):
+        wsl = self.version_file("Linux version 5.15-microsoft-standard-WSL2")
+        py = ["/mnt/c/Python313/python.exe"]
+        m = self.mock
+        with m.patch.object(studio_lock, "in_wsl", lambda p: p == wsl), \
+                m.patch.object(studio_lock, "windows_python", lambda: py), \
+                m.patch.object(studio_lock, "windows_path", lambda p: "C:\\B7Dev\\studio_lock.py"):
+            self.assertEqual(studio_lock.wsl_plan(wsl), (py, "C:\\B7Dev\\studio_lock.py"))
+            self.assertIsNone(studio_lock.wsl_plan(self.version_file("Linux version 6.8-generic", "plain")))
+            for off in ("0", " 0 "):
+                os.environ["STUDIO_LOCK_WSL_FORWARD"] = off
+                self.assertIsNone(studio_lock.wsl_plan(wsl))
+            os.environ["STUDIO_LOCK_WSL_FORWARD"] = "1"
+            self.assertIsNotNone(studio_lock.wsl_plan(wsl))
+            with m.patch.object(studio_lock, "windows_python", lambda: None):
+                self.assertIsNone(studio_lock.wsl_plan(wsl))               # no Windows Python: stay in WSL
+            with m.patch.object(studio_lock, "windows_path", lambda p: None):
+                self.assertIsNone(studio_lock.wsl_plan(wsl))
+        with m.patch.object(studio_lock, "wsl_plan", lambda: None):
+            self.assertIsNone(studio_lock.wsl_forward(["status"]))         # not forwarded: main goes on as before
+
+    def test_paths_environment_and_command_line(self):
+        self.assertEqual(studio_lock.drive_path("/mnt/c/Users/k/.studio-lock"), "C:\\Users\\k\\.studio-lock")
+        self.assertEqual(studio_lock.drive_path("/mnt/d"), "D:\\")
+        self.assertIsNone(studio_lock.drive_path("/home/k/.studio-lock"))
+        env = studio_lock.wsl_env({"WSLENV": "FOO/u", "STUDIO_LOCK_OWNER": "agent-1", "PATH": "/usr/bin",
+                                   "STUDIO_LOCK_HOME": "/mnt/c/Users/k/.studio-lock",
+                                   "STUDIO_LOCK_CONFIG": "/home/k/cfg.json", "STUDIO_LOCK_WSL_FORWARD": "1"},
+                                  STUDIO_LOCK_VIA="run")
+        self.assertEqual(env["WSLENV"].split(":"), ["FOO/u", "PYTHONIOENCODING", "STUDIO_LOCK_VIA",
+                                                    "STUDIO_LOCK_HOME", "STUDIO_LOCK_OWNER"])
+        self.assertEqual(env["STUDIO_LOCK_HOME"], "C:\\Users\\k\\.studio-lock")   # a folder only WSL has: not sent
+        self.assertEqual((env["PYTHONIOENCODING"], env["STUDIO_LOCK_VIA"]), ("utf-8", "run"))
+        argv = ["--config", "/mnt/c/cfg.json", "run", "gpu", "--owner", "a", "--pid=4", "--", "x", "--pid", "9"]
+        self.assertEqual(studio_lock.subcommand(argv), ("run", 2))
+        self.assertEqual(studio_lock.subcommand(["--version"]), (None, None))
+        self.assertEqual(studio_lock.option(argv, "--pid"), "4")
+        self.assertEqual(studio_lock.with_option(argv, "--pid", "77"),
+                         ["--config", "/mnt/c/cfg.json", "run", "gpu", "--owner", "a", "--pid", "77", "--", "x",
+                          "--pid", "9"])
+        self.assertEqual(studio_lock.with_option(["claim", "--pid", "5", "--job", "j"], "--pid", "6"),
+                         ["claim", "--pid", "6", "--job", "j"])
+        self.assertEqual(studio_lock.with_option(["run", "--", "x"], "--pid", "6"), ["run", "--pid", "6", "--", "x"])
+        self.assertEqual(studio_lock.wsl_args(argv)[:2], ["--config", "C:\\cfg.json"])
+
+    def test_measurements_sent_with_a_release(self):
+        os.environ["STUDIO_LOCK_MEASURED"] = json.dumps({"exit_code": 3, "measured": {
+            "cpu_seconds": 4.5, "peak_mem_gb": 1.2, "note": "text is dropped", "flag": True}})
+        self.assertEqual(studio_lock.forwarded_measurements(), (3, {"cpu_seconds": 4.5, "peak_mem_gb": 1.2}))
+        self.assertNotIn("STUDIO_LOCK_MEASURED", os.environ)
+        os.environ["STUDIO_LOCK_MEASURED"] = "{broken"
+        self.assertEqual(studio_lock.forwarded_measurements(), (None, None))
+        self.assertEqual(studio_lock.forwarded_measurements(), (None, None))
+
+
+@unittest.skipIf(os.name == "nt", "plays the Windows side with this computer's Python, which needs a POSIX shell")
+class WslForwarding(Base):
+    """The whole forwarding path, with this computer's Python playing Windows Python: one board, the booking held
+    by a stand-in process, the job run and measured on the calling side."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        env = mock.patch.dict(os.environ, dict(self.env, PATH=os.environ.get("PATH", "")), clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.plan = ([sys.executable], SCRIPT)
+        self.out = os.path.join(self.home, "job.json")
+
+    def forward(self, *argv, plan=None):
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = studio_lock.wsl_forward(list(argv), plan or self.plan)
+        return code, buf.getvalue()
+
+    def job(self):
+        return [sys.executable, "-c", "import json, os, sys; h = json.load(open(sys.argv[1]))['holds'][0]; "
+                                      "json.dump([h['pid'], h['via'], h['owner']], open(sys.argv[2], 'w'))",
+                os.path.join(self.home, "board.json"), self.out]
+
+    def test_run_is_booked_on_the_one_board_and_measured_here(self):
+        code, out = self.forward("run", "--owner", "wsl-agent", "--job", "gradle build", "--minutes", "2",
+                                 "--cpu", "2", "--mem", "2", "--", *self.job())
+        self.assertEqual(code, 0, out)
+        self.assertIn("(booking ", out)
+        with open(self.out) as f:
+            pid, via, owner = json.load(f)
+        self.assertNotEqual(pid, os.getpid())                              # held by the stand-in, not by us
+        self.assertEqual((via, owner), ("run", "wsl-agent"))
+        wait_until(lambda: not studio_lock.pid_alive(pid), 10, "the stand-in ending with the job")
+        self.assertEqual(self.board()["holds"], [])
+        rel = [r for r in studio_lock.read_history() if r["kind"] == "released"][-1]
+        self.assertEqual((rel["owner"], rel["outcome"], rel["exit_code"]), ("wsl-agent", "ok", 0))
+        self.assertIn("cpu_seconds", rel)                                  # measured on the calling side
+        code, out = self.forward("run", "--owner", "wsl-agent", "--job", "fails", "--minutes", "1", "--cpu", "1",
+                                 "--mem", "1", "--", sys.executable, "-c", "raise SystemExit(3)")
+        self.assertEqual(code, 3)
+        rel = [r for r in studio_lock.read_history() if r["kind"] == "released"][-1]
+        self.assertEqual((rel["outcome"], rel["exit_code"]), ("failed", 3))
+
+    def test_a_busy_run_does_not_run(self):
+        self.assertEqual(self.claim("windows-agent", "render", "--cpu", "12")[0], 0)
+        code, out = self.forward("run", "--owner", "wsl-agent", "--job", "build", "--minutes", "2", "--cpu", "4",
+                                 "--", *self.job())
+        self.assertEqual(code, 75, out)
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual([q["owner"] for q in self.board()["queue"]], ["wsl-agent"])
+
+    def test_claim_is_held_while_the_wsl_process_lives(self):
+        job = subprocess.Popen(sleeper(60))
+        self.addCleanup(lambda: job.poll() is None and job.kill())
+        code, out = self.forward("claim", "--owner", "wsl-agent", "--job", "emulator", "--minutes", "30",
+                                 "--pid", str(job.pid), "--cpu", "2", "--mem", "2")
+        self.assertEqual(code, 0, out)
+        hold = self.board()["holds"][0]
+        self.assertNotEqual(hold["pid"], job.pid)
+        self.assertTrue(studio_lock.pid_alive(hold["pid"]))
+        job.kill()
+        job.wait()
+
+        def gone():                    # here the stand-in is this test's own child: collect it once it ends
+            try:
+                return os.waitpid(hold["pid"], os.WNOHANG)[0] == hold["pid"] or not studio_lock.pid_alive(hold["pid"])
+            except ChildProcessError:
+                return True
+        wait_until(gone, 15, "the stand-in ending with the job")
+        code, out = self.cli("status")
+        self.assertIn("cleared a booking by wsl-agent", out)
+        self.assertEqual(self.board()["holds"], [])
+
+    def test_other_commands_go_as_they_are(self):
+        self.assertEqual(self.forward("down", "phone", "--why", "cable")[0], 0)
+        self.assertIn("phone", self.board()["down"])
+
+    def test_a_windows_side_that_cannot_start_fails_open(self):
+        self.assertIsNone(self.forward("run", "--owner", "a", "--job", "j", "--minutes", "1", "--", *self.job(),
+                                       plan=(["/nonexistent/python.exe"], SCRIPT))[0])
+        store = ([sys.executable, "-c", "raise SystemExit(9009)"], SCRIPT)
+        self.assertIsNone(self.forward("status", plan=store)[0])
+        self.assertFalse(os.path.exists(self.out))                         # main then runs the job here as before
+
+
+class Restart(Base):
+    """Long-running processes start again on a changed script file, between jobs only."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = tempfile.mkdtemp(prefix="studio-lock-restart-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.script = os.path.join(self.dir, "studio_lock.py")
+        shutil.copy(SCRIPT, self.script)
+
+    def rewrite(self, version=None, broken=False):
+        import time
+        with open(SCRIPT, encoding="utf-8") as f:
+            text = f.read()
+        if version:
+            text = text.replace('__version__ = "3.0.0"', '__version__ = "%s"' % version, 1)
+        if broken:
+            text += "\ndef broken(:\n"
+        time.sleep(0.05)
+        with open(self.script, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def rows(self, kind):
+        try:
+            with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+                return [r for r in map(json.loads, f) if r["kind"] == kind]
+        except OSError:
+            return []
+
+    def waiting_run(self, job_code="print('JOB RAN')"):
+        p = subprocess.Popen([sys.executable, self.script, "run", "--owner", "w", "--job", "waits", "--minutes", "1",
+                              "--cpu", "4", "--mem", "2", "--wait", "3", "--", sys.executable, "-c", job_code],
+                             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                             errors="replace")
+        self.addCleanup(stop, p)
+        wait_until(lambda: [q for q in self.board()["queue"] if q["owner"] == "w"], what="the run waiting its turn")
+        return p
+
+    def test_a_waiting_run_starts_again_on_the_new_file(self):
+        self.assertEqual(self.claim("blocker", "big", "--cpu", "12", script=self.script)[0], 0)
+        p = self.waiting_run()
+        self.assertEqual(self.cli("release", "--owner", "blocker", script=self.script)[0], 0)
+        self.rewrite(version="3.0.0+new")
+        out = p.communicate(timeout=90)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(out.count("JOB RAN"), 1, out)
+        self.assertEqual([r["v"] for r in self.rows("restarted")], ["3.0.0"])
+        self.assertEqual([r["v"] for r in self.rows("claimed") if r["owner"] == "w"], ["3.0.0+new"])
+
+    def test_a_broken_file_is_never_started(self):
+        self.assertEqual(self.claim("blocker", "big", "--cpu", "12", script=self.script)[0], 0)
+        p = self.waiting_run()
+        self.rewrite(broken=True)
+        wait_until(lambda: self.rows("restart_skipped"), what="the broken file being refused")
+        self.assertEqual(p.poll(), None)                                    # still waiting on the old code
+        self.assertEqual(self.cli("release", "--owner", "blocker")[0], 0)
+        self.rewrite(version="3.0.0+fixed")
+        out = p.communicate(timeout=90)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(len(self.rows("restart_skipped")), 1)
+        self.assertEqual([r["v"] for r in self.rows("claimed") if r["owner"] == "w"], ["3.0.0+fixed"])
+
+    def test_a_running_job_is_never_cut(self):
+        p = subprocess.Popen([sys.executable, self.script, "run", "--owner", "r", "--job", "long", "--minutes", "1",
+                              "--cpu", "1", "--mem", "1", "--", sys.executable, "-c",
+                              "import time; time.sleep(4); print('JOB DONE')"],
+                             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                             errors="replace")
+        self.addCleanup(stop, p)
+        wait_until(lambda: self.board()["holds"], what="the job starting")
+        self.rewrite(version="3.0.0+new")
+        out = p.communicate(timeout=60)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(out.count("JOB DONE"), 1, out)
+        self.assertEqual(self.rows("restarted"), [])
+        self.assertEqual([r["v"] for r in self.rows("released")], ["3.0.0"])
+
+    def test_a_wait_keeps_its_deadline(self):
+        from unittest import mock
+        self.assertEqual(self.claim("blocker", "big", "--cpu", "12")[0], 0)
+        import time
+        with mock.patch.dict(os.environ, dict(self.env, STUDIO_LOCK_WAIT_UNTIL=str(time.time() - 1))):
+            cfg = studio_lock.load_config(os.path.join(self.home, "config.json"))
+            import contextlib
+            import io
+            t0 = time.time()
+            with contextlib.redirect_stdout(io.StringIO()):
+                got = studio_lock.claim(cfg, "w", "waits", 1, os.getpid(), "other", [], cpu=4, mem=2, wait=30)
+            self.assertIsNone(got)
+            self.assertLess(time.time() - t0, 20)
+            self.assertNotIn("STUDIO_LOCK_WAIT_UNTIL", os.environ)
+
+    def test_the_dashboard_starts_again_and_keeps_its_page_working(self):
+        port = free_port()
+        p = subprocess.Popen([sys.executable, self.script, "dashboard", "--port", str(port)], env=self.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(stop, p)
+        page = wait_until(lambda: http(port)[1], what="the dashboard starting")
+        token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
+        self.assertIn("Studio Lock 3.0.0<", page)
+        self.rewrite(version="3.0.0+new")
+        page = wait_until(lambda: "3.0.0+new" in http(port)[1] and http(port)[1], what="the dashboard restarting")
+        self.assertEqual(page.split('const TOKEN = "', 1)[1].split('"', 1)[0], token)    # the open page still works
+        base = "http://127.0.0.1:%d" % port
+        code, body = http(port, "/api/mode", b'{"mode": "paused"}', {"origin": base, "x-studio-token": token,
+                                                                     "content-type": "application/json"})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(len(self.rows("restarted")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1225,6 +1225,10 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
     names = sorted(set(check_name(n) for n in names if n != "gpu"))
     c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu)
     deadline = time.time() + min(max(wait, 0), MAX_WAIT_MINUTES) * 60
+    try:                                   # a wait that restarted on a changed file keeps its first deadline
+        deadline = min(deadline, float(os.environ.pop("STUDIO_LOCK_WAIT_UNTIL", "inf")))
+    except ValueError:
+        pass
     while True:
         try:
             ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0)
@@ -1242,7 +1246,7 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             return None
         print("studio_lock: waiting on purpose, %s; checking again in a minute." % got)
         sys.stdout.flush()
-        time.sleep(min(WAIT_STEP_SECONDS, max(1, deadline - time.time())))
+        nap(min(WAIT_STEP_SECONDS, max(1, deadline - time.time())), deadline)
 
 
 def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None, measured=None):
@@ -1977,7 +1981,7 @@ def history(days):
 
 def dashboard(cfg_path, port, open_browser):
     import http.server
-    token = secrets.token_urlsafe(24)
+    token = os.environ.pop("STUDIO_LOCK_DASHBOARD_TOKEN", "") or secrets.token_urlsafe(24)  # kept across a restart
     page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__)
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
 
@@ -2034,14 +2038,29 @@ def dashboard(cfg_path, port, open_browser):
             set_mode(mode, by="dashboard")
             return self.send(200, json.dumps(mode_now()))
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    def serve():
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s
+    server = serve()
     url = "http://127.0.0.1:%d/" % port
     print("Studio Lock dashboard: %s  (only this computer can open it; Ctrl+C stops it)" % url)
+    sys.stdout.flush()
     if open_browser:
         import webbrowser
         webbrowser.open(url)
     try:
-        server.serve_forever()
+        while True:
+            time.sleep(1)
+            try:
+                changed = script_changed()
+            except Exception:                           # Studio Lock trouble never stops the page
+                changed = False
+            if changed:                                 # the open page keeps working: same address, same token
+                server.shutdown()
+                server.server_close()
+                restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_TOKEN=token)
+                server = serve()                        # the restart failed: carry on with the code already loaded
     except KeyboardInterrupt:
         pass
     return 0
@@ -2130,6 +2149,318 @@ def safe_output():
             pass
 
 
+# ================================================================ Studio Lock 4: WSL forwards to the Windows side
+# Inside WSL, Studio Lock would keep a second board that Windows agents never see. When Windows Python is reachable
+# through WSL interop, each command goes to the Windows side of this same file instead, so there is one board.
+# A booking must be held by a Windows process: for `claim --pid P` and `run`, a tiny Windows "stand-in" process lives
+# exactly as long as the WSL job (its input is a pipe that closes when the job ends) and its pid goes on the board.
+# `run` still runs and measures the job here in WSL, with the agent's own folder and environment; the release carries
+# the measurements. STUDIO_LOCK_WSL_FORWARD=0 turns this off, STUDIO_LOCK_WSL_PYTHON names the Windows Python to use.
+# If the Windows side can't be started, Studio Lock works here on its own as before (the job always runs).
+
+SCRIPT_FILE = os.path.abspath(__file__)
+WSL_PATH_VARS = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD")
+WSL_STAND_IN = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read()"
+WSL_NOT_FOUND = (9009, 9009 & 0xFF)   # the exit code of the Microsoft Store's "Python was not found" stand-in
+
+
+def in_wsl(proc_version="/proc/version"):
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        with open(proc_version, encoding="utf-8", errors="replace") as f:
+            return "microsoft" in f.read().lower()
+    except OSError:
+        return False
+
+
+def windows_python():
+    """How to start Windows Python from WSL, as [program, args...], or None."""
+    given = os.environ.get("STUDIO_LOCK_WSL_PYTHON")
+    if given:
+        return [given]
+    found = [(shutil.which(n), x) for n, x in (("python.exe", []), ("py.exe", ["-3"]))]
+    found = sorted([f for f in found if f[0]], key=lambda f: "/windowsapps/" in f[0].lower())  # the Store's last
+    return [found[0][0]] + found[0][1] if found else None
+
+
+def drive_path(p):
+    """/mnt/c/Users/x as C:\\Users\\x, or None for a path that only WSL has."""
+    m = re.match(r"^/mnt/([A-Za-z])(/.*)?$", p or "")
+    return m.group(1).upper() + ":" + (m.group(2) or "/").replace("/", "\\") if m else None
+
+
+def windows_path(p):
+    w = drive_path(p)
+    if w:
+        return w
+    try:
+        r = subprocess.run(["wslpath", "-w", p], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() or None if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def wsl_env(base=None, **extra):
+    """The environment for the Windows side. Interop passes only the names listed in WSLENV. A folder setting that
+    points inside WSL is not passed, so the Windows side keeps its own folder and there stays one board."""
+    base = dict(os.environ if base is None else base)
+    env, names = dict(base, PYTHONIOENCODING="utf-8", **extra), ["PYTHONIOENCODING"] + sorted(extra)
+    for k in sorted(base):
+        if not k.startswith("STUDIO_LOCK_") or k in ("STUDIO_LOCK_WSL_FORWARD", "STUDIO_LOCK_WSL_PYTHON") or k in extra:
+            continue
+        if k in WSL_PATH_VARS:
+            if drive_path(base[k]) is None:
+                continue
+            env[k] = drive_path(base[k])
+        names.append(k)
+    env["WSLENV"] = ":".join([n for n in base.get("WSLENV", "").split(":") if n] + names)
+    return env
+
+
+def subcommand(argv):
+    """(the command, its index in argv), or (None, None)."""
+    skip = False
+    for i, a in enumerate(argv):
+        if skip or a == "--config":
+            skip = not skip
+            continue
+        if a == "--":
+            break
+        if not a.startswith("-"):
+            return a, i
+    return None, None
+
+
+def option(argv, name):
+    """The value of --name in argv (before any "--"), or None."""
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    for i, a in enumerate(head):
+        if a == name and i + 1 < len(head):
+            return head[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def with_option(argv, name, value):
+    """argv with --name set to value (replaced where it was, else added before any "--")."""
+    end = argv.index("--") if "--" in argv else len(argv)
+    for i, a in enumerate(argv[:end]):
+        if a == name and i + 1 < end:
+            return argv[:i + 1] + [value] + argv[i + 2:]
+        if a.startswith(name + "="):
+            return argv[:i] + [name, value] + argv[i + 1:]
+    return argv[:end] + [name, value] + argv[end:]
+
+
+def wsl_args(argv):
+    """Folders on the command line, as Windows paths."""
+    for name in ("--config", "--history"):
+        v = option(argv, name)
+        if v and v.startswith("/"):
+            argv = with_option(argv, name, windows_path(v) or v)
+    return argv
+
+
+def wsl_plan(proc_version="/proc/version"):
+    """(Windows Python, this file as a Windows path) when commands go to the Windows side, else None."""
+    if os.environ.get("STUDIO_LOCK_WSL_FORWARD", "").strip() == "0" or not in_wsl(proc_version):
+        return None
+    py = windows_python()
+    script = py and windows_path(SCRIPT_FILE)
+    return (py, script) if script else None
+
+
+def wsl_forward(argv, plan=None):
+    """Run this command on the Windows side. Returns its exit code, or None to go on here."""
+    plan = plan or wsl_plan()
+    if plan is None:
+        return None
+    py, script = plan
+    cmd, i = subcommand(argv)
+    try:
+        if cmd == "run" and "--" in argv:
+            return _wsl_run(py, script, argv, i)
+        if cmd == "claim" and str(option(argv, "--pid") or "").isdigit():
+            return _wsl_claim(py, script, argv)
+        code = subprocess.call(py + [script] + wsl_args(argv), env=wsl_env())
+        return None if code in WSL_NOT_FOUND else code
+    except OSError as e:
+        log_event("wsl_forward_failed", why="%s: %s" % (type(e).__name__, e))
+        return None
+
+
+def _stand_in(py, stdin):
+    """A Windows process that lives until its input closes. Returns (the process, its Windows pid)."""
+    p = subprocess.Popen(py + ["-c", WSL_STAND_IN], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         env=wsl_env(), start_new_session=True)
+    line = p.stdout.readline()
+    p.stdout.close()
+    if not line.strip().isdigit():
+        p.kill()
+        raise OSError("the Windows stand-in process didn't start")
+    return p, int(line)
+
+
+def _wsl_claim(py, script, argv):
+    """`claim --pid P`: the stand-in lives while WSL process P does, so the booking ends with it."""
+    watch = subprocess.Popen(["sh", "-c", 'while kill -0 "$0" 2>/dev/null; do sleep 2; done', option(argv, "--pid")],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    try:
+        _, pid = _stand_in(py, watch.stdout)
+    except OSError:
+        watch.kill()
+        raise
+    finally:
+        watch.stdout.close()
+    code = subprocess.call(py + [script] + wsl_args(with_option(argv, "--pid", str(pid))), env=wsl_env())
+    if code != 0:
+        watch.kill()                                    # not booked: the stand-in ends with its input
+    return None if code in WSL_NOT_FOUND else code
+
+
+def _wsl_run(py, script, argv, i):
+    """`run`: booked on the Windows board (held by the stand-in), run and measured here, released there."""
+    end = argv.index("--")
+    head, command = argv[:end], argv[end + 1:]
+    stand, pid = _stand_in(py, subprocess.PIPE)
+    try:
+        ask = wsl_args(with_option(head[:i] + ["claim"] + head[i + 1:], "--pid", str(pid)))
+        p = subprocess.Popen(py + [script] + ask, stdout=subprocess.PIPE, env=wsl_env(STUDIO_LOCK_VIA="run"))
+        hold = None
+        for raw in p.stdout:
+            line = raw.decode("utf-8", "replace")
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            m = re.search(r"\(booking ([0-9a-f]+)\)", line)
+            hold = m.group(1) if m else hold
+        p.stdout.close()
+        code = p.wait()
+    except BaseException:
+        _end_stand_in(stand)
+        raise
+    if code != 0 or not hold:
+        _end_stand_in(stand)
+        return code if code in (BUSY, 2) else None      # anything else: fail open, the job runs here
+    code, measured, outcome = None, None, "stopped"
+    try:
+        code, measured = run_watched(command)
+        outcome = "ok" if code == 0 else "failed"
+        return code
+    finally:
+        owner = option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER") or ""
+        done = json.dumps({"exit_code": code, "measured": measured})
+        try:
+            subprocess.call(py + [script] + wsl_args(head[:i] + ["release", "--owner", owner, "--hold", hold,
+                                                                 "--outcome", outcome]),
+                            env=wsl_env(STUDIO_LOCK_MEASURED=done))
+        except OSError as e:
+            log_event("wsl_forward_failed", why="release: %s: %s" % (type(e).__name__, e))
+        _end_stand_in(stand)                            # the stand-in ends, so the booking can't outlive the job
+
+
+def _end_stand_in(p):
+    try:
+        p.stdin.close()
+        p.wait(5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def forwarded_measurements():
+    """The exit code and measurements a WSL `run` sends with its release (numbers only), or (None, None)."""
+    try:
+        d = json.loads(os.environ.pop("STUDIO_LOCK_MEASURED", "") or "{}")
+        m = {k: v for k, v in (d.get("measured") or {}).items()
+             if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        code = d.get("exit_code")
+        return (code if isinstance(code, int) else None), (m or None)
+    except (ValueError, AttributeError):
+        return None, None
+
+
+# ================================================================ Studio Lock 4: restart into a changed script file
+# One shared copy of this file runs every agent, and it gets swapped while agents wait. A long-running process (the
+# dashboard, or a run or claim waiting its turn with --wait) notices when the file changes and starts again on the
+# new code, between jobs only: never while a job it booked runs. A half-written or broken file is never started; the
+# old code keeps going. POSIX replaces the process in place (same pid). Windows can't, so there the old process
+# starts the new one, waits for it and passes its exit code on.
+
+_restart = {"argv": None, "stamp": None, "seen": None, "bad": None}
+
+
+def _file_stamp():
+    try:
+        st = os.stat(SCRIPT_FILE)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def restartable(argv):
+    """Called when this file runs as a program: remember how to start it again."""
+    _restart.update(argv=list(argv), stamp=_file_stamp(), seen=None, bad=None)
+
+
+def script_changed():
+    """True once the file has changed, held still for a check (about a second), and compiles."""
+    r = _restart
+    stamp = _file_stamp()
+    if r["argv"] is None or stamp in (None, r["stamp"], r["bad"]):
+        return False
+    if stamp != r["seen"]:
+        r["seen"] = stamp                               # perhaps still being written: look again next time
+        return False
+    try:
+        with open(SCRIPT_FILE, "rb") as f:
+            compile(f.read(), SCRIPT_FILE, "exec")
+        return True
+    except Exception as e:                              # a broken file: keep running the code already loaded
+        r["bad"] = stamp
+        log_event("restart_skipped", why="the changed file can't start: %s: %s" % (type(e).__name__, e))
+        return False
+
+
+def restart(drop=(), **env):
+    """Start again on the changed file with the same command line. Returns only if that failed."""
+    argv = [a for a in _restart["argv"] if a not in drop]
+    log_event("restarted", why="the script file changed", command=(subcommand(argv)[0] or ""))
+    os.environ.update(env)
+    cmd = [sys.executable, SCRIPT_FILE] + argv
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if not IS_WIN:
+            os.execv(sys.executable, cmd)
+        p = subprocess.Popen(cmd)
+        while True:
+            try:
+                code = p.wait()
+                break
+            except KeyboardInterrupt:                   # Ctrl+C reaches the new process too; wait for it
+                continue
+        sys.exit(code)
+    except OSError as e:
+        for k in env:
+            os.environ.pop(k, None)
+        _restart["bad"] = _file_stamp()
+        log_event("restart_skipped", why="%s: %s" % (type(e).__name__, e))
+
+
+def nap(seconds, deadline):
+    """Sleep while waiting a turn; start again on a changed file (nothing is booked yet, so no job is cut)."""
+    end = time.time() + seconds
+    while time.time() < end:
+        time.sleep(max(0.0, min(1.0, end - time.time())))
+        try:
+            if script_changed():
+                restart(STUDIO_LOCK_WAIT_UNTIL="%.3f" % deadline)
+        except Exception as e:                          # Studio Lock trouble never stops the wait
+            log_event("restart_skipped", why="%s: %s" % (type(e).__name__, e))
+
+
 # ---------------------------------------------------------------- commands
 
 def main(argv=None):
@@ -2194,6 +2525,9 @@ def main(argv=None):
     cp.add_argument("--json", action="store_true")
 
     argv = list(sys.argv[1:] if argv is None else argv)
+    forwarded = wsl_forward(argv)
+    if forwarded is not None:
+        return forwarded
     command = []
     if "--" in argv:
         i = argv.index("--")
@@ -2213,7 +2547,9 @@ def main(argv=None):
             return 0 if s["booked"]["cores"] + TYPES["other"][0] <= m["budget_cores"] and s["mode"]["mode"] == \
                 "normal" else 1
         if a.cmd == "claim":
-            h = claim(cfg, a.owner, a.job, a.minutes, a.pid, a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait)
+            via = "run" if os.environ.pop("STUDIO_LOCK_VIA", "") == "run" else "claim"   # a run from WSL
+            h = claim(cfg, a.owner, a.job, a.minutes, a.pid, a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait,
+                      via=via)
             if not h:
                 return BUSY
             print("studio_lock: booked %d core%s, %.0f GB%s for %r (booking %s)" % (
@@ -2234,7 +2570,8 @@ def main(argv=None):
             finally:
                 release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured)
         if a.cmd == "release":
-            return release(a.owner, a.hold, a.all, a.outcome)
+            code, measured = forwarded_measurements()
+            return release(a.owner, a.hold, a.all, a.outcome, exit_code=code, measured=measured)
         if a.cmd == "dashboard":
             return dashboard(cp, a.port, a.open)
         if a.cmd == "mode":
@@ -2593,4 +2930,5 @@ setInterval(tick, 4000);
 """
 
 if __name__ == "__main__":
+    restartable(sys.argv[1:])
     sys.exit(main())
