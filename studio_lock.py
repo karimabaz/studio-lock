@@ -1022,14 +1022,12 @@ def pid_alive(pid):
     if pid <= 0:
         return False
     if IS_WIN:
-        import ctypes
-        from ctypes import wintypes
-        k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k.OpenProcess.restype = wintypes.HANDLE
-        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        k.GetExitCodeProcess.restype = wintypes.BOOL
-        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        w = _win_api()                                  # kernel32 once per process, not on every call
+        ctypes, wintypes, k = w["ctypes"], w["wintypes"], w["k"]
+        if "exit_code" not in w:
+            k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k.GetExitCodeProcess.restype = wintypes.BOOL
+            w["exit_code"] = True
         h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
             return ctypes.get_last_error() == 5  # access denied: it exists, it belongs to someone else
@@ -1055,13 +1053,11 @@ def pid_start(pid):
     try:
         pid = int(pid)
         if IS_WIN:
-            import ctypes
-            from ctypes import wintypes
-            k = ctypes.WinDLL("kernel32", use_last_error=True)
-            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k.OpenProcess.restype = wintypes.HANDLE
-            k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
-            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            w = _win_api()                              # kernel32 once per process, not on every call
+            ctypes, k = w["ctypes"], w["k"]
+            if "times" not in w:
+                k.GetProcessTimes.argtypes = [w["wintypes"].HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+                w["times"] = True
             h = k.OpenProcess(0x1000, False, pid)
             if not h:
                 return None
