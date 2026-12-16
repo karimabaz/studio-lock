@@ -91,8 +91,14 @@ class Base(unittest.TestCase):
                      "host": socket.gethostname()}, **more)
 
     def ticket(self, tid):
-        with open(os.path.join(self.home, "tickets", tid + ".json"), encoding="utf-8") as f:
-            return json.load(f)
+        for attempt in range(20):                        # Windows refuses a read while the runner replaces the file
+            try:
+                with open(os.path.join(self.home, "tickets", tid + ".json"), encoding="utf-8") as f:
+                    return json.load(f)
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.1)
 
     def read_board(self):
         with open(os.path.join(self.home, "board.json"), encoding="utf-8") as f:
