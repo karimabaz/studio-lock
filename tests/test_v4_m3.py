@@ -248,6 +248,22 @@ class Tickets(Base):
         self.assertIn("--api-key=***", self.ticket(tid)["command"])
 
 
+    def test_logs_are_capped_and_dead_tickets_pruned(self):
+        self.in_home()
+        p = sl.ticket_file("t0000abcd", "log")
+        with open(p, "wb") as f:
+            f.write(b"a" * 5000 + b"END")
+        self.assertTrue(sl.cap_log(p, most=1000, keep=100))
+        self.assertEqual(os.path.getsize(p), 0)
+        self.assertTrue(sl.log_bytes("t0000abcd").endswith(b"END"))
+        dead = subprocess.Popen(self.py("pass"))
+        dead.wait()
+        sl.save_ticket({"id": "t0000abce", "state": "waiting", "owner": "a", "job": "x", "runner_pid": dead.pid,
+                        "host": socket.gethostname(), "created": ago(10)})
+        sl.prune_tickets()
+        self.assertEqual(self.ticket("t0000abce")["state"], "lost")
+
+
 class TurnOrder(Base):
     def test_the_queue_decides_not_whoever_asks_first(self):
         self.in_home()

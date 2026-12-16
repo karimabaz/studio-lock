@@ -2842,6 +2842,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
         n = 0
         while not stop.wait(2 if (v4 and n == 0) else every):
             n += 1
+            if out is not None and n % 3 == 0:
+                cap_log(getattr(out, "name", ""))       # a ticket's log never fills the disk
             if sampler:
                 sampler.sample(None if IS_WIN else p.pid)
             if job and n % (15 // every) == 0:
@@ -4609,6 +4611,8 @@ TICKET_POLL_SECONDS = 6
 TICKET_WAIT_SECONDS = 40
 TICKET_KEEP_DAYS = 7
 TICKET_LIVE = ("waiting", "running")
+TICKET_LOG_MAX = 16_000_000     # a ticket's log past this keeps its last 2 MB in ID.log.1 and starts over
+TICKET_LOG_KEEP = 2_000_000
 
 
 def ticket_file(tid, ext="json"):
@@ -4668,7 +4672,7 @@ def prune_tickets():
         for n in os.listdir(path("tickets")):
             p = os.path.join(path("tickets"), n)
             tid = n.split(".")[0]
-            t = read_ticket(tid) if TICKET_RE.match(tid) else None
+            t = ticket_check(read_ticket(tid)) if TICKET_RE.match(tid) else None   # a dead one reads "lost"
             if (t is None or t.get("state") not in TICKET_LIVE) and time.time() - os.path.getmtime(p) > \
                     TICKET_KEEP_DAYS * 86400:
                 os.remove(p)
@@ -4919,14 +4923,40 @@ def ticket_view(t, with_tail=True):
     return d
 
 
-def log_tail(tid, lines):
+def cap_log(p, most=TICKET_LOG_MAX, keep=TICKET_LOG_KEEP):
+    """Keep a growing log (written in append mode) small: past `most` bytes, its last `keep` bytes go to p.1 and it
+    starts over. Never anything but Studio Lock's own ticket logs."""
     try:
-        with open(ticket_file(tid, "log"), "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - 200 * lines - 4096))
-            return "\n".join(f.read().decode("utf-8", "replace").splitlines()[-lines:])
+        if os.path.getsize(p) <= most:
+            return False
+        with open(p, "rb") as f:
+            f.seek(-keep, 2)
+            tail = f.read()
+        with open(p + ".1", "wb") as f:
+            f.write(tail)
+        os.truncate(p, 0)
+        return True
     except OSError:
-        return ""
+        return False
+
+
+def log_bytes(tid, limit=None):
+    """A ticket's output: the kept part (ID.log.1) and the log, at most the last `limit` bytes."""
+    out = b""
+    for p in (ticket_file(tid, "log") + ".1", ticket_file(tid, "log")):
+        try:
+            with open(p, "rb") as f:
+                if limit:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - limit))
+                out += f.read()
+        except OSError:
+            pass
+    return out[-limit:] if limit else out
+
+
+def log_tail(tid, lines):
+    return "\n".join(log_bytes(tid, 200 * lines + 4096).decode("utf-8", "replace").splitlines()[-lines:])
 
 
 def ticket_exit(d):
@@ -5043,10 +5073,8 @@ def ticket_command(a, cfg):
         say_ticket(d)
         return ticket_exit(d)
     if a.action == "log":
-        try:
-            with open(ticket_file(a.id, "log"), "rb") as f:
-                text = f.read().decode("utf-8", "replace")
-        except OSError:
+        text = log_bytes(a.id).decode("utf-8", "replace")
+        if not os.path.exists(ticket_file(a.id, "log")):
             say("there is no log for ticket %s yet. Next: `studio_lock ticket status %s`." % (a.id, a.id),
                 state="no_log")
             return 2
