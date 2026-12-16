@@ -625,7 +625,8 @@ class SwapRehearsal(OldVersions):
         p = subprocess.Popen([sys.executable, self.v3, "dashboard", "--port", str(port)], env=self.env,
                              stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(stop, p)
-        wait_until(lambda: http(port)[0] == 200, what="the v3 dashboard starting", log=out.name)
+        wait_until(lambda: http(port)[0] == 200, what="the v3 dashboard starting", log=out.name,
+                   seconds=120)               # v3 looks up its own name first: about 30 s on CI Macs
         return port
 
     def rehearse(self):
@@ -978,12 +979,13 @@ class Restart(Base):
         p = subprocess.Popen([sys.executable, self.script, "dashboard", "--port", str(port)], env=self.env,
                              stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(stop, p)
-        page = wait_until(lambda: http(port)[1], what="the dashboard starting", log=out.name)
+        page = wait_until(lambda: http(port)[1], what="the dashboard starting", log=out.name,
+                          seconds=60)
         token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
         self.assertIn("Studio Lock 3.0.0<", page)
         self.rewrite(version="3.0.0+new")
         page = wait_until(lambda: "3.0.0+new" in http(port)[1] and http(port)[1], what="the dashboard restarting",
-                          log=out.name)
+                          log=out.name, seconds=60)
         self.assertEqual(page.split('const TOKEN = "', 1)[1].split('"', 1)[0], token)    # the open page still works
         base = "http://127.0.0.1:%d" % port
         code, body = http(port, "/api/mode", b'{"mode": "paused"}', {"origin": base, "x-studio-token": token,

@@ -1981,6 +1981,7 @@ def history(days):
 
 def dashboard(cfg_path, port, open_browser):
     import http.server
+    import socketserver
     token = os.environ.pop("STUDIO_LOCK_DASHBOARD_TOKEN", "") or secrets.token_urlsafe(24)  # kept across a restart
     page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__)
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
@@ -2038,8 +2039,13 @@ def dashboard(cfg_path, port, open_browser):
             set_mode(mode, by="dashboard")
             return self.send(200, json.dumps(mode_now()))
 
+    class Server(http.server.ThreadingHTTPServer):
+        def server_bind(self):                          # skips the name lookup that takes ~30 s on some Macs
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = "127.0.0.1", port
+
     def serve():
-        s = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        s = Server(("127.0.0.1", port), Handler)
         threading.Thread(target=s.serve_forever, daemon=True).start()
         return s
     server = serve()
