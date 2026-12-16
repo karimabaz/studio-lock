@@ -1419,6 +1419,9 @@ def free_after_floor(m, lv, b):
 def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
     if mode["mode"] == "paused":
         return "the person at this computer paused new jobs"
+    why = guard_hold()
+    if why:
+        return why
     if mode["mode"] == "using" and not is_light(c):
         return "the person at this computer is using it, so only light jobs start (2 cores, 4 GB, no graphics)"
     why = device_refusal(b, names, untracked)
@@ -1540,6 +1543,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     v4, night = v4_owner(owner), extra.get("lane") == "overnight"
     slow = not is_light(c) or c["gpu"] or night
     if v4:                                              # memory is always read: it is the hard limit
+        guard_tick()
         lv = live_v4(with_gpu=c["gpu"], with_cpu=slow)
     else:
         lv = live(with_gpu=c["gpu"]) if slow else {"cpu": None, "avail_gb": None, "gpu": None}
@@ -1725,9 +1729,10 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
 def mark_disturbed(row):
     """A run disturbed by a memory emergency (or that ran out of memory) is kept in the history but not learned
     from: its peak was cut short. Its measurements move under "measured_disturbed", where no version learns."""
-    if not (row.pop("mem_emergency", None) or row.get("why") in ("out_of_memory", "killed")):
+    emergency, paused = row.pop("mem_emergency", None), row.pop("paused_run", None)
+    if not (emergency or paused or row.get("why") in ("out_of_memory", "killed")):
         return row
-    row.update(learn=False, disturbed="memory")
+    row.update(learn=False, disturbed="paused" if paused and not emergency else "memory")
     if row.get("why") in ("out_of_memory", "killed") and _num(row.get("mem_gb")):
         row["mem_floor_gb"] = round(1.5 * float(row["mem_gb"]), 1)   # learned: it needs at least this much
     row["measured_disturbed"] = {k: row.pop(k) for k in ("avg_cores", "peak_cores", "peak_mem_gb", "cpu_seconds",
@@ -2618,7 +2623,7 @@ def _win_job_start(p):
     k.AssignProcessToJobObject.restype = wintypes.BOOL
     job = None
     try:
-        job = k.CreateJobObjectW(None, None)
+        job = k.CreateJobObjectW(None, _win_job_name(p.pid, pid_start(p.pid)))    # the guard finds it by name
         if job and not k.AssignProcessToJobObject(job, wintypes.HANDLE(int(p._handle))):
             k.CloseHandle.argtypes = [wintypes.HANDLE]
             k.CloseHandle(job)                          # never leak the handle
@@ -2851,6 +2856,14 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None):
             n += 1
             if out is not None and n % 3 == 0:
                 cap_log(log)                            # a ticket's log never fills the disk
+            if v4 and info.get("hold"):
+                guard_tick()
+                x = paused_item(info["hold"])
+                if bool(x) != bool(info.get("paused_now")):
+                    info["paused_now"], info["paused"] = bool(x), info.get("paused") or bool(x)
+                    say("your job is paused (not stopped): %s. It resumes by itself%s; nothing to do." % (
+                        x["why"], " when the person says so" if x.get("ask") else "") if x else
+                        "your job is running again.", state="paused" if x else "resumed")
             if sampler:
                 sampler.sample(None if IS_WIN else p.pid)
             if job and n % (15 // every) == 0:
@@ -2946,6 +2959,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None):
         m["peak_mem_gb"] = round(max(peak or 0.0, sampler.tree_peak) + grew, 2)
         if sampler.emergency:
             m["mem_emergency"] = 1
+    if info.get("paused"):
+        m["paused_run"] = 1                             # its time and peak aren't its own: not learned from
     if rates:
         m["peak_cores"] = round(max(rates), 2)
     if left:
@@ -3022,7 +3037,7 @@ def snapshot(cfg, offers=False):
             out["expected_minutes"] = h.get("expected_minutes")
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
             out["likely_stuck"] = stuck_info(h, cfg, beside)
-        for x in ("ticket", "lane", "ready_by"):
+        for x in ("ticket", "lane", "ready_by", "paused", "paused_why"):
             if h.get(x):
                 out[x] = h[x]
         return out
@@ -3054,6 +3069,7 @@ def snapshot(cfg, offers=False):
         "priorities": {"mode": pr["data"].get("mode", "auto"), "ignored": pr["ignored"],
                        "stuck_beside_minutes": beside},
         "offers": [o["text"] for o in offers_now(pr)] if offers else [],
+        "guard": guard_status(), "service": {"running": bool(service_alive())},
         "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
                     (ticket_check(t_) for t_ in all_tickets()) if t_.get("state") in TICKET_LIVE],
     }
@@ -3070,6 +3086,8 @@ def status_text(cfg):
         lines.append("  running  %-16s %s (%s, %d core%s, %.0f GB%s)%s" % (
             j["owner"], j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"], ", graphics" if j["gpu"] else "",
             ", %.0f min past its estimate" % j["late_minutes"] if j["late_minutes"] > 30 else ""))
+        if j.get("paused"):
+            lines.append("           paused (not stopped): %s. It resumes by itself." % j.get("paused_why"))
         if j.get("likely_stuck"):
             lines.append("           likely stuck: almost no processor for %d min (often an agent waiting on a "
                          "question). Studio Lock never stops it.%s" % (j["likely_stuck"]["idle_minutes"], (
@@ -3081,6 +3099,17 @@ def status_text(cfg):
             j["position"], j["owner"], j["job"], j["minutes"], j["name"], " (overnight lane)" if j.get("lane") ==
             "overnight" else ""))
         lines.append("           priority %.1f: %s" % (j["score"], j["priority"]))
+    g = s["guard"]
+    if g["level"] in ("tight", "critical"):
+        lines.append("  MEMORY %s: %s. New jobs wait; running ones go on.%s" % (
+            g["level"].upper(), g["why"], " Growing fastest: %s's %r (+%.1f GB a minute)." % (
+                g["growing"]["owner"], g["growing"]["job"], g["growing"]["gb_per_min"]) if g["growing"] else ""))
+    for x in g["paused"]:
+        if x.get("ask"):
+            lines.append("  paused, waiting for you: %s's %r. `studio_lock guard resume %s` (or stop, or allow)" % (
+                x["owner"], x["job"], x["hold"]))
+    if g["mode"] != "auto":
+        lines.append("  memory guard: %s" % g["mode"])
     if s["priorities"]["ignored"]:
         lines.append("  NOTE: " + s["priorities"]["ignored"])
     for o in s["offers"]:
@@ -4107,10 +4136,10 @@ def run_command(cfg, a, command):
         % (asked_cpu(h), "" if asked_cpu(h) == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job,
            h["id"], a.owner), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
         cpu=asked_cpu(h), mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"))
-    info = {"owner": a.owner, "job": a.job}
+    info = {"owner": a.owner, "job": a.job, "hold": h["id"]}
     code, measured, outcome, t0 = None, None, "stopped", time.time()
     try:
-        code, measured = run_watched(command, v4=v4, info=info)
+        code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid))
         outcome = "ok" if code == 0 else "failed"
         return code
     except OSError as e:
@@ -4119,6 +4148,19 @@ def run_command(cfg, a, command):
         return 127
     finally:
         finish_run(cfg, a, h, code, measured, outcome, info, time.time() - t0)
+
+
+def note_job(hold_id, pid):
+    """The booking learns its job's process (the memory guard and stuck-job checks look at that tree)."""
+    try:
+        with BoardLock(wait=10):
+            b = load_board()
+            for x in b["holds"]:
+                if x.get("id") == hold_id:
+                    x.update(job_pid=pid, job_pid_start=pid_start(pid))
+            save_board(b)
+    except BoardError:
+        pass
 
 
 def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
@@ -4926,7 +4968,8 @@ def run_ticket(tid, command):
                 if x.get("id") == h["id"]:
                     x.update(job_pid=pid, job_pid_start=t["job_pid_start"], pid=pid, pid_start=t["job_pid_start"])
             save_board(b)
-    info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job}, None, None, "stopped", time.time()
+    info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job, "hold": h["id"]}, None, None, "stopped", \
+        time.time()
     out = os.fdopen(append_fd(ticket_file(tid, "log")), "ab")
     try:
         code, measured = run_watched(command, v4=v4, info=info, out=out, on_start=started,
@@ -5017,7 +5060,7 @@ def ticket_view(t, with_tail=True):
     t = ticket_check(t)
     d = {x: t.get(x) for x in ("id", "state", "owner", "job", "type", "command", "cwd", "created", "started",
                                "ended", "exit_code", "why", "explanation", "next", "hold", "job_pid", "lane",
-                               "level", "ready_by", "minutes", "minutes_ran")}
+                               "level", "ready_by", "minutes", "minutes_ran", "paused")}
     if t["state"] == "waiting":
         try:
             b = load_board()
@@ -5110,8 +5153,10 @@ def say_ticket(d):
             tid, " (%d of %d in line; priority %s: %s)" % (d["position"], d["waiting"], d["score"], d["priority"])
             if d.get("position") else "", d.get("why") or "its turn is being worked out", again)
     elif s == "running":
-        text = "ticket %s is running since %s (process %s). Output so far: `studio_lock ticket log %s`. Next: ask " \
-               "again with %s." % (tid, (d.get("started") or "")[11:16], d.get("job_pid"), tid, again)
+        text = "ticket %s is running since %s (process %s)%s. Output so far: `studio_lock ticket log %s`. Next: ask " \
+               "again with %s." % (tid, (d.get("started") or "")[11:16], d.get("job_pid"), (
+                   ", but paused (not stopped): %s; it resumes by itself, nothing to do" % d["paused"])
+                   if d.get("paused") else "", tid, again)
     elif s in ("done", "failed"):
         text = "ticket %s %s (exit %s) after %s min.%s Output: `studio_lock ticket log %s`; its last lines are " \
                "below. Nothing else to do for this ticket." % (
@@ -5546,7 +5591,7 @@ def service_pass(cfg):
             ticket_note(t, got)
 
 
-SERVICE_TASKS = []                                      # (name, function(cfg)) the loop also runs (guard, cleanup)
+SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg)), ("cleanup", lambda cfg: leftovers_now(cfg))]
 
 
 def service_run(env_file=None, seconds=None):
@@ -5566,6 +5611,7 @@ def service_run(env_file=None, seconds=None):
         print("studio_lock: the service couldn't start (%s). Run it again in a moment." % e)
         return 1
     log_event("service", action="started", pid=os.getpid())
+    guard_tick(force=True, startup=True)                # a crash never leaves a job paused that needn't be
     print("studio_lock: the service runs (process %d): it decides the turns of waiting tickets and watches memory. "
           "Stop it with Ctrl+C; everything keeps working without it." % os.getpid(), flush=True)
     end, last_pass, last_beat = (time.time() + seconds) if seconds else float("inf"), 0.0, time.time()
@@ -5722,9 +5768,478 @@ def _win_task_exists():
         return False
 
 
+# ================================================================ Studio Lock 4, milestone 4a: the memory guard
+# Automatic out of the box. It watches the system's memory pressure (never sums of process sizes): Linux PSI and
+# MemAvailable; Windows free memory, the commit charge and the low-memory notification; Apple Silicon's pressure level,
+# free memory and swap growth. In steps:
+#   1. Memory tight or critical: no new job starts (running ones go on). Status says why.
+#   2. Tight for a few seconds: gentle relief. An idle local model server is asked, through its own official command,
+#      to unload its models (at most every 10 minutes). Nothing else is ever touched.
+#   3. Critical for about 15 seconds (a leaky bucket), or a job tree growing by 200+ processes in a minute while memory
+#      is short: the fastest-growing, lowest-priority job Studio Lock started is paused (suspended, never stopped):
+#      its own processes only, never the agent, a shared daemon or anything of the person's. Jobs holding the graphics
+#      card go last. Its agent is told why (ticket status, run output), and the person gets a desktop notification
+#      where that is cheap (macOS, Linux).
+#   4. Memory normal for 30 seconds: paused jobs resume by themselves, one every 20 seconds, most important first.
+# `guard ask`: step 3 pauses and then waits for the person (`guard resume ID`, `guard stop ID`, `guard allow ID`).
+# `guard off`: none of it. The paused list is saved with each process's start time, so a restart resumes exactly what
+# it paused, and the first look after a restart resumes whatever no longer needs to be paused. The person sitting
+# down (the using and paused modes, presence) only ever holds new starts; it never pauses anything.
+# Whichever Studio Lock process looks first does the look (at most every 2 seconds): the service, or any watched job.
+
+GUARD_TICK_SECONDS = 2
+GUARD_BUCKET_SECONDS = 15
+GUARD_RESUME_SECONDS = 30
+GUARD_RESUME_GAP_SECONDS = 20
+RUNAWAY_PROCS = 200
+RELIEF_MINUTES = 10
+RELIEF = (  # name, its server in the process list, how to list what it has loaded, how to unload (its own commands)
+    ("ollama", r"(^|[\\/\s])ollama([\s._]|$)", ["ollama", "ps"], ["ollama", "stop", "{model}"]),
+    ("lm-studio", r"lm ?studio|(^|[\\/\s])lms(\.exe)?(\s|$)", None, ["lms", "unload", "--all"]),
+)
+_LOWMEM = {}
+
+
+def _win_low_memory():
+    import ctypes
+    k = ctypes.windll.kernel32
+    if "h" not in _LOWMEM:
+        k.CreateMemoryResourceNotification.restype = ctypes.c_void_p
+        _LOWMEM["h"] = k.CreateMemoryResourceNotification(0)        # 0: LowMemoryResourceNotification
+    k.QueryMemoryResourceNotification.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    state = ctypes.c_int(0)
+    return bool(_LOWMEM["h"] and k.QueryMemoryResourceNotification(_LOWMEM["h"], ctypes.byref(state)) and state.value)
+
+
+def guard_memory():
+    """mem_state plus "swap_gb" (swap in use) and "low" (Windows' low-memory signal)."""
+    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")      # tests: "...,avail=2,total=64,pressure=critical,swap=3"
+    if fake:
+        d = dict(p.split("=") for p in fake.split(","))
+        return {"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
+                "pressure": d.get("pressure"), "swap_gb": float(d["swap"]) if "swap" in d else None,
+                "low": d.get("low") == "1"}
+    ms = dict(mem_state(), swap_gb=None, low=False)
+    try:
+        if IS_WIN:
+            ms["low"] = _win_low_memory()
+        elif sys.platform == "darwin":
+            out = subprocess.run([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "vm.swapusage"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"used = ([\d.]+)([MG])", out)
+            ms["swap_gb"] = float(m.group(1)) / (1024 if m.group(2) == "M" else 1) if m else None
+        else:
+            v = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, x = line.split(":", 1)
+                    v[k] = int(x.split()[0]) / 2 ** 20
+            ms["swap_gb"] = v.get("SwapTotal", 0) - v.get("SwapFree", 0)
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        pass
+    return ms
+
+
+def pressure_level(ms, st, tnow):
+    """("normal" | "tight" | "critical", why or None). Swap growth counts too: the pressure level alone has been
+    seen to stay "normal" while a Mac swapped itself to a standstill."""
+    crit, tight = [], []
+    if ms.get("pressure") == "critical":
+        crit.append("the system reports critical memory pressure")
+    elif ms.get("pressure") == "warning":
+        tight.append("the system reports memory pressure")
+    if ms.get("low"):
+        crit.append("Windows reports low memory")
+    tot, av = ms.get("total_gb"), ms.get("avail_gb")
+    if tot and av is not None:
+        if av < max(0.5, 0.05 * tot):
+            crit.append("only %.1f GB of %.0f GB free" % (av, tot))
+        elif av < max(1.0, 0.10 * tot):
+            tight.append("only %.1f GB of %.0f GB free" % (av, tot))
+    if ms.get("swap_gb") is not None:
+        sw = [x for x in st.get("swap") or [] if tnow - x[0] <= 60] + [[tnow, round(ms["swap_gb"], 3)]]
+        st["swap"] = sw
+        grew = ms["swap_gb"] - min(x[1] for x in sw)
+        if grew >= 1.0:
+            crit.append("swap grew %.1f GB in a minute" % grew)
+        elif grew >= 0.25:
+            tight.append("swap grew %.1f GB in a minute" % grew)
+    return ("critical" if crit else "tight" if tight else "normal"), "; ".join(crit or tight) or None
+
+
+def _win_job_object_pids(root, start):
+    """Windows: the processes in the job object Studio Lock made for the job started as root (by its name)."""
+    w = _win_api()
+    k, wintypes = w["k"], w["wintypes"]
+    k.OpenJobObjectW.restype = wintypes.HANDLE
+    k.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    h = k.OpenJobObjectW(0x0004, False, _win_job_name(root, start))   # JOB_OBJECT_QUERY
+    if not h:
+        return []
+    try:
+        return _win_job_pids(h)
+    finally:
+        k.CloseHandle(h)
+
+
+def _win_job_name(pid, start):
+    return "Local\\studio-lock-job-%d-%d" % (int(pid), int(start or 0))
+
+
+def job_pids(h, t):
+    """{pid: (start, command fingerprint)} of a running booking's job: its own process and descendants (on Windows,
+    also what is in its job object). Never Studio Lock itself or the job's runner, never a shared daemon or an agent
+    (or anything under them)."""
+    try:
+        root = int(h.get("job_pid"))
+    except (TypeError, ValueError):
+        return {}
+    if root not in t or (h.get("job_pid_start") is not None and pid_start(root) not in (None, h["job_pid_start"])):
+        return {}
+    pids = subtree(t, root)
+    if IS_WIN:
+        try:
+            pids |= set(_win_job_object_pids(root, h.get("job_pid_start"))) & set(t)
+        except Exception:
+            pass
+    bad = {os.getpid()} | {int(h[k]) for k in ("runner_pid",) if str(h.get(k) or "").isdigit()}
+    for p in list(pids):
+        if daemon_name(t[p][3]) or agent_in(t[p][3]):
+            bad |= subtree(t, p)
+    return {p: (pid_start(p), _sig(t[p][3])) for p in sorted(pids - bad)}
+
+
+def _suspend(pid, stop):
+    """Pause (stop=True) or resume one process. Never anything else: no signal that ends a process."""
+    try:
+        if IS_WIN:
+            w = _win_api()
+            h = w["k"].OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+            if not h:
+                return False
+            try:
+                f = w["nt"].NtSuspendProcess if stop else w["nt"].NtResumeProcess
+                f.argtypes, f.restype = [w["wintypes"].HANDLE], w["ctypes"].c_long
+                return f(h) == 0
+            finally:
+                w["k"].CloseHandle(h)
+        import signal
+        os.kill(pid, signal.SIGSTOP if stop else signal.SIGCONT)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal"):
+    """Pause a running booking's job (its processes, the job first). The saved item, or None."""
+    procs = job_pids(h, t)
+    root = int(h["job_pid"])
+    done = [[p, procs[p][0], procs[p][1]] for p in sorted(procs, key=lambda p: (p != root, p)) if _suspend(p, True)]
+    if not done:
+        return None
+    return {"hold": h["id"], "owner": h.get("owner"), "job": h.get("job"), "ticket": h.get("ticket"), "kind": kind,
+            "why": why, "for": for_key, "ask": bool(ask), "time": iso(), "host": socket.gethostname(),
+            "procs": done, "gpu": bool(h.get("gpu")), "level": level}
+
+
+def resume_item(x, t=None):
+    t = t or proc_table()
+    for p, start, sig in reversed(x["procs"]):
+        if p in t and _same_process(p, start, sig, t):    # a reused pid is never touched
+            _suspend(p, False)
+
+
+def wait_key(q):
+    return q.get("ticket") or "%s\n%s" % (q.get("owner"), q.get("job"))
+
+
+def notify(text):
+    """A desktop notification where it is cheap (macOS, Linux with notify-send). Windows: none (status says it)."""
+    if os.environ.get("STUDIO_LOCK_FAKE_LIVE"):
+        return
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["osascript", "-e", 'display notification "%s" with title "Studio Lock"' %
+                            text.replace('"', "'").replace("\\", "")], capture_output=True, timeout=5)
+        elif not IS_WIN and shutil.which("notify-send"):
+            subprocess.run(["notify-send", "Studio Lock", text], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _relief(t, b, st, obs, tnow):
+    """Step 2: ask an idle local model server to unload its models, through its own command."""
+    busy_words = {w for h in b["holds"] for w in words(str(h.get("job") or "").split()) + list(h.get("resources") or [])}
+    cpu = st.setdefault("relief_cpu", {})
+    for name, rx, ls, stop in RELIEF:
+        pids = [p for p, r in t.items() if re.search(rx, (r[3] or "").lower())]
+        now_cpu = tree_cpu(t, pids) if pids else None
+        before, cpu[name] = cpu.get(name), [now_cpu, tnow] if now_cpu is not None else None
+        if not pids or now_cpu is None or not before or before[0] is None or name in busy_words or \
+                name.split("-")[0] in busy_words or shutil.which(stop[0]) is None:
+            continue
+        if now_cpu - before[0] > IDLE_CORES * max(1.0, tnow - before[1]):
+            continue                                    # it is working: leave it alone
+        try:
+            models = [None]
+            if ls:
+                out = subprocess.run(ls, capture_output=True, text=True, timeout=20).stdout.splitlines()[1:]
+                models = [x.split()[0] for x in out if x.split()]
+            for m in models:
+                cmd = [x.replace("{model}", m) if m else x for x in stop]
+                text = "unload %s's idle model%s (%s) to free memory" % (name, " " + m if m else "s", " ".join(cmd))
+                if not obs:
+                    subprocess.run(cmd, capture_output=True, timeout=60)
+                audit("relief", text, done=not obs)
+                log_event("guard_relief", tool=name, model=m, done=not obs)
+        except (OSError, subprocess.TimeoutExpired, IndexError) as e:
+            log_event("guard_relief", tool=name, why="%s: %s" % (type(e).__name__, e))
+
+
+def guard_tick(force=False, startup=False, cfg=None):
+    """One look by the memory guard (at most every 2 seconds, by whichever Studio Lock process gets there first).
+    Returns its state, or None when another process is looking right now or something went wrong."""
+    try:
+        with BoardLock(path("guard.lock"), wait=1):
+            st, marks = _guard_tick(force, startup, cfg)
+    except BoardError:
+        return None
+    except Exception as e:                              # the guard never breaks a booking or a job
+        log_event("guard_skipped", why="%s: %s" % (type(e).__name__, e))
+        return None
+    mark_paused(marks)
+    return st
+
+
+def _guard_tick(force, startup, cfg):
+    tnow, host = time.time(), socket.gethostname()
+    st = _read_json(path("guard.json"), {}) or {}
+    if not force and tnow - float(st.get("t") or 0) < GUARD_TICK_SECONDS:
+        return st, []
+    pr = load_priorities()
+    mode, obs = setting("guard", pr), observing(cfg, pr)
+    dt = min(10.0, max(0.0, tnow - float(st["t"]))) if st.get("t") else 0.0
+    level, why = pressure_level(guard_memory(), st, tnow)
+    was = st.get("level") or "normal"
+    st.update(t=tnow, time=iso(), level=level, why=why, mode=mode, observe=obs)
+    st["bucket"] = max(0.0, float(st.get("bucket") or 0) + (dt if level == "critical" else -dt))
+    st["normal_since"] = (st.get("normal_since") or tnow) if level == "normal" else None
+    st["short_since"] = (st.get("short_since") or tnow) if level != "normal" else None
+    try:
+        b = load_board()
+    except BoardError:
+        b = {"holds": [], "queue": [], "down": {}}
+    holds = [h for h in b["holds"] if h.get("host") in (None, host) and v4_owner(h.get("owner"))
+             and h.get("job_pid") and h.get("via") in ("run", "ticket") and not h.get("stand_in")]
+    d = _read_json(path("paused.json"), {}) or {}
+    items = [x for x in d.get("items") or [] if isinstance(x, dict) and x.get("procs")]
+    t = proc_table() if holds or items or level != "normal" else {}
+    trees = {}
+    for h in holds:                                     # each job tree's size over the last minute
+        procs = job_pids(h, t)
+        gb = sum(((_win_rss(p) or 0.0) if IS_WIN else (t[p][2] or 0.0)) for p in procs)
+        trees[h["id"]] = [x for x in (st.get("trees") or {}).get(h["id"], []) if tnow - x[0] <= 70] + [
+            [tnow, len(procs), round(gb, 3)]]
+    st["trees"] = trees
+
+    def growth(hid):                                    # (GB a minute, processes added in the last minute)
+        x = trees.get(hid) or []
+        span = x[-1][0] - x[0][0] if len(x) > 1 else 0.0
+        return ((x[-1][2] - x[0][2]) * 60 / span if span >= 4 else 0.0), (x[-1][1] - min(y[1] for y in x) if x else 0)
+    top = max(holds, key=lambda h: growth(h["id"])[0], default=None)
+    st["growing"] = {"owner": top.get("owner"), "job": top.get("job"), "booking": top["id"],
+                     "gb_per_min": round(growth(top["id"])[0], 2), "gb": trees[top["id"]][-1][2]} \
+        if top and growth(top["id"])[0] > 0.05 else None
+    if level != was:
+        log_event("memory", level=level, why=why)
+        if level != "normal":
+            audit("hold", "memory is %s (%s): new jobs wait, running ones go on" % (level, why),
+                  done=not obs and mode != "off")
+    if level == "critical" and was != "critical":
+        g = st["growing"]
+        notify("Memory is critically short (%s). New jobs wait.%s" % (why, " Growing fastest: %s's %s (+%.1f GB a "
+               "minute)." % (g["owner"], g["job"], g["gb_per_min"]) if g else ""))
+    marks, keep, paused = [], [], {x["hold"] for x in items}
+    live = {wait_key(h) for h in b["holds"]} | {wait_key(q) for q in b["queue"] if active(q)}
+    for x in sorted(items, key=lambda x: (-LEVELS.index(x.get("level") or "normal"), x.get("time") or "")):
+        if x.get("host") not in (None, host):
+            keep.append(x)
+            continue
+        if not any(p in t and _same_process(p, s, g, t) for p, s, g in x["procs"]):
+            marks.append((x, None))                     # it ended while paused
+            continue
+        if x["kind"] == "priority":
+            need = x.get("for") in live
+        elif mode == "off":
+            need = False
+        elif x.get("ask") or level != "normal":
+            need = True
+        elif startup:
+            need = False
+        else:
+            need = (tnow - st["normal_since"] < GUARD_RESUME_SECONDS
+                    or tnow - float(st.get("resumed") or 0) < GUARD_RESUME_GAP_SECONDS)
+        if need:
+            keep.append(x)
+            continue
+        resume_item(x, t)
+        if x["kind"] == "memory":
+            st["resumed"] = tnow
+        marks.append((x, None))
+        text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "memory is back to normal" if x["kind"] == "memory"
+                                          else "the urgent job it made room for is done")
+        audit("resume", text, owner=x["owner"], job=x["job"], ticket=x.get("ticket"))
+        log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"])
+    fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
+    if mode != "off" and holds and (st["bucket"] >= GUARD_BUCKET_SECONDS or (fast and level != "normal")):
+        cands = [h for h in (fast or holds) if h["id"] not in paused and not h.get("guard_allow")]
+        if cands:
+            def rank(h):
+                r = growth(h["id"])[0]
+                return (bool(h.get("gpu")), r <= 0.05, LEVELS.index(level_of(h, pr)[0]), -r,
+                        -float(h.get("mem_gb") or 0))
+            v = min(cands, key=rank)
+            r, n = growth(v["id"])
+            reason = "the computer was critically short of memory (%s) and this job %s" % (
+                why or "its processes multiplied", "added %d processes in a minute" % n if v in fast else
+                "was growing fastest (+%.1f GB a minute)" % r if r > 0.05 else "had the lowest priority")
+            text = "pause %s's %r: %s" % (v.get("owner"), v.get("job"), reason)
+            if obs:
+                audit("pause", text, done=False, owner=v.get("owner"), job=v.get("job"))
+            else:
+                x = pause_job(v, t, "memory", reason, ask=mode == "ask", level=level_of(v, pr)[0])
+                if x:
+                    keep.append(x)
+                    marks.append((x, ("memory", reason)))
+                    audit("pause", text, owner=v.get("owner"), job=v.get("job"), ticket=v.get("ticket"))
+                    log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason)
+                    notify("Paused %s's job %s (not stopped): memory was critically short. %s" % (
+                        v.get("owner"), v.get("job"), "It resumes by itself." if mode != "ask" else
+                        "Run `studio_lock guard resume %s` or `guard stop %s`." % (v["id"], v["id"])))
+        st["bucket"] = 0.0
+    if level != "normal" and mode != "off" and tnow - float(st.get("short_since") or tnow) >= 4 and \
+            tnow - float(st.get("relief") or 0) >= RELIEF_MINUTES * 60:
+        st["relief"] = tnow
+        _relief(t, b, st, obs, tnow)
+    elif level != "normal" and mode != "off" and t:
+        _relief_sample(t, st, tnow)
+    if keep != items or d.get("items") != keep:
+        write_json(path("paused.json"), {"items": keep})
+    write_json(path("guard.json"), st)
+    return st, marks
+
+
+def _relief_sample(t, st, tnow):
+    cpu = st.setdefault("relief_cpu", {})
+    for name, rx, _, _ in RELIEF:
+        pids = [p for p, r in t.items() if re.search(rx, (r[3] or "").lower())]
+        c = tree_cpu(t, pids) if pids else None
+        cpu[name] = [c, tnow] if c is not None else None
+
+
+def mark_paused(marks):
+    """Show pauses and resumes on the bookings (so status and other agents see them) and in tickets."""
+    if not marks:
+        return
+    by = {x["hold"]: v for x, v in marks}
+    try:
+        with BoardLock(wait=10):
+            b = load_board()
+            for h in b["holds"]:
+                if h.get("id") in by:
+                    for k in ("paused", "paused_why"):
+                        h.pop(k, None)
+                    if by[h["id"]]:
+                        h.update(paused=by[h["id"]][0], paused_why=by[h["id"]][1])
+            save_board(b)
+    except BoardError:
+        pass
+    for x, v in marks:
+        t = read_ticket(x["ticket"]) if x.get("ticket") else None
+        if t and t.get("state") == "running":
+            t["paused"] = v[1] if v else None
+            save_ticket(t)
+
+
+def paused_item(hold_id):
+    return next((x for x in (_read_json(path("paused.json"), {}) or {}).get("items") or []
+                 if x.get("hold") == hold_id), None)
+
+
+def guard_hold(cfg=None):
+    """Why the memory guard holds new starts right now, or None."""
+    st = _read_json(path("guard.json"), {}) or {}
+    if st.get("level") not in ("tight", "critical") or time.time() - float(st.get("t") or 0) > 30:
+        return None
+    pr = load_priorities()
+    if setting("guard", pr) == "off" or observing(cfg, pr):
+        return None
+    g = st.get("growing")
+    return "the memory guard holds new starts: memory is %s (%s); running jobs go on%s" % (
+        st["level"], st.get("why"), "; growing fastest: %s's %r (+%.1f GB a minute)" % (
+            g["owner"], g["job"], g["gb_per_min"]) if g else "")
+
+
+def guard_status():
+    st = _read_json(path("guard.json"), {}) or {}
+    fresh = time.time() - float(st.get("t") or 0) <= 30
+    return {"mode": setting("guard"), "level": st.get("level") if fresh else None,
+            "why": st.get("why") if fresh else None, "growing": st.get("growing") if fresh else None,
+            "paused": [{x: i.get(x) for x in ("hold", "owner", "job", "ticket", "kind", "why", "ask", "time")}
+                       for i in (_read_json(path("paused.json"), {}) or {}).get("items") or []]}
+
+
+def guard_command(a):
+    if a.action == "show":
+        g = guard_status()
+        print("studio_lock: memory guard %s; memory %s%s." % (g["mode"], g["level"] or "not looked at lately",
+                                                              " (%s)" % g["why"] if g["why"] else ""))
+        for x in g["paused"]:
+            print("  paused  %s %r since %s: %s%s" % (x["owner"], x["job"], (x["time"] or "")[11:16], x["why"],
+                                                      " (waiting for you: guard resume|stop|allow %s)" % x["hold"]
+                                                      if x["ask"] else ""))
+        return 0
+    if a.action in ("auto", "ask", "off"):
+        return setting_command("guard", a.action)
+    x = next((x for x in guard_status()["paused"] if a.id in (x["hold"], x.get("ticket"))), None) if a.id else None
+    if not x:
+        print("studio_lock: no paused job %s (`studio_lock guard show` lists them)." % (a.id or ""))
+        return 2
+    what = {"resume": "resume", "stop": "STOP (end for good)", "allow": "resume, and never pause again,"}[a.action]
+    ok, why = person_confirms("%s %s's %r" % (what, x["owner"], x["job"]))
+    if not ok:
+        print("studio_lock: not changed: %s." % why)
+        return 1
+    with BoardLock(path("guard.lock"), wait=30):
+        d = _read_json(path("paused.json"), {}) or {}
+        item = next((i for i in d.get("items") or [] if i.get("hold") == x["hold"]), None)
+        if item:
+            t = proc_table()
+            resume_item(item, t)
+            if a.action == "stop":                      # the person's own decision, at their terminal
+                _stop_tree({p: (s, g) for p, s, g in item["procs"]})
+            d["items"] = [i for i in d["items"] if i is not item]
+            write_json(path("paused.json"), d)
+    mark_paused([(x, None)])
+    if a.action == "allow":
+        with BoardLock():
+            b = load_board()
+            for h in b["holds"]:
+                if h.get("id") == x["hold"]:
+                    h["guard_allow"] = True
+            save_board(b)
+    audit("guard", "%s %s's %r" % (a.action, x["owner"], x["job"]), by="the person", ticket=x.get("ticket"))
+    print("studio_lock: done: %s %s's %r." % ({"resume": "resumed", "stop": "stopped", "allow": "resumed (never "
+                                                                                              "paused again)"}[
+        a.action], x["owner"], x["job"]))
+    return 0
+
+
 AGENT_HELP = """Studio Lock shares this computer between several AI agents and the person using it. Run every heavy
 command (builds, test suites, renders, local AI models, installs to a phone) through it, so jobs take turns and the
-computer stays usable. It never stops or pauses a job, and every line it prints says what to do next.
+computer stays usable. It never stops a job. If memory runs critically short it may pause (suspend) the fastest-
+growing job it started and resumes it by itself; your output and `ticket status` say so. Nothing to do then.
+Every line it prints says what to do next.
 
   python studio_lock.py run -- <command>
       Runs now if there is room (same output, same exit code as the command). Exit 75 means busy: do other work,
@@ -5793,8 +6308,8 @@ def main(argv=None):
                        "is away or the computer is idle, never several at once")
         p.add_argument("--ready-by", help="when the result is needed (HH:MM, or a date and time); it moves up as "
                        "the time nears")
-        p.add_argument("--pausable", action="store_true", help="may be paused (never stopped) for urgent work in "
-                       "a later version; overnight jobs are pausable already")
+        p.add_argument("--pausable", action="store_true", help="may be paused (never stopped) while the person's "
+                       "High or Urgent work needs the room; it resumes by itself (overnight jobs are pausable)")
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
     c.add_argument("--pid", type=int, required=True, help="the job's process id")
@@ -5846,6 +6361,14 @@ def main(argv=None):
                    "release, status)")
     rn = sub.add_parser("_runner")
     rn.add_argument("id")
+    gd = sub.add_parser("guard", help="the memory guard: show, auto, ask, off; resume, stop or allow a paused job",
+                        description="show: memory now and any paused job. auto (default): it holds new starts when "
+                        "memory is short, unloads idle local models, and pauses (never stops) the fastest-growing job "
+                        "it started when memory stays critically short, resuming it by itself. ask: it pauses and "
+                        "waits for you. off: none of that. resume|stop|allow ID: for a paused job (stop ends it for "
+                        "good; allow resumes it and never pauses it again). Changes are confirmed at your terminal.")
+    gd.add_argument("action", choices=["show", "auto", "ask", "off", "resume", "stop", "allow"])
+    gd.add_argument("id", nargs="?")
     sv = sub.add_parser("service", help="the background service (install and uninstall are the person's)",
                         description="install: start it at each login (Windows Scheduled Task, macOS LaunchAgent, Linux "
                         "systemd user service; confirmed at your own terminal). uninstall: remove it. status: is it "
@@ -5921,6 +6444,8 @@ def main(argv=None):
         return mcp_main()
     if a.cmd == "service":
         return service_command(a)
+    if a.cmd == "guard":
+        return guard_command(a)
     if a.cmd == "priority":
         w = list(a.words)
         a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)
