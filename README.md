@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.svg" width="96" alt="Studio Lock logo: a padlock whose body shows three colored bars, one per agent's share"></p>
+<p align="center"><img src="assets/logo.svg" width="96" alt="Studio Lock logo: three colored lanes, one per agent's share, moving toward a gate"></p>
 
 <h1 align="center">Studio Lock</h1>
 <p align="center"><sub>by B7</sub></p>

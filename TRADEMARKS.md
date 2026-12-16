@@ -1,6 +1,6 @@
 # Studio Lock trademarks
 
-"Studio Lock" and the Studio Lock logo (the padlock with three colored bars) are trademarks of B7 Collective LLC. The code is free and open source under the Apache License 2.0, but the license does not grant rights to the name or logo (see section 6 of the license). This page explains what's fine and what isn't.
+"Studio Lock," "Studio Lock by B7," the Studio Lock logo (three colored lanes moving toward a gate, on a dark rounded square; earlier versions used a padlock with three colored bars), "B7" and the B7 logo are trademarks of B7 Collective LLC. The code is free and open source under the Apache License 2.0, but the license does not grant rights to these names or logos (see section 6 of the license). This page explains what's fine and what isn't.
 
 ## Always fine
 

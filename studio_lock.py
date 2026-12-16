@@ -10300,8 +10300,8 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Studio Lock</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M21 28V19a11 11 0 0 1 22 0v9' fill='none' stroke='%2313232B' stroke-width='6' stroke-linecap='round'/%3E%3Crect x='9' y='26' width='46' height='33' rx='10' fill='%2313232B'/%3E%3Crect x='16' y='33' width='31' height='5' rx='2.5' fill='%23F2B230'/%3E%3Crect x='16' y='41' width='19' height='5' rx='2.5' fill='%232BB3A9'/%3E%3Crect x='16' y='49' width='25' height='5' rx='2.5' fill='%23F07B5A'/%3E%3C/svg%3E">
+<title>Studio Lock by B7</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%2313232B'/%3E%3Crect x='10' y='17' width='29' height='7' rx='3.5' fill='%23F2B230'/%3E%3Crect x='10' y='28.5' width='19' height='7' rx='3.5' fill='%232BB3A9'/%3E%3Crect x='10' y='40' width='25' height='7' rx='3.5' fill='%23F07B5A'/%3E%3Crect x='45' y='13' width='7' height='38' rx='3.5' fill='%23F4F2EF'/%3E%3C/svg%3E">
 <style>
 :root {
   --paper: #EEF2EF; --surface: #FFFFFF; --ink: #13232B; --soft: #5A6B70; --line: #D6DFDB; --rail: #E2E9E5;
@@ -10325,7 +10325,8 @@ button { font: inherit; }
 header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 24px; margin-bottom: 28px; }
 .brand { display: flex; align-items: center; gap: 14px; margin-right: auto; }
 .brand svg { width: 46px; height: 46px; }
-.brand svg .ink { stroke: var(--ink); fill: none; } .brand svg .body { fill: var(--ink); }
+.brand svg .tile { fill: #13232B; }
+@media (prefers-color-scheme: dark) { .brand svg .tile { fill: #22363F; } }
 .brand h1 { font-size: 26px; font-weight: 750; letter-spacing: -.02em; line-height: 1.1; }
 .brand p { color: var(--soft); font-size: 14px; }
 .pulse { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--soft); }
@@ -10413,7 +10414,7 @@ footer a { color: inherit; }
 <body>
 <header>
   <div class="brand">
-    <svg viewBox="0 0 64 64" aria-hidden="true"><path class="ink" d="M21 28V19a11 11 0 0 1 22 0v9" stroke-width="6" stroke-linecap="round"/><rect class="body" x="9" y="26" width="46" height="33" rx="10"/><rect x="16" y="33" width="31" height="5" rx="2.5" fill="#F2B230"/><rect x="16" y="41" width="19" height="5" rx="2.5" fill="#2BB3A9"/><rect x="16" y="49" width="25" height="5" rx="2.5" fill="#F07B5A"/></svg>
+    <svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile" width="64" height="64" rx="15"/><rect x="10" y="17" width="29" height="7" rx="3.5" fill="#F2B230"/><rect x="10" y="28.5" width="19" height="7" rx="3.5" fill="#2BB3A9"/><rect x="10" y="40" width="25" height="7" rx="3.5" fill="#F07B5A"/><rect x="45" y="13" width="7" height="38" rx="3.5" fill="#F4F2EF"/></svg>
     <div><h1>Studio Lock</h1><p id="host">Connecting to this computer...</p></div>
   </div>
   <span class="pulse" id="pulse"><i></i><span id="updated">Live</span></span>
