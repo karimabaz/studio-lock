@@ -232,6 +232,22 @@ class Tickets(Base):
         self.assertIn("never stops a running job", out)
 
 
+    def test_a_ticket_never_stores_the_command(self):
+        code, out = self.cli("start", "--owner", "a", "--", *self.py("import sys; print('got', sys.argv[1])"),
+                             "--api-key=supersecretvalue1")
+        tid = self.ticket_id(out)
+        for _ in range(3):
+            code, out = self.cli("ticket", "status", tid, "--wait", "40")
+            if code != 75:
+                break
+        self.assertEqual(code, 0, out)
+        self.assertIn("got --api-key=supersecretvalue1", out)            # the job got the real command
+        with open(os.path.join(self.home, "tickets", tid + ".json"), encoding="utf-8") as f:
+            raw = f.read()
+        self.assertNotIn("supersecretvalue1", raw)
+        self.assertIn("--api-key=***", self.ticket(tid)["command"])
+
+
 class TurnOrder(Base):
     def test_the_queue_decides_not_whoever_asks_first(self):
         self.in_home()

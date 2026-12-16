@@ -4676,11 +4676,18 @@ def prune_tickets():
         pass
 
 
+def command_hash(command, cwd=None):
+    """A ticket keeps this (to spot the same command queued twice) and a redacted text to show, never the command
+    itself: a command line may hold a token. The runner gets the real one on its own command line."""
+    import hashlib
+    return hashlib.sha256(json.dumps([cwd or os.getcwd(), [str(x) for x in command]]).encode("utf-8")).hexdigest()
+
+
 def live_ticket(owner, command):
     """This owner's ticket for this command in this folder that is still waiting or running, or None."""
     for t in all_tickets():
-        if (ticket_check(t) or {}).get("state") in TICKET_LIVE and (t.get("owner"), t.get("cwd"), t.get(
-                "command")) == (owner, os.getcwd(), list(command)):
+        if (ticket_check(t) or {}).get("state") in TICKET_LIVE and t.get("owner") == owner and t.get(
+                "command_hash") == command_hash(command):
             say("this command is already %s as ticket %s, so no second copy was queued. Next: `studio_lock ticket "
                 "status %s --wait 40`." % (t["state"], t["id"], t["id"]), state="ticket", ticket=t["id"],
                 ticket_state=t["state"], duplicate=True)
@@ -4698,7 +4705,8 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
     names = sorted(set(check_name(n) for n in (a.resources or []) if n != "gpu"))
     t = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": a.owner, "job": a.job, "type": a.task_type,
          "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
-         "command": list(command), "cwd": cwd, "level": getattr(a, "priority", None),
+         "command": redact(" ".join(str(x) for x in command))[:300], "command_hash": command_hash(command, cwd),
+         "cwd": cwd, "level": getattr(a, "priority", None),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "created": iso(), "host": socket.gethostname(), "v": __version__}
@@ -4715,7 +4723,7 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
     prune_tickets()
     log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"])
     try:
-        spawn_runner(t)
+        spawn_runner(t, command)
     except OSError as e:
         t.update(state="lost", ended=iso(), why="its runner could not start (%s)" % e)
         save_ticket(t)
@@ -4730,10 +4738,11 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
     return t
 
 
-def spawn_runner(t):
-    """Start the ticket's runner, detached from the caller (see the section's notes)."""
+def spawn_runner(t, command):
+    """Start the ticket's runner, detached from the caller (see the section's notes). The command goes on its
+    command line (which survives a restart onto a changed file), never into a file."""
     log = os.open(ticket_file(t["id"], "log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    args = [sys.executable, SCRIPT_FILE, "_runner", t["id"]]
+    args = [sys.executable, SCRIPT_FILE, "_runner", t["id"], "--"] + [str(x) for x in command]
     env = job_env()                                     # the job's environment reaches the runner in memory only
     try:
         if IS_WIN:
@@ -4755,7 +4764,7 @@ def spawn_runner(t):
         os.close(log)
 
 
-def runner_main(tid):
+def runner_main(tid, command):
     """The `_runner` process: become independent of the caller, then run the ticket."""
     if os.environ.pop("STUDIO_LOCK_RUNNER_FORK", None) and not IS_WIN and os.fork() > 0:
         os._exit(0)                                     # the runner is now nobody's child but the system's
@@ -4763,13 +4772,17 @@ def runner_main(tid):
         sys.stdout.reconfigure(line_buffering=True)
     except (AttributeError, ValueError, OSError):
         pass
-    return run_ticket(tid)
+    return run_ticket(tid, command)
 
 
-def run_ticket(tid):
+def run_ticket(tid, command):
     t = read_ticket(tid)
     if not t or t.get("state") not in TICKET_LIVE:
         return 0
+    if not command:
+        t.update(state="lost", ended=iso(), why="its runner was started without the command")
+        save_ticket(t)
+        return 1
     me = os.getpid()
     if t.get("runner_pid") not in (None, me, os.getppid()) and not proc_gone(t["runner_pid"], t.get("runner_start")):
         return 0                                        # another runner has it
@@ -4783,7 +4796,7 @@ def run_ticket(tid):
              "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
              "pausable": t.get("pausable") or None}
     v4 = v4_owner(a.owner)
-    c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), t["command"])
+    c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), command)
     plan, last = wsl_plan(), None
     while True:
         if os.path.exists(ticket_file(tid, "cancel")):
@@ -4793,7 +4806,7 @@ def run_ticket(tid):
         except OSError:
             waiting = False
         if plan:
-            code = _ticket_wsl(t, plan)
+            code = _ticket_wsl(t, plan, command)
             if code is None:
                 plan = None                             # the Windows side can't start: book here, as `run` does
             elif code != BUSY:
@@ -4840,7 +4853,7 @@ def run_ticket(tid):
     info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job}, None, None, "stopped", time.time()
     out = open(ticket_file(tid, "log"), "ab")
     try:
-        code, measured = run_watched(t["command"], v4=v4, info=info, out=out, on_start=started)
+        code, measured = run_watched(command, v4=v4, info=info, out=out, on_start=started)
         outcome = "ok" if code == 0 else "failed"
     except OSError as e:
         say("the command could not start (%s)." % e, state="not_started")
@@ -4871,7 +4884,7 @@ def _ticket_canceled(t):
     return 0
 
 
-def _ticket_wsl(t, plan):
+def _ticket_wsl(t, plan, command):
     """In WSL: one try through the Windows side (one board); the job runs here if its turn has come."""
     argv = ["run", "--owner", t["owner"], "--job", t["job"], "--minutes", "%g" % float(t["minutes"]),
             "--type", t["type"]] + list(t["resources"])
@@ -4881,7 +4894,7 @@ def _ticket_wsl(t, plan):
             argv += [flag, str(v)]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
         ["--pausable"] if t.get("pausable") else [])
-    return wsl_forward(argv + ["--"] + list(t["command"]), plan)
+    return wsl_forward(argv + ["--"] + list(command), plan)
 
 
 def ticket_view(t, with_tail=True):
@@ -5202,8 +5215,12 @@ def mcp_call(name, args):
                 lvl = args.get("priority")
                 if lvl not in (None,) + AGENT_LEVELS:
                     raise ValueError("an agent may set only low or normal; High and Urgent are the person's")
+                mins = args.get("minutes")
+                if mins is not None and not (isinstance(mins, (int, float)) and not isinstance(mins, bool)
+                                             and 0 < mins <= MAX_HOLD_MINUTES):
+                    raise ValueError("minutes is a number from 1 to %d" % MAX_HOLD_MINUTES)
                 a = argparse.Namespace(owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
-                                       job=args.get("job"), minutes=args.get("minutes"), task_type=args.get("type"),
+                                       job=args.get("job"), minutes=mins, task_type=args.get("type"),
                                        resources=args.get("resources") or [], cpu=None, mem=None, gpu=False,
                                        priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
                                        ready_by=parse_ready_by(args.get("ready_by")))
@@ -5444,7 +5461,7 @@ def main(argv=None):
         except ValueError as e:
             ap.error(str(e))
     if a.cmd == "_runner":
-        return runner_main(a.id)
+        return runner_main(a.id, command)
     if a.cmd == "agent-help":
         print(AGENT_HELP)
         return 0
