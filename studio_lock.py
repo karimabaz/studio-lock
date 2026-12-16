@@ -1605,7 +1605,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 "started": iso(), "expected_minutes": minutes, "pid": pid, "pid_start": pid_start(pid),
                 "host": socket.gethostname(), "mem_gb": c["mem_gb"], "gpu": c["gpu"],
                 "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
-        hold.update(cores)
+        hold.update(cores, queued=queued_at(entry))     # its [name] stays the same once it runs
         hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in",
                                                              "pausable")})
         if cmd_key:
@@ -4291,9 +4291,10 @@ def _ask_console(prompt, seconds):
 
 
 def handle(q):
-    """A short name for a waiting job that the person can type: its ticket id, else q plus 6 letters."""
+    """A short name for a waiting job that the person can type: its ticket id, else q plus 6 letters. It includes
+    when the job joined the line, so an agent that copies another's owner and job name never gets its name."""
     import hashlib
-    return q.get("ticket") or "q" + hashlib.sha1(("%s\n%s" % (q.get("owner"), q.get("job"))).encode(
+    return q.get("ticket") or "q" + hashlib.sha1(("%s\n%s\n%s" % (q.get("owner"), q.get("job"), queued_at(q))).encode(
         "utf-8", "replace")).hexdigest()[:6]
 
 
@@ -4315,7 +4316,7 @@ def level_of(q, pr):
     the owner; for the type of job; for the hour of the day."""
     d = (pr or {}).get("data") or {}
     jobs = d.get("jobs") or {}
-    for key in (q.get("ticket"), handle(q), q.get("job")):
+    for key in (q.get("ticket"), handle(q)):           # never the job's name: an agent chooses that
         if key and jobs.get(key) in LEVELS:
             return jobs[key], "this job, set by you"
     if q.get("level") == "low":
@@ -5367,6 +5368,7 @@ def main(argv=None):
                         formatter_class=raw, description=(
                             "show                         the settings, and what your nudges taught\n"
                             "set job|owner|type KEY LEVEL a level for a job (its [name] or ticket), an owner or a type\n"
+                            "                             (an owner or type level applies to any job that names it)\n"
                             "set hours 22-6 LEVEL         a level for jobs waiting in those hours\n"
                             "set ready-by LEVEL           a level for jobs within an hour of their ready-by time\n"
                             "clear KIND [KEY]             remove one\n"

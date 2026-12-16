@@ -323,6 +323,11 @@ class Priorities(Base):
         self.assertEqual(sl.level_of({"owner": "a", "ticket": "t12345678"}, pr)[0], "urgent")
         self.assertEqual(sl.level_of({"owner": "a", "level": "low"}, pr), ("low", "set by its agent"))
         self.assertEqual(sl.level_of({"owner": "z", "level": "urgent"}, {"data": {}})[0], "normal")  # forged
+        q = {"owner": "a", "job": "render", "since": ago(3)}
+        pr = {"data": {"jobs": {"render": "urgent", sl.handle(q): "high"}}}
+        self.assertEqual(sl.level_of(q, pr)[0], "high")                 # by its shown name
+        copy = {"owner": "a", "job": "render", "since": ago(1)}         # an agent copying owner and job name
+        self.assertEqual(sl.level_of(copy, pr)[0], "normal")            # gets neither
 
     def test_agents_cannot_raise_a_priority(self):
         code, out = self.cli("run", "--priority", "high", "--", *self.py("pass"))
