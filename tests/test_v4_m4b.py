@@ -497,5 +497,54 @@ class ReviewNits(Jobs):
             self.assertTrue(sl.daemon_name(text), text)
 
 
+class LeaksAndTiming(Base):
+    """Scope items 4 and 10 (light): the leak report and the clean-timing tag."""
+    def test_the_leak_report_lists_known_leftovers_and_stops_nothing(self):
+        self.in_home()
+        sl._TOOLS.clear()
+        t = {50: [1, 50, 0.01, "bash", 0], 100: [50, 100, 0.2, "node /x/@anthropic-ai/claude-code/cli.js", 0],
+             101: [100, 100, 0.3, "node", 0], 102: [101, 100, 0.1, "esbuild", 0],
+             200: [1, 200, 2.0, "ollama", 0], 300: [100, 300, 0.5, "chrome", 0], 301: [300, 300, 0.4, "chrome", 0],
+             400: [1, 400, 0.2, "codex", 0], 500: [1, 500, 0.3, "/Applications/Claude.app/Contents/MacOS/Claude", 0]}
+        net = {101: {"listen": [5173], "conn": 0}, 200: {"listen": [11434], "conn": 0}}
+        with mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl, "tcp_info", lambda pids: {
+                p: v for p, v in net.items() if p in pids}), mock.patch.object(sl, "full_command", lambda p: ""):
+            got = {x["class"]: x for x in sl.leaks(t)}
+        self.assertEqual(sorted(got), ["browser", "dev server", "idle model server", "session"])
+        self.assertEqual((got["dev server"]["pid"], got["dev server"]["memory_gb"]), (101, 0.4))
+        self.assertIn("5173", got["dev server"]["what"])
+        self.assertIn("ollama stop MODEL", got["idle model server"]["note"])
+        self.assertEqual((got["browser"]["pid"], got["browser"]["memory_gb"]), (300, 0.9))
+        self.assertEqual(got["session"]["pid"], 400)                   # the desktop app is not a lost session
+        net[200]["conn"] = 1
+        with mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl, "tcp_info", lambda pids: {
+                p: v for p, v in net.items() if p in pids}), mock.patch.object(sl, "full_command", lambda p: ""):
+            self.assertNotIn("idle model server", {x["class"] for x in sl.leaks(t)})   # it serves a request now
+
+    def test_each_run_is_tagged_clean_or_disturbed(self):
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_CORES": "16"}):
+            self.assertEqual(sl.mark_timing({"neighbor_cores": 1.0}, {})["timing"], "clean")
+            r = sl.mark_timing({"neighbor_cores": 6.0}, {})
+            self.assertEqual(r["timing"], "disturbed")
+            self.assertIn("38%", r["timing_why"])
+            self.assertEqual(sl.mark_timing({"disturbed": "paused"}, {})["timing"], "disturbed")
+            self.assertEqual(sl.mark_timing({}, {}, [{"gpu": True}])["timing_why"], "another graphics job ran beside it")
+        code, out = self.cli("run", "--owner", "a", "--json", "--", *self.py("print('hi')"))
+        rows = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
+        fin = [r for r in rows if r.get("state") == "finished"][0]
+        self.assertIn(fin["timing"], ("clean", "disturbed"))
+        with open(os.path.join(self.home, "history.jsonl")) as f:
+            rel = [json.loads(x) for x in f if '"released"' in x][-1]
+        self.assertEqual(rel["timing"], fin["timing"])
+
+    def test_learned_run_times_prefer_clean_runs(self):
+        self.in_home()
+        for mins, timing in ((1, "clean"), (1.2, "clean"), (1.1, "clean"), (9, "disturbed"), (9, "disturbed")):
+            sl.log_event("released", owner="a", type="test", job="t", job_key="t", held_minutes=mins,
+                         peak_mem_gb=1.0, avg_cores=1, timing=timing)
+        got = sl.learned_v4("a", "test", "t", None)
+        self.assertEqual(got["minutes"], 1.1)
+
+
 if __name__ == "__main__":
     unittest.main()

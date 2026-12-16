@@ -1268,12 +1268,16 @@ def learn_keys(owner, task_type, job, cmd_key):
 
 
 def _learn_add(st, r):
-    """One finished run as a sample [peak memory GB, cores, minutes, crowded, graphics peak] under each of its keys.
+    """One finished run as a sample [peak memory GB, cores, minutes, crowded, graphics peak, graphics memory GB, disk
+    growth GB (None when another job shared the disk meanwhile), clean timing] under each of its keys (samples
+    from before Studio Lock 4 M4b have only the first five).
     The memory is the whole tree's peak plus the shared daemons' growth when Studio Lock 4 measured them."""
     full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
     mem = max([x for x in (_num(r.get("peak_mem_gb")), full or None) if x is not None] or [None])
     sample = [mem, _num(r.get("peak_cores")) or _num(r.get("avg_cores")), _num(r.get("held_minutes")),
-              r.get("crowded") if isinstance(r.get("crowded"), bool) else None, _num(r.get("gpu_max")) or 0.0]
+              r.get("crowded") if isinstance(r.get("crowded"), bool) else None, _num(r.get("gpu_max")) or 0.0,
+              _num(r.get("gpu_mem_gb")), None if r.get("disk_shared") else _num(r.get("disk_gb")),
+              {"clean": True, "disturbed": False}.get(r.get("timing"))]
     for k in learn_keys(r.get("owner"), r.get("type"), r.get("job"), r.get("cmd_key")):
         _remember(st.setdefault("learn", {}), k, sample, LEARN_KEEP)
 
@@ -1832,10 +1836,36 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         row.update(extra or {})
         mark_sleep(row, slept_seconds(h.get("clock")))
         mark_disturbed(row)
+        if "crowd" in h:
+            mark_timing(row, h, [x for x in b["holds"] if x.get("gpu")] if h.get("gpu") else [])
+            LAST_TIMING[h["id"]] = (row["timing"], row.get("timing_why"))
         log_event("released", **row)
         if not quiet:
             say("released %r. Nothing else to do." % h.get("job"), state="released", booking=h["id"])
     return 0
+
+
+TIMING_SHARE = 0.25            # neighbors using this share of the processor on average make a run's timing disturbed
+LAST_TIMING = {}
+
+
+def mark_timing(row, h, gpu_neighbors=()):
+    """Tag a run "clean" or "disturbed" for timing: disturbed when neighbors took a big share while it ran (a quarter
+    of the processor on average, another graphics job beside it, a memory emergency or a pause). Learning run times
+    prefers clean runs; an experiment loop can skip disturbed ones."""
+    cores = int(os.environ.get("STUDIO_LOCK_CORES") or os.cpu_count() or 1)
+    why = []
+    if row.get("disturbed"):
+        why.append("paused" if row["disturbed"] == "paused" else "memory ran short")
+    n = _num(row.get("neighbor_cores"))
+    if n is not None and n >= TIMING_SHARE * cores:
+        why.append("other programs used about %d%% of the processor" % round(100 * n / cores))
+    if gpu_neighbors:
+        why.append("another graphics job ran beside it")
+    row["timing"] = "disturbed" if why else "clean"
+    if why:
+        row["timing_why"] = "; ".join(why)
+    return row
 
 
 def mark_disturbed(row):
@@ -3020,6 +3050,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
     info = {} if info is None else info
     log = log or (getattr(out, "name", None) if isinstance(getattr(out, "name", None), str) else None)
     start, start_awake, _ = clocks()
+    cpu0, loads = _cpu_times(), []                      # for the clean-timing tag: how busy the neighbors were
     gpu, rates, last = [], [], [time.time(), 0.0]
     stop, done = threading.Event(), threading.Event()
     job = None
@@ -3082,6 +3113,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                         "your job is running again.", state="paused" if x else "resumed")
             if sampler:
                 sampler.sample(None if IS_WIN else p.pid)
+                if cpu0 is None and hasattr(os, "getloadavg"):
+                    loads.append(os.getloadavg()[0])    # macOS: no system processor counters to read cheaply
             if job and n % (15 // every) == 0:
                 try:
                     c = _win_job_read(job, close=False)[0]
@@ -3163,6 +3196,13 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         m["slept_seconds"] = round(slept)
     if cpu_s is not None:
         m.update(cpu_seconds=round(cpu_s, 1), avg_cores=round(cpu_s / wall, 2))
+        cpu1, busy = _cpu_times(), None
+        if cpu0 and cpu1 and cpu1[1] > cpu0[1]:
+            busy = (1 - (cpu1[0] - cpu0[0]) / (cpu1[1] - cpu0[1])) * (os.cpu_count() or 1)
+        elif loads:
+            busy = sum(loads) / len(loads)
+        if busy is not None and v4:
+            m["neighbor_cores"] = round(max(0.0, busy - cpu_s / wall), 2)
     if peak is not None:
         m["peak_mem_gb"] = round(peak, 2)
     if sampler:
@@ -3339,6 +3379,14 @@ def status_text(cfg):
         lines.append("  NOTE: " + s["priorities"]["ignored"])
     for o in s["offers"]:
         lines.append("  idea: " + o)
+    try:
+        s["leaks"] = leaks()
+    except Exception as e:                              # the report is extra; status never fails for it
+        log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
+        s["leaks"] = []
+    for x in s["leaks"]:
+        lines.append("  left running: %s %s (process %s%s): %s. Nothing is stopped by Studio Lock." % (
+            x["class"], x["what"], x["pid"], ", %.1f GB" % x["memory_gb"] if x["memory_gb"] else "", x["note"]))
     for d in s["resources"]:
         state = "down: %s" % d["down"] if d["down"] else "signed out by %s" % d["held_by"]["owner"] if d["held_by"] \
             else "free"
@@ -4045,7 +4093,10 @@ def learned_v4(owner, task_type, job, cmd_key, crowded=None):
             continue
         cores = [r[1] for r in rows if r[1] is not None][-10:]
         mins = [r[2] for r in rows if r[2] is not None]
-        near = [r[2] for r in rows if r[2] is not None and r[3] is crowded] if crowded is not None else []
+        clean = [r[2] for r in rows if r[2] is not None and len(r) > 7 and r[7] is not False]
+        mins = clean if len(clean) >= 3 else mins      # run times from runs nobody disturbed, when there are enough
+        near = [r[2] for r in rows if r[2] is not None and r[3] is crowded and (len(r) < 8 or r[7] is not False)] \
+            if crowded is not None else []
         mins = (near if len(near) >= 3 else mins)[-10:]
         return {"mem_gb": max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2),
                 "cpu": max(1, int(math.ceil(quantile(cores, 0.5)))) if cores else None,
@@ -4349,6 +4400,82 @@ LEFTOVER_RE = re.compile(r"jest-worker|vitest|tinypool|playwright|--headless|rem
                          r"gradleworkermain|tsserver|mcp-server|-mcp\b")
 
 
+BROWSERS = re.compile(r"(^|[\\/\s])(chrome|chromium|chromium-browser|google-chrome|msedge|microsoft-edge|"
+                      r"headless_shell|chrome-headless-shell|firefox)(\.exe)?(\s|$)")
+DEV_SERVERS = {"node", "bun", "deno", "python", "python3", "ruby", "php", "java", "dotnet", "uvicorn", "gunicorn",
+               "vite", "next-server", "hugo", "jekyll", "rails", "flask", "esbuild", "webpack", "wrangler", "workerd"}
+
+
+def leaks(t=None):
+    """Known leftover kinds Studio Lock can see, with their memory, for the person to pick from (nothing here is ever
+    stopped): dev servers listening that an agent started (or whose parent is gone), idle local model servers,
+    browser trees started by an agent or running headless, and agent sessions that outlived their terminal."""
+    t = t or proc_table()
+    if not t:
+        return []
+    kids = {}
+    for p, r in t.items():
+        kids.setdefault(r[0], []).append(p)
+    agents = {p for p, r in t.items() if agent_in(r[3])}
+    under, stack = set(), list(agents)
+    while stack:
+        for c in kids.get(stack.pop(), []):
+            if c not in under and c not in agents:
+                under.add(c)
+                stack.append(c)
+
+    def gone_parent(p):
+        return t[p][0] in (0, 1) or t[p][0] not in t
+
+    def mem(p):
+        tree = subtree(t, p)
+        got = [(_win_rss(x) if IS_WIN else t[x][2]) for x in tree]
+        return round(sum(g or 0.0 for g in got), 2)
+
+    def prog(p):
+        return program(t[p][3]).lower().replace(".exe", "")
+    out, seen = [], set()
+    cands = {p for p in under | {p for p in t if gone_parent(p)} if prog(p) in DEV_SERVERS or tool_of(t[p][3])}
+    net = tcp_info(cands) or {}
+    for p in sorted(cands):
+        tool = tool_of(t[p][3], (net.get(p) or {}).get("listen") or ())
+        model = tool and tool["category"] in ("llm", "image", "audio", "3d")
+        if p in seen or (daemon_name(t[p][3]) and not model) or not (net.get(p) or {}).get("listen"):
+            continue
+        if t[p][0] in cands and (net.get(t[p][0]) or {}).get("listen"):
+            continue                                    # its parent is listed already
+        ports = sorted(net[p]["listen"])[:4]
+        if model:
+            if net[p]["conn"]:
+                continue                                # serving a request now: not a leftover
+            cmd = tool.get("unload") or tool.get("stop")
+            out.append({"class": "idle model server", "pid": p, "what": "%s on port %s" % (tool["friendly"], ", ".join(
+                map(str, ports))), "memory_gb": mem(p), "note": "no request open now; its own command frees it: %s" % (
+                " ".join(cmd).replace("{model}", "MODEL")) if cmd else "no request open now; stop it from its own "
+                "window or menu if nothing needs it"})
+        elif p in under or gone_parent(p):
+            out.append({"class": "dev server", "pid": p, "what": "%s listening on port %s" % (prog(p), ", ".join(
+                map(str, ports))), "memory_gb": mem(p), "note": "started by an agent" if p in under else
+                "its parent is gone"})
+        seen |= subtree(t, p)
+    for p, r in sorted(t.items()):
+        if p in seen or not BROWSERS.search(r[3].lower()) or (r[0] in t and BROWSERS.search(t[r[0]][3].lower())):
+            continue                                    # only the root of each browser tree
+        text = full_command(p) or r[3]
+        if p in under or "--headless" in text or "--remote-debugging-port" in text:
+            seen |= subtree(t, p)
+            out.append({"class": "browser", "pid": p, "what": "%s (%d processes)%s" % (prog(p), len(subtree(t, p)),
+                        ", headless" if "--headless" in text else ""), "memory_gb": mem(p),
+                        "note": "started by an agent" if p in under else "an automated browser; close it if no agent "
+                        "uses it"})
+    for p in sorted(agents):                            # best effort: desktop apps (no terminal) are left out
+        if gone_parent(p) and p not in seen and not re.search(r"\.app/|anthropicclaude|windowsapps|program files",
+                                                              t[p][3].lower()):
+            out.append({"class": "session", "pid": p, "what": "%s session" % agent_in(t[p][3]), "memory_gb": mem(p),
+                        "note": "its terminal is gone; end it if you don't use it any more"})
+    return out
+
+
 def sweep(as_json=False):
     t = proc_table()
     booked = set()
@@ -4392,6 +4519,14 @@ def sweep(as_json=False):
             found.append({"kind": "lock", "pid": None, "what": lp, "memory_gb": None,
                           "note": "left by a process that is gone (%.0f min old); delete it if nothing is running"
                                   % age})
+    known = {f["pid"] for f in found}
+    try:
+        for x in leaks(t):
+            if x["pid"] not in known:
+                found.append({"kind": "leak", "pid": x["pid"], "what": "%s: %s" % (x["class"], x["what"]),
+                              "memory_gb": x["memory_gb"], "note": x["note"], "class": x["class"]})
+    except Exception as e:
+        log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
     if as_json:
         print(json.dumps({"studio_lock": __version__, "found": found, "stopped": []}, indent=1))
         return 0
@@ -4557,6 +4692,10 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
         release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
     except Exception as e:
         log_event("release_skipped", why="%s: %s" % (type(e).__name__, e), owner=a.owner, hold=h["id"])
+    tm, why_tm = LAST_TIMING.pop(h["id"], (None, None))
+    info["timing"], info["timing_why"] = tm, why_tm
+    tmx = {"timing": tm, "timing_why": why_tm} if tm else {}
+    tmtext = " Timing: %s%s." % (tm, " (%s)" % why_tm if why_tm else "") if tm else ""
     if v4_owner(a.owner):
         guard_tick(force=True)                          # jobs paused to make room for this one resume now
     try:
@@ -4572,17 +4711,17 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
                 waiting=[c[0] for c in waiting], kept=[c[0] for c in kept])
         mins = round(seconds / 60, 1)
         if code == 0:
-            say("%r finished (exit 0) in %s min; its booking is released. Nothing else to do." % (a.job, mins),
-                state="finished", exit_code=0, minutes=mins, owner=a.owner, booking=h["id"])
+            say("%r finished (exit 0) in %s min; its booking is released.%s Nothing else to do." % (a.job, mins, tmtext),
+                state="finished", exit_code=0, minutes=mins, owner=a.owner, booking=h["id"], **tmx)
         elif hit:
             say("%r failed (exit %s). Why: %s (\"%s\"). Next: %s" % (a.job, code, hit["why"], hit["evidence"],
                                                                      hit["next"]),
                 state="failed", exit_code=code, minutes=mins, why=hit["why_code"], explanation=hit["why"],
-                evidence=hit["evidence"], next=hit["next"], marked_down=hit["down"])
+                evidence=hit["evidence"], next=hit["next"], marked_down=hit["down"], **tmx)
         elif code is not None:
             say("%r failed (exit %s) after %s min; its booking is released. Next: read the error in the output "
                 "above, fix it, and run it again." % (a.job, code, mins), state="failed", exit_code=code,
-                minutes=mins)
+                minutes=mins, **tmx)
     except Exception as e:
         log_event("report_skipped", why="%s: %s" % (type(e).__name__, e))
     return hit
@@ -5393,7 +5532,8 @@ def run_ticket(tid, command):
         release_lease(w)
         hit = finish_run(cfg, a, h, code, measured, outcome, info, time.time() - t0)
         t.update(state="done" if code == 0 else "failed", exit_code=code, ended=iso(),
-                 minutes_ran=round((time.time() - t0) / 60, 1))
+                 minutes_ran=round((time.time() - t0) / 60, 1), timing=info.get("timing"),
+                 timing_why=info.get("timing_why"))
         if (read_ticket(tid) or {}).get("state") == "stopped":
             t.update(state="stopped", why="stopped by the person (break the glass)")
         if hit:
@@ -5488,7 +5628,7 @@ def ticket_view(t, with_tail=True):
     t = ticket_check(t)
     d = {x: t.get(x) for x in ("id", "state", "owner", "job", "type", "command", "cwd", "created", "started",
                                "ended", "exit_code", "why", "explanation", "next", "hold", "job_pid", "lane",
-                               "level", "ready_by", "minutes", "minutes_ran", "paused")}
+                               "level", "ready_by", "minutes", "minutes_ran", "paused", "timing", "timing_why")}
     if t["state"] == "waiting":
         try:
             b = load_board()
@@ -5586,10 +5726,12 @@ def say_ticket(d):
                    ", but paused (not stopped): %s; it resumes by itself, nothing to do" % d["paused"])
                    if d.get("paused") else "", tid, again)
     elif s in ("done", "failed"):
-        text = "ticket %s %s (exit %s) after %s min.%s Output: `studio_lock ticket log %s`; its last lines are " \
+        text = "ticket %s %s (exit %s) after %s min.%s%s Output: `studio_lock ticket log %s`; its last lines are " \
                "below. Nothing else to do for this ticket." % (
                    tid, "finished" if s == "done" else "failed", d.get("exit_code"), d.get("minutes_ran"),
-                   " Why: %s. Next: %s" % (d["explanation"], d["next"]) if d.get("explanation") else "", tid)
+                   " Why: %s. Next: %s" % (d["explanation"], d["next"]) if d.get("explanation") else "",
+                   " Timing: %s%s." % (d["timing"], " (%s)" % d["timing_why"] if d.get("timing_why") else "")
+                   if d.get("timing") else "", tid)
     elif s == "canceled":
         text = "ticket %s was canceled before it started; nothing ran. Nothing to do." % tid
     elif s == "stopped":
