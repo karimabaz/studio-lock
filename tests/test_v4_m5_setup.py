@@ -437,7 +437,16 @@ class Hooks(SetupBase):
 
     def test_the_same_command_runs_in_every_shell_here(self):
         cmd = sl.setup_hook_command("cursor-session-start")
-        shells = [[x, "-c"] for x in ("sh", "bash") if shutil.which(x)]
+        shells = []
+        for x in ("sh", "bash"):
+            found = shutil.which(x)
+            if found and os.name == "nt" and "system32" in found.lower():
+                continue                                # Windows: that is WSL's launcher, not a shell of its own
+            if found:
+                shells.append([found, "-c"])
+        git_bash = os.path.join(os.environ.get("ProgramFiles", "C:\\Program Files"), "Git", "bin", "bash.exe")
+        if os.name == "nt" and os.path.isfile(git_bash):
+            shells.append([git_bash, "-c"])             # Claude Code's shell on Windows
         shells += [[x, "-NoProfile", "-NonInteractive", "-Command"] for x in ("powershell", "pwsh") if shutil.which(x)]
         if os.name == "nt":
             shells.append(None)                                                # cmd, as subprocess's shell=True
