@@ -2402,7 +2402,21 @@ def _leftovers():
         return {"items": []}
 
 
-def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=()):
+def marked_pids(token):
+    """macOS: the processes carrying this job's marker in their environment (every process the job started, even
+    ones that left its tree before they were sampled)."""
+    if not token or sys.platform != "darwin":
+        return set()
+    try:
+        out = subprocess.run([shutil.which("ps") or "/bin/ps", "-AEww", "-o", "pid=,command="], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace", timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    mark = "STUDIO_LOCK_JOB=" + token
+    return {int(x.split(None, 1)[0]) for x in out.splitlines() if mark in x and x.split(None, 1)[0].isdigit()}
+
+
+def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=(), token=None):
     """What a finished job left running: [(pid, program, "waiting" or "kept: why")]. Nothing is stopped here: the
     ones not kept are noted and stopped later only once idle (check_leftovers). Candidates: on POSIX the processes
     the job started (sampled, with start times), plus on Linux orphans that came back to Studio Lock; on Windows
@@ -2416,8 +2430,9 @@ def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=()
         cand = {p: (pid_start(p), None) for p in (_win_job_pids(job) if job else []) if p != root and p in t}
     else:
         cand = {p: v for p, v in (seen or {}).items() if p in t and p != root and _same_process(p, v[0], v[1], t)}
-        cand.update({p: (pid_start(p), _sig(r[3])) for p, r in t.items()
-                     if r[0] == os.getpid() and p not in before and p != root})
+        marked = marked_pids(token)
+        cand.update({p: (pid_start(p), _sig(r[3])) for p, r in t.items() if p != root and (
+            sys.platform.startswith("linux") and r[0] == os.getpid() and p not in before or p in marked)})
     keep = kept_pids(t, [h for h in holds if str(h.get("pid")) != str(os.getpid())])   # not this job's own
     done, note = [], []
     for p in sorted(cand):
@@ -2669,6 +2684,9 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
                 files.append((fp, fh, dst))
                 streams[n] = fh
     sampler = Sampler(cmd) if v4 else None
+    token = uuid.uuid4().hex[:16] if v4 and sys.platform == "darwin" else None
+    if token:                                           # macOS: a marker its processes inherit, to find leftovers
+        streams["env"] = dict(os.environ, STUDIO_LOCK_JOB=token)
     if v4 and sys.platform.startswith("linux") and _restart["argv"] is not None:   # only as a program of its own
         _subreaper()
     try:
@@ -2746,7 +2764,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
     if v4:
         try:
             info["cleanup"] = cleanup_after(p.pid, job, info.get("owner"), info.get("job"), sampler.seen,
-                                            sampler.before)
+                                            sampler.before, token)
         except Exception as e:                          # cleanup trouble never changes the job's result
             log_event("cleanup_skipped", why="%s: %s" % (type(e).__name__, e))
     if job:
