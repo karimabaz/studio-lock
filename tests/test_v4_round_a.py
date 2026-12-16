@@ -114,5 +114,53 @@ class Origin(Base):
         self.assertEqual(sl.started_tree(h, t), {})
 
 
+class RecordFirst(Jobs):
+    """Chaos F1: the paused item is written down before any process is signaled."""
+    def checked_suspend(self, seen):
+        real = sl._suspend
+
+        def suspend(pid, stop):
+            if stop:
+                d = sl._read_json(os.path.join(self.home, "paused.json"), {}) or {}
+                seen.append(any(pid in [e[0] for e in x.get("procs") or []] for x in d.get("items") or []))
+            return real(pid, stop)
+        return suspend
+
+    def test_the_guard_writes_before_it_signals(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        self.live("cpu=10,avail=1,total=64")
+        self.seed(level="critical", bucket=20)
+        seen = []
+        with mock.patch.object(sl, "_suspend", self.checked_suspend(seen)):
+            sl.guard_tick(force=True)
+        self.assertTrue(seen and all(seen), seen)
+        self.assertTrue(sl.paused_item(h["id"]))
+
+    def test_making_room_writes_before_it_signals(self):
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"owners": {"vip": "urgent"}})
+        self.live("cpu=10,avail=40,total=64")
+        cfg = sl.load_config(os.path.join(self.home, "config.json"))
+        p, f, h = self.job(pausable=True, mem_gb=30)
+        self.board(holds=[h])
+        c = {"cpu": 2, "mem_gb": 30, "gpu": False, "source": "given"}
+        seen = []
+        with mock.patch.object(sl, "swap_ok", lambda: True), \
+                mock.patch.object(sl, "_suspend", self.checked_suspend(seen)):
+            ok, got = sl.try_book(cfg, "vip", "release", 20, os.getpid(), "build", [], c, "claim")
+        self.assertTrue(ok, got)
+        self.assertTrue(seen and all(seen), seen)
+
+    def test_a_pause_that_signals_nothing_leaves_no_record(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        self.live("cpu=10,avail=1,total=64")
+        self.seed(level="critical", bucket=20)
+        with mock.patch.object(sl, "_suspend", lambda pid, stop: False):
+            sl.guard_tick(force=True)
+        self.assertIsNone(sl.paused_item(h["id"]))
+
+
 if __name__ == "__main__":
     unittest.main()

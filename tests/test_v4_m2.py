@@ -614,7 +614,9 @@ class Terminal(Base):
                     out += os.read(master, 4096)
                 except OSError:
                     break
-        if p.poll() is None:
+        try:
+            p.wait(10)                                  # the terminal closes a moment before the process is gone
+        except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
             self.fail("the job hung reading the terminal: %r" % out)

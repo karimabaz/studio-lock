@@ -7719,7 +7719,9 @@ def make_room(b, me, c, m, pr, pick):
             d = _read_json(person_path("paused.json"), {}) or {}
             t, done = proc_table(), []
             for h in pick:
-                x = pause_job(h, t, "priority", why, for_key=wait_key(me), level=level_of(h, pr)[0])
+                x = pause_job(h, t, "priority", why, for_key=wait_key(me), level=level_of(h, pr)[0],
+                              record=lambda x: write_json(person_path("paused.json"), {
+                                  "items": (d.get("items") or []) + done + [x]}))
                 if x:
                     done.append(x)
                     h.update(paused="priority", paused_why=why)
@@ -7901,16 +7903,22 @@ def _suspend(pid, stop):
         return False
 
 
-def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal"):
-    """Pause a running booking's job (its processes, the job first). The saved item, or None."""
+def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal", record=None):
+    """Pause a running booking's job (its processes, the job first). The saved item, or None. `record(item)` writes
+    the item down BEFORE any signal, so a crash in between never leaves a job frozen with no record (resuming a
+    process that was never paused is harmless)."""
     procs = job_pids(h, t)
-    root = int(h["job_pid"])
-    done = [[p, procs[p][0], procs[p][1]] for p in sorted(procs, key=lambda p: (p != root, p)) if _suspend(p, True)]
-    if not done:
+    if not procs:
         return None
-    return {"hold": h["id"], "owner": h.get("owner"), "job": h.get("job"), "ticket": h.get("ticket"), "kind": kind,
-            "why": why, "for": for_key, "ask": bool(ask), "time": iso(), "host": socket.gethostname(),
-            "procs": done, "gpu": bool(h.get("gpu")), "level": level, "token": h.get("job_token")}
+    root = int(h["job_pid"])
+    x = {"hold": h["id"], "owner": h.get("owner"), "job": h.get("job"), "ticket": h.get("ticket"), "kind": kind,
+         "why": why, "for": for_key, "ask": bool(ask), "time": iso(), "host": socket.gethostname(),
+         "procs": [[p, procs[p][0], procs[p][1]] for p in sorted(procs, key=lambda p: (p != root, p))],
+         "gpu": bool(h.get("gpu")), "level": level, "token": h.get("job_token")}
+    if record:
+        record(x)
+    x["procs"] = [e for e in x["procs"] if _suspend(e[0], True)]
+    return x if x["procs"] else None
 
 
 def resume_item(x, t=None):
@@ -8051,7 +8059,7 @@ def _guard_tick(force, startup, cfg):
         g = st["growing"]
         notify("Memory is critically short (%s). New jobs wait.%s" % (why, " Growing fastest: %s's %s (+%.1f GB a "
                "minute)." % (g["owner"], g["job"], g["gb_per_min"]) if g else ""))
-    marks, keep, paused = [], [], {x["hold"] for x in items}
+    marks, keep, paused, wrote = [], [], {x["hold"] for x in items}, False
     live = {wait_key(h) for h in b["holds"]} | {wait_key(q) for q in b["queue"] if active(q)}
     for x in sorted(items, key=lambda x: (-LEVELS.index(x.get("level") or "normal"), x.get("time") or "")):
         if x.get("host") not in (None, host):
@@ -8101,7 +8109,9 @@ def _guard_tick(force, startup, cfg):
             if obs:
                 audit("pause", text, done=False, owner=v.get("owner"), job=v.get("job"))
             else:
-                x = pause_job(v, t, "memory", reason, ask=mode == "ask", level=level_of(v, pr)[0])
+                x = pause_job(v, t, "memory", reason, ask=mode == "ask", level=level_of(v, pr)[0],
+                              record=lambda x: write_json(person_path("paused.json"), {"items": keep + [x]}))
+                wrote = True
                 if x:
                     n = st.setdefault("pauses", {})
                     n[v["id"]] = x["n"] = int(n.get(v["id"]) or 0) + 1       # paused again: it waits longer to resume
@@ -8123,7 +8133,7 @@ def _guard_tick(force, startup, cfg):
             _RELIEF["due"] = True
     elif level == "normal":
         st.pop("relief_cpu", None)
-    if keep != items or d.get("items") != keep:
+    if wrote or keep != items or d.get("items") != keep:
         write_json(person_path("paused.json"), {"items": keep})
     write_json(person_path("guard.json"), st)
     return st, marks
