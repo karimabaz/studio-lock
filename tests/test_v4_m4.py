@@ -212,7 +212,7 @@ class Guard(Jobs):
         self.assertTrue(sl.paused_item(h["id"]))          # still waiting for the person
         code, out = self.cli("guard", "resume", h["id"])
         self.assertEqual(code, 1, out)                    # an agent (no terminal) can't answer for the person
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             self.assertEqual(sl.guard_command(mock.Mock(action="resume", id=h["id"])), 0)
         self.assertTrue(self.moving(f))
 
@@ -418,7 +418,7 @@ class Observe(Base):
     def test_every_setting_change_is_written_down(self):
         self.in_home()
         sl.set_mode("using", by="test")
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             sl.setting_command("observe", "on")
         with open(os.path.join(self.home, "audit.jsonl")) as f:
             text = f.read()
@@ -450,7 +450,7 @@ class BreakGlass(Jobs):
         sl.save_ticket({"id": "t0000abd1", "state": "waiting", "owner": "c", "job": "waiting",
                         "runner_pid": other.pid, "runner_start": sl.pid_start(other.pid),
                         "host": socket.gethostname(), "created": sl.iso()})
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             self.assertEqual(sl.break_glass(), 0)
         p.wait(10)                                        # the job Studio Lock started is stopped
         self.assertTrue(sl.pid_alive(other.pid))          # what it didn't start is left alone
@@ -470,7 +470,7 @@ class BreakGlass(Jobs):
         self.assertEqual(self.cli("mode", "normal")[0], 1)     # only restore ends it
         with open(os.path.join(self.home, "audit.jsonl")) as a:
             self.assertIn("broke the glass: stopped 1 job", a.read())
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             self.assertEqual(sl.restore(), 0)
         self.assertEqual(sl.mode_now()["mode"], "normal")
         code, out = self.cli("claim", "--owner", "x", "--job", "y", "--minutes", "1", "--pid", str(os.getpid()),

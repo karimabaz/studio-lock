@@ -117,7 +117,7 @@ class Resume(Base):
             return set()
         with mock.patch.object(sl, "marked", unreadable):
             self.assertEqual(sl.resume_item(x), [p.pid])
-            with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+            with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
                 self.assertEqual(sl.guard_command(mock.Mock(action="resume", id="h1")), 1)
         with open(os.path.join(self.home, "paused.json"), encoding="utf-8") as f:
             self.assertEqual([i["hold"] for i in json.load(f)["items"]], ["h1"])   # still written down
@@ -220,6 +220,36 @@ class Umask(Base):
         self.assertIn("UMASK=None", out)
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_UMASK": "022"}):
             self.assertNotIn("STUDIO_LOCK_UMASK", sl.job_env())
+
+
+class SmallGaps(Base):
+    """Review 7: the refusal names what only the person may do; sshpass's password; deeper config values."""
+    def test_the_refusal_names_the_action(self):
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            ok, why = sl.person_confirms("mode becomes normal", does="loosens the mode")
+        self.assertFalse(ok)
+        self.assertIn("only the person at this computer loosens the mode", why)
+
+    def test_sshpass_passwords_are_redacted(self):
+        for text in ("sshpass -p hunter2 ssh host", "sshpass -phunter2 ssh host", "SSHPASS -p hunter2 scp a b:"):
+            self.assertNotIn("hunter2", sl.redact(text), text)
+        self.assertEqual(sl.redact("ssh -p 22 host"), "ssh -p 22 host")
+        self.assertEqual(sl.redact(sl.redact("sshpass -p x ssh h")), sl.redact("sshpass -p x ssh h"))
+
+    def test_wrong_machine_values_give_a_clear_message(self):
+        for machine, word in (({"keep_cores": "abc"}, "keep_cores"), ({"keep_memory_gb": None}, "keep_memory_gb"),
+                              ({"cores": 0}, "cores"), ({"memory_gb": True}, "memory_gb")):
+            with open(os.path.join(self.home, "config.json"), "w") as f:
+                json.dump({"auto_detect": False, "machine": machine}, f)
+            code, out = self.cli("status")
+            self.assertNotEqual(code, 0, out)
+            self.assertNotIn("Traceback", out)
+            self.assertIn(word, out)
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            json.dump({"auto_detect": False, "resources": {"phone": {"processes": "adb"}}}, f)
+        code, out = self.cli("status")
+        self.assertNotIn("Traceback", out)
+        self.assertIn("processes", out)
 
 
 if __name__ == "__main__":

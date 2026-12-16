@@ -88,7 +88,7 @@ class Origin(Base):
         self.assertEqual(sl.job_pids(h, sl.proc_table()), {})
         h.pop("job_token")
         self.assertEqual(sl.job_pids(h, sl.proc_table()), {})
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             sl.break_glass()
         time.sleep(0.5)
         self.assertIsNone(victim.poll())
@@ -101,7 +101,7 @@ class Origin(Base):
         sl.write_json(os.path.join(self.home, "paused.json"), {"items": [item]})
         with mock.patch.object(sl, "_suspend", side_effect=AssertionError("signaled")):
             sl.resume_item(item)
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             sl.guard_command(mock.Mock(action="stop", id="h1"))
         time.sleep(0.5)
         self.assertIsNone(victim.poll())
@@ -201,7 +201,7 @@ class OwnerFile(Base):
         with mock.patch.object(sl, "owner_file", lambda: kit):
             self.board()
             from io import StringIO
-            with mock.patch.object(sl, "person_confirms", lambda what: (True, None)), \
+            with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
                     mock.patch("sys.stdout", new_callable=StringIO) as out:
                 self.assertEqual(sl.break_glass(), 0)
                 self.assertIn("couldn't be written", out.getvalue())
@@ -217,7 +217,7 @@ class GlassAgain(Jobs):
     """Review 1 and 3, chaos F2: break the glass is complete, repeatable and never leaves agents paused."""
     def quiet(self, fn):
         from io import StringIO
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)), \
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
                 mock.patch("sys.stdout", new_callable=StringIO) as out:
             code = fn()
         return code, out.getvalue()

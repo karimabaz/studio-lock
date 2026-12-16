@@ -67,7 +67,7 @@ class ObserveUntil(Base):
         self.assertTrue(sl.observing({"observe_until": sl.iso(sl.now() - datetime.timedelta(hours=1))}))
 
     def test_the_command_is_the_persons(self):
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             self.assertEqual(sl.setting_command("observe", "until", sl.parse_until("2h")), 0)
         self.assertTrue(sl.observing({}))
         self.assertIn("observe becomes until", json.dumps(audit_rows(self.home)))
@@ -418,7 +418,7 @@ class KitAndWslInBreakGlass(Base):
     def test_wsl_jobs_are_named_not_stopped(self):
         self.board(holds=[self.hold(4, id="w1", owner="wsl-agent", job="tests in wsl", via="run", stand_in=True)])
         self.in_home()
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             from io import StringIO
             with mock.patch("sys.stdout", new_callable=StringIO) as out:
                 sl.break_glass()
@@ -468,7 +468,7 @@ class ReviewNits(Jobs):
     def test_restore_brings_back_the_persons_own_mode(self):
         sl.set_mode("using", hours=2, by="test")
         self.board()
-        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             from io import StringIO
             with mock.patch("sys.stdout", new_callable=StringIO):
                 sl.break_glass()

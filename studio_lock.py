@@ -382,6 +382,9 @@ def read_history(days=None, tail_bytes=8_000_000):
 
 # ---------------------------------------------------------------- config and detection (from Studio Lock 1)
 
+MACHINE_NUMBERS = {"cores": 1e-9, "memory_gb": 1e-9, "keep_cores": 0, "keep_memory_gb": 0}   # the lowest each may be
+
+
 def raw_config(p):
     """The config file as written, or a clear message and exit 2 when it is broken or the wrong shape (`run` then
     runs the job unbooked: see main)."""
@@ -403,6 +406,16 @@ def raw_config(p):
                 p, k, "an object ({...})" if kind is dict else "a list ([...])"))
     if any(not isinstance(v, dict) for v in (data.get("resources") or {}).values()):
         sys.exit("studio_lock: in %s, each entry of \"resources\" should be an object ({...})" % p)
+    for k, v in (data.get("machine") or {}).items():
+        if k in MACHINE_NUMBERS and not (isinstance(v, (int, float)) and not isinstance(v, bool) and
+                                         math.isfinite(v) and v >= MACHINE_NUMBERS[k]):
+            sys.exit("studio_lock: in %s, \"machine\".\"%s\" should be a number%s; fix it or remove it" % (
+                p, k, " above 0" if MACHINE_NUMBERS[k] else " (0 or more)"))
+    for name, r in (data.get("resources") or {}).items():
+        procs = r.get("processes")
+        if procs is not None and not (isinstance(procs, list) and all(isinstance(x, str) for x in procs)):
+            sys.exit("studio_lock: in %s, \"processes\" of %r should be a list of words ([\"...\"]); fix it or remove "
+                     "it" % (p, name))
     return data
 
 
@@ -5198,6 +5211,8 @@ SECRET_RES = [re.compile(x, re.I) for x in (                # every repeat is bo
     r"()[\w+/=#.-]{32,}")]
 MYSQL_RE = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb\w*)(?![\w-])", re.I)
 MYSQL_PASSWORD_RE = re.compile(r"((?<!\S)-p)(?=[^\s*])\S+")      # mysql -pPASSWORD (the password glued on)
+SSHPASS_RE = re.compile(r"(?<![\w-])sshpass(?![\w-])", re.I)
+SSHPASS_PASSWORD_RE = re.compile(r"((?<!\S)-p\s*)(?=[^\s*])\S+")  # sshpass -p PASSWORD (or -pPASSWORD)
 REDACT_MAX = 2000
 JOB_MAX = 200
 
@@ -5217,8 +5232,8 @@ def _long(m, names):
 
 def redact(text, names=False):
     """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
-    URL, the value after a token, key or password flag, mysql's -pPASSWORD, well-known key prefixes, and any long
-    unbroken string (with `names`, not a file or class name: see _long). Long text is cut first, so this stays
+    URL, the value after a token, key or password flag, mysql's -pPASSWORD, sshpass's -p PASSWORD, well-known key
+    prefixes, and any long unbroken string (with `names`, not a file or class name: see _long). Long text is cut first, so this stays
     fast."""
     text = str(text or "")[:REDACT_MAX]
     for rx in SECRET_RES[:-1]:
@@ -5226,6 +5241,8 @@ def redact(text, names=False):
     text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
     if MYSQL_RE.search(text):
         text = MYSQL_PASSWORD_RE.sub(r"\1***", text)
+    if SSHPASS_RE.search(text):
+        text = SSHPASS_PASSWORD_RE.sub(r"\1***", text)
     return text
 
 
@@ -5498,12 +5515,13 @@ def agent_here():
     return next((a for k, a in AGENT_ENV if os.environ.get(k)), None) or parent_agent()
 
 
-def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True):
-    """(True, None) once the person typed the shown word at this computer's own terminal, else (False, why)."""
+def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does="changes priorities"):
+    """(True, None) once the person typed the shown word at this computer's own terminal, else (False, why). `does`
+    names what only the person may do, for the refusal."""
     agent = agent_here()
     if agent:
-        return False, ("this runs inside an agent (%s), and only the person at this computer changes priorities. "
-                       "Run it in your own terminal" % agent)
+        return False, ("this runs inside an agent (%s), and only the person at this computer %s. Run it in your own "
+                       "terminal" % (agent, does))
     if check_terminal and not (_tty(sys.stdin) and (not IS_WIN or _win_console_in())):
         return False, "it has to be typed in your own terminal (standard input isn't one)"
     word = secrets.choice(CONFIRM_WORDS)
@@ -6565,7 +6583,8 @@ def ticket_command(a, cfg):
     t = read_ticket(a.id)
     me = getattr(a, "owner", None) or infer_owner()
     if t and t.get("owner") != me and v4_owner(t.get("owner")):
-        ok, why = person_confirms("cancel %s's ticket %s (%r)" % (t.get("owner"), a.id, t.get("job")))
+        ok, why = person_confirms("cancel %s's ticket %s (%r)" % (t.get("owner"), a.id, t.get("job")),
+                                  does="cancels another agent's ticket")
         if not ok:
             say("not canceled: ticket %s belongs to %s, and only its owner (or the person) cancels it: %s. Nothing to "
                 "do." % (a.id, t.get("owner"), why), state="not_canceled", ticket=a.id)
@@ -6915,7 +6934,7 @@ def setting_command(name, value, until=None):
     d = json.loads(json.dumps(pr["data"]))
     what = "%s becomes %s" % (name, value) + (" %s, then Studio Lock acts by itself" % local_text(until) if until
                                               else "")
-    ok, why = person_confirms(what)
+    ok, why = person_confirms(what, does="changes this setting")
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
@@ -7138,7 +7157,8 @@ def service_command(a):
             "\n".join("  " + subprocess.list2cmdline(c) for c in plan[a.action]),
             plan["text"] if a.action == "install" else ""))
         return 0
-    ok, why = person_confirms("%s the Studio Lock background service (%s)" % (a.action, plan["where"]))
+    ok, why = person_confirms("%s the Studio Lock background service (%s)" % (a.action, plan["where"]),
+                              does="installs or removes the service")
     if not ok:
         print("studio_lock: not done: %s. Only the person at this computer installs or removes the service: run "
               "`studio_lock service %s` in your own terminal." % (why, a.action))
@@ -8827,7 +8847,7 @@ def guard_command(a):
         print("studio_lock: no paused job %s (`studio_lock guard show` lists them)." % (a.id or ""))
         return 2
     what = {"resume": "resume", "stop": "STOP (end for good)", "allow": "resume, and never pause again,"}[a.action]
-    ok, why = person_confirms("%s %s's %r" % (what, x["owner"], x["job"]))
+    ok, why = person_confirms("%s %s's %r" % (what, x["owner"], x["job"]), does="resumes or stops a paused job")
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
@@ -8965,7 +8985,7 @@ def break_glass():
     ok, why = person_confirms(
         "BREAK THE GLASS. This stops every job Studio Lock started (%d running now), empties the line (%d waiting) "
         "and lets nothing new start until you run `studio_lock restore`. Your apps, the agents and shared daemons "
-        "are not touched" % (len(mine), len(b["queue"])))
+        "are not touched" % (len(mine), len(b["queue"])), does="breaks the glass")
     if not ok:
         print("studio_lock: the glass is intact: %s." % why)
         return 1
@@ -9062,7 +9082,7 @@ def restore():
     if not lockdown():
         print("studio_lock: nothing to restore: the glass is intact.")
         return 0
-    ok, why = person_confirms("restore: agents may book jobs again (the line starts empty)")
+    ok, why = person_confirms("restore: agents may book jobs again (the line starts empty)", does="ends a lockdown")
     if not ok:
         print("studio_lock: still locked down: %s." % why)
         return 1
@@ -9447,7 +9467,7 @@ def main(argv=None):
                 return 1
             if mode_loosens(a.mode, a.hours) and v4_owner(infer_owner()):
                 ok, why = person_confirms("mode becomes %s%s (agents may start more)" % (
-                    a.mode, " for %g hours" % a.hours if a.hours and a.mode != "normal" else ""))
+                    a.mode, " for %g hours" % a.hours if a.hours and a.mode != "normal" else ""), does="loosens the mode")
                 if not ok:                              # tightening needs no check: anyone may ask for less
                     print("studio_lock: not changed: %s. Only the person at this computer loosens the mode." % why)
                     return 1
