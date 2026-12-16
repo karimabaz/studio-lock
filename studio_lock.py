@@ -335,10 +335,14 @@ def neutral(v):
     return "presence" if any(w in bare for w in PRESENCE_WORDS) else v
 
 
+HISTORY_SCHEMA = 1     # every history row says which row shape it has; readers must still take rows without it
+
+
 def log_event(kind, **row):
     """One line in the shared history. Logging never breaks the lock."""
     row = {k: neutral(v) if k in REASON_KEYS else v for k, v in row.items()}
-    row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__}, **row)
+    row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__, "schema": HISTORY_SCHEMA},
+               **row)
     if row.get("owner") is not None:                    # the kit's spelling, so its weekly summary counts v4 jobs
         row.setdefault("app", row["owner"])
         row.setdefault("resource", "pc")
@@ -735,7 +739,682 @@ def slug(text):
     return re.sub(r"[^A-Za-z0-9]+", "-", text.lower()).strip("-")[:40] or "device"
 
 
-def detect():
+# ================================================================ Studio Lock 4: every connected device, found by itself
+# Cameras, capture cards, microphones and audio interfaces, controllers, VR headsets, MIDI gear, printers and
+# iPhones each become something agents can sign out, with no setup. Only what the system already provides is asked
+# (no installs, no network). Names never carry a serial number or a person's name: the system's product name stays
+# (shortened), and a short hash tells two of one model apart. The answer is cached for a few minutes, so a booking
+# never waits for it, and any error means fewer devices (logged once), never a failed booking.
+
+HW_CACHE_SECONDS = 300      # the system is asked at most this often (macOS system_profiler is slow)
+HW_FORGET_SECONDS = 3 * 24 * 3600   # a device that stays gone this long is forgotten (never while it is booked)
+HW_MAX = 40                 # a hub with dozens of pieces never floods the config
+HW_ROOT = ""                # a prefix for /sys, /proc and /dev (tests point it at a made-up tree)
+HW_LABELS = {"camera": "Camera", "capture-card": "Capture card", "audio": "Microphone or audio interface",
+             "controller": "Game controller", "vr": "VR headset", "midi": "MIDI gear", "printer": "Printer",
+             "iphone": "iPhone or iPad"}
+_HW_VR = re.compile(r"oculus|meta quest|\bquest [23s]|\brift\b|valve index|\bvive\b|mixed reality|hololens|"
+                    r"\bpico [0-9a-z]|psvr|\bhmd\b|\bvr headset", re.I)
+_HW_VIRTUAL = re.compile(r"virtual|\bobs\b|snap camera|manycam|droidcam|epoccam|loopback|blackhole|soundflower|"
+                         r"nvidia broadcast|voicemeeter|vb-audio|stereo mix|remote audio|dummy|\bcable (in|out)|"
+                         r"steam streaming|phone link|your phone|v4l2|unknown|\bnull\b|hdmi|displayport|\bnvidia\b.*\baudio\b|wave link", re.I)
+_HW_CAPTURE = re.compile(r"capture|cam ?link|avermedia|magewell|hd60|\bhdmi to usb|game ?bridge|"
+                         r"video grabber|\bgc[0-9]{3}\b", re.I)
+_HW_MIDI = re.compile(r"midi|launchpad|keystation|\bmpk\b|apc ?mini|\bpush [23]\b|maschine|\bnanokey|\blaunchkey",
+                      re.I)
+_HW_PAD = re.compile(r"gamepad|joystick|game ?controller|wireless controller|xbox|dualsense|dualshock|joy-?con|"
+                     r"pro controller|8bitdo|hotas|flight stick|steam controller|stadia", re.I)
+_HW_PRINTER = re.compile(r"printer|laserjet|officejet|deskjet|pixma|ecotank|workforce", re.I)
+_HW_VPRINTER = re.compile(r"pdf|xps|onenote|\bfax\b|send to|snagit|adobe|microsoft|print to|\bvirtual\b|"
+                          r"cloud print|root print|document writer", re.I)
+_HW_CAMERA = re.compile(r"webcam|camera|facecam|\bc9[0-9]{2}\b|brio|\bnexigo\b|\bpcam\b", re.I)
+_HW_AUDIO = re.compile(r"microphone|\bmic\b|audio interface|scarlett|focusrite|\byeti\b|podcaster|\bumc|presonus|"
+                       r"audient|\bmotu\b|usb audio|line in", re.I)
+
+
+def _hw_load():
+    try:
+        with open(path("hardware.json"), encoding="utf-8") as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _hw_salt():
+    """A random tag made once for this computer and kept in hardware.json, so a stored hash can't be matched against
+    a serial number (or the same device on another computer)."""
+    salt = _hw_load().get("salt")
+    if not (isinstance(salt, str) and salt):
+        salt = secrets.token_hex(8)
+        c = _hw_load()
+        c["salt"] = salt
+        try:
+            write_json(path("hardware.json"), c)
+        except OSError:
+            pass
+    return salt
+
+
+def hw_hash(text, n=8, salt=None):
+    """A short, one-way tag for a serial number or an instance id: the name stays stable, the serial never shows."""
+    import hashlib
+    salt = _hw_salt() if salt is None else salt
+    return hashlib.sha256((salt + "|" + str(text)).encode("utf-8", "replace")).hexdigest()[:n]
+
+
+_HW_POSSESSIVE = re.compile(r"^[^\W\d_][\w.-]*'s?$", re.I)
+_HW_PRODUCT_WORDS = {"usb", "hd", "pro", "wireless", "bluetooth", "stereo", "mono", "mini", "plus", "max", "air",
+                     "audio", "video", "hdmi", "xlr", "line", "digital", "analog", "array", "internal"}
+_HW_NO_NAME = {"the", "pro", "usb", "mic", "hd", "cam", "pad", "air", "max", "audio", "camera", "microphone"}
+
+
+def _hw_secret_words():
+    """The computer's name and the account's name, as separate lowercase words (a name with a space is two)."""
+    words = set()
+    texts = [socket.gethostname()]
+    try:
+        import getpass
+        texts.append(getpass.getuser())
+    except Exception:
+        pass
+    for t in texts:
+        words |= {w.lower() for w in re.split(r"[^0-9A-Za-z]+", str(t)) if len(w) > 2}
+    return {w for w in words if w not in _HW_NO_NAME}
+
+
+def _hw_product_like(word):
+    low = word.lower()
+    return bool(re.search(r"\d", word) or low in _HW_PRODUCT_WORDS or any(r.search(low) for r in (
+        _HW_VR, _HW_CAPTURE, _HW_MIDI, _HW_PAD, _HW_PRINTER, _HW_CAMERA, _HW_AUDIO)))
+
+
+def hw_product(name, kind=None):
+    """A product name fit to store and show: no person's name (everything up to a possessive, "de Lamya" tails, a
+    lone word in parentheses that isn't a product word, the account's and the computer's words), no serial-like
+    words (long digit runs, SN and # with what follows), no brand symbols, a limited length. A phone or tablet is
+    named by its model only."""
+    name = str(name or "").replace("\u2019", "'")
+    name = re.sub(r"\((r|tm|c)\)", "", name, flags=re.I)
+    name = re.sub(r"\(\s*([^()\s]+)\s*\)", lambda m: m.group(0) if _hw_product_like(m.group(1)) else "", name)
+    m = re.match(r"^\s*(microphone|mic|line in|headset|headphones|speakers|input|digital audio( \(s/pdif\))?)\s*"
+                 r"\((.+)\)\s*$", name, re.I)
+    if m:
+        name = m.group(3)                               # "Microphone (USB Audio Device)": the product is inside
+    if kind == "iphone" or re.match(r"^\s*(apple\s+)?(iphone|ipad)\b", name, re.I):
+        name = re.sub(r"\(.*?\)", "", name)
+        m = re.search(r"(iphone|ipad)[\w ]*", name, re.I)
+        name = m.group(0) if m else "iPhone"
+        name = re.sub(r"\s+(de|von|di|du|van)\s.*$", "", name, flags=re.I)
+    name = re.sub(r"\s+(de|von|di|du|van|der|da|del)\s+[A-Z]\S*.*$", "", name)
+    toks = name.split()
+    for i, w in enumerate(toks):                        # drop everything up to and with a possessive
+        if _HW_POSSESSIVE.match(w.strip("()[],;:\"")) and len(w) > 2:
+            toks = toks[i + 1:] or toks[:i]
+            break
+    secret = _hw_secret_words()
+    words = []
+    for w in toks:
+        bare = w.strip("()[],;:\"")
+        low = bare.lower()
+        if re.fullmatch(r"(sn|s/n|serial)[:#]?", low) or low.startswith("#") or re.match(r"(sn|s/n)[:#]\w", low):
+            break                                       # a serial number label: it and what follows
+        if low in secret or any(x in low for x in secret if len(x) > 3):
+            continue
+        if re.search(r"\d{6,}", bare):
+            continue
+        if len(bare) >= 8 and re.search(r"\d", bare) and re.search(r"[a-z]", bare, re.I) and \
+                re.fullmatch(r"[0-9a-zA-Z_{}-]+", bare):
+            continue                                    # a serial number or an id
+        if re.fullmatch(r"[0-9a-fA-F:-]{12,}", bare):
+            continue
+        words.append(bare)
+    return " ".join(words).strip()[:40]
+
+
+def hw_kind(name, hint="", allow=None):
+    """The kind a thing is (camera, capture-card, audio, controller, vr, midi, printer, iphone), or None. `hint` is
+    what the place it was found says (camera, audio, hid, printer, midi, joystick, usb). A virtual thing is never
+    any kind: that check comes first."""
+    low = str(name or "").lower()
+    if not low.strip() or _HW_VIRTUAL.search(low):
+        return None
+    kind = None
+    if _HW_VR.search(low):
+        kind = "vr"
+    elif hint == "printer":
+        kind = None if _HW_VPRINTER.search(low) else "printer"
+    elif re.match(r"(apple\s+)?(iphone|ipad)\b", low):
+        kind = "iphone"
+    elif hint == "midi" or _HW_MIDI.search(low):
+        kind = "midi"
+    elif hint == "joystick":
+        kind = "controller"
+    elif hint == "hid":
+        kind = "controller" if _HW_PAD.search(low) else None
+    elif hint in ("camera", "video"):
+        kind = "capture-card" if _HW_CAPTURE.search(low) else "camera"
+    elif _HW_CAPTURE.search(low):
+        kind = "capture-card"
+    elif hint == "audio":
+        kind = "audio"
+    elif _HW_PAD.search(low):
+        kind = "controller"
+    elif _HW_PRINTER.search(low) and not _HW_VPRINTER.search(low):
+        kind = "printer"
+    elif _HW_CAMERA.search(low):
+        kind = "camera"
+    elif _HW_AUDIO.search(low):
+        kind = "audio"
+    return kind if kind and (allow is None or kind in allow) else None
+
+
+def _hw_read(p, limit=300):
+    try:
+        with open(HW_ROOT + p, encoding="utf-8", errors="replace") as f:
+            return f.read(limit).strip()
+    except OSError:
+        return ""
+
+
+def _hw_ls(p):
+    try:
+        return sorted(os.listdir(HW_ROOT + p))
+    except OSError:
+        return []
+
+
+def _hw_usb_up(start):
+    """The USB device folder that holds this one (the folder with an idVendor file), or None."""
+    d = os.path.realpath(start)
+    for _ in range(6):
+        if os.path.isfile(os.path.join(d, "idVendor")):
+            return d
+        d = os.path.dirname(d)
+    return None
+
+
+def _hw_usb_id(usb):
+    """What tells this USB device apart: its serial when it has one, else where it is plugged in."""
+    serial = ""
+    try:
+        with open(os.path.join(usb, "serial"), encoding="utf-8", errors="replace") as f:
+            serial = f.read(80).strip()
+    except OSError:
+        pass
+    ids = [""]
+    for k in ("idVendor", "idProduct"):
+        try:
+            with open(os.path.join(usb, k), encoding="utf-8") as f:
+                ids.append(f.read(8).strip())
+        except OSError:
+            pass
+    return "usb:%s:%s" % (":".join(ids), serial or os.path.basename(usb))
+
+
+def _hw_linux():
+    out = []
+    for n in _hw_ls("/sys/class/video4linux"):                  # cameras and capture cards
+        base = "/sys/class/video4linux/" + n
+        name = _hw_read(base + "/name")
+        if _hw_read(base + "/index") not in ("", "0") or "metadata" in name.lower():
+            continue
+        usb = _hw_usb_up(HW_ROOT + base + "/device")
+        if not usb and not (_HW_CAMERA.search(name) or _HW_CAPTURE.search(name)):
+            continue                                            # a decoder or an image processor, not a camera
+        kind = hw_kind(name, "camera")
+        if kind:
+            out.append({"kind": kind, "name": name, "id": _hw_usb_id(usb) if usb else "v4l:" + name + n, "rank": 0})
+    cards = {}
+    for line in _hw_read("/proc/asound/cards", 20000).splitlines():
+        m = re.match(r"^\s*(\d+)\s+\[(\S+)\s*\]:\s+\S+\s+-\s+(.*)$", line)
+        if m:
+            cards[m.group(1)] = (m.group(2), m.group(3).strip())
+    for num, (cid, name) in sorted(cards.items()):             # sound cards (microphones, audio interfaces)
+        kind = hw_kind(name, "audio")
+        if not kind or kind == "midi":
+            continue
+        usb = _hw_usb_up(HW_ROOT + "/sys/class/sound/card%s/device" % num)
+        out.append({"kind": kind, "name": name, "id": _hw_usb_id(usb) if usb else "card:" + cid, "rank": 1})
+    midi_cards = set()
+    for n in _hw_ls("/dev/snd"):                                # MIDI ports
+        m = re.match(r"^midiC(\d+)D\d+$", n)
+        if m and m.group(1) in cards and m.group(1) not in midi_cards:
+            midi_cards.add(m.group(1))
+            usb = _hw_usb_up(HW_ROOT + "/sys/class/sound/card%s/device" % m.group(1))
+            name = cards[m.group(1)][1]
+            if not _HW_VIRTUAL.search(name):
+                out.append({"kind": "midi", "name": name, "rank": 1,
+                            "id": _hw_usb_id(usb) if usb else "midi:" + cards[m.group(1)][0]})
+    for n in _hw_ls("/sys/class/input"):                        # controllers
+        if re.match(r"^js\d+$", n):
+            base = "/sys/class/input/%s/device" % n
+            name = _hw_read(base + "/name")
+            kind = hw_kind(name, "joystick")
+            if kind:
+                out.append({"kind": kind, "name": name, "id": "js:" + (_hw_read(base + "/uniq") or
+                                                                        _hw_read(base + "/phys") or name)})
+    for n in _hw_ls("/sys/bus/usb/devices"):                    # VR headsets, iPhones, printers
+        base = "/sys/bus/usb/devices/" + n
+        if ":" in n or not _hw_read(base + "/idVendor"):
+            continue
+        name = _hw_read(base + "/product")
+        kind = hw_kind(name, "usb", allow=("vr", "iphone"))
+        if not kind:
+            hint = any(_hw_read(base + "/" + i + "/bInterfaceClass") == "07"
+                       for i in _hw_ls("/sys/bus/usb/devices") if i.startswith(n + ":"))
+            kind = hw_kind(name or "printer", "printer") if hint else None
+        if kind:
+            out.append({"kind": kind, "name": name or kind,
+                        "id": _hw_usb_id(os.path.realpath(HW_ROOT + base))})
+    return out
+
+
+def _hw_json(cmd, timeout):
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    return json.loads(r.stdout or "{}")
+
+
+def parse_devicectl(data):
+    """[(model, id)] of the iPhones and iPads that `xcrun devicectl list devices` says are connected now."""
+    found = []
+    try:
+        devices = data["result"]["devices"]
+    except (KeyError, TypeError):
+        return found
+    for d in devices if isinstance(devices, list) else []:
+        if not isinstance(d, dict):
+            continue
+        hw, cp = d.get("hardwareProperties") or {}, d.get("connectionProperties") or {}
+        if cp.get("tunnelState") != "connected" or hw.get("reality") not in (None, "physical") or \
+                hw.get("deviceType") not in (None, "iPhone", "iPad"):
+            continue
+        found.append((hw.get("marketingName") or hw.get("productType") or hw.get("deviceType") or "iPhone",
+                      hw.get("udid") or d.get("identifier") or ""))   # never the name the person gave the phone
+    return found
+
+
+def parse_profiler(data, with_iphones=True):
+    """Raw devices from `system_profiler -json SPCameraDataType SPAudioDataType SPUSBDataType` (macOS)."""
+    out = []
+    for c in data.get("SPCameraDataType") or []:
+        if isinstance(c, dict) and hw_kind(c.get("_name"), "camera"):
+            out.append({"kind": hw_kind(c.get("_name"), "camera"), "name": c.get("_name"), "rank": 0,
+                        "id": "cam:" + str(c.get("spcamera_unique-id") or c.get("_name")),
+                        "group": "cam:" + str(c.get("spcamera_unique-id") or c.get("_name"))})
+    cams = [d for d in out if d["kind"] in ("camera", "capture-card")]
+    for group in data.get("SPAudioDataType") or []:
+        for it in (group.get("_items") or []) if isinstance(group, dict) else []:
+            if not isinstance(it, dict):
+                continue
+            transport = str(it.get("coreaudio_device_transport", "")).lower()
+            usb = "usb" in transport
+            if "continuity" in transport or "airplay" in transport:
+                continue                                # a phone's microphone borrowed over the air, not a device
+            if it.get("coreaudio_device_input") or usb:
+                kind = hw_kind(it.get("_name"), "audio")
+                if kind and kind != "midi" or (kind == "midi" and usb):
+                    same = [d for d in cams if slug(d["name"]) == slug(str(it.get("_name")))]
+                    out.append({"kind": kind, "name": it.get("_name"), "id": "audio:" + str(it.get("_name")),
+                                "rank": 1,                  # joins a camera only when exactly one has this name
+                                "group": same[0]["group"] if len(same) == 1 else "audio:" + str(it.get("_name"))})
+
+    def walk(items):
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            name = str(it.get("_name") or "")
+            if not re.search(r"hub|root|host controller|bluetooth|internal|apple", name, re.I) or \
+                    name.lower().startswith(("iphone", "ipad")):
+                kind = hw_kind(name, "usb", allow=("vr", "iphone", "printer", "controller", "midi") if
+                               with_iphones else ("vr", "printer", "controller", "midi"))
+                if kind:                                # SPUSBHostDataType (macOS 26) names some fields differently
+                    gid = "usb:%s:%s" % (it.get("vendor_id") or it.get("USB Vendor ID") or "",
+                                         it.get("serial_num") or it.get("serial_number") or it.get("location_id")
+                                         or name)
+                    out.append({"kind": kind, "name": name, "id": gid, "rank": 2, "group": gid})
+            walk(it.get("_items"))
+    for key in ("SPUSBDataType", "SPUSBHostDataType"):
+        walk(data.get(key))
+    return out
+
+
+def _hw_mac():
+    sp = shutil.which("system_profiler") or "/usr/sbin/system_profiler"
+    types = ["SPCameraDataType", "SPAudioDataType", "SPUSBDataType", "SPUSBHostDataType"]
+    try:                                                # macOS 26 reports USB under SPUSBHostDataType
+        data = _hw_json([sp, "-json"] + types, 25)
+    except (ValueError, OSError):
+        data = {}
+    if not data:                                        # an older macOS may refuse the name it doesn't know
+        data = _hw_json([sp, "-json"] + types[:3], 25)
+    phones = []
+    xcrun = shutil.which("xcrun")
+    if xcrun:
+        tmp = path("devicectl.json")
+        try:
+            os.makedirs(home_dir(), exist_ok=True)
+            subprocess.run([xcrun, "devicectl", "list", "devices", "--json-output", tmp], capture_output=True,
+                           timeout=15)
+            with open(tmp, encoding="utf-8") as f:
+                phones = parse_devicectl(json.load(f))
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            phones = []
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    out = parse_profiler(data, with_iphones=not phones)
+    out += [{"kind": "iphone", "name": model, "id": "ios:" + udid, "rank": 0} for model, udid in phones]
+    return out
+
+
+WIN_RANKS = {"camera": 0, "image": 1, "audioendpoint": 0, "media": 1, "xnacomposite": 0, "xboxcomposite": 0,
+             "xboxgip": 0, "xusb22": 0, "hidclass": 1, "printer": 0, "printqueue": 1}
+
+
+def pnp_group(container, inst, parent=""):
+    """What one physical device is called across its several Windows entries: its container id (the same for the
+    camera, the microphone and the controller of one unit), else its USB vendor and product, else itself."""
+    if container and not re.match(r"^\{?0{8}-", str(container)):
+        return "c:" + str(container).lower()
+    if parent and parent.upper().startswith(("USB\\", "BTHENUM", "BTH\\")):      # the unit's own device node
+        return "p:" + str(parent)
+    m = re.search(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", str(inst).upper())
+    return "v:%s%s" % m.groups() if m else "i:" + str(inst)
+
+
+def classify_pnp(rows):
+    """Raw devices from Windows' list of present devices: rows of (class name, name, instance id[, container id]).
+    One physical unit gives one device (see hw_pick): a webcam with a microphone is one camera."""
+    out = []
+    rows = [tuple(r) for r in rows]
+    for row in rows:
+        cls, name, inst = row[:3]
+        cont = row[3] if len(row) > 3 else ""
+        parent = row[4] if len(row) > 4 else ""
+        c, up = str(cls or "").lower(), str(inst or "").upper()
+        low = name.lower()
+        kind = None
+        if c == "camera":
+            kind = hw_kind(name, "camera")
+        elif c == "image":                              # scanners and still cameras: only if it says it is a camera
+            kind = hw_kind(name, "camera") if _HW_CAMERA.search(low) or _HW_CAPTURE.search(low) else None
+        elif c == "audioendpoint":
+            kind = hw_kind(name, "audio") if re.search(r"microphone|\bmic\b|line in|\binput\b", low) else None
+        elif c == "media":
+            kind = hw_kind(name, "audio") if up.startswith(("USB\\", "BTH")) else \
+                ("midi" if _HW_MIDI.search(low) and not _HW_VIRTUAL.search(low) else None)
+        elif c in ("hidclass", "xboxcomposite", "xnacomposite", "xboxgip", "xusb22"):
+            kind = hw_kind(name, "joystick" if c != "hidclass" else "hid")
+        elif c == "printqueue":
+            kind = hw_kind(name, "printer")                # (its own printer shares its container: one device)
+        elif c == "printer":
+            kind = hw_kind(name, "printer")
+        elif up.startswith(("USB\\", "BTHENUM", "HID\\")):
+            kind = hw_kind(name, "usb", allow=("vr", "iphone"))
+        if kind:
+            rank = WIN_RANKS.get(c, 2) + (3 if re.match(r"hid-compliant", low) else 0)   # a named pad beats a generic
+            out.append({"kind": kind, "name": name, "id": "pnp:" + str(inst), "rank": rank,
+                        "group": pnp_group(cont, inst, parent)})
+    return out
+
+
+KIND_ORDER = ("vr", "iphone", "capture-card", "camera", "printer", "controller", "audio", "midi")
+
+
+def hw_pick(raw):
+    """One device for each physical unit. A unit that shows up as several things (a webcam is a camera and a
+    microphone; an audio interface is sound and MIDI; a wired Xbox pad is three entries) is booked as one: the
+    kind that comes first in KIND_ORDER, from its best entry. Two agents can't take the same unit."""
+    groups = {}
+    for r in raw:
+        groups.setdefault(r.get("group") or r["id"], []).append(r)
+    return [dict(min(items, key=lambda r: (KIND_ORDER.index(r["kind"]), r.get("rank", 0), r["name"])), group=g)
+            for g, items in groups.items()]
+
+
+_SETUP = {}
+
+
+def _win_setup():
+    """setupapi and its types, made once per process: a ctypes pointer type is kept for good, so making one on
+    every look would grow a long-lived dashboard by a little each time."""
+    if _SETUP:
+        return _SETUP
+    import ctypes
+    from ctypes import wintypes
+
+    class DEVINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("ClassGuid", ctypes.c_ubyte * 16), ("DevInst", wintypes.DWORD),
+                    ("Reserved", ctypes.c_void_p)]
+    P = ctypes.POINTER(DEVINFO)
+    sa = ctypes.WinDLL("setupapi", use_last_error=True)
+    sa.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    sa.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD]
+    sa.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, P]
+    sa.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
+    sa.SetupDiGetDeviceRegistryPropertyW.argtypes = [ctypes.c_void_p, P, wintypes.DWORD,
+                                                     ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+                                                     wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    sa.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
+    sa.SetupDiGetDeviceInstanceIdW.argtypes = [ctypes.c_void_p, P, wintypes.LPWSTR, wintypes.DWORD,
+                                               ctypes.POINTER(wintypes.DWORD)]
+    sa.SetupDiGetDeviceInstanceIdW.restype = wintypes.BOOL
+    sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    cm = ctypes.WinDLL("cfgmgr32")
+    cm.CM_Get_Parent.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.ULONG]
+    cm.CM_Get_Parent.restype = wintypes.DWORD
+    cm.CM_Get_Device_IDW.argtypes = [wintypes.DWORD, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG]
+    cm.CM_Get_Device_IDW.restype = wintypes.DWORD
+    _SETUP.update(sa=sa, DEVINFO=DEVINFO, P=P, cm=cm)
+    return _SETUP
+
+
+def _win_pnp_rows():
+    """(class, name, instance id, container id) of every device that is present now, straight from Windows' setup
+    API (a few milliseconds, no PowerShell, the same in every language)."""
+    import ctypes
+    from ctypes import wintypes
+    api = _win_setup()
+    sa, DEVINFO, cm = api["sa"], api["DEVINFO"], api["cm"]
+    h = sa.SetupDiGetClassDevsW(None, None, None, 0x2 | 0x4)       # DIGCF_PRESENT | DIGCF_ALLCLASSES
+    if h is None or h == ctypes.c_void_p(-1).value:
+        raise OSError("the device list can't be opened (%s)" % ctypes.get_last_error())
+    rows = []
+    buf, need, kind = ctypes.create_string_buffer(1024), wintypes.DWORD(0), wintypes.DWORD(0)
+    inst, pid_buf, par = ctypes.create_unicode_buffer(300), ctypes.create_unicode_buffer(300), wintypes.DWORD(0)
+    try:
+        di = DEVINFO()
+        di.cbSize = ctypes.sizeof(DEVINFO)
+        i = 0
+        while i < 4000 and sa.SetupDiEnumDeviceInfo(h, i, ctypes.byref(di)):
+            i += 1
+
+            def prop(code):
+                if not sa.SetupDiGetDeviceRegistryPropertyW(h, ctypes.byref(di), code, ctypes.byref(kind), buf,
+                                                            1024, ctypes.byref(need)):
+                    return ""
+                return buf.raw[:min(need.value, 1024)].decode("utf-16-le", "replace").split("\x00")[0]
+            if not sa.SetupDiGetDeviceInstanceIdW(h, ctypes.byref(di), inst, 300, None):
+                continue                                            # no id: nothing to tell it apart by
+            name = prop(0xC) or prop(0x0)                           # friendly name, else the description
+            if name:
+                parent = ""
+                if cm.CM_Get_Parent(ctypes.byref(par), di.DevInst, 0) == 0 and \
+                        cm.CM_Get_Device_IDW(par, pid_buf, 300, 0) == 0:
+                    parent = pid_buf.value
+                rows.append((prop(0x7), name, inst.value, prop(0x24), parent))   # class, container id, parent
+    finally:
+        sa.SetupDiDestroyDeviceInfoList(h)
+    return rows
+
+
+def parse_pnputil(text):
+    """The same rows from `pnputil /enum-devices /connected` (English labels only; other languages give none)."""
+    rows = []
+    for block in re.split(r"\r?\n\s*\r?\n", text or ""):
+        f = dict(m.groups() for m in re.finditer(r"^\s*([A-Za-z ]+):\s+(.*?)\s*$", block, re.M))
+        if f.get("Instance ID") and (f.get("Device Description") or f.get("Friendly Name")):
+            rows.append((f.get("Class Name", ""), f.get("Friendly Name") or f.get("Device Description"),
+                         f["Instance ID"]))
+    return rows
+
+
+def _hw_windows():
+    try:
+        rows = _win_pnp_rows()
+    except Exception as e:                                  # the slower built-in tool still works
+        log_event("hardware_fallback", why="%s: %s" % (type(e).__name__, e))
+        r = subprocess.run([exe("pnputil") or "pnputil", "/enum-devices", "/connected"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=20)
+        rows = parse_pnputil(r.stdout)
+    return classify_pnp(rows)
+
+
+def _hw_cache():
+    c = _hw_load()
+    return c if c.get("os") == sys.platform else {}
+
+
+HW_STATE = {"ok": False}                    # the last look: did it work (False when there has been none)
+HW_LOCK_STALE = 90                          # a scan lock older than this (seconds) is a scan that died
+
+
+def _hw_lock():
+    """True when this process may scan (one at a time across processes), else False. The lock file is removed by
+    hw_unlock; one left by a dead process is taken over after HW_LOCK_STALE seconds."""
+    lp = path("hardware.lock")
+    for _ in range(2):
+        try:
+            os.makedirs(home_dir(), exist_ok=True)
+            os.close(os.open(lp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lp) > HW_LOCK_STALE:
+                    os.remove(lp)
+                    continue
+            except OSError:
+                pass
+            return False
+        except OSError:
+            return True                                     # can't lock (a read-only home): look anyway
+    return False
+
+
+def _hw_unlock():
+    try:
+        os.remove(path("hardware.lock"))
+    except OSError:
+        pass
+
+
+def hw_scan(fresh=False, scan=True):
+    """The devices to list: [{"kind", "name", "hid"}]. With scan=False (claim, run and start) only what the last
+    look found is read, never a new look. A look is made at most every HW_CACHE_SECONDS (one process at a time); an
+    error keeps the last answer (or none) and is logged once."""
+    if os.environ.get("STUDIO_LOCK_NO_HARDWARE"):
+        HW_STATE["ok"] = False
+        return []
+    cache = _hw_cache()
+    due = fresh or not (0 <= time.time() - (cache.get("at") or 0) < HW_CACHE_SECONDS)
+    if not (scan and due) or not _hw_lock():
+        HW_STATE["ok"] = bool(cache.get("at")) and not cache.get("err")
+        return cache.get("found") or []
+    try:
+        salt = _hw_salt()
+        try:
+            raw = (_hw_mac if sys.platform == "darwin" else _hw_windows if IS_WIN else _hw_linux)()
+            found, have = [], set()
+            for r in hw_pick(raw):
+                hid = hw_hash(r.get("group") or r["id"], salt=salt)
+                if hid not in have and r.get("name"):
+                    have.add(hid)
+                    found.append({"kind": r["kind"], "name": hw_product(r["name"], r["kind"]) or HW_LABELS[r["kind"]],
+                                  "hid": hid})
+            found = sorted(found, key=lambda x: (x["kind"], x["name"], x["hid"]))[:HW_MAX]
+            err = None
+        except Exception as e:
+            found, err = cache.get("found") or [], "%s: %s" % (type(e).__name__, e)
+            if cache.get("err") != err[:200]:
+                log_event("hardware_skipped", why=err[:200])
+        c = _hw_load()
+        c.update(os=sys.platform, at=time.time(), found=found, err=(err or "")[:200] or None, salt=salt)
+        try:
+            write_json(path("hardware.json"), c)
+        except OSError:
+            pass
+        HW_STATE["ok"] = not err
+        return found
+    finally:
+        _hw_unlock()
+
+
+def hardware_devices(fresh=False, scan=True):
+    """{resource name: config entry} of every connected device of the kinds above. A name is the kind and the
+    product (camera-logitech-c920); two of one model get a short hash each (camera-logitech-c920-3fa9)."""
+    found = hw_scan(fresh, scan)
+    base = {}
+    for d in found:
+        base.setdefault(d["kind"] + "-" + slug(d["name"]), []).append(d)
+    out = {}
+    for b, ds in base.items():
+        for d in ds:
+            name = b if len(ds) == 1 else "%s-%s" % (b, d["hid"][:4])
+            out[name] = {"note": "%s (%s)." % (HW_LABELS[d["kind"]], d["name"]), "auto": True, "hw": d["kind"],
+                         "hw_id": d["hid"]}
+    return out
+
+
+def hardware_connected(entry):
+    """Is this found device connected, by the last look? None when there has been no look (or it failed)."""
+    c = _hw_cache()
+    if not c.get("at") or c.get("err"):
+        return None
+    return entry.get("hw_id") in {d.get("hid") for d in c.get("found") or []}
+
+
+HW_GAP_CAP = 3600           # one look counts at most this much missing time, however long the computer was off
+
+
+def forget_gone(res, present, protect):
+    """Names of found-by-itself devices (config entries marked auto with an "hw" kind) that have been missing
+    longer than HW_FORGET_SECONDS and are not booked or waited for (`protect`). Missing time is added up only
+    across looks that worked, and each look adds at most HW_GAP_CAP: a computer that was off for days forgets
+    nothing at its first look."""
+    c = _hw_cache()
+    if not c.get("at") or c.get("err"):
+        return []
+    if not _hw_lock():                                  # another process is looking or counting: not now
+        return []
+    try:
+        return _forget_counted(c, res, present, protect)
+    finally:
+        _hw_unlock()
+
+
+def _forget_counted(c, res, present, protect):
+    missing, prev = c.get("missing") or {}, c.get("counted_at")
+    if prev is None or c["at"] > prev:
+        step = 0 if prev is None else min(max(0.0, c["at"] - prev), HW_GAP_CAP)
+        keep = {}
+        for name, e in res.items():
+            if e.get("auto") and e.get("hw"):
+                if name not in present:
+                    keep[name] = (missing.get(name) or 0) + step
+        missing = keep
+        c.update(missing=missing, counted_at=c["at"])
+        try:
+            write_json(path("hardware.json"), c)
+        except OSError:
+            pass
+    return [n for n, e in res.items() if e.get("auto") and e.get("hw") and n not in present and n not in protect
+            and (missing.get(n) or 0) > HW_FORGET_SECONDS]
+
+
+def detect(fresh=False, hardware=True, scan=True):
     procs = " ".join(p[2].lower() for p in list_processes())
     found = {}
     for t in CATALOG:
@@ -757,20 +1436,33 @@ def detect():
     for udid, name in simulators():
         found["simulator-%s-%s" % (slug(name or "device")[:30], slug(udid[:8]))] = {
             "note": "iOS Simulator (%s, %s)." % (name or "device", udid), "sim_udid": udid, "auto": True}
-    for udid in ios_devices():
+    for udid in (ios_devices() if not hardware or os.environ.get("STUDIO_LOCK_NO_HARDWARE") else []):
         found["ios-" + slug(udid[-8:])] = {"note": "iPhone or iPad (%s)." % udid, "ios_udid": udid, "auto": True}
+    if hardware:
+        try:
+            for name, entry in hardware_devices(fresh, scan).items():
+                found.setdefault(name, entry)
+        except Exception as e:                          # fewer devices, never a failed booking
+            log_event("hardware_skipped", why="%s: %s" % (type(e).__name__, e))
     return found
 
 
 DETECT_EVERY_SECONDS = 600     # status, claim, run and start look for new tools and devices at most this often
 
 
-def detect_due(cp):
-    """True when it's time to look for new tools and devices for this config (and the time is noted now)."""
-    stamp = path("detected.stamp")
+def detect_due(cp, who=""):
+    """True when it's time to look for new tools and devices for this config (and the time is noted now). Each
+    config file has its own clock (the default one keeps the name detected.stamp), and `who` gives a command its own
+    (status looks at the hardware and keeps the plain clock; claim, run and start never do)."""
+    import hashlib
+    cp = os.path.abspath(cp)
+    name = "detected" + ("" if cp == os.path.abspath(path("config.json")) else "-" +
+                         hashlib.sha256(cp.encode("utf-8", "replace")).hexdigest()[:8]) + \
+        ("-" + who if who else "") + ".stamp"
+    stamp = path(name)
     try:
         with open(stamp, encoding="utf-8") as f:
-            same = f.read() == os.path.abspath(cp)
+            same = f.read() == cp
         if same and 0 <= time.time() - os.path.getmtime(stamp) < DETECT_EVERY_SECONDS:
             return False
     except OSError:
@@ -778,18 +1470,60 @@ def detect_due(cp):
     try:
         os.makedirs(home_dir(), exist_ok=True)
         with open(stamp, "w", encoding="utf-8") as f:
-            f.write(os.path.abspath(cp))
+            f.write(cp)
     except OSError:
         pass
     return True
 
 
-def merge_detected(p, quiet=False):
-    """Add newly found tools and devices. Never removes anything and never changes an entry you wrote yourself."""
+def merge_detected(p, quiet=False, fresh=False, scan=True):
+    """Add newly found tools and devices. Never changes an entry you wrote yourself. The only thing it ever removes
+    is a device it found by itself (a camera, a controller...) that has been missing for days and is not booked.
+    A found device keeps the name it was first given (matched by its hashed id), however many like it come later.
+    `scan` False reads only the last hardware look (claim, run and start never wait for one)."""
     data = raw_config(p)
     res = data.setdefault("resources", {})
     added, grown = [], []
-    for name, entry in detect().items():
+    hw_on = data.get("detect_hardware", True) is not False
+    found = detect(fresh=fresh, hardware=hw_on, scan=scan)
+    ignored = set(data.get("ignored_hw") or [])
+    by_id = {e["hw_id"]: n for n, e in res.items() if e.get("auto") and e.get("hw_id")}
+    found_ids = {e["hw_id"] for e in found.values() if e.get("hw_id")}
+    present = set()
+    for name, entry in found.items():
+        hid = entry.get("hw_id")
+        if hid:
+            if hid in ignored:
+                continue
+            if hid in by_id:                            # the same device: its first name stays; its note may change
+                n = by_id[hid]
+                present.add(n)
+                if res[n].get("note") != entry["note"] or res[n].get("hw") != entry["hw"]:
+                    res[n].update(note=entry["note"], hw=entry["hw"])
+                    grown.append(n)
+                continue
+            mine = res.get(name)
+            if mine is None:
+                pass
+            elif mine.get("auto") and mine.get("hw_id") and mine["hw_id"] not in found_ids:
+                mine.update(hw_id=hid, note=entry["note"], hw=entry["hw"])    # the same name, plugged in elsewhere
+                by_id[hid] = name
+                present.add(name)
+                grown.append(name)
+                continue
+            elif mine.get("auto") and mine.get("hw_id"):                       # a second one just like it
+                name = "%s-%s" % (name, hid[:4])
+                if name in res:
+                    name = "%s%s" % (name, hid[4:])
+                if name in res:
+                    continue
+            else:
+                continue                                # something you wrote has this name: yours wins
+            res[name] = entry
+            by_id[hid] = name
+            present.add(name)
+            added.append(name)
+            continue
         mine = res.get(name)
         if mine is None:
             res[name] = entry
@@ -802,17 +1536,32 @@ def merge_detected(p, quiet=False):
         elif mine.get("auto") and entry.get("adb_serial") and mine.get("adb_serial") != entry["adb_serial"]:
             mine["adb_serial"] = entry["adb_serial"]    # an emulator started again on another port
             grown.append(name)
-    if added or grown:
+    gone = []
+    try:
+        if hw_on and any(e.get("auto") and e.get("hw") for e in res.values()):
+            b = load_board()
+            busy = {n for h in b["holds"] + b["queue"] for n in (h.get("resources") or [])}
+            gone = forget_gone(res, present, busy)
+            for n in gone:
+                del res[n]
+    except Exception as e:                              # the board can't be read: forget nothing now
+        log_event("forget_skipped", why="%s: %s" % (type(e).__name__, e))
+        gone = []
+    if added or grown or gone:
         write_json(p, data, readable=True)
     if not quiet:
         for n in added:
             print("studio_lock: added %s (%s)" % (n, res[n].get("note", "")))
         for n in grown:
             print("studio_lock: updated %s" % n)
+        for n in gone:
+            print("studio_lock: forgot %s (gone for days)" % n)
     return added, grown
 
 
 def device_connected(entry):
+    if entry.get("hw_id"):
+        return hardware_connected(entry)
     if entry.get("adb_serial"):
         return None if not shutil.which("adb") else any(s == entry["adb_serial"] for s, _ in adb_devices())
     if entry.get("ios_udid"):
@@ -1616,6 +2365,7 @@ def _remove_quiet(p):
 
 
 _DASH_KEY_SLOT = []
+DASHBOARD_HANDOVER = {}
 
 
 def _dashboard_key_kept():
@@ -1627,7 +2377,9 @@ def _dashboard_key_kept():
     _DASH_KEY_SLOT[:] = [was]                           # a later restart hands over under the same name: on Windows
                                                         # the first starter restarts with this name again
     p = path("dashboard.key.%s" % was)
-    key = str((_read_json(p) or {}).get("key") or "")
+    d = _read_json(p) or {}
+    key = str(d.get("key") or "") if isinstance(d, dict) else ""
+    DASHBOARD_HANDOVER["person"] = d.get("person") if isinstance(d, dict) else None   # checked by its signature
     _remove_quiet(p)
     return key if re.match(r"^[A-Za-z0-9_-]{20,64}$", key) else ""
 
@@ -2273,6 +3025,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
             return None
         bits = [x for x, on in (("its agent is waiting on it", first["blocked"]), ("it's quick", first["dur"] <= 5),
                                 ("it has waited longest", first["waited"] >= FAIR_AFTER_MINUTES)) if on]
+        PLAN_NOTE["wait"] = float(sched["me"][0])
         return "letting %s (%r) start first%s; yours starts in about %s (Studio Lock 4 planner)" % (
             first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
     except Exception as e:
@@ -2302,6 +3055,132 @@ def ends_at(h):
         return "unknown"
 
 
+# ---------------------------------------------------------------- Studio Lock 4: numbers the history keeps for metrics
+# Small numbers only, never words about the person: what room there was when a job was told to wait, what was
+# predicted and what happened, who changed what. Old rows without these fields are read as they always were.
+
+_PROJECTS = {}
+LAST_ROOM = {}              # the room and the ask at this process's last booking try (for the history rows)
+PLAN_NOTE = {}              # the planner's own estimate for the last try: {"wait": minutes}
+
+
+def project_of(cwd=None):
+    """The folder name of the git project a job runs in (the folder that holds .git, looked for upward from its
+    folder), else the folder's own name. Never a path."""
+    try:
+        d = os.path.abspath(cwd or os.getcwd())
+    except OSError:
+        return None
+    if d in _PROJECTS:
+        return _PROJECTS[d]
+    top, cur = None, d
+    for _ in range(16):
+        if os.path.exists(os.path.join(cur, ".git")):
+            top = cur
+            break
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
+    base = top or d
+    home = os.path.abspath(os.path.expanduser("~"))
+    name = None if os.path.dirname(base) == base or os.path.normcase(base) == os.path.normcase(home) else \
+        (os.path.basename(base.rstrip("/\\")) or None)
+    if name:
+        try:
+            import getpass
+            mine = {w.lower() for w in re.split(r"[^0-9A-Za-z]+", getpass.getuser()) if len(w) > 2}
+        except Exception:
+            mine = set()
+        if mine & {w.lower() for w in re.split(r"[^0-9A-Za-z]+", name)}:
+            name = None                                 # a folder named after the person is no project name
+    name = name[:60] if name else None
+    if len(_PROJECTS) > 64:
+        _PROJECTS.clear()
+    _PROJECTS[d] = name
+    return name
+
+
+def agent_of(owner, own=False):
+    """claude, codex, antigravity... from the owner's own spelling (claude@folder) or the agent's environment."""
+    o = str(owner or "")
+    if "@" in o:
+        return o.split("@", 1)[0][:30] or None
+    low = o.lower()
+    for a in AGENT_PROGRAMS | {"claude", "codex", "gemini", "cursor", "opencode", "antigravity"}:
+        if low == a or low.startswith(a + "-"):
+            return a
+    return next((a for k, a in AGENT_ENV if os.environ.get(k)), None) if own else None
+
+
+def by_whom():
+    """person or agent: an agent's command runs under an agent program, a person's does not."""
+    try:
+        return "agent" if parent_agent() or any(os.environ.get(k) for k, _ in AGENT_ENV) else "person"
+    except Exception:
+        return "person"
+
+
+def avail_mb():
+    """(free memory in MB, pressure) as the system says now; (None, None) when it can't be read."""
+    try:
+        ms = mem_state()
+        return (int(ms["avail_gb"] * 1024) if ms.get("avail_gb") is not None else None), ms.get("pressure")
+    except Exception:
+        return None, None
+
+
+def wait_id_for(owner, job, first, ticket=None):
+    """One id for a job's whole wait: its ticket, else a short hash of who, what and when it joined the line."""
+    import hashlib
+    return ticket or "w" + hashlib.sha1(("%s|%s|%s" % (owner, job, first)).encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def room_snapshot(b, lv, budget_cores, c, wait_id):
+    """What room there was when a job was decided on, as plain numbers (memory and the commit limit in MB, free
+    cores against the budget, free graphics percent, the line's length) and what the job asked for."""
+    out = {"wait_id": wait_id, "queue_depth": len(b.get("queue") or []), "ask_mb": int((c.get("mem_gb") or 0) * 1024),
+           "ask_cores": c.get("cpu"), "ask_gpu": bool(c.get("gpu"))}
+    if lv.get("avail_gb") is not None:
+        out["avail_mb"] = int(lv["avail_gb"] * 1024)
+    if lv.get("commit_free_gb") is not None:
+        out["commit_free_mb"] = int(lv["commit_free_gb"] * 1024)
+    try:
+        out["cores_free"] = max(0, round(budget_cores - booked(b)[0], 1))
+    except Exception:
+        pass
+    if lv.get("gpu") is not None:
+        out["gpu_free"] = max(0, round(100 - lv["gpu"]))
+    if PLAN_NOTE.get("wait") is not None:
+        out["predicted_wait_minutes"] = round(PLAN_NOTE["wait"], 1)
+    return out
+
+
+def room_fields(owner, job):
+    """The room numbers of this process's last try for this job (empty when it was another job's)."""
+    return dict(LAST_ROOM.get("fields") or {}) if LAST_ROOM.get("for") == (owner, job) else {}
+
+
+def log_machine_row(cfg):
+    """One `machine` row a day, or whenever the computer's size, system or Studio Lock's version changes: memory,
+    cores, the graphics card and its memory, the system, and the lasting machine id (a hash, never the name)."""
+    import platform
+    try:
+        total, _ = _mem()
+        sig = [round(total or 0, 1), os.cpu_count(), platform.system() + " " + platform.release(), __version__]
+        stamp, today = path("machine-row.json"), now().strftime("%Y-%m-%d")
+        old = _read_json(stamp, {}) or {}
+        if old.get("day") == today and old.get("sig") == sig:
+            return
+        card = max(gpu_cards().get("cards") or [{}], key=lambda x: x.get("total_gb") or 0)
+        log_event("machine", total_memory_mb=int((total or 0) * 1024), cores=os.cpu_count(),
+                  gpu_model=(card.get("name") or None), gpu_vram_mb=int((card.get("total_gb") or 0) * 1024) or None,
+                  os=sig[2], studio_lock=__version__, host_id=machine_identity(cfg)["id"])
+        write_json(stamp, {"day": today, "sig": sig})
+    except Exception as e:                              # a note about the computer is never worth a failed booking
+        log_event("machine_skipped", why="%s: %s" % (type(e).__name__, e))
+
+
 def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False, cmd_key=None, extra=None):
     """One try. `extra` (milestone 3) carries a ticket's id, runner, lane, level and ready-by time onto its queue
     entry and its booking."""
@@ -2311,6 +3190,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     if why:                                             # final: nobody joins the line while the glass is broken
         return False, why
     v4, night = v4_owner(owner), extra.get("lane") == "overnight"
+    project, PLAN_NOTE["wait"] = extra.pop("project", None) or project_of(where), None
     slow = not is_light(c) or c["gpu"] or night
     if v4 and c["gpu"] and not c.get("gpu_gb") and not c.get("gpu_multi") and gpu_cards()["unified"]:
         c = dict(c, gpu_shared=True)                    # unified memory: the memory rules cover graphics
@@ -2350,7 +3230,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         cores = dict(cpu=0, soft_cpu=c["cpu"]) if c.get("basis") else dict(cpu=c["cpu"])
         entry = dict({"owner": owner, "job": job, "type": task_type, "resources": names, "mem_gb": c["mem_gb"],
                       "gpu": c["gpu"], "expected_minutes": minutes, "waiting_on_purpose": blocked,
-                      "host": socket.gethostname()}, **dict(cores, **extra))
+                      "host": socket.gethostname(), "project": project}, **dict(cores, **extra))
         waiter = blocked and via in ("run", "claim")    # the process waiting on purpose: is it still there?
         entry.update(wait_pid=os.getpid() if waiter else None, wait_pid_start=pid_start(os.getpid()) if waiter
                      else None)
@@ -2367,10 +3247,13 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                         and not observing(cfg, pr))
             m["beside"], m["encoders"] = pr["data"].get("stuck_beside_minutes"), cfg.get("encoders")
             why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"]) or disk_refusal(cfg, b, c, where)
+            budget0 = m["budget_cores"]
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
         else:
             why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
+            budget0 = m["budget_cores"]
         why = held or why
+        wait_id = wait_id_for(owner, job, first, extra.get("ticket"))
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
         def arbiter(bb):
@@ -2399,8 +3282,14 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                     why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])   # paused jobs made room
         if not why and (k is not None or v4):
             why = arbiter(b)
+        try:
+            LAST_ROOM.update(**{"for": (owner, job), "fields": room_snapshot(b, lv, budget0, c, wait_id)})
+        except Exception:
+            LAST_ROOM.clear()
         if why:
             entry.update(seen=iso(), seen_clock=clock_stamp())
+            said = redact(neutral(why), names=True)     # what the dashboard shows: the redacted text the logs keep,
+            entry["why"] = said if q is None or reason_changed(q.get("why"), said) else q.get("why")  # in words only
             if q is None:
                 b["queue"].append(entry)
                 save_board(b)
@@ -2415,10 +3304,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
                 "started": iso(), "expected_minutes": minutes, "pid": pid, "pid_start": pid_start(pid),
                 "host": socket.gethostname(), "mem_gb": c["mem_gb"], "gpu": c["gpu"],
-                "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
+                "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"]),
+                "project": project, "wait_id": wait_id}
         hold.update(cores, queued=queued_at(entry))     # its [name] stays the same once it runs
         hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in",
-                                                             "pausable", "runner_pid", "runner_start")})
+                                                             "pausable", "runner_pid", "runner_start", "origin")})
         if cmd_key:
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
@@ -2473,13 +3363,18 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             extra = {"cmd_key": cmd_key} if cmd_key else {}
             if c.get("basis"):
                 extra["cost_basis"] = c["basis"]
+            log_machine_row(cfg)
+            room = {k: v for k, v in room_fields(owner, job).items() if k not in ("ask_mb", "ask_cores")}
+            if c.get("gpu_gb"):
+                room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
                       mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=got["id"],
-                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), **extra)
+                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), project=got.get("project"),
+                      agent=agent_of(owner, own=True), via=got.get("origin") or via, **dict(room, **extra))
             return got
         extra = {"cmd_key": cmd_key} if cmd_key else {}
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
-                  **extra)
+                  project=project_of(), **dict(room_fields(owner, job), **extra))
         LAST_BUSY["why"] = got
         if lockdown():                                  # final: never waits or queues while the glass is broken
             say("BUSY, %s. Don't run it again until they do." % got, state="stopped", why=got, exit_code=BUSY)
@@ -2546,7 +3441,9 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         row = dict(owner=owner, job=h.get("job"), type=h.get("type"), resources=h.get("resources"), hold=h["id"],
                    cpu=asked_cpu(h), mem_gb=h.get("mem_gb"), gpu=h.get("gpu"), job_key=job_key(h.get("job")),
                    expected_minutes=exp, held_minutes=round(held, 1) if held is not None else None,
-                   off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome)
+                   off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome,
+                   project=h.get("project"), agent=agent_of(owner), via=h.get("origin") or h.get("via"),
+                   wait_id=h.get("wait_id"))
         if exit_code is not None:
             row["exit_code"] = exit_code
         if h.get("cmd_key"):
@@ -2554,6 +3451,8 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         if "crowd" in h:                                # Studio Lock 4: did anything else run next to it?
             row["crowded"] = bool(h.get("crowd")) or others > 0
         row.update(measured or {})
+        if row.get("gpu_mem_gb") is not None:
+            row["peak_gpu_mb"] = int(float(row["gpu_mem_gb"]) * 1024)
         row.update(extra or {})
         mark_sleep(row, slept_seconds(h.get("clock")))
         mark_disturbed(row)
@@ -4233,7 +5132,7 @@ def snapshot(cfg, offers=False):
     def job(h, waiting=False):
         started = queued_at(h) if waiting else h.get("started")
         age = (minutes_since(started) or 0) - (0 if waiting else (slept_seconds(h.get("clock")) or 0) / 60)
-        out = {"owner": h.get("owner"), "job": h.get("job"), "type": h.get("type"),
+        out = {"owner": h.get("owner"), "job": shown_job(h.get("job")), "type": h.get("type"),
                "resources": h.get("resources") or [], "cpu": asked_cpu(h), "memory_gb": h.get("mem_gb"),
                "gpu": bool(h.get("gpu")), "since": started, "minutes": round(age, 1)}
         if not waiting:
@@ -4247,6 +5146,7 @@ def snapshot(cfg, offers=False):
 
     def waiting_job(i, q, sc, parts):
         return dict(job(q, True), position=i + 1, name=handle(q), score=round(sc, 1), priority=explain(parts),
+                    why=WHY_WORDS.get(q.get("why"), q.get("why")) if isinstance(q.get("why"), str) else None,
                     level=level_of(q, pr)[0], parts=[{"why": w, "points": round(p, 1)} for w, p in parts])
     devices = []
     held = {n for h in b["holds"] for n in (h.get("resources") or [])}
@@ -4256,7 +5156,8 @@ def snapshot(cfg, offers=False):
         h = next((h for h in b["holds"] if name in (h.get("resources") or [])), None)
         devices.append({"name": name, "note": entry.get("note", ""), "gpu": bool(entry.get("gpu")),
                         "down": b["down"].get(name, {}).get("why"),
-                        "held_by": {"owner": h["owner"], "job": h["job"], "since": h["started"]} if h else None})
+                        "held_by": {"owner": h["owner"], "job": shown_job(h["job"]), "since": h["started"]}
+                        if h else None})
     ds, ident = disk_state(), machine_identity(cfg)
     gfx = gpu_cards() if any(h.get("gpu") for h in b["holds"]) or gpu else {"cards": [], "unified": None}
     gfx = dict(gfx, cards=[dict({k: (round(v, 1) if isinstance(v, float) else v) for k, v in c_.items()
@@ -4287,7 +5188,7 @@ def snapshot(cfg, offers=False):
         "guard": guard_status(), "service": {"running": bool(service_alive())},
         "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
         "observe_until": observe_until(cfg, pr), "lockdown": lockdown(),
-        "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
+        "tickets": [dict({x: t_.get(x) for x in ("id", "state", "owner")}, job=shown_job(t_.get("job"))) for t_ in
                     (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
     }
 
@@ -4374,6 +5275,223 @@ def status_text(cfg):
     return "\n".join(lines), s
 
 
+# ================================================================ Studio Lock 4: fixed numbers from the history
+# `studio_lock metrics` answers the same questions every time, from the history alone: how much was run and waited,
+# why jobs were told to wait, how well bookings fit what the jobs used. Nothing here is read from the person: presence
+# and mode rows are never counted, and no row is kept per time of day.
+
+METRICS_SCHEMA = 1
+GUARD_KINDS = ("guard_pause", "guard_resume", "priority_pause", "guard_relief")
+BUSY_CAUSES = (                                         # (cause, a pattern in the reason Studio Lock gave)
+    ("device_down", r"\bis down\b"),
+    ("device_taken", r"signed out by|in use without a booking"),
+    ("lockdown", r"break the glass|broke the glass|locked down|lockdown"),
+    ("person", r"the person at this computer"),
+    ("graphics", r"graphics card"),
+    ("processor", r"processor at|computer is busy"),
+    ("room", r"not enough room"),
+    ("memory", r"memory|commit limit"),
+    ("disk", r"\bdisk\b|free space"),
+    ("overnight", r"overnight|tonight"),
+    ("queue", r"waiting behind|start first|your turn|ticket cap|\bline\b"),
+)
+
+
+def busy_cause(why):
+    """One word for why a job was told to wait (see BUSY_CAUSES), from the reason Studio Lock wrote."""
+    low = str(why or "").lower()
+    for cause, pat in BUSY_CAUSES:
+        if re.search(pat, low):
+            return cause
+    return "other"
+
+
+def _metric_group():
+    return {"jobs": 0, "claimed": 0, "waited_jobs": 0, "minutes_waited": 0.0, "longest_wait_minutes": 0.0,
+            "minutes_run": 0.0, "failed_runs": 0, "stopped_runs": 0, "busy_by_cause": {}, "guard_actions": {},
+            "booked_core_minutes": 0.0, "used_core_minutes": 0.0, "booked_gb_minutes": 0.0, "peak_gb_minutes": 0.0,
+            "measured_jobs": 0, "sized_by_learned_cost": 0, "sized_known": 0, "missed_jobs": 0,
+            "missed_minutes": 0.0, "_causes": {}, "_waits": {}, "_room": set()}
+
+
+TURN_CAUSES = ("queue", "overnight")      # only a wait for a turn can be a missed chance; a shortage never is
+
+
+def _measured(r, k):
+    """A measurement from a released row, also where a sleep or a memory emergency moved it aside."""
+    v = _num(r.get(k))
+    if v is None:
+        for where in ("measured_across_sleep", "measured_disturbed"):
+            m = r.get(where)
+            if isinstance(m, dict) and _num(m.get(k)) is not None:
+                return _num(m.get(k))
+    return v
+
+
+def metrics_compute(rows, by="owner"):
+    """{"combined": {...}, "groups": {name: {...}}} from history rows. Every group has the same fields. A job's
+    wait is told apart by its wait_id (its ticket, or its place in the line) when the row has one, else by who and
+    what, so two waits of one job are two waits."""
+    groups, every = {}, _metric_group()
+
+    def key(r):
+        return str((r.get("project") if by == "project" and r.get("project") else r.get("owner")) or "?")[:60]
+
+    def each(r):
+        k = key(r)
+        return (groups.setdefault(k, _metric_group()), every) if k != "?" else ()      # no owner: counted nowhere
+
+    def wid(r):
+        return r.get("wait_id") or (r.get("owner"), r.get("job"))
+    for r in rows:
+        kind, held = r.get("kind"), _num(r.get("held_minutes"))
+        if kind == "claimed":
+            w = max(0.0, _num(r.get("waited_minutes")) or 0.0)
+            for g in each(r):
+                g["claimed"] += 1
+                g["waited_jobs"] += 1 if w > 0 else 0
+                g["minutes_waited"] += w
+                g["longest_wait_minutes"] = max(g["longest_wait_minutes"], w)
+                if r.get("cost_source"):
+                    g["sized_known"] += 1
+                    g["sized_by_learned_cost"] += 1 if r["cost_source"] == "measured" else 0
+                g["_waits"][wid(r)] = g["_waits"].get(wid(r), 0.0) + w
+        elif kind == "released":
+            cpu, mem = _num(r.get("cpu")) or 0.0, _num(r.get("mem_gb")) or 0.0
+            avg, peak = _measured(r, "avg_cores"), _measured(r, "peak_mem_gb")
+            for g in each(r):
+                g["jobs"] += 1
+                g["minutes_run"] += held or 0.0
+                g["failed_runs"] += 1 if r.get("outcome") == "failed" else 0
+                g["stopped_runs"] += 1 if r.get("outcome") == "stopped" else 0
+                if held and avg is not None and peak is not None:
+                    g["measured_jobs"] += 1
+                if held and avg is not None and cpu > 0:       # booked nothing: nothing to compare it with
+                    g["booked_core_minutes"] += cpu * held
+                    g["used_core_minutes"] += min(avg, cpu) * held
+                if held and peak is not None and mem > 0:
+                    g["booked_gb_minutes"] += mem * held
+                    g["peak_gb_minutes"] += min(peak, mem) * held
+        elif kind == "busy":
+            cause = busy_cause(r.get("why"))
+            ask, free, commit = _num(r.get("ask_mb")), _num(r.get("avail_mb")), _num(r.get("commit_free_mb"))
+            cores, ask_c, gpu = _num(r.get("cores_free")), _num(r.get("ask_cores")), _num(r.get("gpu_free"))
+            room = (ask is not None and free is not None and free >= ask and (commit is None or commit >= ask)
+                    and cores is not None and ask_c is not None and cores >= ask_c
+                    and (not r.get("ask_gpu") or (gpu is not None and gpu >= 50)))
+            for g in each(r):
+                g["_causes"].setdefault(wid(r), set()).add(cause)   # a job retried ten times counts once per cause
+                if room and cause in TURN_CAUSES:
+                    g["_room"].add(wid(r))
+        elif kind in GUARD_KINDS and not (kind == "guard_relief" and r.get("done") is False):
+            for g in (each(r) if r.get("owner") else (every,)):
+                g["guard_actions"][kind] = g["guard_actions"].get(kind, 0) + 1
+    for g in list(groups.values()) + [every]:
+        for jk, causes in g.pop("_causes").items():
+            for c in causes:
+                g["busy_by_cause"][c] = g["busy_by_cause"].get(c, 0) + 1
+        for jk in g.pop("_room"):                           # told to wait while the room to start was there
+            g["missed_jobs"] += 1
+            g["missed_minutes"] += g["_waits"].get(jk, 0.0)
+        g.pop("_waits")
+    return {"combined": every, "groups": groups}
+
+
+def _metric_row(name, g, scope):
+    run, used = g["minutes_run"], g["measured_jobs"]
+    ratio = lambda a, b: round(a / b, 2) if b else None             # noqa: E731
+    return {"schema": METRICS_SCHEMA, "scope": scope, "name": name, "jobs": g["jobs"], "claimed": g["claimed"],
+            "waited_jobs": g["waited_jobs"], "minutes_waited": round(g["minutes_waited"], 1),
+            "minutes_run": round(run, 1), "waiting_per_running_minute": ratio(g["minutes_waited"], run),
+            "failed_runs": g["failed_runs"], "stopped_runs": g["stopped_runs"],
+            "busy_by_cause": dict(sorted(g["busy_by_cause"].items())),
+            "measured_jobs": used, "booked_core_minutes": round(g["booked_core_minutes"], 1),
+            "used_core_minutes": round(g["used_core_minutes"], 1),
+            "cores_used_of_booked": ratio(g["used_core_minutes"], g["booked_core_minutes"]),
+            "booked_gb_minutes": round(g["booked_gb_minutes"], 1),
+            "peak_gb_minutes": round(g["peak_gb_minutes"], 1),
+            "memory_used_of_booked": ratio(g["peak_gb_minutes"], g["booked_gb_minutes"]),
+            "share_sized_by_learned_cost": ratio(g["sized_by_learned_cost"], g["sized_known"]),
+            "longest_wait_minutes": round(g["longest_wait_minutes"], 1),
+            "guard_actions": dict(sorted(g["guard_actions"].items())),
+            "missed_opportunities": {"jobs": g["missed_jobs"], "minutes": round(g["missed_minutes"], 1),
+                                     "meaning": "jobs told to wait only for a turn (the line or the overnight lane) while free memory, cores and graphics all covered what they asked for"}}
+
+
+def metrics(days=30, as_json=False, by="owner", rows=None):
+    rows = read_history(days=days) if rows is None else rows
+    m = metrics_compute(rows, by)
+    table = [_metric_row("all", m["combined"], "combined")] + [
+        _metric_row(n, g, by) for n, g in sorted(m["groups"].items(), key=lambda kv: -kv[1]["minutes_run"])]
+    if as_json:
+        print(json.dumps({"schema": METRICS_SCHEMA, "studio_lock": __version__, "days": days, "by": by,
+                          "rows": table}, indent=1))
+        return 0
+    print("Studio Lock metrics, last %d days, by %s (%s)" % (days, by, history_path()))
+    pct = lambda v: "n/a" if v is None else "%d%%" % round(100 * v)   # noqa: E731
+    for t in table:
+        print("%s" % ("combined" if t["scope"] == "combined" else "%s %s" % (by, t["name"])))
+        print("  jobs %d (%d failed, %d stopped), %.0f min run; %d of %d waited, %.0f min in all, longest %.0f min, "
+              "%s min waiting per min running" % (
+                  t["jobs"], t["failed_runs"], t["stopped_runs"], t["minutes_run"], t["waited_jobs"], t["claimed"],
+                  t["minutes_waited"], t["longest_wait_minutes"], "n/a" if t["waiting_per_running_minute"] is None
+                  else t["waiting_per_running_minute"]))
+        print("  told to wait by: %s" % (", ".join("%s %d" % kv for kv in t["busy_by_cause"].items()) or "nothing"))
+        print("  booked vs used (%d measured jobs): cores used %s of booked, memory peak %s of booked; sized by "
+              "learned cost: %s" % (t["measured_jobs"], pct(t["cores_used_of_booked"]),
+                                    pct(t["memory_used_of_booked"]), pct(t["share_sized_by_learned_cost"])))
+        mo = t["missed_opportunities"]
+        print("  guard actions: %s; held back for a turn although there was room: %d job%s, %.0f min" % (
+            ", ".join("%s %d" % kv for kv in t["guard_actions"].items()) or "none", mo["jobs"],
+            "" if mo["jobs"] == 1 else "s", mo["minutes"]))
+    return 0
+
+
+_SEG = r"[^\\/\"']+?(?=[\\/\"']|$)"          # one folder name, spaces allowed, up to a separator or the end
+HOME_PATH = re.compile(r"(?:\\\\[^\\/\s]+[\\/]+(?:Users|home|homes|profiles)[\\/]+|[A-Za-z]:[\\/]+Users[\\/]+|"
+                       r"/mnt/[a-z]/Users/+|/Users/+|/home/+)" + _SEG, re.I)
+
+
+def scrub_home(text):
+    """A name with the person's home folder written as ~ (also with spaces, WSL and network homes) and every part
+    of their account name as <user>."""
+    if text is None:
+        return None
+    text = HOME_PATH.sub("~", str(text))
+    try:
+        import getpass
+        parts = [w for w in re.split(r"[^0-9A-Za-z]+", getpass.getuser()) if len(w) >= 3]
+    except Exception:
+        parts = []
+    for w in sorted(parts, key=len, reverse=True):
+        text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(w), "<user>", text, flags=re.I)
+    return text
+
+
+def export_month(month, out=None):
+    """A redacted file of one month: the numbers above (combined and per owner) and one line per finished job
+    with its owner and its job name (secrets redacted). No times: nothing in it is a timeline of the person."""
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month or ""):
+        sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
+    rows = [r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)]
+    m = metrics_compute(rows, "owner")
+    jobs = [{"owner": scrub_home(str(r.get("owner") or "?")[:60]), "project": scrub_home(r.get("project")),
+             "job": scrub_home(redact(r.get("job"), names=True))[:80],
+             "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
+             "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
+             "memory_gb": _num(r.get("mem_gb")), "peak_cores": _measured(r, "peak_cores"),
+             "peak_memory_gb": _measured(r, "peak_mem_gb")}
+            for r in rows if r.get("kind") == "released" and r.get("owner")]
+    doc = {"schema": METRICS_SCHEMA, "kind": "studio-lock-export", "month": month, "studio_lock": __version__,
+           "combined": _metric_row("all", m["combined"], "combined"),
+           "owners": [_metric_row(scrub_home(n), g, "owner") for n, g in sorted(m["groups"].items())], "jobs": jobs}
+    dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
+    write_json(dest, doc, readable=True)
+    print("studio_lock: wrote %s (%d jobs, owners and job names kept; no times, no secrets, nothing about the person)"
+          % (dest, len(jobs)))
+    return 0
+
+
 def history(days):
     rows = read_history(days=days)                      # read once: the history file can be large
     w = _week(days, rows)
@@ -4402,16 +5520,205 @@ def history(days):
 
 # ---------------------------------------------------------------- the dashboard: a live page on this computer only
 
-def dashboard(cfg_path, port, open_browser):
+def shown_job(job):
+    """A job's name as the report and the page show it: anything that looks like a secret becomes ***."""
+    return redact(job, names=True) if isinstance(job, str) else job
+
+
+WHY_WORDS = {"presence": "it waits while you are at the computer, so more is kept for you"}   # a code the logs keep
+DASH_VIEWS = ("now", "queue", "why", "cleanup")
+DASH_CARDS = ("bench", "running", "waiting", "devices", "week")
+DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system"}
+DASH_FLOOR = {"views": ["now"], "cards": ["running", "waiting"]}
+DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark")}
+WHY_KINDS = ("reorder", "busy", "claimed", "released", "guard_pause", "priority_pause", "cleanup", "mode", "break_glass",
+             "restore", "down", "up", "ticket_canceled")
+WHY_FIELDS = ("time", "kind", "owner", "job", "outcome", "mode", "by", "resource", "held_minutes", "waited_minutes",
+              "program", "stopped")
+
+
+HANDLE_RE = re.compile(r"^(q[0-9a-f]{6}|t[0-9a-f]{8})$")     # handle(): a ticket's id, or q and 6 hex letters
+
+
+def dashboard_reorder(keys, moved=None):
+    """The person dropped a waiting job somewhere new on the Queue view (their confirmed session only). `keys` is the
+    line in its new order, by the names in [brackets]; `moved` names the job they moved, when the page knows it. In
+    My order the drop sets the order; in Auto it is a nudge, kept like `priority nudge`: moved up, it goes before the
+    job now after it; moved down, the job now before it goes first (Studio Lock learns from it and, after a few the
+    same way, offers a rule). Only the order changes: never a level, a running job or the mode. Saved in the signed
+    priorities file, under its lock."""
+    try:
+        b = load_board()
+        with priorities_lock():
+            return _dashboard_reorder(b, keys, moved)
+    except BoardError as e:
+        return 503, {"error": str(e)}
+
+
+def _dashboard_reorder(b, keys, moved):
+    pr = load_priorities()
+    line = [handle(q) for q, _, _ in ranked(b["queue"], pr, planner_knowledge(), week_hours() if b["queue"] else {})]
+    found = {handle(q): q for q in b["queue"]}
+    if set(keys) - set(line):
+        return 409, {"error": "the line changed; look again", "line": line}
+    was = [k for k in line if k in keys]
+    if was == keys:
+        return 200, {"done": "nothing moved", "line": line}
+    d = json.loads(json.dumps(pr["data"]))
+    if moved is None:                                   # the one job whose move explains the new order, if any
+        moved = next((k for k in keys if was.index(k) != keys.index(k) and
+                      [y for y in was if y != k] == [y for y in keys if y != k]), None)
+    up = None
+    if moved is not None:                               # judged by its new neighbors, so a line that shifted a little
+        i = keys.index(moved)                           # since the page last looked still reads the same
+        if i + 1 < len(keys) and was.index(keys[i + 1]) < was.index(moved):
+            up = True
+        elif i > 0 and was.index(keys[i - 1]) > was.index(moved):
+            up = False
+    if d.get("mode", "auto") == "auto":
+        if up is None:
+            return 400, {"error": "move one job at a time", "line": line}
+        first, then = (moved, keys[i + 1]) if up else (keys[i - 1], moved)
+        qa, qb = found[first], found[then]
+        feat = lambda q: [str(q.get("owner")), q.get("type") or "other", hour_bucket()]
+        d["nudges"] = (d.get("nudges") or [])[-199:] + [{"time": iso(), "a": feat(qa), "b": feat(qb)}]
+        d["pins"] = [p for p in d.get("pins") or [] if (minutes_since(p.get("time")) or 1e9) < PIN_HOURS * 60][
+            -49:] + [{"time": iso(), "a": first, "b": then}]
+        what = "%s %r goes before %s %r (a nudge from the dashboard; Studio Lock learns from it)" % (
+            qa.get("owner"), redact(qa.get("job")), qb.get("owner"), redact(qb.get("job")))
+        done = "A nudge: Studio Lock moves it %s and learns from it. Jobs that waited over %d min keep their place." % (
+            "up" if up else "down", FAIR_AFTER_MINUTES)
+    else:
+        d["order"] = {"time": iso(), "keys": list(keys)}
+        what = "the line becomes %s (dragged on the dashboard)" % ", ".join(keys)
+        done = "Your order is set. High and Urgent jobs, and jobs that waited over %d min, still go first." % (
+            FAIR_AFTER_MINUTES)
+    try:
+        save_priorities(d)
+    except OSError as e:
+        return 507, {"error": disk_full_text() if disk_full(e) else str(e)}
+    for k in [moved] if up is not None else [k for k in keys if was.index(k) != keys.index(k)]:
+        log_event("reorder", owner=found[k].get("owner"), job=found[k].get("job"), why="moved %s by you" % (
+            "up" if (up if k == moved else keys.index(k) < was.index(k)) else "down"))
+    log_event("priority", action="reorder", what=what)
+    audit("setting", "priority: %s" % what, by="the person, on the dashboard")
+    return 200, {"done": done}
+
+
+def dashboard_settings_check(d):
+    """The person's dashboard choices in their one small shape, or None: which views and cards show and in what
+    order, compact or roomy, light, dark or the system's. Nothing else is ever kept."""
+    if not isinstance(d, dict) or set(d) - set(DASH_DEFAULT):
+        return None
+    out = json.loads(json.dumps(DASH_DEFAULT))
+    for k, known in (("views", DASH_VIEWS), ("cards", DASH_CARDS)):
+        v = d.get(k, out[k])
+        if not isinstance(v, list) or len(v) > len(known) or len(set(map(str, v))) != len(v) or \
+                not all(isinstance(x, str) and x in known for x in v):
+            return None
+        out[k] = list(v)
+    for k, known in DASH_CHOICES.items():
+        if d.get(k, out[k]) not in known:
+            return None
+        out[k] = d.get(k, out[k])
+    if not set(DASH_FLOOR["views"]) <= set(out["views"]) or not set(DASH_FLOOR["cards"]) <= set(out["cards"]):
+        return None                                     # what runs and who waits can never be hidden
+    return out
+
+
+def dashboard_settings():
+    """Kept per computer, in a private file in Studio Lock's home (never synced anywhere)."""
+    return dashboard_settings_check(_read_json(path("dashboard-settings.json"), None)) or \
+        json.loads(json.dumps(DASH_DEFAULT))
+
+
+def dashboard_why(limit=40):
+    """The latest decisions from the history, newest first, in a few plain fields. A waiting job's reason shows
+    only when it changed in words, the way tickets keep theirs."""
+    out, last = [], {}
+    for r in read_history(days=3, tail_bytes=600_000):
+        if r.get("kind") not in WHY_KINDS:
+            continue
+        why = r.get("explanation") or r.get("why") or r.get("timing_why")
+        if r["kind"] == "busy":
+            key = (r.get("owner"), r.get("job"))
+            if not reason_changed(last.get(key), why):
+                continue
+            last[key] = why
+        row = {k: r.get(k) for k in WHY_FIELDS if r.get(k) is not None}
+        if "job" in row:
+            row["job"] = shown_job(row["job"])
+        if why:
+            why = redact(neutral(str(why)), names=True)
+            row["why"] = WHY_WORDS.get(why, why)
+        out.append(row)
+    return out[-limit:][::-1]
+
+
+_DISK_SEEN = {}
+
+
+_DISK_LOCK = threading.Lock()
+
+
+def dashboard_cleanup(disk=False):
+    """The leftovers report, and on request the reclaimable disk space: read only, nothing is stopped or deleted. The
+    dashboard itself (and anything it started) is never listed."""
+    out = {"leaks": [], "disk": None}
+    try:
+        t = proc_table()
+        mine = subtree(t, os.getpid()) if t else {os.getpid()}
+        out["leaks"] = [x for x in leaks(t) if x["pid"] not in mine]
+    except Exception as e:                              # the report is extra; the page never fails for it
+        log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
+    if disk:
+        with _DISK_LOCK:                                # one scan at a time; the others wait and reuse it
+            got = _DISK_SEEN.get("report")
+            if not got or time.time() - got[0] > 300:   # a scan takes seconds: reused for five minutes
+                try:
+                    got = (time.time(), disk_items())
+                except Exception as e:
+                    log_event("disk_skipped", why="%s: %s" % (type(e).__name__, e))
+                    got = (time.time(), {"items": [], "free_gb": None})
+                _DISK_SEEN["report"] = got
+            out["disk"] = got[1]
+    return out
+
+
+def dashboard_command():
+    """(How the person starts this file, a note) for the commands the page shows. The path is quoted (in double
+    quotes on Windows, for cmd and PowerShell alike); a path that can't be shown safely becomes the bare file name,
+    with the note to run it from Studio Lock's folder."""
+    py = os.path.basename(sys.executable or "python")
+    py = re.sub(r"(?i)\.exe$", "", py)
+    py = py if re.match(r"^[\w.-]+$", py) else "python"
+    here, name = os.path.dirname(SCRIPT_FILE), os.path.basename(SCRIPT_FILE)
+    if os.path.abspath(os.getcwd()) == here:
+        return "%s %s" % (py, name), ""
+    q = shell_arg(SCRIPT_FILE)
+    if q and IS_WIN:
+        q = '"%s"' % q[1:-1]                            # the safe characters only, so double quotes hold it too
+    return ("%s %s" % (py, q), "") if q else ("%s %s" % (py, name), "Run it from the Studio Lock folder.")
+
+
+def dashboard_server(cfg_path, port, token, person):
+    """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}: True only once the person confirmed
+    at their own terminal that this run is theirs, which alone lets the page reorder the line."""
     import hmac
     import http.server
     import socketserver
     import urllib.parse
-    token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
-    page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__)
+    page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__).replace(
+        "__COMMAND__", json.dumps(dashboard_command()[0]).replace("<", "\\u003c")).replace(
+        "__WHERE__", json.dumps(dashboard_command()[1]))
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
 
+    def keyed(headers):
+        return hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
+
     class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 15                                    # a client that stops sending is let go
+
         def log_message(self, *a):
             pass
 
@@ -4442,31 +5749,65 @@ def dashboard(cfg_path, port, open_browser):
                 if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
                     return self.send(403, "Open the address `studio_lock dashboard` printed: it includes the page's "
                                           "key.", "text/plain; charset=utf-8")
-                return self.send(200, page, "text/html; charset=utf-8")
-            if not hmac.compare_digest(str(self.headers.get("x-studio-token") or "").encode("utf-8"),
-                                       token.encode("utf-8")):
+                return self.send(200, page.replace("__SETTINGS__", json.dumps(dashboard_settings())),
+                                 "text/html; charset=utf-8")
+            if not keyed(self.headers):
                 return self.send(403, '{"error":"send the x-studio-token header (the key in the printed address)"}')
             if route == "/api/status":
                 try:
-                    return self.send(200, json.dumps(snapshot(load_config(cfg_path))))
+                    return self.send(200, json.dumps(dict(snapshot(load_config(cfg_path)),
+                                                          dashboard={"reorder": bool(person["on"])})))
                 except BoardError as e:
                     return self.send(503, json.dumps({"error": str(e)}))
             if route == "/api/history":
                 return self.send(200, json.dumps(week(14)))
+            if route == "/api/why":
+                return self.send(200, json.dumps({"decisions": dashboard_why()}))
+            if route == "/api/cleanup":                 # read only: nothing here stops or deletes anything
+                return self.send(200, json.dumps(dashboard_cleanup(
+                    disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
+            if route == "/api/settings":
+                return self.send(200, json.dumps(dashboard_settings()))
             return self.send(404, '{"error":"not found"}')
 
         def do_POST(self):
             if not self.host_ok() or self.headers.get("origin") not in origin_ok:
                 return self.send(403, '{"error":"only this page can change the mode"}')
-            if self.path != "/api/mode" or not hmac.compare_digest(
-                    str(self.headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8")):
+            if self.path not in ("/api/mode", "/api/settings", "/api/order") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            n = int(self.headers.get("content-length") or 0)
+            if self.path != "/api/mode" and not person["on"]:  # the order and the page's choices: the person's
+                return self.send(403, '{"error":"person","how":"start the dashboard from your own terminal"}')
+            if self.headers.get("transfer-encoding"):   # one plain body with its length, nothing else
+                return self.send(400, '{"error":"send a content-length"}')
             try:
-                body = json.loads(self.rfile.read(min(n, 2048)) or b"{}")
+                n = int(self.headers.get("content-length") or 0)
+            except ValueError:
+                n = -1
+            if not 0 < n <= (4096 if self.path == "/api/order" else 2048):
+                return self.send(413 if n > 0 else 400, '{"error":"%s"}' % ("too big" if n > 0 else "empty"))
+            try:
+                body = json.loads(self.rfile.read(n))
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
-            mode = body.get("mode")
+            if self.path == "/api/settings":            # the page's look only: views, cards, size, light or dark
+                got = dashboard_settings_check(body)
+                if got is None:
+                    return self.send(400, '{"error":"views, cards, density and theme only, from the known choices"}')
+                try:
+                    write_json(path("dashboard-settings.json"), got)
+                except OSError as e:
+                    return self.send(507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)}))
+                return self.send(200, json.dumps(got))
+            if self.path == "/api/order":               # the waiting jobs' names in their new order, nothing else
+                ok_ = isinstance(body, dict) and set(body) <= {"keys", "moved"} and "keys" in body
+                keys, moved = (body.get("keys"), body.get("moved")) if ok_ else (None, None)
+                if not isinstance(keys, list) or not 0 < len(keys) <= 200 or \
+                        not all(isinstance(k, str) and HANDLE_RE.match(k) for k in keys) or \
+                        len(set(keys)) != len(keys) or (moved is not None and moved not in keys):
+                    return self.send(400, '{"error":"keys: the waiting jobs\' names, in the new order (at most 200)"}')
+                code, got = dashboard_reorder(keys, moved)
+                return self.send(code, json.dumps(got))
+            mode = body.get("mode") if isinstance(body, dict) else None
             if mode not in ("normal", "using", "paused"):
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
             if lockdown() and mode != "paused":
@@ -4482,8 +5823,39 @@ def dashboard(cfg_path, port, open_browser):
             socketserver.TCPServer.server_bind(self)
             self.server_name, self.server_port = "127.0.0.1", port
 
+    return Server(("127.0.0.1", port), Handler)
+
+
+DASH_HANDOVER_SECONDS = 60
+
+
+def dashboard_person_sig(token, stamp):
+    """What a restarting dashboard hands over to say its run was the person's: the key and the time, signed with
+    person.key, so a file an agent writes for the hand-over doesn't make its own dashboard the person's, and an old
+    hand-over can't be played again later."""
+    import hmac
+    key = person_key()
+    return hmac.new(key, ("dashboard-person\n%s\n%d" % (token, int(stamp))).encode("utf-8"), "sha256").hexdigest() \
+        if key else None
+
+
+def dashboard_person_kept(token, given):
+    """Was the hand-over a person's run (signed, and made in the last minute)?"""
+    import hmac
+    if not isinstance(given, dict) or not isinstance(given.get("time"), (int, float)) or \
+            isinstance(given.get("time"), bool) or not math.isfinite(given["time"]):
+        return False
+    sig = dashboard_person_sig(token, given["time"])
+    return bool(sig) and abs(time.time() - given["time"]) <= DASH_HANDOVER_SECONDS and \
+        hmac.compare_digest(str(given.get("sig") or ""), sig)
+
+
+def dashboard(cfg_path, port, open_browser):
+    token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
+    person = {"on": dashboard_person_kept(token, DASHBOARD_HANDOVER.pop("person", None))}
+
     def serve():
-        s = Server(("127.0.0.1", port), Handler)
+        s = dashboard_server(cfg_path, port, token, person)
         threading.Thread(target=s.serve_forever, daemon=True).start()
         return s
     server = serve()
@@ -4493,6 +5865,13 @@ def dashboard(cfg_path, port, open_browser):
     if open_browser:
         import webbrowser
         webbrowser.open(url)
+    if not person["on"]:                                # the page works meanwhile; reordering waits for the word
+        ok, why = person_confirms("let this dashboard reorder the line (drag and drop on its Queue view)",
+                                  does="reorders the line")
+        person["on"] = ok
+        print("Studio Lock dashboard: %s" % ("you can reorder the line from the page." if ok else
+                                             "reordering is off (%s). The rest of the page works." % why))
+        sys.stdout.flush()
     try:
         while True:
             time.sleep(1)
@@ -4505,7 +5884,10 @@ def dashboard(cfg_path, port, open_browser):
                 server.server_close()
                 slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
                 keep = path("dashboard.key.%s" % slot)          # in a private file, never the environment
-                write_json(keep, {"key": token})                 # (other programs can read an environment)
+                now_ = int(time.time())
+                write_json(keep, dict({"key": token}, **({"person": {"sig": dashboard_person_sig(token, now_),
+                                                                     "time": now_}} if person["on"] else {})))
+                #                                                  (other programs can read an environment)
                 restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
                 _remove_quiet(keep)
                 server = serve()                        # the restart failed: carry on with the code already loaded
@@ -4569,20 +5951,35 @@ def reset_board():
     return 0
 
 
-def mark(resource, why=None):
+def affected_ids(words):
+    """The hold or ticket a change names or touches, from words on the command line, as {"affected": [ids]}."""
+    try:
+        b = load_board()
+        ids = [h["id"] for h in b["holds"] + b["queue"] if h.get("id") and any(
+            w in (h.get("job"), h.get("owner"), h.get("id"), h.get("ticket")) for w in words)]
+        ids += [h["ticket"] for h in b["holds"] + b["queue"] if h.get("ticket") and any(
+            w in (h.get("job"), h.get("owner")) for w in words)]
+        return {"affected": sorted(set(ids))[:10]} if ids else {}
+    except Exception:
+        return {}
+
+
+def mark(resource, why=None, by=None):
     with BoardLock():
         b = load_board()
+        affected = [h["id"] for h in b["holds"] if resource in (h.get("resources") or [])][:10]
         if why is not None:
             b["down"][resource] = {"why": why, "since": iso()}
         else:
             since = (b["down"].pop(resource, None) or {}).get("since")
         save_board(b)
     if why is not None:
-        log_event("down", resource=resource, why=why)
+        log_event("down", resource=resource, why=why, by=by or "system", affected=affected)
         say("%s is down (%s); jobs that need it are told so until `up %s`" % (resource, why, resource), state="down")
     else:
         mins = minutes_since(since) if since else None
-        log_event("up", resource=resource, down_minutes=round(mins, 1) if mins else None)
+        log_event("up", resource=resource, down_minutes=round(mins, 1) if mins else None, by=by or "system",
+                  affected=affected)
         say("%s is working again" % resource, state="up")
 
 
@@ -5902,7 +7299,7 @@ def run_command(cfg, a, command):
         why = str(e)                                    # a full disk: the job runs unbooked, as for any trouble
         say("ran unbooked because %s. Your command runs now without a booking." % why, state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
@@ -5917,7 +7314,7 @@ def run_command(cfg, a, command):
         say("ran unbooked because Studio Lock hit an error (%s). Your command runs now without a booking." % why,
             state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
@@ -6122,6 +7519,19 @@ def load_priorities():
     return {"data": {}, "ignored": "priorities.json was changed outside Studio Lock, so it is ignored (Auto, no "
                                    "settings of yours). Set them again with `studio_lock priority` in your own "
                                    "terminal."}
+
+
+class _PrioritiesLock(BoardLock):
+    def __enter__(self):
+        try:
+            return super().__enter__()
+        except BoardError as e:
+            raise BoardError(str(e).replace("the board", "the priorities file"), e.kind)
+
+
+def priorities_lock():
+    """Held over every read, change and save of priorities.json, so two changes at once both count."""
+    return _PrioritiesLock(person_path("priorities.json") + ".lock", wait=15)
 
 
 def save_priorities(data):
@@ -6381,11 +7791,16 @@ def ranked(queue, pr, k=None, hours=None):
             a[1] += lift
             a[2].append(("moved ahead of %s %r by you" % (b[0].get("owner"), b[0].get("job")), lift))
 
+    mine = (pr or {}).get("data", {}).get("order") if not auto else None
+    pos = {k: i for i, k in enumerate(mine.get("keys") or [])} if isinstance(mine, dict) else {}
+    place = {id(r[0]): -pos.get(h, len(pos)) for h, r in by.items()}   # My order: the person's dragged order,
+    #                                                                     within the same level (levels stay theirs)
+
     def key(r):
         waited = minutes_since(queued_at(r[0])) or 0.0
         night = r[0].get("lane") == "overnight"
         elder = not night and waited >= FAIR_AFTER_MINUTES
-        return (elder, waited if elder else 0.0, not night, r[1], waited)
+        return (elder, waited if elder else 0.0, not night, r[1], place.get(id(r[0]), 0), waited)
     out = sorted(rows, key=key, reverse=True)
     for r in out:
         if key(r)[0]:                                   # first in line because of the wait, whatever the score
@@ -6768,7 +8183,8 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
     t = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": a.owner, "job": a.job, "type": a.task_type,
          "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
          "command": redact(" ".join(str(x) for x in command))[:300], "command_hash": command_hash(command, cwd),
-         "cwd": cwd, "level": getattr(a, "priority", None),
+         "cwd": cwd, "level": getattr(a, "priority", None), "project": project_of(cwd),
+         "origin": getattr(a, "origin", None),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "created": iso(), "host": socket.gethostname(), "v": __version__}
@@ -6783,7 +8199,9 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
         pass
     save_ticket(t)
     prune_tickets()
-    log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"])
+    log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"],
+              project=t.get("project"), wait_id=t["id"], agent=agent_of(a.owner), via=t.get("origin") or "ticket",
+              **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {}))
     try:
         spawn_runner(t, command)
     except OSError as e:
@@ -6924,10 +8342,15 @@ def run_ticket(tid, command):
     if lockdown() or (read_ticket(tid) or {}).get("state") == "stopped":   # the glass broke as its turn came
         release(a.owner, h["id"], outcome="stopped", quiet=True, extra={"why": "break_glass", "learn": False})
         return _ticket_stopped(t)
+    log_machine_row(cfg)
+    room = {k: v for k, v in room_fields(a.owner, a.job).items() if k not in ("ask_mb", "ask_cores")}
+    if c.get("gpu_gb"):
+        room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
     log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
               mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=h["id"], expected_minutes=a.minutes,
               waited_minutes=round(minutes_since(t.get("since") or t["created"]) or 0, 1), ticket=tid,
-              **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {}))
+              project=t.get("project"), agent=agent_of(a.owner), via=t.get("origin") or "ticket",
+              **dict(room, **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {})))
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
     w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
@@ -6983,7 +8406,8 @@ def ticket_book(t, cfg, c):
         waiting = False
     extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
              "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
-             "pausable": t.get("pausable") or None, "cwd": t.get("cwd")}
+             "pausable": t.get("pausable") or None, "cwd": t.get("cwd"), "project": t.get("project"),
+             "origin": t.get("origin")}
     try:
         return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
@@ -7006,7 +8430,7 @@ def reason_changed(old, new):
 def ticket_note(t, why):
     """A waiting ticket's reason changed: in its ticket and the history."""
     log_event("busy", owner=t["owner"], job=t["job"], type=t["type"], resources=t["resources"], why=why,
-              ticket=t["id"])
+              ticket=t["id"], project=t.get("project"), **dict(room_fields(t["owner"], t["job"]), wait_id=t["id"]))
     t["why"] = why
     save_ticket(t)
 
@@ -7367,9 +8791,15 @@ def priority_command(a):
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
-    apply()
-    save_priorities(d)
-    log_event("priority", action=a.action, what=what)
+    try:
+        with priorities_lock():                         # read again after the confirm: a drag on the dashboard made
+            d = json.loads(json.dumps(load_priorities()["data"]))   # meanwhile is kept (apply() reads this d)
+            apply()
+            save_priorities(d)
+    except BoardError as e:
+        print("studio_lock: not changed: %s; try again in a moment." % e)
+        return 1
+    log_event("priority", action=a.action, what=what, by="person", **affected_ids(getattr(a, "rest", None) or []))
     audit("setting", "priority: %s" % what, by="the person")
     print("studio_lock: done: %s." % what)
     return 0
@@ -7458,7 +8888,7 @@ def mcp_call(name, args):
                 if mins is not None and not (isinstance(mins, (int, float)) and not isinstance(mins, bool)
                                              and 0 < mins <= MAX_HOLD_MINUTES):
                     raise ValueError("minutes is a number from 1 to %d" % MAX_HOLD_MINUTES)
-                a = argparse.Namespace(owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
+                a = argparse.Namespace(origin="mcp", owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
                                        job=(args.get("job") or "")[:JOB_MAX] or None, minutes=mins,
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
                                        resources=res, cpu=None, mem=None, gpu=False,
@@ -7636,14 +9066,20 @@ def setting_command(name, value, until=None):
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
-    d.setdefault("settings", {})[name] = value
-    if name == "observe":
-        d["settings"].pop("observe_until", None)
-        if until:
-            d["settings"]["observe_until"] = until
-    save_priorities(d)
+    try:
+        with priorities_lock():                         # read again after the confirm, under the lock
+            d = json.loads(json.dumps(load_priorities()["data"]))
+            d.setdefault("settings", {})[name] = value
+            if name == "observe":
+                d["settings"].pop("observe_until", None)
+                if until:
+                    d["settings"]["observe_until"] = until
+            save_priorities(d)
+    except BoardError as e:
+        print("studio_lock: not changed: %s; try again in a moment." % e)
+        return 1
     audit("setting", what, by="the person")
-    log_event("setting", name=name, value=value)
+    log_event("setting", name=name, value=value, by="person")
     print("studio_lock: done: %s." % what)
     return 0
 
@@ -8640,16 +10076,139 @@ def _cache_dirs():
     ]
 
 
-BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean"), "build": ("build.gradle", "gradle clean"),
+BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean --manifest-path {file}"),
+              "build": ("build.gradle", None),       # a Gradle clean runs the folder's own build scripts: no command
               "dist": None, "out": None, ".next": None, ".gradle": None, "__pycache__": None, ".pytest_cache": None,
               ".tox": None, "DerivedData": None, ".build": None}
 
 
+UNSAFE_ARG = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029;&|`$<>(){}\"']")   # a name with any of these gets no command at all
+
+
+def _invisible(ch):
+    """A character that shows as nothing, or as something else: format and control characters (right-to-left marks,
+    zero-width spaces), unassigned or private ones, and every space but the plain one."""
+    import unicodedata
+    cat = unicodedata.category(ch)
+    return cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or (cat == "Zs" and ch != " ")
+
+
+def _win_safe(ch):
+    """PowerShell, and the programs it starts (some read the command line in the old Windows code page, where a
+    "best fit" turns lookalikes into real quotes, pipes and carets): letters and digits (Lu, Ll, Lt, Lo, Nd) whose
+    compatibility form holds no punctuation, and space and . _ - : \\ / ~ (~ for short names such as RUNNER~1,
+    literal inside the quotes). Modifier letters (Lm, such as U+02BA or U+02BC), the click letters U+01C0 to U+01C3,
+    quotes of any kind, commas (an array), # and dash-like characters never pass."""
+    import unicodedata
+    if ch in " ._-:\\/~":
+        return True
+    if unicodedata.category(ch) not in ("Lu", "Ll", "Lt", "Lo", "Nd") or "\u01c0" <= ch <= "\u01c3":
+        return False
+    return all(c.isalnum() or ord(c) > 127 for c in unicodedata.normalize("NFKC", ch))
+
+
+def shell_arg(text):
+    """One path or model name, quoted for the shell the person pastes into (PowerShell on Windows, a POSIX shell
+    elsewhere), or None when it holds anything that could change the command or hide what it does: a folder or
+    model name can be chosen by an agent, so a suggested command must never carry one. A leading dash of any kind
+    (it would read as an option) gets None too."""
+    import unicodedata
+    text = str(text)
+    if not text or text[0] in "-\u2212" or unicodedata.category(text[0]) == "Pd" or UNSAFE_ARG.search(text) or \
+            any(_invisible(ch) for ch in text):
+        return None
+    if IS_WIN:                                          # always quoted, from a short list of safe characters
+        if text[-1] in "\\/" and not re.match(r"^[A-Za-z]:[\\/]$", text):
+            text = text.rstrip("\\/")                 # a trailing \ would escape the quote a program reads
+        return "'%s'" % text if text and all(_win_safe(ch) for ch in text) else None
+    if "\\" in text:
+        return None
+    import shlex
+    return shlex.quote(text)
+
+
+def build_command(folder, rule):
+    """A build folder's own clean command, aimed at its project by an argument (never a cd that could fail and
+    leave the command running somewhere else), or None (see shell_arg). Only commands that run none of the
+    project's own code (cargo clean --manifest-path doesn't run build.rs); a Gradle clean would run the folder's
+    build scripts, so it is never offered."""
+    if not rule or not rule[1]:
+        return None
+    q = shell_arg(os.path.join(folder, rule[0]) if "{file}" in rule[1] else folder)
+    return rule[1].replace("{file}", q).replace("{dir}", q) if q else None
+
+
+OLLAMA_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+OLLAMA_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$")
+
+
+def ollama_parse(name):
+    """(host, namespace, model, tag) of a model name, the way Ollama reads one: the tag after the last ":" that
+    follows the last "/", then the model, the namespace and the host from the right, with the defaults
+    registry.ollama.ai, library and latest."""
+    host, ns, tag = "registry.ollama.ai", "library", "latest"
+    i, j = name.rfind(":"), name.rfind("/")
+    if i > j:
+        name, tag = name[:i], name[i + 1:]
+    parts = name.split("/")
+    if len(parts) >= 3:
+        host = "/".join(parts[:-2])
+    if len(parts) >= 2:
+        ns = parts[-2]
+    return host, ns, parts[-1], tag
+
+
+def ollama_name(rel):
+    """A model's name from its manifest's path under manifests/, which must be exactly HOST/NAMESPACE/MODEL/TAG
+    (split on this system's own separators only). Ollama's short form drops only registry.ollama.ai/library/, so
+    another namespace or host is kept (evilns/llama3:latest, hf.co/user/repo:tag). The name is read back the way
+    Ollama reads it and must give the same four parts, so the command names the very model whose file was found;
+    else None (no command)."""
+    seps = [os.sep] + ([os.altsep] if os.altsep else [])
+    parts = re.split("|".join(re.escape(x) for x in seps), rel)
+    if len(parts) != 4:
+        return None
+    host, ns, model, tag = parts
+    if not OLLAMA_HOST.match(host) or not all(OLLAMA_PART.match(x) and x not in (".", "..") for x in (ns, model, tag)):
+        return None
+    if host == "registry.ollama.ai":
+        name = model if ns == "library" else "%s/%s" % (ns, model)
+    else:
+        name = "%s/%s/%s" % (host, ns, model)
+    name = "%s:%s" % (name, tag)
+    return name if ollama_parse(name) == (host, ns, model, tag) else None
+
+
 def disk_report(roots=(), as_json=False, unused_days=30):
     """`disk report`: space that could be reclaimed, biggest first. Nothing is deleted; the person or agent decides."""
+    out = disk_items(roots, unused_days)
+    if as_json:
+        print(json.dumps(out, indent=1))
+        return 0
+    items = out["items"]
+    print("Studio Lock disk report (nothing was deleted; the person or agent decides)%s" % (
+        ": %.1f GB free here, %.1f GB kept free" % (out["free_gb"], out["floor_gb"]) if out["free_gb"] is not None
+        else ""))
+    for x in items:
+        if x["kind"] == "note":
+            print("  note: %s: %s" % (x["path"], x["note"]))
+            continue
+        print("  %8s  %-12s %s%s%s" % ("%s%.1f GB" % ("" if x["complete"] else ">", x["gb"]), x["kind"], x["path"],
+                                       "  (%s)" % x["note"] if x["note"] else "",
+                                       "\n%24s official command: %s" % ("", x["command"]) if x["command"] else ""))
+    if not items:
+        print("  nothing found to reclaim")
+    return 0
+
+
+def disk_items(roots=(), unused_days=30):
+    """The disk report as data (prints nothing): {"studio_lock", "free_gb", "floor_gb", "items"}."""
     items, roots = [], [os.path.abspath(r) for r in roots or [os.getcwd()]]
 
-    def add(kind, where, gb, done, cmd=None, note=None):
+    def add(kind, where, gb, done, cmd=None, note=None, unsafe=False):
+        if unsafe:                                      # no command for a name that could carry one of its own
+            note = "%s; remove it yourself if nothing needs it" % note if note else "remove it yourself if nothing " \
+                "needs it"
         if gb >= 0.01 or kind == "worktree":
             items.append({"kind": kind, "path": where, "gb": round(gb, 2), "complete": done, "command": cmd,
                           "note": note})
@@ -8677,7 +10236,9 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                 pass
             if age is not None and age >= 14:
                 gb, done = _size(wt, time.time() + SCAN_SECONDS)
-                add("worktree", wt, gb, done, "git worktree remove %s" % wt, "not used for %d days" % age)
+                q = shell_arg(wt)
+                add("worktree", wt, gb, done, "git worktree remove %s" % q if q else None, "not used for %d days" % age,
+                    unsafe=q is None)
         stack = [(root, 0)]
         while stack and time.time() < end:
             d, depth = stack.pop()
@@ -8694,7 +10255,9 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                     if rule and not any(n.startswith(rule[0]) for n in names):
                         continue
                     gb, done = _size(e.path, min(end, time.time() + SCAN_SECONDS))
-                    add("build output", e.path, gb, done, rule[1] + " (in %s)" % d if rule else None)
+                    cmd = build_command(d, rule)
+                    add("build output", e.path, gb, done, cmd, "delete it yourself, or run your build tool's clean"
+                        if rule and not rule[1] else None, unsafe=bool(rule and rule[1]) and cmd is None)
                 elif depth < 4:
                     stack.append((e.path, depth + 1))
         if stack:
@@ -8722,10 +10285,13 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                         gb = sum(float(x.get("size") or 0) for x in layers) / 2 ** 30
                     except (TypeError, ValueError, AttributeError):
                         continue
-                    model = "%s:%s" % (os.path.basename(dp), f)
+                    model = ollama_name(os.path.relpath(mp, man))
                     if days is not None and days >= unused_days:
-                        add(kind, mp, gb, True, " ".join(tool["remove"]).replace("{model}", model),
-                            "%s model %s, %s" % (tool["friendly"], model, _age_words(days)))
+                        q = shell_arg(model) if model else None
+                        add(kind, mp, gb, True, " ".join(x.replace("{model}", q) for x in tool["remove"])
+                            if q and tool.get("remove") else None, "%s model %s, %s; size as its manifest reports it"
+                            % (tool["friendly"], model if q else "(a name Studio Lock can't vouch for)",
+                               _age_words(days)), unsafe=q is None)
             elif os.path.isdir(folder):
                 for mp in _files(folder, end):
                     if mp is None:
@@ -8740,23 +10306,8 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                                                                tool["friendly"]))
     items.sort(key=lambda x: -x["gb"])
     ds = disk_state(roots[0])
-    out = {"studio_lock": __version__, "free_gb": round(ds["free_gb"], 1) if ds else None,
-           "floor_gb": round(disk_floor(load_config(config_path()), ds), 1) if ds else None, "items": items}
-    if as_json:
-        print(json.dumps(out, indent=1))
-        return 0
-    print("Studio Lock disk report (nothing was deleted; the person or agent decides)%s" % (
-        ": %.1f GB free here, %.1f GB kept free" % (out["free_gb"], out["floor_gb"]) if ds else ""))
-    for x in items:
-        if x["kind"] == "note":
-            print("  note: %s: %s" % (x["path"], x["note"]))
-            continue
-        print("  %8s  %-12s %s%s%s" % ("%s%.1f GB" % ("" if x["complete"] else ">", x["gb"]), x["kind"], x["path"],
-                                       "  (%s)" % x["note"] if x["note"] else "",
-                                       "\n%24s official command: %s" % ("", x["command"]) if x["command"] else ""))
-    if not items:
-        print("  nothing found to reclaim")
-    return 0
+    return {"studio_lock": __version__, "free_gb": round(ds["free_gb"], 1) if ds else None,
+            "floor_gb": round(disk_floor(load_config(config_path()), ds), 1) if ds else None, "items": items}
 
 
 # ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
@@ -9059,7 +10610,8 @@ def make_room(b, me, c, m, pr, pick):
                     h.update(paused="priority", paused_why=why, paused_for=wait_key(me))
                     audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), owner=h.get("owner"),
                           job=h.get("job"), ticket=h.get("ticket"))
-                    log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why)
+                    log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why,
+                              avail_mb=avail_mb()[0], pressure=avail_mb()[1])
             write_json(person_path("paused.json"), {"items": paused_items(d) + done})
     except BoardError:
         return False
@@ -9330,7 +10882,7 @@ def _relief(t, b, st, obs, tnow):
         if inflight is not False or any(v["conn"] for v in conns.values()):
             continue                                    # a request may be in flight (or it can't be told): leave it
         try:
-            models = [None]
+            models, free0 = [None], avail_mb()[0]
             if ls and not obs:                          # observe-only runs nothing, not even the list
                 out = subprocess.run([exe(ls[0]) or ls[0]] + ls[1:], capture_output=True, text=True,
                                      timeout=20).stdout.splitlines()[1:]
@@ -9341,7 +10893,9 @@ def _relief(t, b, st, obs, tnow):
                 if not obs:
                     subprocess.run([exe(cmd[0]) or cmd[0]] + cmd[1:], capture_output=True, timeout=60)
                 audit("relief", text, done=not obs)
-                log_event("guard_relief", tool=name, model=m, done=not obs)
+                free1 = avail_mb()[0]
+                log_event("guard_relief", tool=name, model=m, done=not obs, **(
+                    {"freed_mb": max(0, free1 - free0)} if not obs and None not in (free0, free1) else {}))
         except (OSError, subprocess.TimeoutExpired, IndexError) as e:
             log_event("guard_relief", tool=name, why="%s: %s" % (type(e).__name__, e))
 
@@ -9460,7 +11014,10 @@ def _guard_tick(force, startup, cfg):
         text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "memory is back to normal" if x["kind"] == "memory"
                                           else "the urgent job it made room for is done")
         audit("resume", text, owner=x["owner"], job=x["job"], ticket=x.get("ticket"))
-        log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"])
+        mb, _ = avail_mb()
+        before = x.get("avail_mb0")
+        log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"], avail_mb=mb,
+                  **({"helped": mb > before} if mb is not None and before is not None else {}))
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
     waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
     commit_only = (why or "") in (COMMIT_WHY, "the commit limit is nearly full")   # pausing never lowers commit
@@ -9493,7 +11050,10 @@ def _guard_tick(force, startup, cfg):
                     keep.append(x)
                     marks.append((x, ("memory", reason)))
                     audit("pause", text, owner=v.get("owner"), job=v.get("job"), ticket=v.get("ticket"))
-                    log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason)
+                    mb, pressure = avail_mb()
+                    x["avail_mb0"] = mb
+                    log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason,
+                              avail_mb=mb, pressure=pressure)
                     notify("Paused %s's job %s (not stopped): memory was critically short. %s" % (
                         v.get("owner"), v.get("job"), "It resumes by itself." if mode != "ask" else
                         "Run `studio_lock guard resume %s` or `guard stop %s`." % (v["id"], v["id"])))
@@ -11654,6 +13214,15 @@ def main(argv=None):
     sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
     hi.add_argument("--days", type=_count(int, "--days", 1), default=14)
+    mt = sub.add_parser("metrics", help="fixed numbers from the history: jobs, waits, failures, busy causes, "
+                                        "booked vs used, guard actions")
+    mt.add_argument("--days", type=_count(int, "--days", 1), default=30)
+    mt.add_argument("--json", action="store_true", help="one JSON document; every row carries \"schema\": 1")
+    mt.add_argument("--by", choices=("project", "owner"), default="owner",
+                    help="one row per owner (the project an agent works on) next to the combined row")
+    ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, no times, no secrets)")
+    ex.add_argument("--month", required=True, help="YYYY-MM")
+    ex.add_argument("--out", help="where to write it (default: ~/.studio-lock/exports/)")
     sub.add_parser("selftest", help="check every piece on this computer")
     sub.add_parser("reset-board", help="set an unreadable board aside (kept) and start fresh")
     dn = sub.add_parser("down", help="mark a device or tool as broken")
@@ -11663,6 +13232,8 @@ def main(argv=None):
     up.add_argument("resource")
     d = sub.add_parser("detect", help="find shared tools and devices on this computer")
     d.add_argument("--write", action="store_true")
+    ui = sub.add_parser("unignore", help="let detection add a device you removed again")
+    ui.add_argument("name")
     ad = sub.add_parser("add", help="add a device or tool detection didn't find")
     ad.add_argument("name")
     ad.add_argument("--process", action="append")
@@ -11745,8 +13316,8 @@ def main(argv=None):
     cp = config_path(a.config)
     try:
         if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True) and \
-                detect_due(cp):
-            merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
+                detect_due(cp, "" if a.cmd == "status" else "book"):
+            merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False), scan=a.cmd == "status")
         cfg = load_config(cp)
     except SystemExit as e:                             # a broken config: `run` still runs the job (fail open)
         if a.cmd != "run" or not command or not isinstance(e.code, str):
@@ -11757,7 +13328,7 @@ def main(argv=None):
         say("ran unbooked because the config can't be used (%s). Your command runs now without a booking." % why,
             state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
@@ -11830,23 +13401,27 @@ def main(argv=None):
             return compare(cfg, a.history, a.sample, a.json)
         if a.cmd == "history":
             return history(a.days)
+        if a.cmd == "metrics":
+            return metrics(a.days, a.json, a.by)
+        if a.cmd == "export":
+            return export_month(a.month, a.out)
         if a.cmd == "selftest":
             return selftest(cfg)
         if a.cmd == "reset-board":
             return reset_board()
         if a.cmd == "down":
-            mark(check_name(a.resource), a.why)
+            mark(check_name(a.resource), a.why, by=by_whom())
             return 0
         if a.cmd == "up":
-            mark(check_name(a.resource))
+            mark(check_name(a.resource), by=by_whom())
             return 0
         if a.cmd == "detect":
             if a.write:
-                added, grown = merge_detected(cp)
+                added, grown = merge_detected(cp, fresh=True)
                 if not (added or grown):
                     print("studio_lock: nothing new found; config unchanged (%s)" % cp)
                 return 0
-            found = detect()
+            found = detect(fresh=True, hardware=raw_config(cp).get("detect_hardware", True) is not False)
             known = raw_config(cp).get("resources", {})
             for name, entry in found.items():
                 print("%-20s %s%s" % (name, entry["note"], " (already in config)" if name in known else ""))
@@ -11874,11 +13449,34 @@ def main(argv=None):
             return 0
         if a.cmd == "remove":
             data = raw_config(cp)
-            if data.get("resources", {}).pop(check_name(a.name), None) is None:
+            gone = data.get("resources", {}).pop(check_name(a.name), None)
+            if gone is None:
                 print("studio_lock: %s isn't in the config" % a.name)
                 return 0
+            if gone.get("hw_id"):                       # a device found by itself stays removed
+                ig = data.get("ignored_hw")
+                ig = {k: "" for k in ig} if isinstance(ig, list) else dict(ig or {})
+                data["ignored_hw"] = dict(ig, **{gone["hw_id"]: a.name})
             write_json(cp, data, readable=True)
-            print("studio_lock: removed %s. Set auto_detect to false if detection keeps finding it." % a.name)
+            if gone.get("hw_id"):
+                print("studio_lock: removed %s. It was found by itself and is now ignored, so it won't come back; "
+                      "`studio_lock unignore %s` lets detection add it again." % (a.name, a.name))
+            else:
+                print("studio_lock: removed %s. Set auto_detect to false if detection keeps finding it." % a.name)
+            return 0
+        if a.cmd == "unignore":
+            data = raw_config(cp)
+            ig = data.get("ignored_hw")
+            ig = {k: "" for k in ig} if isinstance(ig, list) else dict(ig or {})
+            hit = [k for k, v in ig.items() if v == a.name or k == a.name]
+            if not hit:
+                print("studio_lock: %s isn't ignored" % a.name)
+                return 0
+            for k in hit:
+                ig.pop(k)
+            data["ignored_hw"] = ig
+            write_json(cp, data, readable=True)
+            print("studio_lock: %s will be added again the next time a device look finds it" % a.name)
             return 0
         if a.cmd == "init":
             if os.path.exists(cp):
@@ -11903,112 +13501,163 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta name="color-scheme" content="light dark">
 <title>Studio Lock by B7</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%2313232B'/%3E%3Crect x='10' y='17' width='29' height='7' rx='3.5' fill='%23F2B230'/%3E%3Crect x='10' y='28.5' width='19' height='7' rx='3.5' fill='%232BB3A9'/%3E%3Crect x='10' y='40' width='25' height='7' rx='3.5' fill='%23F07B5A'/%3E%3Crect x='45' y='13' width='7' height='38' rx='3.5' fill='%23F4F2EF'/%3E%3C/svg%3E">
+<script>
+"use strict";
+const SETTINGS = __SETTINGS__;
+const CMD = __COMMAND__, WHERE = __WHERE__;
+const DARK = matchMedia("(prefers-color-scheme: dark)");   /* "system" follows prefers-color-scheme, live */
+function paint() { const r = document.documentElement; r.dataset.theme = SETTINGS.theme === "system" ? (DARK.matches ? "dark" : "light") : SETTINGS.theme; r.dataset.density = SETTINGS.density; }
+DARK.addEventListener("change", paint);
+paint();
+</script>
 <style>
 :root {
-  --paper: #EEF2EF; --surface: #FFFFFF; --ink: #13232B; --soft: #5A6B70; --line: #D6DFDB; --rail: #E2E9E5;
-  --keep: #13232B; --amber: #F2B230; --ok: #1F8A70; --warn: #C9781A; --bad: #C8453A;
-  --o1: #2BB3A9; --o2: #F07B5A; --o3: #6C63D9; --o4: #2F8F5B; --o5: #3D8BD9; --o6: #B4589A; --o7: #7E9A2F; --o8: #D9566B;
-  --r: 18px; --shadow: 0 1px 0 rgba(19, 35, 43, .04), 0 10px 30px -18px rgba(19, 35, 43, .35);
+  --paper: #EEF2EF; --surface: #FFFFFF; --ink: #13232B; --soft: #4F6065; --line: #D6DFDB; --rail: #E2E9E5;
+  --keep: #13232B; --amber: #F2B230; --ok: #1A7A62; --warn: #9A5A0E; --bad: #B23A30; --red: #B3261E; --b7: #8E1B1F;
+  --o1: #2BB3A9; --o2: #F07B5A; --o3: #A39DF2; --o4: #5DBB85; --o5: #6AA9E9; --o6: #E68BC9; --o7: #A9C24F; --o8: #F08A9B;
+  --r: 18px; --pad: 22px; --gap: 22px; --shadow: 0 1px 0 rgba(19, 35, 43, .04), 0 10px 30px -18px rgba(19, 35, 43, .35);
   --font: "Avenir Next", "Segoe UI Variable Display", "Segoe UI", "Helvetica Neue", system-ui, sans-serif;
+  color-scheme: light;
 }
-@media (prefers-color-scheme: dark) {
-  :root { --paper: #0C161A; --surface: #132228; --ink: #E6EEEA; --soft: #93A6A6; --line: #22363D; --rail: #1B2E35;
-    --keep: #E6EEEA; --shadow: 0 1px 0 rgba(0, 0, 0, .2), 0 14px 34px -20px rgba(0, 0, 0, .8); }
-}
+:root[data-theme="dark"] { --paper: #0C161A; --surface: #132228; --ink: #E6EEEA; --soft: #9DB0B0; --line: #22363D;
+  --rail: #1B2E35; --keep: #E6EEEA; --ok: #4CC79F; --warn: #E8A64A; --bad: #F0857B; --red: #C9302C; --b7: #C9454A;
+  --shadow: 0 1px 0 rgba(0, 0, 0, .2), 0 14px 34px -20px rgba(0, 0, 0, .8); color-scheme: dark; }
+:root[data-density="compact"] { --r: 12px; --pad: 14px; --gap: 12px; }
 * { box-sizing: border-box; }
 html { background: var(--paper); color: var(--ink); font-family: var(--font); font-size: 16px; line-height: 1.45;
   -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
-body { margin: 0; padding: 28px clamp(16px, 4vw, 48px) 48px; max-width: 1280px; margin-inline: auto; }
+body { margin: 0 auto; padding: 24px clamp(14px, 4vw, 48px) 48px; max-width: 1280px; }
 h1, h2, h3, p { margin: 0; }
-button { font: inherit; }
+button { font: inherit; color: inherit; }
 :focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; border-radius: 10px; }
+code { font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; font-size: .92em; }
 
-header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 24px; margin-bottom: 28px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 20px; margin-bottom: 18px; }
 .brand { display: flex; align-items: center; gap: 14px; margin-right: auto; }
-.brand svg { width: 46px; height: 46px; }
+.brand svg { width: 46px; height: 46px; flex: none; }
 .brand svg .tile { fill: #13232B; }
-@media (prefers-color-scheme: dark) { .brand svg .tile { fill: #22363F; } }
-.brand h1 { font-size: 26px; font-weight: 750; letter-spacing: -.02em; line-height: 1.1; }
+:root[data-theme="dark"] .brand svg .tile { fill: #22363F; }
+.brand h1 { font-size: 26px; font-weight: 750; letter-spacing: -.02em; line-height: 1.05; }
+.brand .by { color: var(--b7); font-size: 13px; font-weight: 750; letter-spacing: .02em; }
 .brand p { color: var(--soft); font-size: 14px; }
 .pulse { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--soft); }
-.pulse i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 rgba(31, 138, 112, .5);
-  animation: beat 2.4s infinite; }
+.pulse i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); animation: beat 2.4s infinite; }
 .pulse.stale i { background: var(--bad); animation: none; }
 @keyframes beat { 0% { box-shadow: 0 0 0 0 rgba(31, 138, 112, .45); } 70% { box-shadow: 0 0 0 10px rgba(31, 138, 112, 0); } 100% { box-shadow: 0 0 0 0 rgba(31, 138, 112, 0); } }
-
-.modes { display: inline-flex; padding: 4px; border-radius: 999px; background: var(--surface); box-shadow: var(--shadow);
-  border: 1px solid var(--line); }
-.modes button { border: 0; background: none; color: var(--ink); padding: 9px 16px; border-radius: 999px; cursor: pointer;
-  font-weight: 650; font-size: 14px; min-height: 40px; }
+.modes { display: inline-flex; flex-wrap: wrap; padding: 4px; border-radius: 999px; background: var(--surface); box-shadow: var(--shadow); border: 1px solid var(--line); }
+.modes button, .btn { border: 0; background: none; padding: 9px 16px; border-radius: 999px; cursor: pointer; font-weight: 650; font-size: 14px; min-height: 40px; }
 .modes button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
-.modes button:hover:not([aria-pressed="true"]) { background: var(--rail); }
+.modes button:hover:not([aria-pressed="true"]), .btn:hover { background: var(--rail); }
+.btn { border: 1px solid var(--line); background: var(--surface); }
+.glass { background: var(--red); color: #fff; border: 0; border-radius: 14px; padding: 12px 20px; min-height: 48px; font-weight: 800; font-size: 15px; letter-spacing: .01em; cursor: pointer; box-shadow: 0 8px 20px -12px var(--red); }
+.glass:hover { filter: brightness(1.08); }
 
-.bench { background: var(--surface); border-radius: calc(var(--r) + 6px); padding: 26px clamp(18px, 3vw, 32px) 22px;
-  box-shadow: var(--shadow); border: 1px solid var(--line); margin-bottom: 22px; }
-.bench-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; margin-bottom: 22px; }
-.bench-head h2 { font-size: 30px; font-weight: 780; letter-spacing: -.025em; }
-.bench-head p { color: var(--soft); }
-.rail-row { display: grid; grid-template-columns: 112px minmax(0, 1fr) 150px; gap: 14px; align-items: center; margin: 14px 0; }
-.rail-row .lab { font-weight: 700; }
-.rail-row .lab small { display: block; color: var(--soft); font-weight: 500; font-size: 13px; }
-.rail-row .val { text-align: right; font-weight: 700; }
-.rail-row .val small { display: block; color: var(--soft); font-weight: 500; font-size: 13px; }
-.rail { position: relative; display: flex; height: 46px; border-radius: 14px; background: var(--rail); overflow: hidden; }
-.seg { height: 100%; display: flex; align-items: center; padding: 0 10px; color: #fff; font-size: 13px; font-weight: 700;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; border-right: 2px solid var(--surface);
-  transition: flex-basis .6s cubic-bezier(.2, .8, .2, 1); }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: var(--gap); border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+nav .v { border: 0; background: none; padding: 8px 14px; border-radius: 10px; cursor: pointer; font-weight: 700; color: var(--soft); min-height: 40px; }
+nav .v[aria-pressed="true"] { color: var(--ink); background: var(--surface); box-shadow: var(--shadow); }
+nav .v b:empty { display: none; }
+nav .v b { font-size: 12px; background: var(--rail); color: var(--ink); border-radius: 999px; padding: 1px 7px; margin-left: 6px; }
+nav .gear { margin-left: auto; }
+.banner { background: var(--red); color: #fff; border-radius: var(--r); padding: 14px var(--pad); margin-bottom: var(--gap); display: grid; gap: 8px; }
+.banner .cmd { background: rgba(0, 0, 0, .25); }
+
+.cards { display: grid; gap: var(--gap); grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); align-items: start; }
+.card { background: var(--surface); border-radius: var(--r); padding: var(--pad); box-shadow: var(--shadow); border: 1px solid var(--line); min-width: 0; }
+.card.wide { grid-column: 1 / -1; }
+.card h2 { font-size: 18px; font-weight: 750; margin-bottom: 12px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.card h2 span { color: var(--soft); font-weight: 600; font-size: 15px; }
+.lede { color: var(--soft); margin-bottom: 12px; }
+.bench h2 { font-size: 28px; font-weight: 780; letter-spacing: -.025em; }
+.rail-row { display: grid; grid-template-columns: 112px minmax(0, 1fr) 150px; gap: 14px; align-items: center; margin: 12px 0; }
+.rail-row .lab, .rail-row .val { font-weight: 700; }
+.rail-row small { display: block; color: var(--soft); font-weight: 500; font-size: 13px; }
+.rail-row .val { text-align: right; }
+.rail { position: relative; display: flex; height: 44px; border-radius: 14px; background: var(--rail); overflow: hidden; }
+:root[data-density="compact"] .rail { height: 30px; border-radius: 9px; }
+.seg { height: 100%; display: flex; align-items: center; padding: 0 10px; color: #13232B; font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; border-right: 2px solid var(--surface); transition: flex-basis .6s cubic-bezier(.2, .8, .2, 1); }
 .seg.free { background: transparent; color: var(--soft); font-weight: 600; border-right: 0; }
-.seg.keep { margin-left: auto; color: var(--paper); background: repeating-linear-gradient(135deg, var(--keep) 0 7px, color-mix(in srgb, var(--keep) 82%, transparent) 7px 14px);
-  border-right: 0; justify-content: center; }
-.live-line { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--amber); opacity: .95;
-  transition: left .6s cubic-bezier(.2, .8, .2, 1); pointer-events: none; }
-.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--soft); font-size: 13px; margin-top: 16px; }
+.seg.keep { margin-left: auto; color: var(--paper); background: repeating-linear-gradient(135deg, var(--keep) 0 7px, color-mix(in srgb, var(--keep) 82%, transparent) 7px 14px); border-right: 0; justify-content: center; }
+.live-line { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--amber); transition: left .6s cubic-bezier(.2, .8, .2, 1); pointer-events: none; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--soft); font-size: 13px; margin-top: 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 8px; }
 .legend b { width: 14px; height: 14px; border-radius: 4px; display: inline-block; }
 .legend .k { background: repeating-linear-gradient(135deg, var(--keep) 0 3px, transparent 3px 6px); border: 1px solid var(--keep); }
 .legend .l { width: 4px; background: var(--amber); }
-.gpu { display: inline-flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 999px; background: var(--rail);
-  font-weight: 650; font-size: 14px; }
+.gpu { display: inline-flex; align-items: center; gap: 10px; padding: 6px 14px; border-radius: 999px; background: var(--rail); font-weight: 650; font-size: 14px; }
 .gpu i { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); }
 .gpu.taken i { background: var(--amber); }
+@media (max-width: 700px) { .rail-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "lab val" "rail rail"; gap: 6px 12px; }
+  .rail-row .lab { grid-area: lab; } .rail-row .val { grid-area: val; } .rail-row .rail { grid-area: rail; } .brand h1 { font-size: 22px; } }
 
-.grid { display: grid; gap: 22px; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; }
-@media (max-width: 900px) { .grid { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 700px) { .rail-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "lab val" "rail rail"; gap: 8px 12px; }
-  .rail-row .lab { grid-area: lab; } .rail-row .val { grid-area: val; } .rail-row .rail { grid-area: rail; } }
-.card { background: var(--surface); border-radius: var(--r); padding: 22px; box-shadow: var(--shadow); border: 1px solid var(--line); }
-.card h2 { font-size: 18px; font-weight: 750; margin-bottom: 14px; display: flex; align-items: baseline; gap: 10px; }
-.card h2 span { color: var(--soft); font-weight: 600; font-size: 15px; }
-.stack { display: grid; gap: 18px; }
-.tags { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
-.tag { position: relative; border-radius: 14px; padding: 14px 16px 14px 20px; background: var(--paper); overflow: hidden; }
+.tags { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); }
+.tag { position: relative; border-radius: 14px; padding: 12px 14px 12px 20px; background: var(--paper); overflow: hidden; }
 .tag::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--c); }
-.tag .who { display: flex; align-items: center; gap: 8px; font-weight: 750; }
-.tag .who em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
-.tag .what { margin: 4px 0 10px; overflow-wrap: anywhere; }
-.tag .meta { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--soft); font-size: 13px; }
-.tag .time { height: 5px; border-radius: 5px; background: var(--rail); margin-top: 10px; overflow: hidden; }
-.tag .time i { display: block; height: 100%; background: var(--c); border-radius: 5px; transition: width .6s; }
-.tag.late .time i { background: var(--bad); }
-.tag.late .meta .when { color: var(--bad); font-weight: 650; }
-.empty { color: var(--soft); padding: 18px; border-radius: 14px; background: var(--paper); }
+.who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-weight: 750; }
+.who em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
+.what { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--soft); font-size: 13px; }
+.time { height: 5px; border-radius: 5px; background: var(--rail); margin-top: 10px; overflow: hidden; }
+.time i { display: block; height: 100%; background: var(--c); border-radius: 5px; }
+.late .time i { background: var(--bad); }
+.late .when, .bad { color: var(--bad); font-weight: 650; }
+.empty { color: var(--soft); padding: 16px; border-radius: 14px; background: var(--paper); list-style: none; }
 .rows { list-style: none; margin: 0; padding: 0; }
-.rows li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 11px 0; border-top: 1px solid var(--line); }
-.rows li:first-child { border-top: 0; }
-.rows .n { font-weight: 700; overflow-wrap: anywhere; }
-.rows .s { text-align: right; font-weight: 650; font-size: 14px; }
-.rows .d { grid-column: 1 / -1; color: var(--soft); font-size: 13px; }
+.rows > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.rows > li:first-child { border-top: 0; }
+.n { font-weight: 700; overflow-wrap: anywhere; }
+.s { text-align: right; font-weight: 650; font-size: 14px; }
+.d { grid-column: 1 / -1; color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
 .s.free { color: var(--ok); } .s.held { color: var(--warn); } .s.down { color: var(--bad); }
-.wk { display: grid; gap: 14px; }
+.line { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; counter-reset: q; }
+.line > li { position: relative; display: grid; grid-template-columns: auto 40px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 12px 14px 12px 6px; border-radius: 14px; background: var(--paper); border-left: 6px solid var(--c); transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
+.line > li.lift { z-index: 5; background: var(--surface); box-shadow: 0 18px 36px -14px rgba(0, 0, 0, .45); transition: box-shadow .2s; }
+.line.dragging { user-select: none; -webkit-user-select: none; }
+.grip { width: 30px; height: 44px; border: 0; background: none; border-radius: 8px; color: var(--soft); cursor: grab; touch-action: none; display: grid; place-items: center; }
+.grip:hover:not(:disabled) { background: var(--rail); color: var(--ink); }
+.lift .grip { cursor: grabbing; }
+.grip:disabled, .tools button:disabled { cursor: not-allowed; opacity: .4; }
+.tools { display: flex; gap: 6px; }
+.tools button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; min-width: 40px; min-height: 40px; cursor: pointer; font-weight: 700; }
+.qbody { min-width: 0; display: grid; gap: 4px; }
+.pos { font-size: 20px; font-weight: 800; color: var(--soft); text-align: center; }
+@media (max-width: 700px) { .line > li { grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "g b" "p b" "t t"; padding: 10px 12px 10px 4px; }
+  .grip { grid-area: g; width: 44px; height: 48px; } .pos { grid-area: p; align-self: start; font-size: 15px; } .qbody { grid-area: b; } .tools { grid-area: t; justify-content: flex-end; }
+  :root { --pad: 16px; } }
+.because { font-size: 15px; }
+.because b { font-weight: 700; }
+.wk { display: grid; gap: 12px; }
 .wk .top { display: flex; justify-content: space-between; gap: 12px; font-weight: 700; }
 .wk .bar { height: 8px; border-radius: 8px; background: var(--rail); overflow: hidden; margin: 6px 0 4px; }
 .wk .bar i { display: block; height: 100%; border-radius: 8px; background: var(--c); }
 .wk .sub { color: var(--soft); font-size: 13px; }
-footer { margin-top: 30px; color: var(--soft); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 24px; }
-footer a { color: inherit; }
-.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--paper);
-  padding: 10px 18px; border-radius: 999px; font-size: 14px; opacity: 0; transition: opacity .3s; pointer-events: none; }
+.when-t { color: var(--soft); font-size: 13px; white-space: nowrap; }
+.pick { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 12px; align-items: start; padding: 10px 0; border-top: 1px solid var(--line); }
+.pick:first-child { border-top: 0; }
+.pick input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--ink); }
+.pick .d { grid-column: 2 / -1; }
+.cmd { display: flex; align-items: center; gap: 10px; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 8px 8px 8px 14px; margin: 8px 0; }
+.cmd code { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; }
+.cmd button { border: 0; border-radius: 9px; padding: 6px 12px; min-height: 36px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
+.note { color: var(--soft); font-size: 14px; margin-top: 10px; }
+.split { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+dialog { border: 1px solid var(--line); border-radius: 20px; padding: 0; max-width: min(560px, calc(100vw - 24px)); width: 100%; background: var(--surface); color: var(--ink); box-shadow: 0 30px 80px -30px rgba(0, 0, 0, .6); }
+dialog::backdrop { background: rgba(8, 14, 17, .55); }
+dialog .in { padding: 22px; display: grid; gap: 12px; }
+dialog h2 { font-size: 22px; }
+dialog.danger h2 { color: var(--bad); }
+fieldset { border: 1px solid var(--line); border-radius: 14px; padding: 10px 14px; margin: 0; }
+legend { font-weight: 750; padding: 0 6px; }
+.opt { display: flex; align-items: center; gap: 10px; padding: 4px 0; flex-wrap: wrap; }
+.opt label { flex: 1; min-width: 120px; }
+.opt .mv { border: 1px solid var(--line); background: var(--paper); border-radius: 8px; min-width: 36px; min-height: 36px; cursor: pointer; }
+.opt .mv:disabled { opacity: .4; cursor: not-allowed; }
+.actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+.primary { background: var(--ink); color: var(--paper); border: 0; }
+.primary:hover { background: var(--ink); opacity: .9; }
+footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--paper); padding: 10px 18px; border-radius: 14px; font-size: 14px; opacity: 0; transition: opacity .3s; pointer-events: none; max-width: calc(100vw - 32px); }
 .toast.on { opacity: 1; }
+[hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { *, .pulse i { animation: none !important; transition: none !important; } }
 </style>
 </head>
@@ -12016,7 +13665,7 @@ footer a { color: inherit; }
 <header>
   <div class="brand">
     <svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile" width="64" height="64" rx="15"/><rect x="10" y="17" width="29" height="7" rx="3.5" fill="#F2B230"/><rect x="10" y="28.5" width="19" height="7" rx="3.5" fill="#2BB3A9"/><rect x="10" y="40" width="25" height="7" rx="3.5" fill="#F07B5A"/><rect x="45" y="13" width="7" height="38" rx="3.5" fill="#F4F2EF"/></svg>
-    <div><h1>Studio Lock</h1><p id="host">Connecting to this computer...</p></div>
+    <div><h1>Studio Lock</h1><div class="by">by B7</div><p id="host">Connecting to this computer...</p></div>
   </div>
   <span class="pulse" id="pulse"><i></i><span id="updated">Live</span></span>
   <div class="modes" role="group" aria-label="The person at this computer">
@@ -12024,32 +13673,82 @@ footer a { color: inherit; }
     <button type="button" data-mode="using" aria-pressed="false">I'm using it</button>
     <button type="button" data-mode="paused" aria-pressed="false">Pause new jobs</button>
   </div>
+  <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog">Break the glass</button>
 </header>
 
-<section class="bench" aria-labelledby="h-bench">
-  <div class="bench-head"><h2 id="h-bench">The bench</h2><p id="bench-line">How this computer is shared right now.</p><span class="gpu" id="gpu"><i></i><span>Graphics card free</span></span></div>
-  <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label=""></div><div class="val" id="cpu-val"></div></div>
-  <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label=""></div><div class="val" id="mem-val"></div></div>
-  <div class="legend"><span><b class="k"></b>Kept free for you</span><span><b class="l"></b>Actually in use right now</span><span>Each color is one agent's booked share</span></div>
+<div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. To let agents book jobs again, type this in your own terminal:</span><div class="cmd" data-cmd="restore"></div></div>
+
+<nav aria-label="Views" id="nav"></nav>
+
+<main>
+<section data-view="now" aria-label="Now">
+  <div class="cards" id="cards">
+    <section class="card bench wide" data-card="bench" aria-labelledby="h-bench">
+      <h2 id="h-bench">The bench <span id="bench-line">How this computer is shared right now.</span></h2>
+      <div class="split"><span class="gpu" id="gpu"><i></i><span>Graphics card free</span></span></div>
+      <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label=""></div><div class="val" id="cpu-val"></div></div>
+      <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label=""></div><div class="val" id="mem-val"></div></div>
+      <div class="legend"><span><b class="k"></b>Kept free for you</span><span><b class="l"></b>Actually in use right now</span><span>Each color is one agent's booked share</span></div>
+    </section>
+    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run">Running <span id="run-n"></span></h2><ul class="tags" id="running"></ul></section>
+    <section class="card" data-card="waiting" aria-labelledby="h-wait"><h2 id="h-wait">Waiting <span id="wait-n"></span></h2><ul class="tags" id="waiting"></ul></section>
+    <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
+    <section class="card" data-card="week" aria-labelledby="h-week"><h2 id="h-week">Last 7 days</h2><div class="wk" id="week"></div></section>
+  </div>
 </section>
 
-<div class="grid">
-  <div class="stack">
-    <section class="card" aria-labelledby="h-run"><h2 id="h-run">Running <span id="run-n"></span></h2><ul class="tags" id="running"></ul></section>
-    <section class="card" aria-labelledby="h-wait"><h2 id="h-wait">Waiting <span id="wait-n"></span></h2><ul class="tags" id="waiting"></ul></section>
+<section data-view="queue" aria-labelledby="h-queue" hidden>
+  <div class="card"><h2 id="h-queue">The line <span id="queue-n"></span></h2><p class="lede">In the order they start, and why each one waits.</p><p class="note" id="queue-how"></p><ol class="line" id="queue"></ol></div>
+</section>
+
+<section data-view="why" aria-labelledby="h-why" hidden>
+  <div class="cards">
+    <div class="card"><h2 id="h-why">Right now</h2><ul class="rows" id="why-now"></ul></div>
+    <div class="card"><h2>Recent decisions <span>newest first</span></h2><ul class="rows" id="why-past"><li class="empty">Loading...</li></ul></div>
   </div>
-  <div class="stack">
-    <section class="card" aria-labelledby="h-dev"><h2 id="h-dev">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
-    <section class="card" aria-labelledby="h-week"><h2 id="h-week">Last 7 days</h2><div class="wk" id="week"></div></section>
+</section>
+
+<section data-view="cleanup" aria-labelledby="h-clean" hidden>
+  <div class="cards">
+    <div class="card"><h2 id="h-clean">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
+      <div class="split"><button type="button" class="btn" id="leaks-again">Look again</button></div><div id="leaks"></div></div>
+    <div class="card"><h2>Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
+      <div class="split"><button type="button" class="btn" id="disk-go">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></div>
+    <div class="card wide"><h2>For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></div>
   </div>
-</div>
+</section>
+</main>
 
 <footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>Raw data: /api/status (send the x-studio-token header)</span><span>Plug it into any dashboard: see DASHBOARD.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<dialog class="danger" id="glass" aria-labelledby="glass-h"><div class="in">
+  <h2 id="glass-h">Break the glass</h2>
+  <p>This stops every job Studio Lock started, empties the line, and lets nothing new start until you restore. Your own apps, the agents themselves and shared tools are not touched.</p>
+  <p><strong>Only you can do this, at your own keyboard.</strong> A web page can't prove a person pressed a button, so this page never does it. Type this in your own terminal:</p>
+  <div class="cmd" data-cmd="break-glass"></div>
+  <p class="note">It asks you to type a word back to confirm. Later, to let agents book jobs again:</p>
+  <div class="cmd" data-cmd="restore"></div>
+  <div class="actions"><button type="button" class="btn primary" id="glass-close">Close</button></div>
+</div></dialog>
+
+<dialog id="prefs" aria-labelledby="prefs-h"><form class="in" id="prefs-form" method="dialog">
+  <h2 id="prefs-h">Customize this page</h2>
+  <fieldset><legend>Views, in order</legend><div id="pv"></div></fieldset>
+  <fieldset><legend>Cards on Now, in order</legend><div id="pc"></div></fieldset>
+  <fieldset><legend>Spacing</legend><div class="opt"><input type="radio" name="density" id="d-roomy" value="roomy"><label for="d-roomy">Roomy</label></div><div class="opt"><input type="radio" name="density" id="d-compact" value="compact"><label for="d-compact">Compact</label></div></fieldset>
+  <fieldset><legend>Colors</legend><div class="opt"><input type="radio" name="theme" id="t-system" value="system"><label for="t-system">Follow the system</label></div><div class="opt"><input type="radio" name="theme" id="t-light" value="light"><label for="t-light">Light</label></div><div class="opt"><input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark">Dark</label></div></fieldset>
+  <p class="note">Kept on this computer only, in Studio Lock's own folder.</p>
+  <p class="bad" id="prefs-err" role="alert"></p>
+  <div class="actions"><button type="button" class="btn" id="prefs-cancel">Cancel</button><button type="submit" class="btn primary">Save</button></div>
+</form></dialog>
+
 <script>
 "use strict";
 const TOKEN = "__TOKEN__";
+const VIEWS = { now: "Now", queue: "Queue", why: "Why", cleanup: "Cleanup" };
+const FLOOR = ["now", "running", "waiting"];   /* what runs and who waits can never be hidden */
+const CARDS = { bench: "The bench", running: "Running", waiting: "Waiting", devices: "Devices and tools", week: "Last 7 days" };
 const PALETTE = ["--o1", "--o2", "--o3", "--o4", "--o5", "--o6", "--o7", "--o8"];
 const colorOf = (() => { const seen = new Map(); return (who) => { if (!seen.has(who)) { let h = 0; for (const ch of String(who)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; let i = h % PALETTE.length; const used = new Set(seen.values()); for (let k = 0; k < PALETTE.length && used.has(PALETTE[i]); k++) i = (i + 1) % PALETTE.length; seen.set(who, PALETTE[i]); } return "var(" + seen.get(who) + ")"; }; })();
 const $ = (id) => document.getElementById(id);
@@ -12057,7 +13756,30 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const TYPES = { build: "Build", test: "Tests", capture: "Capture", render: "Render", ai: "AI", install: "Install", other: "Other" };
 const mins = (m) => m == null ? "" : m < 1 ? "under a minute" : m < 90 ? Math.round(m) + " min" : (m / 60).toFixed(m < 600 ? 1 : 0) + " h";
 const gb = (n) => (n == null ? "?" : (Number.isInteger(n) ? n : n.toFixed(1)) + " GB");
-let lastOk = 0;
+const cap = (t) => t ? String(t).charAt(0).toUpperCase() + String(t).slice(1) : "";
+const clock = (t) => { const d = new Date(t); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
+const api = (route, opts) => fetch(route, Object.assign({ cache: "no-store" }, opts || {}, { headers: Object.assign({ "x-studio-token": TOKEN }, (opts || {}).headers || {}) }));
+let lastOk = 0, snap = null, view = SETTINGS.views[0];
+
+function toast(text) { const t = $("toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 3200); }
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) { const t = el("textarea"); t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0"; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
+  toast("Copied. Paste it in your own terminal.");
+}
+function cmdBox(text, label) {
+  const box = el("div", "cmd"), b = el("button", null, "Copy");
+  b.type = "button"; b.setAttribute("aria-label", "Copy " + (label || "the command"));
+  b.addEventListener("click", () => copy(text));
+  box.append(el("code", null, text), b);
+  return box;
+}
+for (const box of document.querySelectorAll("[data-cmd]")) box.replaceWith(cmdBox(CMD + " " + box.dataset.cmd, "the " + box.dataset.cmd + " command"), WHERE ? el("p", "note", WHERE) : "");
+
+/* glass: shows the person a command for their own terminal; it calls nothing */
+$("glass-btn").addEventListener("click", () => $("glass").showModal());
+$("glass-close").addEventListener("click", () => $("glass").close());
+/* end glass */
 
 function rail(node, total, keep, parts, liveUsed, unit) {
   node.replaceChildren();
@@ -12067,53 +13789,46 @@ function rail(node, total, keep, parts, liveUsed, unit) {
     if (!p.amount) continue;
     booked += p.amount;
     const s = el("div", "seg", p.label);
-    s.style.flexBasis = (100 * p.amount / all) + "%";
-    s.style.background = p.color;
-    s.title = p.label + ": " + unit(p.amount);
+    s.style.flexBasis = (100 * p.amount / all) + "%"; s.style.background = p.color; s.title = p.label + ": " + unit(p.amount);
     node.append(s);
   }
-  const free = Math.max(0, total - booked);
-  const f = el("div", "seg free", free ? unit(free) + " free" : "");
+  const free = Math.max(0, total - booked), f = el("div", "seg free", free ? unit(free) + " free" : "");
   f.style.flexBasis = (100 * free / all) + "%";
-  node.append(f);
   const k = el("div", "seg keep", "Yours");
   k.style.flexBasis = (100 * keep / all) + "%";
-  node.append(k);
+  node.append(f, k);
   if (liveUsed != null) {
     const line = el("div", "live-line");
     line.style.left = "calc(" + Math.min(100, 100 * liveUsed / all) + "% - 1px)";
-    line.title = "Actually in use: " + unit(liveUsed);
     node.append(line);
   }
-  node.setAttribute("aria-label", unit(booked) + " of " + unit(total) + " shared booked, " + unit(keep) + " kept free for you");
+  node.setAttribute("aria-label", unit(booked) + " of " + unit(total) + " shared booked, " + unit(keep) + " kept free for you" + (liveUsed != null ? ", " + unit(liveUsed) + " in use now" : ""));
 }
+
+function needs(j) { return j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "") + (j.resources && j.resources.length ? ", " + j.resources.join(", ") : ""); }
+function who(j) { const w = el("div", "who", j.owner); w.append(el("em", null, TYPES[j.type] || "Other")); return w; }
+function whyText(j) { return j.why ? cap(j.why) + "." : "No reason written down yet: it was refused before this version kept one."; }
 
 function tag(j, waiting) {
   const li = el("li", "tag" + (!waiting && j.late_minutes > 30 ? " late" : ""));
   li.style.setProperty("--c", colorOf(j.owner));
-  const who = el("div", "who", j.owner);
-  who.append(el("em", null, TYPES[j.type] || "Other"));
-  li.append(who, el("p", "what", j.job));
+  li.append(who(j), el("p", "what", j.job));
   const meta = el("div", "meta");
-  meta.append(el("span", null, j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "")));
-  if (j.resources && j.resources.length) meta.append(el("span", null, j.resources.join(", ")));
-  if (waiting) meta.append(el("span", "when", "waiting " + mins(j.minutes)));
-  else {
-    const left = (j.expected_minutes || 0) - j.minutes;
-    meta.append(el("span", "when", left >= 0 ? "about " + mins(left) + " left" : mins(-left) + " past its estimate"));
-    const t = el("div", "time"), i = el("i");
-    i.style.width = Math.min(100, 100 * j.minutes / Math.max(1, j.expected_minutes || 1)) + "%";
-    t.append(i);
-    li.append(meta, t);
-    return li;
-  }
-  li.append(meta);
+  meta.append(el("span", null, needs(j)));
+  if (waiting) { meta.append(el("span", "when", "waiting " + mins(j.minutes))); li.append(meta, el("p", "d", whyText(j))); return li; }
+  const left = (j.expected_minutes || 0) - j.minutes;
+  meta.append(el("span", "when", left >= 0 ? "about " + mins(left) + " left" : mins(-left) + " past its estimate"));
+  if (j.paused) meta.append(el("span", "bad", "paused, not stopped: " + (j.paused_why || "")));
+  if (j.likely_stuck) meta.append(el("span", "bad", "likely stuck (Studio Lock never stops it)"));
+  const t = el("div", "time"), i = el("i");
+  i.style.width = Math.min(100, 100 * j.minutes / Math.max(1, j.expected_minutes || 1)) + "%";
+  t.append(i); li.append(meta, t);
   return li;
 }
+const list = (node, items, make, empty) => node.replaceChildren(...(items.length ? items.map(make) : [el("li", "empty", empty)]));
 
-function render(s) {
+function renderNow(s) {
   const m = s.machine, b = s.booked;
-  $("host").textContent = s.host + ": " + m.cores + " cores, " + gb(m.memory_gb);
   $("bench-line").textContent = s.running.length ? s.running.length + (s.running.length === 1 ? " job is" : " jobs are") + " sharing this computer." : "Nothing is running. The whole bench is free.";
   const byOwner = (key) => { const map = new Map(); for (const j of s.running) map.set(j.owner, (map.get(j.owner) || 0) + (j[key] || 0)); return [...map].map(([o, v]) => ({ label: o, amount: v, color: colorOf(o) })); };
   const liveCores = s.live.cpu_percent == null ? null : m.cores * s.live.cpu_percent / 100;
@@ -12122,20 +13837,20 @@ function render(s) {
   rail($("rail-mem"), m.budget_memory_gb, m.keep_memory_gb, byOwner("memory_gb"), liveMem, gb);
   $("cores-sub").textContent = m.budget_cores + " shared";
   $("mem-sub").textContent = gb(m.budget_memory_gb) + " shared";
-  $("cpu-val").replaceChildren(document.createTextNode(b.cores + " booked"), el("small", null, s.live.cpu_percent == null ? "" : Math.round(s.live.cpu_percent) + "% busy now"));
-  $("mem-val").replaceChildren(document.createTextNode(gb(b.memory_gb) + " booked"), el("small", null, s.live.free_memory_gb == null ? "" : gb(s.live.free_memory_gb) + " free now"));
+  $("cpu-val").replaceChildren(b.cores + " booked", el("small", null, s.live.cpu_percent == null ? "" : Math.round(s.live.cpu_percent) + "% busy now"));
+  $("mem-val").replaceChildren(gb(b.memory_gb) + " booked", el("small", null, s.live.free_memory_gb == null ? "" : gb(s.live.free_memory_gb) + " free now"));
   const g = $("gpu"), gj = s.running.find((j) => j.gpu);
   g.className = "gpu" + (b.gpu ? " taken" : "");
   g.lastChild.textContent = b.gpu ? "Graphics card: " + (gj ? gj.owner : "taken") : "Graphics card free" + (s.live.gpu_percent ? " (" + Math.round(s.live.gpu_percent) + "% busy)" : "");
   $("run-n").textContent = s.running.length || "";
   $("wait-n").textContent = s.waiting.length || "";
-  $("running").replaceChildren(...(s.running.length ? s.running.map((j) => tag(j, false)) : [el("li", "empty", "Nothing is running.")]));
-  $("waiting").replaceChildren(...(s.waiting.length ? s.waiting.map((j) => tag(j, true)) : [el("li", "empty", "No one is waiting.")]));
-  $("devices").replaceChildren(...(s.resources.length ? s.resources.map((d) => {
-    const li = el("li"), state = d.down ? ["down", "Down"] : d.held_by ? ["held", d.held_by.owner] : ["free", "Free"];
-    li.append(el("span", "n", d.name), el("span", "s " + state[0], state[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
+  list($("running"), s.running, (j) => tag(j, false), "Nothing is running.");
+  list($("waiting"), s.waiting, (j) => tag(j, true), "No one is waiting.");
+  list($("devices"), s.resources, (d) => {
+    const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", d.held_by.owner] : ["free", "Free"];
+    li.append(el("span", "n", d.name), el("span", "s " + st[0], st[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
-  }) : [el("li", "empty", "No devices or tools yet. Run: python studio_lock.py detect --write")]));
+  }, "No devices or tools yet. Run: " + CMD + " detect --write");
   const owners = Object.entries(s.week.owners).sort((a, b2) => b2[1].hours - a[1].hours);
   const most = Math.max(0.1, ...owners.map(([, o]) => o.hours));
   $("week").replaceChildren(...(owners.length ? owners.map(([name, o]) => {
@@ -12147,32 +13862,286 @@ function render(s) {
     d.append(top, bar, el("div", "sub", bits.join(", ")));
     return d;
   }) : [el("p", "empty", "No finished jobs yet this week.")]));
-  for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
 }
 
+const reduce = matchMedia("(prefers-reduced-motion: reduce)"), qrows = new Map();
+let drag = null, busy = false, sendT = 0;
+function flip(items, mutate) {   /* FLIP: first and last positions, then a glide on transform only */
+  const first = new Map(items.map((li) => [li, li.getBoundingClientRect().top]));
+  mutate();
+  if (!reduce.matches) {
+    for (const [li, top] of first) { const d = top - li.getBoundingClientRect().top; if (d && li.isConnected) { li.style.transition = "none"; li.style.transform = "translateY(" + d + "px)"; } }
+    document.body.offsetHeight;
+  }
+  for (const li of first.keys()) { li.style.transition = ""; li.style.transform = ""; }
+}
+const DOTS = '<svg viewBox="0 0 10 16" width="10" height="16" aria-hidden="true" fill="currentColor"><circle cx="2" cy="2" r="1.6"/><circle cx="8" cy="2" r="1.6"/><circle cx="2" cy="8" r="1.6"/><circle cx="8" cy="8" r="1.6"/><circle cx="2" cy="14" r="1.6"/><circle cx="8" cy="14" r="1.6"/></svg>';
+function qrow(key) {
+  const li = el("li"), grip = el("button", "grip"), up = el("button", null, "↑"), down = el("button", null, "↓"), tools = el("div", "tools");
+  li.dataset.key = key; grip.type = up.type = down.type = "button"; grip.innerHTML = DOTS; up.title = "Move up"; down.title = "Move down";
+  grip.addEventListener("pointerdown", (e) => startDrag(e, li, grip));
+  grip.addEventListener("pointermove", (e) => { if (drag && drag.li === li) { drag.y = e.clientY; moveDrag(); } });
+  grip.addEventListener("pointerup", () => endDrag(true));
+  grip.addEventListener("pointercancel", () => endDrag(false));
+  grip.addEventListener("keydown", (e) => { if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); step(li, e.key === "ArrowUp" ? -1 : 1, grip); } });
+  up.addEventListener("click", () => step(li, -1, up));
+  down.addEventListener("click", () => step(li, 1, down));
+  tools.append(up, down);
+  li.append(grip, el("div", "pos"), el("div", "qbody"), tools);
+  qrows.set(key, li);
+  return li;
+}
+function renumber() {
+  const items = [...$("queue").children], can = !!(snap && snap.dashboard && snap.dashboard.reorder);
+  items.forEach((li, i) => { li.children[1].textContent = "#" + (i + 1); li.children[0].disabled = !can; li.children[3].children[0].disabled = !can || !i; li.children[3].children[1].disabled = !can || i === items.length - 1; });
+}
+function renderQueue(s) {
+  const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
+  $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting" : "";
+  $("queue-how").textContent = !s.waiting.length ? "" : !can ? "To reorder, start the dashboard from your own terminal." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
+  if (drag || busy) return;
+  if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting. New jobs start right away when there is room.")); return; }
+  const keep = new Set(s.waiting.map((j) => j.name));
+  for (const [k, li] of qrows) if (!keep.has(k)) { li.remove(); qrows.delete(k); }
+  for (const x of ol.querySelectorAll(".empty")) x.remove();
+  flip([...qrows.values()], () => s.waiting.forEach((j, i) => {
+    const li = qrows.get(j.name) || qrow(j.name), [grip, , body, tools] = li.children, name = j.owner + "'s " + j.job;
+    li.style.setProperty("--c", colorOf(j.owner));
+    grip.setAttribute("aria-label", "Drag " + name + " to reorder (or arrow keys)");
+    tools.children[0].setAttribute("aria-label", "Move " + name + " up"); tools.children[1].setAttribute("aria-label", "Move " + name + " down");
+    const top = who(j), p = el("div", "because"), meta = el("div", "meta");
+    top.append(el("span", "what", j.job)); p.append(el("b", null, "Why it waits: "), whyText(j));
+    meta.append(el("span", null, "waiting " + mins(j.minutes)), el("span", null, "needs " + needs(j)));
+    if (j.lane === "overnight") meta.append(el("span", null, "overnight lane"));
+    if (j.priority) meta.append(el("span", null, "priority: " + j.priority));
+    body.replaceChildren(top, p, meta);
+    if (ol.children[i] !== li) ol.insertBefore(li, ol.children[i] || null);
+  }));
+  renumber();
+}
+function step(li, dir, focus) {
+  const ol = $("queue"), items = [...ol.children], j = items.indexOf(li) + dir;
+  if (j < 0 || j >= items.length || drag) return;
+  flip(items, () => ol.insertBefore(li, dir < 0 ? items[j] : items[j].nextSibling));
+  renumber(); focus.focus(); send(li.dataset.key);
+}
+function startDrag(e, li, grip) {
+  if (e.button > 0 || grip.disabled || drag) return;
+  e.preventDefault(); grip.setPointerCapture(e.pointerId);
+  const items = [...$("queue").children], rects = items.map((x) => x.getBoundingClientRect()), from = items.indexOf(li);
+  drag = { li, items, rects, from, to: from, y0: e.clientY, y: e.clientY, s0: scrollY, h: rects[from].height + (items.length > 1 ? rects[1].top - rects[0].bottom : 12) };
+  li.classList.add("lift"); $("queue").classList.add("dragging");
+  requestAnimationFrame(edgeScroll);
+}
+function moveDrag() {
+  const d = drag, dy = d.y - d.y0 + scrollY - d.s0, mid = d.rects[d.from].top + d.rects[d.from].height / 2 + dy;
+  d.li.style.transform = "translateY(" + dy + "px) scale(1.02)";
+  d.to = d.from;
+  d.rects.forEach((r, i) => { const c = r.top + r.height / 2; if (i < d.from && mid < c) d.to = Math.min(d.to, i); if (i > d.from && mid > c) d.to = Math.max(d.to, i); });
+  d.items.forEach((x, i) => { if (x !== d.li) { const off = d.from < i && i <= d.to ? -d.h : d.to <= i && i < d.from ? d.h : 0; x.style.transform = off ? "translateY(" + off + "px)" : ""; } });
+}
+function edgeScroll() {   /* near the top or bottom of the window, the page scrolls on its own */
+  if (!drag) return;
+  const y = drag.y, v = y < 70 ? (y - 70) / 4 : y > innerHeight - 70 ? (y - innerHeight + 70) / 4 : 0;
+  if (v) { scrollBy(0, v); moveDrag(); }
+  requestAnimationFrame(edgeScroll);
+}
+function endDrag(ok) {
+  const d = drag; if (!d) return;
+  drag = null; $("queue").classList.remove("dragging");
+  const moved = ok && d.to !== d.from;
+  flip(d.items, () => { for (const x of d.items) { x.style.transition = "none"; x.style.transform = ""; } d.li.classList.remove("lift"); if (moved) $("queue").insertBefore(d.li, d.to < d.from ? d.items[d.to] : d.items[d.to].nextSibling); });
+  renumber();
+  if (moved) send(d.li.dataset.key);
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drag) endDrag(false); });
+function send(moved) {   /* one request after the person stops moving things */
+  busy = true; clearTimeout(sendT); send.moved = moved;
+  sendT = setTimeout(async () => { await order([...$("queue").children].map((li) => li.dataset.key), send.moved, false); busy = false; tick(); }, 700);
+}
+async function order(keys, moved, again) {
+  try {
+    const r = await api("/api/order", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ keys, moved }) });
+    const got = await r.json().catch(() => ({}));
+    if (!r.ok && got.line && !again && got.line.includes(moved)) {   /* the line moved meanwhile: the same move on the fresh line, once */
+      const i = keys.indexOf(moved), k = got.line.filter((x) => x !== moved), prev = k.indexOf(keys[i - 1]), next = k.indexOf(keys[i + 1]);
+      const at = prev >= 0 ? prev + 1 : next >= 0 ? next : -1;
+      if (at >= 0) { k.splice(at, 0, moved); return order(k, moved, true); }
+    }
+    toast(r.ok ? got.done : got.error === "person" ? "To reorder, start the dashboard from your own terminal." : cap(got.error || "that didn't work") + ".");
+  } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
+}
+
+function row(text, detail, when, cls) {
+  const li = el("li"); li.append(el("span", "n" + (cls ? " " + cls : ""), text), el("span", "when-t", when || ""));
+  if (detail) li.append(el("span", "d", detail));
+  return li;
+}
+function renderWhyNow(s) {
+  const out = [];
+  if (s.lockdown) out.push(row("Locked down", "The glass was broken. Nothing new starts until you restore.", clock(s.lockdown.since), "bad"));
+  if (s.mode && s.mode.mode === "using") out.push(row("You are using the computer", "Only light jobs start until you share it again."));
+  if (s.mode && s.mode.mode === "paused") out.push(row("New jobs are paused", "Running jobs finish; nothing new starts."));
+  if (s.guard && (s.guard.level === "tight" || s.guard.level === "critical")) out.push(row("Memory is " + s.guard.level, cap(s.guard.why) + ". New jobs wait; running ones go on.", "", "bad"));
+  for (const j of s.running) {
+    if (j.paused) out.push(row(j.owner + "'s \"" + j.job + "\" is paused, not stopped", cap(j.paused_why) + ". It resumes by itself."));
+    if (j.likely_stuck) out.push(row(j.owner + "'s \"" + j.job + "\" looks stuck", "Almost no processor for " + j.likely_stuck.idle_minutes + " min, often an agent waiting on a question. Studio Lock never stops it."));
+  }
+  for (const j of s.waiting) out.push(row(j.owner + "'s \"" + j.job + "\" waits (#" + j.position + ")", whyText(j), "for " + mins(j.minutes)));
+  list($("why-now"), out, (x) => x, "Nothing is held back. Jobs start as soon as they ask.");
+}
+const PAST = {
+  busy: (r) => [r.owner + "'s \"" + r.job + "\" had to wait", r.why],
+  claimed: (r) => [r.owner + "'s \"" + r.job + "\" started", r.waited_minutes ? "after waiting " + mins(r.waited_minutes) : ""],
+  released: (r) => r.why === "break_glass" ? [r.owner + "'s \"" + r.job + "\" was stopped", "the glass was broken"] : [r.owner + "'s \"" + r.job + "\" " + (r.outcome === "failed" ? "failed" : r.outcome === "stopped" ? "was stopped" : "finished"), [r.held_minutes != null ? "ran " + mins(r.held_minutes) : "", r.outcome === "failed" ? r.why : ""].filter(Boolean).join("; ")],
+  guard_pause: (r) => [r.owner + "'s \"" + r.job + "\" was paused, not stopped", r.why],
+  priority_pause: (r) => [r.owner + "'s \"" + r.job + "\" was paused so a more urgent job could start", r.why],
+  cleanup: (r) => ["Studio Lock stopped " + (r.program || "a program") + " that " + (r.owner || "a job") + "'s job left behind", r.why],
+  mode: (r) => ["The mode became " + ({ normal: "Share it", using: "I'm using it", paused: "Pause new jobs" }[r.mode] || r.mode), r.by ? "by " + r.by : ""],
+  break_glass: (r) => ["The glass was broken", (r.stopped || 0) + " jobs stopped"],
+  restore: () => ["Restored: agents may book jobs again", ""],
+  reorder: (r) => [r.owner + "'s \"" + r.job + "\" was " + (r.why || "moved by you"), "on the dashboard"],
+  down: (r) => [r.resource + " was marked down", r.why],
+  up: (r) => [r.resource + " is working again", ""],
+  ticket_canceled: (r) => [r.owner + "'s \"" + r.job + "\" was canceled", ""],
+};
+async function loadWhy() {
+  try {
+    const r = await api("/api/why"); if (!r.ok) throw new Error(r.status);
+    const rows = (await r.json()).decisions;
+    list($("why-past"), rows, (x) => { const [t, d] = (PAST[x.kind] || (() => [x.kind, x.why]))(x); return row(t, d ? cap(d) : "", clock(x.time)); }, "Nothing decided in the last three days.");
+  } catch (e) { /* the next look tries again */ }
+}
+
+const picked = new Map();
+function pickList(node, items, make, empty) {
+  node.replaceChildren();
+  if (!items.length) { node.append(el("p", "empty", empty)); return; }
+  for (const x of items) {
+    const [key, title, size, detail, todo] = make(x), lab = el("label", "pick"), box = el("input");
+    box.type = "checkbox"; box.checked = picked.has(key);
+    box.addEventListener("change", () => { if (box.checked) picked.set(key, [title, todo]); else picked.delete(key); renderPicked(); });
+    lab.append(box, el("span", "n", title), el("span", "s", size), el("span", "d", detail));
+    node.append(lab);
+  }
+}
+function renderPicked() {
+  const out = $("picked"); out.replaceChildren();
+  $("picked-lede").textContent = picked.size ? "Run these yourself, in your own terminal or the program's own window. This page runs none of them." : "Pick items above. Their own commands show here, to run in your own terminal.";
+  const cmds = [];
+  for (const [title, todo] of picked.values()) { if (todo.cmd) cmds.push(todo.cmd); else out.append(el("p", "note", title + ": " + todo.text)); }
+  if (cmds.length) out.prepend(cmdBox(cmds.join("\n"), "the picked commands"));
+}
+async function loadCleanup(disk) {
+  if (disk) { $("disk-go").disabled = true; $("disk-state").textContent = "Looking. This can take up to a minute..."; }
+  try {
+    const r = await api("/api/cleanup" + (disk ? "?disk=1" : "")); if (!r.ok) throw new Error(r.status);
+    const c = await r.json();
+    pickList($("leaks"), c.leaks, (x) => ["p" + x.pid, x.what, x.memory_gb ? gb(x.memory_gb) : "", cap(x.class) + ", process " + x.pid + ": " + x.note, { text: "end process " + x.pid + " (" + x.note + ")" }], "Nothing left running that Studio Lock can see.");
+    if (c.disk) {
+      const items = (c.disk.items || []).filter((x) => x.kind !== "note");
+      $("disk-free").textContent = c.disk.free_gb != null ? gb(c.disk.free_gb) + " free" : "";
+      $("disk-state").textContent = items.length ? "Biggest first." : "";
+      pickList($("disk"), items, (x) => ["d" + x.path, x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : ""), x.command ? { cmd: x.command } : { text: "delete it yourself if nothing needs it" }], "Nothing found to reclaim.");
+    }
+  } catch (e) { if (disk) $("disk-state").textContent = "That didn't work. Is Studio Lock still running?"; }
+  if (disk) $("disk-go").disabled = false;
+}
+$("leaks-again").addEventListener("click", () => loadCleanup(false));
+$("disk-go").addEventListener("click", () => loadCleanup(true));
+
+function render(s) {
+  snap = s;
+  $("host").textContent = s.host + ": " + s.machine.cores + " cores, " + gb(s.machine.memory_gb);
+  $("locked").hidden = !s.lockdown;
+  for (const b of document.querySelectorAll("nav .v b")) b.textContent = b.parentNode.dataset.v === "queue" && s.waiting.length ? s.waiting.length : "";
+  for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
+  if (view === "now") renderNow(s); else if (view === "queue") renderQueue(s); else if (view === "why") renderWhyNow(s);
+}
 async function tick() {
   try {
-    const r = await fetch("/api/status", { cache: "no-store", headers: { "x-studio-token": TOKEN } });
-    if (!r.ok) throw new Error(r.status);
-    render(await r.json());
-    lastOk = Date.now();
+    const r = await api("/api/status"); if (!r.ok) throw new Error(r.status);
+    render(await r.json()); lastOk = Date.now();
   } catch (e) { /* keep the last picture; the pulse shows it's stale */ }
   const age = (Date.now() - lastOk) / 1000;
   $("pulse").className = "pulse" + (age > 15 ? " stale" : "");
   $("updated").textContent = lastOk ? (age > 15 ? "Last update " + Math.round(age) + " s ago" : "Live") : "Waiting for data";
 }
 
+function show(v) {
+  view = v;
+  for (const b of document.querySelectorAll("nav .v")) b.setAttribute("aria-pressed", String(b.dataset.v === v));
+  for (const sec of document.querySelectorAll("[data-view]")) sec.hidden = sec.dataset.view !== v;
+  if (snap) render(snap);
+  if (v === "why") loadWhy();
+  if (v === "cleanup") loadCleanup(false);
+}
+function layout() {
+  const nav = $("nav"); nav.replaceChildren();
+  for (const v of SETTINGS.views) { const b = el("button", "v", VIEWS[v]); b.type = "button"; b.dataset.v = v; b.append(el("b")); b.addEventListener("click", () => show(v)); nav.append(b); }
+  const gear = el("button", "btn gear", "Customize"); gear.type = "button"; gear.setAttribute("aria-haspopup", "dialog"); gear.addEventListener("click", openPrefs); nav.append(gear);
+  const cards = $("cards");
+  for (const c of cards.querySelectorAll("[data-card]")) c.hidden = !SETTINGS.cards.includes(c.dataset.card);
+  for (const id of SETTINGS.cards) cards.append(cards.querySelector('[data-card="' + id + '"]'));
+  paint();
+  show(SETTINGS.views.includes(view) ? view : SETTINGS.views[0]);
+}
+
+let draft = null;
+function orderList(node, names, key) {
+  node.replaceChildren();
+  const all = draft[key].concat(Object.keys(names).filter((k) => !draft[key].includes(k)));
+  all.forEach((k, i) => {
+    const d = el("div", "opt"), box = el("input"), lab = el("label", null, names[k]);
+    box.type = "checkbox"; box.id = key + "-" + k; box.checked = draft[key].includes(k); lab.htmlFor = box.id;
+    if (FLOOR.includes(k)) { box.disabled = box.checked = true; lab.textContent += " (always shown)"; }
+    box.addEventListener("change", () => { draft[key] = all.filter((x) => x === k ? box.checked : draft[key].includes(x)); orderList(node, names, key); $(box.id).focus(); });
+    d.append(box, lab);
+    for (const [dir, sign] of [["up", -1], ["down", 1]]) {
+      const b = el("button", "mv", dir === "up" ? "↑" : "↓"); b.type = "button";
+      b.setAttribute("aria-label", "Move " + names[k] + " " + dir); b.disabled = !all[i + sign];
+      b.addEventListener("click", () => { const a = all.slice(); [a[i], a[i + sign]] = [a[i + sign], a[i]]; draft[key] = a.filter((x) => draft[key].includes(x)); orderList(node, names, key); const m = node.querySelectorAll(".mv"), j = 2 * (i + sign); (m[j + (sign < 0 ? 0 : 1)].disabled ? m[j + (sign < 0 ? 1 : 0)] : m[j + (sign < 0 ? 0 : 1)]).focus(); });
+      d.append(b);
+    }
+    node.append(d);
+  });
+}
+function openPrefs() {
+  draft = JSON.parse(JSON.stringify(SETTINGS));
+  orderList($("pv"), VIEWS, "views"); orderList($("pc"), CARDS, "cards");
+  $("d-" + draft.density).checked = true; $("t-" + draft.theme).checked = true; $("prefs-err").textContent = "";
+  $("prefs").showModal();
+}
+$("prefs-cancel").addEventListener("click", () => $("prefs").close());
+$("prefs-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = $("prefs-form");
+  const body = { views: draft.views, cards: draft.cards, density: f.density.value, theme: f.theme.value };
+  if (!body.views.length) { $("prefs-err").textContent = "Keep at least one view."; return; }
+  try {
+    const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (r.status === 403) { $("prefs-err").textContent = "To change these, start the dashboard from your own terminal."; return; }
+    if (!r.ok) throw new Error(r.status);
+    Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
+  } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
+});
+
 for (const btn of document.querySelectorAll(".modes button")) btn.addEventListener("click", async () => {
-  const r = await fetch("/api/mode", { method: "POST", headers: { "content-type": "application/json", "x-studio-token": TOKEN }, body: JSON.stringify({ mode: btn.dataset.mode }) });
-  const t = $("toast");
-  const why = r.ok ? null : await r.json().catch(() => null);
-  t.textContent = r.ok ? ({ normal: "Agents share the computer again.", using: "Only light jobs start while you use it.", paused: "No new jobs start. Running jobs finish." })[btn.dataset.mode]
-    : why && why.error === "loosen" ? "To give agents more room, type " + why.how + " in your own terminal." : "That didn't work. Is Studio Lock still running?";
-  t.classList.add("on"); setTimeout(() => t.classList.remove("on"), 2600);
+  const mode = btn.dataset.mode;
+  try {
+    const r = await api("/api/mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode }) });
+    const why = r.ok ? null : await r.json().catch(() => null);
+    toast(r.ok ? { normal: "Agents share the computer again.", using: "Only light jobs start while you use it.", paused: "No new jobs start. Running jobs finish." }[mode]
+      : why && why.error === "loosen" ? "Only you can give agents more room: type " + CMD + " mode " + mode + " in your own terminal."
+      : r.status === 409 ? "The glass is broken. Type " + CMD + " restore in your own terminal." : "That didn't work. Is Studio Lock still running?");
+  } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
   tick();
 });
+
+layout();
 tick();
-setInterval(() => { if (!document.hidden) tick(); }, 4000);   // a tab in the background asks nothing
+let n = 0;
+setInterval(() => { if (document.hidden) return; tick(); if (view === "why" && ++n % 4 === 0) loadWhy(); }, 4000);   // a tab in the background asks nothing
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 </script>
 </body>
