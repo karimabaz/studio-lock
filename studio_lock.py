@@ -2664,6 +2664,21 @@ def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=()
     return done
 
 
+def item_ended(x, t):
+    """True only when every process of a paused item is gone (or its id was reused). An empty or partial process
+    list never makes one look ended: a pid still alive counts as the item's unless its start time says otherwise."""
+    for p, start, sig in x.get("procs") or []:
+        if not pid_alive(p):
+            continue
+        now_start = pid_start(p)
+        if start is not None and now_start is not None:
+            if now_start == start:
+                return False
+        elif p not in t or _same_process(p, start, sig, t):
+            return False
+    return True
+
+
 def _same_process(pid, start, sig, t):
     now_start = pid_start(pid)
     if start is not None and now_start is not None:
@@ -6710,7 +6725,9 @@ def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal"):
 def resume_item(x, t=None):
     t = t or proc_table()
     for p, start, sig in reversed(x["procs"]):
-        if p in t and _same_process(p, start, sig, t):    # a reused pid is never touched
+        now_start = pid_start(p)                        # a reused pid is never touched
+        if (now_start == start if start is not None and now_start is not None else
+                p in t and _same_process(p, start, sig, t)):
             _suspend(p, False)
 
 
@@ -6810,6 +6827,10 @@ def _guard_tick(force, startup, cfg):
     d = _read_json(path("paused.json"), {}) or {}
     items = [x for x in d.get("items") or [] if isinstance(x, dict) and x.get("procs")]
     t = proc_table() if holds or items or level != "normal" else {}
+    if not t and (holds or items):                      # the process list couldn't be read: change nothing now
+        st.update(t=tnow, time=iso(), level=level, why=why)
+        write_json(path("guard.json"), st)
+        return st, []
     trees = {}
     for h in holds:                                     # each job tree's size over the last minute
         procs = job_pids(h, t)
@@ -6841,7 +6862,7 @@ def _guard_tick(force, startup, cfg):
         if x.get("host") not in (None, host):
             keep.append(x)
             continue
-        if not any(p in t and _same_process(p, s, g, t) for p, s, g in x["procs"]):
+        if item_ended(x, t):
             marks.append((x, None))                     # it ended while paused
             continue
         if x["kind"] == "priority":
@@ -6991,6 +7012,9 @@ def guard_command(a):
         item = next((i for i in d.get("items") or [] if i.get("hold") == x["hold"]), None)
         if item:
             t = proc_table()
+            if not t:
+                print("studio_lock: the process list can't be read right now; nothing changed. Try again in a moment.")
+                return 1
             resume_item(item, t)
             if a.action == "stop":                      # the person's own decision, at their terminal
                 _stop_tree({p: (s, g) for p, s, g in item["procs"]})
@@ -7079,28 +7103,48 @@ def break_glass():
         return 1
     write_json(person_path("lockdown.json"), {"since": iso(), "by": "the person"})
     set_mode("paused", by="break the glass")            # v3 and the kit honor this; v4 reads lockdown.json too
-    stopped, cleared, tree = [], 0, {}
-    with BoardLock():
-        b = load_board()
+    t = {}
+    for attempt in range(5):                            # an empty list (a snapshot error, ps timing out) is retried
         t = proc_table()
-        keep = []
-        for h in b["holds"]:
-            if h.get("host") in (None, host) and h.get("via") in ("run", "ticket") and not h.get("stand_in"):
-                tree.update(started_tree(h, t))
-                stopped.append(h)
-            else:
-                keep.append(h)
-        cleared, b["holds"], b["queue"] = len(b["queue"]), keep, []
-        save_board(b)
-    with BoardLock(path("guard.lock"), wait=10):        # a paused job is resumed first, so it can end cleanly
-        for x in (_read_json(path("paused.json"), {}) or {}).get("items") or []:
-            resume_item(x, t)
-        write_json(path("paused.json"), {"items": []})
+        if t:
+            break
+        time.sleep(1)
+    tree, stopped, cleared, board_ok = {}, list(mine), len(b["queue"]), True
+    for h in mine:                                      # from the read before asking: works even if the board is busy
+        tree.update(started_tree(h, t))
+    try:
+        with BoardLock(wait=90):
+            b = load_board()
+            keep = []
+            for h in b["holds"]:
+                if h.get("host") in (None, host) and h.get("via") in ("run", "ticket") and not h.get("stand_in"):
+                    tree.update(started_tree(h, t))
+                    stopped += [] if any(x.get("id") == h.get("id") for x in stopped) else [h]
+                else:
+                    keep.append(h)
+            cleared, b["holds"], b["queue"] = len(b["queue"]), keep, []
+            save_board(b)
+    except BoardError:
+        board_ok, keep = False, [h for h in b["holds"] if h not in mine]
+    items = (_read_json(path("paused.json"), {}) or {}).get("items") or []
+    for x in items:                                     # a paused job is resumed first, so it can end cleanly
+        resume_item(x, t)
+    if t:
+        try:
+            with BoardLock(path("guard.lock"), wait=90):
+                write_json(path("paused.json"), {"items": []})
+        except BoardError:
+            pass                                        # the guard drops them by itself once their processes end
     for tk in all_tickets():
         if tk.get("state") in TICKET_LIVE and tk.get("host") in (None, host):
             tk.update(state="stopped", ended=iso(), why="stopped by the person (break the glass)")
             save_ticket(tk)
     _stop_tree(tree)                                    # politely, then for good after a few seconds
+    if not t:
+        print("studio_lock: the process list couldn't be read, so no job was stopped yet (nothing new starts). Run "
+              "`studio_lock break-glass` again in a moment.")
+    if not board_ok:
+        print("studio_lock: the board was busy; the stopped jobs' bookings free themselves as their processes end.")
     for h in stopped:
         log_event("released", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), outcome="stopped",
                   why="break_glass", learn=False)

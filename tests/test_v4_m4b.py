@@ -223,5 +223,26 @@ class WindowsParents(unittest.TestCase):
             self.assertEqual(set(sl.job_pids(h, t)), {10, 11})
 
 
+class EmptyProcessList(Base):
+    """Review of M4a, blocker 3: a process list that can't be read never makes a paused job look ended."""
+    def test_paused_items_are_kept_and_nothing_changes(self):
+        self.in_home()
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        item = {"hold": "h1", "owner": "a", "job": "tests", "kind": "memory", "why": "x", "time": sl.iso(),
+                "host": socket.gethostname(), "procs": [[child.pid, sl.pid_start(child.pid), None]]}
+        sl.write_json(os.path.join(self.home, "paused.json"), {"items": [item]})
+        self.assertFalse(sl.item_ended(item, {}))                     # alive: never ended, whatever the list says
+        with mock.patch.object(sl, "proc_table", lambda: {}), \
+                mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=40,total=64"}):
+            sl.guard_tick(force=True)
+        with open(os.path.join(self.home, "paused.json")) as f:
+            self.assertEqual(len(json.load(f)["items"]), 1)
+        child.kill()
+        child.wait()
+        self.assertTrue(sl.item_ended(item, {}))
+
+
 if __name__ == "__main__":
     unittest.main()
