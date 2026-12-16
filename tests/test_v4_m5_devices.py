@@ -57,6 +57,7 @@ class Names(unittest.TestCase):
         self.assertLessEqual(len(sl.hw_product("x" * 200)), 40)
 
 
+@unittest.skipIf(os.name == "nt", "a made-up Linux tree needs symlinks and colons in names")
 class Linux(Base):
     def setUp(self):
         super().setUp()
