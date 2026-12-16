@@ -4445,8 +4445,8 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
     next to this one. The queue decides the order, not whoever asks first."""
     key = (me["owner"], me["job"], me["ticket"]) if me.get("ticket") else (me["owner"], me["job"])
     others = [q for q in b["queue"] if active(q) and not same(q, key)]
-    if not others:
-        return None
+    if not others or is_light({"cpu": asked_cpu(me), "mem_gb": float(me["mem_gb"]), "gpu": me["gpu"]}):
+        return None                                     # light jobs never wait for the line, as with fair turns
     mem = sum(counted_mem(h, m.get("beside")) for h in b["holds"])
     gpu = booked(b)[2]
     taken = {n for h in b["holds"] for n in (h.get("resources") or [])} | set(b["down"])
@@ -4456,8 +4456,11 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
         if q.get("lane") == "overnight" and overnight_refusal(b, pres, lv, mode):
             continue
         qm, qr = float(q.get("mem_gb") or 0), set(q.get("resources") or [])
-        if mem + qm > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and gpu) or qr & taken:
-            continue                                    # it can't start now anyway
+        qc = {"cpu": asked_cpu(q), "mem_gb": qm, "gpu": bool(q.get("gpu")), "source": "its booking"}
+        qkey = (q.get("owner"), q.get("job"), q["ticket"]) if q.get("ticket") else (q.get("owner"), q.get("job"))
+        if (mem + qm > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and gpu) or qr & taken
+                or refusal_v4(b, qkey, qc, sorted(qr), lv, {}, mode, m, m.get("beside"))):
+            continue                                    # it can't start now anyway (mode, load, memory, devices)
         if (mem + qm + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and me["gpu"])
                 or qr & set(me["resources"])):
             return "waiting behind %s (%r), ahead in line: %s" % (q.get("owner"), q.get("job"), explain(parts))

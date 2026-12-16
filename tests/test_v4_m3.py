@@ -284,6 +284,23 @@ class TurnOrder(Base):
         self.assertIn(0, got)                            # one of them starts; neither waits for the other forever
 
 
+    def test_a_job_ahead_that_cannot_start_now_is_not_waited_for(self):
+        self.in_home()
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"mode": "my-order"})
+        a = {"owner": "a", "job": "render", "type": "render", "resources": [], "cpu": 0, "mem_gb": 21, "gpu": True,
+             "since": ago(20), "seen": sl.iso(), "expected_minutes": 30}
+        self.board(holds=[self.hold(24)], queue=[a])
+        code, out = self.cli("claim", "--owner", "b", "--job", "build", "--minutes", "5", "--pid", str(os.getpid()),
+                             "--mem", "6", env={"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=40,gpu=90"})
+        self.assertEqual(code, 0, out)                   # a waits for the busy graphics card anyway
+        self.board(holds=[self.hold(24)], queue=[dict(a, gpu=False)])
+        sl.set_mode("using")
+        code, out = self.cli("claim", "--owner", "b", "--job", "lint", "--minutes", "5", "--pid", str(os.getpid()),
+                             "--mem", "4", "--cpu", "2")
+        self.assertEqual(code, 0, out)                   # light jobs still start while the person uses the computer
+
+
 class Priorities(Base):
     def test_every_score_is_explained(self):
         q = {"owner": "a", "job": "unit", "type": "test", "since": ago(12), "waiting_on_purpose": True,
