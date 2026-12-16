@@ -4866,19 +4866,26 @@ def run_ticket(tid, command):
     cfg = load_config(config_path())
     a = argparse.Namespace(owner=t["owner"], job=t["job"], task_type=t["type"], minutes=float(t["minutes"]),
                            resources=t["resources"], cpu=t.get("cpu"), mem=t.get("mem"), gpu=t.get("gpu"))
-    extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
-             "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
-             "pausable": t.get("pausable") or None}
     v4 = v4_owner(a.owner)
     c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), command)
     plan, last = wsl_plan(), None
+    t["cost"] = c                                       # the service books with it (it never sees the command)
+    save_ticket(t)
+    first = not plan                                    # one try of its own first: a job with room starts at once
     while True:
         if os.path.exists(ticket_file(tid, "cancel")):
             return _ticket_canceled(t)
-        try:
-            waiting = time.time() - os.path.getmtime(ticket_file(tid, "waiting")) < 120
-        except OSError:
-            waiting = False
+        if not plan and not first and bool(t.get("service")) != bool(service_alive()):   # the service decides
+            t = read_ticket(tid) or t                                                       # turns while it runs
+            t["service"] = bool(service_alive())
+            save_ticket(t)
+        first = False
+        if t.get("service"):
+            got = _read_go(tid)
+            if got:
+                break
+            nap(1, float("inf"))
+            continue
         if plan:
             code = _ticket_wsl(t, plan, command)
             if code is None:
@@ -4889,19 +4896,13 @@ def run_ticket(tid, command):
                 return 0
             nap(20, float("inf"))
             continue
-        try:
-            ok, got = try_book(cfg, a.owner, a.job, a.minutes, me, a.task_type, a.resources, c, "ticket",
-                               blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
-        except BoardError as e:
-            ok, got = False, str(e)
+        ok, got = ticket_book(t, cfg, c)
         if ok:
             break
         if got != last:
             say("waiting: %s" % got, state="waiting", why=got)
-            log_event("busy", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, why=got,
-                      ticket=tid, waiting_on_purpose=waiting)
-            t["why"], last = got, got
-            save_ticket(t)
+            ticket_note(t, got)
+            last = got
         nap(TICKET_POLL_SECONDS + secrets.randbelow(3000) / 1000.0, float("inf"))
     h = got
     if os.path.exists(ticket_file(tid, "cancel")):     # canceled just as its turn came: nothing ran
@@ -4942,6 +4943,44 @@ def run_ticket(tid, command):
             t.update(explanation=hit["why"], next=hit["next"], why_code=hit["why_code"])
         save_ticket(t)
     return 0
+
+
+def ticket_book(t, cfg, c):
+    """One try to book a waiting ticket, for its runner (by the runner itself, or by the service for it):
+    (True, booking) or (False, why)."""
+    tid = t["id"]
+    try:
+        waiting = time.time() - os.path.getmtime(ticket_file(tid, "waiting")) < 120
+    except OSError:
+        waiting = False
+    extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
+             "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
+             "pausable": t.get("pausable") or None}
+    try:
+        return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
+                        c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
+    except BoardError as e:
+        return False, str(e)
+
+
+def ticket_note(t, why):
+    """A waiting ticket's reason changed: in its ticket and the history."""
+    log_event("busy", owner=t["owner"], job=t["job"], type=t["type"], resources=t["resources"], why=why,
+              ticket=t["id"])
+    t["why"] = why
+    save_ticket(t)
+
+
+def _read_go(tid):
+    """The booking the service made for this ticket's runner, or None."""
+    p = ticket_file(tid, "go")
+    try:
+        with open(p, encoding="utf-8") as f:
+            h = json.load(f)
+        os.remove(p)
+        return h if isinstance(h, dict) and h.get("id") else None
+    except (OSError, ValueError):
+        return None
 
 
 def _ticket_canceled(t):
@@ -5388,6 +5427,300 @@ def mcp_main(stdin=None, stdout=None):
     return 0
 
 
+# ================================================================ Studio Lock 4, milestone 4a: the person's settings
+# Settings that change what Studio Lock does by itself (guard, observe, width, presence) are the person's, set the
+# way priorities are (a word typed back at their own terminal) and kept in the same signed file. Every automatic
+# action and every setting change is written to audit.jsonl: an append-only local file of plain JSON lines (no
+# environment, no command lines; job names are redacted), rotated past 2 MB. Studio Lock writes only its own file.
+
+SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("off", "on"), "width": ("on", "off"),
+            "presence": ("on", "off")}
+AUDIT_ROTATE_BYTES = 2_000_000
+
+
+def setting(name, pr=None):
+    v = (((pr or load_priorities())["data"].get("settings")) or {}).get(name)
+    return v if v in SETTINGS[name] else SETTINGS[name][0]
+
+
+def observing(cfg=None, pr=None):
+    """Observe-only: every automatic action is written down as "would do" and not done. The person's setting, or
+    "observe": true in the config (the safe direction, so a config file may switch it on)."""
+    if setting("observe", pr) == "on":
+        return True
+    try:
+        return (cfg if cfg is not None else load_config(config_path())).get("observe") is True
+    except SystemExit:
+        return False
+
+
+def audit(action, text, done=True, **row):
+    """One line in the audit log. done=False: observe-only, it would have been done. Never breaks anything."""
+    row = {k: (redact(v) if isinstance(v, str) else v) for k, v in row.items() if v is not None}
+    row = dict({"time": iso(), "action": action, "done": bool(done), "what": redact(text)}, **row)
+    try:
+        p = path("audit.jsonl")
+        os.makedirs(home_dir(), exist_ok=True)
+        if os.path.exists(p) and os.path.getsize(p) > AUDIT_ROTATE_BYTES:
+            replace_retry(p, p + ".1")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
+
+def setting_command(name, value):
+    """`guard auto|ask|off`, `observe on|off`, `width on|off`, `presence on|off`: confirmed at the person's terminal."""
+    pr = load_priorities()
+    d = json.loads(json.dumps(pr["data"]))
+    what = "%s becomes %s" % (name, value)
+    ok, why = person_confirms(what)
+    if not ok:
+        print("studio_lock: not changed: %s." % why)
+        return 1
+    d.setdefault("settings", {})[name] = value
+    save_priorities(d)
+    audit("setting", what, by="the person")
+    log_event("setting", name=name, value=value)
+    print("studio_lock: done: %s." % what)
+    return 0
+
+
+# ================================================================ Studio Lock 4, milestone 4a: the background service
+# `service install` (the person only) sets up a per-user service that starts at login: a Scheduled Task at logon on
+# Windows (no admin), a LaunchAgent on macOS, a systemd user service on Linux. It runs `service run`: one loop that
+# decides the turns of waiting tickets (their runners then just wait for its word instead of each asking every few
+# seconds), runs the memory guard and the cleanup of idle leftovers. Everything works without it: tickets' runners
+# go back to asking for themselves, and the guard runs inside every watched job. It keeps running after logout where
+# the OS allows (Linux, with `loginctl enable-linger`); on Windows and macOS it runs while you are logged in.
+
+SERVICE_LABEL = "com.b7collective.studio-lock"
+SERVICE_TASK = "Studio Lock"
+SERVICE_BEAT_SECONDS = 10
+SERVICE_ENV = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY",
+               "STUDIO_LOCK_OWNER_FILE", "STUDIO_LOCK_V4_OWNERS")
+
+
+def _read_json(p, default=None):
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else default
+    except (OSError, ValueError):
+        return default
+
+
+def service_alive(d=None):
+    """The running service's state, or None: its process is there and it beat in the last minute."""
+    d = d or _read_json(path("service.json"))
+    if not d or d.get("host") != socket.gethostname() or proc_gone(d.get("pid"), d.get("start")):
+        return None
+    age = minutes_since(d.get("beat"))
+    return d if age is not None and age * 60 < 6 * SERVICE_BEAT_SECONDS else None
+
+
+def _beat(started):
+    me = os.getpid()
+    write_json(path("service.json"), {"pid": me, "start": pid_start(me), "host": socket.gethostname(), "beat": iso(),
+                                      "started": started, "v": __version__})
+
+
+def service_pass(cfg):
+    """One round of turns for the tickets whose runners wait for the service, oldest first."""
+    for t in all_tickets():
+        if (t.get("state") != "waiting" or not t.get("service") or not t.get("cost") or not t.get("runner_pid")
+                or t.get("host") not in (None, socket.gethostname())
+                or os.path.exists(ticket_file(t["id"], "cancel")) or os.path.exists(ticket_file(t["id"], "go"))
+                or proc_gone(t["runner_pid"], t.get("runner_start"))):
+            continue
+        ok, got = ticket_book(t, cfg, t["cost"])
+        if ok:
+            write_json(ticket_file(t["id"], "go"), got)     # its runner starts the job (it has the command)
+        elif got != t.get("why"):
+            try:
+                with os.fdopen(append_fd(ticket_file(t["id"], "log")), "ab") as f:
+                    f.write(("studio_lock: waiting: %s\n" % got).encode("utf-8"))
+            except OSError:
+                pass
+            ticket_note(t, got)
+
+
+SERVICE_TASKS = []                                      # (name, function(cfg)) the loop also runs (guard, cleanup)
+
+
+def service_run(env_file=None, seconds=None):
+    """`service run`: the loop, in the foreground. One per computer and user; a second one exits at once."""
+    if env_file:
+        env = (_read_json(env_file, {}) or {}).get("env") or {}
+        os.environ.update({k: str(v) for k, v in env.items() if k in SERVICE_ENV})
+    started = iso()
+    try:
+        with BoardLock(path("service.lock"), wait=10):
+            d = service_alive()
+            if d and d.get("pid") != os.getpid():
+                print("studio_lock: the service already runs (process %s). Nothing to do." % d["pid"])
+                return 0
+            _beat(started)
+    except BoardError as e:
+        print("studio_lock: the service couldn't start (%s). Run it again in a moment." % e)
+        return 1
+    log_event("service", action="started", pid=os.getpid())
+    print("studio_lock: the service runs (process %d): it decides the turns of waiting tickets and watches memory. "
+          "Stop it with Ctrl+C; everything keeps working without it." % os.getpid(), flush=True)
+    end, last_pass, last_beat = (time.time() + seconds) if seconds else float("inf"), 0.0, time.time()
+    try:
+        while time.time() < end:
+            cfg = load_config(config_path())
+            for name, fn in [("turns", service_pass)] + SERVICE_TASKS:
+                if name == "turns" and time.time() - last_pass < 4:
+                    continue
+                try:
+                    fn(cfg)
+                except Exception as e:                      # one task's trouble never stops the others
+                    log_event("service_error", task=name, why="%s: %s" % (type(e).__name__, e))
+                last_pass = time.time() if name == "turns" else last_pass
+            if time.time() - last_beat >= SERVICE_BEAT_SECONDS:
+                _beat(started)
+                last_beat = time.time()
+            if script_changed():
+                restart()                                   # the same service, on the new code
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if (_read_json(path("service.json")) or {}).get("pid") == os.getpid():
+            try:
+                os.remove(path("service.json"))             # tickets' runners go back to asking for themselves
+            except OSError:
+                pass
+        log_event("service", action="stopped", pid=os.getpid())
+    return 0
+
+
+def _xml(text):
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def service_plan(env_file):
+    """What `service install` writes and runs on this system: {"file", "text", "install", "uninstall", "where"}."""
+    py = sys.executable
+    if IS_WIN:
+        w = os.path.join(os.path.dirname(py), "pythonw.exe")    # no console window
+        py = w if os.path.exists(w) else py
+    args = [py, SCRIPT_FILE, "service", "run", "--env-file", env_file]
+    if IS_WIN:
+        user = "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", ""))
+        text = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Studio Lock: shares this computer between AI agents.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>%s</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>%s</UserId><LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>999</Count>
+    </RestartOnFailure></Settings>
+  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions>
+</Task>
+""" % (_xml(user), _xml(user), _xml(args[0]), _xml(subprocess.list2cmdline(args[1:])))
+        f = path("service-task.xml")
+        return {"file": f, "text": text, "encoding": "utf-16", "where": "a Scheduled Task named %r" % SERVICE_TASK,
+                "install": [["schtasks", "/Create", "/TN", SERVICE_TASK, "/XML", f, "/F"],
+                            ["schtasks", "/Run", "/TN", SERVICE_TASK]],
+                "uninstall": [["schtasks", "/End", "/TN", SERVICE_TASK], ["schtasks", "/Delete", "/TN", SERVICE_TASK,
+                                                                           "/F"]]}
+    if sys.platform == "darwin":
+        f = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % SERVICE_LABEL)
+        log = path("service.log")
+        text = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key><array>%s</array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>%s</string>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict></plist>
+""" % (SERVICE_LABEL, "".join("<string>%s</string>" % _xml(a) for a in args), _xml(log), _xml(log))
+        dom = "gui/%d" % os.getuid()
+        return {"file": f, "text": text, "where": "a LaunchAgent (%s)" % f,
+                "install": [["launchctl", "bootout", "%s/%s" % (dom, SERVICE_LABEL)], ["launchctl", "bootstrap", dom, f]],
+                "uninstall": [["launchctl", "bootout", "%s/%s" % (dom, SERVICE_LABEL)]]}
+    unit = "studio-lock.service"
+    f = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd", "user", unit)
+    q = " ".join('"%s"' % a.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") for a in args)
+    text = ("[Unit]\nDescription=Studio Lock: shares this computer between AI agents\n\n[Service]\nExecStart=%s\n"
+            "Restart=on-failure\nRestartSec=10\n# Stopping the service never stops the jobs it started\n"
+            "KillMode=process\n\n[Install]\nWantedBy=default.target\n" % q)
+    return {"file": f, "text": text, "where": "a systemd user service (%s)" % f,
+            "install": [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", unit]],
+            "uninstall": [["systemctl", "--user", "disable", "--now", unit], ["systemctl", "--user", "daemon-reload"]]}
+
+
+def service_command(a):
+    env_file = path("service-env.json")
+    if a.action == "run":
+        return service_run(a.env_file, a.seconds)
+    plan = service_plan(env_file)
+    if a.action == "status":
+        d = service_alive()
+        print("studio_lock: service %s; %s." % (
+            "installed as %s" % plan["where"] if os.path.exists(plan["file"]) or IS_WIN and _win_task_exists() else
+            "not installed (the person can run `studio_lock service install`)",
+            "running as process %s since %s" % (d["pid"], d.get("started")) if d else "not running (everything "
+            "still works: tickets' runners ask for themselves)"))
+        return 0
+    if a.dry_run:
+        print("studio_lock: `service %s` would %s %s and run:\n%s\n%s" % (
+            a.action, "write" if a.action == "install" else "remove", plan["file"],
+            "\n".join("  " + subprocess.list2cmdline(c) for c in plan[a.action]),
+            plan["text"] if a.action == "install" else ""))
+        return 0
+    ok, why = person_confirms("%s the Studio Lock background service (%s)" % (a.action, plan["where"]))
+    if not ok:
+        print("studio_lock: not done: %s. Only the person at this computer installs or removes the service: run "
+              "`studio_lock service %s` in your own terminal." % (why, a.action))
+        return 1
+    if a.action == "install":
+        write_json(env_file, {"env": {k: os.environ[k] for k in SERVICE_ENV if os.environ.get(k)}})
+        os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
+        with open(plan["file"], "w", encoding=plan.get("encoding", "utf-8")) as f:
+            f.write(plan["text"])
+    bad = []
+    for c in plan[a.action]:
+        try:
+            p = subprocess.run(c, capture_output=True, text=True, timeout=60)
+            if p.returncode != 0 and c[1:2] not in (["bootout"], ["/End"]):    # not running yet is fine
+                bad.append("%s: %s" % (" ".join(c[:3]), (p.stderr or p.stdout).strip()[:200]))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            bad.append("%s: %s" % (" ".join(c[:3]), e))
+    if a.action == "uninstall" and not IS_WIN:
+        try:
+            os.remove(plan["file"])
+        except OSError:
+            pass
+    audit("service", "%s the background service (%s)" % (a.action, plan["where"]), by="the person",
+          problems="; ".join(bad) or None)
+    if bad:
+        print("studio_lock: the service %s hit trouble: %s" % (a.action, "; ".join(bad)))
+        return 1
+    print("studio_lock: done: the background service is %s (%s).%s" % (
+        "installed and starts at each login" if a.action == "install" else "removed", plan["where"],
+        " To keep it running after you log out: loginctl enable-linger" if a.action == "install" and not IS_WIN
+        and sys.platform != "darwin" else ""))
+    return 0
+
+
+def _win_task_exists():
+    try:
+        return subprocess.run(["schtasks", "/Query", "/TN", SERVICE_TASK], capture_output=True,
+                              timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 AGENT_HELP = """Studio Lock shares this computer between several AI agents and the person using it. Run every heavy
 command (builds, test suites, renders, local AI models, installs to a phone) through it, so jobs take turns and the
 computer stays usable. It never stops or pauses a job, and every line it prints says what to do next.
@@ -5512,6 +5845,14 @@ def main(argv=None):
                    "release, status)")
     rn = sub.add_parser("_runner")
     rn.add_argument("id")
+    sv = sub.add_parser("service", help="the background service (install and uninstall are the person's)",
+                        description="install: start it at each login (Windows Scheduled Task, macOS LaunchAgent, Linux "
+                        "systemd user service; confirmed at your own terminal). uninstall: remove it. status: is it "
+                        "there and running. run: the service loop in this terminal. Everything works without it.")
+    sv.add_argument("action", choices=["install", "uninstall", "status", "run"])
+    sv.add_argument("--dry-run", action="store_true", help="show what install or uninstall would write and run")
+    sv.add_argument("--env-file", help=argparse.SUPPRESS)
+    sv.add_argument("--seconds", type=float, help=argparse.SUPPRESS)
     rl = sub.add_parser("release", help="release a booking")
     rl.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"))
     rl.add_argument("--hold", help="the booking id (default: this owner's newest claim)")
@@ -5577,6 +5918,8 @@ def main(argv=None):
         return 0
     if a.cmd == "mcp":
         return mcp_main()
+    if a.cmd == "service":
+        return service_command(a)
     if a.cmd == "priority":
         w = list(a.words)
         a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)
