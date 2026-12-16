@@ -38,6 +38,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import struct
 import threading
 import time
 import uuid
@@ -324,6 +325,10 @@ def _win_api():
                           (k.K32GetProcessMemoryInfo, [H, ctypes.POINTER(PMC), wintypes.DWORD], wintypes.BOOL),
                           (k.QueryInformationJobObject, [H, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
                                                          ctypes.c_void_p], wintypes.BOOL),
+                          (k.ReadProcessMemory, [H, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                                 ctypes.POINTER(ctypes.c_size_t)], wintypes.BOOL),
+                          (k.OpenJobObjectW, [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR], H),
+                          (k.IsProcessInJob, [H, H, ctypes.POINTER(wintypes.BOOL)], wintypes.BOOL),
                           (nt.NtQueryInformationProcess, [H, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
                                                           ctypes.POINTER(wintypes.ULONG)], ctypes.c_long)):
         fn.argtypes, fn.restype = args, res
@@ -408,6 +413,58 @@ def _win_job_pids(job):
         if size >= 1 << 16 or (not ok and ctypes.get_last_error() != 234):   # 234: more data
             return [int(x) for x in ids.ids[:min(ids.listed, size)]] if ok else []
         size *= 4
+
+
+def _win_environ(pid):
+    """Windows: a process's environment block as text (from its process parameters), or "". 64-bit Python only."""
+    w = _win_api()
+    ctypes, k, nt = w["ctypes"], w["k"], w["nt"]
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return ""
+    h = k.OpenProcess(0x1000 | 0x0010, False, int(pid))    # PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ
+    if not h:
+        return ""
+    try:
+        def read(addr, n):
+            buf, got = ctypes.create_string_buffer(n), ctypes.c_size_t(0)
+            if not addr or not k.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(got)):
+                return None
+            return buf.raw[:got.value]
+
+        def ptr(addr):
+            b = read(addr, 8)
+            return int.from_bytes(b, "little") if b and len(b) == 8 else 0
+        info, size = (ctypes.c_void_p * 6)(), w["wintypes"].ULONG(0)    # PROCESS_BASIC_INFORMATION
+        if nt.NtQueryInformationProcess(h, 0, info, ctypes.sizeof(info), ctypes.byref(size)) != 0:
+            return ""
+        params = ptr((info[1] or 0) + 0x20)            # PEB.ProcessParameters
+        env, n = ptr(params + 0x80), ptr(params + 0x3F0)   # .Environment, .EnvironmentSize
+        if not params or not env or not 0 < n <= 1 << 20:
+            return ""
+        data = read(env, n)
+        return data.decode("utf-16-le", "replace") if data else ""
+    finally:
+        k.CloseHandle(h)
+
+
+def _win_in_job(pid, name):
+    """Windows: is the process inside the job object with this name (Studio Lock's, made for one job)?"""
+    w = _win_api()
+    k = w["k"]
+    j = k.OpenJobObjectW(0x0004, False, name)          # JOB_OBJECT_QUERY
+    if not j:
+        return False
+    try:
+        h = k.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        try:
+            r = w["wintypes"].BOOL(0)
+            return bool(k.IsProcessInJob(h, j, w["ctypes"].byref(r)) and r.value)
+        finally:
+            k.CloseHandle(h)
+    finally:
+        k.CloseHandle(j)
 
 
 def _win_stop(pid):
@@ -759,9 +816,41 @@ def pid_start(pid):
             ok = k.GetProcessTimes(h, *[ctypes.byref(x) for x in t])
             k.CloseHandle(h)
             return t[0].value if ok else None
+        if sys.platform == "darwin":
+            return _mac_start(pid)
         with open("/proc/%d/stat" % pid) as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, ValueError, IndexError, AttributeError, TypeError):
+        return None
+
+
+_LIBPROC = {}
+
+
+def _mac_start(pid):
+    """macOS: the process's start time in microseconds, from proc_pidinfo (PROC_PIDTBSDINFO), else `ps -o lstart=`
+    (whole seconds, as a number too); None for a process that isn't there."""
+    import ctypes
+    if "lib" not in _LIBPROC:
+        try:
+            _LIBPROC["lib"] = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        except OSError:
+            _LIBPROC["lib"] = None
+    lib = _LIBPROC["lib"]
+    if lib is not None:
+        buf = ctypes.create_string_buffer(136)          # struct proc_bsdinfo
+        n = lib.proc_pidinfo(ctypes.c_int(int(pid)), 3, ctypes.c_uint64(0), buf, 136)   # 3: PROC_PIDTBSDINFO
+        if n == 136:
+            sec, usec = struct.unpack_from("<QQ", buf.raw, 120)    # pbi_start_tvsec, pbi_start_tvusec
+            return sec * 1000000 + usec
+        if n == 0 and ctypes.get_errno() == 3:          # ESRCH: no such process
+            return None
+    try:
+        out = subprocess.run([shutil.which("ps") or "/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
+                             capture_output=True, text=True, timeout=5, env=dict(os.environ, LC_ALL="C")).stdout
+        t = datetime.datetime.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y")
+        return int(time.mktime(t.timetuple())) * 1000000
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 
@@ -2758,18 +2847,58 @@ def _leftovers():
         return {"items": []}
 
 
-def marked_pids(token):
-    """macOS: the processes carrying this job's marker in their environment (every process the job started, even
-    ones that left its tree before they were sampled)."""
-    if not token or sys.platform != "darwin":
+# Positive proof of origin. Every job Studio Lock starts carries STUDIO_LOCK_JOB=<token> in its environment (its
+# processes inherit it), and on Windows it also lives in a job object named for the token while its run lasts. Before
+# any signal (pause, resume, stop), each process must show that marker: Linux reads /proc/PID/environ, Windows checks
+# the job object's membership and else reads the process's environment block, macOS asks `ps -E` about those pids
+# only. The token is kept in the booking, the ticket, the paused list and the leftovers list; anything without it, or
+# a process without the marker, is never touched. So a file an agent edits can't point Studio Lock at a process it
+# never started.
+
+JOB_MARK = "STUDIO_LOCK_JOB"
+TOKEN_RE = re.compile(r"^[0-9a-f]{16,32}$")
+
+
+def job_token():
+    return uuid.uuid4().hex[:16]
+
+
+def _win_job_name(token):
+    return "Local\\studio-lock-job-%s" % token
+
+
+def marked(pids, token):
+    """The pids (of these) whose process carries this job's marker. Empty without a valid token."""
+    pids = sorted({int(p) for p in pids or () if str(p).lstrip("-").isdigit() and int(p) > 0})
+    if not pids or not isinstance(token, str) or not TOKEN_RE.match(token):
         return set()
-    try:
-        out = subprocess.run([shutil.which("ps") or "/bin/ps", "-AEww", "-o", "pid=,command="], capture_output=True,
-                             text=True, encoding="utf-8", errors="replace", timeout=10).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return set()
-    mark = "STUDIO_LOCK_JOB=" + token
-    return {int(x.split(None, 1)[0]) for x in out.splitlines() if mark in x and x.split(None, 1)[0].isdigit()}
+    mark = "%s=%s" % (JOB_MARK, token)
+    out = set()
+    if sys.platform == "darwin":
+        for i in range(0, len(pids), 200):              # only these pids: never every process's environment
+            try:
+                text = subprocess.run([shutil.which("ps") or "/bin/ps", "-E", "-ww", "-o", "pid=,command=", "-p",
+                                       ",".join(map(str, pids[i:i + 200]))], capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", timeout=10).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            for line in text.splitlines():
+                f = line.split(None, 1)
+                if len(f) == 2 and f[0].isdigit() and int(f[0]) in pids and mark in f[1].split():
+                    out.add(int(f[0]))
+        return out
+    for p in pids:
+        try:
+            if IS_WIN:
+                if _win_in_job(p, _win_job_name(token)) or mark in _win_environ(p).split("\0"):
+                    out.add(p)
+            elif sys.platform.startswith("linux"):
+                with open("/proc/%d/environ" % p, "rb") as f:
+                    if mark.encode("ascii") in f.read().split(b"\0"):
+                        out.add(p)
+        except Exception:                               # unreadable: no proof, so never touched
+            continue
+    return out
 
 
 def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=(), token=None):
@@ -2786,9 +2915,10 @@ def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=()
         cand = {p: (pid_start(p), None) for p in (_win_job_pids(job) if job else []) if p != root and p in t}
     else:
         cand = {p: v for p, v in (seen or {}).items() if p in t and p != root and _same_process(p, v[0], v[1], t)}
-        marked = marked_pids(token)
         cand.update({p: (pid_start(p), _sig(r[3])) for p, r in t.items() if p != root and (
-            sys.platform.startswith("linux") and r[0] == os.getpid() and p not in before or p in marked)})
+            sys.platform.startswith("linux") and r[0] == os.getpid() and p not in before)})
+    ok = marked(cand, token)                            # only what carries this job's marker
+    cand = {p: v for p, v in cand.items() if p in ok}
     keep = kept_pids(t, [h for h in holds if str(h.get("pid")) != str(os.getpid())])   # not this job's own
     done, note = [], []
     for p in sorted(cand):
@@ -2800,7 +2930,7 @@ def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=()
         tree = subtree(t, p)
         note.append({"pid": p, "start": cand[p][0], "sig": cand[p][1], "program": what, "owner": owner,
                      "job": jobname, "noted": iso(), "idle_since": iso(), "checked": iso(), "kids": sorted(tree),
-                     "cpu": tree_cpu(t, tree), "host": socket.gethostname()})
+                     "cpu": tree_cpu(t, tree), "host": socket.gethostname(), "token": token})
         done.append((p, what, "waiting"))
     if note:
         with BoardLock():
@@ -2859,6 +2989,8 @@ def check_leftovers(cfg=None, force=False):
             p = x["pid"]
             if p not in t or not _same_process(p, x.get("start"), x.get("sig"), t):
                 continue                                # gone by itself (or its pid now belongs to another)
+            if not marked([p], x.get("token")):
+                continue                                # no proof Studio Lock started it: dropped, never stopped
             tree = subtree(t, p)
             cpu = tree_cpu(t, tree)
             secs = max(1.0, (minutes_since(x.get("checked")) or 0) * 60)
@@ -2875,7 +3007,8 @@ def check_leftovers(cfg=None, force=False):
                         x.get("program"), p, x.get("owner"), x.get("job"), x["idle_minutes"]), done=False)
                 left.append(x)
             elif x["idle_minutes"] >= limit and not working:
-                stop.append((x, {q: (pid_start(q), _sig(t[q][3])) for q in tree}))
+                proven = marked(tree, x.get("token"))
+                stop.append((x, {q: (pid_start(q), _sig(t[q][3])) for q in tree if q in proven}))
             else:
                 left.append(x)
         d.update(items=left, checked=iso())
@@ -2924,9 +3057,9 @@ def _stop_tree(tree):
 
 # ---------------------------------------------------------------- running a job and measuring it
 
-def _win_job_start(p):
-    """Put the started (suspended) process tree in a job object, then let it run. Always resumes it, or stops it if it
-    can't, so a job is never left frozen."""
+def _win_job_start(p, token):
+    """Put the started (suspended) process tree in a job object named for the job's token (the proof of origin while
+    the run lasts), then let it run. Always resumes it, or stops it if it can't, so a job is never left frozen."""
     import ctypes
     from ctypes import wintypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -2936,7 +3069,7 @@ def _win_job_start(p):
     k.AssignProcessToJobObject.restype = wintypes.BOOL
     job = None
     try:
-        job = k.CreateJobObjectW(None, _win_job_name(p.pid, pid_start(p.pid)))    # the guard finds it by name
+        job = k.CreateJobObjectW(None, _win_job_name(token) if token else None)   # the guard finds it by name
         if job and not k.AssignProcessToJobObject(job, wintypes.HANDLE(int(p._handle))):
             k.CloseHandle.argtypes = [wintypes.HANDLE]
             k.CloseHandle(job)                          # never leak the handle
@@ -3047,15 +3180,15 @@ def _out_file(name):
 
 
 def job_env(token=None, width=None):
-    """The one place a job's environment is built: the caller's own, plus Studio Lock's few additions: macOS's
-    leftover marker, and a gated owner's width defaults (job_width), never over a value the caller set. Never written
-    to the board, a ticket, a log or the history."""
+    """The one place a job's environment is built: the caller's own, plus Studio Lock's few additions: the job's
+    marker (its proof of origin), and a gated owner's width defaults (job_width), never over a value the caller set.
+    Never written to the board, a ticket, a log or the history (the marker's token is: it proves, it grants nothing)."""
     env = dict(os.environ)
     for k in ("STUDIO_LOCK_RUNNER_FORK", "STUDIO_LOCK_WAIT_UNTIL", "STUDIO_LOCK_MEASURED", "STUDIO_LOCK_WSL_BUSY",
               "STUDIO_LOCK_FROM_WSL", "STUDIO_LOCK_TICKET_NEXT"):
         env.pop(k, None)                                # Studio Lock's own hand-offs stay with Studio Lock
     if token:
-        env["STUDIO_LOCK_JOB"] = token                  # macOS: its processes inherit it, so leftovers are found
+        env[JOB_MARK] = token                           # its processes inherit it
     if width:
         width["set"] = {k: v for k, v in width["vars"].items() if k not in env}
         if not width["observe"]:
@@ -3139,7 +3272,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
     if sampler:
         sampler.hold = info.get("hold")
         sampler.gpu_every = 2 if info.get("gpu") else 6   # graphics jobs every 10 s, others every 30 s
-    token = uuid.uuid4().hex[:16] if v4 and sys.platform == "darwin" else None
+    token = job_token() if v4 else None
+    info["token"] = token
     streams["env"] = job_env(token, width)
     if v4 and sys.platform.startswith("linux") and _restart["argv"] is not None:   # only as a program of its own
         _subreaper()
@@ -3147,7 +3281,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         if IS_WIN:
             p = subprocess.Popen(cmd, creationflags=0x00000004 | 0x00004000, **streams)  # suspended, below normal
             try:
-                job = _win_job_start(p)
+                job = _win_job_start(p, token)
             except RuntimeError:
                 log_event("measure_off", why="the job object failed; the job ran unmeasured")
                 p = subprocess.Popen(cmd, creationflags=0x00004000, **streams)
@@ -4773,7 +4907,7 @@ def run_command(cfg, a, command):
     info = {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu")}
     code, measured, outcome, t0 = None, None, "stopped", time.time()
     try:
-        code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid),
+        code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid, info.get("token")),
                                      width=w)
         outcome = "ok" if code == 0 else "failed"
         return code
@@ -4786,14 +4920,15 @@ def run_command(cfg, a, command):
         finish_run(cfg, a, h, code, measured, outcome, info, time.time() - t0)
 
 
-def note_job(hold_id, pid):
-    """The booking learns its job's process (the memory guard and stuck-job checks look at that tree)."""
+def note_job(hold_id, pid, token=None):
+    """The booking learns its job's process and marker token (the memory guard and stuck-job checks look at that
+    tree; the token proves which processes are the job's)."""
     try:
         with BoardLock(wait=10):
             b = load_board()
             for x in b["holds"]:
                 if x.get("id") == hold_id:
-                    x.update(job_pid=pid, job_pid_start=pid_start(pid))
+                    x.update(job_pid=pid, job_pid_start=pid_start(pid), job_token=token)
             save_board(b)
     except BoardError:
         pass
@@ -5639,13 +5774,14 @@ def run_ticket(tid, command):
         width=w["set"] if w else None)
 
     def started(pid):
-        t.update(job_pid=pid, job_pid_start=pid_start(pid))
+        t.update(job_pid=pid, job_pid_start=pid_start(pid), job_token=info.get("token"))
         save_ticket(t)
         with BoardLock():
             b = load_board()
             for x in b["holds"]:                        # "pid" is what v3 and the kit check: the job, not the runner
                 if x.get("id") == h["id"]:
-                    x.update(job_pid=pid, job_pid_start=t["job_pid_start"], pid=pid, pid_start=t["job_pid_start"])
+                    x.update(job_pid=pid, job_pid_start=t["job_pid_start"], pid=pid, pid_start=t["job_pid_start"],
+                             job_token=t["job_token"])
             save_board(b)
     info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu")}, None, \
         None, "stopped", \
@@ -7703,13 +7839,12 @@ def pressure_level(ms, st, tnow):
     #                                                     lowers the commit charge)
 
 
-def _win_job_object_pids(root, start):
-    """Windows: the processes in the job object Studio Lock made for the job started as root (by its name)."""
-    w = _win_api()
-    k, wintypes = w["k"], w["wintypes"]
-    k.OpenJobObjectW.restype = wintypes.HANDLE
-    k.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-    h = k.OpenJobObjectW(0x0004, False, _win_job_name(root, start))   # JOB_OBJECT_QUERY
+def _win_job_object_pids(token):
+    """Windows: the processes in the job object Studio Lock made for the job with this token (by its name)."""
+    if not isinstance(token, str) or not TOKEN_RE.match(token):
+        return []
+    k = _win_api()["k"]
+    h = k.OpenJobObjectW(0x0004, False, _win_job_name(token))   # JOB_OBJECT_QUERY
     if not h:
         return []
     try:
@@ -7718,24 +7853,22 @@ def _win_job_object_pids(root, start):
         k.CloseHandle(h)
 
 
-def _win_job_name(pid, start):
-    return "Local\\studio-lock-job-%d-%d" % (int(pid), int(start or 0))
-
-
 def job_pids(h, t):
     """{pid: (start, command fingerprint)} of a running booking's job: its own process and descendants (on Windows,
-    what is in its job object, when that can be read). Never Studio Lock itself or the job's runner, never a shared daemon or an agent
-    (or anything under them)."""
+    what is in its job object, when that can be read), each proven to carry the job's marker. Never Studio Lock
+    itself or the job's runner, never a shared daemon or an agent (or anything under them)."""
     try:
         root = int(h.get("job_pid"))
     except (TypeError, ValueError):
         return {}
+    if not isinstance(h.get("job_token"), str) or not TOKEN_RE.match(h["job_token"]):
+        return {}                                       # no proof of origin: never touched
     if root not in t or (h.get("job_pid_start") is not None and pid_start(root) not in (None, h["job_pid_start"])):
         return {}
     pids = subtree(t, root)
     if IS_WIN:                                          # the job object holds exactly what the job started
         try:
-            members = set(_win_job_object_pids(root, h.get("job_pid_start"))) & set(t)
+            members = set(_win_job_object_pids(h["job_token"])) & set(t)
             pids = (members | {root}) if members else pids
         except Exception:
             pass
@@ -7743,7 +7876,8 @@ def job_pids(h, t):
     for p in list(pids):
         if daemon_name(t[p][3]) or agent_in(t[p][3]):
             bad |= subtree(t, p)
-    return {p: (pid_start(p), _sig(t[p][3])) for p in sorted(pids - bad)}
+    proven = marked(pids - bad, h["job_token"])
+    return {p: (pid_start(p), _sig(t[p][3])) for p in sorted(proven)}
 
 
 def _suspend(pid, stop):
@@ -7776,15 +7910,16 @@ def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal"):
         return None
     return {"hold": h["id"], "owner": h.get("owner"), "job": h.get("job"), "ticket": h.get("ticket"), "kind": kind,
             "why": why, "for": for_key, "ask": bool(ask), "time": iso(), "host": socket.gethostname(),
-            "procs": done, "gpu": bool(h.get("gpu")), "level": level}
+            "procs": done, "gpu": bool(h.get("gpu")), "level": level, "token": h.get("job_token")}
 
 
 def resume_item(x, t=None):
     t = t or proc_table()
+    proven = marked([e[0] for e in x.get("procs") or []], x.get("token"))   # only what the job's marker proves
     for p, start, sig in reversed(x["procs"]):
         now_start = pid_start(p)                        # a reused pid is never touched
-        if (now_start == start if start is not None and now_start is not None else
-                p in t and _same_process(p, start, sig, t)):
+        if p in proven and (now_start == start if start is not None and now_start is not None else
+                            p in t and _same_process(p, start, sig, t)):
             _suspend(p, False)
 
 
@@ -8117,7 +8252,8 @@ def guard_command(a):
                 return 1
             resume_item(item, t)
             if a.action == "stop":                      # the person's own decision, at their terminal
-                _stop_tree({p: (s, g) for p, s, g in item["procs"]})
+                proven = marked([e[0] for e in item["procs"]], item.get("token"))
+                _stop_tree({p: (s, g) for p, s, g in item["procs"] if p in proven})
             d["items"] = [i for i in d["items"] if i is not item]
             write_json(person_path("paused.json"), d)
     mark_paused([(x, None)])
@@ -8168,6 +8304,11 @@ def started_tree(h, t):
     except (TypeError, ValueError):
         return {}
     if h.get("via") != "run" or h.get("stand_in") or pid not in t or pid == os.getpid():
+        return {}
+    text = (full_command(pid) or t[pid][3] or "").lower()   # proof: the booking's process is a Studio Lock run
+    same = pid_start(pid) == h["pid_start"] if h.get("pid_start") is not None else sys.platform == "darwin"
+    if not same or "studio_lock" not in text or \
+            not re.search(r"\brun\b", text):
         return {}
     out = {}
     for p in subtree(t, pid) - {pid}:

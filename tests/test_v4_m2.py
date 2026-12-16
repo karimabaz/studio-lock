@@ -576,8 +576,9 @@ class Cleanup(Base):
         with mock.patch.object(sl, "proc_table", lambda: t), mock.patch.object(sl, "IS_WIN", False), \
                 mock.patch.object(sl, "full_command", lambda p: ""), mock.patch.object(sl, "pid_start", lambda p: None), \
                 mock.patch.object(sl, "net_busy", lambda pids: {505} & set(pids)), \
-                mock.patch.object(sl.os, "kill", lambda p, s: stopped.append((p, s))):
-            done = sl.cleanup_after(400, seen=seen)
+                mock.patch.object(sl.os, "kill", lambda p, s: stopped.append((p, s))), \
+                mock.patch.object(sl, "marked", lambda pids, token: set(pids)):     # all of them the job's own
+            done = sl.cleanup_after(400, seen=seen, token="0123456789abcdef")
             self.assertEqual(sorted((p, why) for p, _, why in done), [
                 (500, "kept: it serves another booking"), (501, "kept: it serves another booking"),
                 (502, "waiting"), (503, "waiting"), (505, "waiting")])

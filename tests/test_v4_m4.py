@@ -91,7 +91,8 @@ class Jobs(Base):
     def job(self, **more):
         """A running job (a child that counts), booked as a run by a gated owner."""
         f = os.path.join(self.home, "count-%d" % len(os.listdir(self.home)))
-        p = subprocess.Popen([sys.executable, "-c", COUNTER, f])
+        token = sl.job_token()                            # the marker every job Studio Lock starts carries
+        p = subprocess.Popen([sys.executable, "-c", COUNTER, f], env=dict(os.environ, STUDIO_LOCK_JOB=token))
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for _ in range(100):
@@ -99,7 +100,8 @@ class Jobs(Base):
                 break
             time.sleep(0.05)
         return p, f, self.hold(10, **dict({"id": "h%d" % p.pid, "owner": "a", "job": "tests", "via": "run",
-                                           "job_pid": p.pid, "job_pid_start": sl.pid_start(p.pid)}, **more))
+                                           "job_pid": p.pid, "job_pid_start": sl.pid_start(p.pid),
+                                           "job_token": token}, **more))
 
     def moving(self, f):
         with open(f) as x:
@@ -226,8 +228,9 @@ class Guard(Jobs):
     def test_never_a_daemon_or_an_agent_in_the_tree(self):
         t = {100: [1, None, 0.1, "bash"], 101: [100, None, 1.0, "java GradleDaemon"], 102: [101, None, 0.1, "x"],
              103: [100, None, 0.1, "node /usr/lib/@anthropic-ai/claude-code/cli.js"], 104: [100, None, 0.1, "cc"]}
-        with mock.patch.object(sl, "pid_start", lambda p: 1):         # Windows checks each child's start time
-            self.assertEqual(sorted(sl.job_pids({"job_pid": 100}, t)), [100, 104])
+        with mock.patch.object(sl, "pid_start", lambda p: 1), \
+                mock.patch.object(sl, "marked", lambda pids, token: set(pids)):   # every process carries the marker
+            self.assertEqual(sorted(sl.job_pids({"job_pid": 100, "job_token": "0123456789abcdef"}, t)), [100, 104])
 
 
 class Urgent(Jobs):
@@ -388,12 +391,13 @@ class Presence(Base):
 class Observe(Base):
     def test_cleanup_only_writes_down_what_it_would_stop(self):
         self.in_home()
-        child = subprocess.Popen(self.py("import time; time.sleep(60)"))
+        token = sl.job_token()
+        child = subprocess.Popen(self.py("import time; time.sleep(60)"), env=dict(os.environ, STUDIO_LOCK_JOB=token))
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
         time.sleep(0.3)
         t = sl.proc_table()
-        item = {"pid": child.pid, "start": sl.pid_start(child.pid), "sig": sl._sig(t[child.pid][3]),
+        item = {"token": token, "pid": child.pid, "start": sl.pid_start(child.pid), "sig": sl._sig(t[child.pid][3]),
                 "program": "python", "owner": "a", "job": "tests", "noted": ago(40), "idle_since": ago(40),
                 "checked": ago(1), "kids": [child.pid], "cpu": sl.tree_cpu(t, {child.pid}),
                 "host": socket.gethostname()}

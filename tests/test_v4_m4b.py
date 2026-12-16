@@ -235,9 +235,10 @@ class WindowsParents(unittest.TestCase):
 
     def test_on_windows_a_job_is_what_its_job_object_holds(self):
         t = {10: [1, None, 0.1, "job.exe"], 11: [10, None, 0.1, "w.exe"], 50: [10, None, 0.3, "explorer.exe"]}
-        h = {"job_pid": 10, "job_pid_start": 1000}
+        h = {"job_pid": 10, "job_pid_start": 1000, "job_token": "0123456789abcdef"}
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "pid_start", lambda p: 1000), \
-                mock.patch.object(sl, "_win_job_object_pids", lambda root, start: [10, 11]):
+                mock.patch.object(sl, "_win_job_object_pids", lambda token: [10, 11]), \
+                mock.patch.object(sl, "marked", lambda pids, token: set(pids)):
             self.assertEqual(set(sl.job_pids(h, t)), {10, 11})
 
 
