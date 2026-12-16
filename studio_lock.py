@@ -2788,7 +2788,7 @@ def _subreaper():
         pass
 
 
-def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
+def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None):
     """Run the job at lower priority and measure what it really used. Returns (exit code, measurements).
     The job keeps the terminal experience: it stays in Studio Lock's process group (so a terminal's Ctrl+C, Ctrl+Z
     and keyboard reach it, and a harness that stops the group stops it too), its input is always inherited, and an
@@ -2796,8 +2796,9 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
     sampled every few seconds; an output that isn't a terminal goes to a private file that is passed through as it
     grows (a daemon the job leaves running keeps a file, never a broken pipe), keeping the tail; what it leaves
     running is noted for cleanup once idle. `out`: a ticket run writes straight into that file. `on_start(pid)` is
-    told the job's pid. `info` receives "tail" (bytes) and "cleanup"."""
+    told the job's pid. `info` receives "tail" (bytes) and "cleanup". `log`: the path of `out`."""
     info = {} if info is None else info
+    log = log or (getattr(out, "name", None) if isinstance(getattr(out, "name", None), str) else None)
     start, start_awake, _ = clocks()
     gpu, rates, last = [], [], [time.time(), 0.0]
     stop, done = threading.Event(), threading.Event()
@@ -2849,7 +2850,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
         while not stop.wait(2 if (v4 and n == 0) else every):
             n += 1
             if out is not None and n % 3 == 0:
-                cap_log(getattr(out, "name", ""))       # a ticket's log never fills the disk
+                cap_log(log)                            # a ticket's log never fills the disk
             if sampler:
                 sampler.sample(None if IS_WIN else p.pid)
             if job and n % (15 // every) == 0:
@@ -2923,8 +2924,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
     if out is not None:
         try:
             out.flush()
-            with open(out.name, "rb") as f:
-                f.seek(max(0, os.path.getsize(out.name) - 65536))
+            with open(log, "rb") as f:
+                f.seek(max(0, os.path.getsize(log) - 65536))
                 info["tail"] = f.read()
         except (OSError, AttributeError, TypeError, ValueError):
             pass
@@ -4792,10 +4793,29 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
     return t
 
 
+def append_fd(p):
+    """A file descriptor that always writes at the end of the file, even when several processes share it: O_APPEND
+    on POSIX; on Windows a handle with only append access (there O_APPEND is emulated per process, so a ticket's job
+    and its runner would overwrite each other's lines)."""
+    if not IS_WIN:
+        return os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                              wintypes.DWORD, wintypes.HANDLE]
+    h = k.CreateFileW(p, 0x0004 | 0x0080 | 0x00100000, 0x7, None, 4, 0x80, None)   # append, attributes, sync; open
+    if not h or h == wintypes.HANDLE(-1).value:
+        raise OSError("can't open %s for appending (error %d)" % (p, ctypes.get_last_error()))
+    return msvcrt.open_osfhandle(h, os.O_APPEND | os.O_WRONLY)
+
+
 def spawn_runner(t, command):
     """Start the ticket's runner, detached from the caller (see the section's notes). The command goes on its
     command line (which survives a restart onto a changed file), never into a file."""
-    log = os.open(ticket_file(t["id"], "log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    log = append_fd(ticket_file(t["id"], "log"))
     args = [sys.executable, SCRIPT_FILE, "_runner", t["id"], "--"] + [str(x) for x in command]
     env = job_env()                                     # the job's environment reaches the runner in memory only
     try:
@@ -4905,9 +4925,10 @@ def run_ticket(tid, command):
                     x.update(job_pid=pid, job_pid_start=t["job_pid_start"], pid=pid, pid_start=t["job_pid_start"])
             save_board(b)
     info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job}, None, None, "stopped", time.time()
-    out = open(ticket_file(tid, "log"), "ab")
+    out = os.fdopen(append_fd(ticket_file(tid, "log")), "ab")
     try:
-        code, measured = run_watched(command, v4=v4, info=info, out=out, on_start=started)
+        code, measured = run_watched(command, v4=v4, info=info, out=out, on_start=started,
+                                     log=ticket_file(tid, "log"))
         outcome = "ok" if code == 0 else "failed"
     except OSError as e:
         say("the command could not start (%s)." % e, state="not_started")
@@ -4980,7 +5001,7 @@ def cap_log(p, most=TICKET_LOG_MAX, keep=TICKET_LOG_KEEP):
     """Keep a growing log (written in append mode) small: past `most` bytes, its last `keep` bytes go to p.1 and it
     starts over. Never anything but Studio Lock's own ticket logs."""
     try:
-        if os.path.getsize(p) <= most:
+        if not p or os.path.getsize(p) <= most:
             return False
         with open(p, "rb") as f:
             f.seek(-keep, 2)
