@@ -3505,7 +3505,7 @@ def job_env(token=None, width=None):
     Never written to the board, a ticket, a log or the history (the marker's token is: it proves, it grants nothing)."""
     env = dict(os.environ)
     for k in ("STUDIO_LOCK_RUNNER_FORK", "STUDIO_LOCK_WAIT_UNTIL", "STUDIO_LOCK_MEASURED", "STUDIO_LOCK_WSL_BUSY",
-              "STUDIO_LOCK_FROM_WSL", "STUDIO_LOCK_TICKET_NEXT"):
+              "STUDIO_LOCK_FROM_WSL", "STUDIO_LOCK_TICKET_NEXT", "STUDIO_LOCK_UMASK"):
         env.pop(k, None)                                # Studio Lock's own hand-offs stay with Studio Lock
     if token:
         env[JOB_MARK] = token                           # its processes inherit it
@@ -6123,6 +6123,8 @@ def spawn_runner(t, command):
     log = append_fd(ticket_file(t["id"], "log"))
     args = [sys.executable, SCRIPT_FILE, "_runner", t["id"], "--"] + [str(x) for x in command]
     env = job_env()                                     # the job's environment reaches the runner in memory only
+    if os.environ.get("STUDIO_LOCK_UMASK"):
+        env["STUDIO_LOCK_UMASK"] = os.environ["STUDIO_LOCK_UMASK"]   # the caller's umask, for the job (runner only)
     try:
         if IS_WIN:
             base = 0x08000000 | 0x00000200              # no window; its own process group (no Ctrl+C from the agent)

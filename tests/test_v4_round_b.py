@@ -212,5 +212,15 @@ class Neutral(Base):
         self.assertEqual(rows[1]["why"], "presence")
 
 
+class Umask(Base):
+    """Review 6: STUDIO_LOCK_UMASK is Studio Lock's own hand-off to its runner, never part of the job's environment."""
+    def test_the_job_never_sees_it(self):
+        code, out = self.cli("run", "--", *self.py("import os; print('UMASK=%s' % os.environ.get('STUDIO_LOCK_UMASK'))"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("UMASK=None", out)
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_UMASK": "022"}):
+            self.assertNotIn("STUDIO_LOCK_UMASK", sl.job_env())
+
+
 if __name__ == "__main__":
     unittest.main()
