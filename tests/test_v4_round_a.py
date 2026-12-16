@@ -273,5 +273,38 @@ class GlassAgain(Jobs):
         self.assertIn("broke the glass", out.getvalue())
 
 
+class GuardTidy(Jobs):
+    """Chaos F3 and F4."""
+    def test_a_job_paused_for_an_urgent_job_that_died_resumes(self):
+        p, f, h = self.job(pausable=True, mem_gb=30)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        vip = self.hold(30, id="vip1", owner="vip", job="release", pid=dead.pid, pid_start=12345)
+        self.board(holds=[h, vip])
+        item = {"hold": h["id"], "owner": "a", "job": "tests", "kind": "priority", "for": sl.wait_key(vip),
+                "why": "w", "time": sl.iso(), "host": socket.gethostname(), "token": h["job_token"],
+                "procs": [[p.pid, h["job_pid_start"], None]]}
+        sl.write_json(os.path.join(self.home, "paused.json"), {"items": [item]})
+        sl._suspend(p.pid, True)
+        self.addCleanup(sl._suspend, p.pid, False)
+        self.live("cpu=10,avail=40,total=64")
+        sl.guard_tick(force=True)
+        self.assertIsNone(sl.paused_item(h["id"]))        # the urgent job is gone: no reason to stay paused
+        self.assertTrue(self.moving(f))
+
+    def test_a_clock_set_back_never_freezes_the_guard(self):
+        self.board()
+        self.live("cpu=10,avail=1,total=64")
+        sl.write_json(os.path.join(self.home, "guard.json"), {"t": time.time() + 3600, "level": "normal"})
+        st = sl.guard_tick()
+        self.assertIsNotNone(st)
+        self.assertEqual(st["level"], "critical")         # looked again: the old reading was from the future
+        sl.write_json(os.path.join(self.home, "guard.json"), {"t": time.time() + 3600, "level": "critical",
+                                                              "why": "old"})
+        self.live("cpu=10,avail=40,total=64")
+        self.assertIsNone(sl.guard_hold())                # a reading from the future never holds new starts
+        self.assertIsNone(sl.guard_status()["level"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8044,11 +8044,11 @@ def guard_tick(force=False, startup=False, cfg=None):
 def _guard_tick(force, startup, cfg):
     tnow, host = time.time(), socket.gethostname()
     st = _read_json(person_path("guard.json"), {}) or {}
-    if not force and tnow - float(st.get("t") or 0) < GUARD_TICK_SECONDS:
+    if not force and 0 <= tnow - (_num(st.get("t")) or 0.0) < GUARD_TICK_SECONDS:   # clock set back: stale
         return st, []
     pr = load_priorities()
     mode, obs = setting("guard", pr), observing(cfg, pr)
-    dt = min(10.0, max(0.0, tnow - float(st["t"]))) if st.get("t") else 0.0
+    dt = min(10.0, max(0.0, tnow - (_num(st.get("t")) or 0.0))) if st.get("t") else 0.0
     level, why = pressure_level(guard_memory(), st, tnow)
     was = st.get("level") or "normal"
     st.update(t=tnow, time=iso(), level=level, why=why, mode=mode, observe=obs)
@@ -8060,6 +8060,7 @@ def _guard_tick(force, startup, cfg):
         b = load_board()
     except BoardError:
         b = {"holds": [], "queue": [], "down": {}}
+    b["holds"] = [h for h in b["holds"] if not hold_stale(h)]   # a job that died abruptly no longer counts
     holds = [h for h in b["holds"] if h.get("host") in (None, host) and v4_owner(h.get("owner"))
              and h.get("job_pid") and h.get("via") in ("run", "ticket") and not h.get("stand_in")]
     d = _read_json(person_path("paused.json"), {}) or {}
@@ -8246,8 +8247,8 @@ def paused_item(hold_id):
 def guard_hold(cfg=None):
     """Why the memory guard holds new starts right now, or None."""
     st = _read_json(person_path("guard.json"), {}) or {}
-    if st.get("level") not in ("tight", "critical") or time.time() - float(st.get("t") or 0) > 30:
-        return None
+    if st.get("level") not in ("tight", "critical") or not 0 <= time.time() - (_num(st.get("t")) or 0.0) <= 30:
+        return None                                     # old, or from a clock that was set back
     pr = load_priorities()
     if setting("guard", pr) == "off" or observing(cfg, pr):
         return None
@@ -8259,7 +8260,7 @@ def guard_hold(cfg=None):
 
 def guard_status():
     st = _read_json(person_path("guard.json"), {}) or {}
-    fresh = time.time() - float(st.get("t") or 0) <= 30
+    fresh = 0 <= time.time() - (_num(st.get("t")) or 0.0) <= 30
     return {"mode": setting("guard"), "level": st.get("level") if fresh else None,
             "why": st.get("why") if fresh else None, "growing": st.get("growing") if fresh else None,
             "paused": [{x: i.get(x) for x in ("hold", "owner", "job", "ticket", "kind", "why", "ask", "time")}
