@@ -667,15 +667,22 @@ def live_v4(with_gpu=False, with_cpu=True):
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
         return {"cpu": float(d["cpu"]), "avail_gb": float(d["avail"]), "gpu": float(d.get("gpu", 0)),
-                "pressure": d.get("pressure"), "commit_free_gb": float(d["commit"]) if "commit" in d else None}
+                "pressure": d.get("pressure"), "commit_free_gb": float(d["commit"]) if "commit" in d else None,
+                "disk": disk_busy()}
     a = mem_state()
+    disk = {}
+    th = threading.Thread(target=lambda: disk.update(disk_busy())) if with_cpu else None
+    if th:
+        th.start()                                      # Windows reads it over the same second as the processor
     cpu = cpu_percent() if with_cpu else None
+    if th:
+        th.join(5)
     if with_cpu:
         b = mem_state()
         a["avail_gb"] = max([x for x in (a["avail_gb"], b["avail_gb"]) if x is not None] or [None])
     return {"cpu": cpu, "avail_gb": round(a["avail_gb"], 1) if a["avail_gb"] is not None else None,
             "gpu": gpu_percent() if with_gpu else None, "pressure": a["pressure"],
-            "commit_free_gb": a["commit_free_gb"]}
+            "commit_free_gb": a["commit_free_gb"], "disk": dict(disk)}
 
 
 def machine(cfg, v4=False, present=False):
@@ -1531,6 +1538,8 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
         if lv["avail_gb"] - c["mem_gb"] < floor:
             return ("too little free memory right now: %.1f GB free, this job needs %.1f GB and %.1f GB stays free "
                     "for you" % (lv["avail_gb"], c["mem_gb"], floor))
+    if not is_light(c) and disk_busy_refusal(lv.get("disk") or {}):
+        return disk_busy_refusal(lv["disk"])
     if not is_light(c) and lv.get("cpu") is not None and lv["cpu"] > m.get("busy_cpu", BUSY_CPU):
         return "the computer is busy right now (processor at %.0f%%%s)" % (
             lv["cpu"], "; you are at the computer, so new jobs wait above %d%%" % m["busy_cpu"] if m.get("present")
@@ -1627,6 +1636,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     """One try. `extra` (milestone 3) carries a ticket's id, runner, lane, level and ready-by time onto its queue
     entry and its booking."""
     extra = {x: v for x, v in (extra or {}).items() if v is not None}
+    where = extra.pop("cwd", None) or os.getcwd()       # the job's folder: its drive is the one it fills
     why = lockdown_refusal()
     if why:                                             # final: nobody joins the line while the glass is broken
         return False, why
@@ -1677,7 +1687,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             m = machine(cfg, v4=True, present=(pres or {}).get("state") == "active" and mode["mode"] == "normal"
                         and not observing(cfg, pr))
             m["beside"] = pr["data"].get("stuck_beside_minutes")
-            why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])
+            why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"]) or disk_refusal(cfg, b, c, where)
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
         else:
             why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
@@ -1704,7 +1714,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 for h in b2["holds"]:
                     if h["id"] in ids:
                         h["paused"] = "priority"
-                if not (refusal_v4(b2, me, c, names, lv, untracked, mode, m, m["beside"]) or arbiter(b2)) and \
+                if not (refusal_v4(b2, me, c, names, lv, untracked, mode, m, m["beside"]) or
+                        disk_refusal(cfg, b2, c, where) or arbiter(b2)) and \
                         make_room(b, entry, c, m, pr, pick):
                     why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])   # paused jobs made room
         if not why and (k is not None or v4):
@@ -1729,6 +1740,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
             hold["cost_basis"] = c["basis"]
+        ds = disk_state(where) if v4 else None
+        if ds:                                          # its drive, and the growth it learned (not used yet)
+            hold["disk_vol"] = ds["vol"]
+            if c.get("disk_gb"):
+                hold.update(disk_gb=c["disk_gb"], disk_free0=round(ds["free_gb"], 2))
         b["holds"].append(hold)
         b["queue"] = [q for q in b["queue"] if not same(q, me)]
         save_board(b)
@@ -2419,6 +2435,9 @@ class Sampler:
         self.uses = {DAEMON_OF[w] for w in words(cmd or []) if w in DAEMON_OF}
         self.uses |= {"kotlin"} if "gradle" in self.uses else set()
         self.seen, self.before = {}, set()
+        self.hold, self.disk_shared, ds = None, False, disk_state()
+        self.disk0 = self.disk_min = ds["free_gb"] if ds else None
+        self.vol = ds["vol"] if ds else None
         try:
             for pid, r in proc_table().items():
                 if daemon_name(r[3]) and r[2] is not None:
@@ -2440,6 +2459,7 @@ class Sampler:
                 self.tree_peak = max(self.tree_peak, sum(t[p][2] or 0.0 for p in tree if p not in self.names))
                 for p in tree - {root} - set(self.seen):
                     self.seen[p] = (pid_start(p), _sig(t[p][3]))
+            self.disk_sample()
             ms = mem_state()
             bad = ms["pressure"] == "critical" or (ms["avail_gb"] is not None and ms["total_gb"] and
                                                    ms["avail_gb"] < max(0.5, 0.03 * ms["total_gb"]))
@@ -2447,6 +2467,24 @@ class Sampler:
             self.emergency = self.emergency or self.low >= 2          # sustained: two samples in a row
         except Exception:
             pass
+
+    def disk_sample(self):
+        """The lowest free space on the job's drive so far, and whether another job shared the drive meanwhile."""
+        if self.disk0 is None:
+            return
+        ds = disk_state()
+        if ds and ds["vol"] == self.vol:
+            self.disk_min = min(self.disk_min, ds["free_gb"])
+        if not self.disk_shared:
+            try:
+                host = socket.gethostname()
+                self.disk_shared = any(h.get("disk_vol") == self.vol and h.get("id") != self.hold and
+                                       h.get("host") in (None, host) for h in load_board()["holds"])
+            except BoardError:
+                pass
+
+    def disk_grew(self):
+        return None if self.disk0 is None else max(0.0, self.disk0 - self.disk_min)
 
     def growth(self):
         """GB the shared daemons grew while the job ran, and which. Only daemons the job's own command drives (or
@@ -3064,6 +3102,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                 files.append((fp, fh, dst))
                 streams[n] = fh
     sampler = Sampler(cmd) if v4 else None
+    if sampler:
+        sampler.hold = info.get("hold")
     token = uuid.uuid4().hex[:16] if v4 and sys.platform == "darwin" else None
     streams["env"] = job_env(token, width)
     if v4 and sys.platform.startswith("linux") and _restart["argv"] is not None:   # only as a program of its own
@@ -3215,6 +3255,11 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         m["peak_mem_gb"] = round(max(peak or 0.0, sampler.tree_peak) + grew, 2)
         if sampler.emergency:
             m["mem_emergency"] = 1
+        sampler.disk_sample()                           # a job shorter than one sample is still measured
+        if sampler.disk_grew() is not None:
+            m["disk_gb"] = round(sampler.disk_grew(), 2)
+            if sampler.disk_shared:
+                m["disk_shared"] = True
     if info.get("paused"):
         m["paused_run"] = 1                             # its time and peak aren't its own: not learned from
     if rates:
@@ -3293,7 +3338,7 @@ def snapshot(cfg, offers=False):
             out["expected_minutes"] = h.get("expected_minutes")
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
             out["likely_stuck"] = stuck_info(h, cfg, beside)
-        for x in ("ticket", "lane", "ready_by", "paused", "paused_why"):
+        for x in ("ticket", "lane", "ready_by", "paused", "paused_why", "disk_gb"):
             if h.get(x):
                 out[x] = h[x]
         return out
@@ -3310,8 +3355,11 @@ def snapshot(cfg, offers=False):
         devices.append({"name": name, "note": entry.get("note", ""), "gpu": bool(entry.get("gpu")),
                         "down": b["down"].get(name, {}).get("why"),
                         "held_by": {"owner": h["owner"], "job": h["job"], "since": h["started"]} if h else None})
+    ds = disk_state()
     return {
         "studio_lock": __version__, "time": iso(t), "host": socket.gethostname(),
+        "disk": {"free_gb": round(ds["free_gb"], 1), "total_gb": round(ds["total_gb"], 1),
+                 "floor_gb": round(disk_floor(cfg, ds), 1)} if ds else None,
         "machine": {"cores": m["cores"], "memory_gb": m["memory_gb"], "keep_cores": m["keep_cores"],
                     "keep_memory_gb": m["keep_memory_gb"], "budget_cores": m["budget_cores"],
                     "budget_memory_gb": m["budget_memory_gb"]},
@@ -3340,6 +3388,9 @@ def status_text(cfg):
         __version__, s["host"], m["budget_cores"], m["budget_memory_gb"], m["keep_cores"], m["keep_memory_gb"]),
         "  booked %d cores, %.0f GB, graphics %s; mode: %s" % (bk["cores"], bk["memory_gb"],
                                                                "taken" if bk["gpu"] else "free", s["mode"]["mode"])]
+    if s.get("disk"):
+        lines.insert(2, "  disk here: %.1f GB free of %.0f GB; a job that would leave less than %.1f GB waits" % (
+            s["disk"]["free_gb"], s["disk"]["total_gb"], s["disk"]["floor_gb"]))
     for j in s["running"]:
         lines.append("  running  %-16s %s (%s, %d core%s, %.0f GB%s)%s" % (
             j["owner"], j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"], ", graphics" if j["gpu"] else "",
@@ -4130,9 +4181,11 @@ def job_cost_v4(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False
     if cpu is not None or mem is not None or gpu:
         src, basis = "given", "what the agent asked for"
     named_gpu = any((cfg["resources"].get(n) or {}).get("gpu") for n in names)
+    disk, disk_basis = learned_disk(owner, task_type, job, cmd_key)
     return {"cpu": min(m["cores"], max(1, int(cpu if cpu is not None else d_cpu))),
             "mem_gb": min(m["budget_memory_gb"], max(0.5, float(mem if mem is not None else d_mem))),
-            "gpu": bool(gpu or d_gpu or named_gpu), "source": src, "basis": basis}
+            "gpu": bool(gpu or d_gpu or named_gpu), "source": src, "basis": basis, "disk_gb": disk,
+            "disk_basis": disk_basis}
 
 
 # ================================================================ Studio Lock 4: desktop, clipboard and ports
@@ -5552,7 +5605,7 @@ def ticket_book(t, cfg, c):
         waiting = False
     extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
              "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
-             "pausable": t.get("pausable") or None}
+             "pausable": t.get("pausable") or None, "cwd": t.get("cwd")}
     try:
         return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
@@ -6557,6 +6610,316 @@ def tool_of(text, ports=()):
 def width_vars():
     """The worker-count variables right-sizing sets (only where the caller set none): the catalog's knobs."""
     return [k for t in tools() for k in t["knobs"] if k != "VECLIB_MAXIMUM_THREADS" or sys.platform == "darwin"]
+
+
+# ================================================================ Studio Lock 4, milestone 4b: disk
+# Free space is a hard limit: a job whose learned disk growth would push the free space of its drive below a floor
+# (the larger of 5 GB and 5% of the drive; "disk_floor_gb" in the config) waits, with the reason; growth that running
+# jobs learned but haven't used yet counts as taken. A job learns its disk growth like memory: the drop in free space
+# on its drive while it runs (its peak, temporary files included), learned only from runs that had the drive to
+# themselves (another Studio Lock job on the same drive makes the reading shared, so it is kept but not learned from).
+# Disk activity is a soft gate, like the processor: Linux's pressure stall information for io, Windows' disk busy
+# percentage (performance counters), not on macOS (nothing cheap to read). `disk report` lists space that could be
+# reclaimed, with sizes and paths, and the tool's own command where there is one. It never deletes anything.
+
+DISK_FLOOR = (5.0, 0.05)        # GB, share of the drive: the larger stays free
+DISK_BUSY = {"psi": 60.0, "busy": 95.0}   # Linux: some io stall share (10 s average); Windows: disk busy percent
+SCAN_SECONDS = 3.0              # the disk report stops counting a folder after this long, and says so
+
+
+def disk_state(where=None):
+    """{"free_gb", "total_gb", "vol"} of the drive holding `where` (default: this folder), or None."""
+    fake = os.environ.get("STUDIO_LOCK_FAKE_DISK")      # tests: "free=100,total=500"
+    try:
+        where = where or os.getcwd()
+        if fake:
+            d = dict(x.split("=") for x in fake.split(","))
+            return {"free_gb": float(d["free"]), "total_gb": float(d.get("total", 1000)), "vol": "fake"}
+        u = shutil.disk_usage(where)
+        return {"free_gb": u.free / 2 ** 30, "total_gb": u.total / 2 ** 30, "vol": str(os.stat(where).st_dev)}
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def disk_floor(cfg, ds):
+    try:
+        return float(cfg["disk_floor_gb"])
+    except (KeyError, TypeError, ValueError):
+        return max(DISK_FLOOR[0], DISK_FLOOR[1] * ds["total_gb"])
+
+
+def disk_refusal(cfg, b, c, where=None):
+    """Why a job with a learned disk need waits, or None."""
+    need = float(c.get("disk_gb") or 0)
+    ds = disk_state(where) if need > 0 else None
+    if not ds:
+        return None
+    host = socket.gethostname()
+    pending = sum(max(0.0, float(h.get("disk_gb") or 0) - max(0.0, float(h.get("disk_free0") or 0) - ds["free_gb"]))
+                  for h in b["holds"] if h.get("disk_vol") == ds["vol"] and h.get("host") in (None, host))
+    floor = disk_floor(cfg, ds)
+    if ds["free_gb"] - pending - need < floor:
+        return ("not enough free disk space: %.1f GB free on this drive%s, this job grows it by about %.1f GB (%s), "
+                "and %.1f GB stays free" % (ds["free_gb"], " (%.1f GB of it expected by running jobs)" % pending
+                                            if pending > 0.05 else "", need, c.get("disk_basis") or "learned",
+                                            floor))
+    return None
+
+
+def learned_disk(owner, task_type, job, cmd_key):
+    """(GB a job's disk grows, basis) from 2 or more runs that had their drive to themselves, or (0, None)."""
+    learn = learned_stats().get("learn", {})
+    for key in learn_keys(owner, task_type, job, cmd_key):
+        got = [r[6] for r in learn.get(key, []) if len(r) > 6 and r[6] is not None][-10:]
+        if len(got) >= 2:
+            need = round(max(got) * 1.2, 1)
+            return (need, "the largest of %d runs" % len(got)) if need >= 0.1 else (0.0, None)
+    return 0.0, None
+
+
+def disk_busy():
+    """How busy the disk is: {"psi": share of time some task waited on io} on Linux, {"busy": percent} on Windows,
+    {} where it can't be read cheaply (macOS)."""
+    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")
+    if fake:
+        d = dict(p.split("=") for p in fake.split(","))
+        return {"busy": float(d["disk"])} if "disk" in d else {}
+    try:
+        if IS_WIN:
+            v = (pdh_values([r"\PhysicalDisk(_Total)\% Idle Time"], 1.0) or {}).get(r"\PhysicalDisk(_Total)\% Idle Time")
+            return {"busy": round(max(0.0, 100.0 - min(100.0, v["_Total"])), 1)} if v and "_Total" in v else {}
+        if sys.platform.startswith("linux"):
+            with open("/proc/pressure/io") as f:
+                some = f.readline().split()
+            return {"psi": float(some[1].split("=")[1])}
+    except (OSError, ValueError, IndexError, KeyError, AttributeError):
+        pass
+    return {}
+
+
+def disk_busy_refusal(d):
+    if d.get("psi") is not None and d["psi"] >= DISK_BUSY["psi"]:
+        return "the disk is very busy right now (programs waited on it %.0f%% of the last 10 seconds)" % d["psi"]
+    if d.get("busy") is not None and d["busy"] >= DISK_BUSY["busy"]:
+        return "the disk is very busy right now (%.0f%% busy)" % d["busy"]
+    return None
+
+
+def pdh_values(paths, gap=0.0):
+    """Windows performance counters by their English names: {path: {instance: value}} (two readings `gap` seconds
+    apart for rates), or None. Through pdh.dll, no program started."""
+    import ctypes
+    from ctypes import wintypes
+    pdh = ctypes.WinDLL("pdh")
+
+    class VALUE(ctypes.Structure):
+        _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+    class ITEM(ctypes.Structure):
+        _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", VALUE)]
+    H = ctypes.c_void_p
+    for name, args in (("PdhOpenQueryW", [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(H)]),
+                       ("PdhAddEnglishCounterW", [H, wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(H)]),
+                       ("PdhCollectQueryData", [H]), ("PdhCloseQuery", [H]),
+                       ("PdhGetFormattedCounterArrayW", [H, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                                         ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p])):
+        getattr(pdh, name).argtypes, getattr(pdh, name).restype = args, wintypes.DWORD
+    q = H()
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
+        return None
+    try:
+        cs = {}
+        for p in paths:
+            c = H()
+            if pdh.PdhAddEnglishCounterW(q, p, 0, ctypes.byref(c)) == 0:
+                cs[p] = c
+        if not cs:
+            return None
+        pdh.PdhCollectQueryData(q)
+        if gap:
+            time.sleep(gap)
+            pdh.PdhCollectQueryData(q)
+        out, fmt = {}, 0x00000200 | 0x00008000          # a double, not capped at 100
+        for p, c in cs.items():
+            size, n = wintypes.DWORD(0), wintypes.DWORD(0)
+            if pdh.PdhGetFormattedCounterArrayW(c, fmt, ctypes.byref(size), ctypes.byref(n), None) != 0x800007D2 \
+                    or not size.value:
+                continue                                # PDH_MORE_DATA tells the size; anything else: no reading
+            buf = (ctypes.c_byte * size.value)()
+            if pdh.PdhGetFormattedCounterArrayW(c, fmt, ctypes.byref(size), ctypes.byref(n), buf) != 0:
+                continue
+            items = ctypes.cast(buf, ctypes.POINTER(ITEM))
+            out[p] = {items[i].szName: items[i].FmtValue.doubleValue for i in range(n.value)
+                      if items[i].FmtValue.CStatus in (0, 1)}
+        return out
+    finally:
+        pdh.PdhCloseQuery(q)
+
+
+def _size(root, deadline):
+    """(GB, complete) of a folder, counted until the deadline. Links are not followed."""
+    total, stack = 0, [root]
+    while stack:
+        if time.time() > deadline:
+            return total / 2 ** 30, False
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total / 2 ** 30, True
+
+
+def _last_used_days(p):
+    try:
+        st = os.stat(p)
+        return (time.time() - max(st.st_atime, st.st_mtime)) / 86400
+    except OSError:
+        return None
+
+
+def _cache_dirs():
+    """(name, folder, the tool's own command to clean it or None) for package and model caches on this system."""
+    h, la = os.path.expanduser("~"), os.environ.get("LOCALAPPDATA") or ""
+    mac, win = sys.platform == "darwin", IS_WIN
+    xdg = os.environ.get("XDG_CACHE_HOME") or os.path.join(h, ".cache")
+    pick = (lambda w, m, lx: w if win else m if mac else lx)
+    return [
+        ("npm cache", os.path.join(la, "npm-cache") if win else os.path.join(h, ".npm", "_cacache"),
+         "npm cache clean --force"),
+        ("pip cache", pick(os.path.join(la, "pip", "Cache"), os.path.join(h, "Library", "Caches", "pip"),
+                           os.path.join(xdg, "pip")), "pip cache purge"),
+        ("Go build cache", os.environ.get("GOCACHE") or pick(os.path.join(la, "go-build"), os.path.join(
+            h, "Library", "Caches", "go-build"), os.path.join(xdg, "go-build")), "go clean -cache"),
+        ("Yarn cache", pick(os.path.join(la, "Yarn", "Cache"), os.path.join(h, "Library", "Caches", "Yarn"),
+                            os.path.join(xdg, "yarn")), "yarn cache clean"),
+        ("pnpm store", pick(os.path.join(la, "pnpm", "store"), os.path.join(h, "Library", "pnpm", "store"),
+                            os.path.join(h, ".local", "share", "pnpm", "store")), "pnpm store prune"),
+        ("Gradle caches", os.path.join(os.environ.get("GRADLE_USER_HOME") or os.path.join(h, ".gradle"), "caches"),
+         None),
+        ("Cargo registry", os.path.join(os.environ.get("CARGO_HOME") or os.path.join(h, ".cargo"), "registry"), None),
+        ("Hugging Face models", os.environ.get("HF_HUB_CACHE") or os.path.join(
+            os.environ.get("HF_HOME") or os.path.join(xdg, "huggingface"), "hub"), "hf cache ls, then hf cache rm ID"),
+    ]
+
+
+BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean"), "build": ("build.gradle", "gradle clean"),
+              "dist": None, "out": None, ".next": None, ".gradle": None, "__pycache__": None, ".pytest_cache": None,
+              ".tox": None, "DerivedData": None, ".build": None}
+
+
+def disk_report(roots=(), as_json=False, unused_days=30):
+    """`disk report`: space that could be reclaimed, biggest first. Nothing is deleted; the person or agent decides."""
+    items, roots = [], [os.path.abspath(r) for r in roots or [os.getcwd()]]
+
+    def add(kind, where, gb, done, cmd=None, note=None):
+        if gb >= 0.01 or kind == "worktree":
+            items.append({"kind": kind, "path": where, "gb": round(gb, 2), "complete": done, "command": cmd,
+                          "note": note})
+    for root in roots:
+        end = time.time() + SCAN_SECONDS
+        try:
+            got = subprocess.run(["git", "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
+                                 text=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            got = ""
+        trees = [b.splitlines() for b in got.strip().split("\n\n") if b.strip()]
+        for i, lines in enumerate(trees):
+            wt = lines[0][9:] if lines and lines[0].startswith("worktree ") else None
+            if not wt or i == 0:
+                continue                                # the main working folder is never a candidate
+            if any(x.startswith("prunable") for x in lines):
+                add("worktree", wt, 0.0, True, "git worktree prune", "its folder is gone; only git's note of it is left")
+                continue
+            age = _last_used_days(os.path.join(wt, ".git"))
+            try:
+                with open(os.path.join(wt, ".git"), encoding="utf-8") as f:
+                    age = _last_used_days(os.path.join(f.read().split("gitdir:", 1)[1].strip(), "index")) or age
+            except (OSError, IndexError):
+                pass
+            if age is not None and age >= 14:
+                gb, done = _size(wt, time.time() + SCAN_SECONDS)
+                add("worktree", wt, gb, done, "git worktree remove %s" % wt, "not used for %d days" % age)
+        stack = [(root, 0)]
+        while stack and time.time() < end:
+            d, depth = stack.pop()
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                continue
+            names = {e.name for e in entries}
+            for e in entries:
+                if not e.is_dir(follow_symlinks=False) or e.name == ".git":
+                    continue
+                if e.name in BUILD_DIRS:
+                    rule = BUILD_DIRS[e.name]
+                    if rule and not any(n.startswith(rule[0]) for n in names):
+                        continue
+                    gb, done = _size(e.path, min(end, time.time() + SCAN_SECONDS))
+                    add("build output", e.path, gb, done, rule[1] + " (in %s)" % d if rule else None)
+                elif depth < 4:
+                    stack.append((e.path, depth + 1))
+        if stack:
+            items.append({"kind": "note", "path": root, "gb": 0, "complete": False, "command": None,
+                          "note": "stopped looking for build folders after %g s" % SCAN_SECONDS})
+    for name, where, cmd in _cache_dirs():
+        if where and os.path.isdir(where):
+            gb, done = _size(where, time.time() + SCAN_SECONDS)
+            add("cache", where, gb, done, cmd, name)
+    for tool in tools():
+        for folder in (os.path.expanduser(x) for x in tool["models"]):
+            man = os.path.join(folder, "manifests")
+            if tool["name"] == "ollama" and os.path.isdir(man):
+                for dp, _, files in os.walk(man):
+                    for f in files:
+                        mp = os.path.join(dp, f)
+                        days = _last_used_days(mp)
+                        try:
+                            layers = (_read_json(mp, {}) or {}).get("layers") or []
+                            gb = sum(float(x.get("size") or 0) for x in layers) / 2 ** 30
+                        except (TypeError, ValueError, AttributeError):
+                            continue
+                        model = "%s:%s" % (os.path.basename(dp), f)
+                        if days is not None and days >= unused_days:
+                            add("unused model", mp, gb, True, " ".join(tool["remove"]).replace("{model}", model),
+                                "%s model %s, not used for %d days (by file access time)" % (tool["friendly"], model,
+                                                                                            days))
+            elif os.path.isdir(folder):
+                for dp, _, files in os.walk(folder):
+                    for f in files:
+                        mp = os.path.join(dp, f)
+                        days = _last_used_days(mp)
+                        if f.endswith((".gguf", ".safetensors", ".bin", ".ckpt", ".pt", ".pth", ".onnx")) and \
+                                days is not None and days >= unused_days:
+                            add("unused model", mp, os.path.getsize(mp) / 2 ** 30, True, None,
+                                "%s model, not used for %d days (by file access time); remove it in %s" % (
+                                    tool["friendly"], days, tool["friendly"]))
+    items.sort(key=lambda x: -x["gb"])
+    ds = disk_state(roots[0])
+    out = {"studio_lock": __version__, "free_gb": round(ds["free_gb"], 1) if ds else None,
+           "floor_gb": round(disk_floor(load_config(config_path()), ds), 1) if ds else None, "items": items}
+    if as_json:
+        print(json.dumps(out, indent=1))
+        return 0
+    print("Studio Lock disk report (nothing was deleted; the person or agent decides)%s" % (
+        ": %.1f GB free here, %.1f GB kept free" % (out["free_gb"], out["floor_gb"]) if ds else ""))
+    for x in items:
+        if x["kind"] == "note":
+            print("  note: %s: %s" % (x["path"], x["note"]))
+            continue
+        print("  %8s  %-12s %s%s%s" % ("%s%.1f GB" % ("" if x["complete"] else ">", x["gb"]), x["kind"], x["path"],
+                                       "  (%s)" % x["note"] if x["note"] else "",
+                                       "\n%24s official command: %s" % ("", x["command"]) if x["command"] else ""))
+    if not items:
+        print("  nothing found to reclaim")
+    return 0
 
 
 # ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
@@ -7724,6 +8087,12 @@ def main(argv=None):
     sub.add_parser("break-glass", help="the person only: stop every job Studio Lock started, empty the line, and "
                    "lock down until `restore` (confirmed at your own terminal)")
     sub.add_parser("restore", help="the person only: end a break-the-glass lockdown")
+    dk = sub.add_parser("disk", help="report: space that could be reclaimed, with sizes and the tools' own commands "
+                        "(never deletes anything)")
+    dk.add_argument("action", choices=["report"])
+    dk.add_argument("paths", nargs="*", help="folders to look in (default: this one)")
+    dk.add_argument("--json", action="store_true")
+    dk.add_argument("--unused-days", type=int, default=30, help="a model not used this long is listed (default 30)")
     sub.add_parser("revert-check", help="what to do before swapping back to Studio Lock 3 (exit 0: nothing)")
     sv = sub.add_parser("service", help="the background service (install and uninstall are the person's)",
                         description="install: start it at each login (Windows Scheduled Task, macOS LaunchAgent, Linux "
@@ -7808,6 +8177,8 @@ def main(argv=None):
         return restore()
     if a.cmd == "revert-check":
         return revert_check()
+    if a.cmd == "disk":
+        return disk_report(a.paths, a.json, a.unused_days)
     if a.cmd == "guard":
         return guard_command(a)
     if a.cmd in ("presence", "observe", "width"):

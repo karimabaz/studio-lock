@@ -546,5 +546,139 @@ class LeaksAndTiming(Base):
         self.assertEqual(got["minutes"], 1.1)
 
 
+class Disk(Base):
+    """Scope item 19: free space is a hard limit, disk growth is learned, disk activity is a soft gate, and the
+    disk report never deletes anything."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def fake(self, text):
+        p = mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_DISK": text})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_job_that_would_fill_the_drive_waits(self):
+        self.fake("free=12,total=100")                                # 5 GB stays free (the larger of 5 GB, 5%)
+        b = {"holds": []}
+        self.assertIsNone(sl.disk_refusal({}, b, {"disk_gb": 6}))
+        self.assertIn("not enough free disk space", sl.disk_refusal({}, b, {"disk_gb": 8}))
+        self.assertIsNone(sl.disk_refusal({}, b, {"disk_gb": 0}))     # nothing learned: never held for disk
+        b = {"holds": [{"disk_vol": "fake", "disk_gb": 4, "disk_free0": 13, "host": socket.gethostname()}]}
+        why = sl.disk_refusal({}, b, {"disk_gb": 6})                  # 3 of its 4 GB not used yet
+        self.assertIn("3.0 GB of it expected by running jobs", why)
+        self.assertIsNone(sl.disk_refusal({"disk_floor_gb": 1}, b, {"disk_gb": 6}))
+
+    def test_disk_growth_is_learned_only_from_runs_with_the_drive_to_themselves(self):
+        for gb, shared in ((2.0, False), (9.0, True), (2.5, False)):
+            sl.log_event("released", owner="a", type="build", job="b", job_key="b", held_minutes=1, peak_mem_gb=1,
+                         avg_cores=1, disk_gb=gb, disk_shared=shared or None)
+        self.assertEqual(sl.learned_disk("a", "build", "b", None), (3.0, "the largest of 2 runs"))
+        self.fake("free=7,total=100")
+        code, out = self.cli("run", "--owner", "a", "--job", "b", "--type", "build", "--", *self.py("print('RAN')"),
+                             env={"STUDIO_LOCK_FAKE_DISK": "free=7,total=100"})
+        self.assertEqual(code, 75, out)
+        self.assertIn("not enough free disk space", out)
+        self.assertNotIn("RAN", out)
+
+    def test_the_sampler_measures_the_drop_and_notices_a_shared_drive(self):
+        self.fake("free=100,total=500")
+        sm = sl.Sampler(["x"])
+        sm.hold = "me"
+        os.environ["STUDIO_LOCK_FAKE_DISK"] = "free=96.5,total=500"
+        sm.disk_sample()
+        os.environ["STUDIO_LOCK_FAKE_DISK"] = "free=99,total=500"    # temporary files cleaned up: the peak counts
+        sm.disk_sample()
+        self.assertEqual(sm.disk_grew(), 3.5)
+        self.assertFalse(sm.disk_shared)
+        self.board(holds=[self.hold(1, id="other", disk_vol="fake")])
+        sm.disk_sample()
+        self.assertTrue(sm.disk_shared)
+
+    def test_a_very_busy_disk_holds_heavy_jobs_only(self):
+        env = {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=40,gpu=0,disk=99"}
+        code, out = self.cli("run", "--owner", "a", "--type", "build", "--", *self.py("print('RAN')"), env=env)
+        self.assertEqual(code, 75, out)
+        self.assertIn("the disk is very busy", out)
+        code, out = self.cli("run", "--owner", "a", "--cpu", "1", "--mem", "1", "--", *self.py("print('RAN')"),
+                             env=env)
+        self.assertIn("RAN", out)                                     # a light job still runs
+        self.assertIsNotNone(sl.disk_busy_refusal({"psi": 70.0}))
+        self.assertIsNone(sl.disk_busy_refusal({"psi": 5.0}))
+
+    @unittest.skipUnless(os.name == "nt", "Windows performance counters")
+    def test_windows_counters_read_through_pdh(self):
+        got = sl.pdh_values([r"\PhysicalDisk(_Total)\% Idle Time"], 0.5)
+        self.assertIn("_Total", got[r"\PhysicalDisk(_Total)\% Idle Time"])
+        os.environ.pop("STUDIO_LOCK_FAKE_LIVE", None)
+        self.assertIn("busy", sl.disk_busy())
+
+    def test_the_report_lists_what_could_be_reclaimed_and_deletes_nothing(self):
+        root = os.path.join(self.home, "proj")
+        os.makedirs(os.path.join(root, "target", "debug"))
+        with open(os.path.join(root, "Cargo.toml"), "w") as f:
+            f.write("[package]\n")
+        with open(os.path.join(root, "target", "debug", "big.bin"), "wb") as f:
+            f.write(b"x" * 20 * 2 ** 20)
+        os.makedirs(os.path.join(root, "app", "build"))               # no build.gradle beside it: not a build folder
+        cache = os.path.join(self.home, "pipcache")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "w.whl"), "wb") as f:
+            f.write(b"y" * 15 * 2 ** 20)
+        models = os.path.join(self.home, "ollama-models")
+        man = os.path.join(models, "manifests", "registry.ollama.ai", "library", "llama3")
+        os.makedirs(man)
+        sl.write_json(os.path.join(man, "8b"), {"layers": [{"size": 4 * 2 ** 30}, {"size": 1000}]})
+        old = time.time() - 40 * 86400
+        os.utime(os.path.join(man, "8b"), (old, old))
+        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [{"name": "ollama", "models": [models]}]})
+        sl._TOOLS.clear()
+        self.addCleanup(sl._TOOLS.clear)
+        from io import StringIO
+        with mock.patch.object(sl, "_cache_dirs", lambda: [("pip cache", cache, "pip cache purge")]), \
+                mock.patch("sys.stdout", new_callable=StringIO) as out:
+            sl.disk_report([root], as_json=True)
+        got = {x["kind"]: x for x in json.loads(out.getvalue())["items"]}
+        self.assertEqual(got["build output"]["command"], "cargo clean (in %s)" % root)
+        self.assertAlmostEqual(got["build output"]["gb"], 0.02, places=2)
+        self.assertEqual(got["cache"]["command"], "pip cache purge")
+        self.assertEqual(got["unused model"]["command"], "ollama rm llama3:8b")
+        self.assertAlmostEqual(got["unused model"]["gb"], 4.0, places=2)
+        self.assertNotIn(os.path.join(root, "app", "build"), json.dumps(got))
+        self.assertTrue(os.path.exists(os.path.join(root, "target", "debug", "big.bin")))   # nothing deleted
+        with mock.patch.object(sl, "SCAN_SECONDS", 0.0), mock.patch.object(sl, "_cache_dirs", lambda: []), \
+                mock.patch("sys.stdout", new_callable=StringIO) as out:
+            sl.disk_report([root])
+        self.assertIn("stopped looking for build folders after 0 s", out.getvalue())   # bounded, and says so
+
+
+    @unittest.skipUnless(__import__("shutil").which("git"), "needs git")
+    def test_old_worktrees_with_git_s_own_commands(self):
+        repo = os.path.join(self.home, "repo")
+        os.makedirs(repo)
+        g = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t"] + list(a),
+                                      capture_output=True, check=True)
+        g("init", "-q")
+        g("commit", "-q", "--allow-empty", "-m", "x")
+        old_wt, gone_wt = os.path.join(self.home, "wt-old"), os.path.join(self.home, "wt-gone")
+        g("worktree", "add", "-q", "--detach", old_wt)
+        g("worktree", "add", "-q", "--detach", gone_wt)
+        __import__("shutil").rmtree(gone_wt)
+        old = time.time() - 20 * 86400
+        for dp, _, files in os.walk(os.path.join(repo, ".git", "worktrees")):
+            for f in files:
+                os.utime(os.path.join(dp, f), (old, old))
+        os.utime(os.path.join(old_wt, ".git"), (old, old))
+        from io import StringIO
+        with mock.patch.object(sl, "_cache_dirs", lambda: []), mock.patch("sys.stdout", new_callable=StringIO) as out:
+            sl.disk_report([repo], as_json=True)
+        cmds = {x["command"] for x in json.loads(out.getvalue())["items"]}
+        self.assertIn("git worktree prune", cmds)
+        norm = lambda x: os.path.normcase(os.path.realpath(x))
+        self.assertTrue(any(c and c.startswith("git worktree remove ") and norm(c[20:]) == norm(old_wt) for c in cmds),
+                        cmds)
+        self.assertTrue(os.path.isdir(old_wt))                        # nothing removed
+
+
 if __name__ == "__main__":
     unittest.main()
