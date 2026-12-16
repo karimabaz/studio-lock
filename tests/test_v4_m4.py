@@ -105,11 +105,18 @@ class Jobs(Base):
                                            "job_token": token}, **more))
 
     def moving(self, f):
-        with open(f) as x:
-            a = x.read()
+        def read():
+            for _ in range(50):                         # Windows: the counter may be replacing the file right now
+                try:
+                    with open(f) as x:
+                        return x.read()
+                except PermissionError:
+                    time.sleep(0.02)
+            with open(f) as x:
+                return x.read()
+        a = read()
         time.sleep(0.6)
-        with open(f) as x:
-            return x.read() != a
+        return read() != a
 
     def seed(self, **st):
         """The guard's saved state; every booked job counts as growing (+2 GB a minute) unless trees are given."""
