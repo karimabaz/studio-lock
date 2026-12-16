@@ -252,5 +252,27 @@ class SmallGaps(Base):
         self.assertIn("processes", out)
 
 
+class EdgeCases(Base):
+    """Review 8: a lock already gone is released at once; only real links are skipped in the disk walk."""
+    def test_releasing_a_lock_that_is_already_gone_is_instant(self):
+        self.in_home()
+        import time
+        lock = sl.BoardLock(os.path.join(self.home, "x.lock"))
+        with lock:
+            os.remove(lock.path)                        # reset-board, or broken as stale meanwhile
+            t0 = time.time()
+        self.assertLess(time.time() - t0, 0.5)
+
+    def test_only_links_and_mount_points_are_links(self):
+        def entry(attrs, tag):
+            st = mock.Mock(st_file_attributes=attrs, st_reparse_tag=tag)
+            return mock.Mock(is_symlink=lambda: False, is_junction=lambda: False, stat=lambda follow_symlinks: st)
+        self.assertFalse(sl._linked(entry(0x20, 0)))                    # a plain file
+        self.assertFalse(sl._linked(entry(0x400, 0x9000001A)))          # a OneDrive (cloud files) placeholder
+        self.assertTrue(sl._linked(entry(0x400, 0xA000000C)))           # a symbolic link
+        self.assertTrue(sl._linked(entry(0x400, 0xA0000003)))           # a junction
+        self.assertTrue(sl._linked(entry(0x400, None)))                 # a tag that can't be read
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1156,6 +1156,8 @@ class BoardLock:
         _HELD.pop((self.path, threading.get_ident()), None)
         for attempt in range(100):                      # about 5 s: Windows can hold a file open for a moment
             held = self._read(self.path)
+            if held is None and not os.path.exists(self.path):
+                return                                  # already gone (reset-board, or broken as stale): nothing to do
             if held is not None and held != self.token or self._take_aside(self.token):
                 return
             time.sleep(0.05)
@@ -7802,12 +7804,21 @@ def pdh_values(paths, gap=0.0):
         pdh.PdhCloseQuery(q)
 
 
+LINK_TAGS = (0xA000000C, 0xA0000003)    # Windows reparse tags of a symbolic link and a mount point (a junction)
+
+
 def _linked(e):
-    """A link of any kind: a symlink, or on Windows a junction or other reparse point (pnpm's node_modules)."""
+    """A link: a symlink, or on Windows a junction or mount point (pnpm's node_modules). Other Windows reparse points
+    (OneDrive's and other cloud files, deduplicated files) are ordinary files and folders here; one whose tag can't be
+    read is treated as a link."""
     try:
         if e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction()):
             return True
-        return bool(getattr(e.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)   # REPARSE_POINT
+        st = e.stat(follow_symlinks=False)
+        if not getattr(st, "st_file_attributes", 0) & 0x400:   # FILE_ATTRIBUTE_REPARSE_POINT
+            return False
+        tag = getattr(st, "st_reparse_tag", None)
+        return tag is None or tag in LINK_TAGS
     except OSError:
         return True
 
