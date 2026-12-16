@@ -281,7 +281,7 @@ class KitV3Habits(KitBase):
         code, out = self.claim("Lap Pals", res="phone")
         self.assertEqual(code, 0, out)
         h = self.board()["holds"][0]
-        self.assertEqual((h["resources"], h["cpu"], h["mem_gb"]), (["phone"], 1, 1.0))   # a little of the PC
+        self.assertEqual((h["resources"], h.get("soft_cpu", h["cpu"]), h["mem_gb"]), (["phone"], 1, 1.0))
         s = self.sheet()
         self.assertEqual((s["app"], s["pid"], s["v4_hold"]), ("Lap Pals", int(self.pid), h["id"]))
         for k in ("app", "kind", "game", "job", "task_type", "by", "started", "expected_minutes", "machine"):

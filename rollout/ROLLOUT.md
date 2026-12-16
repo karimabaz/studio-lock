@@ -47,8 +47,8 @@ puts the old one back by itself if anything looks wrong. You get a message when 
 
 ### 2. Swap: BASE first
 
-Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit` (named in the
-coordinator's report; its message starts "Kit: Studio Lock 4, fix round"), with Karim's standing rollout yes. The PC
+Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit`, `aeb12d9` ("Kit:
+Studio Lock 4, fix round after the rollout review, BASE first"), with Karim's standing rollout yes. The PC
 syncs it within the hour; for an exact moment the coordinator also writes the new file over the live one through its
 file bridge. If `claude/claude-code-kit` has moved on since the branch was made, merge it into
 `claude/studio-lock-v4-kit` first (no rebase) so the step stays a fast-forward. Then message Karim that it is live.
@@ -67,7 +67,7 @@ Revert (REVERT.md) at the first sign of trouble, without Karim.
 
 ### 4. Every chat
 
-After a few quiet hours, fast-forward `claude/claude-code-kit` to the **every chat** commit (one line:
+After a few quiet hours, fast-forward `claude/claude-code-kit` to the **every chat** commit, `e682ed5` (one line:
 `KIT_V4_OWNERS = "*"`). Watch as in step 3, now for every app. Message Karim.
 
 ### What the kit branch holds

@@ -35,14 +35,15 @@ class Rehearsal(unittest.TestCase):
 
     def test_against_studio_lock_3(self):
         r = self.rehearse()
-        self.assertFalse(r["info"]["kit"])
+        self.assertEqual(r["gates"], ["base", "all"])
+        self.assertFalse(any(i["kit"] for i in r["info"].values()))
 
     def test_against_the_kits_v3(self):
         kit = os.environ.get("STUDIO_LOCK_KIT_V3")
         if not kit or not os.path.isfile(kit):
             self.skipTest("set STUDIO_LOCK_KIT_V3 to the internal kit's v3 file to run this")
         r = self.rehearse("--v3", kit)
-        self.assertTrue(r["info"]["kit"])
+        self.assertTrue(all(i["kit"] for i in r["info"].values()))
 
 
 if __name__ == "__main__":
