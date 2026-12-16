@@ -33,13 +33,15 @@ the internet.
 Everything on the page comes from one JSON document, available three ways:
 
 - `GET http://127.0.0.1:8765/api/status` while the dashboard runs, with the header `x-studio-token: KEY` (the key in
-  the address it printed; a fresh key each start, kept when the dashboard restarts itself on a new version)
+  the address it printed; a fresh key each start, kept when the dashboard restarts itself on a new version): the
+  page's own copy, for the page
 - `python studio_lock.py report` (prints it once, no server needed; `--format prometheus` or `--format text` for
   other shapes, `--out FILE` to write it to a file in one go)
-- `python studio_lock.py status --json` (the same document)
+- `python studio_lock.py status --json` (the page's document, unredacted, for you at your own terminal)
 
-The dashboard also serves `GET /metrics` (Prometheus text, the same key, as `x-studio-token` or `Authorization:
-Bearer KEY`). [INTEGRATE.md](INTEGRATE.md) has the metric names and recipes for Grafana, Home Assistant, Uptime Kuma
+`report` (and the dashboard's `GET /api/report` and `GET /metrics`, with the same key as `x-studio-token` or
+`Authorization: Bearer KEY`) is the same document with anything in job names, owners and notes that looks like a
+secret replaced by `***`: that is the one other programs should read. [INTEGRATE.md](INTEGRATE.md) has the metric names and recipes for Grafana, Home Assistant, Uptime Kuma
 and hosted dashboards.
 
 **For other programs, use `report`.** It is the supported way to read Studio Lock (a phone app's companion, a
@@ -118,10 +120,9 @@ Show this: <what you want, for example "a bar of booked vs free cores, the runni
 
 How to get the data:
 - Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first.
-- On the computer that runs the agents, `python studio_lock.py report` prints it once, and
-  `python studio_lock.py dashboard` serves it at http://127.0.0.1:8765/api/status (this computer only; send the
-  header `x-studio-token` with the key from the address it prints).
-- If my dashboard runs on the same computer, read the URL directly every 5 to 30 seconds.
+- On the computer that runs the agents, as the same user, `python studio_lock.py report` prints it once (or
+  `--out FILE` keeps a file fresh). Read INTEGRATE.md in that repository first: it says which way fits my dashboard.
+- If my dashboard runs on the same computer as the same user, run `report` every 5 to 30 seconds.
 - If it runs somewhere else, do NOT open the port to the network. Instead write a small script in my dashboard's
   project that reads the report as JSON on its standard input and sends it to my dashboard over HTTPS with a secret
   only my dashboard knows, then give me the `python studio_lock.py integrate add NAME -- COMMAND` line to run in my
@@ -137,9 +138,8 @@ Build it, then tell me exactly how to run it.
 
 A few starting points the AI will know:
 
-- **Home Assistant:** a RESTful sensor on `http://127.0.0.1:8765/api/status` (if Home Assistant runs on the same
-  computer), with template sensors for `booked.cores`, `running | count` and `waiting | count`.
-- **Grafana:** the Infinity data source reading the same URL, with a bar gauge for booked vs budget cores.
+- **Home Assistant** and **Grafana:** see the recipes in [INTEGRATE.md](INTEGRATE.md) (a push script, or Prometheus
+  fed by `report --out`), so no key is stored anywhere.
 - **A menu bar (SwiftBar or xbar on Mac, Rainmeter on Windows):** a script that runs `studio_lock.py report` and
   prints "3 running, 1 waiting".
 - **Your own web page:** fetch the URL and draw it, or copy the dashboard's HTML out of `studio_lock.py`

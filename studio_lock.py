@@ -4449,12 +4449,16 @@ def dashboard(cfg_path, port, open_browser):
             if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
                 return self.send(403, '{"error":"send the x-studio-token header, or Authorization: Bearer KEY (the '
                                       'key in the printed address)"}')
-            if route == "/metrics":                     # Prometheus text, from the shared (redacted) report
+            if route in ("/metrics", "/api/report"):    # for other programs: the shared (redacted) report
+                if self.headers.get("origin") not in (None, "") and self.headers.get("origin") not in origin_ok:
+                    return self.send(403, '{"error":"not from another website"}')
                 try:
-                    return self.send(200, report_prometheus(shared_report(load_config(cfg_path))),
-                                     "text/plain; version=0.0.4; charset=utf-8")
+                    s = shared_report(load_config(cfg_path))
                 except BoardError as e:
-                    return self.send(503, "# %s\n" % str(e).replace("\n", " "), "text/plain; charset=utf-8")
+                    return self.send(503, json.dumps({"error": str(e)}))
+                if route == "/api/report":
+                    return self.send(200, json.dumps(s))
+                return self.send(200, report_prometheus(s), "text/plain; version=0.0.4; charset=utf-8")
             if route == "/api/status":
                 try:
                     return self.send(200, json.dumps(snapshot(load_config(cfg_path))))
@@ -7757,6 +7761,11 @@ def service_run(env_file=None, seconds=None):
         print("studio_lock: the service couldn't start (%s). Run it again in a moment." % e)
         return 1
     log_event("service", action="started", pid=os.getpid())
+    try:                                                # stopped by the system (systemd, launchd): the finally
+        import signal                                   # below still ends the integration runs it started
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    except (ValueError, OSError, AttributeError):       # not the main thread (a test): leave it
+        pass
     guard_tick(force=True, startup=True)                # a crash never leaves a job paused that needn't be
     print("studio_lock: the service runs (process %d): it decides the turns of waiting tickets and watches memory. "
           "Stop it with Ctrl+C; everything keeps working without it." % os.getpid(), flush=True)
@@ -7935,31 +7944,53 @@ def _win_task_exists():
 # Studio Lock itself never makes a network call: nothing is sent anywhere unless the person says so. A dashboard gets
 # Studio Lock's picture in one of two ways (INTEGRATE.md is the guide, written for people and for their AI agents):
 #   pull: the dashboard reads it: `report` (JSON, or --format prometheus or text), `report --out FILE` (written in one
-#         go, for node_exporter's textfile collector, Telegraf, a Home Assistant file sensor or any script), and the
-#         local dashboard's /api/status and /metrics (this computer only, with the page's key).
+#         go, for node_exporter's textfile collector, Telegraf or any script), and the local dashboard's /api/report
+#         and /metrics (this computer only, with the page's key).
 #   push: the person registers a program of their own with `integrate add NAME -- COMMAND...` (confirmed at their own
 #         terminal, since it hands the picture to that program). Studio Lock's background service runs it every N
 #         seconds and/or when the picture changes, with the report on its standard input. Whatever the program does
 #         with it (often a POST to the person's own dashboard) is the program's, chosen and run by the person.
+# The person approves the program and the files on its command line as they are: each one's fingerprint (sha256) is
+# signed with the entry, and a changed one never runs until the person confirms the line again.
 # What is shared is `shared_report`: the report with anything in job names, owners, notes and reasons that looks like
 # a secret replaced by ***. Never the history, person.key, a job's output or the dashboard's key.
 
-REPORT_TEXT_KEYS = ("owner", "job", "note", "why", "down", "paused_why", "priority", "ignored", "text", "offers")
+REPORT_TEXT_KEYS = ("owner", "note", "why", "down", "paused_why", "priority", "ignored")
+REPORT_NAME_KEYS = ("job", "text", "offers")    # job names: file and class names are kept, as everywhere else
+
+
+def _merge_counts(a, b):
+    out = dict(a)
+    for k, v in b.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(out.get(k), (int, float)):
+            out[k] = round(out[k] + v, 1) if isinstance(out[k] + v, float) else out[k] + v
+        else:
+            out.setdefault(k, v)
+    return out
 
 
 def _redacted(v, key=None):
     if isinstance(v, dict):
-        return {(redact(k) if key == "owners" else k): _redacted(x, k) for k, x in v.items()}
+        if key == "owners":                             # two owners hidden to the same text: one row, added up
+            out = {}
+            for k, x in v.items():
+                k2, x2 = redact(k), _redacted(x)
+                out[k2] = _merge_counts(out[k2], x2) if isinstance(out.get(k2), dict) and isinstance(x2, dict) \
+                    else x2
+            return out
+        return {k: _redacted(x, k) for k, x in v.items()}
     if isinstance(v, list):
         return [_redacted(x, key) for x in v]
+    if isinstance(v, str) and key in REPORT_NAME_KEYS:
+        return redact(v, names=True)
     if isinstance(v, str) and key in REPORT_TEXT_KEYS:
         return redact(v)
     return v
 
 
 def shared_report(cfg):
-    """The report every other program gets (`report`, /metrics, integrations): the dashboard's JSON, with free text
-    that looks like a secret (a token in a job name someone typed) replaced by ***."""
+    """The report every other program gets (`report`, /api/report, /metrics, integrations): the dashboard's JSON, with
+    free text that looks like a secret (a token in a job name someone typed) replaced by ***."""
     return _redacted(snapshot(cfg))
 
 
@@ -7992,9 +8023,16 @@ METRICS = collections.OrderedDict([   # the Prometheus names: stable (renaming o
     ("studio_lock_device_down", "1 while this device or tool is marked broken (label device)."),
 ])
 
+CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f  ]")
+
+
+def _flat(v):
+    """Text on one line: control characters (a newline in a job name) become spaces, so a name can't add a line."""
+    return CONTROL_RE.sub(" ", str(v))
+
 
 def _prom_label(v):
-    return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+    return _flat(v).replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _prom_value(v):
@@ -8065,22 +8103,23 @@ def report_prometheus(s):
 
 
 def report_text(s):
-    """A few plain lines, for a menu bar, a status line or a chat message."""
+    """A few plain lines, for a menu bar, a status line or a chat message. Names are flattened to one line each."""
     m, bk = s.get("machine") or {}, s.get("booked") or {}
     run, wait = s.get("running") or [], s.get("waiting") or []
+    f = _flat
     lines = ["Studio Lock %s on %s at %s: mode %s%s" % (
-        s.get("studio_lock"), m.get("name") or s.get("host"), local_text(s.get("time")),
-        (s.get("mode") or {}).get("mode"), "; LOCKDOWN (the glass is broken)" if s.get("lockdown") else ""),
+        f(s.get("studio_lock")), f(m.get("name") or s.get("host")), local_text(s.get("time")),
+        f((s.get("mode") or {}).get("mode")), "; LOCKDOWN (the glass is broken)" if s.get("lockdown") else ""),
         "booked %s of %s cores and %.1f of %.1f GB, graphics %s" % (
             bk.get("cores"), m.get("budget_cores"), float(bk.get("memory_gb") or 0),
             float(m.get("budget_memory_gb") or 0), "booked" if bk.get("gpu") else "free"),
         "running %d%s" % (len(run), "".join("; %s: %s (%s cores, %s GB, %s min)" % (
-            h.get("owner"), h.get("job"), h.get("cpu"), h.get("memory_gb"), h.get("minutes")) for h in run)),
+            f(h.get("owner")), f(h.get("job")), h.get("cpu"), h.get("memory_gb"), h.get("minutes")) for h in run)),
         "waiting %d%s" % (len(wait), "".join("; %s: %s (%s min)" % (
-            q.get("owner"), q.get("job"), q.get("minutes")) for q in wait))]
-    busy = ["%s (%s)" % (d.get("name"), (d.get("held_by") or {}).get("owner")) for d in s.get("resources") or []
+            f(q.get("owner")), f(q.get("job")), q.get("minutes")) for q in wait))]
+    busy = ["%s (%s)" % (f(d.get("name")), f((d.get("held_by") or {}).get("owner"))) for d in s.get("resources") or []
             if d.get("held_by")]
-    down = [d.get("name") for d in s.get("resources") or [] if d.get("down")]
+    down = [f(d.get("name")) for d in s.get("resources") or [] if d.get("down")]
     if busy:
         lines.append("devices in use: " + ", ".join(busy))
     if down:
@@ -8096,24 +8135,34 @@ def report_as(s, fmt="json"):
     return json.dumps(s, indent=1) + "\n"
 
 
-def write_out(dest, text):
+def _real_dir(p):
+    return os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(p))))
+
+
+def write_out(dest, text, folder_was=None):
     """Write a report file in one go (a temporary file beside it, then a rename), so a reader never sees half of it.
-    The file gets the permissions the person's own shell would give it (their umask), so a collector running as
-    another user (node_exporter) can read it when the person's umask allows."""
+    Never inside Studio Lock's own folder, and (for an integration) only while its folder still leads where it did
+    when the person approved it. The file gets the permissions the person's own shell would give it (their umask), so
+    a collector running as another user (node_exporter) can read it when the person's umask allows."""
     dest = os.path.abspath(os.path.expanduser(dest))
     folder = os.path.dirname(dest)
     if not os.path.isdir(folder):
         raise OSError("the folder %s doesn't exist" % folder)
+    if _in_home(dest):
+        raise OSError("%s is inside Studio Lock's own folder; write it somewhere else" % dest)
+    if folder_was is not None and _real_dir(dest) != folder_was:
+        raise OSError("the folder %s now leads somewhere else than when the person approved it" % folder)
     if os.path.lexists(dest) and not os.path.isfile(dest):
         raise OSError("%s is there and isn't an ordinary file" % dest)
     tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "wb") as f:
             if not IS_WIN:
                 os.fchmod(f.fileno(), 0o666 & ~_UMASK.get("job", 0o022))
             f.write(text.encode("utf-8"))
-        replace_retry(tmp, dest)
+        replace_retry(tmp, dest)                        # a link at dest is replaced, never followed
     except BaseException:
         _remove_quiet(tmp)
         raise
@@ -8126,13 +8175,24 @@ INTEGRATION_TIMEOUT = 20        # seconds a run may take, by default; then it is
 INTEGRATION_MAX_TIMEOUT = 300
 INTEGRATION_BACKOFF_MAX = 3600  # after failures in a row, the wait doubles each time, up to an hour
 INTEGRATION_TAIL = 5            # lines of its error output kept for `integrate list`
+INTEGRATION_ERR_KEEP = 4096     # bytes of its error output kept, first and last; the rest is read and dropped
 INTEGRATIONS_MAX = 20
 INTEGRATION_FORMATS = ("json", "prometheus", "text")
 INTEGRATION_SIG = b"studio-lock integration 1\n"     # signed apart from priorities: one can't stand in for the other
+REVOKED_KEEP = 1000
+
+
+class IntegrationChanged(Exception):
+    """A file the person approved is not the same now."""
 
 
 def integrations_path():
     return person_path("integrations.json")
+
+
+def integration_lock(name):
+    """The lock that keeps two runs of one integration apart, beside integrations.json."""
+    return os.path.join(os.path.dirname(integrations_path()), "integrations.%s.lock" % name)
 
 
 def integration_sign(key, e):
@@ -8150,6 +8210,56 @@ def _in_home(p):
     return False
 
 
+def _sha256(p):
+    import hashlib
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+SCRIPT_EXTS = (".py", ".pyw", ".pyz", ".js", ".mjs", ".cjs", ".ts", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".rb",
+               ".pl", ".php", ".lua", ".bat", ".cmd", ".jar", ".exe")
+
+
+def _scriptish(x):
+    return x.lower().endswith(SCRIPT_EXTS)
+
+
+def _arg_file(x, cwd):
+    p = x if os.path.isabs(x) else os.path.join(cwd, x)
+    return os.path.abspath(p) if x and os.path.isfile(p) else None
+
+
+def integration_files(command, cwd):
+    """{path: sha256} of the program and of every argument that names an existing file (resolved against cwd): what
+    the person approves, as it is now."""
+    out = {os.path.abspath(command[0]): _sha256(command[0])}
+    for x in command[1:]:
+        p = _arg_file(x, cwd)
+        if p:
+            out[p] = _sha256(p)
+    return out
+
+
+def integration_changed(e):
+    """Why the program or a file on its command line is not what the person approved, or None."""
+    if e.get("out"):
+        return None
+    files = e.get("files") or {}
+    later = [p for p in (_arg_file(x, e["cwd"]) for x in e["command"][1:] if _scriptish(x)) if p and p not in files]
+    for p in sorted(files) + later:
+        try:
+            same = p in files and _sha256(p) == files[p]
+        except OSError:
+            same = False
+        if not same:
+            return ("%s changed since the person approved it (or is new), so it doesn't run; ask your agent to re-add "
+                    "it: the person confirms the `integrate add` line again" % p)
+    return None
+
+
 def integration_problem(name, e):
     """Why a stored integration can't run (its shape), or None."""
     if not isinstance(name, str) or not NAME_OK.match(name) or e.get("name") != name:
@@ -8157,10 +8267,11 @@ def integration_problem(name, e):
     cmd, out = e.get("command"), e.get("out")
     if bool(cmd) == bool(out):
         return "it needs a command or an output file, not both"
-    if cmd and not (isinstance(cmd, list) and all(isinstance(x, str) for x in cmd)):
-        return "its command isn't a list of words"
+    if cmd and not (isinstance(cmd, list) and all(isinstance(x, str) for x in cmd) and isinstance(e.get("files"), dict)
+                    and os.path.abspath(cmd[0]) in e["files"]):
+        return "its command isn't a list of words with the approved files' fingerprints"
     if out and (not isinstance(out, str) or not os.path.isabs(out) or _in_home(out)
-                or e.get("format") not in INTEGRATION_FORMATS):
+                or e.get("format") not in INTEGRATION_FORMATS or not isinstance(e.get("out_folder"), str)):
         return "its output file or format isn't usable"
     if not isinstance(e.get("cwd"), str) or not os.path.isabs(e["cwd"]):
         return "its folder isn't a full path"
@@ -8173,14 +8284,29 @@ def integration_problem(name, e):
     return None
 
 
+def _revoked():
+    d = _read_json(person_path("integrations-revoked.json"), {}) or {}
+    return set(x for x in (d.get("sigs") or []) if isinstance(x, str))
+
+
+def _revoke(sigs):
+    """Signatures of entries removed, disabled or replaced: a copy of the old entry put back never runs again."""
+    p = person_path("integrations-revoked.json")
+    with BoardLock(p + ".lock", wait=10):
+        d = _read_json(p, {}) or {}
+        have = [x for x in (d.get("sigs") or []) if isinstance(x, str)]
+        have += [s for s in sigs if isinstance(s, str) and s not in have]
+        write_json(p, {"sigs": have[-REVOKED_KEEP:]})
+
+
 def load_integrations():
     """[(name, entry, problem)] in name order, every stored one. An entry runs only with no problem: its signature
-    (made with person.key when the person added it at their own terminal) must match, so a command written into the
-    file by anything else never runs."""
+    (made with person.key when the person added it at their own terminal) must match and must not be one taken back
+    (removed, disabled or replaced), so a command written or put back into the file by anything else never runs."""
     import hmac
     raw = _read_json(integrations_path(), {}) or {}
     items = raw.get("entries") if isinstance(raw.get("entries"), dict) else {}
-    key, out = person_key(), []
+    key, out, revoked = person_key(), [], _revoked()
     for name in sorted(items, key=str):
         x = items[name]
         e = x.get("entry") if isinstance(x, dict) else None
@@ -8189,18 +8315,23 @@ def load_integrations():
         elif not key or not hmac.compare_digest(str(x.get("sig")), integration_sign(key, e)):
             out.append((name, e, "it was changed outside Studio Lock (its signature doesn't match), so it never "
                                   "runs; remove it, and add it again in your own terminal if you want it"))
+        elif x.get("sig") in revoked:
+            out.append((name, e, "it is an old copy of one that was removed, disabled or replaced, so it never runs"))
         else:
             out.append((name, e, integration_problem(name, e)))
     return out
 
 
 def _integrations_edit(change):
-    """Read, change and write integrations.json under its lock. change(items) edits the raw {name: {entry, sig}}."""
+    """Read, change and write integrations.json under its lock. change(items) edits the raw {name: {entry, sig}} and
+    returns (result, signatures to take back)."""
     p = integrations_path()
     with BoardLock(p + ".lock", wait=10):
         raw = _read_json(p, {}) or {}
         items = raw.get("entries") if isinstance(raw.get("entries"), dict) else {}
-        got = change(items)
+        got, gone = change(items)
+        if gone:
+            _revoke(gone)                               # taken back before the new file is written
         write_json(p, {"v": 1, "entries": items})
     return got
 
@@ -8240,26 +8371,74 @@ def _integration_preexec():
     os.nice(10)
 
 
-def _win_job_end(job, kill):
+def _win_kill_job(p):
+    """Windows: put the started (suspended) process in a new job object that ends everything in it when it is closed
+    (so nothing outlives the run, even if the service is ended), then let it run. The job, or None (then it runs
+    outside one). Always resumes the process, or stops it if it can't, so a run is never left frozen."""
+    import ctypes
+    from ctypes import wintypes
+
+    class BASIC(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class EXT(ctypes.Structure):
+        _fields_ = [("Basic", BASIC)] + [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rb", "wb", "ob")] + [
+            (n, ctypes.c_size_t) for n in ("ProcessMemoryLimit", "JobMemoryLimit", "PeakProcessMemoryUsed",
+                                           "PeakJobMemoryUsed")]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = wintypes.HANDLE
+    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k.SetInformationJobObject.restype = wintypes.BOOL
+    k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k.AssignProcessToJobObject.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = None
+    try:
+        job = k.CreateJobObjectW(None, None)
+        info = EXT()
+        info.Basic.LimitFlags = 0x00002000              # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if job and not (k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+                        and k.AssignProcessToJobObject(job, wintypes.HANDLE(int(p._handle)))):
+            k.CloseHandle(job)
+            job = None
+    finally:
+        try:
+            nt = ctypes.WinDLL("ntdll")
+            nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+            if nt.NtResumeProcess(wintypes.HANDLE(int(p._handle))) != 0:
+                raise OSError("NtResumeProcess failed")
+        except BaseException:
+            p.kill()
+            raise RuntimeError("could not start it")
+    return job
+
+
+def _win_job_end(job):
+    """End everything still in the job, and close it."""
     import ctypes
     from ctypes import wintypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     k.CloseHandle.argtypes = [wintypes.HANDLE]
-    if kill:
-        k.TerminateJobObject(job, 1)
+    k.TerminateJobObject(job, 1)
     k.CloseHandle(job)
 
 
 class IntegrationRun:
     """One run of one integration: its own lock (never two runs of the same one), the program started with the report
-    on its standard input, then polled until it ends or its time is up. Raises BoardError when a run of it is already
-    going on (in the service, `integrate run` or `integrate test`)."""
+    on its standard input, then polled until it ends or its time is up; either way it ends with everything it
+    started. Raises BoardError when a run of it is already going on (in the service, `integrate run` or `integrate
+    test`), and IntegrationChanged when a file the person approved is not the same now."""
     def __init__(self, e, report):
-        self.e, self.t0, self.proc, self.job, self.err, self.result, self.timed_out = e, time.time(), None, None, None, \
-            None, False
-        self.lock = BoardLock(path(os.path.join("integrations", "%s.lock" % e["name"])), wait=0)
-        os.makedirs(path("integrations"), exist_ok=True)
+        self.e, self.t0, self.proc, self.job, self.result, self.timed_out = e, time.time(), None, None, None, False
+        self.err, self.reader = [b"", b""], None
+        self.lock = BoardLock(integration_lock(e["name"]), wait=0)
+        os.makedirs(os.path.dirname(self.lock.path), exist_ok=True)
         self.lock.__enter__()
         try:
             self._start(report)
@@ -8271,29 +8450,39 @@ class IntegrationRun:
         e = self.e
         if e.get("out"):
             try:
-                if _in_home(e["out"]):
-                    raise OSError("the file is inside Studio Lock's own folder")
-                write_out(e["out"], report_as(s, e.get("format", "json")))
+                write_out(e["out"], report_as(s, e.get("format", "json")), folder_was=e.get("out_folder"))
                 self.result = 0, ""
             except OSError as x:
                 self.result = "error", "can't write %s: %s" % (e["out"], x)
             return
-        self.err = open(path(os.path.join("integrations", "%s.err" % e["name"])), "w+b")
-        kw = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.err, cwd=e["cwd"], env=integration_env())
+        why = integration_changed(e)                    # checked right before it starts
+        if why:
+            raise IntegrationChanged(why)
+        kw = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=e["cwd"],
+                  env=integration_env())
         try:
-            if IS_WIN:      # below normal priority, no window, its own group; in a job object, so all of it can end
+            if IS_WIN:      # below normal priority, no window, its own group; in a job object that ends with it
                 flags = 0x00004000 | 0x08000000 | 0x00000200
                 self.proc = subprocess.Popen(e["command"], creationflags=flags | 0x00000004, **kw)
                 try:
-                    self.job = _win_job_start(self.proc, None)
+                    self.job = _win_kill_job(self.proc)
                 except RuntimeError:
                     self.proc = subprocess.Popen(e["command"], creationflags=flags, **kw)
-            else:           # its own session (so the whole group can end), lower priority, the person's umask
+            elif sys.version_info >= (3, 9):    # its own session (the whole group can end), the person's umask
+                self.proc = subprocess.Popen(e["command"], start_new_session=True, umask=_UMASK.get("job", 0o022),
+                                             **kw)
+                try:
+                    os.setpriority(os.PRIO_PGRP, self.proc.pid, 10)     # lower priority, for the whole group
+                except (OSError, AttributeError):
+                    pass
+            else:
                 self.proc = subprocess.Popen(e["command"], start_new_session=True, preexec_fn=_integration_preexec,
                                              **kw)
         except (OSError, ValueError, subprocess.SubprocessError) as x:
             self.result = "error", "can't start it: %s" % x
             return
+        self.reader = threading.Thread(target=self._drain, daemon=True)
+        self.reader.start()
         threading.Thread(target=self._feed, args=(json.dumps(s).encode("utf-8"),), daemon=True).start()
 
     def _feed(self, data):
@@ -8303,23 +8492,43 @@ class IntegrationRun:
         except (OSError, ValueError):
             pass
 
+    def _drain(self):
+        """Read its error output to the end, keeping only the first and last 4 KB (a flood costs nothing)."""
+        head, tail = b"", b""
+        try:
+            while True:
+                chunk = self.proc.stderr.read1(65536) if hasattr(self.proc.stderr, "read1") else \
+                    self.proc.stderr.read(65536)
+                if not chunk:
+                    break
+                if len(head) < INTEGRATION_ERR_KEEP:
+                    head += chunk[:INTEGRATION_ERR_KEEP - len(head)]
+                tail = (tail + chunk)[-INTEGRATION_ERR_KEEP:]
+                self.err = [head, tail]
+        except (OSError, ValueError):
+            pass
+
+    def _end_group(self):
+        """Everything it started ends with it: its process group (POSIX) or its job object (Windows)."""
+        try:
+            if IS_WIN:
+                if self.job:
+                    _win_job_end(self.job)
+                    self.job = None
+                elif self.proc.returncode is None:
+                    subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                                   capture_output=True, timeout=15)
+            else:
+                os.killpg(self.proc.pid, 9)             # the group keeps its id while any member lives
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
     def kill(self):
         """End the program and everything it started, at once."""
         if self.proc is None or self.proc.returncode is not None:
             return                                      # never started, or already ended and collected
         self.timed_out = True
-        try:
-            if IS_WIN:
-                if self.job:
-                    _win_job_end(self.job, True)
-                    self.job = None
-                else:
-                    subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
-                                   capture_output=True, timeout=15)
-            else:
-                os.killpg(self.proc.pid, 9)             # the leader isn't reaped yet, so the group id is still its own
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        self._end_group()
         try:
             self.proc.kill()
             self.proc.wait(5)
@@ -8334,12 +8543,11 @@ class IntegrationRun:
                 if time.time() - self.t0 < self.e.get("timeout", INTEGRATION_TIMEOUT):
                     return None
                 self.kill()
-                self.result = "timeout", ""
-            else:
-                self.result = self.proc.returncode, ""
-            if self.timed_out:
-                self.result = "timeout", ""
+            self._end_group()                           # anything it left running ends with it
+            self.result = ("timeout" if self.timed_out else self.proc.returncode), ""
         code, note = self.result
+        if self.reader:
+            self.reader.join(2)
         head, tail = self._lines()
         if note:
             head, tail = [redact(note)[:300]] + head, (tail + [redact(note)[:300]])[-INTEGRATION_TAIL:]
@@ -8347,35 +8555,20 @@ class IntegrationRun:
         return {"exit": code, "tail": tail, "head": head, "seconds": time.time() - self.t0, "t0": self.t0}
 
     def _lines(self):
-        if not self.err:
-            return [], []
-        try:
-            self.err.flush()
-            self.err.seek(0, 2)
-            size = self.err.tell()
-            self.err.seek(0)
-            first = self.err.read(4096)
-            self.err.seek(max(0, size - 4096))
-            last = self.err.read(4096)
-        except (OSError, ValueError):
-            return [], []
-
         def clean(b):
-            return [redact(x.strip())[:200] for x in b.decode("utf-8", "replace").splitlines() if x.strip()]
-        return clean(first)[:10], clean(last)[-INTEGRATION_TAIL:]
+            return [_flat(redact(x.strip()))[:200] for x in b.decode("utf-8", "replace").splitlines() if x.strip()]
+        head, tail = self.err
+        return clean(head)[:10], clean(tail)[-INTEGRATION_TAIL:]
 
     def _close(self):
-        if self.err:
-            name = self.err.name
+        for stream in (self.proc.stdin, self.proc.stderr) if self.proc else ():
             try:
-                self.err.close()
-            except OSError:
+                stream.close()
+            except (OSError, ValueError):
                 pass
-            _remove_quiet(name)
-            self.err = None
         if self.job:
             try:
-                _win_job_end(self.job, False)
+                _win_job_end(self.job)
             except OSError:
                 pass
             self.job = None
@@ -8386,18 +8579,18 @@ class IntegrationRun:
 
 
 _INTEG = {"runs": {}, "stamp": None, "list": [], "loaded": 0.0, "pic": None, "pic_t": 0.0, "pic_n": 0, "seen": {},
-          "warned": {}}
+          "warned": {}, "started": {}}
 
 
 def _integrations_cached():
-    """The service's copy of the list, read again when the file or person.key changes (or every 30 seconds)."""
+    """The service's copy of the list, read again when a file it depends on changes (or every 30 seconds)."""
     def stamp(p):
         try:
             st = os.stat(p)
             return st.st_mtime_ns, st.st_size
         except OSError:
             return None
-    s = (stamp(integrations_path()), stamp(person_path("person.key")))
+    s = tuple(stamp(person_path(n)) for n in ("integrations.json", "person.key", "integrations-revoked.json"))
     if s != _INTEG["stamp"] or time.time() - _INTEG["loaded"] > 30:
         _INTEG.update(stamp=s, list=load_integrations(), loaded=time.time())
     return _INTEG["list"]
@@ -8416,10 +8609,14 @@ def picture_fingerprint():
                             sorted(str(x.get("hold")) for x in paused_items())]))
 
 
-def integration_due(e, st, tnow, changed):
+def integration_due(e, st, tnow, changed, started=0.0):
+    """Is it time? `st` is the state file's (which anything can write), `started` when this service last started it
+    (which only it knows): the later of the two counts, so a state file set back or ahead never makes it run more
+    often."""
     last = _num(st.get("t")) or 0.0
     if last > tnow + 60:
-        last = 0.0                                      # a clock set back: as if it never ran
+        last = 0.0                                      # a time ahead (a clock set back, or a hand edit): ignored
+    last = max(last, started or 0.0)
     fails = int(_num(st.get("fails")) or 0)
     if fails:
         wait = min(INTEGRATION_BACKOFF_MAX, max(e["every"], INTEGRATION_MIN_EVERY) * 2 ** min(fails, 10))
@@ -8432,21 +8629,30 @@ def integration_due(e, st, tnow, changed):
     return bool(e["every"]) and tnow - last >= e["every"]
 
 
+def _warn(name, why):
+    if time.time() - _INTEG["warned"].get((name, why), 0) > 3600:
+        _INTEG["warned"][(name, why)] = time.time()
+        log_event("integration_skipped", name=redact(str(name))[:64], why=why)
+
+
 def integrations_tick(cfg=None):
     """One round in the service: collect runs that ended, stop any past their time, start those due (by the timer,
-    or a change in the picture at most once per 10 seconds; after failures, less often). Never waits on a run."""
+    or a change in the picture at most once per 10 seconds; after failures, less often). Never waits on a run, and one
+    integration's trouble never stops the others."""
     I = _INTEG
     for name, r in list(I["runs"].items()):
-        got = r.poll()
+        try:
+            got = r.poll()
+        except Exception as x:
+            got = {"exit": "error", "tail": [_flat(redact(str(x)))[:200]], "head": [], "seconds": 0, "t0": r.t0}
+            r._close()
         if got is not None:
             del I["runs"][name]
             integration_record(name, got)
     tnow, ready = time.time(), []
     for name, e, problem in _integrations_cached():
         if problem:
-            if tnow - I["warned"].get(name, 0) > 3600:
-                I["warned"][name] = tnow
-                log_event("integration_skipped", name=redact(str(name))[:64], why=problem)
+            _warn(name, problem)
         elif e.get("enabled", True):
             ready.append(e)
     if not ready:
@@ -8463,15 +8669,22 @@ def integrations_tick(cfg=None):
         if n in I["runs"]:
             continue
         changed = I["pic_n"] != I["seen"].get(n, -1)    # a service just started counts as a change
-        if not integration_due(e, st.get(n) if isinstance(st.get(n), dict) else {}, tnow, changed):
+        if not integration_due(e, st.get(n) if isinstance(st.get(n), dict) else {}, tnow, changed,
+                               I["started"].get(n)):
             continue
-        if report is None:
-            report = shared_report(cfg or load_config(config_path()))
         try:
+            if report is None:
+                report = shared_report(cfg or load_config(config_path()))
             r = IntegrationRun(e, report)
         except BoardError:
             continue                                    # a run of it is going on elsewhere (`integrate test`)
-        I["seen"][n] = I["pic_n"]
+        except IntegrationChanged as x:
+            _warn(n, str(x))
+            continue
+        except Exception as x:                          # this one's trouble, never the others'
+            _warn(n, "%s: %s" % (type(x).__name__, x))
+            continue
+        I["seen"][n], I["started"][n] = I["pic_n"], time.time()
         got = r.poll() if r.result is not None else None
         if got is not None:
             integration_record(n, got)
@@ -8482,32 +8695,46 @@ def integrations_tick(cfg=None):
 def integrations_stop():
     """The service is stopping or restarting: runs still going end now (with everything they started)."""
     for name, r in list(_INTEG["runs"].items()):
-        r.kill()
-        got = r.poll()
-        if got is not None:
-            integration_record(name, got)
+        try:
+            r.kill()
+            got = r.poll()
+            if got is not None:
+                integration_record(name, got)
+        except Exception:
+            pass
     _INTEG["runs"].clear()
 
 
 SERVICE_TASKS.append(("integrations", integrations_tick))
 
 
-def _integration_what(e):
-    if e.get("out"):
-        return "writes the report as %s to %s" % (e.get("format", "json"), e["out"])
-    return "runs %s (in %s)" % (subprocess.list2cmdline(e["command"]) if IS_WIN else " ".join(
-        shlex_quote(x) for x in e["command"]), e["cwd"])
-
-
-def shlex_quote(x):
+def _shown(x, hide=False):
+    """One word of a command line as the person sees it: quoted like their shell would, and any character that isn't
+    printable shown as an escape (repr), never as itself. hide: secrets that look like secrets become ***."""
     import shlex
-    return shlex.quote(x)
+    x = redact(x) if hide else x
+    if not x.isprintable():
+        return repr(x)
+    return subprocess.list2cmdline([x]) if IS_WIN else shlex.quote(x)
+
+
+def _integration_what(e, hide=False):
+    if e.get("out"):
+        return "writes the report as %s to %s" % (e.get("format", "json"), _shown(e["out"], hide))
+    return "runs %s (in %s)" % (" ".join(_shown(x, hide) for x in e["command"]), _shown(e["cwd"], hide))
 
 
 def _integration_when(e):
     parts = (["every %d seconds" % e["every"]] if e.get("every") else []) + (
         ["when the picture changes (at most every %d seconds)" % INTEGRATION_DEBOUNCE] if e.get("on_change") else [])
     return " and ".join(parts) + "; time limit %d seconds" % e.get("timeout", INTEGRATION_TIMEOUT)
+
+
+def _find(name):
+    found = next((x for x in load_integrations() if x[0] == name), None)
+    if not found:
+        print("studio_lock: there is no integration named %s (see `studio_lock integrate list`)" % _shown(name))
+    return found
 
 
 def integrate_command(a, command, cfg):
@@ -8521,23 +8748,24 @@ def integrate_command(a, command, cfg):
         return integrate_add(a, command)
     if act == "remove":
         def drop(items):
-            return items.pop(a.name, None)
+            x = items.pop(a.name, None)
+            return x, [x.get("sig")] if isinstance(x, dict) else []
         if _integrations_edit(drop) is None:
-            print("studio_lock: there is no integration named %s (see `studio_lock integrate list`)" % a.name)
+            print("studio_lock: there is no integration named %s (see `studio_lock integrate list`)" % _shown(a.name))
             return 0
         audit("integration", "removed the integration %s" % a.name)
         log_event("integration", name=a.name, action="removed")
         print("studio_lock: removed the integration %s; it doesn't run again (a run going on now ends within its time "
-              "limit)." % a.name)
+              "limit)." % _shown(a.name))
         return 0
     if act in ("enable", "disable"):
         return integrate_switch(a.name, act == "enable")
     if act == "test":
-        found = next((x for x in load_integrations() if x[0] == a.name), None)
+        found = _find(a.name)
         if not found:
-            print("studio_lock: there is no integration named %s (see `studio_lock integrate list`)" % a.name)
             return 1
         name, e, problem = found
+        problem = problem or integration_changed(e)
         if problem or not e.get("enabled", True):
             print("studio_lock: %s doesn't run: %s." % (name, problem or "it is disabled (the person can run "
                                                          "`studio_lock integrate enable %s`)" % name))
@@ -8581,6 +8809,8 @@ def integrate_once(es, cfg):
             runs[e["name"]] = IntegrationRun(e, report)
         except BoardError:
             out[e["name"]] = None
+        except IntegrationChanged as x:
+            out[e["name"]] = {"exit": "changed", "tail": [str(x)], "head": [str(x)], "seconds": 0.0}
     while runs:
         for name, r in list(runs.items()):
             got = r.poll()
@@ -8596,15 +8826,19 @@ def integrate_once(es, cfg):
 def integrate_list(as_json=False):
     st, rows = integration_state(), []
     for name, e, problem in load_integrations():
+        problem = problem or integration_changed(e)
         s = st.get(name) if isinstance(st.get(name), dict) else {}
-        rows.append({"name": name, "state": "skipped" if problem else "on" if e.get("enabled", True) else "disabled",
-                     "problem": problem, "what": _integration_what(e) if not problem else None,
+        shown = e if e.get("command") or e.get("out") else None
+        rows.append({"name": _flat(name), "state": "skipped" if problem else "on" if e.get("enabled", True) else
+                     "disabled", "problem": problem,
+                     "what": _integration_what(e, hide=True) if shown and not problem else None,
                      "when": _integration_when(e) if not problem else None,
-                     "command": e.get("command") if not problem else None, "out": e.get("out") if not problem else None,
-                     "cwd": e.get("cwd") if not problem else None, "every": e.get("every"),
-                     "on_change": bool(e.get("on_change")), "timeout": e.get("timeout"),
+                     "command": [_flat(redact(x)) for x in e.get("command") or []] if not problem else None,
+                     "out": e.get("out") if not problem else None, "cwd": e.get("cwd") if not problem else None,
+                     "every": e.get("every"), "on_change": bool(e.get("on_change")), "timeout": e.get("timeout"),
                      "last": s.get("last"), "exit": s.get("exit"), "runs": s.get("runs", 0),
-                     "fails_in_a_row": s.get("fails", 0), "last_lines": s.get("tail") or []})
+                     "fails_in_a_row": s.get("fails", 0),
+                     "last_lines": [_flat(x) for x in s.get("tail") or [] if isinstance(x, str)]})
     if as_json:
         print(json.dumps({"integrations": rows, "service": {"running": bool(service_alive())}}, indent=1))
         return 0
@@ -8629,11 +8863,16 @@ def integrate_list(as_json=False):
     return 0
 
 
+def _approved(e):
+    """The entry as the person approves (or re-approves) it now: a fresh mark, so its signature is new and an older
+    copy, once taken back, stays taken back."""
+    return dict(e, approved=iso(), nonce=secrets.token_hex(8))
+
+
 def integrate_switch(name, on):
     """disable: anyone (it only sends less). enable: the person, at their own terminal."""
-    found = next((x for x in load_integrations() if x[0] == name), None)
+    found = _find(name)
     if not found:
-        print("studio_lock: there is no integration named %s (see `studio_lock integrate list`)" % name)
         return 1
     _, e, problem = found
     if problem:
@@ -8643,6 +8882,10 @@ def integrate_switch(name, on):
         print("studio_lock: %s is already %s." % (name, "on" if on else "disabled"))
         return 0
     if on:
+        changed = integration_changed(e)
+        if changed:
+            print("studio_lock: not changed: %s." % changed)
+            return 1
         ok, why = person_confirms("the integration %s is turned on again: it %s, %s, with Studio Lock's report on its "
                                   "input" % (name, _integration_what(e), _integration_when(e)),
                                   does="turns on integrations (they hand Studio Lock's report to a program)")
@@ -8650,10 +8893,12 @@ def integrate_switch(name, on):
             print("studio_lock: not changed: %s. Only the person at this computer turns an integration on." % why)
             return 1
     key = person_key(create=True)
-    new = dict(e, enabled=on)
+    new = _approved(dict(e, enabled=on))
 
     def put(items):
+        old = items.get(name)
         items[name] = {"entry": new, "sig": integration_sign(key, new)}
+        return None, [old.get("sig")] if isinstance(old, dict) else []
     _integrations_edit(put)
     audit("integration", "%s the integration %s" % ("enabled" if on else "disabled", name),
           by="the person" if on else None)
@@ -8673,7 +8918,8 @@ def integrate_add(a, command):
         return 2
     if bool(command) == bool(a.out):
         print("studio_lock: give either a command after -- (it gets the report on its input) or --out FILE (the "
-              "report is written there), for example:\n  studio_lock integrate add my-dashboard -- python3 push.py")
+              "report is written there), for example:\n  studio_lock integrate add my-dashboard -- python3 -I "
+              "push.py https://dashboard.example.com/api/studio-lock")
         return 2
     every = INTEGRATION_EVERY if a.every is None else a.every
     if every and every < INTEGRATION_MIN_EVERY or not every and not a.on_change:
@@ -8694,9 +8940,20 @@ def integrate_add(a, command):
         found = os.path.join(cwd, prog) if os.path.dirname(prog) and not os.path.isabs(prog) else (
             prog if os.path.dirname(prog) else shutil.which(prog))
         if not found or not os.path.isfile(found):
-            print("studio_lock: can't find the program %s (give its full path)" % prog)
+            print("studio_lock: can't find the program %s (give its full path)" % _shown(prog))
             return 2
         e["command"] = [os.path.abspath(found)] + list(command[1:])    # the service's PATH may differ from yours
+        missing = [x for x in command[1:] if _scriptish(x) and not _arg_file(x, cwd)]
+        if missing:
+            print("studio_lock: not added: %s doesn't exist yet. Write the script first, then add it: the person "
+                  "approves it as it is." % _shown(missing[0]))
+            return 2
+        try:
+            e["files"] = integration_files(e["command"], cwd)
+        except OSError as x:
+            print("studio_lock: can't read %s to fingerprint it (%s); give the program's own full path" % (
+                _shown(getattr(x, "filename", None) or e["command"][0]), x.strerror or x))
+            return 2
     else:
         out = os.path.abspath(os.path.expanduser(a.out))
         if not os.path.isdir(os.path.dirname(out)):
@@ -8705,7 +8962,7 @@ def integrate_add(a, command):
         if _in_home(out) or os.path.lexists(out) and not os.path.isfile(out):
             print("studio_lock: --out has to be an ordinary file outside Studio Lock's own folder")
             return 2
-        e["out"] = out
+        e["out"], e["out_folder"] = out, _real_dir(out)
     problem = integration_problem(a.name, e)
     if problem:
         print("studio_lock: not added: %s" % problem)
@@ -8714,22 +8971,40 @@ def integrate_add(a, command):
     if a.name not in have and len(have) >= INTEGRATIONS_MAX:
         print("studio_lock: not added: there are %d integrations already; remove one first" % INTEGRATIONS_MAX)
         return 1
+    hint = ""
+    if command and os.path.basename(e["command"][0]).lower().startswith(("python", "py.")) and \
+            "-I" not in e["command"][1:3]:
+        hint = " (Tip: run Python with -I, so nothing planted beside the script is loaded: `python3 -I script.py`.)"
     what = "%s the integration %s: it %s, %s, with Studio Lock's report (owners, job names, devices and numbers; " \
            "secrets that look like secrets hidden) on its input. What it does with the report, such as sending it to " \
-           "a dashboard, is up to that program" % ("replace" if a.name in have else "add", a.name,
-                                                    _integration_what(e), _integration_when(e))
+           "a dashboard, is up to that program.%s This approves %s as they are now; if %s changes, it stops until " \
+           "you confirm again" % ("replace" if a.name in have else "add", a.name, _integration_what(e),
+                                  _integration_when(e), hint,
+                                  "the program and the files on its command line" if command else "this file",
+                                  "one of them" if command else "its folder")
     ok, why = person_confirms(what, does="adds integrations (they hand Studio Lock's report to a program)")
     if not ok:
         print("studio_lock: not added: %s. Only the person at this computer adds an integration: ask them to run this "
               "same line in their own terminal." % why)
         return 1
+    if command:
+        try:
+            if integration_files(e["command"], cwd) != e["files"]:
+                print("studio_lock: not added: a file changed while you were confirming. Run the line again.")
+                return 1
+        except OSError:
+            print("studio_lock: not added: a file changed while you were confirming. Run the line again.")
+            return 1
     key = person_key(create=True)
+    e = _approved(e)
 
     def put(items):
+        old = items.get(a.name)
         items[a.name] = {"entry": e, "sig": integration_sign(key, e)}
+        return None, [old.get("sig")] if isinstance(old, dict) else []
     _integrations_edit(put)
     audit("integration", "%s the integration %s: %s" % ("replaced" if a.name in have else "added", a.name,
-                                                         _integration_what(e)), by="the person")
+                                                         _integration_what(e, hide=True)), by="the person")
     log_event("integration", name=a.name, action="added")
     print("studio_lock: added %s: it %s, %s. %s Try it now: `studio_lock integrate test %s`." % (
         a.name, _integration_what(e), _integration_when(e),
@@ -8737,7 +9012,6 @@ def integrate_add(a, command):
         "runs only once the person runs `studio_lock service install` (or from a scheduled task with `studio_lock "
         "integrate run`).", a.name))
     return 0
-
 
 
 # ================================================================ Studio Lock 4, milestone 4b: the open tool catalog
@@ -10786,8 +11060,9 @@ object per Studio Lock line.
 Integrating with a dashboard ("put Studio Lock on my dashboard"): read INTEGRATE.md first (beside this file, or
 https://github.com/karimabaz/studio-lock/blob/main/INTEGRATE.md). Pick pull or push. Pull, for a dashboard on this
 computer: it reads `report` (JSON, or --format prometheus or text, or --out FILE). Push, for one elsewhere: write a
-small script in the person's dashboard project that reads the report on its input and sends it; then ask the person to
-run `python studio_lock.py integrate add NAME -- COMMAND` in their own terminal (only they can add one). Never read
+small script in the person's dashboard project that reads the report on its input and sends it to the address given
+as its argument; then ask the person to run `python studio_lock.py integrate add NAME -- python3 -I SCRIPT URL` in
+their own terminal (only they can add one; they approve the script as it is, so ask again after any edit). Never read
 Studio Lock's own files, never open the dashboard's port to the network, never store or print its key."""
 
 
@@ -11005,6 +11280,8 @@ def main(argv=None):
                             "test NAME                run it once now: its exit code and first lines of error output\n"
                             "run                      run them all once now, when the service isn't running (for a\n"
                             "                         scheduled task)\n"
+                            "The person approves the program and the files on the line as they are: after an edit, it\n"
+                            "stops until they confirm the line again.\n"
                             "Agents: read INTEGRATE.md, write the script in the person's dashboard project, then ask the\n"
                             "person to run the `integrate add` line in their own terminal."))
     ig.add_argument("action", choices=["list", "add", "remove", "enable", "disable", "test", "run"])
@@ -11189,6 +11466,10 @@ def main(argv=None):
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
             return 0
         if a.cmd == "report":
+            if not os.path.exists(board_path()):
+                print("studio_lock: note: no board here yet (%s), so this report shows no jobs. If the agents run as "
+                      "another user or with another STUDIO_LOCK_HOME, read it as they do, or use push "
+                      "(INTEGRATE.md)." % board_path(), file=sys.stderr)
             text = report_as(shared_report(cfg), a.format)
             if a.out:
                 try:

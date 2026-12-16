@@ -12,11 +12,16 @@ computer and makes no network call. A dashboard either **reads** Studio Lock (pu
 
 | Your dashboard | Use | How |
 |---|---|---|
-| Runs on this same computer and can run a command or read a file (Grafana with Prometheus, Home Assistant on this computer, a menu bar, Conky, a custom app) | **Pull** | `studio_lock report` (JSON, Prometheus or text), or a file kept fresh with `--out` |
-| Runs on this same computer and can only fetch a URL (Glance, Homepage) | **Pull** | the local dashboard's `/api/status` or `/metrics`, with its key (see the limits below) |
-| Runs anywhere else: a cloud or hosted admin page, another computer, a phone, Uptime Kuma on a server | **Push** | a small script in the person's dashboard project, registered with `integrate add` |
+| Runs on this same computer, as the same user as the agents, and can run a command or read a file (Grafana with Prometheus, a menu bar, Conky, a custom app) | **Pull** | `studio_lock report` (JSON, Prometheus or text), or a file kept fresh with `--out` |
+| Can only fetch a URL (Glance, Homepage) | **Pull, through something else** | point the widget at what the recipes below already feed (your Prometheus, Home Assistant or Uptime Kuma); no key to store |
+| Runs anywhere else, or as another user: a cloud or hosted admin page, another computer, a phone, Home Assistant, Uptime Kuma on a server | **Push** | a small script in the person's dashboard project, registered with `integrate add` |
 
 Not sure? Use push. It works for every dashboard, including one on this computer.
+
+**Same user.** Studio Lock keeps its picture in the home folder of the user the agents run as. A pull that runs as
+someone else (Home Assistant Core and most collectors run as their own user) reads an empty folder and silently shows
+an empty computer; `report` says "no board here yet" on standard error when that happens. Then use `--out` (the file
+is written as the agents' user) or push.
 
 ## Pull: the dashboard reads Studio Lock
 
@@ -42,18 +47,24 @@ scheduled task can run `report --out` instead.)
 
 **The local dashboard's URLs.** While `python studio_lock.py dashboard` runs, it answers on this computer only:
 
-- `GET http://127.0.0.1:8765/api/status`: the JSON report.
+- `GET http://127.0.0.1:8765/api/report`: the JSON report (the same redacted report as `studio_lock report`).
 - `GET http://127.0.0.1:8765/metrics`: the Prometheus text.
 
 Both need the page's key, sent as `x-studio-token: KEY` or `Authorization: Bearer KEY` (the key is in the address the
-dashboard prints). Limits, by design: the key is new each time the dashboard starts, the page refuses any `Host` but
-`127.0.0.1:PORT` and `localhost:PORT`, and it listens on 127.0.0.1 only, so a tool inside a container (Docker's bridge
-network) can't reach it. For anything lasting, use the file or push.
+dashboard prints). Limits, by design: **the key is new each time the dashboard starts**, so anything that stores it
+stops working at the next start; the page refuses any `Host` but `127.0.0.1:PORT` and `localhost:PORT` and any request
+another website's page makes; and it listens on 127.0.0.1 only, so a tool inside a container (Docker's bridge network)
+can't reach it. Use these for a quick look from a script you run yourself; for anything lasting, use the file or push.
+(`/api/status` is the dashboard page's own data, unredacted: other programs should never read it.)
 
 ## Push: Studio Lock hands the report to a program the person chose
 
 1. **Write a small script in the person's dashboard project** (not in Studio Lock's folder). It reads the report as
    JSON on standard input and does what the dashboard needs: usually one HTTPS POST. Rules for the script:
+   - one file, standard library only, nothing imported from its own folder; run it with Python's `-I` (isolated
+     mode: nothing beside the script, no `PYTHON*` variables and no user packages are loaded), on Windows too;
+   - take where it sends as an argument on the `integrate add` line (the address), so the person sees it and
+     approves it; never a config file;
    - exit 0 when it worked and anything else when it didn't (Studio Lock then waits longer between tries: 2, 4, 8 times
      the interval, up to an hour);
    - write problems to standard error (the last lines show in `integrate list`; never print a secret there);
@@ -64,8 +75,18 @@ network) can't reach it. For anything lasting, use the file or push.
    person to type a word it shows, at this computer's own terminal. Give them the exact line, with full paths:
 
    ```
-   python /path/to/studio_lock.py integrate add my-dashboard -- python3 /path/to/dashboard/push_studio_lock.py
+   python /path/to/studio_lock.py integrate add my-dashboard -- python3 -I /path/to/dashboard/push_studio_lock.py https://dashboard.example.com/api/studio-lock
    ```
+
+   **What the person approves is the program and the files on that line, as they are now.** Studio Lock keeps each
+   one's fingerprint (sha256) in the signed entry and checks them right before every run. If the script (or Python
+   itself, after an upgrade) changes, the integration stops with "changed since the person approved it; ask your agent
+   to re-add it" in `integrate list`. So: write the script first, then ask; after any edit to it, ask the person to run
+   the same `integrate add` line again. A script named on the line that doesn't exist yet is refused. What the
+   fingerprints don't cover: other files the program reads (its token file, a module it imports, a config file), and
+   the programs it starts. Keep the script to one file run with `-I`, and keep its token file where only the person
+   can write it. Don't name a file the script writes on the line (it would count as changed after the first run); use
+   `--out` or put that path in the script.
 
    Options: `--every SECONDS` (default 60, at least 15), `--on-change` (also when who runs or waits, a device, the
    mode or a lockdown changes; at most once every 10 seconds; `--every 0 --on-change` for changes only), `--timeout
@@ -94,14 +115,16 @@ overlap. A run never touches a booking: jobs start and finish the same with or w
 
 Each integration is stored in `integrations.json` in Studio Lock's folder, signed with the person's key
 (`person.key`, made when the person first confirms something). An entry whose signature doesn't match (an agent wrote
-or changed the file directly) is skipped with a warning and never runs. **The honest limit:** the key is an ordinary
-file of the person's, so a program running as the same user that sets out to read it can still forge an entry, as
-with the person's signed priorities. The signature stops mistakes and naive instructions, not a determined program
-running as you.
+or changed the file directly) is skipped with a warning and never runs. When one is removed, disabled or replaced, its
+old signature is written to `integrations-revoked.json`, so an old copy put back into the file never runs again.
+**The honest limits:** the key and the revoked list are ordinary files of the person's, so a program running as the
+same user that sets out to read the key (or delete the revoked list) can still forge or restore an entry, as with the
+person's signed priorities. The signatures and fingerprints stop mistakes and naive instructions, not a determined
+program running as you.
 
 ## The data
 
-### JSON (`report`, standard input of a push integration, `/api/status`)
+### JSON (`report`, standard input of a push integration, `/api/report`)
 
 The full field list is in [DASHBOARD.md](DASHBOARD.md). The parts most dashboards need:
 
@@ -118,7 +141,7 @@ The full field list is in [DASHBOARD.md](DASHBOARD.md). The parts most dashboard
 | `resources[]` | Devices and tools: `name`, `held_by` (`null` when free), `down` (why, or `null`). |
 | `guard`, `lockdown`, `service.running` | The memory guard, a broken-glass lockdown, the background service. |
 
-Everything shared outside the person's own dashboard page (`report`, `/metrics`, integrations) is the same redacted
+Everything shared outside the person's own dashboard page (`report`, `/api/report`, `/metrics`, integrations) is the same redacted
 report: anything in owners, job names, notes and reasons that looks like a secret (a token, a password, a long key) is
 replaced by `***`. It never includes the history, `person.key`, a job's output or the dashboard's key. Treat every text
 field as untrusted: escape it before putting it in a page.
@@ -176,7 +199,8 @@ the same file with its `file` input and `data_format = "prometheus"`.
 
 ### Home Assistant on this computer
 
-A command line sensor (Home Assistant has to be able to run Python on this computer, so not Home Assistant OS):
+A command line sensor. Only when Home Assistant runs as the same user as the agents (Home Assistant Core usually runs
+as its own user: then use push, below), and not Home Assistant OS:
 
 ```yaml
 command_line:
@@ -194,42 +218,44 @@ A script in the person's Home Assistant folder that sets a sensor through Home A
 (`POST /api/states/sensor.studio_lock`, with a long-lived access token read from a file of its own). Use the worked
 example below with that URL and send `{"state": <jobs waiting>, "attributes": {...}}` built from the report.
 
-### Glance or Homepage (this computer only)
+### Glance or Homepage
 
-Their `custom-api` (Glance) and `customapi` (Homepage) widgets can read `http://127.0.0.1:8765/api/status` with the
-header `x-studio-token: KEY` while `studio_lock dashboard` runs. The widget must run on this computer itself (not in a
-container's own network) and the key changes each time the dashboard starts. If that doesn't suit, push to a dashboard
-that accepts data instead.
+These only fetch URLs. Don't point them at Studio Lock's own page: it needs a key that is new at every start and would
+sit in the widget's config. Feed something they already read instead, with a recipe above or below (Prometheus with
+`--out`, Home Assistant or Uptime Kuma with push), and point the widget at that.
 
 ### Uptime Kuma (push)
 
-Create a Push monitor; Kuma gives a push URL with a token in it. A script that reports "down" while the glass is
-broken or a job has waited over 30 minutes:
+Create a Push monitor; Kuma gives a push URL ending in `/api/push/TOKEN`. Put the token in `kuma_push.token` beside
+this script; the Kuma address goes on the `integrate add` line. It reports "down" while the glass is broken or a job
+has waited over 30 minutes:
 
 ```python
 #!/usr/bin/env python3
-"""Studio Lock to an Uptime Kuma push monitor. The push URL lives in kuma_push_url.txt beside this script."""
+"""Studio Lock to an Uptime Kuma push monitor: kuma_push.py https://kuma.example.com (token in kuma_push.token)."""
 import json
 import os
 import sys
 import urllib.parse
 import urllib.request
 
-here = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(here, "kuma_push_url.txt"), encoding="utf-8") as f:
-    push = f.read().strip()
+base = sys.argv[1].rstrip("/")
+if not base.startswith("https://"):
+    sys.exit("kuma: the address must start with https://")
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kuma_push.token"), encoding="utf-8") as f:
+    token = f.read().strip()
 s = json.load(sys.stdin)
 longest = max([w.get("minutes") or 0 for w in s.get("waiting", [])] or [0])
 bad = s.get("lockdown") or longest > 30
 msg = "lockdown" if s.get("lockdown") else "%d running, %d waiting" % (len(s["running"]), len(s["waiting"]))
-url = "%s?%s" % (push.split("?")[0], urllib.parse.urlencode({"status": "down" if bad else "up", "msg": msg}))
-if not url.startswith("https://"):
-    sys.exit("kuma: the push URL must start with https://")
+url = "%s/api/push/%s?%s" % (base, urllib.parse.quote(token), urllib.parse.urlencode(
+    {"status": "down" if bad else "up", "msg": msg}))
 with urllib.request.urlopen(url, timeout=15) as r:
     sys.exit(0 if r.status == 200 else 1)
 ```
 
-Then the person runs `python3 /path/to/studio_lock.py integrate add kuma --every 60 -- python3 /path/to/kuma_push.py`.
+Then the person runs `python3 /path/to/studio_lock.py integrate add kuma -- python3 -I /path/to/kuma_push.py
+https://kuma.example.com`.
 
 ### A web app on this computer
 
@@ -246,17 +272,14 @@ function studioLock() {
 ### A remote or hosted dashboard (the worked example)
 
 This is how B7's own admin board gets the Studio tab's data, and the pattern for any hosted dashboard: a script that
-POSTs the report over HTTPS to exactly one configured host, refuses redirects and plain HTTP, and reads its token from
-a file. Put it in the dashboard's project as `push_studio_lock.py`, with `push_config.json` beside it:
-
-```json
-{"url": "https://admin.example.com/api/studio-lock", "token_file": "studio_lock_push.token"}
-```
+POSTs the report over HTTPS to exactly the address on its command line (which the person sees and approves), refuses
+redirects and plain HTTP, and reads its token from `studio_lock_push.token` beside it (keep that file out of version
+control, writable only by the person). Put it in the dashboard's project as `push_studio_lock.py`:
 
 ```python
 #!/usr/bin/env python3
-"""Send Studio Lock's report (on standard input) to one dashboard over HTTPS. Registered with
-`studio_lock integrate add`; exit 0 when the dashboard took it."""
+"""Send Studio Lock's report (on standard input) to one dashboard over HTTPS: push_studio_lock.py URL. Registered
+with `studio_lock integrate add`, run with python3 -I; exit 0 when the dashboard took it."""
 import json
 import os
 import sys
@@ -273,19 +296,20 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def main():
-    with open(os.path.join(HERE, "push_config.json"), encoding="utf-8") as f:
-        cfg = json.load(f)
-    url = urllib.parse.urlsplit(cfg["url"])
+    if len(sys.argv) != 2:
+        sys.exit("push: usage: push_studio_lock.py https://HOST/PATH")
+    target = sys.argv[1]
+    url = urllib.parse.urlsplit(target)
     if url.scheme != "https" or not url.hostname or url.username or url.password:
         sys.exit("push: the url must be https://HOST/PATH, with no user or password in it")
-    with open(os.path.join(HERE, cfg["token_file"]), encoding="utf-8") as f:
+    with open(os.path.join(HERE, "studio_lock_push.token"), encoding="utf-8") as f:
         token = f.read().strip()
     body = sys.stdin.buffer.read()
     report = json.loads(body)
     if report.get("schema") != 1:
         sys.exit("push: a report schema this script doesn't know: %r" % report.get("schema"))
     opener = urllib.request.build_opener(NoRedirects, urllib.request.ProxyHandler({}))   # this host, no one else
-    req = urllib.request.Request(cfg["url"], data=body, method="POST", headers={
+    req = urllib.request.Request(target, data=body, method="POST", headers={
         "content-type": "application/json", "authorization": "Bearer " + token})
     try:
         with opener.open(req, timeout=15) as r:
@@ -301,10 +325,10 @@ if __name__ == "__main__":
     main()
 ```
 
-Then the person runs, in their own terminal:
+Then the person runs, in their own terminal (on Windows, `py -I` or the full path to `python.exe` with `-I`):
 
 ```
-python /path/to/studio_lock.py integrate add admin-board --on-change -- python3 /path/to/dashboard/push_studio_lock.py
+python /path/to/studio_lock.py integrate add admin-board --on-change -- python3 -I /path/to/dashboard/push_studio_lock.py https://admin.example.com/api/studio-lock
 ```
 
 On the dashboard's side, the endpoint should: accept only POST with JSON up to about 256 KB, compare the token in
@@ -317,10 +341,12 @@ constant time, keep the latest report per `machine.id`, show `time` so old data 
 - Never open the dashboard's port to the network (no port forwarding, no `0.0.0.0`, no tunnel). For a remote
   dashboard, push.
 - Never store, print or log the dashboard's key, `person.key` or the dashboard's own token, and never put a token in
-  the `integrate add` line (it is shown in `integrate list`): read it from a file.
+  the `integrate add` line: read it from a file beside the script.
+- Never point a widget or another program at `/api/status` (the page's own, unredacted data), and never store the
+  dashboard's key in another program's config.
 - Never make Studio Lock itself call out. The sending is the person's program's job, added by the person.
 - Never run `integrate add` or `integrate enable` for the person, or try to get around the word they type. If it is
-  refused, give them the line and stop.
+  refused, give them the line and stop. After you edit an approved script, give them the line again.
 - Never change the mode from a dashboard except through `python studio_lock.py mode`, and only if the person asks.
 
 On WSL: Studio Lock's commands go to the Windows side (one board for the computer), so give `integrate add` Windows

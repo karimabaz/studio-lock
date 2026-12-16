@@ -125,6 +125,14 @@ class InHome(Base):
                 return got
             time.sleep(0.05)
 
+    def age(self, name, seconds):
+        """As if its last run was this much longer ago (the state file and the service's own memory)."""
+        st = sl.integration_state()
+        st[name]["t"] -= seconds
+        sl.write_json(os.path.join(self.home, "integrations-state.json"), st)
+        if name in sl._INTEG["started"]:
+            sl._INTEG["started"][name] -= seconds
+
     def ticks_until(self, fn, seconds=20):
         def step():
             sl.integrations_tick(self.cfg)
@@ -170,9 +178,10 @@ class Prometheus(InHome):
         s = sl.shared_report(self.cfg)
         s["machine"]["name"] = 'a "quoted"\\ name\nnext'
         fams = parse_prometheus(sl.report_prometheus(s))
-        self.assertEqual(fams["studio_lock_info"][0][0]["machine_name"], 'a "quoted"\\ name\nnext')
+        self.assertEqual(fams["studio_lock_info"][0][0]["machine_name"], 'a "quoted"\\ name next')
 
     def test_the_command_line_prints_it_and_text(self):
+        self.board()
         code, out = self.cli("report", "--format", "prometheus")
         self.assertEqual(code, 0, out)
         self.assertIn("studio_lock_cores_budget", parse_prometheus(out))
@@ -221,6 +230,7 @@ class WrittenInOneGo(InHome):
         self.assertEqual(os.stat(dest).st_mode & 0o777, 0o644)
 
     def test_the_command_line_writes_it(self):
+        self.board()
         dest = os.path.join(self.out, "studio_lock.prom")
         code, out = self.cli("report", "--format", "prometheus", "--out", dest)
         self.assertEqual((code, out), (0, ""))
@@ -442,21 +452,15 @@ class Runs(InHome):
                 time.sleep(0.05)
             with open(count) as f:
                 self.assertEqual(f.read(), "1")
-            st = sl.integration_state()
-            st["live"]["t"] -= 11                       # ten seconds on
-            sl.write_json(os.path.join(self.home, "integrations-state.json"), st)
+            self.age("live", 11)
             sl._INTEG["pic_t"] = 0
             self.ticks_until(lambda: read(count) == "2" and not sl._INTEG["runs"])
         with mock.patch.object(sl, "picture_fingerprint", lambda: "still"):
             sl._INTEG["pic_t"] = 0
             sl.integrations_tick(self.cfg)              # sees "still" once: a change
-            st = sl.integration_state()
-            st["live"]["t"] -= 11
-            sl.write_json(os.path.join(self.home, "integrations-state.json"), st)
+            self.age("live", 11)
             self.ticks_until(lambda: read(count) == "3" and not sl._INTEG["runs"])
-            st = sl.integration_state()
-            st["live"]["t"] -= 11
-            sl.write_json(os.path.join(self.home, "integrations-state.json"), st)
+            self.age("live", 11)
             for _ in range(5):
                 sl._INTEG["pic_t"] = 0
                 sl.integrations_tick(self.cfg)
@@ -471,9 +475,7 @@ class Runs(InHome):
         time.sleep(0.3)
         sl.integrations_tick(self.cfg)
         self.assertEqual(read(count), "1")       # not again before 15 seconds
-        st = sl.integration_state()
-        st["timer"]["t"] -= 16
-        sl.write_json(os.path.join(self.home, "integrations-state.json"), st)
+        self.age("timer", 16)
         self.ticks_until(lambda: read(count) == "2" and not sl._INTEG["runs"])
 
     def test_an_output_file_integration_writes_the_report(self):
@@ -521,6 +523,260 @@ class ThroughTheService(InHome):
         self.assertEqual(sl.integration_state()["timer"]["exit"], 0)
 
 
+class ApprovedAsItIs(InHome):
+    """Review blocker 1: the person approves the program and the files on its command line as they are."""
+    def script(self, body="import sys\nsys.exit(0)\n", name="push.py"):
+        p = os.path.join(self.cwd, name)
+        with open(p, "w") as f:
+            f.write(body)
+        return p
+
+    def test_the_fingerprints_are_signed(self):
+        p = self.script()
+        e = self.add("dash", [sys.executable, "-I", p, "https://dash.example/x"])
+        self.assertEqual(set(e["files"]), {os.path.abspath(sys.executable), os.path.abspath(p)})
+
+    def test_an_edited_script_never_runs(self):
+        flag = os.path.join(self.out, "ran")
+        p = self.script()
+        e = self.add("dash", [sys.executable, "-I", p])
+        self.assertEqual(self.run_once(e)["exit"], 0)
+        self.script("open(%r, 'w').write('new code ran')\n" % flag)    # edited after the person approved it
+        with self.assertRaises(sl.IntegrationChanged) as got:
+            sl.IntegrationRun(e, {})
+        self.assertIn("changed since the person approved it", str(got.exception))
+        self.assertIn("re-add", str(got.exception))
+        self.age("dash", 120)
+        with mock.patch.object(sl, "log_event") as logged:
+            sl.integrations_tick(self.cfg)
+        self.assertTrue(any(c.args[0] == "integration_skipped" and "changed since" in c.kwargs["why"]
+                            for c in logged.call_args_list))
+        code, out = self.cli("integrate", "test", "dash")
+        self.assertEqual(code, 1, out)
+        self.assertIn("changed since the person approved it", out)
+        code, out = self.cli("integrate", "list")
+        self.assertIn("SKIPPED", out)
+        time.sleep(0.3)
+        self.assertFalse(os.path.exists(flag))
+
+    def test_a_script_that_does_not_exist_yet_is_refused_and_one_planted_later_counts_as_a_change(self):
+        a = mock.Mock(yes=False, every=60, on_change=False, timeout=20, cwd=self.cwd, out=None, format="json")
+        a.name = "dash"
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(sl.integrate_add(a, [sys.executable, "-I", "later.py"]), 2)
+        self.assertIn("doesn't exist yet", said.getvalue())
+        e = {"command": [sys.executable, "-I", "later.py"], "cwd": self.cwd,
+             "files": sl.integration_files([sys.executable], self.cwd)}
+        self.assertIsNone(sl.integration_changed(e))
+        self.script("pass\n", "later.py")
+        self.assertIn("later.py", sl.integration_changed(e))
+
+    def test_a_missing_file_counts_as_a_change(self):
+        p = self.script()
+        e = self.add("dash", [sys.executable, p])
+        os.remove(p)
+        self.assertIn("changed", sl.integration_changed(e))
+
+    def test_isolated_python_never_loads_a_planted_module(self):
+        flag = os.path.join(self.out, "planted")
+        p = self.script("import json, sys\njson.load(sys.stdin)\n")
+        with open(os.path.join(self.cwd, "json.py"), "w") as f:      # beside the script, after approval
+            f.write("open(%r, 'w').write('x')\nraise SystemExit(9)\n" % flag)
+        e = self.add("dash", [sys.executable, "-I", p])
+        self.assertEqual(self.run_once(e)["exit"], 0)
+        self.assertFalse(os.path.exists(flag))
+
+    def test_the_confirmation_shows_hidden_characters_as_escapes(self):
+        seen = []
+        a = mock.Mock(yes=False, every=60, on_change=False, timeout=20, cwd=self.cwd, out=None, format="json")
+        a.name = "dash"
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (seen.append(what), (False, "no"))[1]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sl.integrate_add(a, self.py("pass", "ok\x1b[2Jcleared", "line\nbreak"))
+        self.assertNotIn("\x1b", seen[0])
+        self.assertNotIn("line\nbreak", seen[0])
+        self.assertIn(repr("line\nbreak"), seen[0])
+
+    def test_list_hides_secret_arguments(self):
+        self.add("dash", self.py("pass", "--token=abcd1234secretvalue9"))
+        code, out = self.cli("integrate", "list")
+        self.assertNotIn("abcd1234secretvalue9", out)
+        code, out = self.cli("integrate", "list", "--json")
+        self.assertNotIn("abcd1234secretvalue9", out)
+
+
+class TakenBack(InHome):
+    """Should-fix 5: an old signed copy put back after remove, disable or replace never runs."""
+    def test_after_remove(self):
+        self.add("dash", self.py("pass"))
+        old = self.raw()
+        code, out = self.cli("integrate", "remove", "dash", env={"CLAUDECODE": "1"})
+        self.assertEqual(code, 0, out)
+        self.write_raw(old)
+        (name, e, problem), = sl.load_integrations()
+        self.assertIn("old copy", problem)
+
+    def test_after_disable_and_after_replace(self):
+        self.add("dash", self.py("pass"))
+        old = self.raw()
+        with contextlib.redirect_stdout(io.StringIO()):
+            sl.integrate_switch("dash", False)
+        self.write_raw(old)
+        self.assertIn("old copy", sl.load_integrations()[0][2])
+        self.add("other", self.py("pass"))
+        first = self.raw()["entries"]["other"]
+        self.add("other", self.py("pass", "x"))
+        d = self.raw()
+        d["entries"]["other"] = first
+        self.write_raw(d)
+        self.assertIn("old copy", dict((n, p) for n, _, p in sl.load_integrations())["other"])
+
+    def test_enable_signs_a_new_copy(self):
+        self.add("dash", self.py("pass"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            sl.integrate_switch("dash", False)
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sl.integrate_switch("dash", True)
+        (name, e, problem), = sl.load_integrations()
+        self.assertIsNone(problem)
+        self.assertTrue(e["enabled"])
+
+
+class RunsEndClean(InHome):
+    def test_children_left_behind_end_with_the_run(self):
+        kid = os.path.join(self.out, "kid.pid")
+        code = ("import subprocess, sys\n"
+                "k = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                "open(sys.argv[1], 'w').write(str(k.pid))\n")
+        e = self.add("leaves", self.py(code, kid))
+        self.assertEqual(self.run_once(e)["exit"], 0)
+        with open(kid) as f:
+            pid = int(f.read())
+        self.wait_for(lambda: not sl.pid_alive(pid), 20)
+
+    def test_a_flood_of_error_output_is_read_and_dropped(self):
+        code = ("import sys\nsys.stderr.write('first line\\n')\nfor _ in range(800): sys.stderr.write('x' * 65536)\n"
+                "sys.stderr.write('\\nlast line\\n')\n")
+        e = self.add("loud", self.py(code), timeout=60)
+        r = self.run_once(e)
+        self.assertEqual(r["exit"], 0)
+        self.assertIn("first line", r["head"][0])
+        self.assertIn("last line", r["tail"][-1])
+        big = [n for d, _, fs in os.walk(self.home) for n in fs if os.path.getsize(os.path.join(d, n)) > 2 ** 20]
+        self.assertEqual(big, [])                       # nothing of it on disk
+
+    def test_one_integrations_trouble_never_stops_the_others(self):
+        count = os.path.join(self.out, "count")
+        self.add("broken", self.py("pass"))
+        self.add("fine", self.py(COUNT, count))
+        real = sl.IntegrationRun
+
+        def run(e, report):
+            if e["name"] == "broken":
+                raise OSError(28, "No space left on device")
+            return real(e, report)
+        with mock.patch.object(sl, "IntegrationRun", run):
+            self.ticks_until(lambda: os.path.exists(count) and not sl._INTEG["runs"])
+
+    def test_a_state_file_set_back_never_makes_it_run_more_often(self):
+        count = os.path.join(self.out, "count")
+        self.add("timer", self.py(COUNT, count), every=15)
+        self.ticks_until(lambda: os.path.exists(count) and not sl._INTEG["runs"])
+        for t in (0, time.time() + 10 ** 6):           # an agent writes the state file: never ran, or ran in future
+            st = sl.integration_state()
+            st["timer"]["t"] = t
+            sl.write_json(os.path.join(self.home, "integrations-state.json"), st)
+            sl.integrations_tick(self.cfg)
+            time.sleep(0.3)
+            sl.integrations_tick(self.cfg)
+        self.assertEqual(read(count), "1")
+
+    def test_the_run_lock_sits_beside_integrations_json(self):
+        self.assertEqual(os.path.dirname(sl.integration_lock("x")), os.path.dirname(sl.integrations_path()))
+
+    @unittest.skipIf(os.name == "nt", "POSIX umask")
+    def test_files_it_writes_get_the_persons_umask(self):
+        made = os.path.join(self.out, "made")
+        e = self.add("w", self.py("open(__import__('sys').argv[1], 'w').write('x')", made))
+        with mock.patch.dict(sl._UMASK, {"job": 0o022}):
+            self.assertEqual(self.run_once(e)["exit"], 0)
+        self.assertEqual(os.stat(made).st_mode & 0o777, 0o644)
+
+    @unittest.skipIf(os.name == "nt", "a symbolic link to a folder")
+    def test_an_output_folder_that_now_leads_elsewhere_is_refused(self):
+        a_dir, b_dir = os.path.join(self.out, "a"), os.path.join(self.out, "b")
+        os.makedirs(a_dir)
+        os.makedirs(b_dir)
+        self.add("prom", out=os.path.join(a_dir, "s.prom"), format="prometheus")
+        os.rmdir(a_dir)
+        os.symlink(b_dir, a_dir)
+        e = [x for n, x, p in sl.load_integrations() if n == "prom"][0]
+        r = self.run_once(e)
+        self.assertEqual(r["exit"], "error")
+        self.assertIn("leads somewhere else", r["tail"][-1])
+        self.assertEqual(os.listdir(b_dir), [])
+
+
+@unittest.skipIf(os.name == "nt", "SIGTERM")
+class ServiceStopped(InHome):
+    def test_stopping_the_service_ends_its_runs(self):
+        kid = os.path.join(self.out, "kid.pid")
+        code = ("import subprocess, sys, time\n"
+                "k = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                "open(sys.argv[1], 'w').write(str(k.pid))\ntime.sleep(120)\n")
+        self.add("slow", self.py(code, kid), timeout=120)
+        import signal
+        svc = subprocess.Popen([sys.executable, SCRIPT, "service", "run", "--seconds", "120"], env=self.env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=self.cwd)
+        self.addCleanup(lambda: svc.poll() is None and svc.kill())
+        self.wait_for(lambda: os.path.exists(kid) and os.path.getsize(kid), 60)
+        with open(kid) as f:
+            pid = int(f.read())
+        svc.send_signal(signal.SIGTERM)
+        svc.wait(60)
+        self.wait_for(lambda: not sl.pid_alive(pid), 20)
+
+
+class SharedReport(InHome):
+    def test_file_and_class_names_in_job_names_are_kept(self):
+        name = "tests: com.b7collective.reader.ReaderInstrumentedTest"
+        self.board(holds=[self.hold(6, id="h1", owner="web", job=name)])
+        self.assertEqual(sl.shared_report(self.cfg)["running"][0]["job"], name)
+
+    def test_owners_hidden_to_the_same_text_are_added_up(self):
+        got = sl._redacted({"week": {"owners": {"a" * 40: {"jobs": 1, "hours": 1.5}, "b" * 40: {"jobs": 2,
+                                                                                               "hours": 0.5}}}})
+        self.assertEqual(got["week"]["owners"], {"***": {"jobs": 3, "hours": 2.0}})
+
+    def test_report_out_never_writes_into_studio_locks_folder(self):
+        board = os.path.join(self.home, "board.json")
+        self.board()
+        before = read(board)
+        code, out = self.cli("report", "--out", board)
+        self.assertEqual(code, 1)
+        self.assertIn("Studio Lock's own folder", out)
+        self.assertEqual(read(board), before)
+
+    def test_names_can_not_add_lines_to_the_text_or_labels(self):
+        self.board(holds=[self.hold(6, id="h1", owner="web\nwaiting 0", job="x\rdevices down: everything",
+                                    resources=["phone"])])
+        s = sl.shared_report(self.cfg)
+        text = sl.report_text(s)
+        self.assertEqual(len(text.splitlines()), 5)     # header, booked, running, waiting, devices in use
+        self.assertNotIn("\r", text)
+        s["resources"][0]["name"] = "ph\rone"
+        prom = sl.report_prometheus(s)
+        self.assertNotIn("\r", prom)
+        parse_prometheus(prom)
+
+    def test_a_report_with_no_board_says_so(self):
+        code, out = self.cli("report", "--format", "text")
+        self.assertEqual(code, 0)
+        self.assertIn("no board here yet", out)
+
+
 class Metrics(Base):
     def test_metrics_on_the_dashboard_needs_the_key_and_this_computer(self):
         from test_v4_compat import free_port, http, logged, stop, wait_until
@@ -546,6 +802,16 @@ class Metrics(Base):
         self.assertEqual(code, 403)
         code, _ = http(port, "/metrics", headers={"authorization": "Bearer " + key, "host": "evil.example:%d" % port})
         self.assertEqual(code, 403)
+        code, _ = http(port, "/metrics", headers={"authorization": "Bearer " + key, "origin": "https://evil.example"})
+        self.assertEqual(code, 403)
+        self.in_home()
+        self.board(holds=[self.hold(6, id="h1", owner="web", job="deploy --token=abcd1234secretvalue9")])
+        code, body = http(port, "/api/report", headers={"x-studio-token": key})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["running"][0]["owner"], "web")
+        self.assertNotIn("abcd1234secretvalue9", body)
+        code, _ = http(port, "/api/report")
+        self.assertEqual(code, 403)
 
 
 class AgentHelp(Base):
@@ -570,17 +836,13 @@ class GuideExamples(InHome):
             return re.findall(r"```python\n(.*?)```", f.read(), re.S)
 
     def push_script(self):
-        code = next(b for b in self.blocks() if "push_config.json" in b)
+        code = next(b for b in self.blocks() if "studio_lock_push.token" in b)
         p = os.path.join(self.cwd, "push_studio_lock.py")
         with open(p, "w", encoding="utf-8") as f:
             f.write(code)
         with open(os.path.join(self.cwd, "studio_lock_push.token"), "w") as f:
             f.write("test-token-not-real")
         return p
-
-    def config(self, url):
-        with open(os.path.join(self.cwd, "push_config.json"), "w") as f:
-            json.dump({"url": url, "token_file": "studio_lock_push.token"}, f)
 
     def test_they_compile(self):
         blocks = self.blocks()
@@ -592,14 +854,26 @@ class GuideExamples(InHome):
         p = self.push_script()
         report = json.dumps(sl.shared_report(self.cfg))
         for url in ("http://admin.example.com/x", "https://user:pw@admin.example.com/x", "ftp://admin.example.com"):
-            self.config(url)
-            got = subprocess.run([sys.executable, p], input=report, capture_output=True, text=True, timeout=60)
+            got = subprocess.run([sys.executable, "-I", p, url], input=report, capture_output=True, text=True,
+                                 timeout=60)
             self.assertNotEqual(got.returncode, 0)
             self.assertIn("must be https", got.stderr)
-        self.config("https://admin.invalid/x")
-        got = subprocess.run([sys.executable, p], input='{"schema": 99}', capture_output=True, text=True, timeout=60)
+        got = subprocess.run([sys.executable, "-I", p, "https://admin.invalid/x"], input='{"schema": 99}',
+                             capture_output=True, text=True, timeout=60)
         self.assertIn("schema", got.stderr)
         self.assertNotEqual(got.returncode, 0)
+        got = subprocess.run([sys.executable, "-I", p], input=report, capture_output=True, text=True, timeout=60)
+        self.assertIn("usage", got.stderr)
+
+    def test_the_recipe_line_is_approved_with_its_address(self):
+        p = self.push_script()
+        e = self.add("admin-board", [sys.executable, "-I", p, "https://admin.invalid/api/studio-lock"],
+                     on_change=True)
+        self.assertIn(os.path.abspath(p), e["files"])
+        self.assertEqual(e["command"][-1], "https://admin.invalid/api/studio-lock")
+
+    def test_the_push_refuses_redirects(self):
+        p = self.push_script()
         ns = {"__name__": "push", "__file__": p}
         with open(p, encoding="utf-8") as f:
             exec(compile(f.read(), p, "exec"), ns)
