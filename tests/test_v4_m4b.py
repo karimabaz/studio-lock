@@ -577,7 +577,7 @@ class Disk(Base):
         for gb, shared in ((2.0, False), (9.0, True), (2.5, False)):
             sl.log_event("released", owner="a", type="build", job="b", job_key="b", held_minutes=1, peak_mem_gb=1,
                          avg_cores=1, disk_gb=gb, disk_shared=shared or None)
-        self.assertEqual(sl.learned_disk("a", "build", "b", None), (3.0, "the largest of 2 runs"))
+        self.assertEqual(sl.learned_disk("a", "build", "b", None), (2.7, "the 90th percentile of 2 runs"))
         self.fake("free=7,total=100")
         code, out = self.cli("run", "--owner", "a", "--job", "b", "--type", "build", "--", *self.py("print('RAN')"),
                              env={"STUDIO_LOCK_FAKE_DISK": "free=7,total=100"})
@@ -719,7 +719,7 @@ class Graphics(Base):
         why, f = sl.graphics_fit({"holds": [self.g(18, "nv0")]}, {"gpu": True, "gpu_gb": 6.0}, {})
         self.assertEqual((why, f["gpu_card"], f["gpu_pin"]), (None, "nv1", "GPU-nv1"))
         why, f = sl.graphics_fit({"holds": [self.g(18, "nv0")]}, {"gpu": True}, {})
-        self.assertEqual(f, {"gpu_card": "nv1", "gpu_whole": True})
+        self.assertEqual(f, {"gpu_card": "nv1", "gpu_whole": True, "gpu_pin": "GPU-nv1"})   # review 7: pinned
         why, f = sl.graphics_fit({"holds": []}, {"gpu": True, "gpu_gb": 2, "gpu_multi": True}, {})
         self.assertEqual((why, f), (None, {}))                         # a job that used both books all of it
 

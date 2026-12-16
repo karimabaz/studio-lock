@@ -799,5 +799,35 @@ class WrongShapes(Base):
         self.assertEqual(sl.week()["owners"]["a"]["jobs"], 1)
 
 
+class DiskRules(Base):
+    """Review 5: the disk floor is capped, a booking without a drive counts as sharing it, and one odd run doesn't
+    set the learned need."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_the_floor_is_capped_on_big_drives(self):
+        self.assertEqual(sl.disk_floor({}, {"total_gb": 4000.0}), 20.0)
+        self.assertEqual(sl.disk_floor({}, {"total_gb": 200.0}), 10.0)
+        self.assertEqual(sl.disk_floor({}, {"total_gb": 50.0}), 5.0)
+        self.assertEqual(sl.disk_floor({"disk_floor_gb": 80}, {"total_gb": 4000.0}), 80.0)
+
+    def test_a_booking_without_a_drive_shares_it(self):
+        os.environ["STUDIO_LOCK_FAKE_DISK"] = "free=100,total=500"
+        self.board(holds=[self.hold(1, id="v3hold")])                  # v3 or the kit: no disk_vol
+        sm = sl.Sampler(["x"])
+        sm.hold = "mine"
+        sm.disk_sample()
+        self.assertTrue(sm.disk_shared)
+
+    def test_one_odd_run_doesnt_set_the_need(self):
+        for gb in (1.0, 1.1, 0.9, 1.0, 1.2, 1.0, 0.95, 1.05, 1.0, 30.0):
+            sl.log_event("released", owner="a", type="build", job="b", job_key="b", held_minutes=1, peak_mem_gb=1,
+                         avg_cores=1, disk_gb=gb)
+        need, basis = sl.learned_disk("a", "build", "b", None)
+        self.assertLess(need, 10)
+        self.assertIn("percentile", basis)
+
+
 if __name__ == "__main__":
     unittest.main()

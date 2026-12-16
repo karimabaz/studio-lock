@@ -2840,8 +2840,9 @@ class Sampler:
         if not self.disk_shared:
             try:
                 host = socket.gethostname()
-                self.disk_shared = any(h.get("disk_vol") == self.vol and h.get("id") != self.hold and
+                self.disk_shared = any(h.get("disk_vol") in (self.vol, None) and h.get("id") != self.hold and
                                        h.get("host") in (None, host) for h in load_board()["holds"])
+                #                      a booking without disk_vol (v3, the kit) may use this drive too
             except BoardError:
                 pass
 
@@ -7490,7 +7491,10 @@ def graphics_fit(b, c, lv, v4=True):
         mine = [h for h in holds if h.get("gpu_card") == card["id"]]
         if not need:                                    # no learned need: the whole card, one with no booking
             if not mine:
-                return None, {"gpu_card": card["id"], "gpu_whole": True}
+                out = {"gpu_card": card["id"], "gpu_whole": True}
+                if len(info["cards"]) > 1 and card.get("uuid"):
+                    out["gpu_pin"] = card["uuid"]       # several cards: the job sees the one it booked
+                return None, out
             why = why or taken(mine[0])
             continue
         if any(h.get("gpu_whole") for h in mine):
@@ -7541,7 +7545,7 @@ def encoder_refusal(b, cfg):
 
 # ================================================================ Studio Lock 4, milestone 4b: disk
 # Free space is a hard limit: a job whose learned disk growth would push the free space of its drive below a floor
-# (the larger of 5 GB and 5% of the drive; "disk_floor_gb" in the config) waits, with the reason; growth that running
+# (the larger of 5 GB and 5% of the drive, at most 20 GB; "disk_floor_gb" in the config) waits, with the reason; growth that running
 # jobs learned but haven't used yet counts as taken. A job learns its disk growth like memory: the drop in free space
 # on its drive while it runs (its peak, temporary files included), learned only from runs that had the drive to
 # themselves (another Studio Lock job on the same drive makes the reading shared, so it is kept but not learned from).
@@ -7549,7 +7553,7 @@ def encoder_refusal(b, cfg):
 # percentage (performance counters), not on macOS (nothing cheap to read). `disk report` lists space that could be
 # reclaimed, with sizes and paths, and the tool's own command where there is one. It never deletes anything.
 
-DISK_FLOOR = (5.0, 0.05)        # GB, share of the drive: the larger stays free
+DISK_FLOOR = (5.0, 0.05, 20.0)  # GB, share of the drive, GB: the larger of the first two stays free, at most the third
 DISK_BUSY = {"psi": 60.0, "busy": 95.0}   # Linux: some io stall share (10 s average); Windows: disk busy percent
 SCAN_SECONDS = 3.0              # the disk report stops counting a folder after this long, and says so
 
@@ -7569,10 +7573,12 @@ def disk_state(where=None):
 
 
 def disk_floor(cfg, ds):
+    """The free space that always stays: disk_floor_gb in the config, else 5% of the drive, at least 5 GB and at
+    most 20 GB (5% of a big drive would hold back far more than any job needs)."""
     try:
         return float(cfg["disk_floor_gb"])
     except (KeyError, TypeError, ValueError):
-        return max(DISK_FLOOR[0], DISK_FLOOR[1] * ds["total_gb"])
+        return min(max(DISK_FLOOR[0], DISK_FLOOR[1] * ds["total_gb"]), DISK_FLOOR[2])
 
 
 def disk_refusal(cfg, b, c, where=None):
@@ -7598,9 +7604,9 @@ def learned_disk(owner, task_type, job, cmd_key):
     learn = learned_stats().get("learn", {})
     for key in learn_keys(owner, task_type, job, cmd_key):
         got = [r[6] for r in learn.get(key, []) if len(r) > 6 and r[6] is not None][-10:]
-        if len(got) >= 2:
-            need = round(max(got) * 1.2, 1)
-            return (need, "the largest of %d runs" % len(got)) if need >= 0.1 else (0.0, None)
+        if len(got) >= 2:                               # a high quantile, so one odd run doesn't set it
+            need = round(quantile(got, 0.9) * 1.1, 1)
+            return (need, "the 90th percentile of %d runs" % len(got)) if need >= 0.1 else (0.0, None)
     return 0.0, None
 
 
