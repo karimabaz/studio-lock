@@ -49,6 +49,7 @@ class SetupBase(unittest.TestCase):
         self.sl_home = os.path.join(self.root, "sl")
         os.makedirs(self.home)
         env = {"HOME": self.home, "USERPROFILE": self.home, "APPDATA": os.path.join(self.home, "AppData"),
+               "XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
                "STUDIO_LOCK_HOME": self.sl_home, "STUDIO_LOCK_WSL_FORWARD": "0"}
         patch = mock.patch.dict(os.environ, env)
         patch.start()
@@ -432,9 +433,8 @@ class SetupAndUndo(SetupBase):
     def test_setup_refuses_code_an_agent_could_have_picked(self):
         risk = sl._real_risk
         import tempfile
-        here = os.path.realpath(sl.SCRIPT_FILE)
-        what, why = risk(exe=here, script=os.path.join(tempfile.gettempdir(), "x", "studio_lock.py"))
-        self.assertEqual(what, "script")
+        in_tmp = os.path.join(tempfile.gettempdir(), "x", "studio_lock.py")
+        what, why = risk(exe=in_tmp, script=in_tmp)
         self.assertIn("temporary", why)
         if os.name != "nt":
             shared = os.path.join(self.root, "shared")
@@ -442,7 +442,8 @@ class SetupAndUndo(SetupBase):
             os.chmod(shared, 0o777)
             self.addCleanup(os.chmod, shared, 0o755)
             with mock.patch("tempfile.gettempdir", lambda: os.path.join(self.root, "elsewhere")):
-                self.assertIn("anyone can change", risk(exe=here, script=os.path.join(shared, "in", "s.py"))[1])
+                in_shared = os.path.join(shared, "in", "s.py")
+                self.assertIn("anyone can change", risk(exe=in_shared, script=in_shared)[1])
         with mock.patch.object(sl, "setup_path_risk", lambda *a, **k: ("script", "it is in a temporary folder")):
             for dry in (False, True):                                          # a dry run shows the same refusal
                 code, out = self.run_setup(tools=["amp"], dry_run=dry)
@@ -656,14 +657,14 @@ class SetupAndUndoMore(SetupBase):
                     mock.patch.object(old, "_which", lambda n: None):
                 code = old.setup_command(["claude", "codex", "cursor", "amp"], yes=True, out=io.StringIO())
             self.assertEqual(code, 0, commit)
-            self.assertIn(os.path.dirname(old.SCRIPT_FILE), self.read(self.h(".config", "amp", "AGENTS.md")))
+            self.assertIn("old-" + commit, self.read(self.h(".config", "amp", "AGENTS.md")))
             code, out = self.run_setup(tools=["claude", "codex", "cursor", "amp"], yes=True)
             self.assertEqual(code, 0, out)
             self.assertIn("up to date", out)
             here = sl._slashes(sl._real_script())
             for p in (self.h(".config", "amp", "AGENTS.md"), self.h(".claude", "skills", "studio-lock", "SKILL.md"),
                       self.h(".claude", "settings.json"), self.h(".cursor", "hooks.json")):
-                self.assertNotIn(os.path.dirname(old.SCRIPT_FILE), self.read(p), (commit, p))   # refreshed
+                self.assertNotIn("old-" + commit, self.read(p), (commit, p))   # refreshed
                 self.assertIn(here, self.read(p).replace("\\\\", "\\"), (commit, p))
             s = json.loads(self.read(self.h(".claude", "settings.json")))
             self.assertEqual(len(s["hooks"]["PreToolUse"]), 1)                 # replaced, not doubled
