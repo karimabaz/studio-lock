@@ -2688,22 +2688,6 @@ def best_order(waiting, running, m, k=None):
     return elders + o, s, c
 
 
-def reason_for(w, rank, sched, k_source):
-    start = sched[w["id"]][0]
-    bits = []
-    if w.get("blocked"):
-        bits.append("its agent is blocked waiting")
-    if w.get("prio"):
-        bits.append("it's on your priority list")
-    if w.get("type") == "test" and w.get("fail_p", 0) >= 0.3:
-        bits.append("it often fails, so the news should come early")
-    if w["dur"] <= 5:
-        bits.append("it's quick")
-    lead = "Starts now" if start < 0.5 else "Starts in about %d min" % round(start)
-    return "%s: %s. Expected %s (%s)." % (lead, ", ".join(bits) or "best fit for the order",
-                                          fmt_minutes(w["dur"]), k_source)
-
-
 def fmt_minutes(x):
     if x == float("inf"):
         return "never on this machine"
