@@ -816,9 +816,12 @@ class QrCode(unittest.TestCase):
 
     def test_the_terminal_drawing(self):
         m = sl.qr_matrix(b"hi")
-        plain = sl.qr_text(m, ansi=False)
-        self.assertEqual(len(plain.splitlines()), (len(m) + 9) // 2)
-        self.assertIn("\x1b[30;47m", sl.qr_text(m, ansi=True))
+        plain = sl.qr_text(m, ansi=False, encoding="utf-8")
+        self.assertEqual(len(plain.splitlines()), (len(m) + 9) // 2)              # two rows a line, in half blocks
+        self.assertIn("\x1b[30;47m", sl.qr_text(m, ansi=True, encoding="utf-8"))
+        old = sl.qr_text(m, ansi=False, encoding="cp1252")                         # a Windows console's code page
+        self.assertEqual(len(old.splitlines()), len(m) + 9)
+        self.assertEqual(set(old) - {"#", " ", "\n"}, set())
 
 
 EXAMPLE = (b"b7sl://pair?v=1&id=8f14e45fceea167a5a36dedd4bea2543&n=Studio%20PC&h=192.168.1.20,100.101.102.103,"

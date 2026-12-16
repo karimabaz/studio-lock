@@ -10468,7 +10468,7 @@ def phone_pair_uri(ident, hosts, port, secret, pairing_id):
         pairing_id)
 
 
-def qr_text(matrix, ansi=None):
+def qr_text(matrix, ansi=None, encoding=None):
     """A QR code for a terminal: two rows per line in half blocks, with the quiet zone. With ANSI colors (black on
     white), so it scans on a dark or a light terminal; without them, light modules are drawn (for a dark terminal)."""
     size, q = len(matrix), 4
@@ -10487,8 +10487,8 @@ def qr_text(matrix, ansi=None):
             lines.append(row)
     text = "\n".join(lines)
     try:
-        text.encode(sys.stdout.encoding or "utf-8")
-    except (UnicodeEncodeError, LookupError):
+        text.encode(encoding or getattr(sys.stdout, "encoding", None) or "utf-8")
+    except (UnicodeEncodeError, LookupError):       # a terminal without block characters: two columns a module
         text = "\n".join("".join("##" if c else "  " for c in r) for r in full)
     return text
 
