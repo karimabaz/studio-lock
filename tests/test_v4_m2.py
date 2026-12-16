@@ -239,6 +239,28 @@ class SoftProcessorHardMemory(Base):
                          1.5)
 
 
+class FairTurns(Base):
+    def test_two_long_waiters_never_yield_to_each_other(self):
+        import datetime
+        t = lambda mins: sl.iso(sl.now() - datetime.timedelta(minutes=mins))
+        for env in ({}, self.v4()):
+            b = {"version": 3, "down": {}, "holds": [
+                {"id": "r1", "owner": "running", "job": "x", "type": "build", "resources": [], "cpu": 0, "mem_gb": 30,
+                 "gpu": False, "started": t(1), "expected_minutes": 60, "pid": os.getpid(),
+                 "host": socket.gethostname()}], "queue": [
+                {"owner": o, "job": "build", "type": "build", "resources": [], "cpu": 6, "mem_gb": 10, "gpu": False,
+                 "since": since, "seen": t(0), "expected_minutes": 10}
+                for o, since in (("a", t(50)), ("b", sl.iso((sl.now() - datetime.timedelta(minutes=40)).astimezone(
+                    datetime.timezone(datetime.timedelta(hours=-11))))))]}          # another offset: times, not text
+            with open(os.path.join(self.home, "board.json"), "w") as f:
+                json.dump(b, f)
+            code, out = self.claim("b", "build", "--cpu", "6", "--mem", "10", env=env)
+            self.assertEqual(code, 75, out)
+            self.assertIn("waiting behind a", out)
+            code, out = self.claim("a", "build", "--cpu", "6", "--mem", "10", env=env)
+            self.assertEqual(code, 0, out)
+
+
 class SmallMachine(Base):
     def setUp(self):
         super().setUp()

@@ -1256,16 +1256,27 @@ def refusal(b, me, c, names, lv, untracked, mode, cfg):
         if lv.get("avail_gb") is not None and lv["avail_gb"] - c["mem_gb"] < m["keep_memory_gb"] / 2:
             return "too little free memory right now (%.0f GB free, this job needs %.0f GB)" % (lv["avail_gb"],
                                                                                                c["mem_gb"])
-    elders = [q for q in b["queue"] if (q["owner"], q["job"]) != me
-              and (minutes_since(q.get("since")) or 0) >= FAIR_AFTER_MINUTES]
+    elders = elders_before(b, me)
     if elders and not is_light(c):
-        e = min(elders, key=lambda q: q["since"])
+        e = elders[0]
         ec = {"cpu": e["cpu"], "mem_gb": e["mem_gb"], "gpu": e.get("gpu")}
         if (not fits(b, [c, ec], m) or (c["gpu"] and ec["gpu"])
                 or set(e.get("resources") or []) & set(names)):
             return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
                                                                                 minutes_since(e["since"]))
     return None
+
+
+def elders_before(b, me):
+    """Waiting jobs that keep their place (fair turns), oldest first. Only ones that started waiting before this job
+    count, or two long waiters and one free slot would each yield to the other forever (the kit's 3.0.1 fix). Times
+    are compared as times, never as text: offsets can differ."""
+    mine = next((q for q in b["queue"] if (q["owner"], q["job"]) == me), None)
+    my_since = (parse_time(mine.get("since")) if mine else None) or now()
+    out = [(parse_time(q.get("since")), q) for q in b["queue"] if (q["owner"], q["job"]) != me]
+    out = [(t, q) for t, q in out if t is not None and t < my_since
+           and (now() - t).total_seconds() / 60 >= FAIR_AFTER_MINUTES]
+    return [q for _, q in sorted(out, key=lambda x: x[0])]
 
 
 def device_refusal(b, names, untracked):
@@ -1326,10 +1337,9 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m):
                     "for you" % (lv["avail_gb"], c["mem_gb"], floor))
     if not is_light(c) and lv.get("cpu") is not None and lv["cpu"] > BUSY_CPU:
         return "the computer is busy right now (processor at %.0f%%)" % lv["cpu"]
-    elders = [q for q in b["queue"] if (q["owner"], q["job"]) != me
-              and (minutes_since(q.get("since")) or 0) >= FAIR_AFTER_MINUTES]
+    elders = elders_before(b, me)
     if elders and not is_light(c):
-        e = min(elders, key=lambda q: q["since"])
+        e = elders[0]
         if (mem + c["mem_gb"] + float(e.get("mem_gb") or 0) > m["budget_memory_gb"] + 1e-9
                 or (c["gpu"] and e.get("gpu")) or set(e.get("resources") or []) & set(names)):
             return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
