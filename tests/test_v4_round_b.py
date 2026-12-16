@@ -4,6 +4,7 @@ unload command."""
 import json
 import os
 import socket
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -341,6 +342,54 @@ class StatsCache(Base):
         sl.write_json(p, {"a": 1}, readable=True)
         with open(p, encoding="utf-8") as f:
             self.assertEqual(f.read(), '{\n "a": 1\n}')
+
+
+class SelfLaunch(Base):
+    """B3: Studio Lock starts itself through runpy with its own folder first: cached bytecode, always the right file."""
+    def probe(self, name):
+        d = os.path.join(self.home, "code")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name)
+        with open(p, "w") as f:
+            f.write("import json, sys\nif __name__ == '__main__':\n    print(json.dumps({'file': __file__, "
+                    "'argv': sys.argv, 'orig': getattr(sys, 'orig_argv', None)}))\n")
+        return p
+
+    def run_boot(self, cmd):
+        env = dict(os.environ)
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=self.cwd, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_the_right_file_with_cached_bytecode(self):
+        for n in ("runpy.py", "json.py", "importlib.py", "probe_mod.py"):     # planted in the caller's folder
+            with open(os.path.join(self.cwd, n), "w") as f:
+                f.write("raise SystemExit('planted %s ran')\n" % n)
+        p = self.probe("probe_mod.py")
+        got = self.run_boot(sl.self_command(["a", "--", "b"], script=p))
+        self.assertEqual(os.path.realpath(got["file"]), os.path.realpath(p))
+        self.assertEqual(got["argv"][1:], ["a", "--", "b"])
+        cache = os.path.join(os.path.dirname(p), "__pycache__")
+        self.assertTrue(any(x.startswith("probe_mod.") for x in os.listdir(cache)))   # bytecode kept for next time
+        self.assertEqual(self.run_boot(sl.self_command(["c"], script=p))["argv"][1:], ["c"])
+
+    def test_a_file_not_named_like_a_module_runs_by_path(self):
+        p = self.probe("studio-lock copy.py")
+        got = self.run_boot(sl.self_command(["x"], script=p))
+        self.assertEqual(os.path.realpath(got["file"]), os.path.realpath(p))
+        self.assertFalse(os.path.isdir(os.path.join(os.path.dirname(p), "__pycache__")))
+
+    def test_interpreter_flags_are_kept_for_a_restart(self):
+        p = self.probe("probe_flags.py")
+        got = self.run_boot(sl.self_command(["x"], [sys.executable, "-X", "utf8"], script=p))
+        if sys.version_info >= (3, 10):                 # sys.orig_argv exists from Python 3.10
+            self.assertEqual(got["orig"][1:3], ["-X", "utf8"])
+            self.assertEqual(got["orig"][-2:], [got["argv"][0], "x"])
+
+    def test_studio_lock_itself_starts_this_way(self):
+        r = subprocess.run(sl.self_command(["--version"]), capture_output=True, text=True, cwd=self.cwd)
+        self.assertIn(sl.__version__, r.stdout)
 
 
 if __name__ == "__main__":

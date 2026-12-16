@@ -4291,6 +4291,27 @@ def safe_output():
 # If the Windows side can't be started, Studio Lock works here on its own as before (the job always runs).
 
 SCRIPT_FILE = os.path.abspath(__file__)
+# Studio Lock starts itself again (a ticket's runner, the memory guard's helper, a restart on a changed file, the
+# service, the Windows side from WSL) through this one line rather than by path: Python then reuses this file's
+# cached bytecode (__pycache__) instead of compiling all of it again, about 110 ms and 30 MB less per process. The
+# current folder is dropped from sys.path before anything is imported and the file's own folder goes first, so the
+# module name can only be this file; if it resolves to anything else (or the file isn't named like a module), the
+# file runs by path as before. The interpreter's own flags (-X utf8) are kept for a later restart.
+SELF_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.')]; "
+             "import os, runpy, importlib.util; p = os.path.abspath(sys.argv[1]); d, f = os.path.split(p); "
+             "m = f[:-3] if f.endswith('.py') and f[:-3].isidentifier() else None; sys.path.insert(0, d); "
+             "s = importlib.util.find_spec(m) if m else None; same = bool(s and s.origin and "
+             "os.path.normcase(os.path.realpath(s.origin)) == os.path.normcase(os.path.realpath(p))); "
+             "sys.argv.pop(0); o = list(getattr(sys, 'orig_argv', None) or []); "
+             "sys.orig_argv = (o[:o.index('-c')] if '-c' in o else [sys.executable]) + sys.argv; "
+             "runpy.run_module(m, run_name='__main__', alter_sys=True) if same else "
+             "runpy.run_path(p, run_name='__main__')")
+
+
+def self_command(argv, py=None, script=None):
+    """The command line that starts this file (or `script`, with the Python `py`: the Windows side) with argv."""
+    return list(py or [sys.executable]) + ["-c", SELF_BOOT, script or SCRIPT_FILE] + list(argv)
+
 WSL_PATH_VARS = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY",
                  "STUDIO_LOCK_OWNER_FILE")
 WSL_STAND_IN = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read()"
@@ -4429,7 +4450,7 @@ def wsl_forward(argv, plan=None):
             return _wsl_run(py, script, argv, i)
         if cmd == "claim" and str(option(argv, "--pid") or "").isdigit():
             return _wsl_claim(py, script, argv)
-        code = subprocess.call(py + [script] + wsl_args(argv), env=wsl_env())
+        code = subprocess.call(self_command(wsl_args(argv), py, script), env=wsl_env())
         return None if code in WSL_NOT_FOUND else code
     except OSError as e:
         log_event("wsl_forward_failed", why="%s: %s" % (type(e).__name__, e))
@@ -4461,7 +4482,7 @@ def _wsl_claim(py, script, argv):
         raise
     finally:
         watch.stdout.close()
-    code = subprocess.call(py + [script] + wsl_args(with_option(argv, "--pid", str(pid))),
+    code = subprocess.call(self_command(wsl_args(with_option(argv, "--pid", str(pid))), py, script),
                            env=wsl_env(STUDIO_LOCK_FROM_WSL="1"))
     if code != 0:
         watch.kill()                                    # not booked: the stand-in ends with its input
@@ -4489,7 +4510,7 @@ def _wsl_run(py, script, argv, i, ticket=False):
         "keep_awake", True))
     try:
         ask = wsl_args(with_option(head[:i] + ["claim"] + head[i + 1:], "--pid", str(pid)))
-        p = subprocess.Popen(py + [script] + ask, stdout=subprocess.PIPE,
+        p = subprocess.Popen(self_command(ask, py, script), stdout=subprocess.PIPE,
                              env=wsl_env(STUDIO_LOCK_VIA="run", STUDIO_LOCK_FROM_WSL="1",
                                          **({"STUDIO_LOCK_TICKET_NEXT": "1"} if ticket else {})))
         hold = None
@@ -4517,8 +4538,8 @@ def _wsl_run(py, script, argv, i, ticket=False):
         owner = option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER") or ""
         done = json.dumps({"exit_code": code, "measured": measured})
         try:
-            subprocess.call(py + [script] + wsl_args(head[:i] + ["release", "--owner", owner, "--hold", hold,
-                                                                 "--outcome", outcome]),
+            subprocess.call(self_command(wsl_args(head[:i] + ["release", "--owner", owner, "--hold", hold, "--outcome",
+                                                          outcome]), py, script),
                             env=wsl_env(STUDIO_LOCK_MEASURED=done))
         except OSError as e:
             log_event("wsl_forward_failed", why="release: %s: %s" % (type(e).__name__, e))
@@ -4613,7 +4634,7 @@ def restart(drop=(), **env):
     log_event("restarted", why="the script file changed", command=(subcommand(argv)[0] or ""))
     os.environ.update(env)
     flags = getattr(sys, "orig_argv", [])[1:len(getattr(sys, "orig_argv", [])) - len(sys.argv)]   # e.g. -X utf8
-    cmd = [sys.executable] + [f for f in flags if f != "-c"] + [SCRIPT_FILE] + argv
+    cmd = self_command(argv, [sys.executable] + [f for f in flags if f != "-c"])
     try:
         sys.stdout.flush()
         sys.stderr.flush()
@@ -6181,7 +6202,7 @@ def spawn_runner(t, command):
     """Start the ticket's runner, detached from the caller (see the section's notes). The command goes on its
     command line (which survives a restart onto a changed file), never into a file."""
     log = append_fd(ticket_file(t["id"], "log"))
-    args = [sys.executable, SCRIPT_FILE, "_runner", t["id"], "--"] + [str(x) for x in command]
+    args = self_command(["_runner", t["id"], "--"] + [str(x) for x in command])
     env = job_env()                                     # the job's environment reaches the runner in memory only
     if os.environ.get("STUDIO_LOCK_UMASK"):
         env["STUDIO_LOCK_UMASK"] = os.environ["STUDIO_LOCK_UMASK"]   # the caller's umask, for the job (runner only)
@@ -7117,9 +7138,9 @@ def _xml(text):
 
 # The service starts through this one line: if the file is no longer Studio Lock 4 (reverted to v3, or gone), it
 # exits 0 quietly, so the system doesn't restart it over and over; otherwise it runs the file as usual.
-SERVICE_BOOT = ("import os, runpy, sys; p = sys.argv[1]; s = open(p, 'rb').read() if os.path.isfile(p) else b''; "
-                "sys.exit(0) if %r not in s else None; sys.argv.pop(0); sys.orig_argv = [sys.executable] + sys.argv; "
-                "runpy.run_path(p, run_name='__main__')" % V4_MARK)
+SERVICE_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.')]; import os; p = sys.argv[1]; "
+                "t = open(p, 'rb').read() if os.path.isfile(p) else b''; sys.exit(0) if %r not in t else None; "
+                % V4_MARK) + SELF_BOOT[SELF_BOOT.index("import os, runpy"):]
 
 
 def service_plan(env_file):
@@ -8809,7 +8830,7 @@ def spawn_relief():
             q["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000   # detached, own group, no window
         else:
             q["start_new_session"] = True
-        subprocess.Popen([sys.executable, SCRIPT_FILE, "_relief"], **q)
+        subprocess.Popen(self_command(["_relief"]), **q)
     except OSError as e:
         log_event("guard_relief", why="%s: %s" % (type(e).__name__, e))
 
