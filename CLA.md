@@ -23,8 +23,6 @@ Thank you for contributing to Studio Lock. This agreement explains the rights yo
 
 ## How to agree
 
-On your pull request, post this comment:
+Reply "I agree" on your pull request, after reading this agreement. That's it: your reply on the pull request records that you agreed to this version (1.0).
 
-> I have read the Studio Lock Contributor Agreement (CLA.md, version 1.0) and I agree to it.
-
-A pull request can't be merged until its author has posted that comment once.
+A pull request can't be merged until its author has agreed once.
