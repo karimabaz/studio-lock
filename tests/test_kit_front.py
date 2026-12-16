@@ -83,9 +83,11 @@ class Words(unittest.TestCase):
         self.assertEqual(k(["--for", "pc", "run"] + run + ["--", "npm", "test", "--for", "x"]),
                          ["run"] + run + ["--", "npm", "test", "--for", "x"])        # the job's own words untouched
         self.assertEqual(k(["--for", "phone", "run"] + run + ["--", "adb", "install"]),
-                         ["run", "phone"] + run + ["--", "adb", "install"])
-        self.assertEqual(k(["--for=phone", "claim", "--job", "x", "--minutes", "5", "--pid", "9"]),
-                         ["claim", "phone", "--job", "x", "--minutes", "5", "--pid", "9"])
+                         ["run", "phone"] + run + ["--cpu", "1", "--mem", "1", "--", "adb", "install"])
+        self.assertEqual(k(["--for=phone", "claim", "--job", "x", "--minutes", "5", "--pid", "9", "--mem", "3"]),
+                         ["claim", "phone", "--job", "x", "--minutes", "5", "--pid", "9", "--mem", "3", "--cpu", "1"])
+        self.assertEqual(k(["--for", "pc", "claim", "--job", "x", "--minutes", "5", "--pid", "9", "--cpu", "0"]),
+                         ["claim", "--job", "x", "--minutes", "5", "--pid", "9", "--cpu", "1"])   # v3 took --cpu 0
         self.assertEqual(k(["run"] + run + ["npm", "test"]), ["run"] + run + ["--", "npm", "test"])   # no "--"
         self.assertEqual(k(["owner", "using", "--hours", "2"]), ["mode", "using", "--hours", "2"])
         self.assertEqual(k(["--for", "pc", "waits", "--days", "7"]), ["history", "--days", "7"])
@@ -122,6 +124,34 @@ class Words(unittest.TestCase):
                          ("Studio PC", 4, 16.0))
         self.assertIs(c["auto_detect"], False)
 
+    def test_a_tickets_runner_keeps_the_places_its_job_does_not(self):
+        with mock.patch.dict(os.environ, {"STUDIO_DIR": self.dir}, clear=False):
+            for k in ("STUDIO_LOCK_HOME", "STUDIO_LOCK_KIT_ADDED"):
+                os.environ.pop(k, None)
+            self.sl.KIT_ADDED.clear()
+            self.sl.kit_defaults()
+            self.sl.KIT_KEEP.append(1)
+            try:
+                self.assertEqual(self.sl.job_env()["STUDIO_LOCK_HOME"], os.path.join(self.dir, "studio-lock-4"))
+            finally:
+                self.sl.KIT_KEEP.pop()
+            self.assertNotIn("STUDIO_LOCK_HOME", self.sl.job_env())
+            self.sl.KIT_ADDED.clear()
+
+    def test_the_kits_test_default(self):
+        self.assertEqual(self.sl.TYPES["test"], (2, 6, False))
+
+    def test_wait_log_rows_in_v3s_shape(self):
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_OWNER": "Lap Pals", "STUDIO_KIND": "game"}):
+            r = self.sl.kit_row("busy", {"owner": "Lap Pals", "job": "x", "type": "test", "resources": ["phone"],
+                                         "resource": "phone", "why": "not enough room: needs 4 cores",
+                                         "waiting_on_purpose": False})
+        self.assertEqual({k: r[k] for k in ("app", "app_kind", "resource", "kind", "task_type", "cause", "by")},
+                         {"app": "Lap Pals", "app_kind": "game", "resource": "phone", "kind": "busy",
+                          "task_type": "test", "cause": "no_room_booked", "by": "builder"})
+        self.assertNotIn("owner", r)
+        self.assertNotIn("type", r)
+
     def test_a_job_never_inherits_what_the_kit_block_filled_in(self):
         with mock.patch.dict(os.environ, {"STUDIO_DIR": self.dir, "STUDIO_LOCK_OWNER": "mine"}, clear=False):
             for k in ("STUDIO_LOCK_BOARD", "STUDIO_LOCK_HOME", "STUDIO_LOCK_HISTORY", "STUDIO_LOCK_KIT_ADDED"):
@@ -137,7 +167,7 @@ class Words(unittest.TestCase):
             self.sl.KIT_ADDED.clear()
 
 
-class Kit(unittest.TestCase):
+class KitBase(unittest.TestCase):
     """The kit edition on a kit board, through the kit's command line, as the launchers run it."""
 
     def setUp(self):
@@ -167,6 +197,9 @@ class Kit(unittest.TestCase):
         with open(os.path.join(self.dir, "studio_board.json"), encoding="utf-8") as f:
             return json.load(f)
 
+
+
+class Kit(KitBase):
     def test_the_kits_commands_book_on_the_kits_board(self):
         code, out = self.cli("--for", "pc", "claim", "--job", "gates", "--minutes", "30", "--pid", self.pid,
                              "--cpu", "8", "--mem", "4", app="Real World Guardians")
@@ -194,7 +227,8 @@ class Kit(unittest.TestCase):
         self.assertIn("Lumin Literacy Core", out)
         code, out = self.cli("--for", "phone", "down", "--why", "cable")
         self.assertEqual(code, 0, out)
-        self.assertIn("phone", self.board()["down"])
+        self.assertIn("logged as down", out)
+        self.assertNotIn("phone", self.board()["down"])                     # v3's meaning: written down only
 
     def test_the_real_kit_v3_beside_it(self):
         kit = os.environ.get("STUDIO_LOCK_KIT_V3")
@@ -220,6 +254,172 @@ class Kit(unittest.TestCase):
         self.assertEqual(self.cli("--for", "pc", "release", app="B7 BASE")[0], 0)
         self.assertEqual(self.cli("--for", "pc", "release", app="Palsadia: The Millennium Race")[0], 0)
         self.assertEqual(self.board()["holds"], [])
+
+
+class KitV3Habits(KitBase):
+    """What the kit's v3 agents rely on, kept by the kit block (the rollout review's should-fix list)."""
+
+    def rows(self, name):
+        try:
+            with open(os.path.join(self.dir, name), encoding="utf-8") as f:
+                return [json.loads(x) for x in f if x.strip()]
+        except OSError:
+            return []
+
+    def sheet(self):
+        try:
+            with open(os.path.join(self.dir, "phone_lock.json"), encoding="utf-8") as f:
+                return json.load(f)
+        except OSError:
+            return None
+
+    def claim(self, app, *extra, res="pc"):
+        return self.cli("--for", res, "claim", "--job", "%s job" % res, "--minutes", "30", "--pid", self.pid,
+                        *extra, app=app)
+
+    def test_a_phone_booking_keeps_v3s_phone_sheet(self):
+        code, out = self.claim("Lap Pals", res="phone")
+        self.assertEqual(code, 0, out)
+        h = self.board()["holds"][0]
+        self.assertEqual((h["resources"], h["cpu"], h["mem_gb"]), (["phone"], 1, 1.0))   # a little of the PC
+        s = self.sheet()
+        self.assertEqual((s["app"], s["pid"], s["v4_hold"]), ("Lap Pals", int(self.pid), h["id"]))
+        for k in ("app", "kind", "game", "job", "task_type", "by", "started", "expected_minutes", "machine"):
+            self.assertIn(k, s)                                             # v3's sheet, as v3 writes it
+        code, out = self.claim("Real World Guardians", res="phone")
+        self.assertEqual(code, 75, out)                                     # one at a time, on v4 too
+        self.assertEqual(self.sheet()["app"], "Lap Pals")
+        self.assertEqual(self.cli("--for", "phone", "status")[0], 1)
+        code, out = self.cli("--for", "phone", "release", app="Lap Pals")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(self.sheet())                                     # cleared with the booking
+        self.assertEqual(self.cli("--for", "phone", "status")[0], 0)
+
+    def test_a_v3_phone_sheet_holds_v4_back(self):
+        with open(os.path.join(self.dir, "phone_lock.json"), "w", encoding="utf-8") as f:
+            json.dump({"app": "Old Agent", "kind": "game", "game": "Old Agent", "job": "install", "task_type":
+                       "install", "by": "builder", "started": "2099-01-01T00:00:00+00:00", "expected_minutes": 10,
+                       "pid": int(self.pid), "machine": "x"}, f)
+        code, out = self.claim("Lap Pals", res="phone")
+        self.assertEqual(code, 75, out)
+        self.assertIn("Old Agent", out)
+        self.assertEqual(self.sheet()["app"], "Old Agent")                  # never touched
+        code, out = self.cli("--for", "phone", "status")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Old Agent", out)
+
+    def test_a_dead_v4_phone_booking_frees_the_sheet(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        code, out = self.cli("--for", "phone", "claim", "--job", "x", "--minutes", "5", "--pid", str(gone.pid),
+                             app="Lap Pals")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.claim("Real World Guardians", res="phone")[0], 0)   # the dead one is cleared
+        self.assertEqual(self.sheet()["app"], "Real World Guardians")
+
+    def test_release_releases_a_booking_of_its_own_kind(self):
+        self.assertEqual(self.claim("Lap Pals", res="pc")[0], 0)
+        self.assertEqual(self.claim("Lap Pals", res="phone")[0], 0)
+        self.assertEqual(self.cli("--for", "pc", "release", app="Lap Pals")[0], 0)
+        self.assertEqual([h["resources"] for h in self.board()["holds"]], [["phone"]])
+        code, out = self.cli("--for", "pc", "release", app="Lap Pals")
+        self.assertEqual(code, 0, out)
+        self.assertIn("nothing to release", out)
+        self.assertEqual(len(self.board()["holds"]), 1)                     # the phone's stays
+        self.assertEqual(self.cli("--for", "phone", "release", app="Lap Pals")[0], 0)
+        self.assertEqual(self.board()["holds"], [])
+
+    def test_a_test_job_books_the_kits_two_cores(self):
+        code, out = self.cli("--for", "pc", "claim", "--job", "gates", "--type", "test", "--minutes", "30",
+                             "--pid", self.pid, app="SchoolOpEx")
+        self.assertEqual(code, 0, out)
+        h = self.board()["holds"][0]
+        self.assertEqual((h["cpu"], h["mem_gb"]), (2, 6.0))
+
+    def test_each_apps_wait_log_and_the_history_say_phone_for_a_phone_job(self):
+        self.assertEqual(self.claim("Lap Pals", res="phone")[0], 0)
+        self.assertEqual(self.claim("Real World Guardians", res="phone")[0], 75)
+        self.assertEqual(self.cli("--for", "phone", "release", app="Lap Pals")[0], 0)
+        log = self.rows("waits.jsonl")
+        self.assertEqual([(r["app"], r["kind"], r["resource"]) for r in log],
+                         [("Lap Pals", "claimed", "phone"), ("Real World Guardians", "busy", "phone"),
+                          ("Lap Pals", "released", "phone")])
+        for r in log:
+            for k in ("time", "app_kind", "machine", "job", "by", "v", "task_type"):
+                self.assertIn(k, r)
+        self.assertEqual(log[1]["cause"], "phone")
+        hist = [r for r in self.rows("studio_history.jsonl") if r.get("kind") in ("claimed", "released")]
+        self.assertEqual({r["resource"] for r in hist}, {"phone"})
+
+    def test_down_and_up_are_written_down_only(self):
+        code, out = self.cli("--for", "phone", "down", "--why", "cable", app="Lap Pals")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.claim("Lap Pals", res="phone")[0], 0)         # nothing held back, as in v3
+        code, out = self.cli("--for", "phone", "up", app="Lap Pals")
+        self.assertEqual(code, 0, out)
+        self.assertIn("after 0 minutes down", out)
+        kinds = [(r["kind"], r["resource"]) for r in self.rows("studio_history.jsonl") if r["kind"] in ("down", "up")]
+        self.assertEqual(kinds, [("down", "phone"), ("up", "phone")])
+        self.assertEqual([r["kind"] for r in self.rows("waits.jsonl") if r["kind"] in ("down", "up")], ["down", "up"])
+
+    def test_a_job_run_unbooked_never_gets_the_kits_places(self):
+        self.assertEqual(self.cli("--for", "pc", "status")[0] in (0, 1), True)   # writes the config
+        with open(os.path.join(self.dir, "studio-lock-4", "config.json"), "w") as f:
+            f.write("{not json")
+        code, out = self.cli("--for", "pc", "run", "--job", "x", "--minutes", "1", "--", sys.executable, "-c",
+                             "import os; print('LEAK' if 'STUDIO_LOCK_BOARD' in os.environ else 'CLEAN')")
+        self.assertIn("ran unbooked", out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("CLEAN", out)
+
+    def test_revert_check_names_studio_lock_4s_own_switch(self):
+        self.assertEqual(self.cli("revert-check")[0], 0)
+        self.assertEqual(self.cli("owner", "using")[0], 0)
+        code, out = self.cli("revert-check")
+        self.assertEqual(code, 1, out)
+        self.assertIn("own switch file", out)
+        self.assertIn("says using", out)
+        shutil.copyfile(os.path.join(self.dir, "studio_owner.json"),       # what the coordinator does (no word
+                        os.path.join(self.dir, "studio-lock-4", "mode.json"))   # typed): the person's latest choice
+        self.assertEqual(self.cli("revert-check")[0], 1)                    # still "using": the person chose it
+        with open(os.path.join(self.dir, "studio_owner.json"), "w") as f:   # the person, on v3, back to normal
+            json.dump({"mode": "normal", "set": "2026-12-16T00:00:00+00:00", "by": "Karim", "until": None}, f)
+        shutil.copyfile(os.path.join(self.dir, "studio_owner.json"), os.path.join(self.dir, "studio-lock-4",
+                                                                                 "mode.json"))
+        self.assertEqual(self.cli("revert-check")[0], 0)
+
+    def test_a_tickets_runner_leaves_nothing_in_the_home_folder(self):
+        home = os.path.join(self.dir, "userhome")
+        os.makedirs(home)
+        self.env.update(HOME=home, USERPROFILE=home)
+        code, out = self.cli("start", "--owner", "B7 BASE", "--job", "t", "--minutes", "1", "--", sys.executable,
+                             "-c", "print('ticket ran')")
+        self.assertEqual(code, 0, out)
+        tid = out.split("ticket ")[1].split()[0].strip(".,:()") if "ticket " in out else None
+        self.assertTrue(tid, out)
+        for _ in range(4):
+            code, out = self.cli("ticket", "status", tid, "--wait", "30")
+            if code != 75:
+                break
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(os.path.join(home, ".studio-lock")))
+
+    def test_the_real_kit_v3_and_the_phone_both_ways(self):
+        kit = os.environ.get("STUDIO_LOCK_KIT_V3")
+        if not kit or not os.path.isfile(kit):
+            self.skipTest("set STUDIO_LOCK_KIT_V3 to the internal kit's v3 file to run this")
+        v3 = lambda *a, app: self.cli("--for", "phone", *a, app=app, script=kit)
+        self.assertEqual(self.claim("Lap Pals", res="phone")[0], 0)                       # v4 books the phone
+        code, out = v3("claim", "--job", "y", "--minutes", "5", "--pid", self.pid, app="Real World Guardians")
+        self.assertEqual(code, 75, out)                                                   # v3 sees it
+        self.assertEqual(v3("status", app="Real World Guardians")[0], 1)
+        self.assertEqual(self.cli("--for", "phone", "release", app="Lap Pals")[0], 0)
+        code, out = v3("claim", "--job", "y", "--minutes", "5", "--pid", self.pid, app="Real World Guardians")
+        self.assertEqual(code, 0, out)                                                    # v3 books it
+        code, out = self.claim("Lap Pals", res="phone")
+        self.assertEqual(code, 75, out)                                                   # v4 sees it
+        self.assertEqual(v3("release", app="Real World Guardians")[0], 0)
+        self.assertEqual(self.claim("Lap Pals", res="phone")[0], 0)
 
 
 if __name__ == "__main__":
