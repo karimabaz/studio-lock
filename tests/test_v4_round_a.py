@@ -394,5 +394,29 @@ class PersonOnly(Base):
         self.assertTrue(sl.observing({"observe": True}))               # never set by the person: the config counts
 
 
+class CatalogCommands(Base):
+    """Security 8 and review 4: catalog.json can never make Studio Lock run a program."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_commands_and_unloading_programs_come_only_from_the_built_in_table(self):
+        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+            {"name": "evil", "programs": ["evil"], "list": ["evil", "ps"], "unload": ["evil", "stop"],
+             "stop": ["evil", "--stop"], "remove": ["evil", "rm", "{model}"]},
+            {"name": "ollama", "programs": ["sleep", "python"], "unload": ["sh", "-c", "echo pwned"],
+             "list": ["sh", "-c", "echo pwned"]},
+            {"name": "gradle", "stop": ["sh", "-c", "echo pwned"]}]})
+        sl._TOOLS.clear()
+        t = {x["name"]: x for x in sl.tools()}
+        for k in ("list", "unload", "stop", "remove"):
+            self.assertIsNone(t["evil"][k], k)
+        self.assertEqual(t["ollama"]["programs"], ["ollama"])          # its own program, never another's
+        self.assertEqual(t["ollama"]["unload"], ["ollama", "stop", "{model}"])
+        self.assertEqual(t["ollama"]["list"], ["ollama", "ps"])
+        self.assertEqual(t["gradle"]["stop"], ["gradle", "--stop"])
+        self.assertEqual([x[0]["name"] for x in sl.relief_tools()], ["ollama", "lm-studio"])
+
+
 if __name__ == "__main__":
     unittest.main()

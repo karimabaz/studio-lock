@@ -6855,11 +6855,14 @@ TOOL_CATEGORIES = ("llm", "image", "video", "audio", "3d", "media", "engine", "b
 TYPE_OF_CATEGORY = {"llm": "ai", "image": "ai", "audio": "ai", "3d": "render", "video": "render", "media": "render"}
 KNOB_OK = re.compile(r"^[A-Z][A-Z0-9_]{0,62}(THREADS|JOBS|WORKERS|PROCS|LEVEL|COUNT|PARALLEL)$")
 _TOOLS = {}
+CATALOG_COMMANDS = ("list", "unload", "stop", "remove")
 
 
 def tools():
     """The catalog: the built-in table plus catalog.json beside the config. Read again when that file changes; a bad
-    entry is skipped (and the history says why), never fatal."""
+    entry is skipped (and the history says why), never fatal. catalog.json may add tools and give names, categories,
+    programs, ports, models and width knobs; commands (list, unload, stop, remove) come only from the built-in table,
+    and a built-in tool that has one keeps its own programs, so no file can make Studio Lock run something else."""
     cp = os.path.join(os.path.dirname(os.path.abspath(config_path())), "catalog.json")
     try:
         key = (cp, os.path.getmtime(cp))
@@ -6871,8 +6874,9 @@ def tools():
     for e in ((_read_json(cp, {}) or {}).get("tools") or []) if key[1] else []:
         try:
             out[e["name"]] = t = dict(out.get(e["name"]) or _tool(str(e["name"]), str(e["name"]), "build"))
+            own = any(t.get(k) for k in CATALOG_COMMANDS)    # a built-in tool with a command of its own
             for k, v in e.items():
-                if k not in t or k == "name":
+                if k not in t or k == "name" or k in CATALOG_COMMANDS or (k == "programs" and own):
                     continue
                 if k in ("friendly", "category"):
                     t[k] = str(v) if k == "friendly" or v in TOOL_CATEGORIES else t[k]
@@ -6882,9 +6886,6 @@ def tools():
                     t[k] = [str(x) for x in v if KNOB_OK.match(str(x))]
                 elif v is None or (isinstance(v, list) and all(isinstance(x, str) for x in v)):
                     t[k] = v
-            for k in ("list", "unload"):              # a tool unloads only through its own program
-                if t[k] and t[k][0].lower() not in [x.rstrip("*") for x in t["programs"]]:
-                    t[k] = None
         except (KeyError, TypeError, ValueError) as ex:
             log_event("catalog_skipped", why="%s: %s" % (type(ex).__name__, ex))
     for t in out.values():
@@ -8054,7 +8055,7 @@ def _relief(t, b, st, obs, tnow):
         old = [x for x in ((st.get("relief_cpu") or {}).get(name) or []) if isinstance(x, list) and x[0] is not None
                and tnow - x[1] >= RELIEF_QUIET_SECONDS]
         if not pids or now_cpu is None or not old or name in busy_words or \
-                name.split("-")[0] in busy_words or shutil.which(stop[0]) is None:
+                name.split("-")[0] in busy_words or exe(stop[0]) is None:
             continue
         if now_cpu - old[-1][0] > IDLE_CORES * (tnow - old[-1][1]):
             continue                                    # it worked in the last half minute: leave it alone
@@ -8064,14 +8065,15 @@ def _relief(t, b, st, obs, tnow):
             continue                                    # a request may be in flight (or it can't be told): leave it
         try:
             models = [None]
-            if ls:
-                out = subprocess.run(ls, capture_output=True, text=True, timeout=20).stdout.splitlines()[1:]
+            if ls and not obs:                          # observe-only runs nothing, not even the list
+                out = subprocess.run([exe(ls[0]) or ls[0]] + ls[1:], capture_output=True, text=True,
+                                     timeout=20).stdout.splitlines()[1:]
                 models = [x.split()[0] for x in out if x.split()]
             for m in models:
                 cmd = [x.replace("{model}", m) if m else x for x in stop]
                 text = "unload %s's idle model%s (%s) to free memory" % (name, " " + m if m else "s", " ".join(cmd))
                 if not obs:
-                    subprocess.run(cmd, capture_output=True, timeout=60)
+                    subprocess.run([exe(cmd[0]) or cmd[0]] + cmd[1:], capture_output=True, timeout=60)
                 audit("relief", text, done=not obs)
                 log_event("guard_relief", tool=name, model=m, done=not obs)
         except (OSError, subprocess.TimeoutExpired, IndexError) as e:

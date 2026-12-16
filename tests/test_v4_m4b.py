@@ -114,8 +114,8 @@ class Catalog(Base):
             {"programs": "no name: skipped"}]})
         t = {x["name"]: x for x in sl.tools()}
         self.assertEqual(t["mytool"]["knobs"], ["MYTOOL_THREADS"])     # only worker counts
-        self.assertIsNone(t["mytool"]["unload"])                       # only through its own program
-        self.assertEqual(t["mytool"]["list"], ["mytool", "ps"])
+        self.assertIsNone(t["mytool"]["unload"])                       # commands only from the built-in table
+        self.assertIsNone(t["mytool"]["list"])
         self.assertEqual(t["ollama"]["friendly"], "Ollama (ours)")
         self.assertEqual(t["ollama"]["unload"], ["ollama", "stop", "{model}"])   # the rest kept
         self.assertEqual(sl.tool_of("mytool serve")["name"], "mytool")
@@ -140,13 +140,13 @@ class Catalog(Base):
         return calls
 
     def test_relief_unloads_only_an_idle_server_through_its_own_command(self):
-        self.assertEqual(self.relief(), [["ollama", "ps"], ["ollama", "stop", "llama3:8b"]])
+        self.assertEqual(self.relief(), [["/bin/ollama", "ps"], ["/bin/ollama", "stop", "llama3:8b"]])
         self.assertEqual(self.relief(inflight=True), [])               # a request in flight: left alone
         self.assertEqual(self.relief(inflight=None), [])               # can't tell: left alone
-        self.assertEqual(self.relief(obs=True), [["ollama", "ps"]])    # observe-only: written down, not done
+        self.assertEqual(self.relief(obs=True), [])                    # observe-only: written down, nothing run
         rows = audit_rows(self.home)
         self.assertEqual([(r["action"], r["done"]) for r in rows], [("relief", True), ("relief", False)])
-        self.assertEqual(self.relief(cmd="LM Studio"), [["lms", "unload", "--all"]])
+        self.assertEqual(self.relief(cmd="LM Studio"), [["/bin/lms", "unload", "--all"]])
 
     def test_the_guard_asks_for_relief_only_after_a_quiet_half_minute_and_outside_its_lock(self):
         st, t0 = {}, time.time()
