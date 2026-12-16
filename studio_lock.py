@@ -3303,8 +3303,9 @@ def safe_output():
 SCRIPT_FILE = os.path.abspath(__file__)
 WSL_PATH_VARS = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY")
 WSL_STAND_IN = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read()"
-WSL_STAND_IN_AWAKE = ("import ctypes, os, sys; ctypes.windll.kernel32.SetThreadExecutionState(0x80000001); "
-                      "print(os.getpid(), flush=True); sys.stdin.read()")   # keeps Windows awake while it lives
+WSL_STAND_IN_AWAKE = ("import os, sys\ntry:\n    import ctypes\n    ctypes.windll.kernel32.SetThreadExecutionState("
+                      "0x80000001)\nexcept Exception:\n    pass\nprint(os.getpid(), flush=True)\nsys.stdin.read()")
+# (the second keeps Windows awake while it lives; if it can't, the booking still works)
 WSL_NOT_FOUND = (9009, 9009 & 0xFF)   # the exit code of the Microsoft Store's "Python was not found" stand-in
 
 
