@@ -19,6 +19,8 @@ the computer stays usable. Below, `studio_lock` stands for `python3 /path/to/stu
   Then `studio_lock ticket status <ticket> --wait 40` (exit 75: not finished yet, ask again). Never start the same
   command twice while its ticket waits or runs.
 - `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
+- `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
+  makes and how to undo it (`studio_lock setup --undo`).
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop

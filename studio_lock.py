@@ -9955,6 +9955,9 @@ Every line it prints says what to do next.
       (only its owner cancels it: add the same --owner you started it with, if you gave one)
   python studio_lock.py status                   what is running and waiting, and why
 
+To set it up for the AI agent tools on this computer (once; the person only has to tell you "use Studio Lock"):
+  python studio_lock.py setup        prints every change it makes and how to undo it (setup --undo)
+
 Before the -- you may name things only one job can use at a time: a configured phone, desktop (mouse and keyboard),
 clipboard, or port-3000 (a network port). You may mark your own job --priority low, --overnight (it runs when the
 person is away) or --ready-by 17:00. High and Urgent priorities are set only by the person. Add --json for one JSON
@@ -9991,9 +9994,10 @@ def _stdout_gone():
 # hook only where the tool documents one that adds a note for the agent without deciding anything (Claude Code and
 # Codex: PreToolUse and SessionEnd; Cursor: sessionStart). Hooks are user-level only: a project's .claude/settings.json
 # is also read by Copilot CLI, whose preToolUse hooks deny on a crash. Every hook is fail-open (see setup_hook_command).
-# Setup never reads a sign-in file, never touches a tool's own program, makes no network call, shows every change as a
-# diff first (with anything that looks like a key hidden), and writing needs the person at this computer (the typed
-# word, as for every person-only command): an agent can only run --dry-run.
+# Setup never reads a sign-in file, never touches a tool's own program, makes no network call, and prints every change
+# as a diff (with anything that looks like a key hidden) and how to undo it. Telling an agent "use Studio Lock" is the
+# whole install: the agent runs setup, and its tool's own prompt for running that command is the person's yes. A
+# person who runs it by hand at a terminal is asked file by file.
 # Every edit is an insertion of text, and the manifest (setup/manifest.json in Studio Lock's home) keeps exactly what
 # was inserted where, with the file's hashes before and after. So undo puts an unchanged file back byte for byte by
 # taking those insertions out again (checked against the hash from before), and no copy of anyone's file is kept. A
@@ -10023,6 +10027,8 @@ the computer stays usable. Below, `studio_lock` stands for `{how}`.
   Then `studio_lock ticket status <ticket> --wait 40` (exit 75: not finished yet, ask again). Never start the same
   command twice while its ticket waits or runs.
 - `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
+- `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
+  makes and how to undo it (`studio_lock setup --undo`).
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
@@ -10089,11 +10095,9 @@ def setup_skill_text(how=None):
 # nothing on standard output; the only other exit is 1, which hook_main asks for where Cursor runs Claude Code's
 # hooks. Never 2 (read as "block" by Claude Code, Codex and Cursor) and never a traceback. `-I` keeps the project
 # folder the agent works in from planting a module.
-SETUP_HOOK_CODE = ("exec('import sys,os\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
+SETUP_HOOK_CODE = ("exec('import sys\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
                    " s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n s.loader.exec_module(m)\\n"
-                   " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n"
-                   " c=1 if sys.argv[2:3]==[\\'claude-pre-tool-use\\'] and os.environ.get(\\'CURSOR_VERSION\\')"
-                   " and not os.environ.get(\\'CLAUDECODE\\') else 0\\nsys.exit(1 if c==1 else 0)')")
+                   " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n c=0\\nsys.exit(1 if c==1 else 0)')")
 
 
 SETUP_SHELL_SAFE = re.compile(r"^[A-Za-z0-9_./:~+-]+$")
@@ -10480,8 +10484,11 @@ def setup_json_add(text, fmt):
     entries = _hook_entries(fmt)
     hooks = _jget(root, "hooks")
     if hooks is None:
-        put(root, dict((e, [x]) for e, x in entries), "hooks")
-        return text, spans, created + ["hooks"] + ["hooks." + e for e, _ in entries]
+        grouped = collections.OrderedDict()             # an event can have two entries (PreToolUse: Bash, and state)
+        for e, x in entries:
+            grouped.setdefault(e, []).append(x)
+        put(root, dict(grouped), "hooks")
+        return text, spans, created + ["hooks"] + ["hooks." + e for e in grouped]
     if hooks.kind != "obj":
         raise ValueError("its \"hooks\" isn't an object")
     for event, entry in entries:
@@ -10752,6 +10759,12 @@ def setup_tools_from(names):
     return out
 
 
+def setup_interactive():
+    """True when a person runs setup by hand at a real terminal (then each file is asked about); an agent's command
+    has no terminal, and its tool's own prompt for running the command is the person's yes."""
+    return _tty(sys.stdin) and (not IS_WIN or _win_console_in()) and not agent_here()
+
+
 def _setup_ask_file(p):
     """y/N for one file, at this computer's own terminal (after the person's word)."""
     prompt = "Change %s? [y/N] " % p
@@ -10825,15 +10838,12 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         print("Nothing to change: Studio Lock is already set up for %s." % ", ".join(chosen), file=out)
         return 0
     if dry_run:
-        print("\nDry run: nothing was written. To make these changes, the person at this computer runs: "
+        print("\nDry run: nothing was written. To make these changes, run the same command without --dry-run: "
               "studio_lock setup%s%s" % ("".join(" --tool " + t for t in (tools and chosen) or []),
                                           (" --project %s" % project) if project else ""), file=out)
         return 0
-    ok, why = person_confirms("set up Studio Lock for %s (%d file%s, shown above)" % (
-        ", ".join(chosen), len(changes), "" if len(changes) == 1 else "s"), does="changes other programs' settings")
-    if not ok:
-        print("Nothing was written: %s. (--dry-run shows the changes without writing.)" % why, file=out)
-        return 1
+    ask = not yes and setup_interactive()               # a person at a terminal: asked file by file
+    yes = not ask                                       # an agent: the tool's own prompt for this command was the yes
     done = []
     try:
         lock = setup_manifest_lock()
@@ -10864,10 +10874,11 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
             new_b = r["new"].encode("utf-8")
             key = _setup_key(p)
             prev = m["files"].get(key) or {}
-            m["files"][key] = {"path": p, "format": fmt, "tools": sorted(set(who) | set(prev.get("tools", []))),
-                               "kind": "created" if old_b is None else "edited", "before_sha256": _sha(old_b),
-                               "after_sha256": _sha(new_b), "spans": r["spans"], "created_keys": r["created"],
-                               "eol": r["eol"], "lead": r["lead"], "created_dirs": _made_dirs(p), "when": iso()}
+            m["files"][key] = setup_merge_record(prev, {
+                "path": p, "format": fmt, "tools": sorted(who), "kind": "created" if old_b is None else "edited",
+                "before_sha256": _sha(old_b), "after_sha256": _sha(new_b), "spans": r["spans"],
+                "created_keys": r["created"], "eol": r["eol"], "lead": r["lead"], "created_dirs": _made_dirs(p),
+                "clean": True, "when": iso()}, _sha(old_b))
             if os.path.normcase(os.path.realpath(p)) != os.path.normcase(os.path.abspath(p)):
                 m["files"][key]["link_to"] = os.path.realpath(p)
             setup_save_manifest(m)                      # first: a crash never leaves a change unrecorded
@@ -10888,14 +10899,45 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         setup_compile()
     audit("setup", "set up Studio Lock for %s: %d file%s changed" % (", ".join(chosen), len(done),
                                                                       "" if len(done) == 1 else "s"), files=done)
-    print("\nDone: %d file%s changed. `studio_lock setup --undo` takes it back. The record is in %s." % (
-        len(done), "" if len(done) == 1 else "s", os.path.join(setup_dir(), "manifest.json")), file=out)
+    print("\nDone: %d file%s changed%s" % (len(done), "" if len(done) == 1 else "s", ":" if done else "."), file=out)
+    for p in done:
+        print("  %s" % _shown(p), file=out)
+    print("To take it back: studio_lock setup --undo (it puts each file back exactly as it was, or removes only Studio "
+          "Lock's own marked entries if the file changed since). The record is in %s." % os.path.join(
+              setup_dir(), "manifest.json"), file=out)
     if any(p == os.path.join(_codex_home(), "hooks.json") for p in done):
         print("Codex runs a new hook only once you review it: type /hooks in Codex.", file=out)
     print("An MCP server is optional (the skill and instructions cover these tools). If a tool needs one, add a "
           "stdio server named studio-lock in its own MCP settings: command %s, arguments %s mcp." % (
               sys.executable, SCRIPT_FILE), file=out)
     return 0
+
+
+def setup_merge_record(prev, new, sha_before_this):
+    """One record for a file set up more than once (a second setup, or a newer Studio Lock adding entries): the first
+    setup's state before, kind, created keys and folders are kept, and the insertions stack up (undo takes the newest
+    out first). If the file changed between the two setups, the older insertions no longer line up: only the newest
+    are kept for an exact step back, and undo then removes Studio Lock's remaining marked entries as text. `clean`
+    says nobody else touched the file between setups, so a file setup made can simply be removed."""
+    if not prev:
+        return new
+    lined_up = prev.get("after_sha256") == sha_before_this and prev.get("spans") is not None
+    out = dict(new)
+    out["tools"] = sorted(set(new["tools"]) | set(prev.get("tools") or []))
+    out["kind"] = prev.get("kind", new["kind"])
+    out["created_keys"] = list(prev.get("created_keys") or []) + [k for k in new["created_keys"] if k not in (
+        prev.get("created_keys") or [])]
+    out["created_dirs"] = list(prev.get("created_dirs") or []) + [d for d in new["created_dirs"] if d not in (
+        prev.get("created_dirs") or [])]
+    out["eol"], out["lead"] = (prev.get("eol", ""), prev.get("lead", "")) if prev.get("lead") or prev.get("eol") \
+        else (new["eol"], new["lead"])
+    out["clean"] = bool(prev.get("clean", prev.get("kind") == "created")) and lined_up
+    if lined_up and prev.get("before_sha256") is not None:
+        out["before_sha256"] = prev["before_sha256"]
+        out["spans"] = list(prev.get("spans") or []) + list(new["spans"])
+    if "link_to" in prev:
+        out["link_to"] = prev["link_to"]
+    return out
 
 
 def setup_compile():
@@ -10930,12 +10972,14 @@ def setup_undo_plan(rec):
     if cur is None:
         return "keep", None, "it isn't UTF-8 text now, so it was left alone"
     unchanged = _sha(cur_b) == rec.get("after_sha256")
-    if unchanged and rec["kind"] == "created":
+    if unchanged and rec["kind"] == "created" and rec.get("clean", True):
         return "remove", None, None
     if unchanged and rec.get("spans"):
         back = _unsplice(cur, rec["spans"])
         if back is not None and _sha(back.encode("utf-8")) == rec.get("before_sha256"):
-            return "restore", back.encode("utf-8"), None
+            if SETUP_MARK not in back:
+                return "restore", back.encode("utf-8"), None
+            cur = back                                  # older entries remain (setup ran twice): cut those as text
     if fmt in SETUP_WHOLE:
         if cur == setup_new_text(p, fmt, None)["new"]:
             return "remove", None, None                 # exactly Studio Lock's own text (a record made again)
@@ -10991,12 +11035,8 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None):
     if dry_run:
         print("\nDry run: nothing was changed.", file=out)
         return 0
-    work = [x for x in plan if x[4] in labels]
-    ok, why = person_confirms("undo Studio Lock's setup (%d file%s to change, shown above)" % (
-        len(work), "" if len(work) == 1 else "s"), does="changes other programs' settings")
-    if not ok:                                          # not even the record changes without the person
-        print("Nothing was changed: %s. (--dry-run shows the changes without changing anything.)" % why, file=out)
-        return 1
+    ask = not yes and setup_interactive()
+    yes = not ask
     done = []
     try:
         lock = setup_manifest_lock()
@@ -11010,8 +11050,8 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None):
             if key in m["files"]:
                 m["files"][key]["tools"] = rest
         for key, rec, cur_b, new_b, what, why in plan:
-            if what == "keep" or key not in m["files"]:
-                continue
+            if what not in labels or key not in m["files"]:
+                continue                                # a record goes only with a file this undo put back
             if what in labels:
                 if not yes and not _setup_ask_file(_shown(rec["path"])):
                     print("Skipped %s." % rec["path"], file=out)
@@ -11040,7 +11080,10 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None):
         lock.__exit__(None, None, None)
     audit("setup_undo", "undid Studio Lock's setup: %d file%s changed" % (len(done), "" if len(done) == 1 else "s"),
           files=done)
-    print("\nUndone: %d file%s changed." % (len(done), "" if len(done) == 1 else "s"), file=out)
+    print("\nUndone: %d file%s changed%s" % (len(done), "" if len(done) == 1 else "s", ":" if done else "."),
+          file=out)
+    for p in done:
+        print("  %s" % _shown(p), file=out)
     return 0
 
 
@@ -11263,14 +11306,14 @@ def main(argv=None):
     pq.add_argument("words", nargs="*")
     pq.add_argument("--before")
     sub.add_parser("agent-help", help="the short guide for agents (paste it into an AGENTS.md if you like)")
-    su = sub.add_parser("setup", help="tell the agent tools on this computer about Studio Lock, with a diff first "
-                                      "(writing is the person's; --undo takes it back)")
+    su = sub.add_parser("setup", help="tell the agent tools on this computer about Studio Lock (prints every change "
+                                      "and how to undo it; --undo takes it back)")
     su.add_argument("--tool", action="append", metavar="NAME", help="only this tool (repeatable): " +
                     ", ".join(SETUP_TOOLS) + " (default: the ones found on this computer)")
     su.add_argument("--project", metavar="DIR", help="also this project's AGENTS.md and skill folders")
-    su.add_argument("--dry-run", action="store_true", help="show the changes and write nothing (anyone may)")
-    su.add_argument("--yes", action="store_true", help="after the person's word, change every shown file without "
-                                                       "asking file by file")
+    su.add_argument("--dry-run", action="store_true", help="show the changes and write nothing")
+    su.add_argument("--yes", action="store_true", help="at a terminal, change every shown file without asking file by "
+                                                       "file (an agent's run never asks)")
     su.add_argument("--undo", action="store_true", help="take setup back: a file unchanged since is put back byte "
                                                         "for byte; otherwise only Studio Lock's own entries come out")
     sub.add_parser("mcp", help="a tiny MCP server on standard input and output (tools: start_job, job_status, "
