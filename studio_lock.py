@@ -9767,6 +9767,14 @@ def _count(kind, flag, least):
     return read
 
 
+def _stdout_gone():
+    try:
+        sys.stdout.flush()
+        return False
+    except OSError:
+        return True
+
+
 def main_quiet_pipe():
     """main(), where a reader that leaves early (`status --json | head`) is no error and prints no traceback. (Kept
     out of the file's last lines: a restarting Studio Lock looks for its ending there.)"""
@@ -9774,7 +9782,9 @@ def main_quiet_pipe():
         code = main()
         sys.stdout.flush()
         return code
-    except BrokenPipeError:
+    except OSError as e:                                # Windows says EINVAL where others say the pipe broke
+        if not isinstance(e, BrokenPipeError) and not (e.errno in (errno.EPIPE, errno.EINVAL) and _stdout_gone()):
+            raise
         try:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         except OSError:
