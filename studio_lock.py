@@ -716,10 +716,14 @@ def pid_alive(pid):
         return bool(ok) and code.value == 259  # STILL_ACTIVE
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
+        return True
+    try:                                                # Linux: a zombie (ended, not yet reaped) is gone
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+    except (OSError, IndexError):
         return True
 
 
@@ -882,19 +886,38 @@ def normalize_board(b):
     return b
 
 
-def hold_stale(h):
-    """Only a booking whose process is gone is removed. A long job keeps its booking and shows as late."""
-    if h.get("host") not in (None, socket.gethostname()):
-        return None
-    if not pid_alive(h.get("pid")):
-        return "its process %s is no longer running" % h.get("pid")
-    started = pid_start(h.get("pid"))
-    if h.get("pid_start") is not None and started is not None and started != h["pid_start"]:
-        return "its process id %s now belongs to a different process" % h.get("pid")
+def same(q, me):
+    """Is this queue entry the request `me`: (owner, job), or (owner, job, ticket) for a ticket (Studio Lock 4)."""
+    t = me[2] if len(me) > 2 else None
+    return q.get("ticket") == t and (t is not None or (q.get("owner"), q.get("job")) == tuple(me[:2]))
+
+
+def proc_gone(pid, start):
+    if not pid_alive(pid):
+        return "its process %s is no longer running" % pid
+    now_start = pid_start(pid)
+    if start is not None and now_start is not None and now_start != start:
+        return "its process id %s now belongs to a different process" % pid
     return None
 
 
-def tidy(b):
+def hold_stale(h):
+    """Only a booking whose process is gone is removed. A long job keeps its booking and shows as late. A ticket's
+    booking also lives while its job does, even if the runner that started the job was stopped."""
+    if h.get("host") not in (None, socket.gethostname()):
+        return None
+    why = proc_gone(h.get("pid"), h.get("pid_start"))
+    if why and h.get("job_pid") and not proc_gone(h["job_pid"], h.get("job_pid_start")):
+        return None
+    return why
+
+
+def tidy(b, activity=False):
+    if activity:
+        try:
+            note_activity(b)
+        except Exception as e:                          # watching for stuck jobs never breaks a booking
+            log_event("activity_skipped", why="%s: %s" % (type(e).__name__, e))
     keep = []
     for h in b["holds"]:
         why = hold_stale(h)
@@ -907,7 +930,9 @@ def tidy(b):
             keep.append(h)
     b["holds"] = keep
     ages = [(q, awake_minutes_since(q.get("seen"), q.get("seen_clock"))) for q in b["queue"]]
-    b["queue"] = [q for q, age in ages if age is not None and age < QUEUE_FORGET_MINUTES]
+    b["queue"] = [q for q, age in ages if age is not None and age < QUEUE_FORGET_MINUTES and not (
+        q.get("runner_pid") and q.get("host") in (None, socket.gethostname())
+        and proc_gone(q["runner_pid"], q.get("runner_start")))]   # a ticket whose runner died leaves the line
 
 
 def asked_cpu(e):
@@ -1348,9 +1373,9 @@ def elders_before(b, me):
     """Waiting jobs that keep their place (fair turns), oldest first. Only ones that started waiting before this job
     count, or two long waiters and one free slot would each yield to the other forever (the kit's 3.0.1 fix). Times
     are compared as times, never as text: offsets can differ."""
-    mine = next((q for q in b["queue"] if (q["owner"], q["job"]) == me), None)
+    mine = next((q for q in b["queue"] if same(q, me)), None)
     my_since = (parse_time(mine.get("since")) if mine else None) or now()
-    out = [(parse_time(q.get("since")), q) for q in b["queue"] if (q["owner"], q["job"]) != me]
+    out = [(parse_time(q.get("since")), q) for q in b["queue"] if not same(q, me) and q.get("lane") != "overnight"]
     out = [(t, q) for t, q in out if t is not None and t < my_since
            and (now() - t).total_seconds() / 60 >= FAIR_AFTER_MINUTES]
     return [q for _, q in sorted(out, key=lambda x: x[0])]
@@ -1385,7 +1410,7 @@ def free_after_floor(m, lv, b):
     return max(1.5, min(4.0, 0.1 * m["memory_gb"]), m["keep_memory_gb"] - max(0.0, using))
 
 
-def refusal_v4(b, me, c, names, lv, untracked, mode, m):
+def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
     if mode["mode"] == "paused":
         return "the person at this computer paused new jobs"
     if mode["mode"] == "using" and not is_light(c):
@@ -1393,7 +1418,7 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m):
     why = device_refusal(b, names, untracked)
     if why:
         return why
-    _, mem, gpu = booked(b)
+    gpu, mem = booked(b)[2], sum(counted_mem(h, beside) for h in b["holds"])
     if mem + c["mem_gb"] > m["budget_memory_gb"] + 1e-9:
         return ("not enough room in the shared memory: this job needs %.1f GB (%s); %.1f GB of %.0f GB is free" %
                 (c["mem_gb"], c.get("basis") or c["source"], max(0.0, m["budget_memory_gb"] - mem),
@@ -1448,29 +1473,30 @@ def planner_knowledge():
         return Knowledge()
 
 
-def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m):
-    """Why the planner lets a waiting job go first, or None (start now)."""
+def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=None, me_entry=None):
+    """Why the planner lets a waiting job go first, or None (start now). `weigh(entry)` multiplies a job's weight by
+    its priority level (Studio Lock 4, milestone 3)."""
     t0 = time.perf_counter()
     try:
-        def entry(i, owner, job, kind, cost, res, stated, waited, on_purpose):
+        def entry(i, owner, job, kind, cost, res, stated, waited, on_purpose, q=None):
             fp = fingerprint(owner, kind, job)
             w = dict(id=i, owner=owner, job=job, type=kind, cpu=asked_cpu(cost), mem_gb=float(cost["mem_gb"]),
                      gpu=bool(cost.get("gpu")), resources=list(res or []), waited=waited, blocked=on_purpose, fp=fp,
                      dur=k.minutes(fp, owner, kind, stated)[0], fail_p=k.fail_rate(fp))
-            w["weight"] = job_weight(w)
+            w["weight"] = job_weight(w) * (weigh(q) if weigh and q else 1.0)
             return w
-        mine = next((q for q in b["queue"] if (q["owner"], q["job"]) == me), None)
+        mine = next((q for q in b["queue"] if same(q, me)), None)
         waiting = [entry("me", me[0], me[1], task_type, c, names, minutes,
-                         minutes_since(mine["since"]) or 0.0 if mine else 0.0, blocked)]
+                         minutes_since(mine["since"]) or 0.0 if mine else 0.0, blocked, me_entry)]
         for i, q in enumerate(b["queue"]):
             age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
-            if (q["owner"], q["job"]) != me and age is not None and age < PLANNER_ACTIVE_MINUTES:
+            if not same(q, me) and age is not None and age < PLANNER_ACTIVE_MINUTES and q.get("lane") != "overnight":
                 waiting.append(entry("q%d" % i, q["owner"], q["job"], q.get("type") or "other", q, q.get("resources"),
                                      q.get("expected_minutes"), minutes_since(q.get("since")) or 0.0,
-                                     bool(q.get("waiting_on_purpose"))))
+                                     bool(q.get("waiting_on_purpose")), q))
         if len(waiting) == 1:
             return None
-        running = [dict(cpu=asked_cpu(h), mem_gb=float(h.get("mem_gb") or 0), gpu=bool(h.get("gpu")),
+        running = [dict(cpu=asked_cpu(h), mem_gb=counted_mem(h, m.get("beside")), gpu=bool(h.get("gpu")),
                         resources=h.get("resources") or [], type=h.get("type"),
                         finish=max(0.5, float(h.get("expected_minutes") or 0) - (minutes_since(h.get("started")) or 0)))
                    for h in b["holds"]]
@@ -1501,9 +1527,12 @@ def ends_at(h):
         return "unknown"
 
 
-def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False, cmd_key=None):
-    v4 = v4_owner(owner)
-    slow = not is_light(c) or c["gpu"]
+def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False, cmd_key=None, extra=None):
+    """One try. `extra` (milestone 3) carries a ticket's id, runner, lane, level and ready-by time onto its queue
+    entry and its booking."""
+    extra = {x: v for x, v in (extra or {}).items() if v is not None}
+    v4, night = v4_owner(owner), extra.get("lane") == "overnight"
+    slow = not is_light(c) or c["gpu"] or night
     if v4:                                              # memory is always read: it is the hard limit
         lv = live_v4(with_gpu=c["gpu"], with_cpu=slow)
     else:
@@ -1520,35 +1549,44 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     leftovers_now(cfg)
     mode = mode_now()
     held = legacy_holders(cfg, names)
-    me = (owner, job)
+    me = (owner, job, extra["ticket"]) if extra.get("ticket") else (owner, job)
     k = planner_knowledge() if v4 else None
+    pr = load_priorities() if v4 else None
+    hours = week_hours() if v4 and b["queue"] else {}
+    pres = presence(b) if night or any(q.get("lane") == "overnight" for q in b["queue"]) else None
     with BoardLock():
         b = load_board()
-        tidy(b)
+        tidy(b, activity=True)
+        q = next((q for q in b["queue"] if same(q, me)), None)
+        # Soft cores (v4) go on the board as 0, the ask kept in soft_cpu: v3 and the kit sum "cpu" against the
+        # core budget, so a soft booking must never take cores from them.
+        cores = dict(cpu=0, soft_cpu=c["cpu"]) if c.get("basis") else dict(cpu=c["cpu"])
+        entry = dict({"owner": owner, "job": job, "type": task_type, "resources": names, "mem_gb": c["mem_gb"],
+                      "gpu": c["gpu"], "expected_minutes": minutes, "waiting_on_purpose": blocked,
+                      "host": socket.gethostname()}, **dict(cores, **extra))
+        entry["since"] = (q or {}).get("since") or extra.get("since") or iso()
         if v4:
             m = machine(cfg, v4=True)
-            why = refusal_v4(b, me, c, names, lv, untracked, mode, m)
+            m["beside"] = pr["data"].get("stuck_beside_minutes")
+            why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
         else:
             why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
         why = held or why
-        if not why and k is not None:
-            why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m)
-        # Soft cores (v4) go on the board as 0, the ask kept in soft_cpu: v3 and the kit sum "cpu" against the
-        # core budget, so a soft booking must never take cores from them.
-        cores = dict(cpu=0, soft_cpu=c["cpu"]) if c.get("basis") else dict(cpu=c["cpu"])
+        if not why and night:
+            why = overnight_refusal(b, pres, lv, mode)
+        if not why and k is not None and pr["data"].get("mode", "auto") == "auto":
+            why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m,
+                                  weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
+        if not why and v4:
+            why = rank_refusal(b, entry, m, k, pr, pres, lv, mode, hours)
         if why:
-            q = next((q for q in b["queue"] if (q["owner"], q["job"]) == me), None)
+            entry.update(seen=iso(), seen_clock=clock_stamp())
             if q is None:
-                b["queue"].append(dict({"owner": owner, "job": job, "type": task_type, "resources": names,
-                                        "mem_gb": c["mem_gb"], "gpu": c["gpu"], "since": iso(),
-                                        "seen": iso(), "seen_clock": clock_stamp(), "expected_minutes": minutes,
-                                        "waiting_on_purpose": blocked}, **cores))
+                b["queue"].append(entry)
             else:
                 q.pop("soft_cpu", None)
-                q.update(dict({"seen": iso(), "seen_clock": clock_stamp(), "mem_gb": c["mem_gb"],
-                               "gpu": c["gpu"], "resources": names, "expected_minutes": minutes,
-                               "waiting_on_purpose": blocked}, **cores))
+                q.update({x: v for x, v in entry.items() if x != "since"})
             save_board(b)
             return False, why
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
@@ -1556,12 +1594,13 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 "host": socket.gethostname(), "mem_gb": c["mem_gb"], "gpu": c["gpu"],
                 "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
         hold.update(cores)
+        hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in")})
         if cmd_key:
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
             hold["cost_basis"] = c["basis"]
         b["holds"].append(hold)
-        b["queue"] = [q for q in b["queue"] if (q["owner"], q["job"]) != me]
+        b["queue"] = [q for q in b["queue"] if not same(q, me)]
         save_board(b)
         return True, hold
 
@@ -1572,8 +1611,11 @@ def waited_minutes(owner, job):
     return round(m, 1) if m is not None and m <= 2 * 24 * 60 else 0.0
 
 
+LAST_BUSY = {"why": None}
+
+
 def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, gpu=False, wait=0, via="claim",
-          cmd_key=None, command=None):
+          cmd_key=None, command=None, extra=None, quiet_busy=False):
     if minutes > MAX_HOLD_MINUTES:
         sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
     gpu = gpu or "gpu" in names            # check before "gpu" is taken out of the names, or it is lost
@@ -1587,7 +1629,7 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
     while True:
         try:
             ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0,
-                               cmd_key=cmd_key)
+                               cmd_key=cmd_key, extra=extra)
         except BoardError as e:
             ok, got = False, str(e)
         if ok:
@@ -1601,6 +1643,9 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
         extra = {"cmd_key": cmd_key} if cmd_key else {}
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
                   **extra)
+        LAST_BUSY["why"] = got
+        if time.time() >= deadline and quiet_busy:
+            return None
         if time.time() >= deadline:
             say("BUSY, %s. Do other work and try again later%s." % (
                 got, "" if wait else ", or wait on purpose with --wait %d" % MAX_WAIT_MINUTES), state="busy", why=got,
@@ -2870,12 +2915,19 @@ def week(days=7):
     return {"days": days, "owners": owners, "down_minutes": round(down)}
 
 
-def snapshot(cfg):
+def snapshot(cfg, offers=False):
     """Everything the dashboard shows, as plain JSON. The schema is in DASHBOARD.md."""
     b = board_now()
     m, (cpu, mem, gpu) = machine(cfg), booked(b)
     lv = live(with_gpu=True)
     t = now()
+    pr = load_priorities()
+    beside = pr["data"].get("stuck_beside_minutes")
+    try:
+        order = ranked(b["queue"], pr, planner_knowledge(), week_hours() if b["queue"] else {})
+    except Exception as e:                              # the order is extra; the status never fails for it
+        log_event("rank_skipped", why="%s: %s" % (type(e).__name__, e))
+        order = [[q, 0.0, []] for q in sorted(b["queue"], key=lambda q: q["since"])]
 
     def job(h, waiting=False):
         started = h.get("since") if waiting else h.get("started")
@@ -2886,7 +2938,15 @@ def snapshot(cfg):
         if not waiting:
             out["expected_minutes"] = h.get("expected_minutes")
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
+            out["likely_stuck"] = stuck_info(h, cfg, beside)
+        for x in ("ticket", "lane", "ready_by"):
+            if h.get(x):
+                out[x] = h[x]
         return out
+
+    def waiting_job(i, q, sc, parts):
+        return dict(job(q, True), position=i + 1, name=handle(q), score=round(sc, 1), priority=explain(parts),
+                    level=level_of(q, pr)[0], parts=[{"why": w, "points": round(p, 1)} for w, p in parts])
     devices = []
     held = {n for h in b["holds"] for n in (h.get("resources") or [])}
     named = dict({n: {"note": BUILTIN.get(n) or ("Network port %d." % port_of(n) if port_of(n) else "")}
@@ -2906,13 +2966,18 @@ def snapshot(cfg):
                  "memory_pressure": mem_state()["pressure"]},
         "mode": mode_now(), "presence": presence(b),
         "running": [job(h) for h in b["holds"]],
-        "waiting": [job(q, True) for q in sorted(b["queue"], key=lambda q: q["since"])],
+        "waiting": [waiting_job(i, q, sc, parts) for i, (q, sc, parts) in enumerate(order)],
         "resources": devices, "week": week(),
+        "priorities": {"mode": pr["data"].get("mode", "auto"), "ignored": pr["ignored"],
+                       "stuck_beside_minutes": beside},
+        "offers": [o["text"] for o in offers_now(pr)] if offers else [],
+        "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
+                    (ticket_check(t_) for t_ in all_tickets()) if t_.get("state") in TICKET_LIVE],
     }
 
 
 def status_text(cfg):
-    s = snapshot(cfg)
+    s = snapshot(cfg, offers=True)
     m, bk = s["machine"], s["booked"]
     lines = ["Studio Lock %s on %s: shared %d cores and %.0f GB (kept free for you: %d cores, %.0f GB)" % (
         __version__, s["host"], m["budget_cores"], m["budget_memory_gb"], m["keep_cores"], m["keep_memory_gb"]),
@@ -2922,8 +2987,21 @@ def status_text(cfg):
         lines.append("  running  %-16s %s (%s, %d core%s, %.0f GB%s)%s" % (
             j["owner"], j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"], ", graphics" if j["gpu"] else "",
             ", %.0f min past its estimate" % j["late_minutes"] if j["late_minutes"] > 30 else ""))
+        if j.get("likely_stuck"):
+            lines.append("           likely stuck: almost no processor for %d min (often an agent waiting on a "
+                         "question). Studio Lock never stops it.%s" % (j["likely_stuck"]["idle_minutes"], (
+                             " The next job may start beside it." if j["likely_stuck"]["start_beside"] else
+                             " To let the next job start beside it after a while: `studio_lock priority "
+                             "stuck-after MINUTES`.")))
     for j in s["waiting"]:
-        lines.append("  waiting  %-16s %s for %.0f min" % (j["owner"], j["job"], j["minutes"]))
+        lines.append("  waiting  #%d %-16s %s for %.0f min [%s]%s" % (
+            j["position"], j["owner"], j["job"], j["minutes"], j["name"], " (overnight lane)" if j.get("lane") ==
+            "overnight" else ""))
+        lines.append("           priority %.1f: %s" % (j["score"], j["priority"]))
+    if s["priorities"]["ignored"]:
+        lines.append("  NOTE: " + s["priorities"]["ignored"])
+    for o in s["offers"]:
+        lines.append("  idea: " + o)
     for d in s["resources"]:
         state = "down: %s" % d["down"] if d["down"] else "signed out by %s" % d["held_by"]["owner"] if d["held_by"] \
             else "free"
@@ -3266,7 +3344,16 @@ def wsl_forward(argv, plan=None):
         return None
     py, script = plan
     cmd, i = subcommand(argv)
+    if cmd in ("start", "ticket", "_runner", "mcp", "agent-help"):
+        return None                                     # tickets live here, where their jobs run
     try:
+        if cmd == "run" and "--" in argv and "--ticket" in argv[:argv.index("--")]:
+            end = argv.index("--")
+            code = _wsl_run(py, script, [x for x in argv[:end] if x != "--ticket"] + argv[end:], i)
+            if code == BUSY:                            # carry on here: a ticket whose runner asks the Windows side
+                os.environ["STUDIO_LOCK_WSL_BUSY"] = "1"
+                return None
+            return code
         if cmd == "run" and "--" in argv:
             return _wsl_run(py, script, argv, i)
         if cmd == "claim" and str(option(argv, "--pid") or "").isdigit():
@@ -3302,7 +3389,8 @@ def _wsl_claim(py, script, argv):
         raise
     finally:
         watch.stdout.close()
-    code = subprocess.call(py + [script] + wsl_args(with_option(argv, "--pid", str(pid))), env=wsl_env())
+    code = subprocess.call(py + [script] + wsl_args(with_option(argv, "--pid", str(pid))),
+                           env=wsl_env(STUDIO_LOCK_FROM_WSL="1"))
     if code != 0:
         watch.kill()                                    # not booked: the stand-in ends with its input
     return None if code in WSL_NOT_FOUND else code
@@ -3327,7 +3415,8 @@ def _wsl_run(py, script, argv, i):
     stand, pid = _stand_in(py, subprocess.PIPE)
     try:
         ask = wsl_args(with_option(head[:i] + ["claim"] + head[i + 1:], "--pid", str(pid)))
-        p = subprocess.Popen(py + [script] + ask, stdout=subprocess.PIPE, env=wsl_env(STUDIO_LOCK_VIA="run"))
+        p = subprocess.Popen(py + [script] + ask, stdout=subprocess.PIPE,
+                             env=wsl_env(STUDIO_LOCK_VIA="run", STUDIO_LOCK_FROM_WSL="1"))
         hold = None
         for raw in p.stdout:
             line = raw.decode("utf-8", "replace")
@@ -3867,12 +3956,28 @@ def zero_flags(a, command):
     return cmd_key
 
 
+def job_extra(a):
+    """What a job's own flags add to its queue entry and booking (milestone 3)."""
+    return {"level": getattr(a, "priority", None), "ready_by": getattr(a, "ready_by", None),
+            "lane": "overnight" if getattr(a, "overnight", False) else None}
+
+
 def run_command(cfg, a, command):
     try:
         cmd_key = zero_flags(a, command)
         v4 = v4_owner(a.owner)
-        h = claim(cfg, a.owner, a.job, a.minutes, os.getpid(), a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait,
-                  via="run", cmd_key=cmd_key, command=command)
+        ticket = getattr(a, "ticket", False)
+        if ticket and live_ticket(a.owner, command):
+            return BUSY
+        if ticket and os.environ.pop("STUDIO_LOCK_WSL_BUSY", ""):   # WSL: the Windows side already said busy
+            start_ticket(cfg, a, command, cmd_key, busy_why="the computer is busy (see above)")
+            return BUSY
+        h = claim(cfg, a.owner, a.job, a.minutes, os.getpid(), a.task_type, a.resources, a.cpu, a.mem, a.gpu,
+                  0 if ticket else a.wait, via="run", cmd_key=cmd_key, command=command, extra=job_extra(a),
+                  quiet_busy=ticket)
+        if not h and ticket:
+            start_ticket(cfg, a, command, cmd_key, busy_why=LAST_BUSY["why"])
+            return BUSY
     except (SystemExit, KeyboardInterrupt, BoardError):
         raise
     except Exception as e:                              # Studio Lock's own trouble never stops the job
@@ -3949,17 +4054,1167 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
                 minutes=mins)
     except Exception as e:
         log_event("report_skipped", why="%s: %s" % (type(e).__name__, e))
+    return hit
+
+
+# ================================================================ Studio Lock 4: priorities
+# Auto (the default) ranks waiting jobs by a score of a few plain factors, explained per job the way Slurm's sprio
+# does: how long it has waited, whether an agent is blocked on it, short jobs first, tests first (bad news early),
+# fair share per owner over the week, "ready by" times, and what the person's nudges taught. The person's own values
+# (Low, Normal, High, Urgent) for a job, an owner, a type of job, hours of the day, or jobs close to their ready-by
+# time add to the score. "My order" uses only the person's values and nudges, then first come. Fair turns still come
+# first (a job that has waited 30 minutes keeps its place, whatever the priorities), overnight jobs come last, and
+# nothing here ever stops or pauses a running job.
+#
+# Who may raise a priority. Agents run as the same user as the person, so no file or flag can be truly secret from
+# them. Studio Lock makes raising one something an agent can't do through any normal command or by accident:
+#   1. An agent can only lower its own job (--priority low or normal). High and Urgent on a command line are refused.
+#   2. Every person setting (`priority set`, `nudge`, `mode`, `stuck-after`) asks for a word that Studio Lock shows
+#      on this computer's own terminal and reads back from that terminal itself (/dev/tty, or the Windows console),
+#      never from the command line, the environment or standard input. It is refused at once inside an agent (an
+#      agent's environment variables, or an agent among the parent processes), when standard input isn't a
+#      terminal, or when this isn't the terminal's foreground job; nobody answering within 60 seconds refuses too.
+#   3. The settings live in priorities.json, signed (HMAC-SHA256) with person.key, a random key readable only by this
+#      user (0600). A file edited by hand or by an agent's file tool fails the check and is ignored as a whole, and
+#      status says so.
+# A program set on getting around it (one that reads person.key, or types into a terminal it drives itself) could
+# still do so: this keeps honest agents honest and makes every change visible; it is not a wall against hostile
+# software running as you.
+
+LEVELS = ("low", "normal", "high", "urgent")
+AGENT_LEVELS = ("low", "normal")
+LEVEL_POINTS = {"low": -20.0, "normal": 0.0, "high": 20.0, "urgent": 50.0}
+LEVEL_WEIGHT = {"low": 0.5, "normal": 1.0, "high": 2.5, "urgent": 6.0}     # for the planner's weighted waiting
+NUDGE_HALF_LIFE_DAYS = 5.0      # a nudge counts half after 5 days, about a tenth after two weeks
+NUDGE_KEEP_DAYS = 21
+NUDGE_CAP = 1.5                 # the learned strength of any (owner, type, time of day) stays within this
+NUDGE_POINTS = 4.0              # points per unit of strength; a job gets at most 6 points either way from nudges
+PIN_HOURS = 24                  # "this one before that one" holds for a day
+CONFIRM_WORDS = ("amber", "basil", "cedar", "delta", "ember", "fable", "grove", "harbor", "indigo", "juniper",
+                 "kettle", "lantern", "meadow", "nectar", "orchid", "pepper", "quartz", "river", "saffron", "timber",
+                 "umber", "violet", "willow", "zephyr")
+
+
+def _canon(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def person_key(create=False):
+    p = path("person.key")
+    try:
+        with open(p, "rb") as f:
+            return f.read().strip() or None
+    except OSError:
+        if not create:
+            return None
+    os.makedirs(home_dir(), exist_ok=True)
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(secrets.token_hex(32).encode("ascii"))
+    except FileExistsError:
+        pass
+    return person_key()
+
+
+def load_priorities():
+    """{"data": the person's settings, "ignored": why the file was ignored, or None}."""
+    import hmac
+    try:
+        with open(path("priorities.json"), encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return {"data": {}, "ignored": None}
+    except (OSError, ValueError):
+        raw = None
+    data, key = (raw or {}).get("data") if isinstance(raw, dict) else None, person_key()
+    if isinstance(data, dict) and key and hmac.compare_digest(
+            str(raw.get("sig")), hmac.new(key, _canon(data), "sha256").hexdigest()):
+        return {"data": data, "ignored": None}
+    return {"data": {}, "ignored": "priorities.json was changed outside Studio Lock, so it is ignored (Auto, no "
+                                   "settings of yours). Set them again with `studio_lock priority` in your own "
+                                   "terminal."}
+
+
+def save_priorities(data):
+    import hmac
+    key = person_key(create=True)
+    write_json(path("priorities.json"), {"data": data, "sig": hmac.new(key, _canon(data), "sha256").hexdigest()})
+
+
+def agent_here():
+    """The agent this command runs inside (from its environment or its parent processes), or None."""
+    return next((a for k, a in AGENT_ENV if os.environ.get(k)), None) or parent_agent()
+
+
+def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True):
+    """(True, None) once the person typed the shown word at this computer's own terminal, else (False, why)."""
+    agent = agent_here()
+    if agent:
+        return False, ("this runs inside an agent (%s), and only the person at this computer changes priorities. "
+                       "Run it in your own terminal" % agent)
+    if check_terminal and not _tty(sys.stdin):
+        return False, "it has to be typed in your own terminal (standard input isn't one)"
+    word = secrets.choice(CONFIRM_WORDS)
+    prompt = "Studio Lock: %s.\nType %s and press Enter to confirm you are the person at this computer: " % (
+        what, word)
+    try:
+        got = _ask_console(prompt, seconds) if IS_WIN else _ask_tty(prompt, seconds, tty, check_terminal)
+    except (OSError, ImportError, ValueError):
+        got = None
+    if got is None:
+        return False, "no answer from this computer's own terminal (in the foreground, within %d seconds)" % seconds
+    if got.strip().lower() != word:
+        return False, "the word didn't match"
+    return True, None
+
+
+def _ask_tty(prompt, seconds, tty, check_terminal):
+    import select
+    fd = os.open(tty, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    try:
+        if check_terminal and (not os.isatty(fd) or os.tcgetpgrp(fd) != os.getpgrp()):
+            return None
+        os.write(fd, prompt.encode("utf-8"))
+        buf, end = b"", time.time() + seconds
+        while b"\n" not in buf and time.time() < end:
+            if not select.select([fd], [], [], max(0.0, end - time.time()))[0]:
+                break
+            chunk = os.read(fd, 256)
+            if not chunk:
+                break
+            buf += chunk
+        if b"\n" not in buf:
+            os.write(fd, b"\n")
+            return None
+        return buf.split(b"\n")[0].decode("utf-8", "replace")
+    finally:
+        os.close(fd)
+
+
+def _ask_console(prompt, seconds):
+    import msvcrt
+    with open("CONOUT$", "w", encoding="utf-8", errors="replace") as out:
+        out.write(prompt)
+        out.flush()
+        got, end = "", time.time() + seconds
+        while time.time() < end:
+            if not msvcrt.kbhit():
+                time.sleep(0.05)
+                continue
+            ch = msvcrt.getwch()
+            if ch in "\r\n":
+                out.write("\n")
+                return got
+            if ch == "\x03":
+                break
+            got = got[:-1] if ch == "\b" else got + ch
+            msvcrt.putwch(ch)
+        out.write("\n")
+    return None
+
+
+def handle(q):
+    """A short name for a waiting job that the person can type: its ticket id, else q plus 6 letters."""
+    import hashlib
+    return q.get("ticket") or "q" + hashlib.sha1(("%s\n%s" % (q.get("owner"), q.get("job"))).encode(
+        "utf-8", "replace")).hexdigest()[:6]
+
+
+def hour_bucket(t=None):
+    return ("night", "morning", "afternoon", "evening")[(t or now()).hour // 6]
+
+
+def _hours_match(span, hour):
+    try:
+        a, b = [int(x) % 24 for x in str(span).split("-")]
+    except ValueError:
+        return False
+    return a <= hour < b if a < b else (hour >= a or hour < b)
+
+
+def level_of(q, pr):
+    """(level, where it came from) for a waiting job or booking. The most specific setting wins: the person's for
+    this job; its agent's own (Low or Normal only); the person's for jobs within an hour of their ready-by time; for
+    the owner; for the type of job; for the hour of the day."""
+    d = (pr or {}).get("data") or {}
+    jobs = d.get("jobs") or {}
+    for key in (q.get("ticket"), handle(q), q.get("job")):
+        if key and jobs.get(key) in LEVELS:
+            return jobs[key], "this job, set by you"
+    if q.get("level") == "low":
+        return "low", "set by its agent"
+    rb = parse_time(q.get("ready_by"))
+    if rb and d.get("ready_by") in LEVELS and (
+            (rb - now()).total_seconds() / 60 - float(q.get("expected_minutes") or 0)) < 60:
+        return d["ready_by"], "close to its ready-by time, set by you"
+    for kind, val in (("owners", q.get("owner")), ("types", q.get("type"))):
+        lvl = (d.get(kind) or {}).get(val)
+        if lvl in LEVELS:
+            return lvl, "%s %s, set by you" % (kind[:-1], val)
+    for span, lvl in sorted((d.get("hours") or {}).items()):
+        if lvl in LEVELS and _hours_match(span, now().hour):
+            return lvl, "hours %s, set by you" % span
+    return "normal", None
+
+
+def nudge_strengths(data):
+    """Bounded Bradley-Terry strengths per (owner, type, time of day), fit to the person's recent nudges. Each nudge
+    "A before B" is one pairwise lesson; older lessons count less (half-life 5 days) and drop after 3 weeks; a mild
+    pull toward 0 and a cap keep every strength small."""
+    lessons = []
+    for n in data.get("nudges") or []:
+        age = minutes_since(n.get("time"))
+        if age is not None and age <= NUDGE_KEEP_DAYS * 1440 and n.get("a") and n.get("b"):
+            lessons.append(("|".join(n["a"]), "|".join(n["b"]), 0.5 ** (age / 1440 / NUDGE_HALF_LIFE_DAYS)))
+    theta = {}
+    for _ in range(30 if lessons else 0):
+        grad = {}
+        for a, b, w in lessons:
+            p = 1.0 / (1.0 + math.exp(theta.get(b, 0.0) - theta.get(a, 0.0)))
+            grad[a] = grad.get(a, 0.0) + w * (1 - p)
+            grad[b] = grad.get(b, 0.0) - w * (1 - p)
+        for x in set(theta) | set(grad):
+            v = theta.get(x, 0.0)
+            theta[x] = max(-NUDGE_CAP, min(NUDGE_CAP, v + 0.5 * (grad.get(x, 0.0) - 0.3 * v)))
+    return theta
+
+
+def rule_offers(data):
+    """Three or more nudges the same way (one owner, or one type of job, before another) and none the other way."""
+    counts = {}
+    for n in data.get("nudges") or []:
+        if (minutes_since(n.get("time")) or 1e9) > NUDGE_KEEP_DAYS * 1440:
+            continue
+        for i, kind in ((0, "owner"), (1, "type")):
+            a, b = n["a"][i], n["b"][i]
+            if a != b:
+                counts[(kind, a, b)] = counts.get((kind, a, b), 0) + 1
+    return [{"key": "%s|%s|%s" % (kind, a, b), "kind": kind, "first": a, "then": b, "times": c,
+             "text": "you moved %s %s's jobs ahead of %s's %d times. To make it a rule, run in your own terminal: "
+                     "studio_lock priority set %s %s high" % (kind, a, b, c, kind, a)}
+            for (kind, a, b), c in sorted(counts.items()) if c >= 3 and not counts.get((kind, b, a))]
+
+
+def week_hours():
+    """Hours each owner held bookings over the last 7 days (refreshed at most every 10 minutes)."""
+    p = path("fairshare.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        if (minutes_since(d.get("time")) or 99) < 10:
+            return d["hours"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        hours = {o: v["hours"] for o, v in week().get("owners", {}).items()}
+        write_json(p, {"time": iso(), "hours": hours})
+        return hours
+    except Exception:
+        return {}
+
+
+def score_parts(q, pr, k, hours, theta, auto=True):
+    """[(why, points)] for one waiting job."""
+    parts, owner = [], q.get("owner")
+    lvl, src = level_of(q, pr)
+    if lvl != "normal":
+        parts.append(("%s (%s)" % (lvl.capitalize(), src), LEVEL_POINTS[lvl]))
+    if not auto:
+        return parts
+    waited = minutes_since(q.get("since")) or 0.0
+    if waited >= 1:
+        parts.append(("waiting %d min" % waited, min(7.5, 0.25 * waited)))
+    if q.get("waiting_on_purpose"):
+        parts.append(("blocks an agent", 5.0))
+    mins = float(q.get("expected_minutes") or 15)
+    if mins < 30:
+        parts.append(("short, about %s" % fmt_minutes(mins), 3.0 * (1 - mins / 30)))
+    if q.get("type") == "test":
+        fp = k.fail_rate(fingerprint(owner, "test", q.get("job"))) if k else FAIL_PRIOR[0] / sum(FAIL_PRIOR)
+        parts.append(("a test that %s, so the news should come early" % ("often fails" if fp >= 0.3 else
+                                                                          "may fail"), 1 + 2 * fp))
+    if hours and len(hours) > 1:
+        avg = sum(hours.values()) / len(hours)
+        pts = max(-3.0, min(3.0, 3.0 * (1 - float(hours.get(owner, 0)) / avg))) if avg > 0.1 else 0.0
+        if abs(pts) >= 0.5:
+            parts.append(("%s used %s than most this week" % (owner, "less" if pts > 0 else "more"), pts))
+    rb = parse_time(q.get("ready_by"))
+    if rb:
+        slack = (rb - now()).total_seconds() / 60 - mins
+        pts = 6.0 if slack <= 0 else 6.0 * (1 - slack / 120) if slack < 120 else 0.0
+        if pts > 0:
+            parts.append(("ready by %s" % rb.strftime("%H:%M"), pts))
+    th = theta.get("%s|%s|%s" % (owner, q.get("type") or "other", hour_bucket()), 0.0)
+    if abs(th) >= 0.05:
+        parts.append(("from your nudges (%s, %s jobs, %s)" % (owner, q.get("type") or "other", hour_bucket()),
+                      max(-6.0, min(6.0, NUDGE_POINTS * th))))
+    return parts
+
+
+def explain(parts):
+    return ", ".join("%s (%+.1f)" % (w, p) for w, p in parts if abs(p) >= 0.05) or "nothing stands out"
+
+
+def ranked(queue, pr, k=None, hours=None):
+    """[[entry, score, parts]], first in line first. Fair turns (30 minutes waited) first, oldest first; then
+    everything but the overnight lane; then the score (Auto) or the person's values (My order); then first come."""
+    auto = (pr or {}).get("data", {}).get("mode", "auto") == "auto"
+    theta = nudge_strengths(pr["data"]) if auto and pr else {}
+    rows = []
+    for q in queue:
+        parts = score_parts(q, pr, k, hours, theta, auto)
+        rows.append([q, sum(p for _, p in parts), parts])
+    by = {handle(r[0]): r for r in rows}
+    for pin in (pr or {}).get("data", {}).get("pins") or []:
+        a, b = by.get(pin.get("a")), by.get(pin.get("b"))
+        if a and b and a is not b and (minutes_since(pin.get("time")) or 1e9) < PIN_HOURS * 60 and a[1] <= b[1]:
+            lift = b[1] - a[1] + 0.5
+            a[1] += lift
+            a[2].append(("moved ahead of %s %r by you" % (b[0].get("owner"), b[0].get("job")), lift))
+
+    def key(r):
+        waited = minutes_since(r[0].get("since")) or 0.0
+        night = r[0].get("lane") == "overnight"
+        elder = not night and waited >= FAIR_AFTER_MINUTES
+        return (elder, waited if elder else 0.0, not night, r[1], waited)
+    return sorted(rows, key=key, reverse=True)
+
+
+def active(q):
+    age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
+    return age is not None and age < PLANNER_ACTIVE_MINUTES
+
+
+def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
+    """Why a job ranked ahead of this one, whose agent is still there, goes first: it could start now, but not
+    next to this one. The queue decides the order, not whoever asks first."""
+    key = (me["owner"], me["job"], me["ticket"]) if me.get("ticket") else (me["owner"], me["job"])
+    others = [q for q in b["queue"] if active(q) and not same(q, key)]
+    if not others:
+        return None
+    mem = sum(counted_mem(h, m.get("beside")) for h in b["holds"])
+    gpu = booked(b)[2]
+    taken = {n for h in b["holds"] for n in (h.get("resources") or [])} | set(b["down"])
+    for q, sc, parts in ranked(others + [me], pr, k, hours):
+        if q is me:
+            return None
+        if q.get("lane") == "overnight" and overnight_refusal(b, pres, lv, mode):
+            continue
+        qm, qr = float(q.get("mem_gb") or 0), set(q.get("resources") or [])
+        if mem + qm > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and gpu) or qr & taken:
+            continue                                    # it can't start now anyway
+        if (mem + qm + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and me["gpu"])
+                or qr & set(me["resources"])):
+            return "waiting behind %s (%r), ahead in line: %s" % (q.get("owner"), q.get("job"), explain(parts))
+    return None
+
+
+# ================================================================ Studio Lock 4: the overnight lane
+# Jobs marked --overnight start only while the person is away (no keyboard or mouse for 5 minutes, where the system
+# says) or, where it can't say, while the computer is idle (no daytime job running, processor under 25%). Starts are
+# at least 10 minutes apart, so the lane never starts several at once, and it stops starting new ones as soon as the
+# person is back. A job that started keeps running.
+
+OVERNIGHT_STAGGER_MINUTES = 10
+IDLE_CPU_PERCENT = 25
+
+
+def overnight_refusal(b, pres, lv, mode):
+    if mode["mode"] != "normal":
+        return "overnight lane: the person at this computer set it to %s" % mode["mode"]
+    state = (pres or {}).get("state")
+    if state == "active":
+        return "overnight lane: you are at the computer, so overnight jobs wait until you are away"
+    if state != "away":
+        day = next((h for h in b["holds"] if h.get("lane") != "overnight"), None)
+        if day:
+            return "overnight lane: waits until the computer is idle (%s is running %r)" % (day["owner"], day["job"])
+        if lv.get("cpu") is None or lv["cpu"] > IDLE_CPU_PERCENT:
+            return "overnight lane: waits until the computer is idle (processor at %s)" % (
+                "an unknown load" if lv.get("cpu") is None else "%.0f%%" % lv["cpu"])
+    last = [awake_minutes_since(h.get("started"), h.get("clock")) for h in b["holds"] if h.get("lane") == "overnight"]
+    last = [x for x in last if x is not None and x < OVERNIGHT_STAGGER_MINUTES]
+    if last:
+        return "overnight lane: one start every %d minutes, so they never start all at once; the next in about %s" % (
+            OVERNIGHT_STAGGER_MINUTES, fmt_minutes(max(1, OVERNIGHT_STAGGER_MINUTES - min(last))))
+    return None
+
+
+# ================================================================ Studio Lock 4: stuck jobs
+# A booking whose job tree used almost no processor (under 2% of one core) for "stuck_minutes" (config, default 20)
+# is flagged as likely stuck: often an agent waiting on a question. Studio Lock never stops it. After the person's
+# own timeout (`priority stuck-after MINUTES`), the next job may start beside it: its memory then counts as what it
+# really uses, not what it booked. Readings are taken at most once a minute per booking, whenever anyone books or
+# asks for the status.
+
+STUCK_MINUTES = 20
+IDLE_CORES = 0.02
+
+
+def note_activity(b):
+    due = [h for h in b["holds"] if h.get("host") in (None, socket.gethostname()) and not h.get("stand_in")
+           and ((minutes_since((h.get("cpu_seen") or [0, None])[1]) or 99) >= 1)]
+    if not due:
+        return
+    t = proc_table()
+    for h in due:
+        try:
+            root = int(h.get("job_pid") or h["pid"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if root not in t:
+            continue
+        tree = subtree(t, root) - ({root} if h.get("via") in ("run", "ticket") and not h.get("job_pid") else set())
+        cpu = tree_cpu(t, tree)
+        if cpu is None:
+            continue
+        prev = h.get("cpu_seen")
+        if prev and parse_time(prev[1]):
+            secs = max(1.0, (now() - parse_time(prev[1])).total_seconds())
+            if cpu - float(prev[0]) > IDLE_CORES * secs:
+                h.pop("idle_since", None)
+                h.pop("idle_clock", None)
+            elif "idle_since" not in h:
+                h.update(idle_since=prev[1], idle_clock=clock_stamp())
+        h["cpu_seen"] = [round(cpu, 2), iso()]
+        mem = sum((_win_rss(p) or 0.0) if IS_WIN else (t[p][2] or 0.0) for p in tree)
+        h["mem_now_gb"] = round(mem, 2)
+
+
+def idle_minutes(h):
+    return awake_minutes_since(h["idle_since"], h.get("idle_clock")) if h.get("idle_since") else None
+
+
+def stuck_info(h, cfg, beside=None):
+    idle = idle_minutes(h)
+    if idle is None or idle < float(cfg.get("stuck_minutes") or STUCK_MINUTES):
+        return None
+    return {"idle_minutes": round(idle), "start_beside": bool(beside and idle >= float(beside))}
+
+
+def counted_mem(h, beside=None):
+    """The memory a booking counts for: what it booked, or, once it has been stuck past the person's timeout, what
+    it really uses (never more than it booked)."""
+    mem = float(h.get("mem_gb") or 0)
+    idle = idle_minutes(h)
+    if beside and idle is not None and idle >= float(beside) and h.get("mem_now_gb") is not None:
+        return min(mem, max(0.5, float(h["mem_now_gb"])))
+    return mem
+
+
+# ================================================================ Studio Lock 4: tickets and the detached runner
+# `start -- CMD`, or `run --ticket -- CMD` when it must wait, returns at once with a ticket. A runner, a Studio Lock
+# process of its own, waits for the turn the queue gives it, runs the command in the caller's folder, writes its
+# output to the ticket's log, records the result, releases and exits. It starts outside the agent's process group and
+# session (POSIX: a new session, then a second fork so it isn't the agent's child; Windows: its own process group,
+# out of the agent's job object where Windows allows that, and no window), so it outlives the agent, the agent tool's
+# time limit for one call and a lost agent login. The command's environment reaches the runner the way any program
+# passes it to a child, in memory: it is never written to the ticket, the log or the history. A runner that dies is
+# noticed: its ticket reads "lost", its place in line goes, and its booking ends with its job. The waiting and running
+# are one function (run_ticket), so a background service can host it later.
+
+TICKET_RE = re.compile(r"^t[0-9a-f]{8}$")
+TICKET_POLL_SECONDS = 6
+TICKET_WAIT_SECONDS = 40
+TICKET_KEEP_DAYS = 7
+TICKET_LIVE = ("waiting", "running")
+
+
+def ticket_file(tid, ext="json"):
+    if not TICKET_RE.match(str(tid or "")):
+        raise ValueError("%r is not a ticket id (they look like t1a2b3c4d)" % tid)
+    d = path("tickets")
+    os.makedirs(d, exist_ok=True)
+    if not IS_WIN:
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    return os.path.join(d, "%s.%s" % (tid, ext))
+
+
+def read_ticket(tid):
+    try:
+        with open(ticket_file(tid), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_ticket(t):
+    write_json(ticket_file(t["id"]), t)
+
+
+def all_tickets():
+    try:
+        names = os.listdir(path("tickets"))
+    except OSError:
+        return []
+    out = [read_ticket(n[:-5]) for n in names if n.endswith(".json") and TICKET_RE.match(n[:-5])]
+    return sorted([t for t in out if t], key=lambda t: t.get("created") or "")
+
+
+def ticket_check(t):
+    """A live ticket whose runner is gone reads "lost" (and stays so)."""
+    if not t or t.get("state") not in TICKET_LIVE or t.get("host") not in (None, socket.gethostname()):
+        return t
+    if t.get("runner_pid"):
+        why = proc_gone(t["runner_pid"], t.get("runner_start"))
+    else:
+        why = "its runner never started" if (minutes_since(t.get("created")) or 0) > 1 else None
+    if why:
+        job = t.get("job_pid") and not proc_gone(t["job_pid"], t.get("job_pid_start"))
+        t.update(state="lost", ended=iso(), why="its runner stopped (%s)%s" % (why, (
+            "; its job (process %s) was still running, and Studio Lock never stops it" % t["job_pid"]) if job
+            else ""))
+        save_ticket(t)
+        log_event("ticket_lost", owner=t.get("owner"), job=t.get("job"), ticket=t["id"], why=t["why"])
+    return t
+
+
+def prune_tickets():
+    try:
+        for n in os.listdir(path("tickets")):
+            p = os.path.join(path("tickets"), n)
+            tid = n.split(".")[0]
+            t = read_ticket(tid) if TICKET_RE.match(tid) else None
+            if (t is None or t.get("state") not in TICKET_LIVE) and time.time() - os.path.getmtime(p) > \
+                    TICKET_KEEP_DAYS * 86400:
+                os.remove(p)
+    except OSError:
+        pass
+
+
+def live_ticket(owner, command):
+    """This owner's ticket for this command in this folder that is still waiting or running, or None."""
+    for t in all_tickets():
+        if (ticket_check(t) or {}).get("state") in TICKET_LIVE and (t.get("owner"), t.get("cwd"), t.get(
+                "command")) == (owner, os.getcwd(), list(command)):
+            say("this command is already %s as ticket %s, so no second copy was queued. Next: `studio_lock ticket "
+                "status %s --wait 40`." % (t["state"], t["id"], t["id"]), state="ticket", ticket=t["id"],
+                ticket_state=t["state"], duplicate=True)
+            return t
+    return None
+
+
+def start_ticket(cfg, a, command, cmd_key, busy_why=None):
+    """Make a ticket for this job, start its runner, say so. Returns the ticket."""
+    cwd = os.getcwd()
+    t = live_ticket(a.owner, command)
+    if t:
+        return t
+    gpu = bool(a.gpu) or "gpu" in (a.resources or [])
+    names = sorted(set(check_name(n) for n in (a.resources or []) if n != "gpu"))
+    t = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": a.owner, "job": a.job, "type": a.task_type,
+         "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
+         "command": list(command), "cwd": cwd, "level": getattr(a, "priority", None),
+         "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
+         "created": iso(), "host": socket.gethostname(), "v": __version__}
+    try:                                                # a `run --ticket` just refused keeps its place in line
+        with BoardLock():
+            b = load_board()
+            q = next((q for q in b["queue"] if same(q, (a.owner, a.job))), None)
+            if q is not None:
+                q["ticket"], t["since"] = t["id"], q.get("since")
+                save_board(b)
+    except BoardError:
+        pass
+    save_ticket(t)
+    prune_tickets()
+    log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"])
+    try:
+        spawn_runner(t)
+    except OSError as e:
+        t.update(state="lost", ended=iso(), why="its runner could not start (%s)" % e)
+        save_ticket(t)
+        say("the job could not be queued: its runner didn't start (%s). Run it with `studio_lock run -- ...` "
+            "instead." % e, state="not_started")
+        return t
+    lead = "BUSY, %s. " % busy_why if busy_why else ""
+    say("%sQueued as ticket %s: it runs by itself when its turn comes, in this folder, with this command; its output "
+        "goes to the ticket's log. Don't run the same command again. Next: `studio_lock ticket status %s --wait 40` "
+        "(repeat until it's done), and do other work meanwhile." % (lead, t["id"], t["id"]), state="ticket",
+        ticket=t["id"], ticket_state="waiting", next="studio_lock ticket status %s --wait 40" % t["id"])
+    return t
+
+
+def spawn_runner(t):
+    """Start the ticket's runner, detached from the caller (see the section's notes)."""
+    log = os.open(ticket_file(t["id"], "log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    args = [sys.executable, SCRIPT_FILE, "_runner", t["id"]]
+    env = {k: v for k, v in os.environ.items() if k not in ("STUDIO_LOCK_WAIT_UNTIL", "STUDIO_LOCK_MEASURED")}
+    try:
+        if IS_WIN:
+            base = 0x08000000 | 0x00000200              # no window; its own process group (no Ctrl+C from the agent)
+            for flags in (base | 0x01000000, base):     # out of the agent's job object, where Windows allows it
+                try:
+                    subprocess.Popen(args, creationflags=flags, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                     cwd=t["cwd"], env=env, close_fds=True)
+                    return
+                except OSError:
+                    if flags == base:
+                        raise
+        else:
+            env["STUDIO_LOCK_RUNNER_FORK"] = "1"
+            p = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 cwd=t["cwd"], env=env, close_fds=True)
+            p.wait(30)                                  # it forks the real runner and returns at once
+    finally:
+        os.close(log)
+
+
+def runner_main(tid):
+    """The `_runner` process: become independent of the caller, then run the ticket."""
+    if os.environ.pop("STUDIO_LOCK_RUNNER_FORK", None) and not IS_WIN and os.fork() > 0:
+        os._exit(0)                                     # the runner is now nobody's child but the system's
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError, OSError):
+        pass
+    return run_ticket(tid)
+
+
+def run_ticket(tid):
+    t = read_ticket(tid)
+    if not t or t.get("state") not in TICKET_LIVE:
+        return 0
+    me = os.getpid()
+    if t.get("runner_pid") not in (None, me, os.getppid()) and not proc_gone(t["runner_pid"], t.get("runner_start")):
+        return 0                                        # another runner has it
+    if t.get("runner_pid") in (None,) or proc_gone(t["runner_pid"], t.get("runner_start")):
+        t.update(runner_pid=me, runner_start=pid_start(me))
+        save_ticket(t)
+    cfg = load_config(config_path())
+    a = argparse.Namespace(owner=t["owner"], job=t["job"], task_type=t["type"], minutes=float(t["minutes"]),
+                           resources=t["resources"], cpu=t.get("cpu"), mem=t.get("mem"), gpu=t.get("gpu"))
+    extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
+             "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since")}
+    v4 = v4_owner(a.owner)
+    c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), t["command"])
+    plan, last = wsl_plan(), None
+    while True:
+        if os.path.exists(ticket_file(tid, "cancel")):
+            return _ticket_canceled(t)
+        try:
+            waiting = time.time() - os.path.getmtime(ticket_file(tid, "waiting")) < 120
+        except OSError:
+            waiting = False
+        if plan:
+            code = _ticket_wsl(t, plan)
+            if code is None:
+                plan = None                             # the Windows side can't start: book here, as `run` does
+            elif code != BUSY:
+                t.update(state="done" if code == 0 else "failed", exit_code=code, ended=iso())
+                save_ticket(t)
+                return 0
+            nap(20, float("inf"))
+            continue
+        try:
+            ok, got = try_book(cfg, a.owner, a.job, a.minutes, me, a.task_type, a.resources, c, "ticket",
+                               blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
+        except BoardError as e:
+            ok, got = False, str(e)
+        if ok:
+            break
+        if got != last:
+            say("waiting: %s" % got, state="waiting", why=got)
+            log_event("busy", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, why=got,
+                      ticket=tid, waiting_on_purpose=waiting)
+            t["why"], last = got, got
+            save_ticket(t)
+        nap(TICKET_POLL_SECONDS + secrets.randbelow(3000) / 1000.0, float("inf"))
+    h = got
+    if os.path.exists(ticket_file(tid, "cancel")):     # canceled just as its turn came: nothing ran
+        release(a.owner, h["id"], outcome="stopped", quiet=True)
+        return _ticket_canceled(t)
+    log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
+              mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=h["id"], expected_minutes=a.minutes,
+              waited_minutes=round(minutes_since(t.get("since") or t["created"]) or 0, 1), ticket=tid,
+              **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {}))
+    t.update(state="running", hold=h["id"], started=iso(), why=None)
+    save_ticket(t)
+    say("started %r (booking %s)." % (a.job, h["id"]), state="started", booking=h["id"])
+
+    def started(pid):
+        t.update(job_pid=pid, job_pid_start=pid_start(pid))
+        save_ticket(t)
+        with BoardLock():
+            b = load_board()
+            for x in b["holds"]:
+                if x.get("id") == h["id"]:
+                    x.update(job_pid=pid, job_pid_start=t["job_pid_start"])
+            save_board(b)
+    info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job}, None, None, "stopped", time.time()
+    out = open(ticket_file(tid, "log"), "ab")
+    try:
+        code, measured = run_watched(t["command"], v4=v4, info=info, out=out, on_start=started)
+        outcome = "ok" if code == 0 else "failed"
+    except OSError as e:
+        say("the command could not start (%s)." % e, state="not_started")
+        code, outcome = 127, "failed"
+    finally:
+        out.close()
+        hit = finish_run(cfg, a, h, code, measured, outcome, info, time.time() - t0)
+        t.update(state="done" if code == 0 else "failed", exit_code=code, ended=iso(),
+                 minutes_ran=round((time.time() - t0) / 60, 1))
+        if hit:
+            t.update(explanation=hit["why"], next=hit["next"], why_code=hit["why_code"])
+        save_ticket(t)
+    return 0
+
+
+def _ticket_canceled(t):
+    try:
+        with BoardLock():
+            b = load_board()
+            b["queue"] = [q for q in b["queue"] if q.get("ticket") != t["id"]]
+            save_board(b)
+    except BoardError:
+        pass                                            # its place goes by itself once this runner ends
+    t.update(state="canceled", ended=iso(), why="canceled before it started")
+    save_ticket(t)
+    say("canceled before it started. Nothing ran.", state="canceled")
+    log_event("ticket_canceled", owner=t.get("owner"), job=t.get("job"), ticket=t["id"])
+    return 0
+
+
+def _ticket_wsl(t, plan):
+    """In WSL: one try through the Windows side (one board); the job runs here if its turn has come."""
+    argv = ["run", "--owner", t["owner"], "--job", t["job"], "--minutes", "%g" % float(t["minutes"]),
+            "--type", t["type"]] + list(t["resources"])
+    for flag, v in (("--cpu", t.get("cpu")), ("--mem", t.get("mem")), ("--priority", t.get("level")),
+                    ("--ready-by", t.get("ready_by"))):
+        if v is not None:
+            argv += [flag, str(v)]
+    argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else [])
+    return wsl_forward(argv + ["--"] + list(t["command"]), plan)
+
+
+def ticket_view(t, with_tail=True):
+    """What `ticket status` reports, as a dict."""
+    t = ticket_check(t)
+    d = {x: t.get(x) for x in ("id", "state", "owner", "job", "type", "command", "cwd", "created", "started",
+                               "ended", "exit_code", "why", "explanation", "next", "hold", "job_pid", "lane",
+                               "level", "ready_by", "minutes", "minutes_ran")}
+    if t["state"] == "waiting":
+        try:
+            b = load_board()
+            pr = load_priorities()
+            rows = ranked([q for q in b["queue"] if active(q) or q.get("ticket") == t["id"]], pr,
+                          planner_knowledge(), week_hours())
+            for i, (q, sc, parts) in enumerate(rows):
+                if q.get("ticket") == t["id"]:
+                    d.update(position=i + 1, waiting=len(rows), score=round(sc, 1), priority=explain(parts))
+        except Exception:
+            pass
+    if with_tail and t["state"] not in TICKET_LIVE:
+        d["tail"] = log_tail(t["id"], 20)
+    return d
+
+
+def log_tail(tid, lines):
+    try:
+        with open(ticket_file(tid, "log"), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 200 * lines - 4096))
+            return "\n".join(f.read().decode("utf-8", "replace").splitlines()[-lines:])
+    except OSError:
+        return ""
+
+
+def ticket_exit(d):
+    if d["state"] in TICKET_LIVE:
+        return BUSY
+    code = d.get("exit_code")
+    if d["state"] in ("done", "failed") and isinstance(code, int):
+        return code if 0 <= code < 256 else 128 + abs(code) if code < 0 else 1
+    return 1
+
+
+def ticket_status(tid, wait=0.0, cap=TICKET_WAIT_SECONDS):
+    """Wait (never longer than asked, nor than cap) for the ticket to finish; return the view."""
+    t = read_ticket(tid)
+    if t is None:
+        return None
+    end = time.time() + max(0.0, min(float(wait or 0), float(cap)))
+    touched = 0.0
+    while ticket_check(t).get("state") in TICKET_LIVE and time.time() < end:
+        if time.time() - touched > 30:                  # an agent waits on it: it ranks a little higher
+            try:
+                with open(ticket_file(tid, "waiting"), "w"):
+                    pass
+            except OSError:
+                pass
+            touched = time.time()
+        time.sleep(min(1.0, max(0.0, end - time.time())))
+        t = read_ticket(tid) or t
+    return ticket_view(t)
+
+
+def say_ticket(d):
+    s, tid = d["state"], d["id"]
+    again = "`studio_lock ticket status %s --wait 40`" % tid
+    if s == "waiting":
+        text = "ticket %s is waiting%s: %s. Next: do other work, then ask again with %s." % (
+            tid, " (%d of %d in line; priority %s: %s)" % (d["position"], d["waiting"], d["score"], d["priority"])
+            if d.get("position") else "", d.get("why") or "its turn is being worked out", again)
+    elif s == "running":
+        text = "ticket %s is running since %s (process %s). Output so far: `studio_lock ticket log %s`. Next: ask " \
+               "again with %s." % (tid, (d.get("started") or "")[11:16], d.get("job_pid"), tid, again)
+    elif s in ("done", "failed"):
+        text = "ticket %s %s (exit %s) after %s min.%s Output: `studio_lock ticket log %s`; its last lines are " \
+               "below. Nothing else to do for this ticket." % (
+                   tid, "finished" if s == "done" else "failed", d.get("exit_code"), d.get("minutes_ran"),
+                   " Why: %s. Next: %s" % (d["explanation"], d["next"]) if d.get("explanation") else "", tid)
+    elif s == "canceled":
+        text = "ticket %s was canceled before it started; nothing ran. Nothing to do." % tid
+    else:
+        text = "ticket %s is lost: %s. Next: start the job again (`studio_lock start -- ...`)." % (tid, d.get("why"))
+    say(text, **dict({x: v for x, v in d.items() if x not in ("id", "state")}, ticket=tid, ticket_state=s))
+    if d.get("tail") and not OUT["json"]:
+        print("\n".join("  | " + x for x in d["tail"].splitlines()))
+
+
+def ticket_cancel(tid):
+    t = read_ticket(tid)
+    if t is None:
+        return None, "there is no ticket %s" % tid
+    t = ticket_check(t)
+    if t["state"] == "running":
+        return t, ("it is already running (process %s). Studio Lock never stops a running job; stop it yourself if "
+                   "you must" % t.get("job_pid"))
+    if t["state"] != "waiting":
+        return t, "it is already %s" % t["state"]
+    with open(ticket_file(tid, "cancel"), "w"):
+        pass
+    end = time.time() + 15
+    while time.time() < end:
+        t = ticket_check(read_ticket(tid) or t)
+        if t["state"] != "waiting":
+            break
+        time.sleep(0.3)
+    if t["state"] == "waiting":                         # the runner is slow to notice: it will within a poll
+        return t, None
+    if t["state"] == "running":
+        return t, "its turn came first and it started; Studio Lock never stops a running job"
+    return t, None
+
+
+def parse_ready_by(text):
+    """HH:MM (today, or tomorrow if that has passed) or a full date and time, as an ISO time; None if empty."""
+    if not text:
+        return None
+    m = re.match(r"^(\d{1,2}):(\d{2})$", text.strip())
+    if m:
+        t = now().replace(hour=int(m.group(1)) % 24, minute=int(m.group(2)) % 60, second=0, microsecond=0)
+        return iso(t + datetime.timedelta(days=1) if t < now() - datetime.timedelta(minutes=5) else t)
+    t = parse_time(text.strip())
+    if t is None:
+        raise ValueError("--ready-by takes HH:MM or a date and time like 2026-12-16T17:00")
+    return iso(t)
+
+
+def ticket_command(a, cfg):
+    if a.action == "list":
+        for t in all_tickets()[-30:]:
+            t = ticket_check(t)
+            print("%s  %-8s %-20s %-30s %s" % (t["id"], t["state"], str(t.get("owner"))[:20], str(t.get("job"))[:30],
+                                               (t.get("created") or "")[:16]))
+        return 0
+    if not a.id:
+        sys.exit("studio_lock: ticket %s needs the ticket id, for example: studio_lock ticket %s t1a2b3c4d" % (
+            a.action, a.action))
+    try:
+        ticket_file(a.id)
+    except ValueError as e:
+        sys.exit("studio_lock: %s" % e)
+    if a.action == "status":
+        d = ticket_status(a.id, a.wait, float(cfg.get("ticket_wait_seconds") or TICKET_WAIT_SECONDS))
+        if d is None:
+            say("there is no ticket %s. Next: check the id (`studio_lock ticket list`)." % a.id, state="unknown")
+            return 2
+        say_ticket(d)
+        return ticket_exit(d)
+    if a.action == "log":
+        try:
+            with open(ticket_file(a.id, "log"), "rb") as f:
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            say("there is no log for ticket %s yet. Next: `studio_lock ticket status %s`." % (a.id, a.id),
+                state="no_log")
+            return 2
+        lines = text.splitlines()
+        if not a.all and len(lines) > 200:
+            print("(the last 200 of %d lines; --all for everything)" % len(lines))
+            lines = lines[-200:]
+        print("\n".join(lines))
+        return 0
+    t, why = ticket_cancel(a.id)
+    if t is None or why:
+        say("not canceled: %s. Nothing to do." % why, state="not_canceled", ticket=a.id)
+        return 1
+    say("ticket %s is canceled%s; nothing ran. Nothing else to do." % (
+        a.id, "" if t["state"] == "canceled" else " (its runner takes it out of line within seconds)"),
+        state="canceled", ticket=a.id)
+    return 0
+
+
+# ================================================================ Studio Lock 4: the `priority` command (the person's)
+
+def priority_command(a):
+    pr = load_priorities()
+    d = json.loads(json.dumps(pr["data"]))
+    if a.action == "show":
+        print("Studio Lock priorities: %s mode" % ("My order" if d.get("mode") == "my-order" else "Auto"))
+        if pr["ignored"]:
+            print("  NOTE: " + pr["ignored"])
+        for kind in ("jobs", "owners", "types", "hours"):
+            for k, v in sorted((d.get(kind) or {}).items()):
+                print("  %-6s %-30s %s" % (kind[:-1], k, v))
+        if d.get("ready_by"):
+            print("  jobs within an hour of their ready-by time: %s" % d["ready_by"])
+        if d.get("stuck_beside_minutes"):
+            print("  a job may start beside one stuck for %s minutes" % d["stuck_beside_minutes"])
+        th = nudge_strengths(d)
+        for k, v in sorted(th.items(), key=lambda kv: -abs(kv[1])):
+            if abs(v) >= 0.05:
+                print("  learned from your nudges: %s %+.1f points" % (k.replace("|", ", "), NUDGE_POINTS * v))
+        return 0
+    if a.action == "set":
+        kind = a.kind
+        if kind == "ready-by":
+            if len(a.rest) != 1 or a.rest[0] not in LEVELS:
+                sys.exit("studio_lock: priority set ready-by LEVEL (low, normal, high or urgent)")
+            what, apply = "jobs close to their ready-by time become %s" % a.rest[0], lambda: d.update(
+                ready_by=a.rest[0])
+        else:
+            if len(a.rest) != 2 or a.rest[1] not in LEVELS:
+                sys.exit("studio_lock: priority set %s KEY LEVEL (low, normal, high or urgent)" % kind)
+            key, lvl = a.rest
+            if kind == "hours" and not re.match(r"^\d{1,2}-\d{1,2}$", key):
+                sys.exit("studio_lock: hours look like 22-6 (from 22:00 to 06:00)")
+            what = "%s %s becomes %s" % (kind, key, lvl)
+            apply = lambda: d.setdefault({"job": "jobs", "owner": "owners", "type": "types", "hours": "hours"}[
+                kind], {}).update({key: lvl})
+    elif a.action == "clear":
+        what = "clear the %s setting%s" % (a.kind, " for %s" % a.rest[0] if a.rest else "")
+
+        def apply():
+            if a.kind == "ready-by":
+                d.pop("ready_by", None)
+            else:
+                (d.get({"job": "jobs", "owner": "owners", "type": "types", "hours": "hours"}[a.kind]) or {}).pop(
+                    a.rest[0] if a.rest else "", None)
+    elif a.action == "mode":
+        what, apply = "the order becomes %s" % ("My order" if a.value == "my-order" else "Auto"), \
+            lambda: d.update(mode=a.value)
+    elif a.action == "stuck-after":
+        mins = None if a.value == "off" else float(a.value)
+        what = "a job may start beside one stuck for %s" % ("(never)" if mins is None else "%g minutes" % mins)
+        apply = lambda: d.update(stuck_beside_minutes=mins)
+    elif a.action == "nudge":
+        try:
+            b = load_board()
+        except BoardError as e:
+            sys.exit("studio_lock: %s; try again in a moment" % e)
+        found = {handle(q): q for q in b["queue"]}
+        qa, qb = found.get(a.first), found.get(a.before)
+        if not qa or not qb:
+            sys.exit("studio_lock: no waiting job %s; `studio_lock status` shows each one's name in [brackets]" % (
+                a.first if not qa else a.before))
+        what = "%s %r goes before %s %r (and Studio Lock learns from it)" % (qa["owner"], qa["job"], qb["owner"],
+                                                                             qb["job"])
+
+        def apply():
+            feat = lambda q: [str(q.get("owner")), q.get("type") or "other", hour_bucket()]
+            d["nudges"] = (d.get("nudges") or [])[-199:] + [{"time": iso(), "a": feat(qa), "b": feat(qb)}]
+            d["pins"] = [p for p in d.get("pins") or [] if (minutes_since(p.get("time")) or 1e9) < PIN_HOURS * 60][
+                -49:] + [{"time": iso(), "a": a.first, "b": a.before}]
+    ok, why = person_confirms(what)
+    if not ok:
+        print("studio_lock: not changed: %s." % why)
+        return 1
+    apply()
+    save_priorities(d)
+    log_event("priority", action=a.action, what=what)
+    print("studio_lock: done: %s." % what)
+    return 0
+
+
+def offers_now(pr):
+    """Rule offers not shown before; each is shown once."""
+    offers = rule_offers(pr["data"]) if pr else []
+    if not offers:
+        return []
+    p = path("offers.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            shown = set(json.load(f))
+    except (OSError, ValueError, TypeError):
+        shown = set()
+    new = [o for o in offers if o["key"] not in shown]
+    if new:
+        try:
+            write_json(p, sorted(shown | {o["key"] for o in new}))
+        except OSError:
+            pass
+    return new
+
+
+# ================================================================ Studio Lock 4: a tiny MCP shim (optional)
+# `studio_lock.py mcp` speaks MCP over standard input and output (JSON-RPC 2.0, one message per line, the 2024-11-05
+# protocol), for agent tools that prefer tools to a shell. No network listener. Four tools: start_job (a ticket),
+# job_status (waits at most 40 seconds), release and status. The command line stays the product.
+
+MCP_TOOLS = [
+    {"name": "start_job", "description": "Queue a heavy command (build, test, render, local AI) to run when its turn "
+     "comes on this shared computer. Returns a ticket at once; then call job_status with it. Never start the same "
+     "command again while its ticket is waiting or running.",
+     "inputSchema": {"type": "object", "required": ["command"], "properties": {
+         "command": {"type": "array", "items": {"type": "string"}, "description": "the program and its arguments"},
+         "cwd": {"type": "string", "description": "folder to run in (default: this server's folder)"},
+         "owner": {"type": "string"}, "job": {"type": "string", "description": "a few words on what it is"},
+         "minutes": {"type": "number"}, "type": {"type": "string", "enum": sorted(TYPES)},
+         "resources": {"type": "array", "items": {"type": "string"},
+                       "description": "things only one job can use: a phone, desktop, clipboard, port-3000"},
+         "priority": {"type": "string", "enum": list(AGENT_LEVELS)}, "overnight": {"type": "boolean"},
+         "ready_by": {"type": "string", "description": "HH:MM"}}}},
+    {"name": "job_status", "description": "A ticket's state; waits up to wait_seconds (at most 40) for it to finish. "
+     "When finished it includes the exit code and the last lines of output.",
+     "inputSchema": {"type": "object", "required": ["ticket"], "properties": {
+         "ticket": {"type": "string"}, "wait_seconds": {"type": "number"}}}},
+    {"name": "release", "description": "Release a booking made with claim, when the job ends early.",
+     "inputSchema": {"type": "object", "required": ["owner"], "properties": {
+         "owner": {"type": "string"}, "booking": {"type": "string"}}}},
+    {"name": "status", "description": "What is running and waiting on this computer, and why.",
+     "inputSchema": {"type": "object", "properties": {}}}]
+
+
+def mcp_call(name, args):
+    import contextlib
+    import io
+    import shlex
+    buf, data, bad = io.StringIO(), None, False
+    cfg = load_config(config_path())
+    with contextlib.redirect_stdout(buf):
+        if name == "start_job":
+            command = args.get("command")
+            command = shlex.split(command, posix=not IS_WIN) if isinstance(command, str) else list(command or [])
+            if not command:
+                raise ValueError("command is empty")
+            here = os.getcwd()
+            os.chdir(args.get("cwd") or here)
+            try:
+                lvl = args.get("priority")
+                if lvl not in (None,) + AGENT_LEVELS:
+                    raise ValueError("an agent may set only low or normal; High and Urgent are the person's")
+                a = argparse.Namespace(owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
+                                       job=args.get("job"), minutes=args.get("minutes"), task_type=args.get("type"),
+                                       resources=args.get("resources") or [], cpu=None, mem=None, gpu=False,
+                                       priority=lvl, overnight=bool(args.get("overnight")),
+                                       ready_by=parse_ready_by(args.get("ready_by")))
+                t = start_ticket(cfg, a, command, zero_flags(a, command))
+            finally:
+                os.chdir(here)
+            data = ticket_view(t, with_tail=False)
+        elif name == "job_status":
+            data = ticket_status(str(args.get("ticket")), min(float(args.get("wait_seconds", 30)),
+                                                              TICKET_WAIT_SECONDS))
+            if data is None:
+                raise ValueError("there is no ticket %s" % args.get("ticket"))
+            data["exit"] = ticket_exit(data)
+        elif name == "release":
+            bad = release(str(args.get("owner")), args.get("booking")) != 0
+        elif name == "status":
+            s = snapshot(cfg)
+            data = {k: s[k] for k in ("running", "waiting", "mode", "booked", "machine")}
+        else:
+            raise ValueError("no tool %r" % name)
+    text = buf.getvalue() + (json.dumps(data) if data is not None else "")
+    return {"content": [{"type": "text", "text": text.strip() or "done"}], "isError": bad}
+
+
+def mcp_main(stdin=None, stdout=None):
+    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    for line in stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700,
+                                                                             "message": "not JSON"}}) + "\n")
+            stdout.flush()
+            continue
+        if not isinstance(msg, dict) or msg.get("id") is None:
+            continue                                    # a notification: nothing to answer
+        method, params, reply = msg.get("method"), msg.get("params") or {}, {"jsonrpc": "2.0", "id": msg["id"]}
+        try:
+            if method == "initialize":
+                reply["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                                   "serverInfo": {"name": "studio-lock", "version": __version__},
+                                   "instructions": AGENT_HELP}
+            elif method == "ping":
+                reply["result"] = {}
+            elif method == "tools/list":
+                reply["result"] = {"tools": MCP_TOOLS}
+            elif method == "tools/call":
+                reply["result"] = mcp_call(params.get("name"), params.get("arguments") or {})
+            else:
+                reply["error"] = {"code": -32601, "message": "unknown method %s" % method}
+        except (Exception, SystemExit) as e:
+            reply["result"] = {"content": [{"type": "text", "text": "Studio Lock: %s" % e}], "isError": True}
+        stdout.write(json.dumps(reply) + "\n")
+        stdout.flush()
+    return 0
+
+
+AGENT_HELP = """Studio Lock shares this computer between several AI agents and the person using it. Run every heavy
+command (builds, test suites, renders, local AI models, installs to a phone) through it, so jobs take turns and the
+computer stays usable. It never stops or pauses a job, and every line it prints says what to do next.
+
+  python studio_lock.py run -- <command>
+      Runs now if there is room (same output, same exit code as the command). Exit 75 means busy: do other work,
+      then run the same command again later. Add --wait 10 to wait up to 10 minutes on purpose instead.
+  python studio_lock.py run --ticket -- <command>
+      Same, but if it must wait it returns at once (exit 75) with a ticket, and the job then runs by itself when
+      its turn comes. Do NOT run the same command again; follow the ticket.
+  python studio_lock.py start -- <command>
+      Always returns at once (exit 0) with a ticket; the job runs when its turn comes.
+  python studio_lock.py ticket status <ticket> --wait 40
+      Waits up to 40 seconds. Exit 75: not finished yet, ask again. Otherwise the exit code is the job's own, and
+      the last lines of its output are shown.
+  python studio_lock.py ticket log <ticket>      the job's output    |    ticket cancel <ticket>   take it out of line
+  python studio_lock.py status                   what is running and waiting, and why
+
+Before the -- you may name things only one job can use at a time: a configured phone, desktop (mouse and keyboard),
+clipboard, or port-3000 (a network port). You may mark your own job --priority low, --overnight (it runs when the
+person is away) or --ready-by 17:00. High and Urgent priorities are set only by the person. Add --json for one JSON
+object per Studio Lock line."""
 
 
 # ---------------------------------------------------------------- commands
 
 def main(argv=None):
     safe_output()
-    ap = argparse.ArgumentParser(prog="studio_lock", description="Share one computer between many AI agents.")
+    raw = argparse.RawDescriptionHelpFormatter
+    ap = argparse.ArgumentParser(prog="studio_lock", formatter_class=raw, description=(
+        "Share one computer between many AI agents and the person using it: heavy jobs take turns by memory,\n"
+        "graphics card and shared devices, the computer stays usable, and Studio Lock never stops a job."), epilog=(
+        "For agents (the whole guide: `studio_lock agent-help`):\n"
+        "  run -- CMD             run a heavy command when there is room; exit 75 = busy, do other work, retry later\n"
+        "  run --ticket -- CMD    the same, but if it must wait it returns at once with a ticket and runs by itself\n"
+        "  start -- CMD           always return at once with a ticket\n"
+        "  ticket status ID --wait 40   exit 75 = not finished, ask again; else the job's own exit code\n"
+        "  status                 what runs and waits, and why\n"
+        "Exit codes: 75 busy or not finished yet; 2 a wrong command line; anything else is the job's own.\n"
+        "Never run the same command again while its ticket waits or runs. Each subcommand has --help."))
     ap.add_argument("--config", help="config file (default: $STUDIO_LOCK_CONFIG or ~/.studio-lock/config.json)")
     ap.add_argument("--version", action="version", version="studio_lock " + __version__)
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    st = sub.add_parser("status", help="what's running, what's free, who waits")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+    st = sub.add_parser("status", help="what's running, what's free, who waits and why (exit 0: there is room)",
+                        description="What's running (and whether it looks stuck), who waits, in what order and why. "
+                        "Exit 0 when a usual job would fit now, 1 when not. Waiting jobs show a name in [brackets] "
+                        "the person can use with `priority nudge`.")
     st.add_argument("--json", action="store_true")
 
     def job_args(p, zero=False):
@@ -3978,14 +5233,62 @@ def main(argv=None):
         p.add_argument("--gpu", action="store_true", help="the job needs the graphics card")
         p.add_argument("--wait", type=float, default=0, help="minutes to wait on purpose if busy (at most 60)")
         p.add_argument("--json", action="store_true", help="one JSON object per Studio Lock line")
+        p.add_argument("--priority", choices=LEVELS, help="low or normal for your own job (high and urgent are "
+                       "set only by the person, with `priority set`)")
+        p.add_argument("--overnight", action="store_true", help="the overnight lane: start only while the person "
+                       "is away or the computer is idle, never several at once")
+        p.add_argument("--ready-by", help="when the result is needed (HH:MM, or a date and time); it moves up as "
+                       "the time nears")
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
     c.add_argument("--pid", type=int, required=True, help="the job's process id")
     c.add_argument("--cmd-key", help=argparse.SUPPRESS)
     r = sub.add_parser("run", help="book a share, run the command, release when it ends (even if it fails)",
-                       description="Zero flags work: `studio_lock run -- <command>`. Exit 75 means busy: do other "
-                       "work and run the same command again later. Any other exit code is the command's own.")
+                       description="Zero flags work: `studio_lock run -- <command>`. It runs in this terminal, in "
+                       "this folder, as if Studio Lock weren't there. Exit 75 means busy: do other work and run the "
+                       "same command again later (or add --wait MINUTES, or --ticket). Any other exit code is the "
+                       "command's own.")
     job_args(r, zero=True)
+    r.add_argument("--ticket", action="store_true", help="if it must wait, return at once (exit 75) with a ticket; "
+                   "the job then runs by itself when its turn comes. Don't run it again; use `ticket status`")
+    sr = sub.add_parser("start", help="queue a command and return at once with a ticket (exit 0)",
+                        description="Zero flags work: `studio_lock start -- <command>`. Returns at once (exit 0) with "
+                        "a ticket. A runner process of its own waits for the job's turn, runs it in this folder "
+                        "with this command, keeps its output in the ticket's log and records the result; it "
+                        "outlives this call and the agent. Then: `studio_lock ticket status ID --wait 40` until it "
+                        "is done. The same command already waiting or running is never queued twice.")
+    job_args(sr, zero=True)
+    tk = sub.add_parser("ticket", help="a ticket's state, output, or cancel it",
+                        description="status ID [--wait SECONDS]: waits at most 40 seconds per call (never longer than "
+                        "asked); exit 75 = not finished yet, ask again; otherwise the job's own exit code, with its "
+                        "last lines of output. log ID: the output (last 200 lines; --all for everything). cancel ID: "
+                        "takes a waiting job out of line (a running job is never stopped). list: recent tickets.")
+    tk.add_argument("action", choices=["status", "log", "cancel", "list"])
+    tk.add_argument("id", nargs="?")
+    tk.add_argument("--wait", type=float, nargs="?", const=TICKET_WAIT_SECONDS, default=0,
+                    help="seconds to wait for it to finish (default 40 when given without a number; at most 40)")
+    tk.add_argument("--all", action="store_true", help="the whole log")
+    tk.add_argument("--json", action="store_true", help="one JSON object")
+    pq = sub.add_parser("priority", help="the person's priorities (each change is confirmed at your own terminal)",
+                        formatter_class=raw, description=(
+                            "show                         the settings, and what your nudges taught\n"
+                            "set job|owner|type KEY LEVEL a level for a job (its [name] or ticket), an owner or a type\n"
+                            "set hours 22-6 LEVEL         a level for jobs waiting in those hours\n"
+                            "set ready-by LEVEL           a level for jobs within an hour of their ready-by time\n"
+                            "clear KIND [KEY]             remove one\n"
+                            "mode auto|my-order           Auto scores every job; My order uses only your values\n"
+                            "nudge FIRST --before SECOND  move one waiting job ahead of another (and teach Auto)\n"
+                            "stuck-after MINUTES|off      let the next job start beside one stuck this long\n"
+                            "LEVEL is low, normal, high or urgent. Agents can't change these: a word shown on your own "
+                            "terminal must be typed back there."))
+    pq.add_argument("action", choices=["show", "set", "clear", "mode", "nudge", "stuck-after"])
+    pq.add_argument("words", nargs="*")
+    pq.add_argument("--before")
+    sub.add_parser("agent-help", help="the short guide for agents (paste it into an AGENTS.md if you like)")
+    sub.add_parser("mcp", help="a tiny MCP server on standard input and output (tools: start_job, job_status, "
+                   "release, status)")
+    rn = sub.add_parser("_runner")
+    rn.add_argument("id")
     rl = sub.add_parser("release", help="release a booking")
     rl.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"))
     rl.add_argument("--hold", help="the booking id (default: this owner's newest claim)")
@@ -4035,9 +5338,36 @@ def main(argv=None):
         i = argv.index("--")
         argv, command = argv[:i], argv[i + 1:]
     a = ap.parse_args(argv)
-    OUT["json"] = bool(getattr(a, "json", False)) and a.cmd in ("run", "claim", "release")
+    OUT["json"] = bool(getattr(a, "json", False)) and a.cmd in ("run", "claim", "release", "start", "ticket")
+    if getattr(a, "priority", None) in ("high", "urgent"):
+        ap.error("--priority %s: an agent may set only low or normal. High and Urgent are the person's, with "
+                 "`studio_lock priority set job NAME %s` in their own terminal" % (a.priority, a.priority))
+    if getattr(a, "ready_by", None):
+        try:
+            a.ready_by = parse_ready_by(a.ready_by)
+        except ValueError as e:
+            ap.error(str(e))
+    if a.cmd == "_runner":
+        return runner_main(a.id)
+    if a.cmd == "agent-help":
+        print(AGENT_HELP)
+        return 0
+    if a.cmd == "mcp":
+        return mcp_main()
+    if a.cmd == "priority":
+        w = list(a.words)
+        a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)
+        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "type", "hours", "ready-by"):
+            ap.error("priority %s takes job, owner, type, hours or ready-by" % a.action)
+        if a.action == "mode" and a.value not in ("auto", "my-order"):
+            ap.error("priority mode auto or my-order")
+        if a.action == "stuck-after" and not (a.value == "off" or re.match(r"^\d+(\.\d+)?$", a.value or "")):
+            ap.error("priority stuck-after MINUTES or off")
+        if a.action == "nudge" and not (a.first and a.before):
+            ap.error("priority nudge FIRST --before SECOND (the names in [brackets] in `studio_lock status`)")
+        return priority_command(a)
     cp = config_path(a.config)
-    if a.cmd in ("status", "claim", "run") and load_config(cp).get("auto_detect", True):
+    if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True):
         merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
     cfg = load_config(cp)
     if a.cmd in ("claim", "release") and not a.owner:
@@ -4051,8 +5381,9 @@ def main(argv=None):
                 "normal" else 1
         if a.cmd == "claim":
             via = "run" if os.environ.pop("STUDIO_LOCK_VIA", "") == "run" else "claim"   # a run from WSL
+            extra = dict(job_extra(a), stand_in=True if os.environ.pop("STUDIO_LOCK_FROM_WSL", "") else None)
             h = claim(cfg, a.owner, a.job, a.minutes, a.pid, a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait,
-                      via=via, cmd_key=a.cmd_key)
+                      via=via, cmd_key=a.cmd_key, extra=extra)
             if not h:
                 return BUSY
             say("booked %d core%s, %.0f GB%s for %r (booking %s). Start the job now; the booking ends when process %d "
@@ -4066,6 +5397,13 @@ def main(argv=None):
             if not command:
                 sys.exit("studio_lock: put the command to run after --, for example: studio_lock run -- npm test")
             return run_command(cfg, a, command)
+        if a.cmd == "start":
+            if not command:
+                sys.exit("studio_lock: put the command to run after --, for example: studio_lock start -- npm test")
+            start_ticket(cfg, a, command, zero_flags(a, command))
+            return 0
+        if a.cmd == "ticket":
+            return ticket_command(a, cfg)
         if a.cmd == "sweep":
             return sweep(a.json)
         if a.cmd == "release":

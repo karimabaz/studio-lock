@@ -1,0 +1,501 @@
+"""Studio Lock 4, milestone 3 (tickets, priorities, the overnight lane, stuck jobs, the MCP shim, help).
+Run: python -m unittest discover tests. Each test uses a throwaway folder and pins the machine's size and load."""
+import contextlib
+import datetime
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.abspath(os.path.join(HERE, "..", "studio_lock.py"))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import studio_lock as sl  # noqa: E402
+
+AGENT_VARS = [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "GEMINI_", "CURSOR_", "OPENCODE"))]
+
+
+def ago(minutes):
+    return sl.iso(sl.now() - datetime.timedelta(minutes=minutes))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="studio-lock-m3-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.env = dict(os.environ, STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_CORES="16", STUDIO_LOCK_MEMORY_GB="64",
+                        STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", STUDIO_LOCK_WSL_FORWARD="0",
+                        STUDIO_LOCK_V4_OWNERS="*")
+        for k in ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_OWNER", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY"] + AGENT_VARS:
+            self.env.pop(k, None)
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            json.dump({"auto_detect": False, "machine": {"keep_cores": 4, "keep_memory_gb": 16},
+                       "resources": {"phone": {}}}, f)
+        self.cwd = os.path.join(self.home, "app")
+        os.makedirs(self.cwd)
+        self.addCleanup(self.stop_runners)
+
+    def stop_runners(self):
+        """Tests never leave a runner (or its job) behind."""
+        for t in self.tickets():
+            for k in ("runner_pid", "job_pid"):
+                if t.get(k) and t.get("state") in sl.TICKET_LIVE:
+                    try:
+                        if os.name == "nt":
+                            subprocess.run(["taskkill", "/F", "/T", "/PID", str(t[k])], capture_output=True)
+                        else:
+                            os.kill(t[k], 9)
+                    except OSError:
+                        pass
+
+    def tickets(self):
+        d = os.path.join(self.home, "tickets")
+        out = []
+        for n in (os.listdir(d) if os.path.isdir(d) else []):
+            if n.endswith(".json"):
+                try:
+                    with open(os.path.join(d, n), encoding="utf-8") as f:
+                        out.append(json.load(f))
+                except (OSError, ValueError):
+                    pass
+        return out
+
+    def cli(self, *args, env=None, timeout=120):
+        p = subprocess.run([sys.executable, SCRIPT] + list(args), capture_output=True, encoding="utf-8",
+                           errors="replace", env=dict(self.env, **(env or {})), timeout=timeout, cwd=self.cwd,
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout + p.stderr
+
+    def in_home(self):
+        patch = mock.patch.dict(os.environ, {k: v for k, v in self.env.items() if k.startswith("STUDIO_LOCK")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def board(self, holds=(), queue=()):
+        sl.write_json(os.path.join(self.home, "board.json"), {"version": 3, "down": {}, "holds": list(holds),
+                                                              "queue": list(queue)})
+
+    def hold(self, mem, **more):
+        return dict({"id": "big", "owner": "other", "job": "export", "type": "build", "resources": [], "cpu": 0,
+                     "mem_gb": mem, "gpu": False, "started": sl.iso(), "expected_minutes": 30, "pid": os.getpid(),
+                     "host": socket.gethostname()}, **more)
+
+    def ticket(self, tid):
+        with open(os.path.join(self.home, "tickets", tid + ".json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def read_board(self):
+        with open(os.path.join(self.home, "board.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def ticket_id(self, out):
+        import re
+        m = re.search(r"ticket (t[0-9a-f]{8})", out)
+        self.assertTrue(m, out)
+        return m.group(1)
+
+    def py(self, code):
+        return [sys.executable, "-c", code]
+
+
+class Tickets(Base):
+    def test_start_runs_by_itself_and_reports(self):
+        code, out = self.cli("start", "--owner", "a", "--", *self.py("print('hello from the job'); raise SystemExit(3)"))
+        self.assertEqual(code, 0, out)
+        tid = self.ticket_id(out)
+        code, out = self.cli("ticket", "status", tid, "--wait", "40")
+        if code == 75:                                   # a slow machine: one more call
+            code, out = self.cli("ticket", "status", tid, "--wait", "40")
+        self.assertEqual(code, 3, out)                   # the job's own exit code
+        self.assertIn("failed (exit 3)", out)
+        self.assertIn("hello from the job", out)         # the last lines come with it
+        code, out = self.cli("ticket", "log", tid)
+        self.assertIn("hello from the job", out)
+        t = self.ticket(tid)
+        self.assertEqual((t["state"], t["exit_code"], t["cwd"]), ("failed", 3, self.cwd))
+        self.assertNotIn("env", t)                       # the environment is never stored
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            self.assertNotIn(self.home, json.dumps([r for r in map(json.loads, f) if r["kind"] == "ticket"]))
+        code, out = self.cli("ticket", "status", tid, "--json")
+        self.assertEqual(json.loads(out.splitlines()[0])["ticket_state"], "failed")
+
+    def test_a_wait_is_bounded(self):
+        self.board(holds=[self.hold(47)])
+        code, out = self.cli("start", "--owner", "a", "--mem", "4", "--", *self.py("pass"))
+        tid = self.ticket_id(out)
+        t0 = time.time()
+        code, out = self.cli("ticket", "status", tid, "--wait", "2")
+        self.assertEqual(code, 75, out)                  # not finished: ask again
+        self.assertLess(time.time() - t0, 15)
+        self.assertIn("waiting", out)
+        self.assertIn("Next:", out)
+
+    def test_run_ticket_keeps_its_place_and_starts_when_room_frees(self):
+        self.board(holds=[self.hold(47)])
+        job = self.py("open('done.txt', 'w').write('ok')")
+        code, out = self.cli("run", "--ticket", "--owner", "a", "--job", "build it", "--minutes", "1", "--mem", "4",
+                             "--", *job)
+        self.assertEqual(code, 75, out)
+        self.assertIn("Queued as ticket", out)
+        self.assertIn("Don't run the same command again", out)
+        tid = self.ticket_id(out)
+        code, out = self.cli("run", "--ticket", "--owner", "a", "--job", "build it", "--minutes", "1", "--mem",
+                             "4", "--", *job)
+        self.assertEqual(self.ticket_id(out), tid)       # the same command is never queued twice
+        self.assertIn("already waiting", out)
+        q = [q for q in self.read_board()["queue"] if q.get("ticket") == tid]
+        self.assertEqual(len(q), 1)
+        self.assertEqual(len(self.read_board()["queue"]), 1)
+        self.board()                                     # the big job ends
+        code, out = self.cli("ticket", "status", tid, "--wait", "40")
+        if code == 75:
+            code, out = self.cli("ticket", "status", tid, "--wait", "40")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(os.path.join(self.cwd, "done.txt")))
+        self.assertEqual(self.read_board()["holds"], [])
+
+    def test_the_runner_outlives_the_agent(self):
+        mark = os.path.join(self.home, "survived")
+        job = self.py("import time; time.sleep(2); open(%r, 'w').close()" % mark)
+        agent = [sys.executable, SCRIPT, "start", "--owner", "a", "--mem", "1", "--"] + job
+        kw = dict(start_new_session=True) if os.name != "nt" else {}
+        p = subprocess.Popen(agent, env=self.env, cwd=self.cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             **kw)
+        out = p.communicate(timeout=60)[0].decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 0, out)
+        tid = self.ticket_id(out)
+        t = None
+        for _ in range(100):                             # its runner and job are up
+            t = self.ticket(tid)
+            if t.get("job_pid"):
+                break
+            time.sleep(0.1)
+        if os.name != "nt":
+            try:
+                os.killpg(p.pid, signal.SIGKILL)         # the agent's whole process group is stopped
+            except OSError:
+                pass
+        else:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        code, out = self.cli("ticket", "status", tid, "--wait", "40")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(mark))
+
+    def test_a_runner_that_dies_is_noticed_and_frees_its_place(self):
+        self.board(holds=[self.hold(47)])
+        code, out = self.cli("start", "--owner", "a", "--mem", "4", "--", *self.py("pass"))
+        tid = self.ticket_id(out)
+        t = None
+        for _ in range(100):
+            t = self.ticket(tid)
+            if t.get("runner_pid") and any(q.get("ticket") == tid for q in self.read_board()["queue"]):
+                break
+            time.sleep(0.1)
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/PID", str(t["runner_pid"])], capture_output=True)
+        else:
+            os.kill(t["runner_pid"], 9)
+        time.sleep(0.5)
+        code, out = self.cli("ticket", "status", tid)
+        self.assertEqual(code, 1, out)
+        self.assertIn("lost", out)
+        self.cli("status")
+        self.assertFalse(any(q.get("ticket") == tid for q in self.read_board()["queue"]))
+
+    def test_cancel_a_waiting_ticket_never_a_running_one(self):
+        self.board(holds=[self.hold(47)])
+        code, out = self.cli("start", "--owner", "a", "--mem", "4", "--", *self.py("pass"))
+        tid = self.ticket_id(out)
+        code, out = self.cli("ticket", "cancel", tid)
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("ticket", "status", tid, "--wait", "20")
+        self.assertIn("canceled", out)
+        self.assertFalse(any(q.get("ticket") == tid for q in self.read_board()["queue"]))
+        self.board()
+        code, out = self.cli("start", "--owner", "a", "--mem", "1", "--", *self.py("import time; time.sleep(8)"))
+        tid = self.ticket_id(out)
+        for _ in range(100):
+            if self.cli("ticket", "status", tid)[1].find("running") >= 0:
+                break
+            time.sleep(0.2)
+        code, out = self.cli("ticket", "cancel", tid)
+        self.assertEqual(code, 1)
+        self.assertIn("never stops a running job", out)
+
+
+class TurnOrder(Base):
+    def test_the_queue_decides_not_whoever_asks_first(self):
+        self.in_home()
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"owners": {"lumin": "high"}, "mode": "my-order"})
+        q = {"owner": "lumin", "job": "release build", "type": "build", "resources": [], "cpu": 0, "mem_gb": 10,
+             "gpu": False, "since": ago(1), "seen": sl.iso(), "expected_minutes": 20}
+        self.board(holds=[self.hold(30)], queue=[q])
+        code, out = self.cli("claim", "--owner", "other-agent", "--job", "long render", "--minutes", "60", "--pid",
+                             str(os.getpid()), "--mem", "10")
+        self.assertEqual(code, 75, out)                  # it fits, but a job ahead in line wouldn't fit beside it
+        self.assertIn("waiting behind lumin ('release build'), ahead in line", out)
+        self.assertIn("High (owner lumin, set by you) (+20.0)", out)
+        sl.save_priorities({"owners": {"lumin": "high"}})                   # Auto: the planner agrees
+        self.assertEqual(self.cli("claim", "--owner", "other-agent", "--job", "long render", "--minutes", "60",
+                                  "--pid", str(os.getpid()), "--mem", "10")[0], 75)
+        code, out = self.cli("claim", "--owner", "lumin", "--job", "release build", "--minutes", "20", "--pid",
+                             str(os.getpid()), "--mem", "10", "--type", "build")
+        self.assertEqual(code, 0, out)
+
+    def test_a_job_ahead_whose_agent_left_is_not_waited_for(self):
+        q = {"owner": "gone", "job": "x", "type": "build", "resources": [], "cpu": 0, "mem_gb": 10, "gpu": False,
+             "since": ago(5), "seen": ago(10), "expected_minutes": 2, "waiting_on_purpose": True}
+        self.board(holds=[self.hold(30)], queue=[q])
+        code, out = self.cli("claim", "--owner", "me", "--job", "y", "--minutes", "60", "--pid", str(os.getpid()),
+                             "--mem", "10")
+        self.assertEqual(code, 0, out)
+
+    def test_fair_turns_beat_any_priority(self):
+        self.in_home()
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"owners": {"vip": "urgent"}})
+        old = {"owner": "patient", "job": "a", "since": ago(40), "seen": sl.iso(), "mem_gb": 1}
+        vip = {"owner": "vip", "job": "b", "since": ago(1), "seen": sl.iso(), "mem_gb": 1}
+        night = {"owner": "n", "job": "c", "since": ago(90), "seen": sl.iso(), "lane": "overnight", "mem_gb": 1}
+        rows = sl.ranked([vip, night, old], sl.load_priorities())
+        self.assertEqual([r[0]["owner"] for r in rows], ["patient", "vip", "n"])
+
+
+class Priorities(Base):
+    def test_every_score_is_explained(self):
+        q = {"owner": "a", "job": "unit", "type": "test", "since": ago(12), "waiting_on_purpose": True,
+             "expected_minutes": 4, "ready_by": sl.iso(sl.now() + datetime.timedelta(minutes=10))}
+        parts = dict(sl.score_parts(q, {"data": {}}, sl.Knowledge(), {"a": 1.0, "b": 9.0}, {}))
+        self.assertAlmostEqual(parts["waiting 12 min"], 3.0, places=1)
+        self.assertEqual(parts["blocks an agent"], 5.0)
+        self.assertIn("short, about 4 min", parts)
+        self.assertIn("a test that may fail, so the news should come early", parts)
+        self.assertGreater(parts["a used less than most this week"], 0)
+        self.assertTrue(any(k.startswith("ready by") for k in parts))
+        text = sl.explain(sl.score_parts(q, {"data": {}}, None, {}, {}))
+        self.assertIn("waiting 12 min (+3.0), blocks an agent (+5.0)", text)
+
+    def test_levels_most_specific_first(self):
+        pr = {"data": {"owners": {"a": "high"}, "types": {"test": "low"}, "jobs": {"t12345678": "urgent"},
+                       "hours": {"0-24": "low"}}}
+        self.assertEqual(sl.level_of({"owner": "a", "type": "test"}, pr)[0], "high")
+        self.assertEqual(sl.level_of({"owner": "b", "type": "test"}, pr)[0], "low")
+        self.assertEqual(sl.level_of({"owner": "a", "ticket": "t12345678"}, pr)[0], "urgent")
+        self.assertEqual(sl.level_of({"owner": "a", "level": "low"}, pr), ("low", "set by its agent"))
+        self.assertEqual(sl.level_of({"owner": "z", "level": "urgent"}, {"data": {}})[0], "normal")  # forged
+
+    def test_agents_cannot_raise_a_priority(self):
+        code, out = self.cli("run", "--priority", "high", "--", *self.py("pass"))
+        self.assertEqual(code, 2)
+        self.assertIn("High and Urgent are the person's", out)
+        code, out = self.cli("priority", "set", "owner", "me", "urgent")        # no terminal here
+        self.assertEqual(code, 1)
+        self.assertIn("not changed", out)
+        code, out = self.cli("priority", "set", "owner", "me", "urgent", env={"CLAUDECODE": "1"})
+        self.assertIn("runs inside an agent (claude)", out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "priorities.json")))
+
+    def test_a_hand_edited_file_is_ignored(self):
+        self.in_home()
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"owners": {"a": "low"}})
+        self.assertEqual(sl.load_priorities()["data"], {"owners": {"a": "low"}})
+        p = os.path.join(self.home, "priorities.json")
+        with open(p) as f:
+            d = json.load(f)
+        d["data"]["owners"]["a"] = "urgent"
+        with open(p, "w") as f:
+            json.dump(d, f)
+        pr = sl.load_priorities()
+        self.assertEqual(pr["data"], {})
+        self.assertIn("changed outside Studio Lock", pr["ignored"])
+        if os.name != "nt":
+            self.assertEqual(os.stat(os.path.join(self.home, "person.key")).st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name == "nt", "a POSIX terminal")
+    def test_the_person_confirms_at_the_terminal(self):
+        import pty
+        import threading
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        name = os.ttyname(slave)
+        seen = []
+
+        def person(answer):
+            buf = b""
+            while b"Enter" not in buf:
+                buf += os.read(master, 1024)
+            seen.append(buf)
+            word = buf.split(b"Type ")[1].split()[0]
+            os.write(master, (answer or word.decode()).encode() + b"\n")
+        for answer, ok in ((None, True), ("wrong", False)):
+            th = threading.Thread(target=person, args=(answer,), daemon=True)
+            th.start()
+            with mock.patch.object(sl, "agent_here", lambda: None):
+                got = sl.person_confirms("owner x becomes high", tty=name, seconds=10, check_terminal=False)
+            th.join(5)
+            self.assertEqual(got[0], ok, got)
+        self.assertIn(b"owner x becomes high", seen[0])
+
+    def test_nudges_teach_bounded_and_fading_and_offer_a_rule_once(self):
+        self.in_home()
+        lesson = lambda days: {"time": ago(days * 1440), "a": ["lumin", "test", "morning"],
+                               "b": ["base", "build", "morning"]}
+        th = sl.nudge_strengths({"nudges": [lesson(0)] * 50})
+        self.assertLessEqual(max(abs(v) for v in th.values()), sl.NUDGE_CAP)      # bounded
+        fresh = sl.nudge_strengths({"nudges": [lesson(0)]})["lumin|test|morning"]
+        old = sl.nudge_strengths({"nudges": [lesson(10)]})["lumin|test|morning"]
+        self.assertGreater(fresh, old * 2)                                        # fades over two weeks
+        self.assertEqual(sl.nudge_strengths({"nudges": [lesson(30)]}), {})
+        self.assertEqual(sl.rule_offers({"nudges": [lesson(0)] * 2}), [])
+        offers = sl.rule_offers({"nudges": [lesson(0)] * 3})
+        self.assertEqual([o["kind"] for o in offers], ["owner", "type"])
+        self.assertIn("priority set owner lumin high", offers[0]["text"])
+        self.assertEqual(sl.rule_offers({"nudges": [lesson(0)] * 3 + [
+            {"time": sl.iso(), "a": ["base", "x", "y"], "b": ["lumin", "x", "y"]}]})[0]["kind"], "type")
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"nudges": [lesson(0)] * 3})
+        code, out = self.cli("status")
+        self.assertIn("idea: you moved owner lumin's jobs ahead of base's 3 times", out)
+        code, out = self.cli("status")
+        self.assertNotIn("idea:", out)                                             # offered once
+        q = {"owner": "lumin", "type": "test", "job": "x"}
+        with mock.patch.object(sl, "hour_bucket", lambda t=None: "morning"):
+            parts = dict(sl.score_parts(q, sl.load_priorities(), None, {}, sl.nudge_strengths(
+                sl.load_priorities()["data"])))
+        self.assertTrue(any(k.startswith("from your nudges") for k in parts), parts)
+
+    def test_a_nudge_moves_one_job_ahead_now(self):
+        a = {"owner": "a", "job": "slow", "since": ago(3), "expected_minutes": 60}
+        b = {"owner": "b", "job": "quick", "since": ago(2), "expected_minutes": 2, "waiting_on_purpose": True}
+        pr = {"data": {"pins": [{"time": sl.iso(), "a": sl.handle(a), "b": sl.handle(b)}]}}
+        rows = sl.ranked([a, b], pr)
+        self.assertEqual(rows[0][0]["owner"], "a")
+        self.assertIn("moved ahead of b 'quick' by you", sl.explain(rows[0][2]))
+        self.assertEqual(sl.ranked([a, b], {"data": {"mode": "my-order"}})[0][0]["owner"], "a")  # first come
+
+
+class Overnight(Base):
+    def test_the_gate(self):
+        lv, normal = {"cpu": 5}, {"mode": "normal"}
+        b = {"holds": [], "queue": [], "down": {}}
+        self.assertIn("you are at the computer", sl.overnight_refusal(b, {"state": "active"}, lv, normal))
+        self.assertIsNone(sl.overnight_refusal(b, {"state": "away"}, lv, normal))
+        self.assertIsNone(sl.overnight_refusal(b, {"state": "unknown"}, lv, normal))
+        self.assertIn("idle", sl.overnight_refusal(b, {"state": "unknown"}, {"cpu": 60}, normal))
+        day = {"holds": [self.hold(1)], "queue": [], "down": {}}
+        self.assertIn("idle", sl.overnight_refusal(day, {"state": "unknown"}, lv, normal))
+        self.assertIsNone(sl.overnight_refusal(day, {"state": "away"}, lv, normal))
+        night = {"holds": [self.hold(1, lane="overnight", started=ago(3))], "queue": [], "down": {}}
+        self.assertIn("one start every 10 minutes", sl.overnight_refusal(night, {"state": "away"}, lv, normal))
+        self.assertIn("paused", sl.overnight_refusal(b, {"state": "away"}, lv, {"mode": "paused"}))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux reports no presence, so idle decides")
+    def test_overnight_jobs_never_hold_up_daytime_jobs(self):
+        code, out = self.cli("claim", "--overnight", "--owner", "n", "--job", "nightly", "--minutes", "30",
+                             "--pid", str(os.getpid()), "--mem", "10")
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("claim", "--overnight", "--owner", "n", "--job", "nightly 2", "--minutes", "30",
+                             "--pid", str(os.getpid()), "--mem", "10")
+        self.assertEqual(code, 75)
+        self.assertIn("one start every 10 minutes", out)
+        b = self.read_board()
+        b["queue"][0]["since"] = ago(45)                 # long waiting, but overnight: no fair turn over day jobs
+        sl.write_json(os.path.join(self.home, "board.json"), b)
+        self.assertEqual(self.cli("claim", "--owner", "day", "--job", "d", "--minutes", "5", "--pid",
+                                  str(os.getpid()), "--mem", "30")[0], 0)
+
+
+class Stuck(Base):
+    def test_flagged_never_stopped_and_memory_reconsidered(self):
+        self.in_home()
+        h = self.hold(20, pid=4242, via="claim")
+        t = {4242: [1, 4242, 3.0, "agent job", 10.0]}
+        with mock.patch.object(sl, "proc_table", lambda: t), mock.patch.object(sl, "IS_WIN", False):
+            sl.note_activity({"holds": [h]})
+            self.assertNotIn("idle_since", h)
+            h["cpu_seen"][1] = ago(5)                     # five minutes later, no processor used
+            sl.note_activity({"holds": [h]})
+        self.assertIn("idle_since", h)
+        self.assertEqual(h["mem_now_gb"], 3.0)
+        self.assertIsNone(sl.stuck_info(h, {}))
+        h["idle_since"], h["idle_clock"] = ago(25), None
+        self.assertEqual(sl.stuck_info(h, {}), {"idle_minutes": 25, "start_beside": False})
+        self.assertEqual(sl.counted_mem(h), 20)
+        self.assertEqual(sl.stuck_info(h, {}, beside=20)["start_beside"], True)
+        self.assertEqual(sl.counted_mem(h, beside=20), 3.0)
+        t[4242][4] = 40.0
+        h["cpu_seen"][1] = ago(2)
+        with mock.patch.object(sl, "proc_table", lambda: t), mock.patch.object(sl, "IS_WIN", False):
+            sl.note_activity({"holds": [h]})
+        self.assertNotIn("idle_since", h)                 # working again
+
+    def test_status_says_so(self):
+        self.board(holds=[self.hold(20, idle_since=ago(30), cpu_seen=[1.0, sl.iso()])])
+        code, out = self.cli("status")
+        self.assertIn("likely stuck: almost no processor for 30 min", out)
+        self.assertIn("never stops it", out)
+        s = json.loads(self.cli("status", "--json")[1])
+        self.assertEqual(s["running"][0]["likely_stuck"]["idle_minutes"], 30)
+
+
+class Mcp(Base):
+    def test_the_shim(self):
+        msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "start_job", "arguments": {
+                    "command": [sys.executable, "-c", "print('via mcp')"], "owner": "m"}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "start_job", "arguments": {
+                    "command": ["x"], "priority": "urgent"}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "status", "arguments": {}}}]
+        p = subprocess.run([sys.executable, SCRIPT, "mcp"], input="\n".join(json.dumps(m) for m in msgs) + "\nx\n",
+                           capture_output=True, encoding="utf-8", env=self.env, cwd=self.cwd, timeout=120)
+        out = [json.loads(x) for x in p.stdout.splitlines()]
+        self.assertEqual([o.get("id") for o in out], [1, 2, 3, 4, 5, None])   # every line is JSON-RPC
+        self.assertEqual(out[0]["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(sorted(t["name"] for t in out[1]["result"]["tools"]),
+                         ["job_status", "release", "start_job", "status"])
+        self.assertFalse(out[2]["result"]["isError"])
+        tid = json.loads(out[2]["result"]["content"][0]["text"].splitlines()[-1])["id"]
+        self.assertTrue(out[3]["result"]["isError"])
+        self.assertIn("only low or normal", out[3]["result"]["content"][0]["text"])
+        p = subprocess.run([sys.executable, SCRIPT, "mcp"], input=json.dumps(
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "job_status", "arguments": {
+                "ticket": tid, "wait_seconds": 40}}}) + "\n", capture_output=True, encoding="utf-8", env=self.env,
+            cwd=self.cwd, timeout=120)
+        d = json.loads(json.loads(p.stdout)["result"]["content"][0]["text"].splitlines()[-1])
+        self.assertEqual((d["state"], d["exit"]), ("done", 0), d)
+        self.assertIn("via mcp", d["tail"])
+
+
+class Help(Base):
+    def test_help_is_enough_for_an_agent(self):
+        code, out = self.cli("--help")
+        for words in ("run --ticket", "ticket status ID --wait 40", "75", "agent-help"):
+            self.assertIn(words, out)
+        self.assertNotIn("_runner", out)
+        for sub, words in (("start", "Returns at once (exit 0)"), ("ticket", "at most 40 seconds"),
+                           ("run", "Exit 75 means busy"), ("priority", "Agents can't change these")):
+            code, out = self.cli(sub, "--help")
+            self.assertIn(words, " ".join(out.split()), sub)
+        code, out = self.cli("agent-help")
+        for words in ("run -- <command>", "Do NOT run the same command again", "High and Urgent"):
+            self.assertIn(words, out)
+        for f in (SCRIPT,):
+            text = open(f, encoding="utf-8").read()
+            self.assertFalse(any(ch in text for ch in ("\u2014", "\u2013")))
+
+
+if __name__ == "__main__":
+    unittest.main()
