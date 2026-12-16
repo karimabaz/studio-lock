@@ -32,8 +32,8 @@ class Base(unittest.TestCase):
         self.pid = str(os.getpid())
 
     def cli(self, *args, env=None, script=SCRIPT):
-        p = subprocess.run([sys.executable, script] + list(args), capture_output=True, text=True,
-                           env=dict(self.env, **(env or {})), timeout=120)
+        p = subprocess.run([sys.executable, script] + list(args), capture_output=True, encoding="utf-8",
+                           errors="replace", env=dict(self.env, **(env or {})), timeout=120)
         return p.returncode, p.stdout + p.stderr
 
     def claim(self, owner, job, *extra, env=None, script=SCRIPT):
@@ -54,6 +54,23 @@ class GraphicsCard(Base):
         self.assertIn("graphics card is taken", out)
 
 
+
+class Encoding(Base):
+    JOB = "\u0628\u0646\u0627\u0621 \u0627\u0644\u062a\u0637\u0628\u064a\u0642 \U0001F680"  # Arabic and a rocket
+
+    def test_non_english_job_names_never_crash_a_narrow_pipe(self):
+        narrow = {"PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+        code, out = self.claim("agent-\u00e9", self.JOB, "--cpu", "2", "--mem", "2", env=narrow)
+        self.assertEqual(code, 0, out)
+        code, out = self.claim("other", self.JOB, "--cpu", "12", env=narrow)
+        self.assertEqual(code, 75, out)
+        for args in (("status",), ("status", "--json"), ("report",), ("history",)):
+            code, out = self.cli(*args, env=narrow)
+            self.assertNotIn("Traceback", out, args)
+        code, out = self.cli("run", "--owner", "r", "--job", self.JOB, "--minutes", "1", "--cpu", "1", "--mem", "1",
+                             "--", sys.executable, "-c", "pass", env=narrow)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.board()["holds"][0]["job"], self.JOB)       # stored whole, only the screen gets "?"
 
 def v3_source():
     """Studio Lock 3.0.0 as released (the v3.0.0 tag, else origin/main), or None when git or the history is missing."""

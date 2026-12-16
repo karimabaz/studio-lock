@@ -1755,9 +1755,21 @@ def mark(resource, why=None):
         print("studio_lock: %s is working again" % resource)
 
 
+# ================================================================ Studio Lock 4: output that never crashes
+
+def safe_output():
+    """A job name in Arabic or with emoji must never crash a message: piped output on Windows is often cp1252."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):   # no stream (pythonw), or one replaced by the caller
+            pass
+
+
 # ---------------------------------------------------------------- commands
 
 def main(argv=None):
+    safe_output()
     ap = argparse.ArgumentParser(prog="studio_lock", description="Share one computer between many AI agents.")
     ap.add_argument("--config", help="config file (default: $STUDIO_LOCK_CONFIG or ~/.studio-lock/config.json)")
     ap.add_argument("--version", action="version", version="studio_lock " + __version__)
