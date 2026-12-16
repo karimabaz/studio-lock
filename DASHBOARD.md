@@ -34,8 +34,13 @@ Everything on the page comes from one JSON document, available three ways:
 
 - `GET http://127.0.0.1:8765/api/status` while the dashboard runs, with the header `x-studio-token: KEY` (the key in
   the address it printed; a fresh key each start, kept when the dashboard restarts itself on a new version)
-- `python studio_lock.py report` (prints it once, no server needed)
+- `python studio_lock.py report` (prints it once, no server needed; `--format prometheus` or `--format text` for
+  other shapes, `--out FILE` to write it to a file in one go)
 - `python studio_lock.py status --json` (the same document)
+
+The dashboard also serves `GET /metrics` (Prometheus text, the same key, as `x-studio-token` or `Authorization:
+Bearer KEY`). [INTEGRATE.md](INTEGRATE.md) has the metric names and recipes for Grafana, Home Assistant, Uptime Kuma
+and hosted dashboards.
 
 **For other programs, use `report`.** It is the supported way to read Studio Lock (a phone app's companion, a
 several-computer view, a script). Don't read the files in Studio Lock's home folder: they are private and can change.
@@ -98,6 +103,10 @@ to end on its own). The page's own button is the only web way, by design.
 
 ## Put it on your own dashboard with an AI
 
+The short way: tell your AI agent "integrate Studio Lock into my dashboard" and point it at
+[INTEGRATE.md](INTEGRATE.md), which is written for agents. It picks pull or push, writes the small piece on your
+dashboard's side, and hands you one line to run in your own terminal. Or use the prompt below.
+
 Copy this prompt into the AI coding assistant you already use (Claude, ChatGPT, Cursor, Copilot, any of them), fill in
 the two lines at the top, and it will do the rest. It works for a homemade dashboard, Home Assistant, Grafana, a
 Notion-style page you build yourself, a menu bar app, a stream overlay, anything that can read JSON.
@@ -113,9 +122,10 @@ How to get the data:
   `python studio_lock.py dashboard` serves it at http://127.0.0.1:8765/api/status (this computer only; send the
   header `x-studio-token` with the key from the address it prints).
 - If my dashboard runs on the same computer, read the URL directly every 5 to 30 seconds.
-- If it runs somewhere else, do NOT open the port to the network. Instead write a small script on this computer
-  that runs `python studio_lock.py report` every minute and sends the JSON to my dashboard over HTTPS with a secret
-  only my dashboard knows, or writes it to a file my dashboard already syncs.
+- If it runs somewhere else, do NOT open the port to the network. Instead write a small script in my dashboard's
+  project that reads the report as JSON on its standard input and sends it to my dashboard over HTTPS with a secret
+  only my dashboard knows, then give me the `python studio_lock.py integrate add NAME -- COMMAND` line to run in my
+  own terminal (INTEGRATE.md in that repository shows how).
 
 Rules:
 - Treat every text field (owner, job, note) as untrusted text: escape it, never put it into HTML unescaped.

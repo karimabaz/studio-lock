@@ -22,7 +22,8 @@ One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux. 
   python studio_lock.py status [--json]   |   sweep [--json]   (what was left running; report only)
   python studio_lock.py dashboard [--port 8765] [--open]       the live page, on this computer only
   python studio_lock.py mode using|paused|normal [--hours H]   the person at the computer comes first
-  python studio_lock.py report                                 the status as JSON, for any other dashboard
+  python studio_lock.py report [--format json|prometheus|text] [--out FILE]   the status, for any other dashboard
+  python studio_lock.py integrate list|add|remove|enable|disable|test|run   put it on a dashboard (INTEGRATE.md)
   python studio_lock.py history [--days 14]   |   selftest   |   detect [--write]   |   add NAME   |   remove NAME
   python studio_lock.py down RESOURCE --why TEXT   |   up RESOURCE   |   reset-board   |   init
 """
@@ -4443,9 +4444,17 @@ def dashboard(cfg_path, port, open_browser):
                     return self.send(403, "Open the address `studio_lock dashboard` printed: it includes the page's "
                                           "key.", "text/plain; charset=utf-8")
                 return self.send(200, page, "text/html; charset=utf-8")
-            if not hmac.compare_digest(str(self.headers.get("x-studio-token") or "").encode("utf-8"),
-                                       token.encode("utf-8")):
-                return self.send(403, '{"error":"send the x-studio-token header (the key in the printed address)"}')
+            auth = str(self.headers.get("authorization") or "")
+            got = str(self.headers.get("x-studio-token") or (auth[7:].strip() if auth[:7].lower() == "bearer " else ""))
+            if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
+                return self.send(403, '{"error":"send the x-studio-token header, or Authorization: Bearer KEY (the '
+                                      'key in the printed address)"}')
+            if route == "/metrics":                     # Prometheus text, from the shared (redacted) report
+                try:
+                    return self.send(200, report_prometheus(shared_report(load_config(cfg_path))),
+                                     "text/plain; version=0.0.4; charset=utf-8")
+                except BoardError as e:
+                    return self.send(503, "# %s\n" % str(e).replace("\n", " "), "text/plain; charset=utf-8")
             if route == "/api/status":
                 try:
                     return self.send(200, json.dumps(snapshot(load_config(cfg_path))))
@@ -4830,7 +4839,7 @@ def with_option(argv, name, value):
 
 def wsl_args(argv):
     """Folders on the command line, as Windows paths."""
-    for name in ("--config", "--history"):
+    for name in ("--config", "--history", "--out", "--cwd"):
         v = option(argv, name)
         if v and v.startswith("/"):
             argv = with_option(argv, name, windows_path(v) or v)
@@ -7767,6 +7776,7 @@ def service_run(env_file=None, seconds=None):
                 _beat(started)
                 last_beat = time.time()
             if script_changed():                            # the same service, on the new code
+                integrations_stop()                         # (its runs would be left with no one to end them)
                 restart(STUDIO_LOCK_SERVICE_PID=str(os.getpid()))
             if _restart.get("reverted"):                # swapped back to Studio Lock 3, which has no service
                 log_event("service", action="stopping", why="the file is now Studio Lock 3")
@@ -7776,6 +7786,10 @@ def service_run(env_file=None, seconds=None):
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            integrations_stop()
+        except Exception:
+            pass
         if (_read_json(path("service.json")) or {}).get("pid") == os.getpid():
             try:
                 os.remove(path("service.json"))             # tickets' runners go back to asking for themselves
@@ -7915,6 +7929,815 @@ def _win_task_exists():
                               timeout=20).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+# ================================================================ Studio Lock 4: dashboard integrations
+# Studio Lock itself never makes a network call: nothing is sent anywhere unless the person says so. A dashboard gets
+# Studio Lock's picture in one of two ways (INTEGRATE.md is the guide, written for people and for their AI agents):
+#   pull: the dashboard reads it: `report` (JSON, or --format prometheus or text), `report --out FILE` (written in one
+#         go, for node_exporter's textfile collector, Telegraf, a Home Assistant file sensor or any script), and the
+#         local dashboard's /api/status and /metrics (this computer only, with the page's key).
+#   push: the person registers a program of their own with `integrate add NAME -- COMMAND...` (confirmed at their own
+#         terminal, since it hands the picture to that program). Studio Lock's background service runs it every N
+#         seconds and/or when the picture changes, with the report on its standard input. Whatever the program does
+#         with it (often a POST to the person's own dashboard) is the program's, chosen and run by the person.
+# What is shared is `shared_report`: the report with anything in job names, owners, notes and reasons that looks like
+# a secret replaced by ***. Never the history, person.key, a job's output or the dashboard's key.
+
+REPORT_TEXT_KEYS = ("owner", "job", "note", "why", "down", "paused_why", "priority", "ignored", "text", "offers")
+
+
+def _redacted(v, key=None):
+    if isinstance(v, dict):
+        return {(redact(k) if key == "owners" else k): _redacted(x, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_redacted(x, key) for x in v]
+    if isinstance(v, str) and key in REPORT_TEXT_KEYS:
+        return redact(v)
+    return v
+
+
+def shared_report(cfg):
+    """The report every other program gets (`report`, /metrics, integrations): the dashboard's JSON, with free text
+    that looks like a secret (a token in a job name someone typed) replaced by ***."""
+    return _redacted(snapshot(cfg))
+
+
+METRICS = collections.OrderedDict([   # the Prometheus names: stable (renaming one is a breaking change, as in the JSON)
+    ("studio_lock_info", "Always 1. Labels: machine_name, host and Studio Lock's version."),
+    ("studio_lock_report_time_seconds", "When this report was made (Unix time): alert when it gets old."),
+    ("studio_lock_cores_total", "Processor cores on this computer."),
+    ("studio_lock_cores_kept", "Cores always kept free for the person."),
+    ("studio_lock_cores_budget", "Cores agents can book (total minus kept)."),
+    ("studio_lock_cores_booked", "Cores booked by running jobs."),
+    ("studio_lock_cores_free", "Cores still free to book (budget minus booked, never below 0)."),
+    ("studio_lock_memory_total_bytes", "Memory on this computer."),
+    ("studio_lock_memory_kept_bytes", "Memory always kept free for the person."),
+    ("studio_lock_memory_budget_bytes", "Memory agents can book."),
+    ("studio_lock_memory_booked_bytes", "Memory booked by running jobs."),
+    ("studio_lock_memory_free_bytes", "Memory still free to book (budget minus booked, never below 0)."),
+    ("studio_lock_memory_available_bytes", "Memory the system reports available right now (missing when unknown)."),
+    ("studio_lock_cpu_percent", "Processor use right now, 0 to 100 (missing when unknown)."),
+    ("studio_lock_gpu_booked", "1 when a running job has booked the graphics card."),
+    ("studio_lock_jobs_running", "Jobs running now."),
+    ("studio_lock_jobs_waiting", "Jobs waiting in line."),
+    ("studio_lock_jobs_paused", "Jobs the memory guard has paused (they resume by themselves)."),
+    ("studio_lock_wait_longest_seconds", "How long the job waiting longest has waited (0 when none waits)."),
+    ("studio_lock_mode", "The person's switch: 1 for the current mode (normal, using or paused), 0 for the others."),
+    ("studio_lock_guard_mode", "The memory guard's setting: 1 for the current one (auto, ask or off)."),
+    ("studio_lock_guard_level", "Memory as the guard sees it: 1 for the current level (normal, tight or critical)."),
+    ("studio_lock_lockdown", "1 while the person has broken the glass (nothing new starts until they restore)."),
+    ("studio_lock_service_running", "1 while Studio Lock's background service runs."),
+    ("studio_lock_device_busy", "1 while a job holds this device or tool (label device)."),
+    ("studio_lock_device_down", "1 while this device or tool is marked broken (label device)."),
+])
+
+
+def _prom_label(v):
+    return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _prom_value(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int):
+        return str(v)
+    v = float(v)
+    return str(int(v)) if v.is_integer() and abs(v) < 2 ** 53 else repr(v)
+
+
+def report_prometheus(s):
+    """The report in Prometheus's text format (version 0.0.4): gauges named in METRICS, each with a machine label (the
+    report's lasting machine.id), so several computers sit side by side."""
+    mid = (s.get("machine") or {}).get("id") or ""
+    rows = collections.OrderedDict((n, []) for n in METRICS)
+
+    def g(name, value, **labels):
+        if value is None:
+            return
+        lab = ",".join('%s="%s"' % (k, _prom_label(v)) for k, v in [("machine", mid)] + sorted(labels.items()))
+        rows[name].append("%s{%s} %s" % (name, lab, _prom_value(value)))
+    m, bk, lv = s.get("machine") or {}, s.get("booked") or {}, s.get("live") or {}
+    gb = 2 ** 30
+    g("studio_lock_info", 1, machine_name=m.get("name") or "", host=s.get("host") or "",
+      version=s.get("studio_lock") or "")
+    t = parse_time(s.get("time"))
+    g("studio_lock_report_time_seconds", round(t.timestamp(), 3) if t else None)
+    g("studio_lock_cores_total", m.get("cores"))
+    g("studio_lock_cores_kept", m.get("keep_cores"))
+    g("studio_lock_cores_budget", m.get("budget_cores"))
+    g("studio_lock_cores_booked", bk.get("cores", 0))
+    g("studio_lock_cores_free", max(0, (m.get("budget_cores") or 0) - (bk.get("cores") or 0)))
+    for k, name in (("memory_gb", "total"), ("keep_memory_gb", "kept"), ("budget_memory_gb", "budget")):
+        g("studio_lock_memory_%s_bytes" % name, int(float(m[k]) * gb) if m.get(k) is not None else None)
+    g("studio_lock_memory_booked_bytes", int(float(bk.get("memory_gb") or 0) * gb))
+    g("studio_lock_memory_free_bytes", int(max(0.0, float(m.get("budget_memory_gb") or 0)
+                                              - float(bk.get("memory_gb") or 0)) * gb))
+    g("studio_lock_memory_available_bytes", int(float(lv["free_memory_gb"]) * gb)
+      if lv.get("free_memory_gb") is not None else None)
+    g("studio_lock_cpu_percent", lv.get("cpu_percent"))
+    g("studio_lock_gpu_booked", bool(bk.get("gpu")))
+    waiting = s.get("waiting") or []
+    g("studio_lock_jobs_running", len(s.get("running") or []))
+    g("studio_lock_jobs_waiting", len(waiting))
+    g("studio_lock_jobs_paused", len((s.get("guard") or {}).get("paused") or []))
+    g("studio_lock_wait_longest_seconds", int(round(max([float(w.get("minutes") or 0) for w in waiting] or [0]) * 60)))
+    mode = (s.get("mode") or {}).get("mode") or "normal"
+    for x in ("normal", "using", "paused"):
+        g("studio_lock_mode", x == mode, mode=x)
+    guard = s.get("guard") or {}
+    for x in ("auto", "ask", "off"):
+        g("studio_lock_guard_mode", guard.get("mode") == x, mode=x)
+    level = guard.get("level") if guard.get("level") in ("tight", "critical") else "normal"
+    for x in ("normal", "tight", "critical"):
+        g("studio_lock_guard_level", level == x, level=x)
+    g("studio_lock_lockdown", bool(s.get("lockdown")))
+    g("studio_lock_service_running", bool((s.get("service") or {}).get("running")))
+    for d in s.get("resources") or []:
+        g("studio_lock_device_busy", bool(d.get("held_by")), device=d.get("name") or "")
+    for d in s.get("resources") or []:
+        g("studio_lock_device_down", bool(d.get("down")), device=d.get("name") or "")
+    out = []
+    for name, lines in rows.items():
+        if lines:
+            out += ["# HELP %s %s" % (name, METRICS[name]), "# TYPE %s gauge" % name] + lines
+    return "\n".join(out) + "\n"
+
+
+def report_text(s):
+    """A few plain lines, for a menu bar, a status line or a chat message."""
+    m, bk = s.get("machine") or {}, s.get("booked") or {}
+    run, wait = s.get("running") or [], s.get("waiting") or []
+    lines = ["Studio Lock %s on %s at %s: mode %s%s" % (
+        s.get("studio_lock"), m.get("name") or s.get("host"), local_text(s.get("time")),
+        (s.get("mode") or {}).get("mode"), "; LOCKDOWN (the glass is broken)" if s.get("lockdown") else ""),
+        "booked %s of %s cores and %.1f of %.1f GB, graphics %s" % (
+            bk.get("cores"), m.get("budget_cores"), float(bk.get("memory_gb") or 0),
+            float(m.get("budget_memory_gb") or 0), "booked" if bk.get("gpu") else "free"),
+        "running %d%s" % (len(run), "".join("; %s: %s (%s cores, %s GB, %s min)" % (
+            h.get("owner"), h.get("job"), h.get("cpu"), h.get("memory_gb"), h.get("minutes")) for h in run)),
+        "waiting %d%s" % (len(wait), "".join("; %s: %s (%s min)" % (
+            q.get("owner"), q.get("job"), q.get("minutes")) for q in wait))]
+    busy = ["%s (%s)" % (d.get("name"), (d.get("held_by") or {}).get("owner")) for d in s.get("resources") or []
+            if d.get("held_by")]
+    down = [d.get("name") for d in s.get("resources") or [] if d.get("down")]
+    if busy:
+        lines.append("devices in use: " + ", ".join(busy))
+    if down:
+        lines.append("devices down: " + ", ".join(down))
+    return "\n".join(lines) + "\n"
+
+
+def report_as(s, fmt="json"):
+    if fmt == "prometheus":
+        return report_prometheus(s)
+    if fmt == "text":
+        return report_text(s)
+    return json.dumps(s, indent=1) + "\n"
+
+
+def write_out(dest, text):
+    """Write a report file in one go (a temporary file beside it, then a rename), so a reader never sees half of it.
+    The file gets the permissions the person's own shell would give it (their umask), so a collector running as
+    another user (node_exporter) can read it when the person's umask allows."""
+    dest = os.path.abspath(os.path.expanduser(dest))
+    folder = os.path.dirname(dest)
+    if not os.path.isdir(folder):
+        raise OSError("the folder %s doesn't exist" % folder)
+    if os.path.lexists(dest) and not os.path.isfile(dest):
+        raise OSError("%s is there and isn't an ordinary file" % dest)
+    tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            if not IS_WIN:
+                os.fchmod(f.fileno(), 0o666 & ~_UMASK.get("job", 0o022))
+            f.write(text.encode("utf-8"))
+        replace_retry(tmp, dest)
+    except BaseException:
+        _remove_quiet(tmp)
+        raise
+
+
+INTEGRATION_EVERY = 60          # seconds between runs, by default
+INTEGRATION_MIN_EVERY = 15      # never more often than this on the timer
+INTEGRATION_DEBOUNCE = 10       # a change runs it at most once in this many seconds
+INTEGRATION_TIMEOUT = 20        # seconds a run may take, by default; then it is stopped with everything it started
+INTEGRATION_MAX_TIMEOUT = 300
+INTEGRATION_BACKOFF_MAX = 3600  # after failures in a row, the wait doubles each time, up to an hour
+INTEGRATION_TAIL = 5            # lines of its error output kept for `integrate list`
+INTEGRATIONS_MAX = 20
+INTEGRATION_FORMATS = ("json", "prometheus", "text")
+INTEGRATION_SIG = b"studio-lock integration 1\n"     # signed apart from priorities: one can't stand in for the other
+
+
+def integrations_path():
+    return person_path("integrations.json")
+
+
+def integration_sign(key, e):
+    import hmac
+    return hmac.new(key, INTEGRATION_SIG + _canon(e), "sha256").hexdigest()
+
+
+def _in_home(p):
+    """Is p inside Studio Lock's own folders (its home, or where the person's files are)?"""
+    p = os.path.normcase(os.path.realpath(p))
+    for d in {home_dir(), os.path.dirname(person_path("x"))}:
+        d = os.path.normcase(os.path.realpath(d))
+        if p == d or p.startswith(d.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def integration_problem(name, e):
+    """Why a stored integration can't run (its shape), or None."""
+    if not isinstance(name, str) or not NAME_OK.match(name) or e.get("name") != name:
+        return "its name isn't a plain name"
+    cmd, out = e.get("command"), e.get("out")
+    if bool(cmd) == bool(out):
+        return "it needs a command or an output file, not both"
+    if cmd and not (isinstance(cmd, list) and all(isinstance(x, str) for x in cmd)):
+        return "its command isn't a list of words"
+    if out and (not isinstance(out, str) or not os.path.isabs(out) or _in_home(out)
+                or e.get("format") not in INTEGRATION_FORMATS):
+        return "its output file or format isn't usable"
+    if not isinstance(e.get("cwd"), str) or not os.path.isabs(e["cwd"]):
+        return "its folder isn't a full path"
+    every, limit = e.get("every"), e.get("timeout")
+    if not isinstance(every, int) or isinstance(every, bool) or every != 0 and every < INTEGRATION_MIN_EVERY or \
+            every == 0 and not e.get("on_change"):
+        return "its timing isn't usable"
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= INTEGRATION_MAX_TIMEOUT:
+        return "its time limit isn't usable"
+    return None
+
+
+def load_integrations():
+    """[(name, entry, problem)] in name order, every stored one. An entry runs only with no problem: its signature
+    (made with person.key when the person added it at their own terminal) must match, so a command written into the
+    file by anything else never runs."""
+    import hmac
+    raw = _read_json(integrations_path(), {}) or {}
+    items = raw.get("entries") if isinstance(raw.get("entries"), dict) else {}
+    key, out = person_key(), []
+    for name in sorted(items, key=str):
+        x = items[name]
+        e = x.get("entry") if isinstance(x, dict) else None
+        if not isinstance(e, dict):
+            out.append((name, {}, "it can't be read"))
+        elif not key or not hmac.compare_digest(str(x.get("sig")), integration_sign(key, e)):
+            out.append((name, e, "it was changed outside Studio Lock (its signature doesn't match), so it never "
+                                  "runs; remove it, and add it again in your own terminal if you want it"))
+        else:
+            out.append((name, e, integration_problem(name, e)))
+    return out
+
+
+def _integrations_edit(change):
+    """Read, change and write integrations.json under its lock. change(items) edits the raw {name: {entry, sig}}."""
+    p = integrations_path()
+    with BoardLock(p + ".lock", wait=10):
+        raw = _read_json(p, {}) or {}
+        items = raw.get("entries") if isinstance(raw.get("entries"), dict) else {}
+        got = change(items)
+        write_json(p, {"v": 1, "entries": items})
+    return got
+
+
+def integration_state():
+    return _read_json(person_path("integrations-state.json"), {}) or {}
+
+
+def integration_record(name, r):
+    """Keep how a run went, for `integrate list` and the backoff. A failure after a success (or the other way round)
+    goes into the history once; every run does not."""
+    p = person_path("integrations-state.json")
+    try:
+        with BoardLock(p + ".lock", wait=5):
+            st = _read_json(p, {}) or {}
+            was = st.get(name) if isinstance(st.get(name), dict) else {}
+            ok = r["exit"] == 0
+            st[name] = {"last": iso(datetime.datetime.fromtimestamp(r["t0"]).astimezone()), "t": r["t0"],
+                        "exit": r["exit"], "seconds": round(r["seconds"], 1), "tail": r["tail"],
+                        "runs": int(_num(was.get("runs")) or 0) + 1,
+                        "fails": 0 if ok else int(_num(was.get("fails")) or 0) + 1}
+            write_json(p, st)
+        if ok != (int(_num(was.get("fails")) or 0) == 0) or not was:
+            log_event("integration", name=name, exit=r["exit"], why=None if ok else "; ".join(r["tail"][-2:]))
+    except (BoardError, OSError):
+        pass
+
+
+def integration_env():
+    """The run's environment: the service's own, without Studio Lock's variables (STUDIO_*), so nothing of Studio
+    Lock's (its folders, a job's marker, a hand-off) reaches the program."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("STUDIO_")}
+
+
+def _integration_preexec():
+    os.umask(_UMASK.get("job", 0o022))
+    os.nice(10)
+
+
+def _win_job_end(job, kill):
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    if kill:
+        k.TerminateJobObject(job, 1)
+    k.CloseHandle(job)
+
+
+class IntegrationRun:
+    """One run of one integration: its own lock (never two runs of the same one), the program started with the report
+    on its standard input, then polled until it ends or its time is up. Raises BoardError when a run of it is already
+    going on (in the service, `integrate run` or `integrate test`)."""
+    def __init__(self, e, report):
+        self.e, self.t0, self.proc, self.job, self.err, self.result, self.timed_out = e, time.time(), None, None, None, \
+            None, False
+        self.lock = BoardLock(path(os.path.join("integrations", "%s.lock" % e["name"])), wait=0)
+        os.makedirs(path("integrations"), exist_ok=True)
+        self.lock.__enter__()
+        try:
+            self._start(report)
+        except BaseException:
+            self._close()
+            raise
+
+    def _start(self, s):
+        e = self.e
+        if e.get("out"):
+            try:
+                if _in_home(e["out"]):
+                    raise OSError("the file is inside Studio Lock's own folder")
+                write_out(e["out"], report_as(s, e.get("format", "json")))
+                self.result = 0, ""
+            except OSError as x:
+                self.result = "error", "can't write %s: %s" % (e["out"], x)
+            return
+        self.err = open(path(os.path.join("integrations", "%s.err" % e["name"])), "w+b")
+        kw = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.err, cwd=e["cwd"], env=integration_env())
+        try:
+            if IS_WIN:      # below normal priority, no window, its own group; in a job object, so all of it can end
+                flags = 0x00004000 | 0x08000000 | 0x00000200
+                self.proc = subprocess.Popen(e["command"], creationflags=flags | 0x00000004, **kw)
+                try:
+                    self.job = _win_job_start(self.proc, None)
+                except RuntimeError:
+                    self.proc = subprocess.Popen(e["command"], creationflags=flags, **kw)
+            else:           # its own session (so the whole group can end), lower priority, the person's umask
+                self.proc = subprocess.Popen(e["command"], start_new_session=True, preexec_fn=_integration_preexec,
+                                             **kw)
+        except (OSError, ValueError, subprocess.SubprocessError) as x:
+            self.result = "error", "can't start it: %s" % x
+            return
+        threading.Thread(target=self._feed, args=(json.dumps(s).encode("utf-8"),), daemon=True).start()
+
+    def _feed(self, data):
+        try:                                            # a thread: a program that never reads its input can't hold
+            self.proc.stdin.write(data)                 # up the service
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def kill(self):
+        """End the program and everything it started, at once."""
+        if self.proc is None or self.proc.returncode is not None:
+            return                                      # never started, or already ended and collected
+        self.timed_out = True
+        try:
+            if IS_WIN:
+                if self.job:
+                    _win_job_end(self.job, True)
+                    self.job = None
+                else:
+                    subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                                   capture_output=True, timeout=15)
+            else:
+                os.killpg(self.proc.pid, 9)             # the leader isn't reaped yet, so the group id is still its own
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            self.proc.kill()
+            self.proc.wait(5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def poll(self):
+        """None while it runs; then {"exit", "tail", "head", "seconds", "t0"}. Past its time limit it is stopped, with
+        everything it started; its exit is then "timeout"."""
+        if self.result is None:
+            if self.proc.poll() is None:
+                if time.time() - self.t0 < self.e.get("timeout", INTEGRATION_TIMEOUT):
+                    return None
+                self.kill()
+                self.result = "timeout", ""
+            else:
+                self.result = self.proc.returncode, ""
+            if self.timed_out:
+                self.result = "timeout", ""
+        code, note = self.result
+        head, tail = self._lines()
+        if note:
+            head, tail = [redact(note)[:300]] + head, (tail + [redact(note)[:300]])[-INTEGRATION_TAIL:]
+        self._close()
+        return {"exit": code, "tail": tail, "head": head, "seconds": time.time() - self.t0, "t0": self.t0}
+
+    def _lines(self):
+        if not self.err:
+            return [], []
+        try:
+            self.err.flush()
+            self.err.seek(0, 2)
+            size = self.err.tell()
+            self.err.seek(0)
+            first = self.err.read(4096)
+            self.err.seek(max(0, size - 4096))
+            last = self.err.read(4096)
+        except (OSError, ValueError):
+            return [], []
+
+        def clean(b):
+            return [redact(x.strip())[:200] for x in b.decode("utf-8", "replace").splitlines() if x.strip()]
+        return clean(first)[:10], clean(last)[-INTEGRATION_TAIL:]
+
+    def _close(self):
+        if self.err:
+            name = self.err.name
+            try:
+                self.err.close()
+            except OSError:
+                pass
+            _remove_quiet(name)
+            self.err = None
+        if self.job:
+            try:
+                _win_job_end(self.job, False)
+            except OSError:
+                pass
+            self.job = None
+        try:
+            self.lock.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+_INTEG = {"runs": {}, "stamp": None, "list": [], "loaded": 0.0, "pic": None, "pic_t": 0.0, "pic_n": 0, "seen": {},
+          "warned": {}}
+
+
+def _integrations_cached():
+    """The service's copy of the list, read again when the file or person.key changes (or every 30 seconds)."""
+    def stamp(p):
+        try:
+            st = os.stat(p)
+            return st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+    s = (stamp(integrations_path()), stamp(person_path("person.key")))
+    if s != _INTEG["stamp"] or time.time() - _INTEG["loaded"] > 30:
+        _INTEG.update(stamp=s, list=load_integrations(), loaded=time.time())
+    return _INTEG["list"]
+
+
+def picture_fingerprint():
+    """What a dashboard shows, in short: who runs and waits, devices down, the person's switch, a lockdown, paused
+    jobs. Read without the board's lock (the board is written in one go)."""
+    b = _read_json(board_path(), {}) or {}
+    holds = sorted(json.dumps([h.get(k) for k in ("id", "owner", "app", "job", "resources", "paused")], default=str)
+                   for h in (b.get("holds") or []) if isinstance(h, dict))
+    queue = sorted(json.dumps([q.get(k) for k in ("owner", "app", "job", "ticket", "since")], default=str)
+                   for q in (b.get("queue") or []) if isinstance(q, dict))
+    down = sorted(b["down"]) if isinstance(b.get("down"), dict) else []
+    return _sig(json.dumps([holds, queue, down, mode_now().get("mode"), bool(lockdown()),
+                            sorted(str(x.get("hold")) for x in paused_items())]))
+
+
+def integration_due(e, st, tnow, changed):
+    last = _num(st.get("t")) or 0.0
+    if last > tnow + 60:
+        last = 0.0                                      # a clock set back: as if it never ran
+    fails = int(_num(st.get("fails")) or 0)
+    if fails:
+        wait = min(INTEGRATION_BACKOFF_MAX, max(e["every"], INTEGRATION_MIN_EVERY) * 2 ** min(fails, 10))
+        if tnow - last < wait:
+            return False
+    if not last:
+        return True
+    if changed and e.get("on_change") and tnow - last >= INTEGRATION_DEBOUNCE:
+        return True
+    return bool(e["every"]) and tnow - last >= e["every"]
+
+
+def integrations_tick(cfg=None):
+    """One round in the service: collect runs that ended, stop any past their time, start those due (by the timer,
+    or a change in the picture at most once per 10 seconds; after failures, less often). Never waits on a run."""
+    I = _INTEG
+    for name, r in list(I["runs"].items()):
+        got = r.poll()
+        if got is not None:
+            del I["runs"][name]
+            integration_record(name, got)
+    tnow, ready = time.time(), []
+    for name, e, problem in _integrations_cached():
+        if problem:
+            if tnow - I["warned"].get(name, 0) > 3600:
+                I["warned"][name] = tnow
+                log_event("integration_skipped", name=redact(str(name))[:64], why=problem)
+        elif e.get("enabled", True):
+            ready.append(e)
+    if not ready:
+        return
+    if any(e.get("on_change") for e in ready) and tnow - I["pic_t"] >= 2:
+        I["pic_t"] = tnow
+        fp = picture_fingerprint()
+        if fp != I["pic"]:
+            I["pic_n"] += I["pic"] is not None
+            I["pic"] = fp
+    st, report = integration_state(), None
+    for e in ready:
+        n = e["name"]
+        if n in I["runs"]:
+            continue
+        changed = I["pic_n"] != I["seen"].get(n, -1)    # a service just started counts as a change
+        if not integration_due(e, st.get(n) if isinstance(st.get(n), dict) else {}, tnow, changed):
+            continue
+        if report is None:
+            report = shared_report(cfg or load_config(config_path()))
+        try:
+            r = IntegrationRun(e, report)
+        except BoardError:
+            continue                                    # a run of it is going on elsewhere (`integrate test`)
+        I["seen"][n] = I["pic_n"]
+        got = r.poll() if r.result is not None else None
+        if got is not None:
+            integration_record(n, got)
+        else:
+            I["runs"][n] = r
+
+
+def integrations_stop():
+    """The service is stopping or restarting: runs still going end now (with everything they started)."""
+    for name, r in list(_INTEG["runs"].items()):
+        r.kill()
+        got = r.poll()
+        if got is not None:
+            integration_record(name, got)
+    _INTEG["runs"].clear()
+
+
+SERVICE_TASKS.append(("integrations", integrations_tick))
+
+
+def _integration_what(e):
+    if e.get("out"):
+        return "writes the report as %s to %s" % (e.get("format", "json"), e["out"])
+    return "runs %s (in %s)" % (subprocess.list2cmdline(e["command"]) if IS_WIN else " ".join(
+        shlex_quote(x) for x in e["command"]), e["cwd"])
+
+
+def shlex_quote(x):
+    import shlex
+    return shlex.quote(x)
+
+
+def _integration_when(e):
+    parts = (["every %d seconds" % e["every"]] if e.get("every") else []) + (
+        ["when the picture changes (at most every %d seconds)" % INTEGRATION_DEBOUNCE] if e.get("on_change") else [])
+    return " and ".join(parts) + "; time limit %d seconds" % e.get("timeout", INTEGRATION_TIMEOUT)
+
+
+def integrate_command(a, command, cfg):
+    act = a.action
+    if act in ("add", "remove", "enable", "disable", "test") and not a.name:
+        print("studio_lock: integrate %s takes a NAME (see `studio_lock integrate list`)" % act)
+        return 2
+    if act == "list":
+        return integrate_list(a.json)
+    if act == "add":
+        return integrate_add(a, command)
+    if act == "remove":
+        def drop(items):
+            return items.pop(a.name, None)
+        if _integrations_edit(drop) is None:
+            print("studio_lock: there is no integration named %s (see `studio_lock integrate list`)" % a.name)
+            return 0
+        audit("integration", "removed the integration %s" % a.name)
+        log_event("integration", name=a.name, action="removed")
+        print("studio_lock: removed the integration %s; it doesn't run again (a run going on now ends within its time "
+              "limit)." % a.name)
+        return 0
+    if act in ("enable", "disable"):
+        return integrate_switch(a.name, act == "enable")
+    if act == "test":
+        found = next((x for x in load_integrations() if x[0] == a.name), None)
+        if not found:
+            print("studio_lock: there is no integration named %s (see `studio_lock integrate list`)" % a.name)
+            return 1
+        name, e, problem = found
+        if problem or not e.get("enabled", True):
+            print("studio_lock: %s doesn't run: %s." % (name, problem or "it is disabled (the person can run "
+                                                         "`studio_lock integrate enable %s`)" % name))
+            return 1
+        got = integrate_once([e], cfg).get(name)
+        if got is None:
+            print("studio_lock: a run of %s is going on right now; try again in a moment." % name)
+            return BUSY
+        print("studio_lock: %s ran in %.1f seconds: exit %s.%s" % (
+            name, got["seconds"], got["exit"], "" if got["head"] else " It wrote nothing to its error output."))
+        for line in got["head"]:
+            print("  " + line)
+        return 0 if got["exit"] == 0 else 1
+    if act == "run":
+        if service_alive():
+            print("studio_lock: the background service runs the integrations; nothing to do here.")
+            return 0
+        es = [e for _, e, problem in load_integrations() if not problem and e.get("enabled", True)]
+        if not es:
+            print("studio_lock: no integration to run (see `studio_lock integrate list`).")
+            return 0
+        res, bad = integrate_once(es, cfg), 0
+        for e in es:
+            got = res.get(e["name"])
+            if got is None:
+                print("studio_lock: %s: a run of it is going on already; skipped." % e["name"])
+                continue
+            bad += got["exit"] != 0
+            print("studio_lock: %s: exit %s in %.1f seconds%s" % (e["name"], got["exit"], got["seconds"],
+                                                                 (": " + got["tail"][-1]) if got["tail"] and
+                                                                 got["exit"] != 0 else ""))
+        return 1 if bad else 0
+    return 2
+
+
+def integrate_once(es, cfg):
+    """Run these integrations once now, side by side; {name: result} (None for one already running elsewhere)."""
+    report, runs, out = shared_report(cfg), {}, {}
+    for e in es:
+        try:
+            runs[e["name"]] = IntegrationRun(e, report)
+        except BoardError:
+            out[e["name"]] = None
+    while runs:
+        for name, r in list(runs.items()):
+            got = r.poll()
+            if got is not None:
+                del runs[name]
+                integration_record(name, got)
+                out[name] = got
+        if runs:
+            time.sleep(0.05)
+    return out
+
+
+def integrate_list(as_json=False):
+    st, rows = integration_state(), []
+    for name, e, problem in load_integrations():
+        s = st.get(name) if isinstance(st.get(name), dict) else {}
+        rows.append({"name": name, "state": "skipped" if problem else "on" if e.get("enabled", True) else "disabled",
+                     "problem": problem, "what": _integration_what(e) if not problem else None,
+                     "when": _integration_when(e) if not problem else None,
+                     "command": e.get("command") if not problem else None, "out": e.get("out") if not problem else None,
+                     "cwd": e.get("cwd") if not problem else None, "every": e.get("every"),
+                     "on_change": bool(e.get("on_change")), "timeout": e.get("timeout"),
+                     "last": s.get("last"), "exit": s.get("exit"), "runs": s.get("runs", 0),
+                     "fails_in_a_row": s.get("fails", 0), "last_lines": s.get("tail") or []})
+    if as_json:
+        print(json.dumps({"integrations": rows, "service": {"running": bool(service_alive())}}, indent=1))
+        return 0
+    if not rows:
+        print("studio_lock: no integrations. To put Studio Lock on a dashboard, see INTEGRATE.md (the person adds one "
+              "with `studio_lock integrate add NAME -- COMMAND...` in their own terminal).")
+        return 0
+    for r in rows:
+        print("%s: %s" % (r["name"], {"on": "on", "disabled": "disabled", "skipped": "SKIPPED: " + str(
+            r["problem"])}[r["state"]]))
+        if r["what"]:
+            print("  %s, %s" % (r["what"], r["when"]))
+        if r["last"]:
+            print("  last run %s: exit %s (%d run%s, %d failure%s in a row)" % (
+                local_text(r["last"]), r["exit"], r["runs"], "" if r["runs"] == 1 else "s", r["fails_in_a_row"],
+                "" if r["fails_in_a_row"] == 1 else "s"))
+        for line in r["last_lines"]:
+            print("    " + line)
+    if not service_alive():
+        print("studio_lock: the background service isn't running, so these run only with `studio_lock integrate "
+              "run` (from a scheduled task, say) until the person runs `studio_lock service install`.")
+    return 0
+
+
+def integrate_switch(name, on):
+    """disable: anyone (it only sends less). enable: the person, at their own terminal."""
+    found = next((x for x in load_integrations() if x[0] == name), None)
+    if not found:
+        print("studio_lock: there is no integration named %s (see `studio_lock integrate list`)" % name)
+        return 1
+    _, e, problem = found
+    if problem:
+        print("studio_lock: %s can't be %s: %s." % (name, "enabled" if on else "disabled", problem))
+        return 1
+    if bool(e.get("enabled", True)) == on:
+        print("studio_lock: %s is already %s." % (name, "on" if on else "disabled"))
+        return 0
+    if on:
+        ok, why = person_confirms("the integration %s is turned on again: it %s, %s, with Studio Lock's report on its "
+                                  "input" % (name, _integration_what(e), _integration_when(e)),
+                                  does="turns on integrations (they hand Studio Lock's report to a program)")
+        if not ok:
+            print("studio_lock: not changed: %s. Only the person at this computer turns an integration on." % why)
+            return 1
+    key = person_key(create=True)
+    new = dict(e, enabled=on)
+
+    def put(items):
+        items[name] = {"entry": new, "sig": integration_sign(key, new)}
+    _integrations_edit(put)
+    audit("integration", "%s the integration %s" % ("enabled" if on else "disabled", name),
+          by="the person" if on else None)
+    print("studio_lock: %s is %s." % (name, "on" if on else "disabled; `studio_lock integrate enable %s` (the person) "
+                                                            "turns it on again" % name))
+    return 0
+
+
+def integrate_add(a, command):
+    if a.yes:
+        print("studio_lock: not added: there is no --yes. Only the person at this computer adds an integration, by "
+              "typing the word it shows in their own terminal.")
+        return 1
+    if not NAME_OK.match(a.name or ""):
+        print("studio_lock: an integration's name is letters, digits, dot, dash or underscore (up to 64), like "
+              "my-dashboard")
+        return 2
+    if bool(command) == bool(a.out):
+        print("studio_lock: give either a command after -- (it gets the report on its input) or --out FILE (the "
+              "report is written there), for example:\n  studio_lock integrate add my-dashboard -- python3 push.py")
+        return 2
+    every = INTEGRATION_EVERY if a.every is None else a.every
+    if every and every < INTEGRATION_MIN_EVERY or not every and not a.on_change:
+        print("studio_lock: --every takes %d seconds or more (or 0 with --on-change: only when the picture changes)"
+              % INTEGRATION_MIN_EVERY)
+        return 2
+    if not 1 <= a.timeout <= INTEGRATION_MAX_TIMEOUT:
+        print("studio_lock: --timeout takes 1 to %d seconds" % INTEGRATION_MAX_TIMEOUT)
+        return 2
+    cwd = os.path.abspath(os.path.expanduser(a.cwd or os.getcwd()))
+    if not os.path.isdir(cwd):
+        print("studio_lock: the folder %s doesn't exist" % cwd)
+        return 2
+    e = {"name": a.name, "command": None, "out": None, "format": a.format, "cwd": cwd, "every": every,
+         "on_change": bool(a.on_change), "timeout": a.timeout, "enabled": True, "added": iso()}
+    if command:
+        prog = command[0]
+        found = os.path.join(cwd, prog) if os.path.dirname(prog) and not os.path.isabs(prog) else (
+            prog if os.path.dirname(prog) else shutil.which(prog))
+        if not found or not os.path.isfile(found):
+            print("studio_lock: can't find the program %s (give its full path)" % prog)
+            return 2
+        e["command"] = [os.path.abspath(found)] + list(command[1:])    # the service's PATH may differ from yours
+    else:
+        out = os.path.abspath(os.path.expanduser(a.out))
+        if not os.path.isdir(os.path.dirname(out)):
+            print("studio_lock: the folder %s doesn't exist" % os.path.dirname(out))
+            return 2
+        if _in_home(out) or os.path.lexists(out) and not os.path.isfile(out):
+            print("studio_lock: --out has to be an ordinary file outside Studio Lock's own folder")
+            return 2
+        e["out"] = out
+    problem = integration_problem(a.name, e)
+    if problem:
+        print("studio_lock: not added: %s" % problem)
+        return 2
+    have = {x[0] for x in load_integrations()}
+    if a.name not in have and len(have) >= INTEGRATIONS_MAX:
+        print("studio_lock: not added: there are %d integrations already; remove one first" % INTEGRATIONS_MAX)
+        return 1
+    what = "%s the integration %s: it %s, %s, with Studio Lock's report (owners, job names, devices and numbers; " \
+           "secrets that look like secrets hidden) on its input. What it does with the report, such as sending it to " \
+           "a dashboard, is up to that program" % ("replace" if a.name in have else "add", a.name,
+                                                    _integration_what(e), _integration_when(e))
+    ok, why = person_confirms(what, does="adds integrations (they hand Studio Lock's report to a program)")
+    if not ok:
+        print("studio_lock: not added: %s. Only the person at this computer adds an integration: ask them to run this "
+              "same line in their own terminal." % why)
+        return 1
+    key = person_key(create=True)
+
+    def put(items):
+        items[a.name] = {"entry": e, "sig": integration_sign(key, e)}
+    _integrations_edit(put)
+    audit("integration", "%s the integration %s: %s" % ("replaced" if a.name in have else "added", a.name,
+                                                         _integration_what(e)), by="the person")
+    log_event("integration", name=a.name, action="added")
+    print("studio_lock: added %s: it %s, %s. %s Try it now: `studio_lock integrate test %s`." % (
+        a.name, _integration_what(e), _integration_when(e),
+        "The background service runs it." if service_alive() else "The background service isn't running, so it "
+        "runs only once the person runs `studio_lock service install` (or from a scheduled task with `studio_lock "
+        "integrate run`).", a.name))
+    return 0
+
 
 
 # ================================================================ Studio Lock 4, milestone 4b: the open tool catalog
@@ -9958,7 +10781,14 @@ Every line it prints says what to do next.
 Before the -- you may name things only one job can use at a time: a configured phone, desktop (mouse and keyboard),
 clipboard, or port-3000 (a network port). You may mark your own job --priority low, --overnight (it runs when the
 person is away) or --ready-by 17:00. High and Urgent priorities are set only by the person. Add --json for one JSON
-object per Studio Lock line."""
+object per Studio Lock line.
+
+Integrating with a dashboard ("put Studio Lock on my dashboard"): read INTEGRATE.md first (beside this file, or
+https://github.com/karimabaz/studio-lock/blob/main/INTEGRATE.md). Pick pull or push. Pull, for a dashboard on this
+computer: it reads `report` (JSON, or --format prometheus or text, or --out FILE). Push, for one elsewhere: write a
+small script in the person's dashboard project that reads the report on its input and sends it; then ask the person to
+run `python studio_lock.py integrate add NAME -- COMMAND` in their own terminal (only they can add one). Never read
+Studio Lock's own files, never open the dashboard's port to the network, never store or print its key."""
 
 
 # ---------------------------------------------------------------- commands
@@ -10154,7 +10984,43 @@ def main(argv=None):
     md = sub.add_parser("mode", help="the person at the computer: using, paused or normal")
     md.add_argument("mode", choices=["using", "paused", "normal"])
     md.add_argument("--hours", type=float, help="end by itself after this long")
-    sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
+    rp = sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md), or Prometheus or plain text, "
+                        "printed or written to a file (INTEGRATE.md)")
+    rp.add_argument("--format", choices=INTEGRATION_FORMATS, default="json",
+                    help="json (default), prometheus (text exposition: metric names in INTEGRATE.md) or text")
+    rp.add_argument("--out", help="write it to this file in one go (a temporary file, then a rename) instead of "
+                    "printing it, so a reader never sees half of it")
+    ig = sub.add_parser("integrate", help="put Studio Lock on a dashboard: list, add, remove, enable, disable, test, "
+                        "run (INTEGRATE.md)", formatter_class=raw, description=(
+                            "list                     the integrations, whether each runs, and how its last run went\n"
+                            "add NAME [options] -- COMMAND...\n"
+                            "                         the person only (confirmed at their own terminal): Studio Lock's\n"
+                            "                         service runs COMMAND every 60 seconds (--every) and/or when the\n"
+                            "                         picture changes (--on-change), with the report as JSON on its\n"
+                            "                         input. No shell; the program does any sending, never Studio Lock\n"
+                            "add NAME --out FILE [--format prometheus]\n"
+                            "                         the person only: the service writes the report to FILE instead\n"
+                            "remove NAME | disable NAME   anyone (sending less is always allowed)\n"
+                            "enable NAME              the person only\n"
+                            "test NAME                run it once now: its exit code and first lines of error output\n"
+                            "run                      run them all once now, when the service isn't running (for a\n"
+                            "                         scheduled task)\n"
+                            "Agents: read INTEGRATE.md, write the script in the person's dashboard project, then ask the\n"
+                            "person to run the `integrate add` line in their own terminal."))
+    ig.add_argument("action", choices=["list", "add", "remove", "enable", "disable", "test", "run"])
+    ig.add_argument("name", nargs="?")
+    ig.add_argument("--every", type=_count(int, "--every", 0), help="seconds between runs (default %d, at least %d; "
+                    "0 with --on-change: only on changes)" % (INTEGRATION_EVERY, INTEGRATION_MIN_EVERY))
+    ig.add_argument("--on-change", action="store_true", help="also run when who runs or waits, a device, the mode or "
+                    "a lockdown changes (at most once every %d seconds)" % INTEGRATION_DEBOUNCE)
+    ig.add_argument("--timeout", type=_count(int, "--timeout", 1), default=INTEGRATION_TIMEOUT,
+                    help="seconds a run may take before it is stopped with everything it started (default %d, at "
+                    "most %d)" % (INTEGRATION_TIMEOUT, INTEGRATION_MAX_TIMEOUT))
+    ig.add_argument("--cwd", help="the folder the command runs in (default: this one)")
+    ig.add_argument("--out", help="instead of a command: write the report to this file")
+    ig.add_argument("--format", choices=INTEGRATION_FORMATS, default="json", help="with --out: the file's format")
+    ig.add_argument("--json", action="store_true", help="list: one JSON object")
+    ig.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
     hi.add_argument("--days", type=_count(int, "--days", 1), default=14)
     sub.add_parser("selftest", help="check every piece on this computer")
@@ -10323,8 +11189,18 @@ def main(argv=None):
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
             return 0
         if a.cmd == "report":
-            print(json.dumps(snapshot(cfg), indent=1))
+            text = report_as(shared_report(cfg), a.format)
+            if a.out:
+                try:
+                    write_out(a.out, text)
+                except OSError as e:
+                    print("studio_lock: the report wasn't written: %s" % e, file=sys.stderr)
+                    return 1
+                return 0
+            sys.stdout.write(text)
             return 0
+        if a.cmd == "integrate":
+            return integrate_command(a, command, cfg)
         if a.cmd == "compare":
             return compare(cfg, a.history, a.sample, a.json)
         if a.cmd == "history":

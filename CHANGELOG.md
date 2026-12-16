@@ -8,6 +8,7 @@ shared one computer every day. The "Why" under each version is the story behind 
 - **License:** future versions are under the Apache License 2.0, which adds an explicit patent grant. Versions up to and including 3.0.0 (commit 107f2bb) stay under MIT. Still free and open source.
 - **Ownership:** B7 Collective LLC holds the copyright. The name and logo are B7 trademarks (see TRADEMARKS.md).
 - **Contributions:** welcome, with nothing to sign. By opening a pull request, your contribution is under Apache 2.0 and MIT (see CONTRIBUTING.md). Everyone who reports a bug or sends a fix is credited here.
+- **Dashboard integrations:** `report --format prometheus` (or `text`), `report --out FILE` (written in one go), `/metrics` on the local dashboard, and `integrate add NAME -- COMMAND` (the person only): Studio Lock's service hands the redacted report to a program the person chose, every minute or when the picture changes. Studio Lock itself still sends nothing anywhere. INTEGRATE.md is the guide, written so an AI agent can do it from "integrate Studio Lock into my dashboard".
 
 **Why:** Studio Lock is growing past a personal tool. A clear owner, a license companies are comfortable with, and a clear contribution path let it stay free and open for everyone while B7 keeps it healthy for the long term.
 
