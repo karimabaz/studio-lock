@@ -3655,7 +3655,7 @@ EXPLAIN = (
 )
 
 
-def explain_failure(code, tail, others, names, cfg):
+def explain_failure(code, tail, others, names, cfg, may_mark=True):
     """{"why_code", "why", "next", "evidence", "down"} for a failed run, or None when nothing matches."""
     text = (tail or b"")[-16384:].decode("utf-8", "replace")
     low = text.lower()
@@ -3687,10 +3687,11 @@ def explain_failure(code, tail, others, names, cfg):
                        "`run port-%s -- ...`) so jobs take turns." % (m.group(1) if m else "3000"))
     elif w == "device":
         hit["next"] = "Check the cable or restart the emulator, then run it again."
-        if "offline" in low:
+        if "offline" in low and may_mark:               # only once adb itself no longer lists the device
             res = cfg.get("resources") or {}
             for n, e in sorted(res.items()):
-                if e.get("adb_serial") and (n in names or e["adb_serial"].lower() in low):
+                if e.get("adb_serial") and (n in names or e["adb_serial"].lower() in low) \
+                        and device_connected(e) is False:
                     mark(n, "adb says the device is offline")
                     hit["down"].append(n)
             if hit["down"]:
@@ -3787,7 +3788,8 @@ def zero_flags(a, command):
     """Fill in what `run` wasn't told: owner, type, job name, minutes. Returns the command's fingerprint."""
     cmd_key = cmd_fingerprint(command)
     a.owner = a.owner or infer_owner()
-    a.task_type = a.task_type or infer_type(command)
+    if not a.task_type:                                 # v3 callers who name the job keep v3's default type
+        a.task_type = infer_type(command) if v4_owner(a.owner) or not (a.job or a.minutes) else "other"
     if not a.job:
         a.job = cmd_key or " ".join(command)[:80]
     if a.minutes is None:
@@ -3850,7 +3852,7 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
         try:
             b = load_board()
             others = [x for x in b["holds"] if x.get("id") != h["id"]]
-            hit = explain_failure(code, info.get("tail"), others, a.resources, cfg)
+            hit = explain_failure(code, info.get("tail"), others, a.resources, cfg, may_mark=v4_owner(a.owner))
         except Exception as e:
             log_event("explain_skipped", why="%s: %s" % (type(e).__name__, e))
     extra = {"why": hit["why_code"]} if hit else {}

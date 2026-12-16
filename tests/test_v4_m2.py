@@ -147,6 +147,14 @@ class ZeroFlags(Base):
         code, out = self.cli("run", "--", sys.executable, "-c", "print(1)", env={"STUDIO_LOCK_OWNER": "lumin"})
         self.assertEqual(self.rows("claimed")[-1]["owner"], "lumin")
 
+    def test_named_jobs_outside_the_gate_keep_the_v3_type(self):
+        code, out = self.cli("run", "--owner", "kit", "--job", "nightly gates", "--minutes", "5", "--json", "--",
+                             sys.executable, "-c", "pass", "gradlew")
+        self.assertEqual(json.loads(out.splitlines()[0])["type"], "other", out)
+        code, out = self.cli("run", "--owner", "kit", "--job", "nightly gates", "--minutes", "5", "--json", "--",
+                             "gradlew", "build", env=self.v4())
+        self.assertIn('"type": "build"', out.splitlines()[0])
+
     def test_json_output(self):
         code, out = self.cli("run", "--json", "--", sys.executable, "-c", "print('plain job output')",
                              env=self.v4())
@@ -610,7 +618,12 @@ class Explainer(Base):
         hit = sl.explain_failure(1, b"Error: listen EADDRINUSE: address already in use :::5173", [], [], cfg)
         self.assertEqual(hit["why_code"], "port_in_use")
         self.assertIn("port-5173", hit["next"])
-        hit = sl.explain_failure(1, b"adb: device '39151FDJH00506' not found\nerror: device offline", [], [], cfg)
+        text = b"adb: device '39151FDJH00506' not found\nerror: device offline"
+        with mock.patch.object(sl, "device_connected", lambda e: None):  # adb can't say: never marked down
+            self.assertEqual(sl.explain_failure(1, text, [], [], cfg)["down"], [])
+        with mock.patch.object(sl, "device_connected", lambda e: False):
+            self.assertEqual(sl.explain_failure(1, text, [], [], cfg, may_mark=False)["down"], [])
+            hit = sl.explain_failure(1, text, [], [], cfg)
         self.assertEqual(hit["why_code"], "device")
         self.assertEqual(hit["down"], ["pixel"])                        # the offline phone is marked down
         self.assertIn("pixel", sl.load_board()["down"])
