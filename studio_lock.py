@@ -3105,7 +3105,8 @@ def snapshot(cfg, offers=False):
                        "stuck_beside_minutes": beside},
         "offers": [o["text"] for o in offers_now(pr)] if offers else [],
         "guard": guard_status(), "service": {"running": bool(service_alive())},
-        "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr), "lockdown": lockdown(),
+        "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
+        "observe_until": observe_until(cfg, pr), "lockdown": lockdown(),
         "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
                     (ticket_check(t_) for t_ in all_tickets()) if t_.get("state") in TICKET_LIVE],
     }
@@ -3151,7 +3152,8 @@ def status_text(cfg):
         lines.append("  memory guard: %s" % g["mode"])
     if s["observe"]:
         lines.append("  observe-only: Studio Lock writes down what it would do by itself (audit.jsonl) and does none "
-                     "of it. `studio_lock observe off` to let it act.")
+                     "of it. %s" % ("It acts by itself from %s on; nothing to do." % s["observe_until"].replace("T", " ")
+                                    [:16] if s.get("observe_until") else "`studio_lock observe off` to let it act."))
     if s["priorities"]["ignored"]:
         lines.append("  NOTE: " + s["priorities"]["ignored"])
     for o in s["offers"]:
@@ -5688,7 +5690,7 @@ def mcp_main(stdin=None, stdout=None):
 # action and every setting change is written to audit.jsonl: an append-only local file of plain JSON lines (no
 # environment, no command lines; job names are redacted), rotated past 2 MB. Studio Lock writes only its own file.
 
-SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("off", "on"), "width": ("on", "off"),
+SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("off", "on", "until"), "width": ("on", "off"),
             "presence": ("on", "off")}
 AUDIT_ROTATE_BYTES = 2_000_000
 
@@ -5700,13 +5702,56 @@ def setting(name, pr=None):
 
 def observing(cfg=None, pr=None):
     """Observe-only: every automatic action is written down as "would do" and not done. The person's setting, or
-    "observe": true in the config (the safe direction, so a config file may switch it on)."""
+    "observe": true in the config (the safe direction, so a config file may switch it on), or an end time still ahead
+    (`observe until`, or "observe_until" in the config): then it goes live by itself."""
+    pr = pr or load_priorities()
     if setting("observe", pr) == "on":
         return True
     try:
-        return (cfg if cfg is not None else load_config(config_path())).get("observe") is True
+        cfg = cfg if cfg is not None else load_config(config_path())
     except SystemExit:
-        return False
+        cfg = {}
+    return cfg.get("observe") is True or observe_until(cfg, pr) is not None
+
+
+def parse_until(text):
+    """`observe until` takes hours (72, 72h), days (3d) or a date and time (2026-12-20 or 2026-12-20T09:00)."""
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([hd]?)$", (text or "").strip().lower())
+    if m:
+        hours = float(m.group(1)) * (24 if m.group(2) == "d" else 1)
+        if 0 < hours <= 24 * 90:
+            return iso(now() + datetime.timedelta(hours=hours))
+        raise ValueError("observe until takes at most 90 days")
+    t = parse_time((text or "").strip())
+    if t is None or t <= now():
+        raise ValueError("observe until takes hours (72h), days (3d) or a date and time ahead, like 2026-12-20T09:00")
+    return iso(t)
+
+
+def observe_until(cfg=None, pr=None):
+    """When observe-only ends by itself (an ISO time still ahead), or None: the person's `observe until`, else
+    "observe_until" in the config (unless the person turned observe off). The first Studio Lock process to see the
+    time pass writes the switch to the audit log, once."""
+    s = (pr or load_priorities())["data"].get("settings") or {}
+    when = s.get("observe_until") if s.get("observe") == "until" else None
+    if when is None and s.get("observe") != "off":
+        try:
+            when = (cfg if cfg is not None else load_config(config_path())).get("observe_until")
+        except SystemExit:
+            when = None
+    t = parse_time(when) if isinstance(when, str) else None
+    if t is None:
+        return None
+    if now() < t:
+        return iso(t)
+    try:
+        os.makedirs(home_dir(), exist_ok=True)
+        os.close(os.open(path("observe-ended-%s" % _sig(iso(t))), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        audit("observe", "observe-only ended as planned (%s); Studio Lock now acts by itself" % iso(t), until=iso(t))
+        log_event("observe_ended", until=iso(t))
+    except OSError:
+        pass                                            # another process wrote it down already
+    return None
 
 
 def audit(action, text, done=True, **row):
@@ -5724,16 +5769,21 @@ def audit(action, text, done=True, **row):
         pass
 
 
-def setting_command(name, value):
-    """`guard auto|ask|off`, `observe on|off`, `width on|off`, `presence on|off`: confirmed at the person's terminal."""
+def setting_command(name, value, until=None):
+    """`guard auto|ask|off`, `observe on|off|until WHEN`, `width on|off`, `presence on|off`: confirmed at the
+    person's terminal. `observe until`: observe-only now, live by itself at that time (nobody has to do anything)."""
     pr = load_priorities()
     d = json.loads(json.dumps(pr["data"]))
-    what = "%s becomes %s" % (name, value)
+    what = "%s becomes %s" % (name, value) + (" %s, then Studio Lock acts by itself" % until if until else "")
     ok, why = person_confirms(what)
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
     d.setdefault("settings", {})[name] = value
+    if name == "observe":
+        d["settings"].pop("observe_until", None)
+        if until:
+            d["settings"]["observe_until"] = until
     save_priorities(d)
     audit("setting", what, by="the person")
     log_event("setting", name=name, value=value)
@@ -6973,10 +7023,13 @@ def main(argv=None):
     rn = sub.add_parser("_runner")
     rn.add_argument("id")
     for name, what in (("presence", "notice when you are at the computer (on) and keep more for you; new starts only"),
-                       ("observe", "observe-only: write down what Studio Lock would do by itself, do none of it"),
+                       ("observe", "observe-only: write down what Studio Lock would do by itself, do none of it "
+                                   "(until 72h, 3d or a date: then it goes live by itself)"),
                        ("width", "size each job's worker count to its share (on), or leave every tool's own")):
         x = sub.add_parser(name, help=what + " (confirmed at your terminal)")
-        x.add_argument("value", choices=["on", "off"])
+        x.add_argument("value", choices=["on", "off", "until"] if name == "observe" else ["on", "off"])
+        if name == "observe":
+            x.add_argument("when", nargs="?", help="with until: hours (72h), days (3d) or a date and time")
     gd = sub.add_parser("guard", help="the memory guard: show, auto, ask, off; resume, stop or allow a paused job",
                         description="show: memory now and any paused job. auto (default): it holds new starts when "
                         "memory is short, unloads idle local models, and pauses (never stops) the fastest-growing job "
@@ -7070,7 +7123,13 @@ def main(argv=None):
     if a.cmd == "guard":
         return guard_command(a)
     if a.cmd in ("presence", "observe", "width"):
-        return setting_command(a.cmd, a.value)
+        until = None
+        if a.value == "until" or getattr(a, "when", None):
+            try:
+                until = parse_until(a.when if a.value == "until" else None)
+            except ValueError as e:
+                ap.error(str(e))
+        return setting_command(a.cmd, a.value, until)
     if a.cmd == "priority":
         w = list(a.words)
         a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)
