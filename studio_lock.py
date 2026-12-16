@@ -4238,7 +4238,7 @@ def snapshot(cfg, offers=False):
     def job(h, waiting=False):
         started = queued_at(h) if waiting else h.get("started")
         age = (minutes_since(started) or 0) - (0 if waiting else (slept_seconds(h.get("clock")) or 0) / 60)
-        out = {"owner": h.get("owner"), "job": h.get("job"), "type": h.get("type"),
+        out = {"owner": h.get("owner"), "job": shown_job(h.get("job")), "type": h.get("type"),
                "resources": h.get("resources") or [], "cpu": asked_cpu(h), "memory_gb": h.get("mem_gb"),
                "gpu": bool(h.get("gpu")), "since": started, "minutes": round(age, 1)}
         if not waiting:
@@ -4262,7 +4262,8 @@ def snapshot(cfg, offers=False):
         h = next((h for h in b["holds"] if name in (h.get("resources") or [])), None)
         devices.append({"name": name, "note": entry.get("note", ""), "gpu": bool(entry.get("gpu")),
                         "down": b["down"].get(name, {}).get("why"),
-                        "held_by": {"owner": h["owner"], "job": h["job"], "since": h["started"]} if h else None})
+                        "held_by": {"owner": h["owner"], "job": shown_job(h["job"]), "since": h["started"]}
+                        if h else None})
     ds, ident = disk_state(), machine_identity(cfg)
     gfx = gpu_cards() if any(h.get("gpu") for h in b["holds"]) or gpu else {"cards": [], "unified": None}
     gfx = dict(gfx, cards=[dict({k: (round(v, 1) if isinstance(v, float) else v) for k, v in c_.items()
@@ -4293,7 +4294,7 @@ def snapshot(cfg, offers=False):
         "guard": guard_status(), "service": {"running": bool(service_alive())},
         "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
         "observe_until": observe_until(cfg, pr), "lockdown": lockdown(),
-        "tickets": [{x: t_.get(x) for x in ("id", "state", "owner", "job")} for t_ in
+        "tickets": [dict({x: t_.get(x) for x in ("id", "state", "owner")}, job=shown_job(t_.get("job"))) for t_ in
                     (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
     }
 
@@ -4408,10 +4409,16 @@ def history(days):
 
 # ---------------------------------------------------------------- the dashboard: a live page on this computer only
 
+def shown_job(job):
+    """A job's name as the report and the page show it: anything that looks like a secret becomes ***."""
+    return redact(job, names=True) if isinstance(job, str) else job
+
+
 WHY_WORDS = {"presence": "it waits while you are at the computer, so more is kept for you"}   # a code the logs keep
 DASH_VIEWS = ("now", "queue", "why", "cleanup")
 DASH_CARDS = ("bench", "running", "waiting", "devices", "week")
 DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system"}
+DASH_FLOOR = {"views": ["now"], "cards": ["running", "waiting"]}
 DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark")}
 WHY_KINDS = ("reorder", "busy", "claimed", "released", "guard_pause", "priority_pause", "cleanup", "mode", "break_glass",
              "restore", "down", "up", "ticket_canceled")
@@ -4419,54 +4426,72 @@ WHY_FIELDS = ("time", "kind", "owner", "job", "outcome", "mode", "by", "resource
               "program", "stopped")
 
 
-def dashboard_reorder(keys):
+HANDLE_RE = re.compile(r"^(q[0-9a-f]{6}|t[0-9a-f]{8})$")     # handle(): a ticket's id, or q and 6 hex letters
+
+
+def dashboard_reorder(keys, moved=None):
     """The person dropped a waiting job somewhere new on the Queue view (their confirmed session only). `keys` is the
-    line in its new order, by the names in [brackets]. In My order the drop sets the order; in Auto it is a nudge,
-    kept like `priority nudge` (Studio Lock learns from it and, after a few the same way, offers a rule). Only the
-    order changes: never a level, a running job or the mode. Saved in the signed priorities file."""
+    line in its new order, by the names in [brackets]; `moved` names the job they moved, when the page knows it. In
+    My order the drop sets the order; in Auto it is a nudge, kept like `priority nudge`: moved up, it goes before the
+    job now after it; moved down, the job now before it goes first (Studio Lock learns from it and, after a few the
+    same way, offers a rule). Only the order changes: never a level, a running job or the mode. Saved in the signed
+    priorities file, under its lock."""
     try:
         b = load_board()
+        with priorities_lock():
+            return _dashboard_reorder(b, keys, moved)
     except BoardError as e:
         return 503, {"error": str(e)}
+
+
+def _dashboard_reorder(b, keys, moved):
     pr = load_priorities()
     line = [handle(q) for q, _, _ in ranked(b["queue"], pr, planner_knowledge(), week_hours() if b["queue"] else {})]
     found = {handle(q): q for q in b["queue"]}
     if set(keys) - set(line):
-        return 409, {"error": "the line changed; look again"}
+        return 409, {"error": "the line changed; look again", "line": line}
     was = [k for k in line if k in keys]
     if was == keys:
-        return 200, {"done": "nothing moved"}
+        return 200, {"done": "nothing moved", "line": line}
     d = json.loads(json.dumps(pr["data"]))
-    moved = [k for k in keys if was.index(k) != keys.index(k)]
-    x = next((k for k in moved if [y for y in was if y != k] == [y for y in keys if y != k]), None)   # one move
+    if moved is None:                                   # the one job whose move explains the new order, if any
+        moved = next((k for k in keys if was.index(k) != keys.index(k) and
+                      [y for y in was if y != k] == [y for y in keys if y != k]), None)
+    up = None
+    if moved is not None:                               # judged by its new neighbors, so a line that shifted a little
+        i = keys.index(moved)                           # since the page last looked still reads the same
+        if i + 1 < len(keys) and was.index(keys[i + 1]) < was.index(moved):
+            up = True
+        elif i > 0 and was.index(keys[i - 1]) > was.index(moved):
+            up = False
     if d.get("mode", "auto") == "auto":
-        if x is None:
-            return 400, {"error": "move one job at a time"}
-        i = keys.index(x)
-        first, before = (x, keys[i + 1]) if i + 1 < len(keys) else (keys[i - 1], x)
-        qa, qb = found[first], found[before]
+        if up is None:
+            return 400, {"error": "move one job at a time", "line": line}
+        first, then = (moved, keys[i + 1]) if up else (keys[i - 1], moved)
+        qa, qb = found[first], found[then]
         feat = lambda q: [str(q.get("owner")), q.get("type") or "other", hour_bucket()]
         d["nudges"] = (d.get("nudges") or [])[-199:] + [{"time": iso(), "a": feat(qa), "b": feat(qb)}]
         d["pins"] = [p for p in d.get("pins") or [] if (minutes_since(p.get("time")) or 1e9) < PIN_HOURS * 60][
-            -49:] + [{"time": iso(), "a": first, "b": before}]
+            -49:] + [{"time": iso(), "a": first, "b": then}]
         what = "%s %r goes before %s %r (a nudge from the dashboard; Studio Lock learns from it)" % (
-            qa.get("owner"), qa.get("job"), qb.get("owner"), qb.get("job"))
-        done = "A nudge: Studio Lock puts it ahead and learns from it. Jobs that waited over %d min keep their place."
+            qa.get("owner"), redact(qa.get("job")), qb.get("owner"), redact(qb.get("job")))
+        done = "A nudge: Studio Lock moves it %s and learns from it. Jobs that waited over %d min keep their place." % (
+            "up" if up else "down", FAIR_AFTER_MINUTES)
     else:
         d["order"] = {"time": iso(), "keys": list(keys)}
         what = "the line becomes %s (dragged on the dashboard)" % ", ".join(keys)
-        done = "Your order is set. High and Urgent jobs, and jobs that waited over %d min, still go first."
+        done = "Your order is set. High and Urgent jobs, and jobs that waited over %d min, still go first." % (
+            FAIR_AFTER_MINUTES)
     try:
         save_priorities(d)
     except OSError as e:
         return 507, {"error": disk_full_text() if disk_full(e) else str(e)}
-    for k in moved if x is None else [x]:
-        up = keys.index(k) < was.index(k)
+    for k in [moved] if up is not None else [k for k in keys if was.index(k) != keys.index(k)]:
         log_event("reorder", owner=found[k].get("owner"), job=found[k].get("job"), why="moved %s by you" % (
-            "up" if up else "down"))
+            "up" if (up if k == moved else keys.index(k) < was.index(k)) else "down"))
     log_event("priority", action="reorder", what=what)
     audit("setting", "priority: %s" % what, by="the person, on the dashboard")
-    return 200, {"done": done % FAIR_AFTER_MINUTES}
+    return 200, {"done": done}
 
 
 def dashboard_settings_check(d):
@@ -4485,7 +4510,9 @@ def dashboard_settings_check(d):
         if d.get(k, out[k]) not in known:
             return None
         out[k] = d.get(k, out[k])
-    return out if out["views"] else None
+    if not set(DASH_FLOOR["views"]) <= set(out["views"]) or not set(DASH_FLOOR["cards"]) <= set(out["cards"]):
+        return None                                     # what runs and who waits can never be hidden
+    return out
 
 
 def dashboard_settings():
@@ -4508,6 +4535,8 @@ def dashboard_why(limit=40):
                 continue
             last[key] = why
         row = {k: r.get(k) for k in WHY_FIELDS if r.get(k) is not None}
+        if "job" in row:
+            row["job"] = shown_job(row["job"])
         if why:
             why = redact(neutral(str(why)), names=True)
             row["why"] = WHY_WORDS.get(why, why)
@@ -4518,27 +4547,30 @@ def dashboard_why(limit=40):
 _DISK_SEEN = {}
 
 
+_DISK_LOCK = threading.Lock()
+
+
 def dashboard_cleanup(disk=False):
-    """The leftovers report, and on request the reclaimable disk space: read only, nothing is stopped or deleted."""
-    import contextlib
-    import io
+    """The leftovers report, and on request the reclaimable disk space: read only, nothing is stopped or deleted. The
+    dashboard itself (and anything it started) is never listed."""
     out = {"leaks": [], "disk": None}
     try:
-        out["leaks"] = leaks()
+        t = proc_table()
+        mine = subtree(t, os.getpid()) if t else {os.getpid()}
+        out["leaks"] = [x for x in leaks(t) if x["pid"] not in mine]
     except Exception as e:                              # the report is extra; the page never fails for it
         log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
     if disk:
-        got = _DISK_SEEN.get("report")
-        if not got or time.time() - got[0] > 300:       # a scan takes seconds: reused for five minutes
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):       # the page's server prints nothing else meanwhile
-                disk_report(as_json=True)
-            try:
-                got = (time.time(), json.loads(buf.getvalue()))
-            except ValueError:
-                got = (time.time(), {"items": []})
-            _DISK_SEEN["report"] = got
-        out["disk"] = got[1]
+        with _DISK_LOCK:                                # one scan at a time; the others wait and reuse it
+            got = _DISK_SEEN.get("report")
+            if not got or time.time() - got[0] > 300:   # a scan takes seconds: reused for five minutes
+                try:
+                    got = (time.time(), disk_items())
+                except Exception as e:
+                    log_event("disk_skipped", why="%s: %s" % (type(e).__name__, e))
+                    got = (time.time(), {"items": [], "free_gb": None})
+                _DISK_SEEN["report"] = got
+            out["disk"] = got[1]
     return out
 
 
@@ -4548,7 +4580,7 @@ def dashboard_command():
     py = re.sub(r"(?i)\.exe$", "", py) or "python"
     here = os.path.dirname(SCRIPT_FILE)
     where = os.path.basename(SCRIPT_FILE) if os.path.abspath(os.getcwd()) == here else SCRIPT_FILE
-    return "%s %s" % (py, '"%s"' % where if " " in where else where)
+    return "%s %s" % (py, where if re.match(r"^[\w./\\:-]+$", where) else shell_arg(where) or where)
 
 
 def dashboard_server(cfg_path, port, token, person):
@@ -4566,6 +4598,8 @@ def dashboard_server(cfg_path, port, token, person):
         return hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 15                                    # a client that stops sending is let go
+
         def log_message(self, *a):
             pass
 
@@ -4622,16 +4656,18 @@ def dashboard_server(cfg_path, port, token, person):
                 return self.send(403, '{"error":"only this page can change the mode"}')
             if self.path not in ("/api/mode", "/api/settings", "/api/order") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            if self.path == "/api/order" and not person["on"]:  # who goes first: the person's own session only
+            if self.path != "/api/mode" and not person["on"]:  # the order and the page's choices: the person's
                 return self.send(403, '{"error":"person","how":"start the dashboard from your own terminal"}')
+            if self.headers.get("transfer-encoding"):   # one plain body with its length, nothing else
+                return self.send(400, '{"error":"send a content-length"}')
             try:
                 n = int(self.headers.get("content-length") or 0)
             except ValueError:
                 n = -1
-            if not 0 <= n <= 2048:
-                return self.send(413, '{"error":"too big"}')
+            if not 0 < n <= (4096 if self.path == "/api/order" else 2048):
+                return self.send(413 if n > 0 else 400, '{"error":"%s"}' % ("too big" if n > 0 else "empty"))
             try:
-                body = json.loads(self.rfile.read(n) or b"{}")
+                body = json.loads(self.rfile.read(n))
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
             if self.path == "/api/settings":            # the page's look only: views, cards, size, light or dark
@@ -4643,12 +4679,14 @@ def dashboard_server(cfg_path, port, token, person):
                 except OSError as e:
                     return self.send(507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)}))
                 return self.send(200, json.dumps(got))
-            if self.path == "/api/order":               # a list of waiting jobs' names, nothing else
-                keys = body.get("keys") if isinstance(body, dict) and set(body) == {"keys"} else None
-                if not isinstance(keys, list) or not 0 < len(keys) <= 200 or len(set(map(str, keys))) != len(keys) \
-                        or not all(isinstance(k, str) and 0 < len(k) <= 200 for k in keys):
+            if self.path == "/api/order":               # the waiting jobs' names in their new order, nothing else
+                ok_ = isinstance(body, dict) and set(body) <= {"keys", "moved"} and "keys" in body
+                keys, moved = (body.get("keys"), body.get("moved")) if ok_ else (None, None)
+                if not isinstance(keys, list) or not 0 < len(keys) <= 200 or \
+                        not all(isinstance(k, str) and HANDLE_RE.match(k) for k in keys) or \
+                        len(set(keys)) != len(keys) or (moved is not None and moved not in keys):
                     return self.send(400, '{"error":"keys: the waiting jobs\' names, in the new order (at most 200)"}')
-                code, got = dashboard_reorder(keys)
+                code, got = dashboard_reorder(keys, moved)
                 return self.send(code, json.dumps(got))
             mode = body.get("mode") if isinstance(body, dict) else None
             if mode not in ("normal", "using", "paused"):
@@ -4669,19 +4707,32 @@ def dashboard_server(cfg_path, port, token, person):
     return Server(("127.0.0.1", port), Handler)
 
 
-def dashboard_person_sig(token):
-    """What a restarting dashboard hands over to say its run was the person's: signed with person.key, so a file an
-    agent writes for the hand-over doesn't make its own dashboard the person's."""
+DASH_HANDOVER_SECONDS = 60
+
+
+def dashboard_person_sig(token, stamp):
+    """What a restarting dashboard hands over to say its run was the person's: the key and the time, signed with
+    person.key, so a file an agent writes for the hand-over doesn't make its own dashboard the person's, and an old
+    hand-over can't be played again later."""
     import hmac
     key = person_key()
-    return hmac.new(key, ("dashboard-person\n" + token).encode("utf-8"), "sha256").hexdigest() if key else None
+    return hmac.new(key, ("dashboard-person\n%s\n%d" % (token, int(stamp))).encode("utf-8"), "sha256").hexdigest() \
+        if key else None
+
+
+def dashboard_person_kept(token, given):
+    """Was the hand-over a person's run (signed, and made in the last minute)?"""
+    import hmac
+    if not isinstance(given, dict) or not isinstance(given.get("time"), (int, float)):
+        return False
+    sig = dashboard_person_sig(token, given["time"])
+    return bool(sig) and abs(time.time() - given["time"]) <= DASH_HANDOVER_SECONDS and \
+        hmac.compare_digest(str(given.get("sig") or ""), sig)
 
 
 def dashboard(cfg_path, port, open_browser):
-    import hmac
     token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
-    sig = dashboard_person_sig(token)
-    person = {"on": bool(sig and hmac.compare_digest(str(DASHBOARD_HANDOVER.pop("person", "")), sig))}
+    person = {"on": dashboard_person_kept(token, DASHBOARD_HANDOVER.pop("person", None))}
 
     def serve():
         s = dashboard_server(cfg_path, port, token, person)
@@ -4713,8 +4764,10 @@ def dashboard(cfg_path, port, open_browser):
                 server.server_close()
                 slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
                 keep = path("dashboard.key.%s" % slot)          # in a private file, never the environment
-                write_json(keep, dict({"key": token}, **({"person": dashboard_person_sig(token)} if person["on"]
-                                                          else {})))  # (other programs can read an environment)
+                now_ = int(time.time())
+                write_json(keep, dict({"key": token}, **({"person": {"sig": dashboard_person_sig(token, now_),
+                                                                     "time": now_}} if person["on"] else {})))
+                #                                                  (other programs can read an environment)
                 restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
                 _remove_quiet(keep)
                 server = serve()                        # the restart failed: carry on with the code already loaded
@@ -6333,6 +6386,11 @@ def load_priorities():
                                    "terminal."}
 
 
+def priorities_lock():
+    """Held over every read, change and save of priorities.json, so two changes at once both count."""
+    return BoardLock(person_path("priorities.json") + ".lock", wait=15)
+
+
 def save_priorities(data):
     import hmac
     key = person_key(create=True)
@@ -7581,8 +7639,14 @@ def priority_command(a):
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
-    apply()
-    save_priorities(d)
+    try:
+        with priorities_lock():                         # read again after the confirm: a drag on the dashboard made
+            d = json.loads(json.dumps(load_priorities()["data"]))   # meanwhile is kept (apply() reads this d)
+            apply()
+            save_priorities(d)
+    except BoardError as e:
+        print("studio_lock: not changed: %s; try again in a moment." % e)
+        return 1
     log_event("priority", action=a.action, what=what)
     audit("setting", "priority: %s" % what, by="the person")
     print("studio_lock: done: %s." % what)
@@ -7850,12 +7914,18 @@ def setting_command(name, value, until=None):
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
-    d.setdefault("settings", {})[name] = value
-    if name == "observe":
-        d["settings"].pop("observe_until", None)
-        if until:
-            d["settings"]["observe_until"] = until
-    save_priorities(d)
+    try:
+        with priorities_lock():                         # read again after the confirm, under the lock
+            d = json.loads(json.dumps(load_priorities()["data"]))
+            d.setdefault("settings", {})[name] = value
+            if name == "observe":
+                d["settings"].pop("observe_until", None)
+                if until:
+                    d["settings"]["observe_until"] = until
+            save_priorities(d)
+    except BoardError as e:
+        print("studio_lock: not changed: %s; try again in a moment." % e)
+        return 1
     audit("setting", what, by="the person")
     log_event("setting", name=name, value=value)
     print("studio_lock: done: %s." % what)
@@ -8859,11 +8929,60 @@ BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean"), "bu
               ".tox": None, "DerivedData": None, ".build": None}
 
 
+UNSAFE_ARG = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029;&|`$<>(){}\"']")   # a name with any of these gets no command at all
+
+
+def shell_arg(text):
+    """One path or model name, quoted for the shell the person pastes into (PowerShell on Windows, a POSIX shell
+    elsewhere), or None when it holds a control character or a shell metacharacter: a folder or model name can be
+    chosen by an agent, so a suggested command must never carry one."""
+    text = str(text)
+    if not text or UNSAFE_ARG.search(text) or (not IS_WIN and "\\" in text):
+        return None
+    if IS_WIN:
+        return "'" + text.replace("'", "''") + "'"
+    import shlex
+    return shlex.quote(text)
+
+
+def in_folder(folder, command):
+    """A tool's own command, run in that folder: cd -- 'DIR' && ..., or None (see shell_arg)."""
+    q = shell_arg(folder)
+    if q is None:
+        return None
+    return "Set-Location -LiteralPath %s; %s" % (q, command) if IS_WIN else "cd -- %s && %s" % (q, command)
+
+
 def disk_report(roots=(), as_json=False, unused_days=30):
     """`disk report`: space that could be reclaimed, biggest first. Nothing is deleted; the person or agent decides."""
+    out = disk_items(roots, unused_days)
+    if as_json:
+        print(json.dumps(out, indent=1))
+        return 0
+    items = out["items"]
+    print("Studio Lock disk report (nothing was deleted; the person or agent decides)%s" % (
+        ": %.1f GB free here, %.1f GB kept free" % (out["free_gb"], out["floor_gb"]) if out["free_gb"] is not None
+        else ""))
+    for x in items:
+        if x["kind"] == "note":
+            print("  note: %s: %s" % (x["path"], x["note"]))
+            continue
+        print("  %8s  %-12s %s%s%s" % ("%s%.1f GB" % ("" if x["complete"] else ">", x["gb"]), x["kind"], x["path"],
+                                       "  (%s)" % x["note"] if x["note"] else "",
+                                       "\n%24s official command: %s" % ("", x["command"]) if x["command"] else ""))
+    if not items:
+        print("  nothing found to reclaim")
+    return 0
+
+
+def disk_items(roots=(), unused_days=30):
+    """The disk report as data (prints nothing): {"studio_lock", "free_gb", "floor_gb", "items"}."""
     items, roots = [], [os.path.abspath(r) for r in roots or [os.getcwd()]]
 
-    def add(kind, where, gb, done, cmd=None, note=None):
+    def add(kind, where, gb, done, cmd=None, note=None, unsafe=False):
+        if unsafe:                                      # no command for a name that could carry one of its own
+            note = "%s; remove it yourself if nothing needs it" % note if note else "remove it yourself if nothing " \
+                "needs it"
         if gb >= 0.01 or kind == "worktree":
             items.append({"kind": kind, "path": where, "gb": round(gb, 2), "complete": done, "command": cmd,
                           "note": note})
@@ -8891,7 +9010,9 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                 pass
             if age is not None and age >= 14:
                 gb, done = _size(wt, time.time() + SCAN_SECONDS)
-                add("worktree", wt, gb, done, "git worktree remove %s" % wt, "not used for %d days" % age)
+                q = shell_arg(wt)
+                add("worktree", wt, gb, done, "git worktree remove %s" % q if q else None, "not used for %d days" % age,
+                    unsafe=q is None)
         stack = [(root, 0)]
         while stack and time.time() < end:
             d, depth = stack.pop()
@@ -8908,7 +9029,8 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                     if rule and not any(n.startswith(rule[0]) for n in names):
                         continue
                     gb, done = _size(e.path, min(end, time.time() + SCAN_SECONDS))
-                    add("build output", e.path, gb, done, rule[1] + " (in %s)" % d if rule else None)
+                    cmd = in_folder(d, rule[1]) if rule else None
+                    add("build output", e.path, gb, done, cmd, unsafe=bool(rule) and cmd is None)
                 elif depth < 4:
                     stack.append((e.path, depth + 1))
         if stack:
@@ -8938,8 +9060,11 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                         continue
                     model = "%s:%s" % (os.path.basename(dp), f)
                     if days is not None and days >= unused_days:
-                        add(kind, mp, gb, True, " ".join(tool["remove"]).replace("{model}", model),
-                            "%s model %s, %s" % (tool["friendly"], model, _age_words(days)))
+                        q = shell_arg(model)
+                        add(kind, mp, gb, True, " ".join(x.replace("{model}", q) for x in tool["remove"])
+                            if q and tool.get("remove") else None, "%s model %s, %s" % (
+                                tool["friendly"], model if q else "(a name with unusual characters)",
+                                _age_words(days)), unsafe=q is None)
             elif os.path.isdir(folder):
                 for mp in _files(folder, end):
                     if mp is None:
@@ -8954,23 +9079,8 @@ def disk_report(roots=(), as_json=False, unused_days=30):
                                                                tool["friendly"]))
     items.sort(key=lambda x: -x["gb"])
     ds = disk_state(roots[0])
-    out = {"studio_lock": __version__, "free_gb": round(ds["free_gb"], 1) if ds else None,
-           "floor_gb": round(disk_floor(load_config(config_path()), ds), 1) if ds else None, "items": items}
-    if as_json:
-        print(json.dumps(out, indent=1))
-        return 0
-    print("Studio Lock disk report (nothing was deleted; the person or agent decides)%s" % (
-        ": %.1f GB free here, %.1f GB kept free" % (out["free_gb"], out["floor_gb"]) if ds else ""))
-    for x in items:
-        if x["kind"] == "note":
-            print("  note: %s: %s" % (x["path"], x["note"]))
-            continue
-        print("  %8s  %-12s %s%s%s" % ("%s%.1f GB" % ("" if x["complete"] else ">", x["gb"]), x["kind"], x["path"],
-                                       "  (%s)" % x["note"] if x["note"] else "",
-                                       "\n%24s official command: %s" % ("", x["command"]) if x["command"] else ""))
-    if not items:
-        print("  nothing found to reclaim")
-    return 0
+    return {"studio_lock": __version__, "free_gb": round(ds["free_gb"], 1) if ds else None,
+            "floor_gb": round(disk_floor(load_config(config_path()), ds), 1) if ds else None, "items": items}
 
 
 # ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
@@ -10862,6 +10972,7 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 "use strict";
 const TOKEN = "__TOKEN__";
 const VIEWS = { now: "Now", queue: "Queue", why: "Why", cleanup: "Cleanup" };
+const FLOOR = ["now", "running", "waiting"];   /* what runs and who waits can never be hidden */
 const CARDS = { bench: "The bench", running: "Running", waiting: "Waiting", devices: "Devices and tools", week: "Last 7 days" };
 const PALETTE = ["--o1", "--o2", "--o3", "--o4", "--o5", "--o6", "--o7", "--o8"];
 const colorOf = (() => { const seen = new Map(); return (who) => { if (!seen.has(who)) { let h = 0; for (const ch of String(who)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; let i = h % PALETTE.length; const used = new Set(seen.values()); for (let k = 0; k < PALETTE.length && used.has(PALETTE[i]); k++) i = (i + 1) % PALETTE.length; seen.set(who, PALETTE[i]); } return "var(" + seen.get(who) + ")"; }; })();
@@ -11037,7 +11148,7 @@ function step(li, dir, focus) {
   const ol = $("queue"), items = [...ol.children], j = items.indexOf(li) + dir;
   if (j < 0 || j >= items.length || drag) return;
   flip(items, () => ol.insertBefore(li, dir < 0 ? items[j] : items[j].nextSibling));
-  renumber(); focus.focus(); send();
+  renumber(); focus.focus(); send(li.dataset.key);
 }
 function startDrag(e, li, grip) {
   if (e.button > 0 || grip.disabled || drag) return;
@@ -11066,20 +11177,24 @@ function endDrag(ok) {
   const moved = ok && d.to !== d.from;
   flip(d.items, () => { for (const x of d.items) { x.style.transition = "none"; x.style.transform = ""; } d.li.classList.remove("lift"); if (moved) $("queue").insertBefore(d.li, d.to < d.from ? d.items[d.to] : d.items[d.to].nextSibling); });
   renumber();
-  if (moved) send();
+  if (moved) send(d.li.dataset.key);
 }
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drag) endDrag(false); });
-function send() {   /* one request after the person stops moving things */
-  busy = true; clearTimeout(sendT);
-  sendT = setTimeout(async () => {
-    const keys = [...$("queue").children].map((li) => li.dataset.key);
-    try {
-      const r = await api("/api/order", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ keys }) });
-      const got = await r.json().catch(() => ({}));
-      toast(r.ok ? got.done : got.error === "person" ? "To reorder, start the dashboard from your own terminal." : cap(got.error || "that didn't work") + ".");
-    } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
-    busy = false; tick();
-  }, 700);
+function send(moved) {   /* one request after the person stops moving things */
+  busy = true; clearTimeout(sendT); send.moved = moved;
+  sendT = setTimeout(async () => { await order([...$("queue").children].map((li) => li.dataset.key), send.moved, false); busy = false; tick(); }, 700);
+}
+async function order(keys, moved, again) {
+  try {
+    const r = await api("/api/order", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ keys, moved }) });
+    const got = await r.json().catch(() => ({}));
+    if (!r.ok && got.line && !again && got.line.includes(moved)) {   /* the line moved meanwhile: the same move on the fresh line, once */
+      const i = keys.indexOf(moved), k = got.line.filter((x) => x !== moved), prev = k.indexOf(keys[i - 1]), next = k.indexOf(keys[i + 1]);
+      const at = prev >= 0 ? prev + 1 : next >= 0 ? next : -1;
+      if (at >= 0) { k.splice(at, 0, moved); return order(k, moved, true); }
+    }
+    toast(r.ok ? got.done : got.error === "person" ? "To reorder, start the dashboard from your own terminal." : cap(got.error || "that didn't work") + ".");
+  } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
 }
 
 function row(text, detail, when, cls) {
@@ -11143,7 +11258,7 @@ function renderPicked() {
   if (cmds.length) out.prepend(cmdBox(cmds.join("\n"), "the picked commands"));
 }
 async function loadCleanup(disk) {
-  if (disk) $("disk-state").textContent = "Looking. This can take up to a minute...";
+  if (disk) { $("disk-go").disabled = true; $("disk-state").textContent = "Looking. This can take up to a minute..."; }
   try {
     const r = await api("/api/cleanup" + (disk ? "?disk=1" : "")); if (!r.ok) throw new Error(r.status);
     const c = await r.json();
@@ -11155,6 +11270,7 @@ async function loadCleanup(disk) {
       pickList($("disk"), items, (x) => ["d" + x.path, x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : ""), x.command ? { cmd: x.command } : { text: "delete it yourself if nothing needs it" }], "Nothing found to reclaim.");
     }
   } catch (e) { if (disk) $("disk-state").textContent = "That didn't work. Is Studio Lock still running?"; }
+  if (disk) $("disk-go").disabled = false;
 }
 $("leaks-again").addEventListener("click", () => loadCleanup(false));
 $("disk-go").addEventListener("click", () => loadCleanup(true));
@@ -11203,6 +11319,7 @@ function orderList(node, names, key) {
   all.forEach((k, i) => {
     const d = el("div", "opt"), box = el("input"), lab = el("label", null, names[k]);
     box.type = "checkbox"; box.id = key + "-" + k; box.checked = draft[key].includes(k); lab.htmlFor = box.id;
+    if (FLOOR.includes(k)) { box.disabled = box.checked = true; lab.textContent += " (always shown)"; }
     box.addEventListener("change", () => { draft[key] = all.filter((x) => x === k ? box.checked : draft[key].includes(x)); orderList(node, names, key); $(box.id).focus(); });
     d.append(box, lab);
     for (const [dir, sign] of [["up", -1], ["down", 1]]) {
@@ -11228,6 +11345,7 @@ $("prefs-form").addEventListener("submit", async (ev) => {
   if (!body.views.length) { $("prefs-err").textContent = "Keep at least one view."; return; }
   try {
     const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (r.status === 403) { $("prefs-err").textContent = "To change these, start the dashboard from your own terminal."; return; }
     if (!r.ok) throw new Error(r.status);
     Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }

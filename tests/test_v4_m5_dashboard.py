@@ -90,7 +90,7 @@ class Views(Page):
         self.assertNotIn("__SETTINGS__", page)
         self.assertNotIn("__COMMAND__", page)
         self.assertLess(len(page.encode("utf-8")), 60000)
-        for ch in ("—", "–"):
+        for ch in ("\u2014", "\u2013"):
             self.assertNotIn(ch, page)
         self.assertNotRegex(page, r"https?://(?!127\.0\.0\.1|localhost|www\.w3\.org/2000/svg)")   # no network
 
@@ -133,8 +133,42 @@ class Views(Page):
 
 
 class Settings(Page):
+    def test_only_the_persons_own_run_changes_them(self):
+        good = {"views": ["now"], "cards": ["running", "waiting"], "density": "compact", "theme": "dark"}
+        code, body = self.http("/api/settings", good)
+        self.assertEqual((code, json.loads(body)["error"]), (403, "person"))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "dashboard-settings.json")))
+
+    def test_now_running_and_waiting_can_never_be_hidden(self):
+        self.person["on"] = True
+        for bad in ({"views": ["queue", "why"]}, {"cards": ["bench", "waiting"]}, {"cards": ["running"]}):
+            self.assertEqual(self.http("/api/settings", bad)[0], 400, bad)
+        self.assertEqual(sl.dashboard_settings_check({"views": ["now"], "cards": ["waiting", "running"]})["cards"],
+                         ["waiting", "running"])
+        page = self.page()
+        self.assertIn('const FLOOR = ["now", "running", "waiting"]', page)
+
+    def test_an_empty_or_chunked_body_is_refused(self):
+        self.person["on"] = True
+        self.assertEqual(self.http("/api/settings", raw=b"")[0], 400)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=20) as c:    # chunked: no length given
+            c.sendall(("POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nOrigin: http://127.0.0.1:%d\r\n"
+                       "x-studio-token: %s\r\nTransfer-Encoding: chunked\r\n\r\n" % (self.port, self.port, TOKEN)
+                       ).encode())
+            got = b""
+            while b"\r\n" not in got:
+                chunk = c.recv(1024)
+                if not chunk:
+                    break
+                got += chunk
+        code = int(got.split()[1])
+        self.assertEqual(code, 400)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "dashboard-settings.json")))
+
     def test_choices_are_checked_and_kept_private(self):
-        good = {"views": ["queue", "now"], "cards": ["waiting", "bench"], "density": "compact", "theme": "dark"}
+        self.person["on"] = True
+        good = {"views": ["queue", "now"], "cards": ["waiting", "bench", "running"], "density": "compact",
+                "theme": "dark"}
         code, body = self.http("/api/settings", good)
         self.assertEqual(code, 200, body)
         p = os.path.join(self.home, "dashboard-settings.json")
@@ -232,9 +266,15 @@ class Reorder(Page):
         self.person["on"] = True
         keys = self.line()
         for bad in ({"keys": "x"}, {"keys": []}, {"keys": keys, "mode": "normal"}, {"keys": [keys[0], keys[0]]},
-                    {"keys": ["x" * 201]}, {"keys": ["k%d" % i for i in range(201)]}, {"keys": [1, 2]}, keys):
+                    {"keys": ["x" * 201]}, {"keys": ["q%06x" % i for i in range(201)]}, {"keys": [1, 2]}, keys):
             self.assertEqual(self.http("/api/order", bad)[0], 400, bad)
-        self.assertEqual(self.http("/api/order", {"keys": ["qnothere"]})[0], 409)
+        for bad in ({"keys": ["qnothere"]}, {"keys": ["Q123456"]}, {"keys": ["q12345g"]}, {"keys": keys, "moved": "q000000"}):
+            self.assertEqual(self.http("/api/order", bad)[0], 400, bad)
+        self.assertEqual(self.http("/api/order", {"keys": ["q000000"]})[0], 409)
+        many = ["t%08x" % i for i in range(200)]                           # the 200-name cap fits in the body cap
+        self.assertEqual(self.http("/api/order", {"keys": many})[0], 409)
+        self.assertEqual(self.http("/api/order", {"keys": many + ["t%08x" % 999]})[0], 400)
+        self.assertEqual(self.http("/api/order", raw=json.dumps({"keys": many, "pad": "x" * 5000}).encode())[0], 413)
         self.assertEqual(self.http("/api/order", {"keys": keys[::-1]}, origin=False)[0], 403)
         self.assertEqual(self.http("/api/order", {"keys": keys[::-1]}, token="wrong")[0], 403)
 
@@ -282,6 +322,143 @@ class Reorder(Page):
             self.assertIn(x, page)
 
 
+    def test_auto_a_job_dragged_down_lets_the_others_go_first(self):
+        self.person["on"] = True
+        a, b, c = self.line()
+        code, body = self.http("/api/order", {"keys": [b, c, a], "moved": a})
+        self.assertEqual(code, 200, body)
+        self.assertIn("moves it down", json.loads(body)["done"])
+        pr = sl.load_priorities()["data"]
+        self.assertEqual((pr["pins"][0]["a"], pr["pins"][0]["b"]), (c, a))     # c goes before a, never a before c
+        self.assertEqual((pr["nudges"][0]["a"][0], pr["nudges"][0]["b"][0]), ("c", "a"))
+        self.assertGreater(self.line().index(a), self.line().index(c))
+        why = sl.dashboard_why()
+        self.assertEqual((why[0]["owner"], why[0]["why"]), ("a", "moved down by you"))
+        with open(os.path.join(self.home, "audit.jsonl"), encoding="utf-8") as f:
+            last = json.loads(f.read().splitlines()[-1])
+        self.assertIn("c 'third' goes before a 'first'", last["what"])
+
+    def test_auto_one_step_down_names_the_job_moved(self):
+        self.person["on"] = True
+        a, b, c = self.line()
+        code, body = self.http("/api/order", {"keys": [a, c, b], "moved": b})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(sl.load_priorities()["data"]["pins"][0], dict(sl.load_priorities()["data"]["pins"][0], a=c, b=b))
+        self.assertEqual((sl.dashboard_why()[0]["owner"], sl.dashboard_why()[0]["why"]), ("b", "moved down by you"))
+
+    def test_a_drop_from_an_older_picture_still_reads_by_its_neighbors(self):
+        self.person["on"] = True
+        a, b, c = self.line()
+        code, body = sl.dashboard_reorder([c, b], moved=c)                 # the page saw only two of them
+        self.assertEqual(code, 200, body)
+        self.assertEqual(sl.load_priorities()["data"]["pins"][-1]["a"], c)
+
+    def test_drops_and_saves_at_once_all_count(self):
+        a, b, c = self.line()
+        got = {}
+        with sl.priorities_lock():
+            th = threading.Thread(target=lambda: got.update(r=sl.dashboard_reorder([c, a, b], moved=c)))
+            th.start()
+            time.sleep(1.0)
+            self.assertNotIn("r", got)                                       # it waits for the lock
+            sl.save_priorities({"owners": {"x": "high"}})                    # a change made meanwhile
+        th.join(30)
+        self.assertEqual(got["r"][0], 200, got)
+        d = sl.load_priorities()["data"]
+        self.assertEqual(d["owners"], {"x": "high"})                         # kept: read again under the lock
+        self.assertEqual(len(d["nudges"]), 1)
+
+    def test_the_terminal_reads_again_after_the_confirm(self):
+        def confirm(what, **k):
+            sl.save_priorities({"nudges": [{"time": sl.iso(), "a": ["a", "build", "x"], "b": ["b", "build", "x"]}]})
+            return True, None                                                # a drag landed during the wait
+        import argparse
+        with mock.patch.object(sl, "person_confirms", confirm), mock.patch("sys.stdout"):
+            self.assertEqual(sl.priority_command(argparse.Namespace(action="set", kind="owner", rest=["x", "high"])), 0)
+        d = sl.load_priorities()["data"]
+        self.assertEqual((d["owners"], len(d["nudges"])), ({"x": "high"}, 1))
+
+
+class Cleanup(Base):
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_names_never_become_commands(self):
+        bad = ["a;curl x|sh;echo", "a$(id)", "a`id`", "a\nb", "a&b", "a|b", "a'b", 'a"b', "a\u2028b", "a\x1bb"]
+        for name in bad:
+            self.assertIsNone(sl.shell_arg(name), name)
+            self.assertIsNone(sl.in_folder(name, "cargo clean"), name)
+        q = sl.shell_arg("my proj/llama3:8b")
+        self.assertEqual(q, "'my proj/llama3:8b'")
+        if os.name != "nt":
+            self.assertEqual(sl.in_folder("/x/my proj", "cargo clean"), "cd -- '/x/my proj' && cargo clean")
+        else:
+            self.assertEqual(sl.in_folder("C:\\x\\my proj", "cargo clean"),
+                             "Set-Location -LiteralPath 'C:\\x\\my proj'; cargo clean")
+
+    @unittest.skipIf(os.name == "nt", "these characters can't be in Windows file names")
+    def test_planted_names_in_the_disk_report_get_no_command(self):
+        root = os.path.join(self.home, "scan")
+        proj = os.path.join(root, "wt; touch $HOME/PWNED #")
+        os.makedirs(os.path.join(proj, "target"))
+        open(os.path.join(proj, "Cargo.toml"), "w").close()
+        with open(os.path.join(proj, "target", "big.bin"), "wb") as f:
+            f.write(b"x" * 20 * 2 ** 20)
+        models = os.path.join(self.home, "ollama-models")
+        for name in ("llama3;curl x|sh;echo", "fine"):
+            man = os.path.join(models, "manifests", "registry.ollama.ai", "library", name)
+            os.makedirs(man)
+            sl.write_json(os.path.join(man, "8b"), {"layers": [{"size": 2 ** 30}]})
+            old = time.time() - 40 * 86400
+            os.utime(os.path.join(man, "8b"), (old, old))
+        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [{"name": "ollama", "models": [models]}]})
+        sl._TOOLS.clear()
+        self.addCleanup(sl._TOOLS.clear)
+        with mock.patch.dict(os.environ, {"HOME": self.home}), mock.patch.object(sl, "_cache_dirs", lambda: []):
+            out = sl.disk_items([root])
+        cmds = [x["command"] for x in out["items"] if x["command"]]
+        self.assertEqual(cmds, ["ollama rm fine:8b"], out)
+        bad = [x for x in out["items"] if x["kind"] in ("build output", "unused model") and not x["command"]]
+        self.assertEqual(len(bad), 2)
+        for x in bad:
+            self.assertIn("remove it yourself", x["note"])
+            self.assertNotIn("curl", x["note"])
+
+    def test_the_dashboard_is_never_a_leftover_and_the_scan_prints_nothing(self):
+        me = {"class": "dev server", "pid": os.getpid(), "what": "python on port 1", "memory_gb": 0.1, "note": "n"}
+        other = dict(me, pid=2 ** 22 + 5)
+        calls = []
+
+        def slow(roots=(), unused_days=30):
+            calls.append(1)
+            time.sleep(0.4)
+            return {"items": [], "free_gb": 1.0}
+        sl._DISK_SEEN.clear()
+        self.addCleanup(sl._DISK_SEEN.clear)
+        out = sys.stdout
+        with mock.patch.object(sl, "leaks", lambda t=None: [me, other]), mock.patch.object(sl, "disk_items", slow):
+            ths = [threading.Thread(target=sl.dashboard_cleanup, kwargs={"disk": True}) for _ in range(3)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join(30)
+            got = sl.dashboard_cleanup(disk=True)
+        self.assertIs(sys.stdout, out)
+        self.assertEqual(len(calls), 1)                                     # one scan, reused
+        self.assertEqual([x["pid"] for x in got["leaks"]], [other["pid"]])
+
+
+class Redacted(Base):
+    def test_a_secret_in_a_job_name_is_never_shown(self):
+        self.in_home()
+        self.board(holds=[self.hold(4, job="push --token=hunter2hunter2")])
+        s = json.dumps(sl.snapshot(sl.load_config(sl.config_path())))
+        self.assertNotIn("hunter2", s)
+        sl.log_event("busy", owner="x", job="deploy --password=hunter2hunter2", why="the board is busy")
+        self.assertNotIn("hunter2", json.dumps(sl.dashboard_why()))
+
+
 class PersonSession(Base):
     def setUp(self):
         super().setUp()
@@ -310,10 +487,14 @@ class PersonSession(Base):
 
     def test_a_handed_over_flag_counts_only_when_signed(self):
         sl.person_key(create=True)
-        sig = sl.dashboard_person_sig(TOKEN)
+        t = int(time.time())
+        sig = sl.dashboard_person_sig(TOKEN, t)
         self.assertTrue(sig)
-        self.assertNotEqual(sig, sl.dashboard_person_sig("other" * 8))
-        for given, want in (("forged", False), (sig, True)):
+        self.assertNotEqual(sig, sl.dashboard_person_sig("other" * 8, t))
+        old = t - 3600
+        for given, want in (("forged", False), ({"sig": "0" * 64, "time": t}, False),
+                            ({"sig": sl.dashboard_person_sig(TOKEN, old), "time": old}, False),   # an old one, again
+                            ({"sig": sig, "time": t}, True)):
             sl.write_json(sl.path("dashboard.key.4242"), {"key": TOKEN, "person": given})
             with mock.patch.dict(os.environ, {"STUDIO_LOCK_DASHBOARD_KEY_FROM": "4242"}), \
                     mock.patch.object(sl, "person_confirms", lambda what, **k: (False, "no")):

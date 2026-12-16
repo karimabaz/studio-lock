@@ -648,7 +648,7 @@ class Disk(Base):
                 mock.patch("sys.stdout", new_callable=StringIO) as out:
             sl.disk_report([root], as_json=True)
         got = {x["kind"]: x for x in json.loads(out.getvalue())["items"]}
-        self.assertEqual(got["build output"]["command"], "cargo clean (in %s)" % root)
+        self.assertEqual(got["build output"]["command"], sl.in_folder(root, "cargo clean"))
         self.assertAlmostEqual(got["build output"]["gb"], 0.02, places=2)
         self.assertEqual(got["cache"]["command"], "pip cache purge")
         model = got["old model" if os.name == "nt" else "unused model"]   # Windows: no reliable last use (review 10)
@@ -685,7 +685,7 @@ class Disk(Base):
         cmds = {x["command"] for x in json.loads(out.getvalue())["items"]}
         self.assertIn("git worktree prune", cmds)
         norm = lambda x: os.path.normcase(os.path.realpath(x))
-        self.assertTrue(any(c and c.startswith("git worktree remove ") and norm(c[20:]) == norm(old_wt) for c in cmds),
+        self.assertTrue(any(c and c.startswith("git worktree remove ") and norm(c[20:].strip("'")) == norm(old_wt) for c in cmds),
                         cmds)
         self.assertTrue(os.path.isdir(old_wt))                        # nothing removed
 
