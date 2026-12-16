@@ -4744,6 +4744,37 @@ def needs_v4(argv):
                 "STUDIO_LOCK_OWNER")))
 
 
+LEAN_COMMANDS = {"run", "claim", "ticket", "service", "dashboard", "mcp"}    # the ones that can stay running a while
+
+
+def lean_start(argv):
+    """Mac and Linux: a command that can stay running (watching its job, waiting a turn, the service, the dashboard,
+    the MCP mode) started as a plain script starts again at once from Python's compiled copy of this file, in the
+    same process (same pid, terminal, input and output). Compiling this file from its text leaves about 30 MB behind
+    that Python never gives back; started from the compiled copy, a process needs about 18 MB. Returns if not."""
+    again = os.environ.pop("STUDIO_LOCK_LEAN", None)    # never passed on to a job or another Studio Lock
+    if IS_WIN or again or globals().get("__spec__") is not None or subcommand(argv)[0] not in LEAN_COMMANDS:
+        return
+    name = os.path.basename(SCRIPT_FILE)
+    if not (name.endswith(".py") and name[:-3].isidentifier()):
+        return
+    try:
+        import importlib.util
+        cache = importlib.util.cache_from_source(SCRIPT_FILE)
+        if not os.path.exists(cache) and (sys.dont_write_bytecode or not os.access(
+                os.path.dirname(cache) if os.path.isdir(os.path.dirname(cache)) else os.path.dirname(SCRIPT_FILE),
+                os.W_OK)):
+            return                                      # no compiled copy can be kept here: nothing to gain
+        o = list(getattr(sys, "orig_argv", None) or [])
+        flags = o[1:len(o) - len(sys.argv)] if o else []
+        os.environ["STUDIO_LOCK_LEAN"] = "1"
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, self_command(argv, [sys.executable] + [f for f in flags if f != "-c"]))
+    except (OSError, ValueError, ImportError, NotImplementedError):
+        os.environ.pop("STUDIO_LOCK_LEAN", None)        # carry on as is
+
+
 def restartable(argv):
     """Called when this file runs as a program: remember how to start it again."""
     _restart.update(argv=list(argv), stamp=_file_stamp(), seen=None, bad=None)
@@ -10138,5 +10169,6 @@ setInterval(tick, 4000);
 """
 
 if __name__ == "__main__":
+    lean_start(sys.argv[1:])
     restartable(sys.argv[1:])
     sys.exit(main())

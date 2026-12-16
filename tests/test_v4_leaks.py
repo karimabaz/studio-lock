@@ -1,8 +1,11 @@
 """Studio Lock 4, efficiency and leak review: long-lived processes stay flat. Run: python -m unittest discover tests.
 Each test uses a throwaway folder; no test signals a process it didn't start or installs a service."""
 import os
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -134,6 +137,46 @@ class HandBack(Base):
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_RESTARTED_BY": "1:2:zz"}):
             self.assertIsNone(sl._handback())          # returns: not started by a restart
             self.assertNotIn("STUDIO_LOCK_RESTARTED_BY", os.environ)
+
+
+PARENT_OF = ("import os, subprocess, sys; pp = os.getppid(); print(pp); "
+             "print(subprocess.run(['ps', '-o', 'args=', '-p', str(pp)], capture_output=True, text=True).stdout.strip()); "
+             "print(subprocess.run(['ps', '-o', 'rss=', '-p', str(pp)], capture_output=True, text=True).stdout.strip()); "
+             "print(os.environ.get('STUDIO_LOCK_LEAN'))")
+
+
+@unittest.skipIf(os.name == "nt", "Windows can't start a process again in place")
+class LeanStart(Base):
+    """A long-lived command started as a script starts again from the compiled copy, in the same process."""
+    def job(self, script):
+        p = subprocess.Popen([sys.executable, script, "run", "--owner", "a", "--job", "j", "--minutes", "1",
+                              "--type", "install", "--", sys.executable, "-c", PARENT_OF], env=self.env,
+                             cwd=self.cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             stdin=subprocess.DEVNULL)
+        out = p.communicate(timeout=120)[0]
+        lines = [x for x in out.splitlines() if not x.startswith("studio_lock:")]
+        return p, lines
+
+    def test_same_process_compiled_copy(self):
+        p, (pp, args, rss, lean) = self.job(SCRIPT)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(int(pp), p.pid)                # the same process the agent started
+        self.assertIn(" -c ", " %s " % args)          # now running from the compiled copy
+        self.assertEqual(lean, "None")                  # the job never sees Studio Lock's own hand-off
+        print("\nlean run: %s KB resident while its job ran" % rss)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write anywhere")
+    def test_a_folder_it_cant_write_runs_as_before(self):
+        d = tempfile.mkdtemp(prefix="studio-lock-ro-")
+        self.addCleanup(shutil.rmtree, d, True)
+        script = os.path.join(d, "studio_lock.py")
+        shutil.copy(SCRIPT, script)
+        os.chmod(d, stat.S_IRUSR | stat.S_IXUSR)
+        self.addCleanup(os.chmod, d, stat.S_IRWXU)
+        p, (pp, args, rss, lean) = self.job(script)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(int(pp), p.pid)
+        self.assertNotIn(" -c ", " %s " % args)
 
 
 if __name__ == "__main__":
