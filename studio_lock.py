@@ -10064,8 +10064,8 @@ SETUP_RULE_FILE = """<!-- {mark}: added by `studio_lock setup`; `studio_lock set
 def setup_how():
     """How an agent starts this Studio Lock: this Python and this file, with forward slashes (Python takes them on
     Windows too)."""
-    exe, script = sys.executable.replace("\\", "/"), SCRIPT_FILE.replace("\\", "/")
-    return '"%s" "%s"' % (exe, script) if " " in exe + script else "%s %s" % (exe, script)
+    exe, script = _slashes(sys.executable), _slashes(SCRIPT_FILE)
+    return " ".join(x if _shell_safe(x) else _dq(x) for x in (exe, script))
 
 
 def setup_guide(how=None):
@@ -10089,9 +10089,31 @@ def setup_skill_text(how=None):
 # nothing on standard output; the only other exit is 1, which hook_main asks for where Cursor runs Claude Code's
 # hooks. Never 2 (read as "block" by Claude Code, Codex and Cursor) and never a traceback. `-I` keeps the project
 # folder the agent works in from planting a module.
-SETUP_HOOK_CODE = ("exec('import sys\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
+SETUP_HOOK_CODE = ("exec('import sys,os\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
                    " s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n s.loader.exec_module(m)\\n"
-                   " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n c=0\\nsys.exit(1 if c==1 else 0)')")
+                   " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n"
+                   " c=1 if sys.argv[2:3]==[\\'claude-pre-tool-use\\'] and os.environ.get(\\'CURSOR_VERSION\\')"
+                   " and not os.environ.get(\\'CLAUDECODE\\') else 0\\nsys.exit(1 if c==1 else 0)')")
+
+
+SETUP_SHELL_SAFE = re.compile(r"^[A-Za-z0-9_./:~+-]+$")
+
+
+def _shell_safe(p):
+    """True if p needs no quotes in sh, bash, dash, cmd or PowerShell: plain letters, digits and _ . / : ~ + -, and
+    letters beyond ASCII."""
+    return bool(p) and all(SETUP_SHELL_SAFE.match(c) or (ord(c) > 127 and c.isalpha()) for c in p)
+
+
+def _slashes(p):
+    """Windows paths with forward slashes (Python takes them, and no shell reads them as escapes); others as they
+    are."""
+    return p.replace("\\", "/") if IS_WIN else p
+
+
+def _dq(p):
+    """p in double quotes. Off Windows a backslash is doubled, which sh, bash and dash read back as one."""
+    return '"%s"' % (p if IS_WIN else p.replace("\\", "\\\\"))
 
 
 def _short_path(p):
@@ -10109,16 +10131,17 @@ def _short_path(p):
 
 def setup_hook_command(event):
     """The command a hook runs: PYTHON -I -c CODE "STUDIO_LOCK_PY" EVENT studio-lock:setup. Python goes unquoted when
-    its path has no spaces (after the Windows short form), so the same line runs in sh, bash, cmd and PowerShell; a
-    path with spaces is quoted, which sh, bash and cmd read and PowerShell refuses (then the hook fails, and fails
-    open). Paths holding a double quote, $, `, %, ! or a line break are refused."""
-    exe, script = _short_path(sys.executable).replace("\\", "/"), SCRIPT_FILE.replace("\\", "/")
+    its path holds only letters, digits and _ . / : ~ + - (after the Windows short form), so the same line runs in sh,
+    bash, cmd and PowerShell. Any other path (a space, an apostrophe, a parenthesis, &, ;, |, <, *, a backslash) is
+    quoted, which sh, bash, dash and cmd read and PowerShell refuses (a non-blocking failure). Paths holding a double
+    quote, $, `, %, ! or a line break are refused."""
+    exe, script = _slashes(_short_path(sys.executable)), _slashes(SCRIPT_FILE)
     for p in (exe, script):
         if any(c in p for c in "\"$`!%\n\r"):
             raise ValueError("the path %r has a character a hook command can't hold safely (a double quote, $, `, ! or "
                              "%%); move Python or studio_lock.py to a plain folder and run setup again" % p)
-    return '%s -I -c "%s" "%s" %s %s' % ('"%s"' % exe if " " in exe else exe, SETUP_HOOK_CODE, script, event,
-                                         SETUP_MARK)
+    return '%s -I -c "%s" %s %s %s' % (exe if _shell_safe(exe) else _dq(exe), SETUP_HOOK_CODE, _dq(script), event,
+                                       SETUP_MARK)
 
 
 # ---- where each tool reads things (docs/SETUP.md has the source of each path)
@@ -10257,10 +10280,10 @@ def _codex_toml_has_hooks(p):
 # ---- JSON as text: a small parser that keeps where everything is, so an edit is an insertion and an undo a cut
 
 class _JNode:
-    __slots__ = ("kind", "start", "end", "items", "keys")
+    __slots__ = ("kind", "start", "end", "items", "keys", "index")
 
     def __init__(self, kind, start):
-        self.kind, self.start, self.end, self.items, self.keys = kind, start, start, [], []
+        self.kind, self.start, self.end, self.items, self.keys, self.index = kind, start, start, [], [], {}
 
 
 _JNUM = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
@@ -10292,13 +10315,14 @@ def _jvalue(text, i, depth):
                 if not m:
                     raise ValueError("a key isn't a string at character %d" % i)
                 key = json.loads(m.group(0))
-                if key in n.keys:
+                if key in n.index:
                     raise ValueError("the key %r appears twice" % key)
                 ks = i
                 i = _jws(text, m.end())
                 if i >= len(text) or text[i] != ":":
                     raise ValueError("a colon is missing at character %d" % i)
                 v, i = _jvalue(text, _jws(text, i + 1), depth + 1)
+                n.index[key] = len(n.keys)
                 n.keys.append(key)
                 n.items.append((ks, v))
             else:
@@ -10339,7 +10363,7 @@ def setup_jparse(text):
 
 
 def _jget(node, key):
-    return node.items[node.keys.index(key)][1] if node.kind == "obj" and key in node.keys else None
+    return node.items[node.index[key]][1] if node.kind == "obj" and key in node.index else None
 
 
 def _jtext_value(text, node):
@@ -10476,6 +10500,7 @@ def setup_json_add(text, fmt):
 def setup_json_remove(text, created=()):
     """The text without Studio Lock's own hook entries (a group left empty by that goes too), cut out as text, so
     everyone else's entries keep their order and their formatting; a key Studio Lock created goes once it is empty."""
+    emptied = set()
     while True:
         root = setup_jparse(text)
         hooks = _jget(root, "hooks")
@@ -10486,23 +10511,23 @@ def setup_json_remove(text, created=()):
                     continue
                 for i, (_, item) in enumerate(lst.items):
                     v = _jtext_value(text, item)
-                    if _ours(v):
+                    if _ours(v) or (_has_ours(v) and all(_ours(h) for h in v["hooks"])):
                         cut = _jcut_item(text, lst, i)
+                        if len(lst.items) == 1:
+                            emptied.add(event)          # emptied by taking Studio Lock's own out: the key goes too
                     elif _has_ours(v):
-                        inner = _jget(item, "hooks")
-                        if all(_ours(h) for h in v["hooks"]):
-                            cut = _jcut_item(text, lst, i)
-                        else:
-                            j = next(k for k, h in enumerate(v["hooks"]) if _ours(h))
-                            cut = _jcut_item(text, inner, j)
+                        j = next(k for k, h in enumerate(v["hooks"]) if _ours(h))
+                        cut = _jcut_item(text, _jget(item, "hooks"), j)
                     if cut is not None:
                         break
-                if cut is None and not lst.items and "hooks." + event in created:
-                    cut = _jcut_item(text, hooks, hooks.keys.index(event))
+                if cut is None and not lst.items and ("hooks." + event in created or event in emptied):
+                    cut = _jcut_item(text, hooks, hooks.index[event])
+                    if not [k for k in hooks.keys if k != event]:
+                        emptied.add("hooks")
                 if cut is not None:
                     break
-            if cut is None and not hooks.items and "hooks" in created:
-                cut = _jcut_item(text, root, root.keys.index("hooks"))
+            if cut is None and not hooks.items and ("hooks" in created or "hooks" in emptied):
+                cut = _jcut_item(text, root, root.index["hooks"])
         if cut is None and "version" in created and root.keys == ["version"]:
             cut = _jcut_item(text, root, 0)
         if cut is None:
@@ -10561,8 +10586,11 @@ def _read_bytes(p):
 SETUP_SECRET_RES = [re.compile(x, re.I) for x in (
     r"(\"[^\"\n]{0,80}(?:token|secret|passw|api[_-]?key|apikey|credential|authori[sz]ation|bearer|cookie|session|"
     r"private[_-]?key|access[_-]?key)[^\"\n]{0,80}\"\s*:\s*)\"(?:[^\"\\\n]|\\.){1,4000}\"",
-    r"((?:^|[\s,;{])(?:[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey)[\w.-]*|x-api-key|authorization)"
-    r"\s*[:=]\s*)[^\s\"',;]{2,}",
+    r"((?:^|[\s,;{?&])(?:[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey)[\w.-]*|x-[\w-]*(?:auth|key|token)"
+    r"[\w-]*|authorization)\s*[:=]\s*)[^\s\"',;&]{2,}",
+    r"((?:^|[\s\"'])--?(?:token|api[_-]?key|apikey|secret|password|passwd|pass|auth)[\w-]*(?:\s+|=))"
+    r"[^\s\"',]{2,}",
+    r"(\"--?(?:token|api[_-]?key|apikey|secret|password|passwd|pass|auth)[\w-]*\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
     r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|hf|npm)[-_][\w-]{8,}",
     r"()\bAIza[0-9A-Za-z_-]{30,}", r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
     r"()\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}", r"()https://hooks\.slack\.com/services/[\w/]+",
@@ -10641,7 +10669,7 @@ def setup_new_text(p, fmt, old):
             r["note"] = "it holds only blank space; delete it to let setup make it"
             return r
         new, spans, created = setup_json_add("{}\n", fmt)
-        r.update(new=new, created=created)
+        r.update(new=new, created=created, spans=[[0, new]] if old == "" else [])   # an empty file comes back empty
         return r
     try:
         new, spans, created = setup_json_add(old, fmt)
@@ -10786,6 +10814,10 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         changes.append((p, fmt, who, old_b, old, r))
     for p, fmt, who, old_b, old, r in changes:
         print("\n%s (for %s)\n%s" % (_shown(p), ", ".join(who), _diff(p, old, r["new"])), end="", file=out)
+    if IS_WIN and any(fmt.endswith("hooks") for _, fmt, _, _, _, _ in changes) and \
+            not _shell_safe(_slashes(_short_path(sys.executable))):
+        notes.append("Python's path (%s) still needs quotes in a command, so a hook started through PowerShell "
+                     "fails (without blocking anything); cmd and Git Bash run it" % sys.executable)
     for n in notes:
         print("Note: %s." % n, file=out)
     if not changes and not any(_setup_key(p) not in m["files"] or set(who) - set(m["files"][_setup_key(p)].get(
@@ -10852,6 +10884,8 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
             done.append(p)
     finally:
         lock.__exit__(None, None, None)
+    if any(m_fmt.endswith("hooks") for _, m_fmt, _, _, _, _ in changes):
+        setup_compile()
     audit("setup", "set up Studio Lock for %s: %d file%s changed" % (", ".join(chosen), len(done),
                                                                       "" if len(done) == 1 else "s"), files=done)
     print("\nDone: %d file%s changed. `studio_lock setup --undo` takes it back. The record is in %s." % (
@@ -10862,6 +10896,18 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
           "stdio server named studio-lock in its own MCP settings: command %s, arguments %s mcp." % (
               sys.executable, SCRIPT_FILE), file=out)
     return 0
+
+
+def setup_compile():
+    """Compiles studio_lock.py for the hooks, with a copy that Python checks against the file's own hash (not its
+    time) each time a hook loads it, so an edited file is never run stale. A failure here only makes hooks slower."""
+    try:
+        import importlib.util
+        import py_compile
+        py_compile.compile(SCRIPT_FILE, cfile=importlib.util.cache_from_source(SCRIPT_FILE), doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    except Exception:
+        pass
 
 
 def _unsplice(text, spans):
@@ -10891,7 +10937,12 @@ def setup_undo_plan(rec):
         if back is not None and _sha(back.encode("utf-8")) == rec.get("before_sha256"):
             return "restore", back.encode("utf-8"), None
     if fmt in SETUP_WHOLE:
+        if cur == setup_new_text(p, fmt, None)["new"]:
+            return "remove", None, None                 # exactly Studio Lock's own text (a record made again)
         return "gone", None, "it changed since setup, so it was left in place (delete it yourself if you like)"
+    if fmt == "block" and SETUP_BLOCK_BEGIN in cur and SETUP_BLOCK_END not in cur[cur.find(SETUP_BLOCK_BEGIN):]:
+        return "keep", None, ("its Studio Lock block has lost its end marker, so Studio Lock won't guess where the "
+                              "block ends; take it out yourself (from the line with %s begin)" % SETUP_MARK)
     try:
         if fmt == "block":
             new = setup_block_remove(cur, rec.get("eol", ""), rec.get("lead", ""))

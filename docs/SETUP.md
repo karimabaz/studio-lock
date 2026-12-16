@@ -26,8 +26,9 @@ a program running as the same user that starts its own terminal (a pty) could ty
 
 **What is shown.** Every change is shown as a diff first. Anything that looks like a key is hidden as `***` in what
 is shown (a dry run is open to agents): every string under `env`, `headers` or `apiKeyHelper` in a JSON file, and
-named keys and tokens, `sk-`, `ghp_`, `hf_`, `npm_` and similar prefixes, Google `AIza` keys, JWTs, Slack webhooks and
-passwords in URLs anywhere. A file reached through a link is shown as `PATH (link to REAL PATH)`. Before each write,
+anywhere: named keys and tokens (also `?api_key=` and `&token=` in URLs, `X-Auth:`-style headers, and the value after
+`--token`, `--api-key`, `--secret` or `--password`), `sk-`, `ghp_`, `hf_`, `npm_` and similar prefixes, Google `AIza`
+keys, JWTs, Slack webhooks and passwords in URLs. A file reached through a link is shown as `PATH (link to REAL PATH)`. Before each write,
 the file is read again; if it changed after its diff was shown, it is skipped with a note, never overwritten.
 
 **What it keeps.** Every edit is an insertion of text: nothing already in a file is rewritten, re-spaced or
@@ -63,19 +64,24 @@ Hooks are added only where a tool documents a hook that can add a note for the a
 
 Every hook is fail-open:
 - The hook command is `PYTHON -I -c "CODE" "STUDIO_LOCK_PY" EVENT studio-lock:setup`. CODE is a short loader with
-  no quotes or line breaks of its own. It loads studio_lock.py through Python's import system and calls its
+  no double quotes or line breaks of its own. It loads studio_lock.py through Python's import system and calls its
   `hook_main`. If studio_lock.py is missing, older (no `hook_main`; Studio Lock 3 and earlier v4 builds exit 2 on an
-  unknown command), half-written or broken, or anything at all goes wrong, the loader exits 0 and prints nothing:
-  no traceback, never exit 2, which Claude Code, Codex and Cursor read as "block". The only other exit is 1, in the
-  Cursor case below. `-I` keeps the project folder the agent works in from planting a Python module.
-- Python keeps a compiled copy beside studio_lock.py (`__pycache__`) and recompiles it whenever the file changes,
-  so a hook takes about 50 milliseconds. If that folder can't be written, each run compiles the file again (slower,
-  still within the timeouts).
+  unknown command), half-written or broken, or anything else goes wrong inside Python, the loader exits 0 and prints
+  nothing, with no traceback. The one exception is the Cursor case below, which exits 1. Exit 2, which Claude Code,
+  Codex and Cursor read as "block", never comes from Studio Lock. `-I` keeps the project folder the agent works in from
+  planting a Python module.
+- If Python itself is gone, the shell answers 127 (sh, bash) or 9009 (cmd), which these tools treat as a failed hook
+  that doesn't block.
+- At setup, studio_lock.py is compiled into a copy that Python checks against the file's hash each time a hook loads
+  it, so an edited file never runs stale, and a hook takes about 50 milliseconds. If that copy can't be written,
+  each run compiles the file again (slower, still within the timeouts).
 - `hook_main` waits at most 2 seconds for its input and catches every error.
-- The same command line runs in sh, bash, Git Bash, cmd and PowerShell: Python's path goes without quotes when it has
-  no spaces (on Windows, its short 8.3 form is used when the full path has spaces). If a path with spaces is left
-  anyway, it is quoted, which sh, bash and cmd accept; PowerShell then fails to start the hook, and that failure is
-  non-blocking in every tool listed here, so the agent goes on without the note.
+- Python's path goes without quotes only when it holds just letters, digits and `_ . / : ~ + -` (on Windows, its short
+  8.3 form is tried first), and then the same line runs in sh, bash, dash, Git Bash, cmd and PowerShell. Any other path
+  (a space, an apostrophe, a parenthesis, `&`, `;`, `|`, `<`, `*`, a backslash) is put in double quotes, which sh, bash,
+  dash, Git Bash and cmd read correctly. PowerShell can't start a quoted program name, so there the hook fails without
+  blocking, and on Windows setup prints a note when that applies. Paths holding a double quote, `$`, a backtick, `%`,
+  `!` or a line break are refused at setup.
 - Cursor also runs the hooks in `~/.claude/settings.json` (its "third-party hooks", on by default). There, Studio
   Lock's Claude Code `PreToolUse` hook exits 1. Cursor documents that as "logged, and the action proceeds"; Cursor
   doesn't document what an empty or Claude-shaped answer does, and an unexpected answer can block.
