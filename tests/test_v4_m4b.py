@@ -400,8 +400,10 @@ class KitAndWslInBreakGlass(Base):
     def test_the_kits_owner_file_is_remembered_beside_the_board(self):
         self.in_home()
         kit = os.path.join(self.home, "kit", "studio_owner.json")
+        os.makedirs(os.path.dirname(kit))
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_OWNER_FILE": kit}):
             self.assertIn(kit, sl.mode_files())
+            sl.remember_owner_file()                                  # after the person confirmed a command
         os.environ.pop("STUDIO_LOCK_OWNER_FILE", None)
         self.assertIn(kit, sl.mode_files())                           # a shell without the variable still reaches it
         sl.set_mode("paused", by="test")

@@ -162,5 +162,116 @@ class RecordFirst(Jobs):
         self.assertIsNone(sl.paused_item(h["id"]))
 
 
+class OwnerFile(Base):
+    """Review 2 and security 13: the kit's owner file never breaks break-the-glass or restore, and only the
+    person's confirmed commands remember where it is."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_running_a_command_with_the_variable_remembers_nothing(self):
+        decoy = os.path.join(self.home, "decoy", "studio_owner.json")
+        os.makedirs(os.path.dirname(decoy))
+        code, out = self.cli("status", env={"STUDIO_LOCK_OWNER_FILE": decoy})
+        self.assertFalse(os.path.exists(sl.person_path("owner-file.json")), out)
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_OWNER_FILE": decoy}):
+            with mock.patch.object(sl, "agent_here", lambda: None), mock.patch.object(sl, "_tty", lambda s: True), \
+                    mock.patch.object(sl, "_ask_tty", lambda *a: "x"), mock.patch.object(sl, "_ask_console",
+                                                                                      lambda *a: "x"):
+                self.assertFalse(sl.person_confirms("test")[0])           # a wrong word remembers nothing
+            self.assertFalse(os.path.exists(sl.person_path("owner-file.json")))
+
+    def test_only_a_folder_that_exists(self):
+        gone = os.path.join(self.home, "no-such-drive", "studio_owner.json")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_OWNER_FILE": gone}):
+            sl.remember_owner_file()
+            self.assertEqual(sl.mode_files(), [os.path.join(self.home, "mode.json")])
+        self.assertFalse(os.path.exists(sl.person_path("owner-file.json")))
+        self.assertFalse(os.path.exists(os.path.dirname(gone)))       # never made
+
+    def test_an_unwritable_kit_file_never_stops_break_glass_or_restore(self):
+        kit = os.path.join(self.home, "kit", "studio_owner.json")
+        os.makedirs(kit)                                               # a folder where the file should be: unwritable
+        os.environ["STUDIO_LOCK_OWNER_FILE"] = kit
+        self.addCleanup(os.environ.pop, "STUDIO_LOCK_OWNER_FILE", None)
+        with mock.patch.object(sl, "owner_file", lambda: kit):
+            self.board()
+            from io import StringIO
+            with mock.patch.object(sl, "person_confirms", lambda what: (True, None)), \
+                    mock.patch("sys.stdout", new_callable=StringIO) as out:
+                self.assertEqual(sl.break_glass(), 0)
+                self.assertIn("couldn't be written", out.getvalue())
+                self.assertEqual(sl._read_mode(os.path.join(self.home, "mode.json"))["mode"], "paused")
+                self.assertEqual(sl.restore(), 0)
+            self.assertEqual(sl._read_mode(os.path.join(self.home, "mode.json"))["mode"], "normal")
+
+    def test_wsl_converts_the_kits_path(self):
+        self.assertIn("STUDIO_LOCK_OWNER_FILE", sl.WSL_PATH_VARS)
+
+
+class GlassAgain(Jobs):
+    """Review 1 and 3, chaos F2: break the glass is complete, repeatable and never leaves agents paused."""
+    def quiet(self, fn):
+        from io import StringIO
+        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)), \
+                mock.patch("sys.stdout", new_callable=StringIO) as out:
+            code = fn()
+        return code, out.getvalue()
+
+    def test_twice_then_restore_leaves_nobody_paused(self):
+        self.board()
+        self.quiet(sl.break_glass)
+        self.quiet(sl.break_glass)
+        self.quiet(sl.restore)
+        self.assertEqual(sl.mode_now()["mode"], "normal")
+
+    def test_a_mode_written_by_the_glass_itself_is_never_brought_back(self):
+        self.board()
+        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso(), "mode_before": {
+            "mode": "paused", "by": "break the glass", "until": None}})
+        self.quiet(sl.restore)
+        self.assertEqual(sl.mode_now()["mode"], "normal")
+
+    def test_an_unreadable_process_list_keeps_the_bookings_to_redo_it(self):
+        p, f, h = self.job()
+        q = {"owner": "c", "job": "waiting", "since": sl.iso(), "seen": sl.iso(), "mem_gb": 1, "resources": []}
+        self.board(holds=[h], queue=[q])
+        with mock.patch.object(sl, "proc_table", lambda: {}), mock.patch.object(sl.time, "sleep", lambda s: None):
+            code, out = self.quiet(sl.break_glass)
+        self.assertIn("Stopped 0 jobs", out)
+        self.assertIn("couldn't be read", out)
+        b = self.read_board()
+        self.assertEqual([x["id"] for x in b["holds"]], [h["id"]])   # kept, so a second run can stop it
+        self.assertEqual(b["queue"], [])
+        self.assertTrue(self.moving(f))
+        code, out = self.quiet(sl.break_glass)
+        self.assertIn("Stopped 1 job", out)
+        p.wait(10)
+        self.assertEqual(self.read_board()["holds"], [])
+
+    def test_a_ticket_job_its_booking_doesnt_know_yet_is_stopped(self):
+        p, f, h = self.job()
+        hold = dict(h, via="ticket", ticket="t0000abc1")
+        for k in ("job_pid", "job_pid_start", "job_token"):
+            hold.pop(k)
+        self.board(holds=[hold])
+        sl.save_ticket({"id": "t0000abc1", "state": "running", "owner": "a", "job": "tests", "hold": h["id"],
+                        "job_pid": p.pid, "job_pid_start": h["job_pid_start"], "job_token": h["job_token"],
+                        "host": socket.gethostname(), "created": sl.iso()})
+        code, out = self.quiet(sl.break_glass)
+        p.wait(10)
+        self.assertIn("Stopped 1 job", out)
+
+    def test_a_job_starting_as_the_glass_breaks_is_stopped(self):
+        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso(), "by": "the person"})
+        t0 = time.time()
+        from io import StringIO
+        with mock.patch("sys.stdout", new_callable=StringIO) as out:
+            code, m = sl.run_watched([sys.executable, "-c", "import time; time.sleep(30)"], v4=True)
+        self.assertLess(time.time() - t0, 20)
+        self.assertNotEqual(code, 0)
+        self.assertIn("broke the glass", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

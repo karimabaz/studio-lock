@@ -285,6 +285,7 @@ class FairTurns(Base):
 class OwnerSwitch(Base):
     def test_one_switch_with_the_kit(self):
         kit = os.path.join(self.home, "B7Dev", "studio_owner.json")
+        os.makedirs(os.path.dirname(kit))                               # the kit's folder (never made by Studio Lock)
         env = {"STUDIO_LOCK_OWNER_FILE": kit}
         self.assertEqual(self.cli("mode", "using", "--hours", "2", env=env)[0], 0)
         with open(kit, encoding="utf-8") as f:

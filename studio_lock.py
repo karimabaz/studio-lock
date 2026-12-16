@@ -1109,28 +1109,34 @@ MODE_RANK = {"normal": 0, "using": 1, "paused": 2}
 def mode_files():
     """Where the person's switch lives: mode.json, plus the internal kit's studio_owner.json (the file
     STUDIO_LOCK_OWNER_FILE names), so the kit, its admin board and Studio Lock 4 share one switch. The kit's file is
-    remembered beside the board the first time any process sees it, so a command from a shell without that variable
-    (break the glass, restore) still reaches the kit."""
+    remembered beside the board when the person runs one of their own confirmed commands from a shell that has the
+    variable, so a later command from a shell without it (break the glass, restore) still reaches the kit."""
     return [path("mode.json")] + [p for p in [owner_file()] if p]
+
+
+def _owner_file_ok(p):
+    """Only ever a mode file, in a folder that exists: never another file of the person's."""
+    return isinstance(p, str) and p.endswith(".json") and os.path.isdir(os.path.dirname(os.path.abspath(p))) and \
+        not (os.path.exists(p) and "mode" not in (_read_json(p, {}) or {}))
 
 
 def owner_file():
     """The kit's owner file: STUDIO_LOCK_OWNER_FILE, else the one remembered beside the board, else the service's."""
+    env = os.environ.get("STUDIO_LOCK_OWNER_FILE")
+    got = env or (_read_json(person_path("owner-file.json"), {}) or {}).get("path") or (
+        (_read_json(path("service-env.json"), {}) or {}).get("env") or {}).get("STUDIO_LOCK_OWNER_FILE")
+    return got if _owner_file_ok(got) else None
+
+
+def remember_owner_file():
+    """Called only after the person confirmed a command at their own terminal: an agent can't point the remembered
+    path somewhere else just by running a command with the variable set."""
     env, kept = os.environ.get("STUDIO_LOCK_OWNER_FILE"), person_path("owner-file.json")
-    d = _read_json(kept, {}) or {}
-    if env:
-        if d.get("path") != env:
-            try:
-                write_json(kept, {"path": env})
-            except OSError:
-                pass
-        return env
-    got = d.get("path") or ((_read_json(path("service-env.json"), {}) or {}).get("env") or {}).get(
-        "STUDIO_LOCK_OWNER_FILE")
-    if not isinstance(got, str) or not got.endswith(".json") or (os.path.exists(got) and "mode" not in (
-            _read_json(got, {}) or {})):
-        return None                                     # only ever a mode file: never another file of the person's
-    return got
+    if env and _owner_file_ok(env) and (_read_json(kept, {}) or {}).get("path") != env:
+        try:
+            write_json(kept, {"path": env})
+        except OSError:
+            pass
 
 
 def _read_mode(p):
@@ -1155,15 +1161,27 @@ def mode_now():
     return max((_read_mode(p) for p in mode_files()), key=lambda o: MODE_RANK.get(o.get("mode"), 0))
 
 
-def set_mode(mode, hours=None, by="command line"):
+def set_mode(mode, hours=None, by="command line", failed=None):
+    """Write the switch to every mode file. A file that can't be written (the kit's, on a drive that's gone) never
+    stops the others: it is added to `failed` (path, why) and the history, and the caller says so."""
     o = {"mode": mode, "set": iso(), "by": by,
          "until": iso(now() + datetime.timedelta(hours=hours)) if hours and mode != "normal" else None}
-    for p in mode_files():                              # the kit's format: these four keys, compact JSON
-        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    for i, p in enumerate(mode_files()):                # the kit's format: these four keys, compact JSON
         tmp = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(o, f)
-        replace_retry(tmp, p)
+        try:
+            if i == 0:
+                os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(o, f)
+            replace_retry(tmp, p)
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            if failed is not None:
+                failed.append((p, "%s: %s" % (type(e).__name__, e.strerror or e)))
+            log_event("mode_file_failed", file=os.path.basename(p), why=type(e).__name__)
     log_event("mode", mode=mode, until=o["until"], by=by)
     audit("setting", "mode becomes %s%s" % (mode, " until %s" % o["until"] if o["until"] else ""), by=by)
     return o
@@ -2904,8 +2922,9 @@ def marked(pids, token):
 def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=(), token=None):
     """What a finished job left running: [(pid, program, "waiting" or "kept: why")]. Nothing is stopped here: the
     ones not kept are noted and stopped later only once idle (check_leftovers). Candidates: on POSIX the processes
-    the job started (sampled, with start times), plus on Linux orphans that came back to Studio Lock; on Windows
-    what is still in the job's job object. Never acts when the board can't be read."""
+    the job started (sampled, with start times), plus on Linux orphans that came back to Studio Lock and on macOS
+    orphans left in its process group; on Windows what is still in the job's job object. Each must carry the job's
+    marker. Never acts when the board can't be read."""
     try:
         holds = load_board()["holds"]
     except BoardError:
@@ -2915,8 +2934,10 @@ def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=()
         cand = {p: (pid_start(p), None) for p in (_win_job_pids(job) if job else []) if p != root and p in t}
     else:
         cand = {p: v for p, v in (seen or {}).items() if p in t and p != root and _same_process(p, v[0], v[1], t)}
-        cand.update({p: (pid_start(p), _sig(r[3])) for p, r in t.items() if p != root and (
-            sys.platform.startswith("linux") and r[0] == os.getpid() and p not in before)})
+        group = os.getpgrp() if sys.platform == "darwin" else None   # macOS has no subreaper: orphans of this
+        cand.update({p: (pid_start(p), _sig(r[3])) for p, r in t.items() if p != root and p not in before and (
+            sys.platform.startswith("linux") and r[0] == os.getpid()
+            or group is not None and r[0] == 1 and r[1] == group)})   # process group (the job stays in it)
     ok = marked(cand, token)                            # only what carries this job's marker
     cand = {p: v for p, v in cand.items() if p in ok}
     keep = kept_pids(t, [h for h in holds if str(h.get("pid")) != str(os.getpid())])   # not this job's own
@@ -3026,8 +3047,9 @@ def check_leftovers(cfg=None, force=False):
 def _stop_tree(tree):
     """Stop these processes (each checked against its noted start time and command first): politely, then, after a
     few seconds, for good."""
-    t = proc_table()
+    t = proc_table() if tree else {}
     alive = [p for p, (start, sig) in tree.items() if p in t and _same_process(p, start, sig, t)]
+    signaled = list(alive)
     if IS_WIN and alive:                                # politely: taskkill without /F asks each to close
         try:
             subprocess.run(["taskkill"] + [x for p in alive for x in ("/PID", str(p))], capture_output=True,
@@ -3040,19 +3062,20 @@ def _stop_tree(tree):
         except OSError:
             pass
     if not alive:
-        return
+        return signaled
     end = time.time() + 3
     while time.time() < end:
         t = proc_table()
         alive = [p for p in alive if p in t and _same_process(p, tree[p][0], tree[p][1], t)]
         if not alive:
-            return
+            return signaled
         time.sleep(0.2)
     for p in alive:
         try:
             _win_stop(p) if IS_WIN else os.kill(p, 9)
         except OSError:
             pass
+    return signaled
 
 
 # ---------------------------------------------------------------- running a job and measuring it
@@ -3296,6 +3319,16 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         try:
             on_start(p.pid)
         except Exception:
+            pass
+    if lockdown():                                      # the glass broke while it was starting: it ends now
+        say("the person broke the glass just as this job started, so it was stopped. Don't run it again until they "
+            "run `studio_lock restore`.", state="stopped")
+        try:
+            p.terminate()
+            p.wait(3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        except OSError:
             pass
     cfg_now = load_config(config_path()) if v4 else {}
     awake = keep_awake(p.pid) if v4 and not in_wsl() and cfg_now.get("keep_awake", True) and not observing(cfg_now) \
@@ -3863,7 +3896,8 @@ def safe_output():
 # If the Windows side can't be started, Studio Lock works here on its own as before (the job always runs).
 
 SCRIPT_FILE = os.path.abspath(__file__)
-WSL_PATH_VARS = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY")
+WSL_PATH_VARS = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY",
+                 "STUDIO_LOCK_OWNER_FILE")
 WSL_STAND_IN = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read()"
 WSL_STAND_IN_AWAKE = ("import os, sys\ntry:\n    import ctypes\n    ctypes.windll.kernel32.SetThreadExecutionState("
                       "0x80000001)\nexcept Exception:\n    pass\nprint(os.getpid(), flush=True)\nsys.stdin.read()")
@@ -5105,6 +5139,7 @@ def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True):
         return False, "no answer from this computer's own terminal (in the foreground, within %d seconds)" % seconds
     if got.strip().lower() != word:
         return False, "the word didn't match"
+    remember_owner_file()                               # only the person's own confirmed commands set it
     return True, None
 
 
@@ -8338,6 +8373,26 @@ def _ancestors(t, p, stop):
     return out
 
 
+def _glass_ours(h, host):
+    return h.get("host") in (None, host) and h.get("via") in ("run", "ticket") and not h.get("stand_in")
+
+
+def _glass_targets(holds, tickets, t):
+    """{pid: (start, command fingerprint)} of the jobs Studio Lock started for these bookings and tickets (a ticket's
+    job can be running before its booking knows it), each process proven by its job's marker. Also
+    {pid: (booking or ticket id, owner, job)} for the count."""
+    tree, whose = {}, {}
+    for key, h in [(h.get("id"), h) for h in holds] + [(tk.get("hold") or tk.get("id"), {
+            "job_pid": tk.get("job_pid"), "job_pid_start": tk.get("job_pid_start"), "job_token": tk.get("job_token"),
+            "runner_pid": tk.get("runner_pid"), "owner": tk.get("owner"), "job": tk.get("job")})
+            for tk in tickets if tk.get("job_pid")]:
+        got = started_tree(h, t)
+        tree.update(got)
+        for p in got:
+            whose.setdefault(p, (key, h.get("owner"), h.get("job")))
+    return tree, whose
+
+
 def break_glass():
     try:
         b = load_board()
@@ -8345,8 +8400,7 @@ def break_glass():
         print("studio_lock: the board can't be read (%s); try again in a moment." % e)
         return 1
     host = socket.gethostname()
-    mine = [h for h in b["holds"] if h.get("host") in (None, host) and h.get("via") in ("run", "ticket")
-            and not h.get("stand_in")]
+    mine = [h for h in b["holds"] if _glass_ours(h, host)]
     wsl = [h for h in b["holds"] if h.get("stand_in")]
     ok, why = person_confirms(
         "BREAK THE GLASS. This stops every job Studio Lock started (%d running now), empties the line (%d waiting) "
@@ -8355,61 +8409,83 @@ def break_glass():
     if not ok:
         print("studio_lock: the glass is intact: %s." % why)
         return 1
-    write_json(person_path("lockdown.json"), {"since": iso(), "by": "the person", "mode_before": mode_now()})
-    set_mode("paused", by="break the glass")            # v3 and the kit honor this; v4 reads lockdown.json too
+    prev = lockdown()                                   # broken twice: the person's own mode from before stays
+    before = (prev or {}).get("mode_before") or mode_now()
+    if before.get("by") == "break the glass":
+        before = {"mode": "normal", "set": None, "until": None}
+    write_json(person_path("lockdown.json"), {"since": (prev or {}).get("since") or iso(), "by": "the person",
+                                              "mode_before": before})
+    failed = []
+    set_mode("paused", by="break the glass", failed=failed)     # v3 and the kit honor this; v4 reads lockdown.json
     t = {}
     for attempt in range(5):                            # an empty list (a snapshot error, ps timing out) is retried
         t = proc_table()
         if t:
             break
         time.sleep(1)
-    tree, stopped, cleared, board_ok = {}, list(mine), len(b["queue"]), True
-    for h in mine:                                      # from the read before asking: works even if the board is busy
-        tree.update(started_tree(h, t))
+    released, cleared, board_ok = [], len(b["queue"]), True
     try:
         with BoardLock(wait=90):
             b = load_board()
             keep = []
-            for h in b["holds"]:
-                if h.get("host") in (None, host) and h.get("via") in ("run", "ticket") and not h.get("stand_in"):
-                    tree.update(started_tree(h, t))
-                    stopped += [] if any(x.get("id") == h.get("id") for x in stopped) else [h]
-                else:
-                    keep.append(h)
+            for h in b["holds"]:                        # unreadable processes: the bookings stay, to be redone
+                (released if t and _glass_ours(h, host) else keep).append(h)
             cleared, b["holds"], b["queue"] = len(b["queue"]), keep, []
             save_board(b)
     except BoardError:
-        board_ok, keep = False, [h for h in b["holds"] if h not in mine]
-    items = (_read_json(person_path("paused.json"), {}) or {}).get("items") or []
-    for x in items:                                     # a paused job is resumed first, so it can end cleanly
-        resume_item(x, t)
+        board_ok, keep = False, [h for h in b["holds"] if not (t and _glass_ours(h, host))]
+        released = [h for h in b["holds"] if t and _glass_ours(h, host)]
+    live = [tk for tk in all_tickets() if tk.get("state") in TICKET_LIVE and tk.get("host") in (None, host)]
+    tree, whose = _glass_targets(released or mine if t else [], live, t) if t else ({}, {})
     if t:
+        items = (_read_json(person_path("paused.json"), {}) or {}).get("items") or []
+        for x in items:                                 # a paused job is resumed first, so it can end cleanly
+            resume_item(x, t)
         try:
             with BoardLock(person_path("guard.lock"), wait=90):
                 write_json(person_path("paused.json"), {"items": []})
         except BoardError:
             pass                                        # the guard drops them by itself once their processes end
-    for tk in all_tickets():
-        if tk.get("state") in TICKET_LIVE and tk.get("host") in (None, host):
+    for tk in live:
+        if t or tk.get("state") == "waiting":           # a running one is stopped only once its processes are seen
             tk.update(state="stopped", ended=iso(), why="stopped by the person (break the glass)")
             save_ticket(tk)
-    _stop_tree(tree)                                    # politely, then for good after a few seconds
+    signaled = set(_stop_tree(tree))                    # politely, then for good after a few seconds
+    if t:
+        time.sleep(1.5)                                 # a job that was starting just now: one more look
+        t2 = proc_table()
+        try:
+            again = [h for h in load_board()["holds"] if _glass_ours(h, host)]
+        except BoardError:
+            again = []
+        live2 = [tk for tk in all_tickets() if tk.get("host") in (None, host) and tk.get("job_pid")
+                 and tk.get("state") in TICKET_LIVE + ("stopped",)]
+        if t2:
+            tree2, whose2 = _glass_targets(again, live2, t2)
+            tree2 = {p: v for p, v in tree2.items() if p not in signaled}
+            whose.update({p: whose2[p] for p in tree2})
+            signaled |= set(_stop_tree(tree2))
+    jobs = {whose[p][0]: whose[p] for p in signaled if p in whose}
+    stopped = [{"owner": w[1], "job": w[2]} for _, w in sorted(jobs.items(), key=lambda kv: str(kv[0]))]
     if not t:
-        print("studio_lock: the process list couldn't be read, so no job was stopped yet (nothing new starts). Run "
-              "`studio_lock break-glass` again in a moment.")
+        print("studio_lock: the process list couldn't be read, so no job was stopped yet and their bookings stay "
+              "(nothing new starts). Run `studio_lock break-glass` again in a moment.")
     if not board_ok:
         print("studio_lock: the board was busy; the stopped jobs' bookings free themselves as their processes end.")
-    for h in stopped:
+    for h in released:
         log_event("released", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), outcome="stopped",
                   why="break_glass", learn=False)
     text = "broke the glass: stopped %d job%s (%s), cleared %d waiting, locked down until restore" % (
         len(stopped), "" if len(stopped) == 1 else "s", ", ".join("%s's %r" % (h.get("owner"), h.get("job"))
                                                                   for h in stopped[:8]) or "none", cleared)
     audit("break-glass", text, by="the person")
-    log_event("break_glass", stopped=len(stopped), cleared=cleared)
+    log_event("break_glass", stopped=len(stopped), signaled=len(signaled), released=len(released), cleared=cleared)
     if wsl:
         print("studio_lock: running inside WSL, not stopped (Studio Lock can't reach into WSL; nothing new starts "
               "there either): %s." % ", ".join("%s's %r" % (h.get("owner"), h.get("job")) for h in wsl[:8]))
+    for p, e in failed:
+        print("studio_lock: the switch in %s couldn't be written (%s); Studio Lock 4 is still locked down, but "
+              "whatever reads only that file doesn't see the pause." % (p, e))
     if not owner_file():
         print("studio_lock: the internal kit's owner file isn't known here, so only Studio Lock 3 and 4 see the "
               "pause. If you use the kit, run this once from a shell where STUDIO_LOCK_OWNER_FILE is set.")
@@ -8431,6 +8507,8 @@ def restore():
         print("studio_lock: still locked down: %s." % why)
         return 1
     before = (lockdown() or {}).get("mode_before") or {}
+    if before.get("by") == "break the glass":           # never the pause the glass itself set
+        before = {}
     try:
         os.remove(person_path("lockdown.json"))
     except OSError:
@@ -8438,7 +8516,11 @@ def restore():
     until = parse_time(before.get("until"))             # the person's own using or paused comes back, if still due
     hours = (until - now()).total_seconds() / 3600 if until else None
     keep = before.get("mode") in ("using", "paused") and (until is None or hours > 0)
-    set_mode(before["mode"] if keep else "normal", hours if keep else None, by="restore")
+    failed = []
+    set_mode(before["mode"] if keep else "normal", hours if keep else None, by="restore", failed=failed)
+    for p, e in failed:
+        print("studio_lock: the switch in %s couldn't be written (%s); set it there by hand if something reads only "
+              "that file." % (p, e))
     audit("restore", "restored after breaking the glass: agents may book again", by="the person")
     log_event("restore")
     print("studio_lock: Glass swept up, new pane in. Agents may book jobs again.")
