@@ -3125,8 +3125,9 @@ def _win_job_name(token):
     return "Local\\studio-lock-job-%s" % token
 
 
-def marked(pids, token):
-    """The pids (of these) whose process carries this job's marker. Empty without a valid token."""
+def marked(pids, token, unread=None):
+    """The pids (of these) whose process carries this job's marker. Empty without a valid token. `unread` (a set)
+    collects the pids whose marker couldn't be read (as opposed to read and missing)."""
     pids = sorted({int(p) for p in pids or () if str(p).lstrip("-").isdigit() and int(p) > 0})
     if not pids or not isinstance(token, str) or not TOKEN_RE.match(token):
         return set()
@@ -3139,6 +3140,8 @@ def marked(pids, token):
                                        ",".join(map(str, pids[i:i + 200]))], capture_output=True, text=True,
                                       encoding="utf-8", errors="replace", timeout=10).stdout
             except (OSError, subprocess.TimeoutExpired):
+                if unread is not None:
+                    unread.update(pids[i:i + 200])
                 continue
             for line in text.splitlines():
                 f = line.split(None, 1)
@@ -3155,6 +3158,8 @@ def marked(pids, token):
                     if mark.encode("ascii") in f.read().split(b"\0"):
                         out.add(p)
         except Exception:                               # unreadable: no proof, so never touched
+            if unread is not None and pid_alive(p):
+                unread.add(p)
             continue
     return out
 
@@ -8455,13 +8460,23 @@ def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal", record=N
 
 
 def resume_item(x, t=None):
+    """Resume what the job's marker proves of a pause's record. Returns the recorded processes still there (the same
+    start time) whose marker couldn't be read right now: the caller keeps the record and tries again, so a failed
+    read never leaves a job frozen with nothing written down. A marker read and missing proves nothing: never
+    touched."""
     t = t or proc_table()
-    proven = marked([e[0] for e in x.get("procs") or []], x.get("token"))   # only what the job's marker proves
+    unread = set()
+    proven = marked([e[0] for e in x.get("procs") or []], x.get("token"), unread)
+    unsure = []
     for p, start, sig in reversed(x["procs"]):
         now_start = pid_start(p)                        # a reused pid is never touched
-        if p in proven and (now_start == start if start is not None and now_start is not None else
-                            p in t and _same_process(p, start, sig, t)):
+        same = now_start == start if start is not None and now_start is not None else \
+            p in t and _same_process(p, start, sig, t)
+        if p in proven and same:
             _suspend(p, False)
+        elif p in unread and same:
+            unsure.append(p)
+    return unsure
 
 
 def wait_key(q):
@@ -8614,10 +8629,9 @@ def _guard_tick(force, startup, cfg):
         else:
             need = (tnow - st["normal_since"] < GUARD_RESUME_SECONDS * min(20, 2 ** (int(x.get("n") or 1) - 1))
                     or tnow - float(st.get("resumed") or 0) < GUARD_RESUME_GAP_SECONDS)
-        if need:
+        if need or resume_item(x, t):                   # (its marker unreadable right now: kept, tried again)
             keep.append(x)
             continue
-        resume_item(x, t)
         if x["kind"] == "memory":
             st["resumed"] = tnow
         marks.append((x, None))
@@ -8797,7 +8811,10 @@ def guard_command(a):
             if not t:
                 print("studio_lock: the process list can't be read right now; nothing changed. Try again in a moment.")
                 return 1
-            resume_item(item, t)
+            if resume_item(item, t):
+                print("studio_lock: the job's processes can't be checked right now; nothing else changed (it stays "
+                      "on the paused list). Try again in a moment.")
+                return 1
             if a.action == "stop":                      # the person's own decision, at their terminal
                 proven = marked([e[0] for e in item["procs"]], item.get("token"))
                 _stop_tree({p: (s, g) for p, s, g in item["procs"] if p in proven})

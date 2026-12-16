@@ -82,5 +82,53 @@ class Fakes(Base):
             self.assertIsNone(sl.pinned_reading("STUDIO_LOCK_FAKE_LIVE"))
 
 
+def stopped(pid, want=True):
+    """Whether the process is stopped, given a moment to reach the state the test expects (signals land async)."""
+    import time
+    for _ in range(50):
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            got = f.read().rsplit(b")", 1)[1].split()[0] in (b"T", b"t")
+        if got == want:
+            break
+        time.sleep(0.02)
+    return got
+
+
+class Resume(Base):
+    """Review 2: a marker that can't be read at resume keeps the record (tried again), never drops it frozen."""
+    def item(self, p, token):
+        x = {"hold": "h1", "owner": "a", "job": "x", "kind": "memory", "why": "w", "time": sl.iso(),
+             "host": socket.gethostname(), "procs": [[p.pid, sl.pid_start(p.pid), None]], "token": token}
+        sl.write_json(os.path.join(self.home, "paused.json"), {"items": [x]})
+        return x
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads the process state from /proc")
+    def test_an_unreadable_marker_keeps_the_record(self):
+        self.in_home()
+        token = sl.job_token()
+        p = sleeper(self, token)
+        self.assertTrue(sl._suspend(p.pid, True))
+        self.addCleanup(sl._suspend, p.pid, False)
+        self.assertTrue(stopped(p.pid))
+        x = self.item(p, token)
+
+        def unreadable(pids, tok, unread=None):
+            unread.update(pids)
+            return set()
+        with mock.patch.object(sl, "marked", unreadable):
+            self.assertEqual(sl.resume_item(x), [p.pid])
+            with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+                self.assertEqual(sl.guard_command(mock.Mock(action="resume", id="h1")), 1)
+        with open(os.path.join(self.home, "paused.json"), encoding="utf-8") as f:
+            self.assertEqual([i["hold"] for i in json.load(f)["items"]], ["h1"])   # still written down
+        self.assertTrue(stopped(p.pid))
+        self.assertEqual(sl.resume_item(x), [])        # readable again: proven, resumed
+        self.assertFalse(stopped(p.pid, want=False))
+        y = dict(x, token=sl.job_token())               # read, and the marker isn't there: nothing to keep or touch
+        sl._suspend(p.pid, True)
+        self.assertEqual(sl.resume_item(y), [])
+        self.assertTrue(stopped(p.pid))
+
+
 if __name__ == "__main__":
     unittest.main()
