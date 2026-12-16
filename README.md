@@ -176,8 +176,9 @@ uses about 30 MB less. Nothing to set up.
   one (it resumes by itself), only you can stop jobs (`break-glass`), and a program a finished job left behind is
   stopped only once it sits idle. Its dashboard is only reachable from your own computer.
 - **Private.** No open ports and nothing sent anywhere without your permission. Turn on Phone link to see Studio Lock
-  in B7 Launcher: encrypted, on your own network, and only with phones you pair. Turning it on and pairing are typed
-  in your own terminal (no agent can do either); `studio_lock phone off` closes it, `phone forget` drops a phone at
+  in B7 Launcher: encrypted, on your own network, and only with phones you pair. Turning it on and pairing are confirmed
+  in your own terminal, so an agent can't do either through any normal command (a program running as you that sets
+  out to get around it could; see SECURITY.md). `studio_lock phone off` closes it, `phone forget` drops a phone at
   once. Away from home, use your own VPN such as Tailscale: there is no B7 relay. The protocol is open: see
   [PHONE-LINK.md](PHONE-LINK.md). Security details and how to report a problem: [SECURITY.md](SECURITY.md).
 - **Tested.** `python -m unittest discover tests` runs the whole suite, including eight agents booking at once.

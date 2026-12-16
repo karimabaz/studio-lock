@@ -50,16 +50,26 @@ to scan appears only after that.
 The full protocol is in [PHONE-LINK.md](PHONE-LINK.md). In short:
 
 - **Off by default.** Off, it opens no port and sends nothing. On, it listens on port 47823 (TCP, plus UDP for
-  discovery) and answers only your own networks' addresses (private ranges, link-local, loopback, Tailscale's
-  `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, and any VPN range you add to config.json). Python's standard library
-  can't tell which network interface is public, so each connection is judged by its source address; on a network you
-  share with strangers they can reach the port, but can't get past the handshake without a paired phone's key.
+  discovery) and answers only your own networks' addresses: private ranges, link-local, loopback, unique local
+  (including Tailscale's `fd7a:115c:a1e0::/48`), `100.64.0.0/10` only when this computer runs Tailscale (internet
+  providers also use that range for carrier-grade NAT, shared with their other customers), and up to 16 ranges you add
+  to config.json, each inside a private, link-local, shared or unique local range: config.json can never add a
+  public range. Python's standard library can't tell which network interface is public, so each connection is judged
+  by its source address; on a network you share with strangers they can reach the port and can try to slow it down,
+  but can't get past the handshake without a paired phone's key.
+- **Windows firewall.** When Windows asks whether Python may accept connections, choose Private networks only.
 - **TLS with a pre-shared key, from Python's own ssl module.** TLS 1.3 with an external PSK and (EC)DHE (psk_dhe_ke;
   a client offering PSK without (EC)DHE is refused), or TLS 1.2 with `ECDHE-PSK-CHACHA20-POLY1305` only. No plain
   PSK, no session tickets, no compression, no renegotiation. No hand-written cryptography: keys are derived with
   HMAC-SHA256, and TLS is OpenSSL's.
 - **Pairing** happens once per phone: a QR code shown only after your yes at the terminal, holding a secret that
-  works for one connection and for 10 minutes. Inside that encrypted connection the phone gets its own key and id.
+  works for one connection and for 10 minutes. Inside that encrypted connection the phone gets its own key and id. On
+  the dashboard the code goes only to the page that asked for it (a session key held in memory, never in a file),
+  and only until it is used. Every pairing is shown as "Paired: <phone name>, just now" in the terminal and on the
+  page, with one click (or `studio_lock phone forget`) to undo it, and a phone that scans an already used code is told
+  so. A program running as you that reads the dashboard's key could race you to the code; you would then see an
+  unknown phone paired "just now" and your own phone would be told the code was used. A pairing that runs out with no
+  phone paired turns Phone link off again.
 - **Keys.** Every phone secret is derived from person.key, so a phone's key has exactly person.key's protection and
   phones.json holds no secret. Replacing person.key unpairs every phone.
 - **What a phone can do:** read the report (redacted), ask for less ("I'm using it", "Pause new jobs") and move a
@@ -68,8 +78,12 @@ The full protocol is in [PHONE-LINK.md](PHONE-LINK.md). In short:
   room, set priority levels or change settings.
 - **Revocation:** `studio_lock phone forget NAME` refuses that phone's next handshake at once and ends its open
   connection within 2 seconds; `studio_lock phone off` closes the port.
-- **Limits:** 8 connections (4 per address), a 10-second handshake, 120 idle seconds, 16 KB per request, 1 request a
-  second after a burst of 20, and an address with 10 failed handshakes in a minute refused for a minute. Discovery
-  answers only a probe that proves a paired phone's key, once per nonce, and never announces the computer.
+- **Failures look alike:** an unknown identity fails exactly like a wrong key, so the handshake reveals nothing about
+  which phones are paired.
+- **Limits:** 32 connections in their handshake (8 per address; when full, the oldest of the busiest address is
+  closed), a 3-second handshake, 8 finished connections (4 per address), 120 idle seconds, 16 KB per request, 1
+  request a second after a burst of 20, and an address with 10 failed handshakes in a minute refused for a minute
+  (counted per identity on an address several paired phones share). Discovery answers only a probe that proves a
+  paired phone's key, once per nonce, at most 50 answers in 10 seconds, and never announces the computer.
 - **Away from home:** your own VPN (Tailscale works as is). There is no B7 relay. Don't forward the port on your
   router; public addresses are refused anyway.

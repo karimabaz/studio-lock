@@ -30,6 +30,10 @@ Phone link answers while one of these runs on the computer: the dashboard, the b
 (`studio_lock service install`), or `studio_lock phone serve`. Whichever binds the port first answers; the others
 leave it alone.
 
+**Windows firewall.** The first time Phone link listens, Windows asks whether Python may accept connections. Choose
+**Private networks** only (your home network), never Public. If you said no by mistake, allow Python for Private
+networks in "Allow an app through Windows Firewall".
+
 ## Commands
 
 ```
@@ -100,8 +104,10 @@ Every connection is TLS with an external pre-shared key (TLS-PSK) and no certifi
 - Pairing: `slp1:p:<16 hex>`, from the QR code's `i`.
 - A paired phone: `slp1:d:<32 hex device id>`, from the pairing answer's `identity`.
 
-The server sends no identity hint. A wrong key, an unknown identity, a used or late pairing identity, or a forgotten
-phone all end in a TLS handshake failure (an alert); the client can't tell which, by design.
+The server sends no identity hint. A wrong key, an unknown identity, a late pairing identity, or a forgotten phone all
+end in the same TLS handshake failure: for an identity it doesn't know, the server answers with a key nobody has, so
+the alert is exactly the one a wrong key gets (TLS 1.3 and 1.2 alike; tested). The client can't tell which, by
+design. A pairing identity whose code was already used is the one exception: see "Pairing".
 
 **Android.** The platform's TLS (Conscrypt) no longer offers PSK in a supported API (`PskKeyManager` is deprecated
 and never covered TLS 1.3). The expected client is Bouncy Castle's low-level TLS API (`org.bouncycastle.tls`, not
@@ -126,7 +132,11 @@ for the handshake. Android Keystore can't run that step with a non-extractable k
 
 1. Scan the QR code. Try the addresses in `h` in order (see "Finding the computer"), TCP to port `p`.
 2. TLS-PSK handshake with identity `i` and key `s`. The first connection that completes the handshake **burns** the
-   pairing: no second connection can use it, even if this one goes no further.
+   pairing: no second connection can pair with it, even if this one goes no further. A later connection with the
+   same code (until it runs out) completes the handshake and gets, at once and unasked,
+   `{"v":1,"id":null,"ok":false,"error":"code_used","message":"This code was already used by another device; check the Studio Lock window"}`,
+   then the connection closes. Show that message: it means something else scanned the code first, and the person
+   should check the computer.
 3. Within 30 seconds send:
    ```
    {"op":"pair","id":1,"name":"Pixel 8"}
@@ -141,8 +151,20 @@ for the handshake. Android Keystore can't run that step with a non-extractable k
 5. Store `identity` and `key` (wrapped, as above), the machine id and name, the port, and the address that worked.
    From now on connect with `identity` and `key`.
 
-Errors here: `not_paired` (anything but `hello` or `pair`), `too_many_phones` (16 are paired already, or Phone link
-was turned off meanwhile). If pairing fails after the handshake, the code is spent: the person runs `phone pair` again.
+Errors here: `code_used` (above), `not_paired` (anything but `hello` or `pair`), `too_many_phones` (16 are paired
+already, or Phone link was turned off meanwhile). If pairing fails after the handshake, the code is spent: the person
+runs `phone pair` again.
+
+**What the person sees.** When a phone pairs, the terminal (and the dashboard page, if pairing started there) says
+`Paired: <phone name>, just now`, with the one command (`studio_lock phone forget <id>`) or the one button ("Not my
+phone? Forget it") that undoes it. On the dashboard, the QR code goes only to the page that clicked "Pair a phone"
+(a session key that lives in that page's memory and the dashboard's, never in a file), and only until the code is
+used or runs out. The remaining limit is the usual one: a program running as the person that reads the dashboard's
+key and races the person to the code could pair first; the person then sees a phone they don't know paired "just
+now", their own phone is told the code was used, and one click forgets it.
+
+A pairing that runs out with no phone paired turns Phone link off again, and so does stopping the `phone pair`
+command or the dashboard that opened it.
 
 ## Messages
 
@@ -174,7 +196,10 @@ connection then ends), `slow_down` (see limits), `busy` (Studio Lock's board is 
 `unavailable` (the computer's config is broken), `loosen` (with `how`: the command the person types, for example
 `studio_lock mode normal`; a phone can't give agents more room), `lockdown` (the person broke the glass; only
 `paused` is allowed until they run `studio_lock restore`), `not_waiting` (that job started or left the line),
-`not_paired`, `too_many_phones`, `revoked`.
+`not_paired`, `too_many_phones`, `code_used`, `revoked`.
+
+The `id` of a request is echoed only when it is a string of at most 64 characters or a whole number up to 2^53;
+anything else comes back as `null`. A request nested too deeply to read is a `bad_request`.
 
 **Revocation.** When the phone is forgotten or Phone link is turned off, a connected phone gets
 `{"v":1,"ok":false,"event":"revoked","error":"revoked","message":"..."}` and the connection closes within 2
@@ -183,12 +208,19 @@ forgot this phone and offer to pair again.
 
 ## Limits
 
-- 8 connections at once, 4 per address. Over that, a connection is closed at once.
-- 10 seconds to finish the TLS handshake; a connection idle for 120 seconds is closed (a `watch` counts as activity).
-- 16 KB per request line.
+- Connections still in their handshake: 32 at once, 8 per address. When full, the oldest one from the busiest
+  address is closed to make room, so someone holding connections open can't lock a phone out.
+- 3 seconds to finish the TLS handshake.
+- Finished connections: 8 at once, 4 per address; over that, a new one is closed. A connection idle for 120 seconds is
+  closed (a `watch` counts as activity).
+- 16 KB per request line; over that, `too_large` and the connection ends.
 - 20 requests at once, then 1 per second (a token bucket); over that, `slow_down`.
-- An address with 10 failed handshakes in a minute is refused for a minute.
+- An address with 10 failed handshakes in a minute is refused for a minute. An address that several paired phones
+  have connected from (a VPN or router that forwards for them) is never refused as a whole: there the limit counts
+  per identity.
 - 16 paired phones.
+- Discovery: 5 probes per address in 10 seconds, 500 probes checked from everyone in 10 seconds, 50 answers in 10
+  seconds.
 
 ## Finding the computer
 
@@ -213,17 +245,22 @@ discovery key = HMAC-SHA256(device key, "studio-lock phone link v1" || 0x00 || "
 ```
 
 (`"probe"` and `"answer"` are the ASCII bytes, no terminator.) The computer answers to the probe's source address and
-port, only when the tag proves a paired phone's key, only once per nonce, and at most 5 probes per address in 10
-seconds. It never answers anything else and never announces itself. The phone checks the answer's HMAC with its own
+port, only when the tag proves a paired phone's key, only once per nonce, within the discovery limits above. It never answers anything else and never announces itself. The phone checks the answer's HMAC with its own
 nonce, then connects by TLS to the answer's source address and port. The probe carries no identifier: the computer
 tries each paired phone's key.
 
 ## Your own networks, and away from home
 
 Studio Lock listens on every interface while Phone link is on, but answers only these source addresses:
-`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `127.0.0.0/8`, `100.64.0.0/10` (Tailscale and other
-carrier-grade NAT), `::1`, `fc00::/7` (includes Tailscale's `fd7a:115c:a1e0::/48`), `fe80::/10`. Anything else is
-closed before a byte is read.
+`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `127.0.0.0/8`, `::1`, `fc00::/7` (includes
+Tailscale's `fd7a:115c:a1e0::/48`), `fe80::/10`, and `100.64.0.0/10` only when this computer runs Tailscale. Anything
+else is closed before a byte is read.
+
+What `100.64.0.0/10` means: it is Tailscale's address range, but it is also the "shared address space" internet
+providers use for carrier-grade NAT, where other customers of the same provider can have addresses in it. So Studio
+Lock answers it only when this computer itself runs Tailscale (a network interface named for Tailscale, or an
+address in Tailscale's own IPv6 range `fd7a:115c:a1e0::/48`, which no provider hands out). Otherwise it is answered
+only if the person adds it to `config.json` (below).
 
 **Away from home, use your own VPN.** With Tailscale on the computer and the phone, it just works: the QR code already
 carries the computer's Tailscale address, and the phone tries it first when it is not on the home Wi-Fi. The computer
@@ -234,15 +271,18 @@ VPN) works the same way if its addresses are in the list above; if not, add its 
 {"phone": {"networks": ["10.147.17.0/24"]}}
 ```
 
-A range broader than `/8` (IPv4) or `/16` (IPv6) is ignored, so "everyone" can never be added. The person can also
-put the VPN address in the code with `studio_lock phone pair --host 10.147.17.5`. Never forward the port on your
-router: public addresses are refused anyway, and there is nothing to gain.
+Each range must lie inside a private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local, shared
+(`100.64.0.0/10`) or unique local (`fc00::/7`) range; anything public (any range the internet routes, including
+`0.0.0.0/0`) is ignored, and at most 16 ranges count. So config.json can never open Phone link to the internet. The
+person can also put the VPN address in the code with `studio_lock phone pair --host 10.147.17.5`. Never forward the
+port on your router: public addresses are refused anyway, and there is nothing to gain.
 
-What Studio Lock can and can't tell: Python's standard library can't list interfaces or tell which one is public, so
+What Studio Lock can and can't tell: Python's standard library can't tell which network interface is public, so
 Studio Lock judges each connection by its source address, not by the interface it came in on. On a network you share
-with strangers (a cafe), they are "your network" too: they can reach the port, but without a paired phone's key every
-handshake fails, and repeated failures are refused for a while. Turn Phone link off there if you like
-(`studio_lock phone off`).
+with strangers (a cafe, a dorm, an office), they are "your network" too. They can reach the port and see that
+something answers TLS there; without a paired phone's key every handshake fails, repeated failures are refused for a
+while, and connections held open are closed to make room for your phone. They can still slow it down by flooding it.
+Turn Phone link off on such networks if you like (`studio_lock phone off`).
 
 ## Keys, for reviewers
 

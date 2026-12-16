@@ -228,6 +228,12 @@ class OnlyThePersonTurnsItOn(PhoneBase):
         with self.assertRaises(urllib.error.HTTPError):
             opener.open(bad, timeout=10)
 
+    def test_off_on_a_fresh_install_writes_nothing(self):
+        code, out = self.cli("phone", "off")
+        self.assertEqual(code, 0, out)
+        for f in ("phones.json", "person.key"):
+            self.assertFalse(os.path.exists(os.path.join(self.home, f)), f)
+
     def test_off_and_forget_ask_for_less_so_anyone_may(self):
         def add(d):
             d["on"] = True
@@ -257,7 +263,7 @@ class Pairing(PhoneBase):
         self.assertEqual(hello["ops"], ["hello", "pair"])
         self.assertEqual(c.ask("report")["error"], "not_paired")   # nothing but pairing on a pairing connection
         c.close()
-        self.assertIsNone(sl.load_phones()["data"]["pairing"])     # the first connection burned it
+        self.assertTrue(sl.load_phones()["data"]["pairing"]["used"])   # the first connection burned it
         pa2 = self.open_pairing()
         ident, key, got = self.pair(pa2, name="Karim's Pixel\n<b>")
         self.assertEqual(got["device"]["name"], "Karim's Pixel<b>")
@@ -276,11 +282,46 @@ class Pairing(PhoneBase):
         self.assertNotIn(got["key"], raw)                           # no secret is stored: they derive from person.key
         self.assertNotIn(b64(sl.phone_pairing_secret(pa2)), raw)
 
-    def test_the_pairing_secret_works_once(self):
+    def test_the_pairing_secret_works_once_and_the_next_phone_is_told_why(self):
         pa, h = self.on_and_listening()
         self.pair(pa)
-        self.assertTrue(self.refused(self.port, "slp1:p:" + pa["id"], sl.phone_pairing_secret(pa)))
+        c = Conn(self.port, "slp1:p:" + pa["id"], sl.phone_pairing_secret(pa))   # the person's own phone, second
+        got = c.line()
+        self.assertEqual((got["ok"], got["error"]), (False, "code_used"))
+        self.assertIn("already used by another device", got["message"])
+        self.assertIsNone(c.line())
+        c.close()
         self.assertEqual(len(sl.load_phones()["data"]["devices"]), 1)
+
+    def test_a_pairing_that_runs_out_with_no_phone_turns_phone_link_off(self):
+        pa, h = self.on_and_listening()
+        sl.change_phones(lambda d: d["pairing"].update(expires=int(time.time()) - 1))
+        self.assertTrue(self.until(lambda: not h.listening))
+        d = sl.load_phones()["data"]
+        self.assertEqual((d["on"], d["pairing"]), (False, None))
+
+    def test_a_pairing_that_runs_out_after_a_phone_keeps_phone_link_on(self):
+        h, ident, key = self.paired()
+        sl.change_phones(lambda d: d["pairing"].update(expires=int(time.time()) - 1))
+        self.assertTrue(self.until(lambda: sl.load_phones()["data"]["pairing"] is None))
+        self.assertTrue(sl.load_phones()["data"]["on"])
+        self.assertTrue(h.listening)
+
+    def test_unknown_identities_fail_exactly_like_wrong_keys(self):
+        import ssl
+        h, ident, key = self.paired()
+
+        def why(identity, k, tls12):
+            try:
+                Conn(self.port, identity, k, tls12=tls12).close()
+            except ssl.SSLError as e:
+                return e.reason
+            return "connected"
+        for tls12 in (False, True):
+            wrong = why(ident, b"w" * 32, tls12)
+            self.assertNotEqual(wrong, "connected")
+            for stranger in ("slp1:d:" + "e" * 32, "slp1:p:" + "0" * 16, "nobody", "x" * 100):
+                self.assertEqual(why(stranger, key, tls12), wrong, (stranger, tls12))
 
     def test_the_pairing_secret_expires(self):
         self.on_and_listening()
@@ -355,7 +396,12 @@ class Pairing(PhoneBase):
         self.pair(pa)
         t.join(20)
         self.assertEqual(out.get("code"), 0)
-        self.assertIsNone(sl.load_phones()["data"]["pairing"])
+        self.assertTrue(sl.load_phones()["data"]["pairing"]["used"])
+
+    def test_the_terminal_says_who_paired_and_how_to_undo_it(self):
+        line = sl.phone_paired_line("Pixel 8", "0123456789abcdef0123456789abcdef")
+        self.assertIn("Paired: Pixel 8, just now", line)
+        self.assertIn("studio_lock phone forget 01234567", line)
 
 
 @NEEDS_PSK
@@ -363,7 +409,7 @@ class Pairing(PhoneBase):
 class DashboardPairing(PhoneBase):
     """The whole dashboard path with a real terminal: the page asks, the word is typed back at the dashboard's own
     terminal, the code appears, a phone pairs, the page says so."""
-    def test_pair_a_phone_from_the_page(self):
+    def start_pairing(self):
         if sl.agent_here():
             self.skipTest("these tests run inside an agent here, so the terminal check refuses (as it should)")
         import pty
@@ -400,25 +446,55 @@ class DashboardPairing(PhoneBase):
         base = "http://127.0.0.1:%d" % dash
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-        def get():
-            return json.loads(opener.open(urllib.request.Request(base + "/api/phone", headers={
-                "x-studio-token": key}), timeout=10).read())
+        def get(session=None):
+            h = {"x-studio-token": key}
+            if session:
+                h["x-studio-pairing"] = session
+            return json.loads(opener.open(urllib.request.Request(base + "/api/phone", headers=h), timeout=10).read())
+
+        def post(route, body=b"{}"):
+            return json.loads(opener.open(urllib.request.Request(base + route, data=body, method="POST", headers={
+                "x-studio-token": key, "origin": base, "content-type": "application/json"}), timeout=10).read())
         self.assertNotIn("qr", get()["pairing"])
-        opener.open(urllib.request.Request(base + "/api/phone/pair", data=b"{}", method="POST", headers={
-            "x-studio-token": key, "origin": base, "content-type": "application/json"}), timeout=10)
+        session = post("/api/phone/pair")["session"]
+        self.assertTrue(session)
+        self.assertIsNone(post("/api/phone/pair")["session"])      # a second asker gets no key to the code
         word = read_until(rb"Type (\w+) and press Enter").group(1)
-        self.assertNotEqual(get()["pairing"]["state"], "ready")     # nothing to scan before the yes
+        self.assertNotEqual(get(session)["pairing"]["state"], "ready")   # nothing to scan before the yes
         os.write(fd, word + b"\n")
         self.assertTrue(self.until(lambda: get()["pairing"]["state"] == "ready", 15), get())
-        view = get()
+        self.assertNotIn("qr", get()["pairing"])                    # the page key alone doesn't show the code
+        self.assertNotIn("qr", get("x" * 32)["pairing"])
+        view = get(session)
         self.assertTrue(view["on"])
         self.assertTrue(all(set(r) <= {"0", "1"} for r in view["pairing"]["qr"]))
+        return dict(get=get, post=post, session=session, read_until=read_until, pid=pid)
+
+    def test_pair_a_phone_from_the_page(self):
+        t = self.start_pairing()
         pa = sl.load_phones()["data"]["pairing"]
         self.assertTrue(self.until(self.open_port, 10))
-        self.pair(pa, name="Pixel 8")
-        self.assertTrue(self.until(lambda: get()["pairing"]["state"] == "paired", 10))
-        self.assertEqual(get()["pairing"]["name"], "Pixel 8")
-        self.assertEqual(get()["phones"], 1)
+        ident, key, got = self.pair(pa, name="Pixel 8")
+        self.assertNotIn("qr", t["get"](t["session"])["pairing"])   # used: the code is gone from the page too
+        self.assertTrue(self.until(lambda: t["get"]()["pairing"]["state"] == "paired", 10))
+        view = t["get"]()
+        self.assertEqual((view["pairing"]["name"], view["pairing"]["device"]), ("Pixel 8", got["device"]["id"]))
+        self.assertEqual(view["phones"], 1)
+        t["read_until"](rb"Paired: Pixel 8, just now")
+        c = Conn(self.port, "slp1:p:" + pa["id"], sl.phone_pairing_secret(pa))   # the real phone, too late
+        self.assertEqual(c.line()["error"], "code_used")
+        c.close()
+        self.assertEqual(t["post"]("/api/phone/forget", json.dumps({"device": got["device"]["id"]}).encode()),
+                         {"forgot": True})                          # "Not my phone? Forget it"
+        self.assertEqual(sl.load_phones()["data"]["devices"], [])
+        self.assertTrue(self.refused(self.port, ident, key))
+
+    def test_stopping_the_dashboard_ends_its_pairing(self):
+        import signal
+        t = self.start_pairing()
+        os.kill(t["pid"], signal.SIGINT)
+        self.assertTrue(self.until(lambda: sl.load_phones()["data"]["pairing"] is None, 10))
+        self.assertFalse(sl.load_phones()["data"]["on"])            # no phone was paired: off again
 
 
 def b64(raw):
@@ -644,11 +720,25 @@ class WhatAPhoneMayDo(PhoneBase):
 class Limits(PhoneBase):
     def test_a_request_over_16_kb_ends_the_connection(self):
         h, ident, key = self.paired()
+        for tail in (b"", b"\n"):                                  # still arriving, or a whole line at once
+            c = Conn(self.port, ident, key)
+            c.s.sendall(b"x" * (sl.PHONE_LINE_MAX + 5000) + tail)
+            got = c.line()
+            self.assertEqual(got["error"], "too_large")
+            self.assertIsNone(c.line())
+            c.close()
+
+    def test_deep_nesting_and_odd_ids(self):
+        h, ident, key = self.paired()
         c = Conn(self.port, ident, key)
-        c.s.sendall(b"x" * (sl.PHONE_LINE_MAX + 5000))
-        got = c.line()
-        self.assertEqual(got["error"], "too_large")
-        self.assertIsNone(c.line())
+        c.s.sendall(b"[" * 5000 + b"\n")
+        self.assertEqual(c.line()["error"], "bad_request")
+        for rid, echo in ((7, 7), ("abc", "abc"), ("x" * 65, None), (2 ** 60, None), (True, None), ([1], None),
+                          ({"a": 1}, None), (1.5, None)):
+            c.s.sendall((json.dumps({"op": "ping", "id": rid}) + "\n").encode())
+            got = c.line()
+            self.assertTrue(got["ok"])
+            self.assertEqual(got["id"], echo, rid)
         c.close()
 
     def test_too_many_requests_are_slowed(self):
@@ -658,18 +748,29 @@ class Limits(PhoneBase):
         self.assertTrue(any(g.get("error") == "slow_down" for g in got))
         c.close()
 
-    def test_connections_are_capped(self):
+    def test_a_stranger_holding_connections_open_cannot_lock_the_phone_out(self):
         h, ident, key = self.paired()
         raw = [socket.create_connection(("127.0.0.1", self.port), timeout=5)
-               for _ in range(sl.PHONE_MAX_CONN_PER_IP + 1)]
+               for _ in range(sl.PHONE_MAX_HALF_OPEN_PER_IP + 1)]
+        self.addCleanup(lambda: [s.close() for s in raw])
         try:
-            raw[-1].settimeout(3)
-            self.assertEqual(raw[-1].recv(10), b"")                 # closed at once, nothing said
+            raw[0].settimeout(3)
+            self.assertEqual(raw[0].recv(10), b"")                  # the oldest made room, nothing said
         except (ConnectionResetError, ConnectionAbortedError):
             pass
-        finally:
-            for s in raw:
-                s.close()
+        t0 = time.time()
+        c = Conn(self.port, ident, key)                             # the phone still gets in, at once
+        self.assertTrue(c.ask("ping")["ok"])
+        self.assertLess(time.time() - t0, 2)
+        c.close()
+
+    def test_finished_connections_are_capped(self):
+        h, ident, key = self.paired()
+        cs = [Conn(self.port, ident, key) for _ in range(sl.PHONE_MAX_CONN_PER_IP)]
+        self.addCleanup(lambda: [c.close() for c in cs])
+        for c in cs:
+            self.assertTrue(c.ask("ping")["ok"])
+        self.assertTrue(self.refused(self.port, ident, key))       # a fifth from the same address is closed
 
     def test_a_silent_connection_is_dropped_after_the_handshake_time(self):
         h, ident, key = self.paired()
@@ -694,18 +795,70 @@ class Limits(PhoneBase):
         self.assertTrue(c.ask("ping")["ok"])
         c.close()
 
+    def test_bans_expire_and_stay_bounded(self):
+        h, ident, key = self.paired()
+        with h.lock:
+            h.banned.update({"10.0.0.%d" % i: time.time() - 1 for i in range(50)})
+        h.refresh()
+        self.assertFalse(any(k.startswith("10.0.0.") for k in h.banned if isinstance(k, str)))
+        for i in range(sl.PHONE_BANNED_MAX + 200):
+            h.fails[str(i)] = [time.time()] * sl.PHONE_FAILS[0]
+            h.failed(str(i))
+        self.assertLessEqual(len(h.banned), sl.PHONE_BANNED_MAX)
+
+    def test_an_address_shared_by_several_phones_is_never_banned_whole(self):
+        h, ident, key = self.paired()
+        ident2, key2, _ = self.pair(self.open_pairing(), name="Tablet")
+        for i, k in ((ident, key), (ident2, key2)):
+            c = Conn(self.port, i, k)
+            c.ask("ping")
+            c.close()
+        self.assertTrue(h.is_shared("127.0.0.1"))                   # two phones came from this one address
+        for _ in range(sl.PHONE_FAILS[0]):
+            self.refused(self.port, ident2, b"z" * 32)              # the tablet keeps failing (an old key)
+        self.assertTrue(self.until(lambda: ("127.0.0.1", ident2) in h.banned))
+        self.assertNotIn("127.0.0.1", h.banned)
+        c = Conn(self.port, ident, key)                             # the phone still gets in
+        self.assertTrue(c.ask("ping")["ok"])
+        c.close()
+        self.assertTrue(self.refused(self.port, ident2, key2))     # the tablet waits out its minute
+
 
 class OwnNetworks(PhoneBase):
     def test_who_may_connect(self):
-        nets = sl.phone_networks({})
+        nets = sl.phone_networks({})                                # this computer has Tailscale (fd7a:115c:a1e0::5)
         for ip in ("192.168.1.5", "10.1.2.3", "172.20.0.1", "127.0.0.1", "100.101.102.103", "fd7a:115c:a1e0::9",
                    "fe80::1%eth0", "::ffff:192.168.1.5", "::1"):
             self.assertTrue(sl.phone_peer_ok(ip, nets), ip)
         for ip in ("8.8.8.8", "203.0.113.5", "2001:4860::8888", "::ffff:8.8.8.8", "not an address"):
             self.assertFalse(sl.phone_peer_ok(ip, nets), ip)
-        more = sl.phone_networks({"phone": {"networks": ["203.0.113.0/24", "0.0.0.0/0", "::/0", "junk"]}})
-        self.assertTrue(sl.phone_peer_ok("203.0.113.5", more))      # a VPN range the person added
-        self.assertFalse(sl.phone_peer_ok("8.8.8.8", more))         # never "everyone"
+
+    def test_shared_provider_addresses_count_only_with_tailscale_here(self):
+        self.assertFalse(sl.phone_peer_ok("100.101.102.103", sl.phone_networks({}, tailscale=False)))
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_PHONE_ADDRS": "192.168.1.20,100.101.102.103"}):
+            self.assertFalse(sl.tailscale_here())                   # a 100.x address alone may be the provider's
+            self.assertEqual(sl.phone_addresses({}), ["192.168.1.20"])
+            self.assertTrue(sl.phone_peer_ok("100.101.102.103", sl.phone_networks(
+                {"phone": {"networks": ["100.64.0.0/10"]}})))       # unless the person adds it
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_PHONE_ADDRS": "192.168.1.20,100.101.102.103,"
+                                                                          "fd7a:115c:a1e0::5"}):
+            self.assertTrue(sl.tailscale_here())
+
+    def test_config_can_never_add_a_public_range(self):
+        nets = sl.phone_networks({"phone": {"networks": ["0.0.0.0/0", "::/0", "8.8.8.0/24", "203.0.113.0/24",
+                                                         "2001:4860::/32", "junk"] +
+                                                        ["%d.0.0.0/8" % i for i in range(256)]}}, tailscale=False)
+        for ip in ("8.8.8.8", "203.0.113.5", "1.1.1.1", "2001:4860::8888", "100.101.102.103"):
+            self.assertFalse(sl.phone_peer_ok(ip, nets), ip)
+        many = sl.phone_networks({"phone": {"networks": ["100.64.%d.0/24" % i for i in range(40)]}}, tailscale=False)
+        self.assertEqual(len(many), len(sl.phone_networks({}, tailscale=False)) + sl.PHONE_NETWORKS_MAX)
+
+    def test_addresses_are_found_without_a_name_lookup(self):
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "0"}), \
+                mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("a lookup")), \
+                mock.patch.object(socket, "gethostbyname", side_effect=AssertionError("a lookup")):
+            sl._local_addresses()
+            sl.tailscale_here()
 
     def test_the_code_carries_the_home_and_tailscale_addresses(self):
         self.assertEqual(sl.phone_addresses({}), ["192.168.1.20", "100.101.102.103", "fd7a:115c:a1e0::5"])
