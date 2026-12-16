@@ -417,6 +417,37 @@ class Overnight(Base):
                                   str(os.getpid()), "--mem", "30")[0], 0)
 
 
+class KeepAwake(Base):
+    def test_the_hold_ends_with_the_job(self):
+        job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
+        fake = None
+        if sys.platform.startswith("linux"):              # a stand-in systemd-inhibit: drops its options, runs the rest
+            fake = os.path.join(self.home, "systemd-inhibit")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nshift 4\nexec \"$@\"\n")
+            os.chmod(fake, 0o755)
+        with mock.patch.object(sl.shutil, "which", lambda n: fake if n == "systemd-inhibit" else shutil.which(n)):
+            h = sl.keep_awake(job.pid)
+        if os.name == "nt":
+            self.assertEqual(h, "win")
+            sl.release_awake(h)
+            job.wait()
+            return
+        self.assertIsNotNone(h)
+        job.wait()
+        h.wait(20)                                        # it ends by itself with the job, even if nobody releases it
+        self.assertIsNotNone(h.returncode)
+
+    def test_pausable_is_recorded(self):
+        code, out = self.cli("claim", "--overnight", "--owner", "n", "--job", "nightly", "--minutes", "30", "--pid",
+                             str(os.getpid()), "--mem", "1", env={"STUDIO_LOCK_FAKE_LIVE": "cpu=5,avail=40,gpu=0"})
+        b = self.read_board()
+        self.assertIs((b["holds"] or b["queue"])[0]["pausable"], True, out)
+        self.board(holds=[self.hold(47)])
+        code, out = self.cli("start", "--pausable", "--owner", "a", "--mem", "4", "--", *self.py("pass"))
+        self.assertIs(self.ticket(self.ticket_id(out))["pausable"], True)
+
+
 class Stuck(Base):
     def test_flagged_never_stopped_and_memory_reconsidered(self):
         self.in_home()

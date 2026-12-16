@@ -1594,7 +1594,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 "host": socket.gethostname(), "mem_gb": c["mem_gb"], "gpu": c["gpu"],
                 "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
         hold.update(cores)
-        hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in")})
+        hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in",
+                                                             "pausable")})
         if cmd_key:
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
@@ -2719,6 +2720,41 @@ def job_env(token=None):
     return env
 
 
+def keep_awake(pid):
+    """Hold the computer awake (the display may still sleep) while process pid runs. Returns what release_awake
+    needs, or None where there's no way. The hold can't outlive the job: on Windows it belongs to this thread (and
+    ends with this process); on macOS caffeinate and on Linux systemd-inhibit watch the job's pid and end with it."""
+    try:
+        q = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                 start_new_session=True)
+        if IS_WIN:
+            import ctypes
+            return "win" if ctypes.windll.kernel32.SetThreadExecutionState(0x80000001) else None   # system needed
+        if sys.platform == "darwin":
+            c = shutil.which("caffeinate") or "/usr/bin/caffeinate"
+            return subprocess.Popen([c, "-i", "-w", str(pid)], **q) if os.path.exists(c) else None
+        si = shutil.which("systemd-inhibit")
+        if si:
+            return subprocess.Popen([si, "--what=sleep", "--who=Studio Lock", "--why=a job is running",
+                                     "--mode=block", "sh", "-c", 'while kill -0 "$0" 2>/dev/null; do sleep 5; done',
+                                     str(pid)], **q)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
+def release_awake(h):
+    try:
+        if h == "win":
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+        elif h is not None:
+            h.terminate()
+            h.wait(5)
+    except (OSError, AttributeError, ValueError, subprocess.TimeoutExpired):
+        pass
+
+
 def _subreaper():
     """Linux: orphans of the job come back to this process instead of init, so leftovers can be found."""
     try:
@@ -2776,6 +2812,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
             on_start(p.pid)
         except Exception:
             pass
+    awake = keep_awake(p.pid) if v4 and load_config(config_path()).get("keep_awake", True) else None
     tail, lock, pumps = collections.deque(), threading.Lock(), []
     for fp, _, dst in files:
         pumps.append(threading.Thread(target=_follow, args=(fp, dst, tail, lock, done), daemon=True))
@@ -2810,6 +2847,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
         except KeyboardInterrupt:                       # Ctrl+C reached the job too: it decides, Studio Lock waits
             continue
     stop.set()
+    release_awake(awake)                                # before cleanup, so the helper is never taken for a leftover
     t.join(25)
     end, end_awake, _ = clocks()
     wall = max(0.001, end - start)
@@ -3970,8 +4008,10 @@ def zero_flags(a, command):
 
 def job_extra(a):
     """What a job's own flags add to its queue entry and booking (milestone 3)."""
+    night = getattr(a, "overnight", False)
     return {"level": getattr(a, "priority", None), "ready_by": getattr(a, "ready_by", None),
-            "lane": "overnight" if getattr(a, "overnight", False) else None}
+            "lane": "overnight" if night else None, "pausable": True if night or getattr(a, "pausable", False)
+            else None}
 
 
 def run_command(cfg, a, command):
@@ -4432,19 +4472,29 @@ OVERNIGHT_STAGGER_MINUTES = 10
 IDLE_CPU_PERCENT = 25
 
 
+def not_away(b, pres, lv):
+    """Why the person (or their work) may still need the computer, or None when they're away or it's idle. One small
+    place, so later signals (camera or microphone in use, a full-screen app, screen sharing) slot in here."""
+    state = (pres or {}).get("state")
+    if state == "active":
+        return "you are at the computer"
+    if state == "away":
+        return None
+    day = next((h for h in b["holds"] if h.get("lane") != "overnight"), None)
+    if day:
+        return "the computer isn't idle (%s is running %r)" % (day["owner"], day["job"])
+    if lv.get("cpu") is None or lv["cpu"] > IDLE_CPU_PERCENT:
+        return "the computer isn't idle (processor at %s)" % (
+            "an unknown load" if lv.get("cpu") is None else "%.0f%%" % lv["cpu"])
+    return None
+
+
 def overnight_refusal(b, pres, lv, mode):
     if mode["mode"] != "normal":
         return "overnight lane: the person at this computer set it to %s" % mode["mode"]
-    state = (pres or {}).get("state")
-    if state == "active":
-        return "overnight lane: you are at the computer, so overnight jobs wait until you are away"
-    if state != "away":
-        day = next((h for h in b["holds"] if h.get("lane") != "overnight"), None)
-        if day:
-            return "overnight lane: waits until the computer is idle (%s is running %r)" % (day["owner"], day["job"])
-        if lv.get("cpu") is None or lv["cpu"] > IDLE_CPU_PERCENT:
-            return "overnight lane: waits until the computer is idle (processor at %s)" % (
-                "an unknown load" if lv.get("cpu") is None else "%.0f%%" % lv["cpu"])
+    why = not_away(b, pres, lv)
+    if why:
+        return "overnight lane: waits until you are away or the computer is idle (%s)" % why
     last = [awake_minutes_since(h.get("started"), h.get("clock")) for h in b["holds"] if h.get("lane") == "overnight"]
     last = [x for x in last if x is not None and x < OVERNIGHT_STAGGER_MINUTES]
     if last:
@@ -4622,6 +4672,7 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
          "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
          "command": list(command), "cwd": cwd, "level": getattr(a, "priority", None),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
+         "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "created": iso(), "host": socket.gethostname(), "v": __version__}
     try:                                                # a `run --ticket` just refused keeps its place in line
         with BoardLock():
@@ -4701,7 +4752,8 @@ def run_ticket(tid):
     a = argparse.Namespace(owner=t["owner"], job=t["job"], task_type=t["type"], minutes=float(t["minutes"]),
                            resources=t["resources"], cpu=t.get("cpu"), mem=t.get("mem"), gpu=t.get("gpu"))
     extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
-             "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since")}
+             "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
+             "pausable": t.get("pausable") or None}
     v4 = v4_owner(a.owner)
     c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), t["command"])
     plan, last = wsl_plan(), None
@@ -4799,7 +4851,8 @@ def _ticket_wsl(t, plan):
                     ("--ready-by", t.get("ready_by"))):
         if v is not None:
             argv += [flag, str(v)]
-    argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else [])
+    argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
+        ["--pausable"] if t.get("pausable") else [])
     return wsl_forward(argv + ["--"] + list(t["command"]), plan)
 
 
@@ -5124,7 +5177,7 @@ def mcp_call(name, args):
                 a = argparse.Namespace(owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
                                        job=args.get("job"), minutes=args.get("minutes"), task_type=args.get("type"),
                                        resources=args.get("resources") or [], cpu=None, mem=None, gpu=False,
-                                       priority=lvl, overnight=bool(args.get("overnight")),
+                                       priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
                                        ready_by=parse_ready_by(args.get("ready_by")))
                 t = start_ticket(cfg, a, command, zero_flags(a, command))
             finally:
@@ -5251,6 +5304,8 @@ def main(argv=None):
                        "is away or the computer is idle, never several at once")
         p.add_argument("--ready-by", help="when the result is needed (HH:MM, or a date and time); it moves up as "
                        "the time nears")
+        p.add_argument("--pausable", action="store_true", help="may be paused (never stopped) for urgent work in "
+                       "a later version; overnight jobs are pausable already")
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
     c.add_argument("--pid", type=int, required=True, help="the job's process id")
