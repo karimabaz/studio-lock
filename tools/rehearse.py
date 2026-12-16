@@ -84,6 +84,7 @@ GROWER = ('import os, sys, time\nf, cap = sys.argv[1], int(sys.argv[2])\nkeep, n
           '    n += 1\n    if len(keep) < cap and n % 2 == 0:\n        keep.append(bytes([n % 251 + 1]) * (16 << 20))\n'
           '    open(f + ".tmp", "w").write(str(n))\n    os.replace(f + ".tmp", f)\n    time.sleep(0.1)\n'
           'print("GROWER DONE", len(keep))\n')
+PLACE_VARS = {"XDG_CONFIG_HOME", "TMPDIR", "TEMP", "TMP"}
 BOOKING = re.compile(r"booking ([0-9a-f]{6,})")
 
 
@@ -199,6 +200,16 @@ def alive(pid):
             return f.read().rsplit(")", 1)[1].split()[0] != "Z"
     except (OSError, IndexError):
         return True
+
+
+def zombie(pid):
+    """Linux: has this process ended without its parent collecting it yet? In a container whose first process never
+    collects orphans, an orphan stays like this for good, and every Studio Lock counts it as still running."""
+    try:
+        with open("/proc/%d/stat" % int(pid)) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError, ValueError, TypeError):
+        return False
 
 
 def wait_for(fn, seconds, step=0.1):
@@ -387,7 +398,7 @@ class Rehearsal:
         env.update(extra)
         for k, v in env.items():                # the one rule this rehearsal never bends
             pathish = os.sep in v or "/" in v
-            if k.upper().startswith(("STUDIO", "PHONE_LOCK", "XDG_CONFIG", "TMP", "TEMP")) and pathish and \
+            if (k.upper().startswith(("STUDIO", "PHONE_LOCK")) or k.upper() in PLACE_VARS) and pathish and \
                     not self.inside(v):
                 raise SystemExit("rehearsal stopped before running anything: %s=%s is outside its folder" % (k, v))
         return env
@@ -705,8 +716,14 @@ class Rehearsal:
             if c3 != 75:
                 break
             time.sleep(1)
-        self.t.add(1, "When that job ends, its booking is cleared and the room is free again",
-                   bool(gone) and c3 == 0 and self.hold_of(d, "Rehearsal Run") is None, o3[-300:])
+        if c3 == 75 and zombie(jpid):          # nobody here ever collects the orphan: not Studio Lock's to decide
+            self.t.add(1, "When that job ends, its booking is cleared and the room is free again", "SKIP",
+                       "on this computer an ended orphan is never collected (a container without an init), so "
+                       "every Studio Lock still counts it as running")
+            self.release("v4", "Rehearsal Run", d, h and h.get("id"))
+        else:
+            self.t.add(1, "When that job ends, its booking is cleared and the room is free again",
+                       bool(gone) and c3 == 0 and self.hold_of(d, "Rehearsal Run") is None, o3[-300:])
         self.release("v3", "Rehearsal Z", d, booking(o3))
         ok, why = self.within_budget(d)
         left = [h for h in self.board(d).get("holds", []) if h.get("pid") != keeper.pid]

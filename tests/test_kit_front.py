@@ -38,8 +38,8 @@ def kit_text(owners="B7 BASE"):
 class Build(unittest.TestCase):
     def test_everything_above_the_kit_block_is_studio_lock_4_unchanged(self):
         with open(SCRIPT, encoding="utf-8", newline="") as f:
-            v4 = f.read()
-        text = kit_text()
+            v4 = f.read().replace("\r\n", "\n")          # (a Windows checkout may have CRLF line endings)
+        text = kit_text().replace("\r\n", "\n")
         self.assertTrue(text.startswith(v4[:-len(mk.TAIL)]))
         self.assertTrue(text.endswith(mk.KIT_TAIL))
         self.assertIn('if __name__ == "__main__":', text[-400:])        # a restart looks for its ending there
