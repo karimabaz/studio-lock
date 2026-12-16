@@ -162,6 +162,10 @@ class EventsMapToStates(AgentStateBase):
         self.assertIn("claude@web", p.stdout)
         self.assertIn("needs you", p.stdout)
         self.assertIn('id="agents"', sl.DASHBOARD_HTML)
+        self.assertIn("agents", sl.DASH_CARDS)
+        if hasattr(sl, "phone_report"):                          # what a paired phone reads carries the same list
+            with mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "1"}):
+                self.assertEqual(sl.phone_report(sl.load_config(sl.config_path()))["agents"], rep["agents"])
 
 
 class Privacy(AgentStateBase):

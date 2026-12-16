@@ -32,6 +32,12 @@ them needs a dashboard you started in your own terminal, and Now with Running an
   there, the same check as `studio_lock priority`. In Auto a move is a nudge (Studio Lock puts the job ahead and
   learns from it, like `priority nudge`); in My order your order is the line. High and Urgent jobs, and jobs that
   waited over 30 minutes, still go first. It changes the order only, saved in your signed priorities file.
+- **Phone link:** off, or on with how many phones are paired. "Pair a phone" asks you to type a word in the terminal
+  where you started the dashboard; the question there names the page with the same two words the page shows (for
+  example "blue owl"), so you can tell which page asked. Only then does the page show the code to scan with B7
+  Launcher (once, for 10 minutes), and only to that page. When a phone pairs, the page and the terminal say "Paired:
+  NAME, just now", with "Not my phone? Forget it" to undo it. Two requests to pair at once cancel both; start again.
+  A dashboard started by an agent can't pair a phone.
 
 **Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
 name, and every address needs the page's key: a fresh secret per start, in the address the dashboard prints
@@ -43,6 +49,11 @@ checks keep honest agents honest and make every change visible in the Why view a
 against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
+No open ports and nothing sent anywhere without your permission. Turn on Phone link to see Studio Lock in B7 Launcher:
+encrypted, on your own network, and only with phones you pair. While the dashboard runs it also answers paired phones
+(on port 47823, only from your own network's addresses); with Phone link off it opens nothing but the page itself.
+The phone protocol is in [PHONE-LINK.md](PHONE-LINK.md).
+
 ## The data
 
 Everything on the page comes from one JSON document, available three ways:
@@ -52,8 +63,9 @@ Everything on the page comes from one JSON document, available three ways:
 - `python studio_lock.py report` (prints it once, no server needed)
 - `python studio_lock.py status --json` (the same document)
 
-**For other programs, use `report`.** It is the supported way to read Studio Lock (a phone app's companion, a
-several-computer view, a script). Don't read the files in Studio Lock's home folder: they are private and can change.
+**For other programs, use `report`.** It is the supported way to read Studio Lock (a several-computer view, a
+script). A phone reads the same report over Phone link (PHONE-LINK.md), with no companion program. Don't read the
+files in Studio Lock's home folder: they are private and can change.
 
 - `schema` is the report's shape, now `1`. Adding a field keeps the number; removing or renaming one raises it. Readers
   ignore fields they don't know.
@@ -87,8 +99,9 @@ for a folder (docs/SETUP.md). To notice changes, watch Studio Lock's home folder
 is a file there), then run `report` once.
 
 The example below is the 3.0.0 shape; version 4 adds fields (schema, machine id and name, graphics, disk, guard,
-lockdown, observe, presence, priorities, service, settings, tickets, agents). The full version 4 reference comes with
-the version 4 release.
+lockdown, observe, phone, presence, priorities, service, settings, tickets, agents). `phone` is `{"on": false,
+"phones": 0}`: whether Phone link is on and how many phones are paired, never their names or keys. The full version 4
+reference comes with the version 4 release.
 
 ```json
 {
