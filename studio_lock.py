@@ -4575,12 +4575,19 @@ def dashboard_cleanup(disk=False):
 
 
 def dashboard_command():
-    """How the person starts this file, so the page shows a command they can paste as is."""
+    """(How the person starts this file, a note) for the commands the page shows. The path is quoted (in double
+    quotes on Windows, for cmd and PowerShell alike); a path that can't be shown safely becomes the bare file name,
+    with the note to run it from Studio Lock's folder."""
     py = os.path.basename(sys.executable or "python")
-    py = re.sub(r"(?i)\.exe$", "", py) or "python"
-    here = os.path.dirname(SCRIPT_FILE)
-    where = os.path.basename(SCRIPT_FILE) if os.path.abspath(os.getcwd()) == here else SCRIPT_FILE
-    return "%s %s" % (py, where if re.match(r"^[\w./\\:-]+$", where) else shell_arg(where) or where)
+    py = re.sub(r"(?i)\.exe$", "", py)
+    py = py if re.match(r"^[\w.-]+$", py) else "python"
+    here, name = os.path.dirname(SCRIPT_FILE), os.path.basename(SCRIPT_FILE)
+    if os.path.abspath(os.getcwd()) == here:
+        return "%s %s" % (py, name), ""
+    q = shell_arg(SCRIPT_FILE)
+    if q and IS_WIN:
+        q = '"%s"' % q[1:-1]                            # the safe characters only, so double quotes hold it too
+    return ("%s %s" % (py, q), "") if q else ("%s %s" % (py, name), "Run it from the Studio Lock folder.")
 
 
 def dashboard_server(cfg_path, port, token, person):
@@ -4591,7 +4598,8 @@ def dashboard_server(cfg_path, port, token, person):
     import socketserver
     import urllib.parse
     page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__).replace(
-        "__COMMAND__", json.dumps(dashboard_command()).replace("<", "\\u003c"))
+        "__COMMAND__", json.dumps(dashboard_command()[0]).replace("<", "\\u003c")).replace(
+        "__WHERE__", json.dumps(dashboard_command()[1]))
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
 
     def keyed(headers):
@@ -4723,7 +4731,8 @@ def dashboard_person_sig(token, stamp):
 def dashboard_person_kept(token, given):
     """Was the hand-over a person's run (signed, and made in the last minute)?"""
     import hmac
-    if not isinstance(given, dict) or not isinstance(given.get("time"), (int, float)):
+    if not isinstance(given, dict) or not isinstance(given.get("time"), (int, float)) or \
+            isinstance(given.get("time"), bool) or not math.isfinite(given["time"]):
         return False
     sig = dashboard_person_sig(token, given["time"])
     return bool(sig) and abs(time.time() - given["time"]) <= DASH_HANDOVER_SECONDS and \
@@ -6386,9 +6395,17 @@ def load_priorities():
                                    "terminal."}
 
 
+class _PrioritiesLock(BoardLock):
+    def __enter__(self):
+        try:
+            return super().__enter__()
+        except BoardError as e:
+            raise BoardError(str(e).replace("the board", "the priorities file"), e.kind)
+
+
 def priorities_lock():
     """Held over every read, change and save of priorities.json, so two changes at once both count."""
-    return BoardLock(person_path("priorities.json") + ".lock", wait=15)
+    return _PrioritiesLock(person_path("priorities.json") + ".lock", wait=15)
 
 
 def save_priorities(data):
@@ -8924,7 +8941,8 @@ def _cache_dirs():
     ]
 
 
-BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean"), "build": ("build.gradle", "gradle clean"),
+BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean --manifest-path {file}"),
+              "build": ("build.gradle", "gradle -p {dir} clean"),
               "dist": None, "out": None, ".next": None, ".gradle": None, "__pycache__": None, ".pytest_cache": None,
               ".tox": None, "DerivedData": None, ".build": None}
 
@@ -8932,25 +8950,51 @@ BUILD_DIRS = {"node_modules": None, "target": ("Cargo.toml", "cargo clean"), "bu
 UNSAFE_ARG = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029;&|`$<>(){}\"']")   # a name with any of these gets no command at all
 
 
+DASH_LIKE = re.compile("^[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")   # a leading dash reads as an option
+
+
+def _win_safe(ch):
+    """PowerShell: letters and digits (any script), space and . _ - : \\ / only. Quotes of any kind (it reads the
+    curly ones as quotes too), commas (an array), # and dash-like characters other than "-" never pass."""
+    import unicodedata
+    return ch in " ._-:\\/" or (ch.isalnum() and unicodedata.category(ch)[0] in "LN")
+
+
 def shell_arg(text):
     """One path or model name, quoted for the shell the person pastes into (PowerShell on Windows, a POSIX shell
-    elsewhere), or None when it holds a control character or a shell metacharacter: a folder or model name can be
-    chosen by an agent, so a suggested command must never carry one."""
+    elsewhere), or None when it holds anything that could change the command: a folder or model name can be chosen
+    by an agent, so a suggested command must never carry one."""
     text = str(text)
-    if not text or text.startswith("-") or UNSAFE_ARG.search(text) or (not IS_WIN and "\\" in text):
+    if not text or DASH_LIKE.match(text) or UNSAFE_ARG.search(text):
         return None
-    if IS_WIN:                                          # quoted only when it needs it, like shlex.quote
-        return text if re.match(r"^[\w./\\:+=,-]+$", text) else "'" + text.replace("'", "''") + "'"
+    if IS_WIN:                                          # always quoted, from a short list of safe characters
+        return "'%s'" % text if all(_win_safe(ch) for ch in text) else None
+    if "\\" in text:
+        return None
     import shlex
     return shlex.quote(text)
 
 
-def in_folder(folder, command):
-    """A tool's own command, run in that folder: cd -- 'DIR' && ..., or None (see shell_arg)."""
-    q = shell_arg(folder)
-    if q is None:
+def build_command(folder, rule):
+    """A build folder's own clean command, aimed at its project by an argument (never a cd that could fail and
+    leave the command running somewhere else), or None (see shell_arg)."""
+    q = shell_arg(os.path.join(folder, rule[0]) if "{file}" in rule[1] else folder)
+    return rule[1].replace("{file}", q).replace("{dir}", q) if q else None
+
+
+def ollama_name(rel):
+    """A model's name from its manifest's path under manifests/: HOST/NAMESPACE/MODEL/TAG. Ollama's own short form
+    drops only registry.ollama.ai/library/, so another namespace or host is kept (evilns/llama3:latest,
+    hf.co/user/repo:tag) and the command names the very model whose file was found."""
+    parts = [x for x in re.split(r"[\\/]", rel) if x]
+    if len(parts) < 3:
         return None
-    return "Set-Location -LiteralPath %s; %s" % (q, command) if IS_WIN else "cd -- %s && %s" % (q, command)
+    host, path, tag = parts[0], parts[1:-1], parts[-1]
+    if host == "registry.ollama.ai":
+        name = "/".join(path[1:] if path[0] == "library" and len(path) > 1 else path)
+    else:
+        name = "/".join([host] + path)
+    return "%s:%s" % (name, tag)
 
 
 def disk_report(roots=(), as_json=False, unused_days=30):
@@ -9029,7 +9073,7 @@ def disk_items(roots=(), unused_days=30):
                     if rule and not any(n.startswith(rule[0]) for n in names):
                         continue
                     gb, done = _size(e.path, min(end, time.time() + SCAN_SECONDS))
-                    cmd = in_folder(d, rule[1]) if rule else None
+                    cmd = build_command(d, rule) if rule else None
                     add("build output", e.path, gb, done, cmd, unsafe=bool(rule) and cmd is None)
                 elif depth < 4:
                     stack.append((e.path, depth + 1))
@@ -9058,7 +9102,7 @@ def disk_items(roots=(), unused_days=30):
                         gb = sum(float(x.get("size") or 0) for x in layers) / 2 ** 30
                     except (TypeError, ValueError, AttributeError):
                         continue
-                    model = "%s:%s" % (os.path.basename(dp), f)
+                    model = ollama_name(os.path.relpath(mp, man))
                     if days is not None and days >= unused_days:
                         q = shell_arg(model)
                         add(kind, mp, gb, True, " ".join(x.replace("{model}", q) for x in tool["remove"])
@@ -10729,7 +10773,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <script>
 "use strict";
 const SETTINGS = __SETTINGS__;
-const CMD = __COMMAND__;
+const CMD = __COMMAND__, WHERE = __WHERE__;
 const DARK = matchMedia("(prefers-color-scheme: dark)");   /* "system" follows prefers-color-scheme, live */
 function paint() { const r = document.documentElement; r.dataset.theme = SETTINGS.theme === "system" ? (DARK.matches ? "dark" : "light") : SETTINGS.theme; r.dataset.density = SETTINGS.density; }
 DARK.addEventListener("change", paint);
@@ -10999,7 +11043,7 @@ function cmdBox(text, label) {
   box.append(el("code", null, text), b);
   return box;
 }
-for (const box of document.querySelectorAll("[data-cmd]")) box.replaceWith(cmdBox(CMD + " " + box.dataset.cmd, "the " + box.dataset.cmd + " command"));
+for (const box of document.querySelectorAll("[data-cmd]")) box.replaceWith(cmdBox(CMD + " " + box.dataset.cmd, "the " + box.dataset.cmd + " command"), WHERE ? el("p", "note", WHERE) : "");
 
 /* glass: shows the person a command for their own terminal; it calls nothing */
 $("glass-btn").addEventListener("click", () => $("glass").showModal());

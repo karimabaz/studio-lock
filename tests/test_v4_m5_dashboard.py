@@ -368,6 +368,13 @@ class Reorder(Page):
         self.assertEqual(d["owners"], {"x": "high"})                         # kept: read again under the lock
         self.assertEqual(len(d["nudges"]), 1)
 
+    def test_a_busy_priorities_file_says_so(self):
+        with sl.priorities_lock():
+            with self.assertRaises(sl.BoardError) as e:
+                with sl._PrioritiesLock(os.path.join(self.home, "priorities.json.lock"), wait=0.5):
+                    pass
+        self.assertIn("the priorities file stayed locked", str(e.exception))
+
     def test_the_terminal_reads_again_after_the_confirm(self):
         def confirm(what, **k):
             sl.save_priorities({"nudges": [{"time": sl.iso(), "a": ["a", "build", "x"], "b": ["b", "build", "x"]}]})
@@ -385,17 +392,46 @@ class Cleanup(Base):
         self.in_home()
 
     def test_names_never_become_commands(self):
-        bad = ["-rf", "--all", "a;curl x|sh;echo", "a$(id)", "a`id`", "a\nb", "a&b", "a|b", "a'b", 'a"b', "a\u2028b", "a\x1bb"]
+        bad = ["-rf", "--all", "\u2013rf", "\u2014all", "\u2212x", "a;curl x|sh;echo", "a$(id)", "a`id`", "a\nb",
+               "a&b", "a|b", "a'b", 'a"b', "a\u2028b", "a\x1bb"]
         for name in bad:
             self.assertIsNone(sl.shell_arg(name), name)
-            self.assertIsNone(sl.in_folder(name, "cargo clean"), name)
-        q = sl.shell_arg("my proj/llama3:8b")
-        self.assertEqual(q, "'my proj/llama3:8b'")
+            self.assertIsNone(sl.build_command(name, ("Cargo.toml", "cargo clean --manifest-path {file}")), name)
+        for win in (False, True):
+            with mock.patch.object(sl, "IS_WIN", win):
+                self.assertEqual(sl.shell_arg("my proj/llama3:8b"), "'my proj/llama3:8b'")
         if os.name != "nt":
-            self.assertEqual(sl.in_folder("/x/my proj", "cargo clean"), "cd -- '/x/my proj' && cargo clean")
-        else:
-            self.assertEqual(sl.in_folder("C:\\x\\my proj", "cargo clean"),
-                             "Set-Location -LiteralPath 'C:\\x\\my proj'; cargo clean")
+            self.assertEqual(sl.build_command("/x/my proj", ("Cargo.toml", "cargo clean --manifest-path {file}")),
+                             "cargo clean --manifest-path '/x/my proj/Cargo.toml'")
+            self.assertEqual(sl.build_command("/x/app", ("build.gradle", "gradle -p {dir} clean")),
+                             "gradle -p /x/app clean")
+
+    def test_powershell_gets_only_safe_quoted_names(self):
+        with mock.patch.object(sl, "IS_WIN", True):
+            for name in ("llama3:latest,mistral", "llama3\u2019 #", "a\u2018 -f #", "a\u201c", "a\u201e", "a\u201b",
+                         "#x", "a#b", "\u2013rf", "a\u2015b", "a\u00ab", "a@b", "a=b", "a+b", "a%b", "a~b"):
+                self.assertIsNone(sl.shell_arg(name), ascii(name))
+            self.assertEqual(sl.shell_arg("llama3:8b"), "'llama3:8b'")              # always quoted
+            self.assertEqual(sl.shell_arg("C:\\x\\my proj"), "'C:\\x\\my proj'")
+            self.assertEqual(sl.shell_arg("caf\u00e9-mod\u00e8le"), "'caf\u00e9-mod\u00e8le'")
+
+    def test_the_model_named_is_the_one_found(self):
+        j = lambda *p: os.path.join(*p)
+        self.assertEqual(sl.ollama_name(j("registry.ollama.ai", "library", "llama3", "8b")), "llama3:8b")
+        self.assertEqual(sl.ollama_name(j("registry.ollama.ai", "evilns", "llama3", "latest")), "evilns/llama3:latest")
+        self.assertEqual(sl.ollama_name(j("hf.co", "user", "repo-GGUF", "Q4_K_M")), "hf.co/user/repo-GGUF:Q4_K_M")
+        self.assertIsNone(sl.ollama_name("8b"))
+
+    def test_the_page_shows_a_safe_way_to_run_it(self):
+        with mock.patch.object(sl, "SCRIPT_FILE", os.path.join(self.home, "odd'name", "studio_lock.py")):
+            for win in (False, True):
+                with mock.patch.object(sl, "IS_WIN", win):
+                    cmd, note = sl.dashboard_command()
+                    self.assertTrue(cmd.endswith(" studio_lock.py"), cmd)
+                    self.assertEqual(note, "Run it from the Studio Lock folder.")
+        with mock.patch.object(sl, "SCRIPT_FILE", "C:\\Tools\\Studio Lock\\studio_lock.py"), \
+                mock.patch.object(sl, "IS_WIN", True):
+            self.assertTrue(sl.dashboard_command()[0].endswith(' "C:\\Tools\\Studio Lock\\studio_lock.py"'))
 
     @unittest.skipIf(os.name == "nt", "these characters can't be in Windows file names")
     def test_planted_names_in_the_disk_report_get_no_command(self):
@@ -484,6 +520,11 @@ class PersonSession(Base):
     def test_only_a_confirmed_start_may_reorder(self):
         self.assertTrue(self.run_dashboard(True))
         self.assertFalse(self.run_dashboard(False))
+
+    def test_a_strange_hand_over_time_is_simply_not_the_persons(self):
+        sl.person_key(create=True)
+        for t in (float("nan"), float("inf"), -float("inf"), True, "1", None):
+            self.assertFalse(sl.dashboard_person_kept(TOKEN, {"sig": "0" * 64, "time": t}), t)
 
     def test_a_handed_over_flag_counts_only_when_signed(self):
         sl.person_key(create=True)
