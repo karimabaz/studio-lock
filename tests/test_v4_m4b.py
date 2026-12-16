@@ -146,5 +146,63 @@ class Catalog(Base):
         self.assertEqual(self.relief(cmd="LM Studio"), [["lms", "unload", "--all"]])
 
 
+LOCKER = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport studio_lock as sl\nf = sys.argv[2]\n"
+          "for _ in range(int(sys.argv[3])):\n    with sl.BoardLock(f + '.lock', wait=60):\n"
+          "        n = int(open(f).read()) if os.path.exists(f) else 0\n"
+          "        open(f + '.tmp', 'w').write(str(n + 1))\n        sl.replace_retry(f + '.tmp', f)\n")
+
+
+class BoardLockSafety(Base):
+    """Review of M4a, blocker 1: a lock that changed hands is never taken away, and a release retries on Windows."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        self.lock = os.path.join(self.home, "x.lock")
+
+    def write(self, text):
+        with open(self.lock, "w") as f:
+            f.write(text)
+
+    def test_a_breaker_never_takes_a_lock_that_changed_hands(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.write("%d stale" % dead.pid)                            # B reads this stale lock...
+        live = "%d live" % os.getpid()
+        self.write(live)                                             # ...but E broke it and took the lock
+        self.assertFalse(sl.BoardLock(self.lock)._take_aside("%d stale" % dead.pid))
+        with open(self.lock) as f:
+            self.assertEqual(f.read(), live)                         # E keeps it
+        self.write("%d stale" % dead.pid)
+        with sl.BoardLock(self.lock, wait=5):                        # a really stale one is broken
+            pass
+        self.assertFalse(os.path.exists(self.lock))
+        self.assertFalse(os.path.exists(self.lock + ".break"))
+
+    def test_a_release_retries_a_rename_that_fails_for_a_moment(self):
+        real, fails = os.rename, [2]
+
+        def flaky(a, b):
+            if fails[0]:
+                fails[0] -= 1
+                raise PermissionError("open elsewhere")
+            return real(a, b)
+        bl = sl.BoardLock(self.lock, wait=5)
+        bl.__enter__()
+        with mock.patch.object(sl.os, "rename", flaky):
+            bl.__exit__(None, None, None)
+        self.assertFalse(os.path.exists(self.lock))
+
+    def test_many_processes_never_hold_it_together(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.write("%d stale" % dead.pid)
+        f = os.path.join(self.home, "count")
+        ps = [subprocess.Popen([sys.executable, "-c", LOCKER, os.path.dirname(SCRIPT), f, "25"]) for _ in range(6)]
+        for p in ps:
+            self.assertEqual(p.wait(120), 0)
+        with open(f) as x:
+            self.assertEqual(int(x.read()), 150)                     # no increment lost: never two holders
+
+
 if __name__ == "__main__":
     unittest.main()

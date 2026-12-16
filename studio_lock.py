@@ -769,7 +769,11 @@ class BoardError(Exception):
 
 class BoardLock:
     """A short lock on the board. It appears with its holder's pid and a token already in it, it is broken only when
-    its holder's process is gone (or after 10 minutes), and a holder only ever removes a lock holding its own token."""
+    its holder's process is gone (or after 10 minutes), and a holder only ever removes a lock holding its own token.
+    Breaking a lock and releasing one happen under a second, tiny lock (PATH.break, held for milliseconds), and the
+    lock is read again under it, so a lock that changed hands meanwhile is never taken away. On Windows a rename
+    fails while someone has the file open for a moment, so it is retried. The lock file itself is the same as Studio
+    Lock 3's: v3 and the kit take and honor it unchanged."""
     def __init__(self, lock=None, wait=30):
         self.path, self.wait = lock or board_path() + ".lock", wait     # other files use the same kind of lock
         self.token = "%d %s" % (os.getpid(), uuid.uuid4().hex)
@@ -782,23 +786,61 @@ class BoardLock:
         except OSError:
             return None
 
-    def _take_aside(self, expect):
-        aside = self.path + ".aside.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
-        try:
-            os.rename(self.path, aside)
-        except OSError:
-            return False
-        if self._read(aside) == expect:
+    def _mutex(self, wait=2.0):
+        """Take PATH.break, or None. One left by a crash (it is held for milliseconds) is cleared after 10 s."""
+        m, deadline = self.path + ".break", time.time() + wait
+        while True:
             try:
-                os.remove(aside)
+                os.close(os.open(m, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                return m
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(m) > 10:
+                        os.remove(m)
+                        continue
+                except OSError:
+                    pass
+            except OSError:
+                return None
+            if time.time() > deadline:
+                return None
+            time.sleep(0.01)
+
+    def _take_aside(self, expect):
+        """Remove the lock if it still holds `expect`. Called only under PATH.break."""
+        m = self._mutex()
+        if m is None:
+            return False
+        try:
+            if self._read(self.path) != expect:
+                return False                            # it changed hands: never take a live lock
+            aside = self.path + ".aside.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+            for attempt in range(40):
+                try:
+                    os.rename(self.path, aside)
+                    break
+                except PermissionError:                 # Windows: open elsewhere for a moment
+                    time.sleep(0.05)
+                except OSError:
+                    return False
+            else:
+                return False
+            if self._read(aside) == expect:
+                try:
+                    os.remove(aside)
+                except OSError:
+                    pass
+                return True
+            try:
+                place(aside, self.path)                 # only a Studio Lock 3 breaker could have changed it
             except OSError:
                 pass
-            return True
-        try:
-            place(aside, self.path)
-        except OSError:
-            pass
-        return False
+            return False
+        finally:
+            try:
+                os.remove(m)
+            except OSError:
+                pass
 
     def __enter__(self):
         try:
@@ -835,8 +877,11 @@ class BoardLock:
             time.sleep(0.05)
 
     def __exit__(self, *exc):
-        if self._read(self.path) == self.token:
-            self._take_aside(self.token)
+        for attempt in range(5):
+            held = self._read(self.path)
+            if held is not None and held != self.token or self._take_aside(self.token):
+                return
+            time.sleep(0.05)
 
 
 def load_board():
