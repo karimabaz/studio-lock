@@ -280,6 +280,34 @@ class OwnerSwitch(Base):
         self.assertEqual(self.claim("a", "x", "--mem", "1", env=env)[0], 0)
 
 
+class LegacySheets(Base):
+    def sheet(self, name, **fields):
+        p = os.path.join(self.home, name)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(dict({"app": "Health Trail", "job": "install", "started": sl.iso(), "expected_minutes": 10,
+                            "pid": os.getpid(), "machine": socket.gethostname()}, **fields), f)
+        return p
+
+    def test_the_kit_phone_sheet_and_a_v2_whole_pc_sheet(self):
+        phone, pc = self.sheet("phone_lock.json"), self.sheet("studio_lock.json", app="Studio Lock v3")
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            json.dump({"auto_detect": False, "machine": {"keep_cores": 4, "keep_memory_gb": 16},
+                       "legacy_pc_sheet": pc, "resources": {"phone": {"legacy_sheet": phone}}}, f)
+        for env in ({}, self.v4()):
+            code, out = self.claim("a", "x", "phone", "--mem", "1", env=env)
+            self.assertEqual(code, 75, out)
+            self.assertIn("phone is signed out by Health Trail", out)
+            self.assertEqual(self.claim("a", "y", "--mem", "1", env=env)[0], 0, "v3's own mirror doesn't count")
+            self.cli("release", "--owner", "a", "--all")
+        self.sheet("studio_lock.json", app="Old App")
+        code, out = self.claim("a", "y", "--mem", "1")
+        self.assertEqual(code, 75)
+        self.assertIn("whole computer is held by Old App", out)
+        self.sheet("studio_lock.json", app="Old App", pid=99999999)     # its process is gone: free
+        self.sheet("phone_lock.json", started=sl.iso(sl.now() - __import__("datetime").timedelta(minutes=80)))
+        self.assertEqual(self.claim("a", "x", "phone", "--mem", "1")[0], 0)
+
+
 class SmallMachine(Base):
     def setUp(self):
         super().setUp()

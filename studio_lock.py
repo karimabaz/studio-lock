@@ -967,6 +967,48 @@ def set_mode(mode, hours=None, by="command line"):
     return o
 
 
+MIRROR_APP = "Studio Lock v3"                         # the v2 sheet v3 and the kit keep in step for v2 copies
+
+
+def legacy_sheet(p, mirror_ok=False):
+    """Who holds an older Studio Lock's sign-out sheet at path p (the kit's phone_lock.json, or v2's whole-PC
+    studio_lock.json), as text, or None. A sheet whose process is gone or that is an hour past its estimate is free,
+    as the kit judges it. With mirror_ok, v3's own mirror of its bookings doesn't count (they're on the board)."""
+    try:
+        with open(p, encoding="utf-8") as f:
+            s = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return "a sign-out sheet that is being written (%s)" % os.path.basename(p)
+    if not isinstance(s, dict) or (mirror_ok and (s.get("app") or s.get("game")) == MIRROR_APP):
+        return None
+    if s.get("machine", s.get("host")) in (None, socket.gethostname()) and not pid_alive(s.get("pid")):
+        return None
+    try:
+        if (minutes_since(s.get("started")) or 0) > float(s.get("expected_minutes") or 0) + 60:
+            return None
+    except (TypeError, ValueError):
+        pass
+    return "%s (an older Studio Lock's sheet) for %r since %s" % (s.get("app") or s.get("game") or "an app",
+                                                                    s.get("job"), s.get("started"))
+
+
+def legacy_holders(cfg, names):
+    """Why an older sheet stops this job, or None. Config: "legacy_pc_sheet" (v2's whole-PC sheet: any job waits)
+    and, per resource, "legacy_sheet" (for example the kit's phone_lock.json for the test phone)."""
+    if cfg.get("legacy_pc_sheet"):
+        who = legacy_sheet(cfg["legacy_pc_sheet"], mirror_ok=True)
+        if who:
+            return "the whole computer is held by %s" % who
+    for n in names:
+        p = (cfg["resources"].get(n) or {}).get("legacy_sheet")
+        who = legacy_sheet(p) if p else None
+        if who:
+            return "%s is signed out by %s" % (n, who)
+    return None
+
+
 def legacy_slip(name):
     """A live sign-out slip left by Studio Lock 1 or 2 for this resource, or None."""
     try:
@@ -1462,6 +1504,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         if port_of(n) and port_listening(port_of(n)):
             untracked[n] = (untracked.get(n) or []) + ["something listening on port %d" % port_of(n)]
     mode = mode_now()
+    held = legacy_holders(cfg, names)
     me = (owner, job)
     k = planner_knowledge() if v4 else None
     with BoardLock():
@@ -1473,6 +1516,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
         else:
             why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
+        why = held or why
         if not why and k is not None:
             why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m)
         # Soft cores (v4) go on the board as 0, the ask kept in soft_cpu: v3 and the kit sum "cpu" against the
