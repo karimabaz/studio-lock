@@ -2210,10 +2210,14 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             entry.update(seen=iso(), seen_clock=clock_stamp())
             if q is None:
                 b["queue"].append(entry)
+                save_board(b)
             else:
+                was, seen = {x: v for x, v in q.items() if x not in SEEN_KEYS}, minutes_since(q.get("seen"))
                 q.pop("soft_cpu", None)
                 q.update({x: v for x, v in entry.items() if x != "since" or night})
-            save_board(b)
+                if {x: v for x, v in q.items() if x not in SEEN_KEYS} != was or seen is None or \
+                        not 0 <= seen < SEEN_SAVE_MINUTES:
+                    save_board(b)                       # only "seen" would change, and it's fresh: no save
             return False, why
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
                 "started": iso(), "expected_minutes": minutes, "pid": pid, "pid_start": pid_start(pid),
@@ -2237,6 +2241,10 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         b["queue"] = [q for q in b["queue"] if not same(q, me)]
         save_board(b)
         return True, hold
+
+
+SEEN_KEYS = ("seen", "seen_clock")
+SEEN_SAVE_MINUTES = 1.0         # a waiting job's "seen" on the board is refreshed at most this often by itself
 
 
 def waited_minutes(owner, job):

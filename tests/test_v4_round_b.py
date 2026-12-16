@@ -560,5 +560,32 @@ class PlanCache(Base):
                          ["the plan took 250 ms", "ValueError: boom"])
 
 
+class SeenSaves(Base):
+    """B7: a refused try saves the board only when its queue entry changed, or its "seen" is a minute old."""
+    def test_a_fresh_seen_alone_is_no_save(self):
+        self.in_home()
+        self.board(holds=[self.hold(20)])
+        cfg = sl.load_config(sl.config_path())
+        c = {"cpu": 2, "mem_gb": 40.0, "gpu": False, "source": "given"}
+        p = os.path.join(self.home, "board.json")        # each save is a new file put in place: a new inode
+
+        def try_once(mem=40.0):
+            ok, why = sl.try_book(cfg, "a", "export", 5.0, os.getpid(), "test", [], dict(c, mem_gb=mem), "claim")
+            self.assertFalse(ok)
+            self.assertIn("not enough room", why)
+            return os.stat(p).st_ino
+        first = try_once()
+        self.assertEqual(try_once(), first)                     # only "seen" would change: not saved
+        b = self.read_board()
+        b["queue"][0]["seen"] = ago(2)
+        self.board(holds=b["holds"], queue=b["queue"])
+        saved = os.stat(p).st_ino
+        self.assertNotEqual(try_once(), saved)                  # a minute old: refreshed
+        self.assertLess(sl.minutes_since(self.read_board()["queue"][0]["seen"]), 0.5)
+        saved = os.stat(p).st_ino
+        self.assertNotEqual(try_once(mem=39.0), saved)          # the entry itself changed: saved
+        self.assertEqual(self.read_board()["queue"][0]["mem_gb"], 39.0)
+
+
 if __name__ == "__main__":
     unittest.main()
