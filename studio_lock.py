@@ -5516,14 +5516,18 @@ JOB_MAX = 200
 
 
 NAME_BREAKS = re.compile(r"[._/]")
+NAME_PART = re.compile(r"^(?:[a-z0-9#-]*|[A-Za-z][a-z0-9#]*(?:[A-Z][a-z0-9#]+)*)$")   # lowercase words, a ClassName,
+#                                                                                       or a camelCase name
 
 
 def _long(m, names):
     """The long-string rule. With `names` (fingerprints and learning keys), a file or class name such as
     test_payment_gateway_v#.py or com.b7collective.ReaderTest is kept when each of its parts between ".", "_" and
-    "/" is shorter than the rule's 32 characters, so different test files don't all become ***."""
+    "/" is shorter than the rule's 32 characters and reads like a name (lowercase words, or a ClassName), so
+    different test files don't all become ***. A key broken up by "/" or "." (wJalrXUtnFEMI/K7MDENG/bPxRfiCY...)
+    mixes cases and digits inside its parts: still ***."""
     w = m.group(0)
-    if names and NAME_BREAKS.search(w) and all(len(x) < 32 for x in NAME_BREAKS.split(w)):
+    if names and NAME_BREAKS.search(w) and all(len(x) < 32 and NAME_PART.match(x) for x in NAME_BREAKS.split(w)):
         return w
     return "***"
 
