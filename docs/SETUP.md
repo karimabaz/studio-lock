@@ -46,9 +46,27 @@ project (`--project`), any target whose real place, through links, is outside th
 result against the hash from before, and so puts the file back exactly as it was, byte for byte (or removes it if
 setup made it). If anything changed it since (the tool itself, or another tool adding its own entries), undo cuts out
 only Studio Lock's own entries, each marked `studio-lock:setup`, as text, and shows the diff. Nobody else's entries
-are removed, moved or reformatted. A skill or rules file that setup made and someone then edited is left in place.
-A record is dropped only together with the file change it records: if undo did not put a file back (it is gone,
-changed in a way Studio Lock won't guess at, or a skill someone edited), its record stays and undo says why.
+are removed, moved or reformatted. If someone wrote inside Studio Lock's own Markdown block, that block stays (a
+person at a terminal is asked). A skill or rules file that setup made and someone then edited is left in place. A
+file that is gone, or that holds nothing of Studio Lock's any more, is forgotten; any other file undo leaves alone
+keeps its record, and undo says why.
+
+**Trusting the record.** Undo acts only on a record it can trust: each record is signed with Studio Lock's own key
+(the person's key beside the board), its file must be one setup makes (a known tool's user-level file, or a
+project's `AGENTS.md` or skill file) in that file's format, a file is removed only if it still holds Studio Lock's
+mark, and every recorded insertion must be wholly Studio Lock's own text (a whole marked block, or JSON holding only
+its marked entries and a Cursor file's `"version": 1`). A record written by anything else, or one that points
+anywhere else, is reported and left alone, so a planted record can't make undo delete or cut anyone's text.
+
+**Which code the hooks run.** Every new agent session runs the Python and studio_lock.py that ran setup, so setup
+says so ("Every new agent session will run: ...") and stops if either sits in a temporary folder, in the folder the
+command runs in, in `--project`, or (off Windows) under a folder that others can write to. A person at a terminal
+can override that with `--allow-path`; an agent can't. A path holding a control character (such as a line break), a
+straight or curly quote, `$`, a backtick, `!` or `%` is never written into a command or an agent's instructions:
+the instructions then say `python3 /path/to/studio_lock.py`, and no hooks are added.
+
+**Upgrades.** When a newer Studio Lock finds its older hook entry for the same hook, it replaces it (recorded as a
+cut and an insertion, so undo still puts the file back exactly) and says so in the diff.
 
 **Markers.** Hook commands carry `studio-lock:setup` as an argument. Markdown blocks sit between
 `<!-- studio-lock:setup begin ... -->` and `<!-- studio-lock:setup end -->`. Skill files carry
@@ -82,11 +100,10 @@ Every hook is fail-open:
 - `hook_main` waits at most 2 seconds for its input and catches every error.
 - The agent state hooks use a smaller loader of their own ("Agent state" below) that doesn't load studio_lock.py.
 - Python's path goes without quotes only when it holds just letters, digits and `_ . / : ~ + -` (on Windows, its short
-  8.3 form is tried first), and then the same line runs in sh, bash, dash, Git Bash, cmd and PowerShell. Any other path
-  (a space, an apostrophe, a parenthesis, `&`, `;`, `|`, `<`, `*`, a backslash) is put in double quotes, which sh, bash,
-  dash, Git Bash and cmd read correctly. PowerShell can't start a quoted program name, so there the hook fails without
-  blocking, and on Windows setup prints a note when that applies. Paths holding a double quote, `$`, a backtick, `%`,
-  `!` or a line break are refused at setup.
+  8.3 form is tried first), and then the same line runs in sh, bash, dash, Git Bash, cmd and PowerShell. Off Windows,
+  any other path (a space, an apostrophe, a parenthesis, `&`, `;`, `|`, `<`, `*`, a backslash) is put in double
+  quotes, which sh, bash and dash read correctly. On Windows such a path gets no hooks at all (setup says so), since
+  cmd strips a leading quote and PowerShell can't start a quoted program name.
 - Cursor also runs the hooks in `~/.claude/settings.json` (its "third-party hooks", on by default). There, Studio
   Lock's Claude Code `PreToolUse` hook exits 1. Cursor documents that as "logged, and the action proceeds"; Cursor
   doesn't document what an empty or Claude-shaped answer does, and an unexpected answer can block.
