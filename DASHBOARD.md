@@ -18,8 +18,9 @@ What you see:
 - **Waiting:** who is in line and for how long.
 - **Devices and tools:** free, signed out (and by whom), or down (and why).
 - **Last 7 days:** hours used per agent, time spent waiting, jobs that ran long, failed or got stuck.
-- **Your switch:** "Share it", "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new starts; running
-  jobs finish).
+- **Your switch:** "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new starts; running jobs finish)
+  work from the page. Going back to "Share it" is typed in your own terminal (`studio_lock mode normal`), so no page or
+  agent can give agents more room. The page tells you the command.
 
 **Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
 name, and every address needs the page's key: a fresh secret per start, in the address the dashboard prints
@@ -32,9 +33,24 @@ the internet.
 Everything on the page comes from one JSON document, available three ways:
 
 - `GET http://127.0.0.1:8765/api/status` while the dashboard runs, with the header `x-studio-token: KEY` (the key in
-  the address it printed; to keep one key across starts, start it with your own `STUDIO_LOCK_DASHBOARD_TOKEN`)
+  the address it printed; a fresh key each start, kept when the dashboard restarts itself on a new version)
 - `python studio_lock.py report` (prints it once, no server needed)
 - `python studio_lock.py status --json` (the same document)
+
+**For other programs, use `report`.** It is the supported way to read Studio Lock (a phone app's companion, a
+several-computer view, a script). Don't read the files in Studio Lock's home folder: they are private and can change.
+
+- `schema` is the report's shape, now `1`. Adding a field keeps the number; removing or renaming one raises it. Readers
+  ignore fields they don't know.
+- `machine.id` is this computer's lasting id: random, made once, kept in `machine.json` in Studio Lock's home, never
+  tied to the computer's name or hardware. `machine.name` is what to show: `machine.name` in config.json if set, else
+  the computer's name. Group several computers by the id, not the name.
+- To notice changes without asking all the time, watch Studio Lock's home folder for changes, then run `report` once,
+  at most every few seconds.
+
+The example below is the 3.0.0 shape; version 4 adds fields (schema, machine id and name, graphics, disk, guard,
+lockdown, observe, presence, priorities, service, settings, tickets). The full version 4 reference comes with the
+version 4 release.
 
 ```json
 {

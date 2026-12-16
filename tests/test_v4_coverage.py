@@ -5,6 +5,8 @@ machine's size and load. Three of them (a clock time out of range, a negative co
 the pre-launch audit found; they are fixed and these tests keep them fixed."""
 import datetime
 import json
+import stat
+import socket
 import os
 import subprocess
 import sys
@@ -261,6 +263,38 @@ class FileEnding(unittest.TestCase):
         # Running Studio Locks (v3 and v4) restart onto a changed file only if its last 400 bytes hold the ending.
         with open(SCRIPT, "rb") as f:
             self.assertIn(b'if __name__ == "__main__":', f.read()[-400:])
+
+
+class ReportForPrograms(Base):
+    """The supported read interface for other programs: a schema number and a lasting machine id and name."""
+    def report(self):
+        code, out = self.cli("report")
+        self.assertEqual(code, 0, out)
+        return json.loads(out)
+
+    def test_the_report_has_a_schema_and_a_lasting_machine_id(self):
+        a, b = self.report(), self.report()
+        self.assertEqual(a["schema"], 1)
+        self.assertRegex(a["machine"]["id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(a["machine"]["id"], b["machine"]["id"])          # made once, kept
+        self.assertEqual(a["machine"]["name"], socket.gethostname())       # the computer's name by default
+        mode = stat.S_IMODE(os.stat(os.path.join(self.home, "machine.json")).st_mode)
+        if os.name != "nt":
+            self.assertEqual(mode & 0o077, 0)                                 # this user's alone
+
+    def test_the_person_can_name_the_machine_and_a_damaged_id_is_replaced(self):
+        cfg = os.path.join(self.home, "config.json")
+        with open(cfg) as f:
+            c = json.load(f)
+        c.setdefault("machine", {})["name"] = "  Studio PC  "
+        with open(cfg, "w") as f:
+            json.dump(c, f)
+        self.assertEqual(self.report()["machine"]["name"], "Studio PC")
+        with open(os.path.join(self.home, "machine.json"), "w") as f:
+            f.write('{"id": "not-an-id"')
+        got = self.report()["machine"]["id"]
+        self.assertRegex(got, r"^[0-9a-f]{32}$")
+        self.assertEqual(self.report()["machine"]["id"], got)
 
 if __name__ == "__main__":
     unittest.main()

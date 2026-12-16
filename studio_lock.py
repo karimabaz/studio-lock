@@ -1073,6 +1073,41 @@ def live_v4(with_gpu=False, with_cpu=True):
             "commit_free_gb": a["commit_free_gb"], "disk": dict(disk)}
 
 
+REPORT_SCHEMA = 1     # the report's shape (DASHBOARD.md): adding a field keeps it, removing or renaming one raises it
+
+
+def machine_identity(cfg=None):
+    """This computer's lasting id and display name, the same for every program that reads the report (the dashboard,
+    a several-computer view, a phone). The id is random, made once and kept in Studio Lock's home (machine.json);
+    it never changes with the computer's name. The name is the config's machine.name if the person set one, else
+    the computer's name. Never anything that identifies the person or the hardware."""
+    p, got = path("machine.json"), None
+    d = _read_json(p) or {}
+    if isinstance(d.get("id"), str) and re.match(r"^[0-9a-f]{32}$", d["id"]):
+        got = d["id"]
+    else:
+        new = {"id": uuid.uuid4().hex, "created": iso()}
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+                json.dump(new, f)                       # made once; a second process at the same moment reads it
+            got = new["id"]
+        except FileExistsError:
+            d = _read_json(p) or {}
+            got = d.get("id") if isinstance(d.get("id"), str) and re.match(r"^[0-9a-f]{32}$", d["id"]) else None
+            if got is None:                             # damaged: replaced once with a new id
+                try:
+                    write_json(p, new)
+                    got = new["id"]
+                except OSError:
+                    pass
+        except OSError:
+            got = None                                  # a read-only home: no id, never an error
+    name = ((cfg or {}).get("machine") or {}).get("name")
+    name = name.strip()[:60] if isinstance(name, str) and name.strip() else socket.gethostname()
+    return {"id": got, "name": name}
+
+
 def machine(cfg, v4=False, present=False):
     """The computer's size and the shares. `present` (the person is at the computer): their share grows, so fewer
     new jobs start; running jobs are never touched."""
@@ -4177,7 +4212,7 @@ def snapshot(cfg, offers=False):
         devices.append({"name": name, "note": entry.get("note", ""), "gpu": bool(entry.get("gpu")),
                         "down": b["down"].get(name, {}).get("why"),
                         "held_by": {"owner": h["owner"], "job": h["job"], "since": h["started"]} if h else None})
-    ds = disk_state()
+    ds, ident = disk_state(), machine_identity(cfg)
     gfx = gpu_cards() if any(h.get("gpu") for h in b["holds"]) or gpu else {"cards": [], "unified": None}
     gfx = dict(gfx, cards=[dict({k: (round(v, 1) if isinstance(v, float) else v) for k, v in c_.items()
                                  if k in ("id", "name", "total_gb", "used_gb")},
@@ -4186,11 +4221,12 @@ def snapshot(cfg, offers=False):
                                 whole=any(h.get("gpu_card") == c_["id"] and h.get("gpu_whole") for h in b["holds"]))
                            for c_ in gfx["cards"]])
     return {
-        "studio_lock": __version__, "time": iso(t), "host": socket.gethostname(),
+        "schema": REPORT_SCHEMA, "studio_lock": __version__, "time": iso(t), "host": socket.gethostname(),
         "graphics": gfx,
         "disk": {"free_gb": round(ds["free_gb"], 1), "total_gb": round(ds["total_gb"], 1),
                  "floor_gb": round(disk_floor(cfg, ds), 1)} if ds else None,
-        "machine": {"cores": m["cores"], "memory_gb": m["memory_gb"], "keep_cores": m["keep_cores"],
+        "machine": {"id": ident["id"], "name": ident["name"],
+                    "cores": m["cores"], "memory_gb": m["memory_gb"], "keep_cores": m["keep_cores"],
                     "keep_memory_gb": m["keep_memory_gb"], "budget_cores": m["budget_cores"],
                     "budget_memory_gb": m["budget_memory_gb"]},
         "booked": {"cores": cpu, "memory_gb": round(mem, 1), "gpu": gpu},
