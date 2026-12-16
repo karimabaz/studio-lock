@@ -2706,6 +2706,19 @@ def _out_file(name):
     return p, os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
 
 
+def job_env(token=None):
+    """The one place a job's environment is built: the caller's own, plus Studio Lock's few additions. Never written
+    to the board, a ticket, a log or the history. Today the only addition is macOS's leftover marker; later
+    milestones add their defaults here (never over a value the caller set)."""
+    env = dict(os.environ)
+    for k in ("STUDIO_LOCK_RUNNER_FORK", "STUDIO_LOCK_WAIT_UNTIL", "STUDIO_LOCK_MEASURED", "STUDIO_LOCK_WSL_BUSY",
+              "STUDIO_LOCK_FROM_WSL"):
+        env.pop(k, None)                                # Studio Lock's own hand-offs stay with Studio Lock
+    if token:
+        env["STUDIO_LOCK_JOB"] = token                  # macOS: its processes inherit it, so leftovers are found
+    return env
+
+
 def _subreaper():
     """Linux: orphans of the job come back to this process instead of init, so leftovers can be found."""
     try:
@@ -2740,8 +2753,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
                 streams[n] = fh
     sampler = Sampler(cmd) if v4 else None
     token = uuid.uuid4().hex[:16] if v4 and sys.platform == "darwin" else None
-    if token:                                           # macOS: a marker its processes inherit, to find leftovers
-        streams["env"] = dict(os.environ, STUDIO_LOCK_JOB=token)
+    streams["env"] = job_env(token)
     if v4 and sys.platform.startswith("linux") and _restart["argv"] is not None:   # only as a program of its own
         _subreaper()
     try:
@@ -4643,7 +4655,7 @@ def spawn_runner(t):
     """Start the ticket's runner, detached from the caller (see the section's notes)."""
     log = os.open(ticket_file(t["id"], "log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     args = [sys.executable, SCRIPT_FILE, "_runner", t["id"]]
-    env = {k: v for k, v in os.environ.items() if k not in ("STUDIO_LOCK_WAIT_UNTIL", "STUDIO_LOCK_MEASURED")}
+    env = job_env()                                     # the job's environment reaches the runner in memory only
     try:
         if IS_WIN:
             base = 0x08000000 | 0x00000200              # no window; its own process group (no Ctrl+C from the agent)
