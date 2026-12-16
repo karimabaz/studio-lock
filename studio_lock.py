@@ -1874,7 +1874,7 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
         e = elders[0]
         if (mem + c["mem_gb"] + float(e.get("mem_gb") or 0) > m["budget_memory_gb"] + 1e-9
                 or (c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e)))
-                or set(e.get("resources") or []) & set(names)):
+                or one_at_a_time(e.get("resources"), m) & set(names)):
             return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
                                                                                 minutes_since(e["since"]))
     return None
@@ -2228,7 +2228,7 @@ def mark_timing(row, h, gpu_neighbors=()):
     n = _num(row.get("neighbor_cores"))
     if n is not None and n >= TIMING_SHARE * cores:
         why.append("other programs used about %d%% of the processor" % round(100 * n / cores))
-    if gpu_neighbors:
+    if gpu_neighbors or row.get("gpu_neighbor"):
         why.append("another graphics job ran beside it")
     row["timing"] = "disturbed" if why else "clean"
     if why:
@@ -2382,28 +2382,28 @@ def simulate(order, running, m, t0=0.0, k=None):
     cpu = sum(r["cpu"] for r in running)
     mem = sum(r["mem_gb"] for r in running)
     gpu = any(r["gpu"] for r in running)
-    res = set(x for r in running for x in r.get("resources") or [])
+    res = set(x for r in running for x in one_at_a_time(r.get("resources"), m))
     active = list(running)
     waiting = list(order)
     t, out = t0, {}
 
     def fits(w):
         return (cpu + w["cpu"] <= m["budget_cores"] and mem + w["mem_gb"] <= m["budget_memory_gb"] + 1e-9
-                and not (w["gpu"] and gpu) and not (set(w.get("resources") or []) & res))
+                and not (w["gpu"] and gpu) and not (one_at_a_time(w.get("resources"), m) & res))
 
     def first_free_time(w):
         """When the first waiting job could start if nothing else started (its reservation)."""
         c, me, g, rs = cpu, mem, gpu, set(res)
         for f, r in sorted(events, key=lambda e: e[0]):
             if (c + w["cpu"] <= m["budget_cores"] and me + w["mem_gb"] <= m["budget_memory_gb"] + 1e-9
-                    and not (w["gpu"] and g) and not (set(w.get("resources") or []) & rs)):
+                    and not (w["gpu"] and g) and not (one_at_a_time(w.get("resources"), m) & rs)):
                 return max(t, 0.0)
             c -= r["cpu"]
             me -= r["mem_gb"]
             g = any(x["gpu"] for _, x in events if x is not r and x["finish"] > f) if r["gpu"] else g
             rs -= set(r.get("resources") or [])
             if (c + w["cpu"] <= m["budget_cores"] and me + w["mem_gb"] <= m["budget_memory_gb"] + 1e-9
-                    and not (w["gpu"] and g) and not (set(w.get("resources") or []) & rs)):
+                    and not (w["gpu"] and g) and not (one_at_a_time(w.get("resources"), m) & rs)):
                 return f
         return t
 
@@ -2790,8 +2790,8 @@ class Sampler:
         self.seen, self.before = {}, set()
         self.hold, self.disk_shared, ds = None, False, disk_state()
         self.gpu_peak, self.gpu_cards_used, self.gpu_read, self.win_pids, self.n = 0.0, set(), False, None, 0
-        self.gpu_every = 6
-        self.disk0 = self.disk_min = ds["free_gb"] if ds else None
+        self.gpu_every, self.gpu_job, self.gpu_neighbor = 6, False, False   # another graphics job beside it, seen
+        self.disk0 = self.disk_min = ds["free_gb"] if ds else None          # at any sample during the run
         self.vol = ds["vol"] if ds else None
         try:
             for pid, r in proc_table().items():
@@ -2842,18 +2842,21 @@ class Sampler:
         self.gpu_cards_used |= {k for k, v in per.items() if v >= 0.1}
 
     def disk_sample(self):
-        """The lowest free space on the job's drive so far, and whether another job shared the drive meanwhile."""
-        if self.disk0 is None:
+        """The lowest free space on the job's drive so far, and whether another job shared the drive (or, for a
+        graphics job, the graphics card) meanwhile."""
+        if self.disk0 is not None:
+            ds = disk_state()
+            if ds and ds["vol"] == self.vol:
+                self.disk_min = min(self.disk_min, ds["free_gb"])
+        elif not self.gpu_job:
             return
-        ds = disk_state()
-        if ds and ds["vol"] == self.vol:
-            self.disk_min = min(self.disk_min, ds["free_gb"])
-        if not self.disk_shared:
+        if not self.disk_shared or (self.gpu_job and not self.gpu_neighbor):
             try:
                 host = socket.gethostname()
-                self.disk_shared = any(h.get("disk_vol") in (self.vol, None) and h.get("id") != self.hold and
-                                       h.get("host") in (None, host) for h in load_board()["holds"])
+                others = [h for h in load_board()["holds"] if h.get("id") != self.hold and h.get("host") in (None, host)]
+                self.disk_shared = self.disk_shared or any(h.get("disk_vol") in (self.vol, None) for h in others)
                 #                      a booking without disk_vol (v3, the kit) may use this drive too
+                self.gpu_neighbor = self.gpu_neighbor or (self.gpu_job and any(h.get("gpu") for h in others))
             except BoardError:
                 pass
 
@@ -3406,13 +3409,11 @@ def _punch(fh, upto):
             rng = (ctypes.c_longlong * 2)(0, upto)
             return bool(k.DeviceIoControl(h, 0x000900C4, None, 0, None, 0, ctypes.byref(n), None) and   # SPARSE
                         k.DeviceIoControl(h, 0x000980C8, rng, ctypes.sizeof(rng), None, 0, ctypes.byref(n), None))
+        if sys.platform == "darwin":                    # fcntl is variadic: through Python's own fcntl, which
+            import fcntl                                # passes the struct correctly on Apple Silicon
+            fcntl.fcntl(fd, 99, struct.pack("IIqq", 0, 0, 0, upto))   # F_PUNCHHOLE: flags, reserved, offset, length
+            return True
         libc = ctypes.CDLL(None, use_errno=True)
-        if sys.platform == "darwin":
-            class Punch(ctypes.Structure):
-                _fields_ = [("flags", ctypes.c_uint), ("reserved", ctypes.c_uint), ("offset", ctypes.c_int64),
-                            ("length", ctypes.c_int64)]
-            libc.fcntl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(Punch)]
-            return libc.fcntl(fd, 99, ctypes.byref(Punch(0, 0, 0, upto))) == 0     # F_PUNCHHOLE
         libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
         return libc.fallocate(fd, 0x02 | 0x01, 0, upto) == 0        # FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
     except Exception:
@@ -3576,6 +3577,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
     if sampler:
         sampler.hold = info.get("hold")
         sampler.gpu_every = 2 if info.get("gpu") else 6   # graphics jobs every 10 s, others every 30 s
+        sampler.gpu_job = bool(info.get("gpu"))
     token = job_token() if v4 else None
     info["token"] = token
     streams["env"] = job_env(token, width)
@@ -3747,6 +3749,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             else:
                 m["gpu_mem_gb"] = round(sampler.gpu_peak, 2)
         sampler.disk_sample()                           # a job shorter than one sample is still measured
+        if sampler.gpu_neighbor:
+            m["gpu_neighbor"] = 1                       # even one that ended before this job did
         if sampler.disk_grew() is not None:
             m["disk_gb"] = round(sampler.disk_grew(), 2)
             if sampler.disk_shared:
@@ -4524,6 +4528,7 @@ def script_changed():
         if b'if __name__ == "__main__":' not in code[-400:]:   # the end of the file is there, not just a part
             raise ValueError("the file has no ending; perhaps still being written")
         if V4_MARK not in code and needs_v4(r["argv"]):         # a revert to v3: finish on the loaded code
+            r["reverted"] = True                        # (the service, which v3 doesn't have, stops: see service_run)
             raise ValueError("the new file is an older Studio Lock that can't run this command; it finishes here")
         return True
     except Exception as e:                              # a broken file: keep running the code already loaded
@@ -5730,18 +5735,18 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
         return None                                     # light jobs never wait for the line, as with fair turns
     mem = sum(counted_mem(h, m.get("beside")) for h in b["holds"])
     gpu = any(gpu_exclusive(h) for h in b["holds"])
-    taken = {n for h in b["holds"] for n in (h.get("resources") or [])} | set(b["down"])
+    taken = {n for h in b["holds"] for n in one_at_a_time(h.get("resources"), m)} | set(b["down"])
     for q, sc, parts in ranked(others + [me], pr, k, hours):
         if q is me:
             return None
         if q.get("lane") == "overnight" and overnight_refusal(b, pres, lv, mode):
             continue
-        qm, qr = float(q.get("mem_gb") or 0), set(q.get("resources") or [])
+        qm, qr, qres = float(q.get("mem_gb") or 0), one_at_a_time(q.get("resources"), m), q.get("resources") or []
         qc = {"cpu": asked_cpu(q), "mem_gb": qm, "gpu": bool(q.get("gpu")), "source": "its booking",
               "gpu_gb": q.get("gpu_gb"), "gpu_shared": q.get("gpu_shared")}
         qkey = (q.get("owner"), q.get("job"), q["ticket"]) if q.get("ticket") else (q.get("owner"), q.get("job"))
         if (mem + qm > m["budget_memory_gb"] + 1e-9 or (gpu_exclusive(q) and gpu) or qr & taken
-                or refusal_v4(b, qkey, qc, sorted(qr), lv, {}, mode, m, m.get("beside"))):
+                or refusal_v4(b, qkey, qc, sorted(qres), lv, {}, mode, m, m.get("beside"))):
             continue                                    # it can't start now anyway (mode, load, memory, devices)
         if (mem + qm + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and me["gpu"] and (
                 gpu_exclusive(q) or gpu_exclusive(me)))
@@ -6979,6 +6984,10 @@ def service_run(env_file=None, seconds=None):
                 last_beat = time.time()
             if script_changed():                            # the same service, on the new code
                 restart(STUDIO_LOCK_SERVICE_PID=str(os.getpid()))
+            if _restart.get("reverted"):                # swapped back to Studio Lock 3, which has no service
+                log_event("service", action="stopping", why="the file is now Studio Lock 3")
+                print("studio_lock: the file is now Studio Lock 3, which has no service: the service stops.")
+                break
             time.sleep(1)
     except KeyboardInterrupt:
         pass
@@ -7551,13 +7560,27 @@ def encoder_auto(a, command):
         a.resources = list(a.resources or []) + ["encoder"]
 
 
+def encoder_cap(given=None):
+    """How many jobs may use a video encoder at once: "encoders" in the config, else the engines readable, else 1."""
+    try:
+        return max(1, int(given))
+    except (TypeError, ValueError):
+        return max(1, gpu_cards().get("encoders") or 1)
+
+
+def one_at_a_time(names, m=None):
+    """The names that only one job uses at a time: every device and port, and the video encoder only when there is
+    just one (device_refusal counts the encoders; the line, the planner and urgent work follow the same rule)."""
+    names = set(names or [])
+    if "encoder" in names and encoder_cap((m or {}).get("encoders")) > 1:
+        names.discard("encoder")
+    return names
+
+
 def encoder_refusal(b, cfg):
     """Why a job naming `encoder` waits: every readable video encoder is in use. None otherwise."""
     users = [h for h in b["holds"] if "encoder" in (h.get("resources") or [])]
-    try:
-        cap = int(cfg.get("encoders"))
-    except (TypeError, ValueError):
-        cap = gpu_cards().get("encoders") or 1
+    cap = encoder_cap(cfg.get("encoders"))
     if len(users) >= max(1, cap):
         return "all %d video encoder%s in use (%s)" % (cap, " is" if cap == 1 else "s are", ", ".join(
             "%s's %r" % (h.get("owner"), h.get("job")) for h in users[:3]))
@@ -8158,7 +8181,7 @@ def urgent_refusal(b, me, m, pr):
                 mem + float(q.get("mem_gb") or 0) + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9
                 or (me["gpu"] and ((q.get("gpu") and (gpu_exclusive(q) or gpu_exclusive(me))) or gpu or (
                     gpu_exclusive(me) and booked(b)[2])))
-                or set(q.get("resources") or []) & set(me["resources"])):
+                or one_at_a_time(q.get("resources"), m) & set(me["resources"])):
             return "holding new starts for %s's %r (%s, set by the person), so it gets the next room" % (
                 q.get("owner"), q.get("job"), lvl.capitalize())
     return None
@@ -8204,9 +8227,9 @@ def make_room(b, me, c, m, pr, pick):
     paused bookings on it."""
     lvl = person_level(me, pr)
     why = "the person's %s job %s's %r needed the room" % (lvl.capitalize(), me.get("owner"), me.get("job"))
-    if observing(pr=pr):
+    if observing(pr=pr):                                # written down once in a while, not on every ask
         for h in pick:
-            audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), done=False)
+            audit_once("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why))
         return False
     try:
         with BoardLock(person_path("guard.lock"), wait=5):
@@ -8588,7 +8611,9 @@ def _guard_tick(force, startup, cfg):
         log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"])
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
     waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
-    if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (fast and level != "normal")):
+    commit_only = (why or "") in (COMMIT_WHY, "the commit limit is nearly full")   # pausing never lowers commit
+    if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (
+            fast and level != "normal" and not commit_only)):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
                  if h["id"] not in paused and not h.get("guard_allow")]                  # job that grows
         if cands:
@@ -8994,8 +9019,9 @@ def revert_check():
     todo = []
     plan = service_plan(path("service-env.json"))
     if os.path.exists(plan["file"]) or IS_WIN and _win_task_exists():
-        todo.append("the background service is installed: `studio_lock service uninstall` (left installed, it just "
-                    "exits on Studio Lock 3)")
+        todo.append("the background service is installed: `studio_lock service uninstall` (left installed, a running "
+                    "one stops by itself within seconds of the swap, and at each login it exits at once on Studio "
+                    "Lock 3)")
     for x in (_read_json(person_path("paused.json"), {}) or {}).get("items") or []:
         todo.append("%s's %r is paused (%s): `studio_lock guard resume %s` (Studio Lock 3 can't resume it)" % (
             x.get("owner"), x.get("job"), x.get("kind"), x.get("hold")))

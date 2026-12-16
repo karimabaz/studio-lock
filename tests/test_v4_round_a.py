@@ -904,5 +904,66 @@ class DiskReportBounds(Base):
             self.assertIn("not used for 40 days", sl._age_words(40))
 
 
+class M4bNits(Jobs):
+    """Review nits: encoders counted everywhere, observe-only urgent work written down once, graphics neighbors seen
+    during the run, the fast path ignores commit-only pressure, and the service stops after a swap back to v3."""
+    def test_the_encoder_is_shared_when_there_are_several(self):
+        self.assertEqual(sl.one_at_a_time(["encoder", "phone"], {"encoders": 2}), {"phone"})
+        self.assertEqual(sl.one_at_a_time(["encoder", "phone"], {"encoders": 1}), {"encoder", "phone"})
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"owners": {"vip": "urgent"}})
+        pr = sl.load_priorities()
+        q = {"owner": "vip", "job": "enc", "resources": ["encoder"], "mem_gb": 1, "gpu": False, "since": sl.iso(),
+             "seen": sl.iso()}
+        me = {"owner": "b", "job": "enc2", "resources": ["encoder"], "mem_gb": 1, "gpu": False}
+        b = {"holds": [], "queue": [q], "down": {}}
+        m = dict(sl.machine({}, v4=True), encoders=2)
+        self.assertIsNone(sl.urgent_refusal(b, me, m, pr))
+        self.assertIsNotNone(sl.urgent_refusal(b, me, dict(m, encoders=1), pr))
+
+    def test_observe_only_urgent_work_is_written_down_once(self):
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"owners": {"vip": "urgent"}, "settings": {"observe": "on"}})
+        pr = sl.load_priorities()
+        h = self.hold(30, id="p1", owner="a", job="night", pausable=True, job_pid=1)
+        me = {"owner": "vip", "job": "release", "resources": [], "mem_gb": 30, "gpu": False}
+        for _ in range(3):
+            sl.make_room({"holds": [h], "queue": []}, me, {"mem_gb": 30}, sl.machine({}, v4=True), pr, [h])
+        with open(os.path.join(self.home, "audit.jsonl")) as f:
+            self.assertEqual(sum('"action": "pause"' in x for x in f), 1)
+
+    def test_a_graphics_neighbor_that_ended_early_still_counts(self):
+        self.board(holds=[self.hold(2, id="other", gpu=True)])
+        sm = sl.Sampler(["x"])
+        sm.hold, sm.gpu_job = "mine", True
+        sm.disk_sample()
+        self.assertTrue(sm.gpu_neighbor)
+        self.assertEqual(sl.mark_timing({"gpu_neighbor": 1}, {})["timing"], "disturbed")
+
+    def test_the_fast_path_never_pauses_for_the_commit_limit_alone(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        for why, paused in ((sl.COMMIT_WHY, False), ("only 1.0 GB of 64 GB free", True)):
+            self.seed(level="critical", bucket=0, trees={h["id"]: [[time.time() - 30, -300, 0.0]]})
+            with mock.patch.object(sl, "pressure_level", lambda ms, st, t, w=why: ("critical", w)):
+                sl.guard_tick(force=True)
+            self.assertEqual(bool(sl.paused_item(h["id"])), paused, why)
+
+    def test_the_service_stops_when_the_file_becomes_studio_lock_3(self):
+        import shutil as sh
+        d = os.path.join(self.home, "copy")
+        os.makedirs(d)
+        script = os.path.join(d, "studio_lock.py")
+        sh.copy(SCRIPT, script)
+        p = subprocess.Popen([sys.executable, script, "service", "run", "--seconds", "60"], env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=self.cwd)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        time.sleep(3)
+        with open(script, "w") as f:
+            f.write('import sys\nprint("v3")\nif __name__ == "__main__":\n    sys.exit(0)\n')
+        out = p.communicate(timeout=40)[0].decode("utf-8", "replace")
+        self.assertIn("the service stops", out)
+
+
 if __name__ == "__main__":
     unittest.main()
