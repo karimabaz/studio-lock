@@ -1081,31 +1081,64 @@ def machine_identity(cfg=None):
     a several-computer view, a phone). The id is random, made once and kept in Studio Lock's home (machine.json);
     it never changes with the computer's name. The name is the config's machine.name if the person set one, else
     the computer's name. Never anything that identifies the person or the hardware."""
-    p, got = path("machine.json"), None
-    d = _read_json(p) or {}
-    if isinstance(d.get("id"), str) and re.match(r"^[0-9a-f]{32}$", d["id"]):
-        got = d["id"]
-    else:
-        new = {"id": uuid.uuid4().hex, "created": iso()}
+    p = path("machine.json")
+    got = _machine_id_read(p)
+    if got is False:                                    # no file yet: made once, atomically (no empty file to see)
+        got = _machine_id_new(p)
+    elif got is None:                                   # read but not an id (damaged): replaced once
+        nid = uuid.uuid4().hex
         try:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-                json.dump(new, f)                       # made once; a second process at the same moment reads it
-            got = new["id"]
-        except FileExistsError:
-            d = _read_json(p) or {}
-            got = d.get("id") if isinstance(d.get("id"), str) and re.match(r"^[0-9a-f]{32}$", d["id"]) else None
-            if got is None:                             # damaged: replaced once with a new id
-                try:
-                    write_json(p, new)
-                    got = new["id"]
-                except OSError:
-                    pass
+            write_json(p, {"id": nid, "created": iso()})
+            got = nid
         except OSError:
-            got = None                                  # a read-only home: no id, never an error
+            got = None
+    elif got is True:                                   # can't be read right now (another user's file, a lock):
+        got = None                                      # never replaced, so the id never flips
     name = ((cfg or {}).get("machine") or {}).get("name")
     name = name.strip()[:60] if isinstance(name, str) and name.strip() else socket.gethostname()
     return {"id": got, "name": name}
+
+
+def _machine_id_read(p):
+    """The id in machine.json; False if there is no file; True if it can't be read now; None if damaged."""
+    try:
+        with open_regular(p, 4096) as f:
+            text = f.read()
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return None
+    mid = d.get("id") if isinstance(d, dict) else None
+    return mid if isinstance(mid, str) and re.match(r"^[0-9a-f]{32}$", mid) else None
+
+
+def _machine_id_new(p):
+    nid = uuid.uuid4().hex
+    tmp = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            json.dump({"id": nid, "created": iso()}, f)
+        try:
+            os.link(tmp, p)                             # fails if another process made it first: theirs wins
+            return nid
+        except FileExistsError:
+            got = _machine_id_read(p)
+            return got if isinstance(got, str) else None
+        except (OSError, AttributeError):               # no hard links here (some file systems): rename instead
+            if not os.path.exists(p):
+                replace_retry(tmp, p)
+                return nid
+            got = _machine_id_read(p)
+            return got if isinstance(got, str) else None
+    except OSError:
+        return None                                     # a read-only home: no id, never an error
+    finally:
+        _remove_quiet(tmp)
 
 
 def machine(cfg, v4=False, present=False):
@@ -1582,6 +1615,7 @@ def _remove_quiet(p):
         pass
 
 
+_DASH_KEY_SLOT = []
 DASHBOARD_HANDOVER = {}
 
 
@@ -1591,6 +1625,8 @@ def _dashboard_key_kept():
     was = os.environ.pop("STUDIO_LOCK_DASHBOARD_KEY_FROM", "")
     if not was.isdigit():
         return ""
+    _DASH_KEY_SLOT[:] = [was]                           # a later restart hands over under the same name: on Windows
+                                                        # the first starter restarts with this name again
     p = path("dashboard.key.%s" % was)
     d = _read_json(p) or {}
     key = str(d.get("key") or "") if isinstance(d, dict) else ""
@@ -2289,7 +2325,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     with BoardLock():
         b = load_board()
         tidy(b)
-        mine = [h.get("pid") for h in b["holds"]]
+        mine = [x for h in b["holds"] for x in (h.get("pid"), h.get("runner_pid")) if x]
     procs = list_processes() if any((cfg["resources"].get(n) or {}).get("processes") for n in names) else []
     untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid], procs)
                  for n in names}
@@ -3893,7 +3929,7 @@ def gpu_worth_sampling(owner, task_type, job, cmd_key):
     return True
 
 
-def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, width=None):
+def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, width=None, on_end=None):
     """Run the job at lower priority and measure what it really used. Returns (exit code, measurements).
     The job keeps the terminal experience: it stays in Studio Lock's process group (so a terminal's Ctrl+C, Ctrl+Z
     and keyboard reach it, and a harness that stops the group stops it too), its input is always inherited, and an
@@ -3943,6 +3979,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
             grp = _own_group()
             p = subprocess.Popen(cmd, preexec_fn=lambda: _job_preexec(grp), **streams)
+            if grp:
+                _forward_signals(p.pid)
     finally:
         for _, fh, _ in files:                          # the job has its own copy now
             fh.close()
@@ -4013,6 +4051,11 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             break
         except KeyboardInterrupt:                       # Ctrl+C reached the job too: it decides, Studio Lock waits
             continue
+    if on_end:
+        try:
+            on_end()
+        except Exception:
+            pass
     stop.set()
     release_awake(awake)                                # before cleanup, so the helper is never taken for a leftover
     t.join(25)
@@ -4668,10 +4711,11 @@ def dashboard(cfg_path, port, open_browser):
             if changed:                                 # the open page keeps working: same address, same token
                 server.shutdown()
                 server.server_close()
-                keep = path("dashboard.key.%d" % os.getpid())   # in a private file, never the environment
+                slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
+                keep = path("dashboard.key.%s" % slot)          # in a private file, never the environment
                 write_json(keep, dict({"key": token}, **({"person": dashboard_person_sig(token)} if person["on"]
                                                           else {})))  # (other programs can read an environment)
-                restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=str(os.getpid()))
+                restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
                 _remove_quiet(keep)
                 server = serve()                        # the restart failed: carry on with the code already loaded
     except KeyboardInterrupt:
@@ -4777,13 +4821,33 @@ def private_files():
 
 
 def _own_group():
-    """Start the job in its own process group? Only when no terminal is attached (an agent's call): then the agent
-    leaving while the guard has the job paused can't get it killed (an orphaned group with a stopped member is sent
-    SIGHUP). At a terminal the job stays in the terminal's group, so Ctrl+C still reaches it."""
+    """Start the job in its own process group? Only when this process has no controlling terminal at all (an agent's
+    call): then the agent leaving while the guard has the job paused can't get it killed (an orphaned group with a
+    stopped member is sent SIGHUP). With a terminal (even with input redirected) the job stays in the terminal's
+    group, so Ctrl+C reaches it and a password prompt on the terminal still works."""
     try:
-        return not os.isatty(0)
-    except (OSError, ValueError):
+        fd = os.open("/dev/tty", os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    except OSError:
         return True
+    os.close(fd)
+    return False
+
+
+def _forward_signals(pid):
+    """A job in its own group no longer gets what is sent to this run's group (a harness ending a timed-out command
+    with killpg, a closed session's SIGHUP): pass SIGTERM and SIGHUP on to the job's group, as before, so the job
+    ends, this run notices, and its booking is released. POSIX, main thread only."""
+    import signal
+    def forward(sig, _frame):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            pass
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, forward)
+        except (ValueError, OSError, AttributeError):   # not the main thread: leave it as it was
+            pass
 
 
 def _job_preexec(own_group=False):
@@ -5856,7 +5920,8 @@ def sweep(as_json=False):
     t = proc_table()
     booked = set()
     try:
-        booked = {int(h.get("pid")) for h in load_board()["holds"] if str(h.get("pid")).isdigit()}
+        booked = {int(h.get(k)) for h in load_board()["holds"] for k in ("pid", "runner_pid")
+                  if str(h.get(k)).isdigit()}
     except BoardError:
         pass
     found = []
@@ -6083,6 +6148,7 @@ def run_command(cfg, a, command):
     code, measured, outcome, t0 = None, None, "stopped", time.time()
     try:
         code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid, info.get("token")),
+                                     on_end=lambda: note_job_done(h["id"]),
                                      width=w)
         outcome = "ok" if code == 0 else "failed"
         return code
@@ -6107,6 +6173,20 @@ def note_job(hold_id, pid, token=None):
                     if not x.get("runner_pid"):         # "pid" is what v3 and the kit check: the job, not this
                         x.update(runner_pid=x.get("pid"), runner_start=x.get("pid_start"))   # run (as tickets do)
                     x.update(job_pid=pid, job_pid_start=ps, job_token=token, pid=pid, pid_start=ps)
+            save_board(b)
+    except BoardError:
+        pass
+
+
+def note_job_done(hold_id):
+    """The job ended: the booking's "pid" goes back to its run or runner, which still measures, cleans up and
+    releases it, so v3 and the kit (which check only "pid") never clear it as stale in between."""
+    try:
+        with BoardLock(wait=10):
+            b = load_board()
+            for x in b["holds"]:
+                if x.get("id") == hold_id and x.get("runner_pid"):
+                    x.update(pid=x["runner_pid"], pid_start=x.get("runner_start"))
             save_board(b)
     except BoardError:
         pass
@@ -7086,6 +7166,7 @@ def run_ticket(tid, command):
     out = os.fdopen(append_fd(ticket_file(tid, "log")), "ab")
     try:
         code, measured = run_watched(command, v4=v4, info=info, out=out, on_start=started,
+                                     on_end=lambda: note_job_done(h["id"]),
                                      log=ticket_file(tid, "log"), width=w)
         outcome = "ok" if code == 0 else "failed"
     except OSError as e:
@@ -9177,12 +9258,16 @@ def make_room(b, me, c, m, pr, pick):
         return False
     try:
         with BoardLock(person_path("guard.lock"), wait=5):
-            d = _read_json(person_path("paused.json"), {}) or {}
+            pp = person_path("paused.json")
+            d = _read_json(pp)
+            if d is None and os.path.exists(pp):        # damaged: the guard rebuilds it; make no room until then
+                return False
+            d = d or {}
             t, done = proc_table(), []
             for h in pick:
                 x = pause_job(h, t, "priority", why, for_key=wait_key(me), level=level_of(h, pr)[0],
                               record=lambda x: write_json(person_path("paused.json"), {
-                                  "items": (d.get("items") or []) + done + [x]}))
+                                  "items": paused_items(d) + done + [x]}))
                 if x:
                     done.append(x)
                     h.update(paused="priority", paused_why=why, paused_for=wait_key(me))
@@ -10009,10 +10094,19 @@ def restore():
     before = (lockdown() or {}).get("mode_before") or {}
     if before.get("by") == "break the glass":           # never the pause the glass itself set
         before = {}
-    try:
-        os.remove(person_path("lockdown.json"))
-    except OSError:
-        pass
+    lp = person_path("lockdown.json")
+    for i in range(20):                                 # Windows: a reader holding the file blocks removal briefly
+        try:
+            os.remove(lp)
+            break
+        except FileNotFoundError:
+            break
+        except OSError:
+            time.sleep(0.1 * (i + 1))
+    if os.path.exists(lp):
+        print("studio_lock: still locked down: the lockdown file couldn't be removed (%s). Close anything that has it "
+              "open and run `studio_lock restore` again." % lp)
+        return 1
     until = parse_time(before.get("until"))             # the person's own using or paused comes back, if still due
     hours = (until - now()).total_seconds() / 3600 if until else None
     keep = before.get("mode") in ("using", "paused") and (until is None or hours > 0)
@@ -10107,6 +10201,7 @@ def _stdout_gone():
 def main_quiet_pipe():
     """main(), where a reader that leaves early (`status --json | head`) is no error and prints no traceback. (Kept
     out of the file's last lines: a restarting Studio Lock looks for its ending there.)"""
+    code = None
     try:
         code = main()
         sys.stdout.flush()
@@ -10118,7 +10213,7 @@ def main_quiet_pipe():
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         except OSError:
             pass
-        return 0
+        return code if code is not None else 0
 
 
 def main(argv=None):
@@ -10388,7 +10483,10 @@ def main(argv=None):
             m = s["machine"]
             room = (s["booked"]["cores"] + TYPES["other"][0] <= m["budget_cores"]       # v3's rule, plus v4's: the
                     and s["booked"]["memory_gb"] + TYPES["other"][1] <= m["budget_memory_gb"]   # memory share is hard
-                    and not s["waiting"])                   # and jobs already waiting means there is no room now
+                    and not [w for w in s["waiting"] if w.get("lane") != "overnight"])   # jobs waiting now (not
+            if any(k in cfg for k in ("observe", "observe_until")) and not a.json:     # the overnight lane): no room
+                print("studio_lock: note: config.json's observe settings are ignored now; only your own "
+                      "`studio_lock observe ...` typed in your terminal counts.", file=sys.stderr)
             return 0 if room and s["mode"]["mode"] == "normal" else 1
         if a.cmd == "claim":
             via = "run" if os.environ.pop("STUDIO_LOCK_VIA", "") == "run" else "claim"   # a run from WSL
