@@ -119,6 +119,88 @@ class Processes(unittest.TestCase):
         self.assertIn("[Console]::OutputEncoding", seen[0][0][-1])
         self.assertEqual(seen[0][1]["encoding"], "utf-8")
 
+class Sleep(unittest.TestCase):
+    """A sleep or a closed lid, with faked clocks: wall time jumps ahead while awake time doesn't."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="studio-lock-sleep-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.saved_env = dict(os.environ)
+        os.environ.update(STUDIO_LOCK_HOME=self.home)
+        os.environ.pop("STUDIO_LOCK_BOARD", None)
+        self.real_clocks = studio_lock.clocks
+        self.addCleanup(self.restore)
+        self.wall0 = studio_lock.time.time()
+        self.fake(self.wall0, 5000.0)
+
+    def restore(self):
+        studio_lock.clocks = self.real_clocks
+        os.environ.clear()
+        os.environ.update(self.saved_env)
+
+    def fake(self, wall, awake, boot=1000000.0):
+        studio_lock.clocks = lambda: (wall, awake, boot)
+
+    def stamp(self, wall_ago, awake_ago, boot=1000000.0):
+        return {"wall": self.wall0 - wall_ago, "awake": 5000.0 - awake_ago, "boot": boot}
+
+    def ago(self, seconds):
+        import datetime
+        return studio_lock.iso(studio_lock.now() - datetime.timedelta(seconds=seconds))
+
+    def test_how_long_it_slept(self):
+        self.assertAlmostEqual(studio_lock.slept_seconds(self.stamp(7200, 600)), 6600)
+        self.assertEqual(studio_lock.slept_seconds(self.stamp(7200, 600, boot=5.0)), None)    # another boot
+        self.assertEqual(studio_lock.slept_seconds(self.stamp(60, -30)), None)                 # awake went back
+        self.assertEqual(studio_lock.slept_seconds(None), None)
+        self.assertEqual(studio_lock.slept_seconds(self.stamp(120, 120)), 0)
+
+    def test_a_wake_does_not_empty_the_queue(self):
+        since = self.ago(9000)
+        q = lambda who, wall_ago, awake_ago, stamped=True: dict(
+            owner=who, job="j", type="build", resources=[], cpu=4, mem_gb=4, gpu=False, since=since,
+            seen=self.ago(wall_ago), **({"seen_clock": self.stamp(wall_ago, awake_ago)} if stamped else {}))
+        b = {"version": 3, "holds": [], "down": {}, "queue": [
+            q("slept-2h", 2 * 3600 + 120, 120), q("slept-long-ago", 3 * 3600, 80 * 60),
+            q("old-v3-entry", 2 * 3600, 0, stamped=False), q("fresh", 30, 30)]}
+        studio_lock.tidy(b)
+        self.assertEqual([x["owner"] for x in b["queue"]], ["slept-2h", "fresh"])
+        self.assertEqual(b["queue"][0]["since"], since)                  # its place and fair-turn age are kept
+
+    def test_a_job_across_a_sleep_is_recorded_but_not_learned(self):
+        hold = dict(id="h1", owner="a", job="unit tests", type="test", resources=[], cpu=4, mem_gb=6, gpu=False,
+                    started=self.ago(3 * 3600), expected_minutes=20, pid=os.getpid(), via="claim",
+                    clock=self.stamp(3 * 3600, 25 * 60))
+        studio_lock.write_json(studio_lock.board_path(), {"version": 3, "holds": [hold], "queue": [], "down": {}})
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            for i in range(3):
+                b = studio_lock.load_board()
+                b["holds"] = [dict(hold, id="h%d" % i)]
+                studio_lock.save_board(b)
+                studio_lock.release("a", "h%d" % i, measured={"avg_cores": 3.0, "peak_mem_gb": 2.0})
+        rows = [r for r in studio_lock.read_history() if r["kind"] == "released"]
+        self.assertEqual(len(rows), 3)
+        r = rows[0]
+        self.assertIs(r["learn"], False)
+        self.assertAlmostEqual(r["slept_minutes"], 155, delta=1)
+        self.assertAlmostEqual(r["awake_minutes"], 25, delta=1)
+        self.assertNotIn("avg_cores", r)                                  # so v3.0.0 doesn't learn from it either
+        self.assertEqual(r["measured_across_sleep"], {"avg_cores": 3.0, "peak_mem_gb": 2.0})
+        self.assertIsNone(studio_lock.learned_cost("a", "test", "unit tests"))
+        self.assertEqual(studio_lock.intervals_from_history(studio_lock.read_history()), [])
+
+    def test_a_watched_run_measures_awake_time(self):
+        seq = iter([(1000.0, 10.0, 0.0), (1600.0, 20.0, 0.0)])
+        studio_lock.clocks = lambda: next(seq)
+        code, m = studio_lock.run_watched([sys.executable, "-c", "pass"])
+        self.assertEqual(code, 0)
+        self.assertEqual(m["slept_seconds"], 590)
+        self.assertEqual(m["wall_seconds"], 10.0)
+        row = studio_lock.mark_sleep(dict(m, held_minutes=10, expected_minutes=5), None)
+        self.assertIs(row["learn"], False)
+
 def v3_source():
     """Studio Lock 3.0.0 as released (the v3.0.0 tag, else origin/main), or None when git or the history is missing."""
     for ref in ("v3.0.0", "origin/main"):

@@ -747,7 +747,8 @@ def tidy(b):
         else:
             keep.append(h)
     b["holds"] = keep
-    b["queue"] = [q for q in b["queue"] if (minutes_since(q.get("seen")) or 1e9) < QUEUE_FORGET_MINUTES]
+    ages = [(q, awake_minutes_since(q.get("seen"), q.get("seen_clock"))) for q in b["queue"]]
+    b["queue"] = [q for q, age in ages if age is not None and age < QUEUE_FORGET_MINUTES]
 
 
 def booked(b):
@@ -798,6 +799,74 @@ def legacy_slip(name):
     if s.get("host") == socket.gethostname() and not pid_alive(s.get("pid")):
         return None
     return s
+
+
+# ================================================================ Studio Lock 4: sleep and lid close
+# Wall-clock time keeps running while the computer sleeps; "awake" time does not. Comparing the two shows a sleep, so
+# a job that spanned one is recorded but not learned from, and a wake doesn't expire the whole queue at once. Awake
+# time: QueryUnbiasedInterruptTime on Windows (its time.monotonic counts sleep), CLOCK_MONOTONIC on Linux,
+# CLOCK_UPTIME_RAW on macOS. Elsewhere time.monotonic, and no cross-process sleep detection.
+
+SLEEP_GAP_SECONDS = 180       # wall time running this far ahead of awake time means the computer slept
+
+
+def clocks():
+    """(wall seconds, awake seconds, boot time in wall seconds or None)."""
+    wall = time.time()
+    try:
+        if IS_WIN:
+            import ctypes
+            k = ctypes.windll.kernel32
+            t = ctypes.c_ulonglong()
+            k.GetTickCount64.restype = ctypes.c_ulonglong
+            if k.QueryUnbiasedInterruptTime(ctypes.byref(t)):
+                return wall, t.value / 1e7, wall - k.GetTickCount64() / 1000.0
+        elif hasattr(time, "CLOCK_BOOTTIME"):
+            return wall, time.clock_gettime(time.CLOCK_MONOTONIC), wall - time.clock_gettime(time.CLOCK_BOOTTIME)
+        elif hasattr(time, "CLOCK_UPTIME_RAW"):
+            return wall, time.clock_gettime(time.CLOCK_UPTIME_RAW), wall - time.clock_gettime(time.CLOCK_MONOTONIC)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return wall, time.monotonic(), None
+
+
+def clock_stamp():
+    wall, awake, boot = clocks()
+    return {"wall": round(wall, 1), "awake": round(awake, 1), "boot": None if boot is None else round(boot)}
+
+
+def slept_seconds(stamp):
+    """How long the computer slept since this stamp, or None when that can't be known (no stamp, another boot)."""
+    wall, awake, boot = clocks()
+    try:
+        if boot is None or stamp.get("boot") is None or abs(boot - stamp["boot"]) > 120:
+            return None
+        d_awake, d_wall = awake - float(stamp["awake"]), wall - float(stamp["wall"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return max(0.0, d_wall - d_awake) if d_awake >= 0 else None
+
+
+def awake_minutes_since(when, stamp=None):
+    """Minutes since a time on the board, not counting any sleep in between (when that can be known)."""
+    m = minutes_since(when)
+    slept = slept_seconds(stamp) if m is not None else None
+    return max(0.0, m - slept / 60) if slept else m
+
+
+def mark_sleep(row, slept):
+    """A released job that spanned a sleep is kept in the history but left out of learning: its measurements move
+    under "measured_across_sleep", where neither v3 nor v4 learns from them."""
+    slept = max(slept or 0, float(row.pop("slept_seconds", 0) or 0))
+    if slept <= SLEEP_GAP_SECONDS:
+        return row
+    row.update(learn=False, slept_minutes=round(slept / 60, 1))
+    if row.get("held_minutes") is not None:
+        row["awake_minutes"] = round(max(0.0, row["held_minutes"] - slept / 60), 1)
+        row["off_by_minutes"] = round(row["awake_minutes"] - float(row.get("expected_minutes") or 0), 1)
+    row["measured_across_sleep"] = {k: row.pop(k) for k in ("avg_cores", "peak_cores", "peak_mem_gb", "cpu_seconds",
+                                                            "gpu_avg", "gpu_max") if k in row}
+    return row
 
 
 # ---------------------------------------------------------------- what a job costs
@@ -910,15 +979,16 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via):
             if q is None:
                 b["queue"].append({"owner": owner, "job": job, "type": task_type, "resources": names,
                                    "cpu": c["cpu"], "mem_gb": c["mem_gb"], "gpu": c["gpu"], "since": iso(),
-                                   "seen": iso()})
+                                   "seen": iso(), "seen_clock": clock_stamp()})
             else:
-                q.update({"seen": iso(), "cpu": c["cpu"], "mem_gb": c["mem_gb"], "gpu": c["gpu"], "resources": names})
+                q.update({"seen": iso(), "seen_clock": clock_stamp(), "cpu": c["cpu"], "mem_gb": c["mem_gb"],
+                          "gpu": c["gpu"], "resources": names})
             save_board(b)
             return False, why
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
                 "started": iso(), "expected_minutes": minutes, "pid": pid, "pid_start": pid_start(pid),
                 "host": socket.gethostname(), "cpu": c["cpu"], "mem_gb": c["mem_gb"], "gpu": c["gpu"],
-                "cost_source": c["source"], "via": via}
+                "cost_source": c["source"], "via": via, "clock": clock_stamp()}
         b["holds"].append(hold)
         b["queue"] = [q for q in b["queue"] if (q["owner"], q["job"]) != me]
         save_board(b)
@@ -998,6 +1068,7 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         if exit_code is not None:
             row["exit_code"] = exit_code
         row.update(measured or {})
+        mark_sleep(row, slept_seconds(h.get("clock")))
         log_event("released", **row)
         print("studio_lock: released %r" % h.get("job"))
     return 0
@@ -1045,7 +1116,7 @@ def intervals_from_history(rows):
                                           asked=first[0], blocked=first[1], start=t)
         elif kind == "released":
             s = started.pop(r.get("hold"), None)
-            if s is None or r.get("held_minutes") is None:
+            if s is None or r.get("held_minutes") is None or r.get("learn") is False:
                 continue
             s["minutes"] = max(0.05, float(r["held_minutes"]))
             s["end"] = s["start"] + datetime.timedelta(minutes=s["minutes"])
@@ -1493,7 +1564,7 @@ def _win_job_read(job, close=True):
 
 def run_watched(cmd):
     """Run the job at lower priority and measure what it really used. Returns (exit code, measurements)."""
-    start = time.time()
+    start, start_awake, _ = clocks()
     gpu, rates, last = [], [], [time.time(), 0.0]
     stop = threading.Event()
     job = None
@@ -1535,7 +1606,11 @@ def run_watched(cmd):
         code = 130
     stop.set()
     t.join(25)
-    wall = max(0.001, time.time() - start)
+    end, end_awake, _ = clocks()
+    wall = max(0.001, end - start)
+    slept = wall - (end_awake - start_awake)
+    if slept > SLEEP_GAP_SECONDS:          # the computer slept during the job: measure over the time it was awake
+        wall = max(0.001, end_awake - start_awake)
     cpu_s = peak = left = None
     if IS_WIN:
         if job:
@@ -1549,6 +1624,8 @@ def run_watched(cmd):
         cpu_s = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
         peak = after.ru_maxrss / (2 ** 30 if sys.platform == "darwin" else 2 ** 20)
     m = {"wall_seconds": round(wall, 1)}
+    if slept > SLEEP_GAP_SECONDS:
+        m["slept_seconds"] = round(slept)
     if cpu_s is not None:
         m.update(cpu_seconds=round(cpu_s, 1), avg_cores=round(cpu_s / wall, 2))
     if peak is not None:
@@ -1604,7 +1681,7 @@ def snapshot(cfg):
 
     def job(h, waiting=False):
         started = h.get("since") if waiting else h.get("started")
-        age = minutes_since(started) or 0
+        age = (minutes_since(started) or 0) - (0 if waiting else (slept_seconds(h.get("clock")) or 0) / 60)
         out = {"owner": h.get("owner"), "job": h.get("job"), "type": h.get("type"),
                "resources": h.get("resources") or [], "cpu": h.get("cpu"), "memory_gb": h.get("mem_gb"),
                "gpu": bool(h.get("gpu")), "since": started, "minutes": round(age, 1)}
