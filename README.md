@@ -186,4 +186,4 @@ best way to hear when the next version lands. Ideas and bug reports are welcome 
 
 Studio Lock by B7. Created and directed by Karim Baz, built with Claude.
 
-Free and open source under the [Apache License 2.0](LICENSE) (versions up to 3.0.0 were MIT). Copyright B7 Collective LLC. "Studio Lock" and the logo are trademarks of B7 Collective LLC; see [TRADEMARKS.md](TRADEMARKS.md). Contributions are welcome under the [contributor agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+Free and open source under the [Apache License 2.0](LICENSE) (versions up to 3.0.0 were MIT). Copyright B7 Collective LLC. "Studio Lock" and the logo are trademarks of B7 Collective LLC; see [TRADEMARKS.md](TRADEMARKS.md). Contributions are welcome, with nothing to sign; see [CONTRIBUTING.md](CONTRIBUTING.md).
