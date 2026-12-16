@@ -265,6 +265,18 @@ class LearnedStats(unittest.TestCase):
         jobs = [r.get("job") for r in studio_lock.read_history()]
         self.assertEqual((jobs[0], jobs[-1]), (oldest, "more 59"))      # the dashboard still sees both files
 
+    def test_another_tools_history_is_never_rotated(self):
+        studio_lock.HISTORY_ROTATE_BYTES = 3000
+        kit = os.path.join(self.home, "studio_history.jsonl")
+        os.environ["STUDIO_LOCK_HISTORY"] = kit
+        try:
+            for i in range(60):
+                studio_lock.log_event("busy", owner="b", job="filler %d" % i, why="x" * 40)
+        finally:
+            os.environ.pop("STUDIO_LOCK_HISTORY")
+        self.assertFalse(os.path.exists(kit + ".1"))
+        self.assertGreater(os.path.getsize(kit), 3000)
+
     def test_a_missing_or_broken_cache_starts_over(self):
         self.released(3)
         studio_lock.learned_stats()

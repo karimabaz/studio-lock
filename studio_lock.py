@@ -201,8 +201,8 @@ def log_event(kind, **row):
         os.makedirs(home_dir(), exist_ok=True)
         with open(history_path(), "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
-        if os.path.getsize(history_path()) > HISTORY_ROTATE_BYTES:
-            rotate_history()
+        if not os.environ.get("STUDIO_LOCK_HISTORY") and os.path.getsize(history_path()) > HISTORY_ROTATE_BYTES:
+            rotate_history()                            # never another tool's history (the kit's): it isn't ours
     except OSError:
         pass
 
