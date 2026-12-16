@@ -444,5 +444,21 @@ class UrgentPausesOnlyWhenItWouldStart(Jobs):
         self.assertTrue(self.moving(f))
 
 
+class RevertCheck(Base):
+    """Review of M4a, should-fix 13: what must be done before swapping back to v3, listed exactly."""
+    def test_lists_what_v3_cant_undo(self):
+        env = {"XDG_CONFIG_HOME": os.path.join(self.home, "xdg"), "HOME": self.home}
+        code, out = self.cli("revert-check", env=env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("nothing to do", out)
+        sl.write_json(os.path.join(self.home, "paused.json"), {"items": [{"hold": "h9", "owner": "a", "job": "j",
+                                                                          "kind": "memory", "procs": [[1, 1, None]]}]})
+        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso()})
+        code, out = self.cli("revert-check", env=env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("guard resume h9", out)
+        self.assertIn("studio_lock restore", out)
+
+
 if __name__ == "__main__":
     unittest.main()

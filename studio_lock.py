@@ -7369,6 +7369,31 @@ def restore():
     return 0
 
 
+def revert_check():
+    """`revert-check`: exactly what to do before swapping back to Studio Lock 3 (v3 can't undo what only Studio Lock 4
+    does). Exit 0 when nothing is left to do."""
+    todo = []
+    plan = service_plan(path("service-env.json"))
+    if os.path.exists(plan["file"]) or IS_WIN and _win_task_exists():
+        todo.append("the background service is installed: `studio_lock service uninstall` (left installed, it just "
+                    "exits on Studio Lock 3)")
+    for x in (_read_json(person_path("paused.json"), {}) or {}).get("items") or []:
+        todo.append("%s's %r is paused (%s): `studio_lock guard resume %s` (Studio Lock 3 can't resume it)" % (
+            x.get("owner"), x.get("job"), x.get("kind"), x.get("hold")))
+    if lockdown():
+        todo.append("the glass is broken: `studio_lock restore` (Studio Lock 3 would stay paused)")
+    live = [t for t in (ticket_check(t) for t in all_tickets()) if t.get("state") in TICKET_LIVE]
+    if live:
+        todo.append("%d ticket(s) wait or run (%s): they finish on Studio Lock 4's code; waiting ones keep their "
+                    "place only while their runner lives, so wait for them or cancel the waiting ones" % (
+                        len(live), ", ".join(t["id"] for t in live[:6])))
+    print("studio_lock: before swapping back to Studio Lock 3:" if todo else
+          "studio_lock: nothing to do before swapping back to Studio Lock 3.")
+    for x in todo:
+        print("  - " + x)
+    return 1 if todo else 0
+
+
 AGENT_HELP = """Studio Lock shares this computer between several AI agents and the person using it. Run every heavy
 command (builds, test suites, renders, local AI models, installs to a phone) through it, so jobs take turns and the
 computer stays usable. It never stops a job by itself (only the person can, by breaking the glass). If memory runs
@@ -7516,6 +7541,7 @@ def main(argv=None):
     sub.add_parser("break-glass", help="the person only: stop every job Studio Lock started, empty the line, and "
                    "lock down until `restore` (confirmed at your own terminal)")
     sub.add_parser("restore", help="the person only: end a break-the-glass lockdown")
+    sub.add_parser("revert-check", help="what to do before swapping back to Studio Lock 3 (exit 0: nothing)")
     sv = sub.add_parser("service", help="the background service (install and uninstall are the person's)",
                         description="install: start it at each login (Windows Scheduled Task, macOS LaunchAgent, Linux "
                         "systemd user service; confirmed at your own terminal). uninstall: remove it. status: is it "
@@ -7597,6 +7623,8 @@ def main(argv=None):
         return break_glass()
     if a.cmd == "restore":
         return restore()
+    if a.cmd == "revert-check":
+        return revert_check()
     if a.cmd == "guard":
         return guard_command(a)
     if a.cmd in ("presence", "observe", "width"):
