@@ -454,10 +454,56 @@ class Readings(Base):
             sl.live_v4()
             self.assertEqual(self.calls["cpu"], n + 1)
 
+    def test_a_sample_without_the_disk_serves_status_but_not_a_booking(self):
+        sl.live()
+        self.assertEqual(self.calls["cpu"], 1)
+        sl.live()
+        self.assertEqual(self.calls["cpu"], 1)          # status again: reused
+        self.assertEqual(sl.live_v4()["disk"], {"psi": 1.0})
+        self.assertEqual(self.calls["cpu"], 2)          # a booking needs the disk too: sampled
+        sl.live()
+        self.assertEqual(self.calls["cpu"], 2)
+
     def test_a_pinned_reading_is_never_kept(self):
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=99,avail=1"}):
             self.assertEqual(sl.live_v4()["cpu"], 99.0)
         self.assertFalse(os.path.exists(os.path.join(self.home, "readings.json")))
+
+
+class StatusCost(Base):
+    """B5: status and the dashboard: no board save without a change, the week reused for a minute, graphics load
+    on Windows through pdh.dll."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_the_board_is_saved_only_when_tidying_changed_it(self):
+        self.board(holds=[self.hold(4)])
+        p = os.path.join(self.home, "board.json")
+        before = os.stat(p).st_mtime_ns
+        sl.board_now()
+        self.assertEqual(os.stat(p).st_mtime_ns, before)
+        self.board(holds=[self.hold(4, pid=2 ** 22 + 7)])   # its process is gone: tidying clears it
+        sl.board_now()
+        self.assertEqual(self.read_board()["holds"], [])
+
+    def test_the_week_is_reused_for_a_minute(self):
+        sl._WEEK.clear()
+        self.addCleanup(sl._WEEK.clear)
+        with mock.patch.object(sl, "_week", side_effect=lambda days: {"days": days, "owners": {}}) as w:
+            sl.week()
+            sl.week()
+            self.assertEqual(w.call_count, 1)
+            for k in list(sl._WEEK):
+                sl._WEEK[k] = (sl._WEEK[k][0] - 61, sl._WEEK[k][1])
+            sl.week()
+            self.assertEqual(w.call_count, 2)
+
+    def test_windows_graphics_load_comes_from_pdh(self):
+        with mock.patch.object(sl, "IS_WIN", True), \
+                mock.patch.object(sl, "pdh_values", lambda paths, gap=0.0: {sl.GPU_3D: {"a": 30.0, "b": 20.5}}), \
+                mock.patch.object(sl.subprocess, "run", side_effect=AssertionError("typeperf ran")):
+            self.assertEqual(sl.gpu_percent(), 50.5)
 
 
 if __name__ == "__main__":

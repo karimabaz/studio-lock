@@ -856,10 +856,19 @@ def cpu_percent(sample_seconds=1.0):
     return round(100.0 * (1 - (b[0] - a[0]) / (b[1] - a[1])), 1)
 
 
+GPU_3D = r"\GPU Engine(*engtype_3D)\Utilization Percentage"
+
+
 def gpu_percent():
     """Graphics load in percent, or None: Windows' own counters (any vendor), else nvidia-smi where it exists."""
     try:
         if IS_WIN:
+            try:                                        # pdh.dll in this process: one second, no program started
+                got = (pdh_values([GPU_3D], 1.0) or {}).get(GPU_3D)
+                if got is not None:
+                    return round(min(100.0, sum(got.values())), 1)
+            except Exception:
+                pass                                    # typeperf, as before
             out = subprocess.run([exe("typeperf") or "typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage",
                                   "-sc", "2"],
                                  capture_output=True, text=True, timeout=8).stdout.splitlines()
@@ -880,11 +889,18 @@ def live(with_gpu=False):
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
         return {"cpu": float(d["cpu"]), "avail_gb": float(d["avail"]), "gpu": float(d.get("gpu", 0))}
-    r = recent_reading()                            # a sample from the last 3 seconds, else one now
+    gpu = {}
+    th = threading.Thread(target=lambda: gpu.update(v=gpu_percent())) if with_gpu else None
+    if th:
+        th.start()                                      # the graphics sample over the same second as the processor
+    r = recent_reading()                                # a sample from the last 3 seconds, else one now
     cpu = r["cpu"] if r else cpu_percent()
     avail = _mem()[1]
-    return {"cpu": cpu, "avail_gb": round(avail, 1) if avail else None,
-            "gpu": gpu_percent() if with_gpu else None}
+    if not r and cpu is not None:
+        keep_reading(cpu, None, avail)                  # processor only (disk None: live_v4 samples its own)
+    if th:
+        th.join(10)
+    return {"cpu": cpu, "avail_gb": round(avail, 1) if avail else None, "gpu": gpu.get("v")}
 
 
 READING_SECONDS = 3.0           # a processor and disk sample (one second each) is reused this long, by any process
@@ -893,7 +909,8 @@ _READING = {}
 
 def recent_reading():
     """The processor and disk sample taken in the last 3 seconds (by this process, or by another one: readings.json),
-    or None. Only those two are ever reused: memory is always read fresh."""
+    or None; "disk" is None in a sample that didn't read the disk. Only those two are ever reused: memory is always
+    read fresh."""
     tnow = time.time()
     r = _READING
     if not (0 <= tnow - (_num(r.get("t")) or -1e9) < READING_SECONDS):
@@ -907,7 +924,8 @@ def recent_reading():
 
 
 def keep_reading(cpu, disk, avail):
-    """Keep a fresh processor and disk sample (live_v4's) for recent_reading, with the memory read at its end."""
+    """Keep a fresh processor sample (and the disk's, or None) for recent_reading, with the memory read at its
+    end."""
     r = {"t": time.time(), "host": socket.gethostname(), "cpu": cpu, "disk": disk, "avail_gb": avail}
     _READING.clear()
     _READING.update(r)
@@ -931,7 +949,7 @@ def live_v4(with_gpu=False, with_cpu=True):
                 "disk": disk_busy()}
     a = mem_state()
     r = recent_reading() if with_cpu else None
-    if r:
+    if r and r.get("disk") is not None:                 # (a sample without the disk's, from live, isn't enough)
         if 0 <= time.time() - r["t"] <= 1.0 and _num(r.get("avail_gb")) is not None and a["avail_gb"] is not None:
             a["avail_gb"] = max(a["avail_gb"], r["avail_gb"])
         return {"cpu": r["cpu"], "avail_gb": round(a["avail_gb"], 1) if a["avail_gb"] is not None else None,
@@ -3891,16 +3909,35 @@ def leftovers_now(cfg=None):
 
 
 def board_now():
+    """The board, tidied; saved only when tidying changed something (the dashboard asks every 4 seconds)."""
     sweep_tmp()
     leftovers_now()
     with BoardLock():
         b = load_board()
+        before = json.dumps(b, sort_keys=True)
         tidy(b)
-        save_board(b)
+        if json.dumps(b, sort_keys=True) != before:
+            save_board(b)
     return b
 
 
+_WEEK = {}
+
+
 def week(days=7):
+    """Each owner's jobs, hours, waits and failures over the last days, from the history. A long-lived process (the
+    dashboard) reuses its answer for a minute."""
+    key = (days, history_path(), home_dir())
+    got = _WEEK.get(key)
+    if got and 0 <= time.time() - got[0] < 60:
+        return got[1]
+    out = _week(days)
+    _WEEK.clear()
+    _WEEK[key] = (time.time(), out)
+    return out
+
+
+def _week(days):
     owners, down = {}, 0.0
     for r in read_history(days=days):
         o = owners.setdefault(str(r.get("owner") or "?")[:60], {"jobs": 0, "hours": 0.0, "waited_minutes": 0.0,
