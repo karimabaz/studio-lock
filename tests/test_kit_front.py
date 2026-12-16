@@ -183,7 +183,8 @@ class Kit(unittest.TestCase):
                              "if k.startswith('STUDIO_LOCK_')))")
         self.assertEqual(code, 0, out)
         self.assertNotIn("STUDIO_LOCK_BOARD", out)
-        rows = [json.loads(x) for x in open(os.path.join(self.dir, "studio_history.jsonl"), encoding="utf-8")]
+        with open(os.path.join(self.dir, "studio_history.jsonl"), encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f]
         self.assertIn("B7 BASE", {r.get("app") for r in rows if r.get("kind") == "released"})   # BASE by default
         code, out = self.cli("--for", "pc", "release", app="Real World Guardians")
         self.assertEqual(code, 0, out)

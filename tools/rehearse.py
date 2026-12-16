@@ -1002,6 +1002,25 @@ class Rehearsal:
                        "NOTE", "`studio_lock service status` in your own terminal says more")
         code, out = self.raw(self.v4, d, "revert-check")
         self.t.add(7, "revert-check in the rehearsal's home: nothing to do", code == 0, out[-300:])
+        # Only the person loosens the mode, and only from a real console (an agent, a pipe, Git Bash's mintty,
+        # Task Scheduler: exit 1). v3 still loosens its own file freely, but v4 keeps the stricter of the two.
+        word = "owner" if self.kit else "mode"
+        c1, o1 = self.raw(self.v4, d, word, "using")
+        c2, o2 = self.raw(self.v4, d, word, "normal")
+        c3, o3 = self.raw(self.v3, d, word, "normal")
+        c4, o4 = self.raw(self.v4, d, "status")
+        self.t.add(7, "`%s normal` without a real console is refused by v4 (exit 1)" % word,
+                   c1 == 0 and c2 == 1, "%s | %s" % (o1[-150:], o2[-200:]))
+        if self.kit:                            # the kit's v3 writes only the kit's file; v4 keeps the stricter
+            self.t.add(7, "The kit's v3 still loosens its own file, but that doesn't loosen v4",
+                       c3 == 0 and "mode: using" in o4, "%s | %s" % (o3[-150:], o4[:300]))
+        else:                                   # Studio Lock 3.0.0 shares mode.json: all must move together
+            self.t.add(7, "Studio Lock 3.0.0 shares v4's mode file and still loosens it freely", "NOTE",
+                       "so every agent moves to v4 together: %s | %s" % (o3[-150:], o4[:200]))
+        res, out = self.helper(d, "main", "mode", "normal")
+        c5, o5 = self.raw(self.v4, d, "status")
+        self.t.add(7, "...and the person, at a console, loosens it", bool(res) and res.get("code") == 0 and
+                   "mode: normal" in o5, "%s | %s" % (out[-200:], o5[:300]))
         self.no_traceback(7)
 
     # ---------------------------------------------------------------- the end
@@ -1064,6 +1083,9 @@ def helper(argv):
         print(json.dumps({"file": p["file"], "where": p["where"]}))
     elif w == "guard":
         print(json.dumps(guard_helper(sl, *a.rest)))
+    elif w == "main":                           # a Studio Lock command typed by the person at a real console
+        code = sl.main(a.rest)
+        print(json.dumps({"code": code}))
     return 0
 
 
