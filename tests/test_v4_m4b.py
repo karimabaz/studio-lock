@@ -204,5 +204,24 @@ class BoardLockSafety(Base):
             self.assertEqual(int(x.read()), 150)                     # no increment lost: never two holders
 
 
+class WindowsParents(unittest.TestCase):
+    """Review of M4a, blocker 2: Windows reuses process ids and never reparents orphans."""
+    def test_a_child_counts_only_if_it_started_after_its_parent(self):
+        t = {10: [1, None, 0.1, "job.exe"], 11: [10, None, 0.1, "worker.exe"], 50: [10, None, 0.3, "explorer.exe"],
+             51: [50, None, 0.1, "app.exe"], 12: [10, None, 0.1, "locked.exe"]}
+        starts = {10: 1000, 11: 1001, 50: 5, 51: 6, 12: None}     # explorer started long before pid 10 was reused
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "pid_start", starts.get):
+            self.assertEqual(sl.subtree(t, 10), {10, 11})
+        with mock.patch.object(sl, "IS_WIN", False):
+            self.assertEqual(sl.subtree(t, 10), {10, 11, 12, 50, 51})   # POSIX reparents orphans: no reuse there
+
+    def test_on_windows_a_job_is_what_its_job_object_holds(self):
+        t = {10: [1, None, 0.1, "job.exe"], 11: [10, None, 0.1, "w.exe"], 50: [10, None, 0.3, "explorer.exe"]}
+        h = {"job_pid": 10, "job_pid_start": 1000}
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "pid_start", lambda p: 1000), \
+                mock.patch.object(sl, "_win_job_object_pids", lambda root, start: [10, 11]):
+            self.assertEqual(set(sl.job_pids(h, t)), {10, 11})
+
+
 if __name__ == "__main__":
     unittest.main()

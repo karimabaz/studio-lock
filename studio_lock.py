@@ -2411,13 +2411,23 @@ def program(text):
 
 
 def subtree(t, pid):
+    """A process and its descendants. Windows never reparents an orphan and reuses process ids, so there a child
+    counts only if it started after its parent (else the parent id is a reused one: explorer.exe, whose parent exited
+    long ago, would look like anyone's child); one whose start can't be read doesn't count."""
     kids = {}
     for p, r in t.items():
         kids.setdefault(r[0], []).append(p)
-    out, stack = {pid}, [pid]
+    out, stack, starts = {pid}, [pid], {}
+
+    def start(p):
+        if p not in starts:
+            starts[p] = pid_start(p)
+        return starts[p]
     while stack:
-        for c in kids.get(stack.pop(), []):
-            if c not in out:
+        parent = stack.pop()
+        for c in kids.get(parent, []):
+            if c not in out and c != parent and (not IS_WIN or (start(c) is not None and start(parent) is not None
+                                                                and start(c) >= start(parent))):
                 out.add(c)
                 stack.append(c)
     return out & set(t)
@@ -6642,7 +6652,7 @@ def _win_job_name(pid, start):
 
 def job_pids(h, t):
     """{pid: (start, command fingerprint)} of a running booking's job: its own process and descendants (on Windows,
-    also what is in its job object). Never Studio Lock itself or the job's runner, never a shared daemon or an agent
+    what is in its job object, when that can be read). Never Studio Lock itself or the job's runner, never a shared daemon or an agent
     (or anything under them)."""
     try:
         root = int(h.get("job_pid"))
@@ -6651,9 +6661,10 @@ def job_pids(h, t):
     if root not in t or (h.get("job_pid_start") is not None and pid_start(root) not in (None, h["job_pid_start"])):
         return {}
     pids = subtree(t, root)
-    if IS_WIN:
+    if IS_WIN:                                          # the job object holds exactly what the job started
         try:
-            pids |= set(_win_job_object_pids(root, h.get("job_pid_start"))) & set(t)
+            members = set(_win_job_object_pids(root, h.get("job_pid_start"))) & set(t)
+            pids = (members | {root}) if members else pids
         except Exception:
             pass
     bad = {os.getpid()} | {int(h[k]) for k in ("runner_pid",) if str(h.get(k) or "").isdigit()}
