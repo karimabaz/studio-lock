@@ -9689,13 +9689,38 @@ def _in_home(p):
     return False
 
 
+FINGERPRINT_MAX = 256 * 2 ** 20     # bytes: a program or script bigger than this isn't fingerprinted (it is refused)
+
+
 def _sha256(p):
+    """The sha256 of an ordinary file, opened so that nothing else can make it wait: never blocking on a pipe (FIFO)
+    or device (a link to /dev/zero), reading at most FINGERPRINT_MAX bytes. OSError for anything else."""
     import hashlib
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not an ordinary file", p)
+        h, got = hashlib.sha256(), 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            got += len(chunk)
+            if got > FINGERPRINT_MAX:
+                raise OSError(errno.EFBIG, "too big to fingerprint", p)
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _regular(p):
+    """Is p (followed through links) an ordinary file? Never opens it."""
+    try:
+        return stat.S_ISREG(os.stat(p).st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 SCRIPT_EXTS = (".py", ".pyw", ".pyz", ".js", ".mjs", ".cjs", ".ts", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".rb",
@@ -9706,25 +9731,44 @@ def _scriptish(x):
     return x.lower().endswith(SCRIPT_EXTS)
 
 
-LAUNCHERS = {"env", "npx", "uvx", "bunx", "pipx", "pnpx", "py", "pyw", "uv", "sudo", "doas", "runas", "nohup", "xargs",
-             "time", "nice", "timeout", "start", "busybox"}     # each starts a program chosen at run time
-LAUNCH_SUBCOMMANDS = {"pnpm": ("dlx", "exec"), "yarn": ("dlx", "exec"), "npm": ("exec", "x"), "bun": ("x",),
-                      "deno": ("eval",)}
-SHELL_INLINE = {"sh": ("-c",), "bash": ("-c",), "zsh": ("-c",), "dash": ("-c",), "ksh": ("-c",), "fish": ("-c",),
-                "cmd": ("/c", "/k", "/r"), "powershell": ("-c", "-command", "-encodedcommand", "-e", "-ec", "-enc"),
-                "pwsh": ("-c", "-command", "-encodedcommand", "-e", "-ec", "-enc")}
-INLINE_FLAGS = {"python": ("-c",), "pythonw": ("-c",), "node": ("-e", "--eval", "-p", "--print", "-r", "--require",
-                                                                "--import", "--loader", "--experimental-loader"),
-                "ruby": ("-e", "-r"), "perl": ("-e", "-E", "-M"), "php": ("-r",)}
+# What the person approves is the documented shape: PROGRAM [ITS OPTIONS] SCRIPT ARGS. PROGRAM is the full path of an
+# interpreter or a compiled program. A known interpreter may take only the few options below (nothing that runs code
+# given on the line, reads a script from standard input or loads anything first), then an existing ordinary script
+# file. Anything else is a compiled program: an ordinary file, always fingerprinted. Programs that pick what runs when
+# they run, or run text given on the line, are refused.
+LAUNCHERS = {"env", "npx", "npm", "pnpm", "pnpx", "yarn", "uvx", "uv", "bunx", "pipx", "py", "pyw", "conda", "mamba",
+             "micromamba", "poetry", "pipenv", "pdm", "hatch", "sudo", "doas", "su", "runas", "nohup", "xargs", "time",
+             "nice", "ionice", "timeout", "stdbuf", "setsid", "flock", "chroot", "systemd-run", "start", "busybox",
+             "wsl", "cmd", "command", "exec", "awk", "gawk", "mawk", "nawk", "sed", "osascript", "mshta", "rundll32",
+             "regsvr32", "wmic", "msiexec", "cscript", "wscript", "tclsh", "wish", "lua", "luajit", "rscript", "java",
+             "jshell", "dotnet", "go", "cargo", "make", "docker", "podman", "ssh", "screen", "tmux"}
+INTERPRETERS = {   # family: (allowed options before the script, case-blind?)
+    "python": ({"-I", "-u", "-B", "-O"}, False), "node": (set(), False), "bun": ({"run"}, False),
+    "deno": ({"run", "--quiet", "--no-prompt"}, False), "ruby": (set(), False), "perl": (set(), False),
+    "php": (set(), False), "bash": (set(), False), "sh": (set(), False), "zsh": (set(), False),
+    "dash": (set(), False), "ksh": (set(), False), "fish": (set(), False), "csh": (set(), False),
+    "tcsh": (set(), False), "pwsh": ({"-noprofile", "-noninteractive", "-file"}, True),
+    "powershell": ({"-noprofile", "-noninteractive", "-file"}, True)}
+DENO_ALLOW = ("--allow-net=", "--allow-read=", "--allow-env=")    # deno's permissions, each to named things only
 
 
 def _prog_kind(p):
-    """python3.12.exe -> python: the program's kind, without version or extension."""
-    n = re.split(r"[\\/]", p)[-1].lower()             # either kind of slash, whatever system this is
+    """python3.12.exe -> python3: the program's name, lowercase, without its extension and minor version."""
+    n = re.split(r"[\\/]", p)[-1].lower()               # either kind of slash, whatever system this is
     for ext in (".exe", ".com", ".cmd", ".bat"):
         if n.endswith(ext):
             n = n[:-len(ext)]
-    return re.sub(r"[\d.]+$", "", n)
+    return n
+
+
+def _family(kind):
+    """The interpreter family a program name belongs to (python3.12, pythonw -> python; nodejs -> node), or None."""
+    base = re.sub(r"[\d.]+$", "", kind)
+    if base in ("python", "pythonw"):
+        return "python"
+    if base == "nodejs":
+        return "node"
+    return base if base in INTERPRETERS else None
 
 
 def _arg_path(x, cwd):
@@ -9744,62 +9788,103 @@ def _arg_dir(x, cwd):
     return os.path.abspath(p) if p and os.path.isdir(p) else None
 
 
+def _script_problem(x, cwd):
+    if x in ("-", "--") or x.startswith(("/dev/", "/proc/", "\\\\.\\", "//./")) or "://" in x or \
+            re.sub(r"[:.].*$", "", x.lower()) in ("con", "nul", "prn", "aux", "conin$", "conout$"):
+        return "%s isn't a script file (standard input, a device or an address)" % _shown(x)
+    p = _arg_path(x, cwd)
+    if not p or not _regular(p):
+        return "%s isn't an existing ordinary script file; write the script first, then add it" % _shown(x)
+    return None
+
+
 def command_refusal(command, cwd):
-    """Why this command line can't be approved as it is (what really runs would not be pinned), or None. The plain
-    shape is INTERPRETER -I SCRIPT ARGS: the interpreter's full path, the script file, then arguments."""
-    kind, args = _prog_kind(command[0]), command[1:]
-    lead = []
-    for x in args:                                      # the interpreter's own options, before the script
-        if not x.startswith("-"):
+    """Why this command line can't be approved as it is (what really runs would not be pinned), or None. Only the
+    documented shape passes: PROGRAM [ITS OPTIONS] SCRIPT ARGS (see the comment above LAUNCHERS)."""
+    prog, args = command[0], command[1:]
+    kind = _prog_kind(prog)
+    if not os.path.isabs(prog):
+        return "name the program by its full path"
+    base = re.sub(r"[\d.]+$", "", kind)
+    if kind in LAUNCHERS or base in LAUNCHERS:
+        return ("%s starts or picks what runs when it runs, or runs text given on the line, so the person couldn't "
+                "approve what runs; name the interpreter by its full path and the script file, like: "
+                "/full/path/to/python3 -I /full/path/to/script.py" % kind)
+    fam = _family(kind)
+    if fam is None:                                     # a compiled program: it must be an ordinary file
+        return None if _regular(prog) else "%s isn't an ordinary program file" % _shown(prog)
+    allowed, blind = INTERPRETERS[fam]
+    i = 0
+    while i < len(args) and (args[i].startswith("-") or args[i] in allowed):
+        x = args[i].lower() if blind else args[i]
+        if fam == "python" and x == "-X" and i + 1 < len(args) and args[i + 1] == "utf8":
+            i += 2
+            continue
+        if fam == "deno" and x.startswith(DENO_ALLOW) and len(x.split("=", 1)[1]) > 0:
+            i += 1
+            continue
+        if x not in allowed:
+            return ("%s option %s isn't allowed for an integration (allowed: %s); use the plain shape: %s %sSCRIPT "
+                    "ARGS" % (fam, _shown(args[i]), ", ".join(sorted(allowed) + (["-X utf8"] if fam == "python"
+                                                                                  else [])) or "none",
+                              kind, "-I " if fam == "python" else "-File " if fam in ("pwsh", "powershell") else ""))
+        i += 1
+        if x == "-file":
             break
-        lead.append(x)
-    short = "".join(x[1:] for x in lead if x.startswith("-") and not x.startswith("--"))   # -Iu -> Iu
-    if kind in LAUNCHERS:
-        return ("%s starts a program chosen when it runs, so the person couldn't approve what runs; name the "
-                "interpreter by its full path instead, like: /full/path/to/python3 -I script.py" % kind)
-    if kind in LAUNCH_SUBCOMMANDS and args and args[0].lower() in LAUNCH_SUBCOMMANDS[kind]:
-        return "%s %s fetches or picks what runs when it runs; name the interpreter and the script file" % (kind,
-                                                                                                         args[0])
-    if any(x.lower() in SHELL_INLINE.get(kind, ()) for x in args):
-        return "%s with %s runs text given on the line, not a file; put it in a script file and name that" % (
-            kind, next(x for x in args if x.lower() in SHELL_INLINE[kind]))
-    flags = INLINE_FLAGS.get("python" if kind.startswith("python") else kind, ())
-    if any(x == f or x.startswith(f + "=") or (len(f) == 2 and x.startswith(f) and not x.startswith("--"))
-           for x in lead for f in flags):
-        return "%s runs code given on the line or loads extra code first; name the script file instead" % kind
-    if kind.startswith("python") and "c" in short.replace("X", ""):
-        return "python -c runs code given on the line; name the script file instead"
-    if kind.startswith("python") and "m" in short and "I" not in short:
-        return "python -m without -I can load a module planted in the folder; use -I, or name the script file"
-    folders = [x for x in args if _arg_dir(x, cwd)]
+    if fam in ("pwsh", "powershell") and not any(a.lower() == "-file" for a in args[:i]):
+        return "%s runs text given on the line unless it is told -File SCRIPT; use: %s -NoProfile -File SCRIPT" % (
+            fam, kind)
+    if i >= len(args):
+        return "name the script file after %s's options" % fam
+    why = _script_problem(args[i], cwd)
+    if why:
+        return why
+    folders = [x for x in args[i + 1:] if _arg_dir(x, cwd)]
     if folders:
-        return ("%s names a folder, and what runs from a folder isn't pinned; name the script file itself" %
+        return ("%s names a folder, and what runs from a folder isn't pinned; name the file itself" %
                 _shown(folders[0]))
     return None
 
 
+def _system_owned(q):
+    """POSIX: true when neither q nor any folder above it, up to /, could be changed by this user."""
+    q = os.path.abspath(q)
+    while True:
+        try:
+            st = os.stat(q)
+        except OSError:
+            return False
+        if st.st_uid == os.getuid() or os.access(q, os.W_OK):
+            return False
+        up = os.path.dirname(q)
+        if up == q:
+            return True
+        q = up
+
+
 def _user_can_change(p):
-    """Could this user change the program at p? Then it is fingerprinted. An interpreter in a system folder only an
-    administrator can change (/usr/bin, Program Files, WindowsApps) is not: its upgrades never stop an integration."""
+    """Could this user change the program at p (the file, a link to it, or any folder above them)? Then it is
+    fingerprinted. An interpreter in a system folder only an administrator can change (/usr/bin, Program Files with
+    its WindowsApps, the Windows folder) is not: its upgrades never stop an integration. The per-user Microsoft Store
+    alias (in the user's own AppData folder) is the user's: fingerprinted."""
     if IS_WIN:
         low = os.path.normcase(os.path.realpath(p))
         roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot")]
-        return not ("\\windowsapps\\" in low or any(r and low.startswith(os.path.normcase(r).rstrip("\\") + "\\")
-                                                   for r in roots))
-    try:
-        for q in {p, os.path.realpath(p)}:
-            if os.stat(q).st_uid == os.getuid() or os.access(q, os.W_OK) or os.access(os.path.dirname(q), os.W_OK):
-                return True                             # the file, or the folder it (or its link) sits in
-        return False
-    except OSError:
-        return True
+        return not any(r and low.startswith(os.path.normcase(r).rstrip("\\") + "\\") for r in roots)
+    return not all(_system_owned(q) for q in {os.path.abspath(p), os.path.realpath(p)})
+
+
+def _pin_program(prog):
+    """Is the program fingerprinted? A compiled program always is; an interpreter only when this user could change
+    it."""
+    return _family(_prog_kind(prog)) is None or _user_can_change(prog)
 
 
 def integration_files(command, cwd):
-    """{path: sha256} of the program (when this user could change it) and of every argument that names an existing
-    file (resolved against cwd, --flag=FILE too): what the person approves, as it is now."""
+    """{path: sha256} of the program (see _pin_program) and of every argument that names an existing file (resolved
+    against cwd, --flag=FILE too): what the person approves, as it is now."""
     out, prog = {}, os.path.abspath(command[0])
-    if _user_can_change(prog):
+    if _pin_program(prog):
         out[prog] = _sha256(prog)
     for x in command[1:]:
         p = _arg_file(x, cwd)
@@ -9809,15 +9894,18 @@ def integration_files(command, cwd):
 
 
 def integration_changed(e):
-    """Why the program or a file on its command line is not what the person approved, or None."""
+    """Why the program or a file on its command line is not what the person approved, or None. Opens nothing that
+    could make it wait (see _sha256)."""
     if e.get("out"):
         return None
     files, cwd = e.get("files") or {}, e["cwd"]
     prog = os.path.abspath(e["command"][0])
-    if prog not in files and _user_can_change(prog):
+    if prog not in files and _pin_program(prog):
         return ("%s can now be changed by this user, so it doesn't run; ask your agent to re-add it: the person "
                 "confirms the `integrate add` line again" % prog)
-    later = [p for p in (_arg_file(x, cwd) or _arg_dir(x, cwd) for x in e["command"][1:]) if p and p not in files]
+    later = [p for p in (_arg_file(x, cwd) or _arg_dir(x, cwd) or (
+        os.path.abspath(_arg_path(x, cwd)) if _arg_path(x, cwd) and os.path.lexists(_arg_path(x, cwd)) else None)
+        for x in e["command"][1:]) if p and p not in files]
     for p in sorted(files) + later:
         try:
             same = p in files and _sha256(p) == files[p]
@@ -9831,8 +9919,9 @@ def integration_changed(e):
 
 def writable_site_packages(command):
     """For a Python program: its site-packages folders this user can write to (a .pth file there runs at every start,
-    even with -I). Asked of that Python with -I -S, so nothing in them runs to answer. [] when unknown."""
-    if not _prog_kind(command[0]).startswith("python"):
+    even with -I). Asked of that Python with -I -S, so nothing in them runs to answer; only after the person's yes.
+    [] when unknown."""
+    if _family(_prog_kind(command[0])) != "python":
         return []
     try:
         got = subprocess.run([command[0], "-I", "-S", "-c", "import json, site, sys; print(json.dumps("
@@ -9971,11 +10060,6 @@ def integration_env():
     return {k: v for k, v in os.environ.items() if not k.upper().startswith("STUDIO_")}
 
 
-def _integration_preexec():
-    os.umask(_UMASK.get("job", 0o022))
-    os.nice(10)
-
-
 def _win_kill_job(p):
     """Windows: put the started (suspended) process in a new job object that ends everything in it when it is closed
     (so nothing outlives the run, even if the service is ended), then let it run. The job, or None (then it runs
@@ -10054,8 +10138,7 @@ class IntegrationRun:
             raise
 
     def _input(self, s):
-        d = integration_inbox()
-        os.makedirs(d, exist_ok=True)
+        d = integration_inbox()                         # a real folder of its own, never a link somewhere else
         p = os.path.join(d, "%s.%d.%s.json" % (self.e["name"], os.getpid(), uuid.uuid4().hex[:8]))
         with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600),
                        "wb") as f:
@@ -10074,7 +10157,11 @@ class IntegrationRun:
         why = integration_changed(e)                    # checked right before it starts
         if why:
             raise IntegrationChanged(why)
-        self.infile = self._input(s)
+        try:
+            self.infile = self._input(s)
+        except OSError as x:
+            self.result = "error", "can't hand it the report: %s" % x
+            return
         try:
             with open(self.infile, "rb") as stdin:
                 kw = dict(stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=e["cwd"],
@@ -10100,9 +10187,12 @@ class IntegrationRun:
                         os.setpriority(os.PRIO_PGRP, self.proc.pid, 10)     # lower priority, for the whole group
                     except (OSError, AttributeError):
                         pass
-                else:
-                    self.proc = subprocess.Popen(e["command"], start_new_session=True,
-                                                 preexec_fn=_integration_preexec, **kw)
+                else:                                   # Python 3.8: nothing runs in the child before it
+                    self.proc = subprocess.Popen(e["command"], start_new_session=True, **kw)    # starts (this is a
+                    try:                                                                        # thread)
+                        os.setpriority(os.PRIO_PGRP, self.proc.pid, 10)
+                    except (OSError, AttributeError):
+                        pass
         except (OSError, ValueError, subprocess.SubprocessError) as x:
             self.result = "error", "can't start it: %s" % x
             return
@@ -10130,7 +10220,9 @@ class IntegrationRun:
                 k.PeekNamedPipe.restype = wintypes.BOOL
                 handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
             else:
-                import select
+                import selectors
+                sel = selectors.DefaultSelector()       # poll or epoll: no limit on how high the fd number is
+                sel.register(fd, selectors.EVENT_READ)
             while not stop.is_set():
                 if IS_WIN:
                     avail = wintypes.DWORD(0)
@@ -10141,7 +10233,7 @@ class IntegrationRun:
                         continue
                     chunk = os.read(fd, min(avail.value, 65536))
                 else:
-                    if not select.select([fd], [], [], 0.2)[0]:
+                    if not sel.select(0.2):
                         continue
                     chunk = os.read(fd, 65536)
                 if not chunk:
@@ -10153,6 +10245,11 @@ class IntegrationRun:
         except (OSError, ValueError, ImportError, AttributeError):
             pass
         finally:
+            try:
+                if not IS_WIN:
+                    sel.close()
+            except (NameError, OSError, ValueError):
+                pass
             try:
                 stream.close()
             except (OSError, ValueError):
@@ -10245,23 +10342,53 @@ class IntegrationRun:
             pass
 
 
+INBOX_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.\d+\.[0-9a-f]{8}\.json$")
+
+
+def _link_st(st):
+    """A symbolic link, or (Windows) a junction or any other reparse point."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def integration_inbox():
-    return os.path.join(os.path.dirname(integrations_path()), "integrations-in")
+    """The folder for the report copies runs read: a real folder of Studio Lock's own. A link or junction planted
+    where it belongs is removed (only the link: nothing it points to) and a folder made in its place."""
+    d = os.path.join(os.path.dirname(integrations_path()), "integrations-in")
+    try:
+        st = os.lstat(d)
+    except FileNotFoundError:
+        os.makedirs(d, 0o700, exist_ok=True)
+        st = os.lstat(d)
+    if _link_st(st):
+        try:
+            os.rmdir(d) if IS_WIN else os.unlink(d)
+        except OSError:
+            os.unlink(d)
+        os.mkdir(d, 0o700)
+        st = os.lstat(d)
+    if _link_st(st) or not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, "not a folder of Studio Lock's own", d)
+    return d
 
 
 def sweep_inbox(hours=1.0):
-    """Report copies left behind (Windows, held open by something a run left running) go after an hour."""
-    d = integration_inbox()
+    """Report copies left behind (Windows, held open by something a run left running) go after an hour: only
+    Studio Lock's own names, only ordinary files, only in its own real folder."""
     try:
-        for n in os.listdir(d):
-            p = os.path.join(d, n)
-            try:
-                if time.time() - os.path.getmtime(p) > hours * 3600:
-                    os.remove(p)
-            except OSError:
-                pass
+        d = integration_inbox()
+        names = os.listdir(d)
     except OSError:
-        pass
+        return
+    for n in names:
+        if not INBOX_NAME.match(n):
+            continue
+        p = os.path.join(d, n)
+        try:
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode) and time.time() - st.st_mtime > hours * 3600:
+                os.remove(p)
+        except OSError:
+            pass
 
 
 _INTEG = {"runs": {}, "stamp": None, "list": [], "loaded": 0.0, "pic": None, "pic_t": 0.0, "pic_n": 0, "seen": {},
@@ -10398,17 +10525,24 @@ def _supervise(gen):
 
 
 def integrations_supervise(cfg=None):
-    """Called from the service's loop each second: start the integrations' thread, and replace it (reporting it) if
-    it stopped or hasn't finished a round in a minute. A stuck thread is left to end by itself; its runs are left to
-    their own time limits."""
+    """Called from the service's loop each second: start the integrations' thread, and start it again if it ended.
+    One that hasn't finished a round in a minute is reported (once an hour) and the runs it holds are ended, which
+    frees it; a second thread never starts while the first is alive."""
     s = _SUPERVISOR
     t = s["thread"]
-    if t is not None and t.is_alive() and time.time() - s["beat"] < SUPERVISOR_STUCK_SECONDS:
+    if t is not None and t.is_alive():
+        if time.time() - s["beat"] >= SUPERVISOR_STUCK_SECONDS:
+            if time.time() - s.get("told", 0.0) > 3600:
+                s["told"] = time.time()
+                log_event("integrations_stuck", why="no round finished for %d seconds" % (time.time() - s["beat"]))
+            for r in list(_INTEG["runs"].values()):
+                try:
+                    r.kill()
+                except Exception:
+                    pass
         return
     if t is not None:
-        log_event("integrations_restarted", why="stuck for %d seconds" % (time.time() - s["beat"]) if t.is_alive()
-                  else "its thread ended")
-        _INTEG["runs"] = {}
+        log_event("integrations_restarted", why="its thread ended")
     s["gen"] += 1
     s["beat"] = time.time()
     s["thread"] = threading.Thread(target=_supervise, args=(s["gen"],), daemon=True, name="studio-lock-integrations")
@@ -10548,6 +10682,7 @@ def integrate_once(es, cfg):
                 out[name] = got
         if runs:
             time.sleep(0.05)
+    sweep_inbox()                                       # report copies a run left behind (Windows), after an hour
     return out
 
 
@@ -10707,22 +10842,18 @@ def integrate_add(a, command):
     if command and os.path.basename(e["command"][0]).lower().startswith(("python", "py.")) and \
             "-I" not in e["command"][1:3]:
         hint = " (Tip: run Python with -I, so nothing planted beside the script is loaded: `python3 -I script.py`.)"
-    if command:
-        open_dirs = writable_site_packages(e["command"])
-        if open_dirs:
-            hint += (" Note: this Python's packages folder (%s) can be changed by this user, and a .pth file there runs "
-                     "at every start, even with -I; a Python in a system folder or a fresh virtual environment you "
-                     "keep closed is safer." % open_dirs[0])
-    service = not service_alive() and not service_installed()
-    what = "%s the integration %s: it %s, %s, with Studio Lock's report (owners, job names, devices and numbers; " \
+    service = not service_alive() and not service_installed()     # (unless setup installed it already)
+    splan = service_plan(path("service-env.json")) if service else None
+    top = ("This also installs Studio Lock's background service as %s: it starts at each login and runs %s %s "
+           "service run (`studio_lock service uninstall` removes it).\n" % (
+               splan["where"], _shown(sys.executable), _shown(SCRIPT_FILE))) if service else ""
+    what = top + "%s the integration %s: it %s, %s, with Studio Lock's report (owners, job names, devices and numbers; " \
            "secrets that look like secrets hidden) on its input. What it does with the report, such as sending it to " \
            "a dashboard, is up to that program.%s This approves %s as they are now; if %s changes, it stops until " \
            "you confirm again%s" % ("replace" if a.name in have else "add", a.name, _integration_what(e),
                                     _integration_when(e), hint,
                                     "the program and the files on its command line" if command else "this file",
-                                    "one of them" if command else "its folder",
-                                    ". It also installs Studio Lock's background service (it starts at each login and "
-                                    "runs integrations; `studio_lock service uninstall` removes it)" if service else "")
+                                    "one of them" if command else "its folder", "")
     ok, why = person_confirms(what, does="adds integrations (they hand Studio Lock's report to a program)")
     if not ok:
         print("studio_lock: not added: %s. Only the person at this computer adds an integration: ask them to run this "
@@ -10748,11 +10879,19 @@ def integrate_add(a, command):
                                                          _integration_what(e, hide=True)), by="the person")
     log_event("integration", name=a.name, action="added")
     said = "The background service runs it."
+    if command:                                         # asked of that Python only now, after the person's yes
+        open_dirs = writable_site_packages(e["command"])
+        if open_dirs:
+            print("studio_lock: note: this Python's packages folder (%s) can be changed by this user, and a .pth file "
+                  "there runs at every start, even with -I. A Python in a system folder, or a virtual environment "
+                  "kept closed, is safer." % open_dirs[0])
     if service:
         bad = service_install_now()
-        said = ("The background service is installed and runs it." if not bad else "The background service couldn't "
-                "be installed (%s), so it runs only from `studio_lock service install` or a scheduled task with "
-                "`studio_lock integrate run`." % "; ".join(bad))
+        said = ("The background service is installed and runs it.%s" % (
+            " To keep it running after you log out: loginctl enable-linger" if not IS_WIN and
+            sys.platform != "darwin" else "") if not bad else "The background service couldn't be installed (%s), "
+                "so it runs only from `studio_lock service install` or a scheduled task with `studio_lock integrate "
+                "run`." % "; ".join(bad))
     elif not service_alive():
         said = "The background service is installed but not running right now; it runs it once it starts."
     print("studio_lock: added %s: it %s, %s. %s Try it now: `studio_lock integrate test %s`." % (

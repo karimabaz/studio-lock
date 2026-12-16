@@ -581,7 +581,7 @@ class ApprovedAsItIs(InHome):
         with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
                 contextlib.redirect_stdout(io.StringIO()) as said:
             self.assertEqual(sl.integrate_add(a, [sys.executable, "-I", "later.py"]), 2)
-        self.assertIn("doesn't exist yet", said.getvalue())
+        self.assertIn("write the script first", said.getvalue())
         e = {"command": [sys.executable, "-I", "later.py"], "cwd": self.cwd,
              "files": sl.integration_files([sys.executable], self.cwd)}
         self.assertIsNone(sl.integration_changed(e))
@@ -854,41 +854,80 @@ class DaemonsCantHoldItUp(InHome):
         self.assertTrue(late)
         self.assertLess(max(late), 10)                  # the guard's mark stayed fresh the whole time
 
-    def test_a_stuck_supervisor_is_reported_and_replaced(self):
+    def test_a_stuck_supervisor_is_reported_its_runs_ended_and_never_doubled(self):
         release = threading.Event()
         self.addCleanup(release.set)
+        held = mock.Mock()
+        sl._INTEG["runs"] = {"held": held}
         with mock.patch.object(sl, "integrations_tick", lambda cfg=None: release.wait(30)), \
                 mock.patch.object(sl, "SUPERVISOR_STUCK_SECONDS", 0.5), mock.patch.object(sl, "log_event") as logged:
             sl.integrations_supervise()
             first = sl._SUPERVISOR["thread"]
             time.sleep(1.0)
-            sl.integrations_supervise()
-            self.assertIsNot(sl._SUPERVISOR["thread"], first)
-            self.assertTrue(any(c.args[0] == "integrations_restarted" for c in logged.call_args_list))
+            for _ in range(3):
+                sl.integrations_supervise()
+            self.assertIs(sl._SUPERVISOR["thread"], first)     # never a second thread while the first is alive
+            stuck = [c for c in logged.call_args_list if c.args[0] == "integrations_stuck"]
+            self.assertEqual(len(stuck), 1)                       # told once (an hour)
+            held.kill.assert_called()                             # the runs it holds are ended: that frees it
             release.set()
-            first.join(5)
-            self.assertFalse(first.is_alive())          # once free, the old one sees it was replaced and ends
-
+        sl._INTEG["runs"] = {}
 
 class PlainShapeOnly(InHome):
     """Re-review should-fix 1 to 4: what really runs is pinned, or the line is refused."""
     def refused(self, *command):
         return sl.command_refusal(list(command), self.cwd)
 
-    def test_launchers_shells_and_inline_code_are_refused(self):
+    def test_only_the_documented_shape_passes(self):
         script = self.py("pass")[2]
-        for line in (["/usr/bin/env", "python3", script], ["/usr/local/bin/npx", "tool"], [r"C:\Windows\py.exe",
-                     script], ["/usr/bin/uvx", "tool"], ["/usr/bin/pnpm", "dlx", "tool"], ["/bin/bash", "-c", "x"],
-                     ["/bin/sh", "-c", "x"], [r"C:\Windows\System32\cmd.exe", "/c", "x"],
-                     ["/usr/bin/pwsh", "-Command", "x"], [sys.executable, "-c", "x"], [sys.executable, "-Ic", "x"],
-                     [sys.executable, "-m", "mod"], ["/usr/bin/node", "-e", "x"], ["/usr/bin/node", "-r", "x", script]):
+        ps1 = os.path.join(self.scripts, "push.ps1")
+        with open(ps1, "w") as f:
+            f.write("exit 0\n")
+        refused = [
+            ["/usr/bin/env", "python3", script], ["/usr/local/bin/npx", "tool"], [r"C:\Windows\py.exe", script],
+            ["/usr/bin/uvx", "tool"], ["/usr/bin/pnpm", "dlx", "tool"], ["/usr/bin/npm", "run", "push"],
+            ["/usr/bin/yarn", "run", "push"], ["/usr/bin/pnpm", "run", "push"], ["/usr/bin/wsl", "-e", "x"],
+            ["/usr/bin/wsl", "--", "x"], ["/usr/bin/stdbuf", "-o0", sys.executable, script],
+            ["/usr/bin/setsid", sys.executable, script], ["/usr/bin/ionice", sys.executable, script],
+            ["/usr/bin/nice", sys.executable, script], ["/usr/bin/flock", "/tmp/l", sys.executable, script],
+            ["/usr/bin/systemd-run", sys.executable, script], ["/bin/su", "-c", "x"], ["/usr/bin/doas", "x"],
+            ["/opt/conda/bin/conda", "run", "python", script], ["/usr/bin/poetry", "run", "python", script],
+            ["/bin/bash", "-c", "x"], ["/bin/bash", "-lc", "x"], ["/bin/bash", "-ec", "x"], ["/bin/sh", "-xc", "x"],
+            ["/bin/bash", "-s"], ["/bin/bash", "/dev/stdin"], ["/bin/sh", "-"],
+            [r"C:\Windows\System32\cmd.exe", "/c", "x"], ["/usr/bin/perl", "-ne", "x", script],
+            ["/usr/bin/ruby", "-ne", "x", script], ["/usr/bin/php", "-R", "x"], ["/usr/bin/php", "-B", "x"],
+            [sys.executable, "-c", "x"], [sys.executable, "-Ic", "x"], [sys.executable, "-m", "mod"],
+            [sys.executable, "-mI", "x"], [sys.executable, "-I", "-m", "mod"],
+            [sys.executable, "-I", "-X", "importtime", "-c", "x"], [sys.executable, "-W", "ignore", "-c", "x"],
+            [sys.executable, "-I", "-"], [sys.executable, "-I", "https://example.com/x.py"],
+            ["/usr/bin/node", "-e", "x"], ["/usr/bin/node", "-r", "x", script], ["/usr/bin/node", "-", script],
+            ["/usr/bin/deno", "run", "https://example.com/x.ts"], ["/usr/bin/deno", "run", "--allow-all", script],
+            ["/usr/bin/pwsh", "-Command", "x"], ["/usr/bin/pwsh", "-com", "x"], ["/usr/bin/pwsh", "-Comm", "x"],
+            [r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "-encodedc", "eAA="],
+            [r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "Get-Process"],
+            ["/usr/bin/pwsh", ps1], ["python3", "-I", script]]
+        for line in refused:
             self.assertTrue(self.refused(*line), line)
-        for line in ([sys.executable, "-I", script, "https://x.example/"], [sys.executable, "-I", "-m", "mod"],
-                     ["/bin/bash", script], ["/usr/bin/node", script]):
+        for line in ([sys.executable, "-I", script, "https://x.example/"], [sys.executable, "-I", "-u", script],
+                     [sys.executable, "-I", "-X", "utf8", script], ["/bin/bash", script], ["/usr/bin/node", script],
+                     ["/usr/bin/pwsh", "-NoProfile", "-NonInteractive", "-File", ps1, "https://x.example/"],
+                     ["/usr/bin/deno", "run", "--allow-net=x.example", script], [sys.executable, "-I", script,
+                                                                                 "--token-file=x"]):
             self.assertIsNone(self.refused(*line), line)
 
+    def test_a_compiled_program_must_be_an_ordinary_file_and_is_always_fingerprinted(self):
+        prog = os.path.join(self.scripts, "pusher")
+        with open(prog, "wb") as f:
+            f.write(b"\x7fELF not really")
+        self.assertIsNone(self.refused(prog, "https://x.example/"))
+        self.assertIn("ordinary program file", self.refused(os.path.join(self.scripts, "missing")))
+        with mock.patch.object(sl, "_user_can_change", lambda p: False):
+            self.assertIn(os.path.abspath(prog), sl.integration_files([prog], self.cwd))
+
     def test_a_folder_argument_is_refused(self):
-        self.assertIn("folder", self.refused(sys.executable, "-I", self.scripts))
+        script = self.py("pass")[2]
+        self.assertIn("folder", self.refused(sys.executable, "-I", script, self.scripts))
+        self.assertIn("ordinary script file", self.refused(sys.executable, "-I", self.scripts))
         code, out = self.cli("integrate", "add", "x", "--", sys.executable, "-I", self.scripts)
         self.assertEqual(code, 2, out)
 
@@ -919,20 +958,122 @@ class PlainShapeOnly(InHome):
         with mock.patch.object(sl, "_user_can_change", lambda p: True):
             self.assertIn("can now be changed", sl.integration_changed(e))
 
-    def test_a_writable_packages_folder_is_named_in_the_confirmation(self):
-        seen = []
+    def test_the_packages_probe_runs_only_after_the_yes_and_only_warns(self):
+        order = []
         a = mock.Mock(yes=False, every=60, on_change=False, timeout=20, cwd=self.cwd, out=None, format="json")
         a.name = "dash"
-        with mock.patch.object(sl, "writable_site_packages", lambda c: ["/site"]), \
-                mock.patch.object(sl, "person_confirms", lambda what, **k: (seen.append(what), (False, "no"))[1]), \
+        with mock.patch.object(sl, "writable_site_packages", lambda c: (order.append("probe"), ["/site"])[1]), \
+                mock.patch.object(sl, "person_confirms", lambda what, **k: (order.append("yes"), (True, None))[1]), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(sl.integrate_add(a, self.py("pass")), 0)
+        self.assertEqual(order, ["yes", "probe"])
+        self.assertIn(".pth", said.getvalue())
+        order.clear()
+        with mock.patch.object(sl, "writable_site_packages", lambda c: (order.append("probe"), [])[1]), \
+                mock.patch.object(sl, "person_confirms", lambda what, **k: (order.append("no"), (False, "no"))[1]), \
                 contextlib.redirect_stdout(io.StringIO()):
             sl.integrate_add(a, self.py("pass"))
-        self.assertIn(".pth", seen[0])
+        self.assertEqual(order, ["no"])                  # a "no": the named program never ran
 
     def test_writable_site_packages_asks_python_without_running_its_packages(self):
         got = sl.writable_site_packages([sys.executable])
         self.assertIsInstance(got, list)
         self.assertEqual(sl.writable_site_packages(["/usr/bin/node"]), [])
+
+
+@unittest.skipIf(os.name == "nt", "a named pipe, a device, POSIX links")
+class NothingMakesItWait(InHome):
+    """Final round 1: a fingerprinted file replaced by a pipe (FIFO), a device or something huge never makes
+    `integrate list`, `integrate test` or a supervisor round wait; it counts as changed."""
+    def entry(self):
+        p = os.path.join(self.scripts, "push.py")
+        with open(p, "w") as f:
+            f.write("pass\n")
+        return p, self.add("dash", [sys.executable, "-I", p])
+
+    def test_a_pipe_in_place_of_the_script(self):
+        p, e = self.entry()
+        os.remove(p)
+        os.mkfifo(p)
+        t0 = time.time()
+        self.assertIn("changed", sl.integration_changed(e))
+        for args in (("integrate", "list"), ("integrate", "test", "dash")):
+            code, out = self.cli(*args, timeout=30)
+            self.assertIn("changed", out)
+        self.assertLess(time.time() - t0, 25)
+
+    def test_a_link_to_a_device_in_place_of_the_script(self):
+        p, e = self.entry()
+        os.remove(p)
+        os.symlink("/dev/zero", p)
+        t0 = time.time()
+        self.assertIn("changed", sl.integration_changed(e))
+        self.assertLess(time.time() - t0, 5)
+
+    def test_a_file_past_the_size_cap_is_refused(self):
+        p, e = self.entry()
+        with mock.patch.object(sl, "FINGERPRINT_MAX", 3):
+            with self.assertRaises(OSError):
+                sl._sha256(p)
+            self.assertIn("changed", sl.integration_changed(e))
+
+
+class InboxStaysHome(InHome):
+    """Final round 3: the folder of report copies is Studio Lock's own; a link planted there is never followed."""
+    @unittest.skipIf(os.name == "nt", "a symbolic link (Windows needs a privilege for one)")
+    def test_a_planted_link_is_replaced_and_its_target_untouched(self):
+        target = os.path.join(self.out, "elsewhere")
+        os.makedirs(target)
+        victim = os.path.join(target, "dash.123.abcdef12.json")
+        with open(victim, "w") as f:
+            f.write("keep me")
+        os.utime(victim, (1, 1))
+        inbox = os.path.join(os.path.dirname(sl.integrations_path()), "integrations-in")
+        os.symlink(target, inbox)
+        sl.sweep_inbox()
+        self.assertEqual(read(victim), "keep me")
+        self.assertFalse(os.path.islink(inbox))
+        self.assertTrue(os.path.isdir(inbox))
+        os.rmdir(inbox)
+        os.symlink(target, inbox)
+        e = self.add("d", self.py("pass"))
+        self.assertEqual(self.run_once(e)["exit"], 0)  # its copy went into a real folder, not the link's target
+        self.assertEqual(os.listdir(target), ["dash.123.abcdef12.json"])
+
+    def test_only_studio_locks_own_names_are_swept(self):
+        inbox = sl.integration_inbox()
+        mine, other = os.path.join(inbox, "dash.42.0123abcd.json"), os.path.join(inbox, "notes.txt")
+        for p in (mine, other):
+            with open(p, "w") as f:
+                f.write("x")
+            os.utime(p, (1, 1))
+        sl.sweep_inbox()
+        self.assertFalse(os.path.exists(mine))
+        self.assertTrue(os.path.exists(other))
+
+
+class WhoCanChangeTheProgram(unittest.TestCase):
+    """Final round 5."""
+    def test_windows_only_program_files_is_the_systems(self):
+        env = {"ProgramFiles": r"C:\Program Files", "ProgramFiles(x86)": r"C:\Program Files (x86)",
+               "SystemRoot": r"C:\Windows"}
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.dict(os.environ, env), \
+                mock.patch.object(sl.os.path, "realpath", lambda p: p), \
+                mock.patch.object(sl.os.path, "normcase", lambda p: p):
+            self.assertFalse(sl._user_can_change(r"C:\Program Files\WindowsApps\PythonSoftwareFoundation\python.exe"))
+            self.assertFalse(sl._user_can_change(r"C:\Windows\py.exe"))
+            self.assertTrue(sl._user_can_change(r"C:\Users\k\AppData\Local\Microsoft\WindowsApps\python.exe"))
+            self.assertTrue(sl._user_can_change(r"C:\Users\k\venv\Scripts\python.exe"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX owners and permissions")
+    def test_posix_a_writable_folder_anywhere_above_counts(self):
+        def fake_stat(p, *a, **k):
+            return mock.Mock(st_uid=0)
+        for writable, expected in (({"/opt/tools"}, True), (set(), False)):
+            with mock.patch.object(sl.os, "stat", fake_stat), mock.patch.object(sl.os, "getuid", lambda: 1000), \
+                    mock.patch.object(sl.os, "access", lambda p, m: p in writable), \
+                    mock.patch.object(sl.os.path, "realpath", lambda p: p):
+                self.assertEqual(sl._user_can_change("/opt/tools/py/bin/python3"), expected)
 
 
 class OneConfirmation(InHome):
@@ -946,9 +1087,13 @@ class OneConfirmation(InHome):
             a.name = "dash"
             self.assertEqual(sl.integrate_add(a, self.py("pass")), 0)
         self.assertEqual(len(seen), 1)
-        self.assertIn("background service", seen[0])
+        self.assertTrue(seen[0].startswith("This also installs Studio Lock's background service"), seen[0])
+        self.assertIn(sl.SCRIPT_FILE, seen[0])
+        self.assertIn(sys.executable, seen[0])
         sl.service_install_now.assert_called_once_with()
         self.assertIn("installed and runs it", said.getvalue())
+        if sys.platform.startswith("linux"):
+            self.assertIn("enable-linger", said.getvalue())
 
 
 class RevokedFailsClosed(InHome):

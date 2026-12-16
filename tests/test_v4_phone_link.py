@@ -162,7 +162,8 @@ class OffByDefault(PhoneBase):
     def test_the_report_says_off(self):
         code, out = self.cli("report")
         self.assertEqual(code, 0, out)
-        self.assertEqual(json.loads(out)["phone"], {"on": False, "phones": 0})
+        self.assertEqual(json.loads(out[:out.rindex("}") + 1])["phone"], {"on": False, "phones": 0})   # (then
+        #                                                         standard error: report's no-board-yet note)
 
     def test_a_phones_file_written_by_hand_is_ignored(self):
         with open(os.path.join(self.home, "phones.json"), "w") as f:

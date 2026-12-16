@@ -55,7 +55,8 @@ dashboard prints). Limits, by design: **the key is new each time the dashboard s
 stops working at the next start; the page refuses any `Host` but `127.0.0.1:PORT` and `localhost:PORT` and any request
 another website's page makes; and it listens on 127.0.0.1 only, so a tool inside a container (Docker's bridge network)
 can't reach it. Use these for a quick look from a script you run yourself; for anything lasting, use the file or push.
-(`/api/status` is the dashboard page's own data, unredacted: other programs should never read it.)
+(`/api/status`, `/api/history`, `/api/why`, `/api/cleanup` and `/api/settings` are the dashboard page's own,
+unredacted: other programs should never read them.)
 
 ## Push: Studio Lock hands the report to a program the person chose
 
@@ -88,10 +89,16 @@ can't reach it. Use these for a quick look from a script you run yourself; for a
    fingerprinted only when this user could change it (a virtual environment, a per-user Python); one in a system
    folder (`/usr/bin`, Program Files, the Microsoft Store's) is not, so its upgrades don't stop anything.
 
-   Refused, because what really runs would not be pinned: launchers that pick the program when they run (`env`,
-   `npx`, `uvx`, `bunx`, `pipx`, `pnpm dlx`, `yarn dlx`, `npm exec`, the Windows `py` launcher, `sudo`), code given
-   on the line (`python -c`, `bash -c`, `sh -c`, `cmd /c`, `powershell -Command`, `node -e`, `node -r`), `python -m`
-   without `-I`, a folder as an argument (name the script file), and a script that doesn't exist yet.
+   Only that shape passes. The program is a full path. A known interpreter (python, node, deno, bun, ruby, perl,
+   php, bash, sh, zsh and the other shells, pwsh, powershell) may take only these options before the script: python
+   `-I`, `-u`, `-B`, `-O`, `-X utf8`; deno `run` and `--allow-net=HOSTS`, `--allow-read=PATHS`, `--allow-env=NAMES`;
+   bun `run`; pwsh and powershell `-NoProfile`, `-NonInteractive` and then `-File SCRIPT` (required); the others
+   none. Then comes an existing ordinary script file (never `-`, standard input, a device or an address). Any other
+   program counts as a compiled program: it must be an ordinary file, and it is always fingerprinted. Refused
+   outright, because they start or pick what runs when they run or run text given on the line: `env`, `npx`, `npm`,
+   `pnpm`, `yarn`, `uv`, `uvx`, `bunx`, `pipx`, `conda`, `poetry`, the Windows `py` launcher, `cmd`, `wsl`, `sudo`,
+   `su`, `doas`, `nice`, `ionice`, `stdbuf`, `setsid`, `flock`, `systemd-run`, `awk`, `sed` and a few more. A
+   folder as an argument is refused too (name the file).
 
    What the fingerprints don't cover: other files the program reads (its token file, a module it imports, a config
    file it opens by itself), the programs it starts, and anything reached indirectly (a script that sources another).
@@ -379,7 +386,8 @@ constant time, keep the latest report per `machine.id`, show `time` so old data 
   dashboard, push.
 - Never store, print or log the dashboard's key, `person.key` or the dashboard's own token, and never put a token in
   the `integrate add` line: read it from a file beside the script.
-- Never point a widget or another program at `/api/status` (the page's own, unredacted data), and never store the
+- Never point a widget or another program at the page's own routes (`/api/status`, `/api/history`, `/api/why`,
+  `/api/cleanup`, `/api/settings`: unredacted), and never store the
   dashboard's key in another program's config.
 - Never make Studio Lock itself call out. The sending is the person's program's job, added by the person.
 - Never run `integrate add` or `integrate enable` for the person, or try to get around the word they type. If it is
