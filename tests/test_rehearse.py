@@ -1,6 +1,6 @@
 """The rollout rehearsal (tools/rehearse.py) runs end to end and passes: against Studio Lock 3.0.0 from git here, and
 against the B7 kit's v3 file too when STUDIO_LOCK_KIT_V3 names it. Run: python -m unittest discover tests. It takes
-about two minutes and works only in its own folder in the system's temporary folder."""
+about four minutes (both gates) and works only in its own folder in the system's temporary folder."""
 import json
 import os
 import re
@@ -17,7 +17,7 @@ class Rehearsal(unittest.TestCase):
     def rehearse(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("STUDIO_", "PHONE_LOCK"))}
         p = subprocess.run([sys.executable, REHEARSE, "--no-board"] + list(args), capture_output=True,
-                           encoding="utf-8", errors="replace", env=env, timeout=1200, stdin=subprocess.DEVNULL)
+                           encoding="utf-8", errors="replace", env=env, timeout=2400, stdin=subprocess.DEVNULL)
         out = p.stdout + p.stderr
         m = re.search(r"Result: (.+result\.json)", out)
         if m and os.path.isfile(m.group(1)):
@@ -30,7 +30,7 @@ class Rehearsal(unittest.TestCase):
             self.skipTest("Studio Lock 3.0.0 is not in this checkout's git history")
         self.assertEqual(p.returncode, 0, out[-6000:])
         self.assertTrue(result.get("ok"), out[-6000:])
-        self.assertGreaterEqual(len(result["rows"]), 35)
+        self.assertGreaterEqual(len(result["rows"]), 70)               # both gates
         return result
 
     def test_against_studio_lock_3(self):

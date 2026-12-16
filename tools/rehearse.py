@@ -49,6 +49,14 @@ import tempfile
 import time
 
 IS_WIN = os.name == "nt"
+SYS32 = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+
+
+def win_tool(name):
+    """A Windows tool by its full path in System32 (never one a folder on PATH could stand in for)."""
+    p = os.path.join(SYS32, *({"powershell": ["WindowsPowerShell", "v1.0", "powershell.exe"]}.get(name) or
+                              [name + ".exe"]))
+    return p if os.path.isfile(p) else name
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 LIVE_KIT = r"C:\B7 Collective\- Apps\BASE\studio_lock.py"
@@ -96,10 +104,12 @@ def booking(out):
 # ---------------------------------------------------------------- the table
 
 class Table:
-    def __init__(self):
+    def __init__(self, label=""):
         self.rows = []
+        self.label = label
 
     def add(self, phase, check, ok, detail="", windows_only=False):
+        check = ("[%s] " % self.label if self.label else "") + check
         status = "PASS" if ok is True else "FAIL" if ok is False else str(ok)
         if not isinstance(detail, str):
             detail = json.dumps(detail, default=str)
@@ -227,7 +237,7 @@ def wait_for(fn, seconds, step=0.1):
 
 def kill_tree(pid):
     if IS_WIN:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        subprocess.run([win_tool("taskkill"), "/T", "/F", "/PID", str(pid)], capture_output=True)
     else:
         try:
             os.kill(int(pid), 9)
@@ -242,7 +252,7 @@ def proc_lines():
         try:
             ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
                   "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
-            text = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True,
+            text = subprocess.run([win_tool("powershell"), "-NoProfile", "-Command", ps], capture_output=True,
                                   encoding="utf-8", errors="replace", timeout=90).stdout
             for line in text.splitlines():
                 pid, _, cmd = line.partition("\t")
@@ -276,7 +286,7 @@ def listening(pids):
         return {}
     try:
         if IS_WIN:
-            text = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, errors="replace",
+            text = subprocess.run([win_tool("netstat"), "-ano"], capture_output=True, text=True, errors="replace",
                                   timeout=90).stdout
             for line in text.splitlines():
                 f = line.split()
@@ -346,12 +356,12 @@ def v3_kind(text):
 # ---------------------------------------------------------------- the rehearsal
 
 class Rehearsal:
-    def __init__(self, a):
+    def __init__(self, a, gate="base", top=None):
         self.a = a
-        self.t = Table()
-        if a.scratch and not os.path.isdir(a.scratch):
-            raise SystemExit("rehearsal: the scratch folder %s doesn't exist" % a.scratch)
-        self.root = os.path.realpath(tempfile.mkdtemp(prefix="studio-lock-rehearsal-", dir=a.scratch or None))
+        self.gate = gate                        # "base": BASE first; "all": every chat
+        self.owners = "B7 BASE" if gate == "base" else "*"
+        self.t = Table({"base": "BASE first", "all": "every chat"}[gate])
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="gate-%s-" % gate, dir=top))
         self.procs = []                         # every Popen this rehearsal started
         self.keepers = set()                    # its own placeholder processes
         self.ports = {}                         # pid -> ports seen listening
@@ -380,10 +390,12 @@ class Rehearsal:
         # only there) even under --scratch, and nothing a job puts in its temporary folder lands anywhere else.
         env.update(TMPDIR=self.root, TEMP=self.root, TMP=self.root)
         cores, mem = str(self.cores), str(self.mem)
-        live = "cpu=10,avail=%d,gpu=0" % max(40, self.mem - 8)
+        live = "cpu=10,avail=%d,gpu=0" % self.mem
         env.update(STUDIO_LOCK_TESTING="1", STUDIO_LOCK_WSL_FORWARD="0", STUDIO_LOCK_FAKE_LIVE=live,
                    STUDIO_LOCK_FAKE_DISK="free=500,total=1000", STUDIO_LOCK_FAKE_GPU="none",
-                   STUDIO_LOCK_V4_OWNERS="B7 BASE", PYTHONIOENCODING="utf-8", XDG_CONFIG_HOME=os.path.join(d, "xdg"))
+                   PYTHONIOENCODING="utf-8", XDG_CONFIG_HOME=os.path.join(d, "xdg"))
+        if not self.kit:                        # the kit's file carries its own gate (KIT_V4_OWNERS)
+            env["STUDIO_LOCK_V4_OWNERS"] = self.owners
         if self.kit:
             safe = os.path.join(d, "app-" + re.sub(r"[^A-Za-z0-9]+", "-", app))
             env.update(STUDIO_DIR=d, STUDIO_BOARD=os.path.join(d, "studio_board.json"),
@@ -413,7 +425,8 @@ class Rehearsal:
         if self.kit:
             env.update(STUDIO_LOCK_HOME=self.home4(d), STUDIO_LOCK_BOARD=env["STUDIO_BOARD"],
                        STUDIO_LOCK_HISTORY=env["STUDIO_HISTORY"], STUDIO_LOCK_OWNER_FILE=env["STUDIO_OWNER"],
-                       STUDIO_LOCK_CORES=str(self.cores), STUDIO_LOCK_MEMORY_GB=str(self.mem))
+                       STUDIO_LOCK_CORES=str(self.cores), STUDIO_LOCK_MEMORY_GB=str(self.mem),
+                       STUDIO_LOCK_V4_OWNERS=self.owners)
         env.update(extra)
         return env
 
@@ -541,7 +554,8 @@ class Rehearsal:
     # ----- ports
     def ours(self):
         me = os.getpid()
-        return [p for p, cmd in proc_lines() if p != me and self.root in cmd]
+        root = os.path.normcase(self.root)                  # Windows: one path, any letter case
+        return [p for p, cmd in proc_lines() if p != me and root in os.path.normcase(cmd)]
 
     def check_ports(self, when):
         got = listening(self.ours())
@@ -578,13 +592,16 @@ class Rehearsal:
         v4src = a.v4 or os.path.join(ROOT, "studio_lock.py")
         with open(v4src, encoding="utf-8", newline="") as f:
             v4text = f.read()
-        if self.kit and "def kit_main(" not in v4text:   # the PC's agents will run the kit's file: v4 + kit block
+        if self.kit and "def kit_main(" in v4text:       # a kit file already: rehearse it with this gate
+            v4text = re.sub(r'^KIT_V4_OWNERS = "[^"]*"', 'KIT_V4_OWNERS = "%s"' % self.owners, v4text, count=1,
+                            flags=re.M)
+        elif self.kit:                                   # the PC's agents will run the kit's file: v4 + kit block
             spec = importlib.util.spec_from_file_location(
                 "make_kit_file", os.path.join(ROOT, "rollout", "kit", "make_kit_file.py"))
             mk = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mk)
             with open(os.path.join(ROOT, "rollout", "kit", "kit_front.py"), encoding="utf-8", newline="") as f:
-                v4text = mk.build(v4text, f.read())
+                v4text = mk.build(v4text, f.read(), self.owners)
         self.v4 = os.path.join(bin_, "v4_studio_lock.py")
         with open(self.v4, "w", encoding="utf-8", newline="") as f:
             f.write(v4text)
@@ -663,13 +680,14 @@ class Rehearsal:
                 rows, len(apps)), code == 0 and all(x[:24] in out for x in apps), "%s | %s" % (apps, out[-400:]))
             code, out = self.cli("v3", "B7 BASE", d, ("history", {}, None))
             self.t.add(1, "v3 reads the same copy", code == 0, out[-300:])
-        # Eight agents, four on each version, ask at the same moment for 4 cores each: exactly 3 fit in 12.
+        # Eight agents, four on each version, ask at the same moment for 14 GB each: exactly 3 fit in the 48 GB (or
+        # 49) left. Memory, because it is hard for every agent on either gate (a Studio Lock 4 agent's cores are soft).
         ps = []
         for i, app in enumerate("Rehearsal %s" % c for c in "ABCDEFGH"):
             side = "v3" if i % 2 == 0 else "v4"
             ps.append((side, app, subprocess.Popen(
                 self.argv(side, app, ("claim", {"--job": "same moment", "--minutes": 30, "--pid": keeper.pid,
-                                                "--cpu": 4, "--mem": 2}, None)),
+                                                "--cpu": 1, "--mem": 14}, None)),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.env(d, app), cwd=d,
                 stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")))
         got = []
@@ -679,7 +697,7 @@ class Rehearsal:
             got.append((side, app, p.returncode, out))
         won = [(s, a_, booking(o)) for s, a_, c, o in got if c == 0]
         ok, why = self.within_budget(d)
-        self.t.add(1, "8 agents (4 on v3, 4 on v4) ask at once: exactly 3 get the 12 free cores",
+        self.t.add(1, "8 agents (4 on v3, 4 on v4) ask at once: exactly 3 get the free memory",
                    len(won) == 3 and all(c in (0, 75) for _, _, c, _ in got) and ok,
                    "%d won (%s); %s; %s" % (len(won), ", ".join("%s %s" % (s, a_) for s, a_, _ in won), why,
                                             [(s, a_, c) for s, a_, c, _ in got]))
@@ -690,7 +708,7 @@ class Rehearsal:
         self.t.add(1, "Each of those bookings is released by the other version", crossed, self.board(d).get("holds"))
         # A v4 run whose own process dies while its job lives on keeps its booking: nobody overbooks.
         f = os.path.join(d, "orphan")
-        run = self.popen("v4", "Rehearsal Run", d, self.run_words("outlives its run", 6, 2,
+        run = self.popen("v4", "Rehearsal Run", d, self.run_words("outlives its run", 1, 30,
                                                                   self.job("until_stop", UNTIL_STOP, f, 300)))
         jpid = wait_for(lambda: int(open(f + ".pid").read()), 60)
         h = wait_for(lambda: (lambda h: h if h and h.get("pid") == jpid else None)(
@@ -700,19 +718,19 @@ class Rehearsal:
         time.sleep(1.0)
         self.t.add(1, "A v4 run's own process dies; its job lives on", bool(h) and alive(jpid),
                    "job pid %s, booking %s, job alive %s" % (jpid, h and h.get("id"), alive(jpid)))
-        c3, o3 = self.claim("v3", "Rehearsal X", d, 8, 2, keeper.pid)
-        c4, o4 = self.claim("v4", "Rehearsal Y", d, 8, 2, keeper.pid)
+        c3, o3 = self.claim("v3", "Rehearsal X", d, 1, 20, keeper.pid)
+        c4, o4 = self.claim("v4", "Rehearsal Y", d, 1, 20, keeper.pid)
         ok, why = self.within_budget(d)
-        self.t.add(1, "...and its booking still counts for both: 8 more cores is busy on v3 and on v4",
+        self.t.add(1, "...and its booking still counts for both: 20 GB more is busy on v3 and on v4",
                    c3 == 75 and c4 == 75 and ok and self.hold_of(d, "Rehearsal Run") is not None,
                    "v3 %s, v4 %s; %s; %s | %s" % (c3, c4, why, o3[-200:], o4[-200:]))
-        c3, o3 = self.claim("v3", "Rehearsal X", d, 6, 2, keeper.pid)
-        self.t.add(1, "...while the 6 cores it left free still go to a v3 agent", c3 == 0, o3[-300:])
+        c3, o3 = self.claim("v3", "Rehearsal X", d, 1, 18, keeper.pid)
+        self.t.add(1, "...while the 18 GB it left free still go to a v3 agent", c3 == 0, o3[-300:])
         self.release("v4", "Rehearsal X", d, booking(o3))
         write(f + ".stop", "")
         gone = wait_for(lambda: not alive(jpid), 30)
         for _ in range(30):                     # (Linux: an orphan counts as running until init reaps it)
-            c3, o3 = self.claim("v3", "Rehearsal Z", d, 12, 2, keeper.pid)
+            c3, o3 = self.claim("v3", "Rehearsal Z", d, 1, 45, keeper.pid)
             if c3 != 75:
                 break
             time.sleep(1)
@@ -729,6 +747,19 @@ class Rehearsal:
         left = [h for h in self.board(d).get("holds", []) if h.get("pid") != keeper.pid]
         self.t.add(1, "The board ends as it began (only the copied bookings)", ok and not left,
                    "%s; left: %s" % (why, [(h.get("owner"), h.get("job")) for h in left]))
+        # The gate: a Studio Lock 4 agent outside B7 BASE gets the v3 rules (hard cores) on "BASE first", Studio
+        # Lock 4's (soft cores) on "every chat"; B7 BASE gets Studio Lock 4's on both.
+        cg, og = self.claim("v4", "Rehearsal Gate", d, 3, 1, keeper.pid)
+        cb, ob = self.claim("v4", "B7 BASE", d, 3, 1, keeper.pid)
+        hg = self.hold_of(d, "Rehearsal Gate") or {}
+        hb = self.hold_of(d, "B7 BASE", "rehearsal B7 BASE") or {}
+        want = (3, None) if self.gate == "base" else (0, 3)
+        self.t.add(1, "The gate: another app's cores are %s, B7 BASE's are soft" % (
+            "hard (the v3 rules)" if self.gate == "base" else "soft too (Studio Lock 4's rules)"),
+                   cg == 0 and cb == 0 and (hg.get("cpu"), hg.get("soft_cpu")) == want and
+                   (hb.get("cpu"), hb.get("soft_cpu")) == (0, 3), "%s | %s | %s %s" % (og[-150:], ob[-150:], hg, hb))
+        self.release("v4", "Rehearsal Gate", d, booking(og))
+        self.release("v4", "B7 BASE", d, booking(ob))
         self.no_traceback(1)
         if self.kit:                            # the budgets must agree with nothing pinned but the places
             e = self.env(d, "B7 BASE")
@@ -757,10 +788,10 @@ class Rehearsal:
         keeper = self.placeholder()
         script = os.path.join(d, "studio_lock.py")
         shutil.copyfile(self.v4, script)
-        code, out = self.claim("v3", "Rehearsal Blocker", d, self.budget_cores, 2, keeper.pid)
+        code, out = self.claim("v3", "Rehearsal Blocker", d, 1, self.budget_mem - 1, keeper.pid)
         blocker = booking(out)
         waiter = self.popen("v4", "Rehearsal Waiter", d, self.run_words(
-            "waits its turn", 4, 2, [sys.executable, "-c", "print('JOB RAN')"], wait=3), script=script)
+            "waits its turn", 1, 4, [sys.executable, "-c", "print('JOB RAN')"], wait=3), script=script)
         queued = wait_for(lambda: [q for q in self.board(d).get("queue", [])
                                    if (q.get("owner") or q.get("app")) == "Rehearsal Waiter"], 90)
         self.check_ports("a run waiting its turn")
@@ -982,7 +1013,7 @@ class Rehearsal:
     @staticmethod
     def registered(plan_file):
         if IS_WIN:
-            return subprocess.run(["schtasks", "/Query", "/TN", "Studio Lock"], capture_output=True).returncode == 0
+            return subprocess.run([win_tool("schtasks"), "/Query", "/TN", "Studio Lock"], capture_output=True).returncode == 0
         return bool(plan_file) and os.path.exists(plan_file)
 
     def phase7(self):
@@ -1171,36 +1202,48 @@ def main(argv=None):
     ap.add_argument("--scratch", help="make the rehearsal's folder in this existing folder (default: the system's "
                     "temporary folder); only that new folder is ever written or removed")
     ap.add_argument("--only", help="only these parts, for example 1,3")
+    ap.add_argument("--gate", choices=["base", "all", "both"], default="both",
+                    help="rehearse the BASE first file, the every chat file, or both one after the other (default)")
     ap.add_argument("--clean", action="store_true", help="remove the rehearsal's folder at the end")
     a = ap.parse_args(argv)
-    r = Rehearsal(a)
+    if a.scratch and not os.path.isdir(a.scratch):
+        raise SystemExit("rehearsal: the scratch folder %s doesn't exist" % a.scratch)
+    top = os.path.realpath(tempfile.mkdtemp(prefix="studio-lock-rehearsal-", dir=a.scratch or None))
     t0 = time.time()
     only = set((a.only or "1,2,3,4,5,6,7").split(","))
-    try:
-        r.setup()
-        for n in "1234567":
-            if n in only:
-                try:
-                    getattr(r, "phase" + n)()
-                except Exception as e:              # one part's trouble is a failure, never a stop
-                    import traceback
-                    r.t.add(int(n), "Part %s ran to the end" % n, False, "%s: %s %s" % (
-                        type(e).__name__, e, traceback.format_exc()[-800:]))
-    finally:
-        r.finish()
-    r.t.show()
-    bad = r.t.failed()
-    result = {"ok": not bad, "seconds": round(time.time() - t0), "folder": r.root, "info": r.info,
-              "rows": r.t.rows, "ports": r.ports}
-    rp = os.path.join(r.root, "result.json")
+    gates = {"base": ["base"], "all": ["all"], "both": ["base", "all"]}[a.gate]
+    runs = []
+    for gate in gates:
+        r = Rehearsal(a, gate, top)
+        runs.append(r)
+        print("\n=== %s ===" % r.t.label, flush=True)
+        try:
+            r.setup()
+            for n in "1234567":
+                if n in only:
+                    try:
+                        getattr(r, "phase" + n)()
+                    except Exception as e:          # one part's trouble is a failure, never a stop
+                        import traceback
+                        r.t.add(int(n), "Part %s ran to the end" % n, False, "%s: %s %s" % (
+                            type(e).__name__, e, traceback.format_exc()[-800:]))
+        finally:
+            r.finish()
+    rows = [x for r in runs for x in r.t.rows]
+    table = Table()
+    table.rows = rows
+    table.show()
+    bad = table.failed()
+    result = {"ok": not bad, "seconds": round(time.time() - t0), "folder": top, "gates": gates,
+              "info": {r.gate: r.info for r in runs}, "rows": rows, "ports": {r.gate: r.ports for r in runs}}
+    rp = os.path.join(top, "result.json")
     with open(rp, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)
-    print("\n%s: %d checks, %d failed, %d s. Result: %s" % ("PASSED" if not bad else "FAILED", len(r.t.rows),
+    print("\n%s: %d checks, %d failed, %d s. Result: %s" % ("PASSED" if not bad else "FAILED", len(rows),
                                                             len(bad), result["seconds"], rp))
     if a.clean:
-        shutil.rmtree(r.root, ignore_errors=True)
+        shutil.rmtree(top, ignore_errors=True)
     return 1 if bad else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
