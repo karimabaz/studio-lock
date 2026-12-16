@@ -137,7 +137,8 @@ class Catalog(Base):
                 mock.patch.object(sl, "tree_cpu", lambda t, pids: 5.0), \
                 mock.patch.object(sl, "conn_on_ports", lambda ports: inflight), \
                 mock.patch.object(sl, "exe", lambda x: "/bin/" + x), \
-                mock.patch.object(sl.subprocess, "run", run):
+                mock.patch.object(sl, "avail_mb", lambda: (None, None)), \
+                mock.patch.object(sl.subprocess, "run", run):               # (the memory reading is not a relief call)
             sl._relief(t, {"holds": [], "queue": []}, st, obs, time.time())
         return calls
 
