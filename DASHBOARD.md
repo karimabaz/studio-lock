@@ -10,7 +10,8 @@ It opens `http://127.0.0.1:8765/` in your browser and updates every few seconds.
 the terminal open while you want the page; Ctrl+C stops it.
 
 What you see, in four views (pick which show, their order, compact or roomy, and light, dark or the system's
-colors under **Customize**; kept on this computer only, in `dashboard-settings.json` in Studio Lock's home):
+colors under **Customize**; kept on this computer only, in `dashboard-settings.json` in Studio Lock's home. Changing
+them needs a dashboard you started in your own terminal, and Now with Running and Waiting always shows):
 
 - **Now:** the bench (two bars, cores and memory: each color is one agent's booked share, the striped end is the part
   kept free for you, the thin yellow line is what's actually in use), what runs, who waits, devices and tools, and
