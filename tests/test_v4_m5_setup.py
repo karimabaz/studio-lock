@@ -105,16 +105,16 @@ class SetupAndUndo(SetupBase):
     def test_undo_after_another_tool_edited_removes_only_studio_locks_entries(self):
         self.write(self.h(".claude", "settings.json"), '{\n  "hooks": {\n    "PreToolUse": []\n  }\n}\n')
         self.assertEqual(self.run_setup(tools=["claude", "cursor", "copilot"], yes=True)[0], 0)
-        # a phone launcher's PC companion adds its own hooks to the same files, after Studio Lock's
+        # another tool adds its own hooks to the same files, after Studio Lock's
         p = self.h(".claude", "settings.json")
         s = json.loads(self.read(p))
-        s["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [{"type": "command", "command": "companion a"}]})
-        s["hooks"]["SessionEnd"][0]["hooks"].append({"type": "command", "command": "companion b"})
-        s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "companion c"}]}]
+        s["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [{"type": "command", "command": "other a"}]})
+        s["hooks"]["SessionEnd"][0]["hooks"].append({"type": "command", "command": "other b"})
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "other c"}]}]
         self.write(p, json.dumps(s, indent=2) + "\n")
         c = self.h(".cursor", "hooks.json")
         cur = json.loads(self.read(c))
-        cur["hooks"]["sessionStart"].insert(0, {"command": "companion d"})
+        cur["hooks"]["sessionStart"].insert(0, {"command": "other d"})
         self.write(c, json.dumps(cur, indent=2) + "\n")
         ci = self.h(".copilot", "copilot-instructions.md")
         self.write(ci, "Theirs before.\n\n" + self.read(ci) + "Theirs after.\n")
@@ -123,12 +123,12 @@ class SetupAndUndo(SetupBase):
         self.assertIn("only Studio Lock's own entries come out", out)
         s = json.loads(self.read(p))
         self.assertEqual(s, {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-            {"type": "command", "command": "companion a"}]}], "SessionEnd": [{"hooks": [
-                {"type": "command", "command": "companion b"}]}], "Stop": [{"hooks": [
-                    {"type": "command", "command": "companion c"}]}]}})
+            {"type": "command", "command": "other a"}]}], "SessionEnd": [{"hooks": [
+                {"type": "command", "command": "other b"}]}], "Stop": [{"hooks": [
+                    {"type": "command", "command": "other c"}]}]}})
         self.assertNotIn(sl.SETUP_MARK, self.read(p))
         self.assertEqual(json.loads(self.read(c)), {"version": 1, "hooks": {"sessionStart": [
-            {"command": "companion d"}]}})
+            {"command": "other d"}]}})
         self.assertEqual(self.read(ci), "Theirs before.\n\nTheirs after.\n")
         self.assertFalse(os.path.exists(self.h(".agents", "skills", "studio-lock", "SKILL.md")))
 
@@ -182,27 +182,156 @@ class SetupAndUndo(SetupBase):
         self.run_setup(tools=["cursor"], undo=True, yes=True)
         self.assertFalse(os.path.exists(skill))
 
-    def test_a_file_that_seems_to_hold_a_key_is_not_copied_and_undo_still_works(self):
-        text = '{\n  "env": {\n    "SOME_API_KEY": "abcd1234efgh"\n  }\n}\n'
-        self.write(self.h(".claude", "settings.json"), text)
-        self.run_setup(tools=["claude"], yes=True)
-        rec = [r for r in sl.setup_manifest()["files"].values() if r["path"].endswith("settings.json")][0]
-        self.assertIsNone(rec["backup"])
-        self.assertNotIn("abcd1234efgh", json.dumps(sl.setup_manifest()))
+    def test_no_copy_of_any_file_is_kept_and_undo_is_still_exact(self):
+        text = '{"env": {"ANTHROPIC_API_KEY": "sk-ant-abcd1234efgh5678", "NODE_ENV": "x"}, "permissions": {"allow": ' \
+               '["Bash(npm run lint)", "Read(~/.zshrc)"], "deny": []}, "apiKeyHelper": "/bin/print-key"}'
+        p = self.h(".claude", "settings.json")
+        self.write(p, text)                                                    # one line, no final newline
+        self.assertEqual(self.run_setup(tools=["claude"], yes=True)[0], 0)
+        after = self.read(p)
+        self.assertTrue(after.startswith(text[:-1]))                           # only insertions; nothing re-spaced
+        self.assertNotIn("\n", after)                                          # one line stays one line
+        rec = [r for r in sl.setup_manifest()["files"].values() if r["path"] == p][0]
+        self.assertEqual(len(rec["spans"]), 1)
         for d, _, files in os.walk(self.sl_home):
             for n in files:
                 with open(os.path.join(d, n), "rb") as f:
-                    self.assertNotIn(b"abcd1234efgh", f.read(), n)
-        self.run_setup(undo=True, yes=True)
-        self.assertEqual(self.read(self.h(".claude", "settings.json")), text)
+                    self.assertNotIn(b"abcd1234efgh", f.read(), n)          # no copy anywhere in Studio Lock's home
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertIn("put back exactly as it was", out)
+        self.assertEqual(self.read(p), text)
 
+    def test_formatting_byte_order_mark_and_line_endings_survive(self):
+        cases = {".claude/settings.json": '﻿{\r\n\t"model": "x",\r\n\t"hooks": {\r\n\t\t"PreToolUse": [\r\n\t\t\t'
+                                          '{"matcher": "Edit", "hooks": []}\r\n\t\t]\r\n\t}\r\n}\r\n',
+                 ".codex/AGENTS.md": "﻿# Notes\r\nNo final line break",
+                 ".cursor/hooks.json": '{ "version": 1, "hooks": { "stop": [ { "command": "x" } ] } }'}
+        for rel, text in cases.items():
+            self.write(self.h(*rel.split("/")), text)
+        self.assertEqual(self.run_setup(tools=["claude", "codex", "cursor"], yes=True)[0], 0)
+        s = self.read(self.h(".claude", "settings.json"))
+        self.assertTrue(s.startswith('﻿{\r\n\t"model"'))
+        self.assertNotIn("\n", s.replace("\r\n", ""))                          # every line break stays CRLF
+        self.assertIn('\r\n\t\t\t{"matcher": "Edit", "hooks": []},\r\n\t\t\t{', s)   # tabs, like its neighbors
+        sl.setup_jparse(s)
+        json.loads(self.read(self.h(".cursor", "hooks.json")))
+        self.assertTrue(self.read(self.h(".codex", "AGENTS.md")).startswith(
+            "﻿# Notes\r\nNo final line break\r\n"))
+        self.run_setup(undo=True, yes=True)
+        for rel, text in cases.items():
+            self.assertEqual(self.read(self.h(*rel.split("/"))), text, rel)
+
+    def test_removal_after_another_tools_edit_cuts_only_our_text(self):
+        p = self.h(".claude", "settings.json")
+        self.write(p, '{\n  "hooks": {\n    "PreToolUse": [{"matcher": "Edit", "hooks": []}]\n  }\n}\n')
+        self.run_setup(tools=["claude"], yes=True)
+        s = self.read(p)                                                      # another tool adds its own entry, its
+        end = s.rindex("]", 0, s.index('"SessionEnd"'))                       # own way, after Studio Lock's
+        s = s[:end] + ', {"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}]}' + s[end:]
+        self.write(p, s)
+        self.run_setup(undo=True, yes=True)
+        self.assertEqual(self.read(p), '{\n  "hooks": {\n    "PreToolUse": [{"matcher": "Edit", "hooks": []}, '
+                                       '{"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}]}]'
+                                       '\n  }\n}\n')
+
+    def test_a_block_file_someone_added_to_comes_back_without_extra_lines(self):
+        p = self.h(".config", "amp", "AGENTS.md")
+        self.write(p, "A")
+        self.run_setup(tools=["amp"], yes=True)
+        self.write(p, self.read(p) + "B\n")
+        self.run_setup(undo=True, yes=True)
+        self.assertEqual(self.read(p), "A\nB\n")
+
+    def test_a_file_changed_while_the_person_confirms_is_never_overwritten(self):
+        p = self.h(".config", "amp", "AGENTS.md")
+        self.write(p, "mine\n")
+
+        def meanwhile(what, **k):
+            self.write(p, "mine, edited meanwhile\n")
+            return True, None
+        with mock.patch.object(sl, "person_confirms", meanwhile):
+            code, out = self.run_setup(tools=["amp"], yes=True)
+        self.assertIn("changed after the diff was shown", out)
+        self.assertEqual(self.read(p), "mine, edited meanwhile\n")
+        self.assertNotIn(sl._setup_key(p), sl.setup_manifest()["files"])
+        self.write(p, "mine\n")
+        self.run_setup(tools=["amp"], yes=True)
+        with mock.patch.object(sl, "person_confirms", meanwhile):
+            code, out = self.run_setup(undo=True, yes=True)
+        self.assertIn("changed after the diff was shown", out)
+        self.assertEqual(self.read(p), "mine, edited meanwhile\n")
+        self.assertIn(sl._setup_key(p), sl.setup_manifest()["files"])          # the record stays for a later undo
+
+    def test_dry_runs_hide_keys(self):
+        self.write(self.h(".claude", "settings.json"), json.dumps({
+            "env": {"ANTHROPIC_API_KEY": "sk-ant-secret0001", "PLAIN": "plainvalue01"},
+            "mcpServers": {"x": {"headers": {"X-Api-Key": "headervalue01"}, "url": "https://u:pw0001@host/x"}},
+            "apiKeyHelper": "helpervalue01"}, indent=2) + "\n")
+        self.write(self.h(".config", "amp", "AGENTS.md"), "Google AIzaSyA1234567890abcdefghijklmnopqrstu and "
+                   "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.c2lnbmF0dXJlMDE and hf_abcdefghijklmnopqrstuv\n"
+                   "x-api-key: plainheader01 https://hooks.slack.com/services/T000/B000/XXXX\n")
+        code, out = self.run_setup(tools=["claude", "amp"], dry_run=True)
+        self.assertEqual(code, 0, out)
+        for secret in ("secret0001", "plainvalue01", "headervalue01", "pw0001", "helpervalue01", "AIzaSy",
+                       "c2lnbmF0dXJlMDE", "hf_abcdef", "plainheader01", "T000/B000"):
+            self.assertNotIn(secret, out)
+        self.assertIn("***", out)
+
+    def test_undo_never_drops_a_record_without_the_person(self):
+        self.run_setup(tools=["amp"], yes=True)
+        os.remove(self.h(".config", "amp", "AGENTS.md"))                       # every item gone
+        before = sl.setup_manifest()
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (False, "it runs inside an agent")):
+            code, out = self.run_setup(undo=True, yes=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(sl.setup_manifest(), before)
+
+    def test_a_second_setup_waits_for_the_first(self):
+        with sl.setup_manifest_lock():
+            with mock.patch.object(sl, "setup_manifest_lock", lambda: sl.BoardLock(
+                    os.path.join(sl.setup_dir(), "manifest.json.lock"), wait=0.3)):
+                code, out = self.run_setup(tools=["amp"], yes=True)
+        self.assertEqual(code, 1)
+        self.assertIn("another setup is running", out)
+        self.assertFalse(os.path.exists(self.h(".config", "amp", "AGENTS.md")))
+
+
+@unittest.skipUnless(hasattr(os, "symlink") and os.name != "nt", "links need no special rights here")
+class Links(SetupBase):
+    def test_project_links_that_lead_outside_are_refused(self):
+        proj, outside = os.path.join(self.root, "proj"), os.path.join(self.root, "outside")
+        os.makedirs(proj)
+        self.write(os.path.join(outside, "bashrc"), "export A=1\n")
+        os.symlink(os.path.join(outside, "bashrc"), os.path.join(proj, "AGENTS.md"))
+        os.makedirs(os.path.join(outside, "autostart"))
+        os.symlink(os.path.join(outside, "autostart"), os.path.join(proj, ".agents"))
+        code, out = self.run_setup(tools=["codex"], project=proj, yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("leads outside the project", out)
+        self.assertEqual(self.read(os.path.join(outside, "bashrc")), "export A=1\n")
+        self.assertEqual(os.listdir(os.path.join(outside, "autostart")), [])
+
+    def test_user_level_links_are_followed_and_shown(self):
+        dot = os.path.join(self.root, "dotfiles", "amp-AGENTS.md")
+        self.write(dot, "mine\n")
+        os.makedirs(self.h(".config", "amp"))
+        os.symlink(dot, self.h(".config", "amp", "AGENTS.md"))
+        code, out = self.run_setup(tools=["amp"], yes=True)
+        self.assertIn("(link to ", out)
+        self.assertTrue(os.path.islink(self.h(".config", "amp", "AGENTS.md")))  # still a link
+        self.assertIn(sl.SETUP_BLOCK_BEGIN, self.read(dot))
+        self.run_setup(undo=True, yes=True)
+        self.assertEqual(self.read(dot), "mine\n")
+
+
+class SetupAndUndoMore(SetupBase):
     def test_files_it_cant_read_safely_are_left_alone(self):
         jsonc = '{\n  // a comment\n  "hooks": {}\n}\n'
         self.write(self.h(".claude", "settings.json"), jsonc)
         self.write(self.h(".agents", "skills", "studio-lock", "SKILL.md"), "someone else's skill\n")
         code, out = self.run_setup(tools=["claude", "codex"], yes=True)
         self.assertEqual(code, 0, out)
-        self.assertIn("isn't plain JSON", out)
+        self.assertIn("won't rewrite it", out)
         self.assertEqual(self.read(self.h(".claude", "settings.json")), jsonc)
         self.assertEqual(self.read(self.h(".agents", "skills", "studio-lock", "SKILL.md")), "someone else's skill\n")
 
@@ -268,6 +397,57 @@ class Hooks(SetupBase):
         code, out, took = self.hook("claude-session-end", {"hook_event_name": "SessionEnd"})
         self.assertEqual((code, out), (0, ""))
         self.assertLess(took, 20)
+
+    def test_an_older_broken_or_half_written_studio_lock_never_blocks(self):
+        here = sl.SCRIPT_FILE.replace("\\", "/")
+        olds = {}
+        for name, ref in (("v4-before-setup", "78aea26"), ("v3", "v3.0.0")):  # no hook command: their argparse
+            try:                                                                # exits 2 on "hook"
+                olds[name] = subprocess.run(["git", "show", ref + ":studio_lock.py"], cwd=ROOT, capture_output=True,
+                                            check=True, timeout=60).stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self.assertIn("v4-before-setup", olds)                                  # CI checks out the whole history
+        with open(sl.SCRIPT_FILE, "rb") as f:
+            whole = f.read()
+        olds["half"] = whole[:len(whole) // 2]                                  # half written
+        olds["exit2"] = b"import sys\nsys.exit(2)\n"                           # exits 2 as it loads
+        olds["raises"] = b"print('noise')\nraise RuntimeError('broken')\n"
+        olds["no-hook"] = b"def main():\n    return 2\n"
+        for name, body in olds.items():
+            p = os.path.join(self.root, name, "studio_lock.py")
+            self.write(p, body.decode("utf-8", "replace"))
+            cmd = sl.setup_hook_command("claude-pre-tool-use").replace(here, p.replace("\\", "/"))
+            code, out, _ = self.hook("claude-pre-tool-use", {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                                             "tool_input": {"command": "npm test"}}, command=cmd)
+            self.assertEqual(code, 0, name)
+            self.assertNotIn("Traceback", out, name)
+            self.assertNotIn("{", out, name)
+
+    def test_the_hook_is_quick_and_its_command_has_no_quotes_inside(self):
+        cmd = sl.setup_hook_command("codex-pre-tool-use")
+        code_part = sl.SETUP_HOOK_CODE
+        self.assertNotIn('"', code_part)
+        self.assertNotIn("\n", code_part)                                      # one line for every shell
+        self.assertIn(sl.SETUP_MARK, cmd)
+        data = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+        self.hook("codex-pre-tool-use", data)                                   # the first run may compile
+        took = min(self.hook("codex-pre-tool-use", data)[2] for _ in range(3))
+        self.assertLess(took, 3.0)                                              # about 0.05 s on a desktop
+
+    def test_the_same_command_runs_in_every_shell_here(self):
+        cmd = sl.setup_hook_command("cursor-session-start")
+        shells = [[x, "-c"] for x in ("sh", "bash") if shutil.which(x)]
+        shells += [[x, "-NoProfile", "-NonInteractive", "-Command"] for x in ("powershell", "pwsh") if shutil.which(x)]
+        if os.name == "nt":
+            shells.append(None)                                                # cmd, as subprocess's shell=True
+        if " " in sl._short_path(sys.executable):
+            self.skipTest("Python's path has spaces here: PowerShell can't run a quoted program name")
+        for sh in shells:
+            p = subprocess.run(cmd if sh is None else sh + [cmd], shell=sh is None, input="{}", capture_output=True,
+                               text=True, timeout=120)
+            self.assertEqual(p.returncode, 0, (sh, p.stdout, p.stderr))
+            self.assertEqual(set(json.loads(p.stdout)), {"additional_context"}, sh)
 
     def test_cursor_session_start_gives_context_only(self):
         code, out, _ = self.hook("cursor-session-start", {"hook_event_name": "sessionStart"})
