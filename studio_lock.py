@@ -23,6 +23,7 @@ One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux. 
   python studio_lock.py dashboard [--port 8765] [--open]       the live page, on this computer only
   python studio_lock.py mode using|paused|normal [--hours H]   the person at the computer comes first
   python studio_lock.py report                                 the status as JSON, for any other dashboard
+  python studio_lock.py phone pair|on|off|list|forget|serve    Phone link (off until you pair a phone; PHONE-LINK.md)
   python studio_lock.py history [--days 14]   |   selftest   |   detect [--write]   |   add NAME   |   remove NAME
   python studio_lock.py down RESOURCE --why TEXT   |   up RESOURCE   |   reset-board   |   init
 """
@@ -1463,7 +1464,8 @@ def detect_due(cp, who=""):
     try:
         with open(stamp, encoding="utf-8") as f:
             same = f.read() == cp
-        if same and 0 <= time.time() - os.path.getmtime(stamp) < DETECT_EVERY_SECONDS:
+        if same and -2 <= time.time() - os.path.getmtime(stamp) < DETECT_EVERY_SECONDS:   # -2: on Windows with
+            #   Python 3.8 the clock moves in 16 ms steps while file times are exact, so a fresh stamp can look newer
             return False
     except OSError:
         pass
@@ -5187,7 +5189,7 @@ def snapshot(cfg, offers=False):
         "offers": [o["text"] for o in offers_now(pr)] if offers else [],
         "guard": guard_status(), "service": {"running": bool(service_alive())},
         "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
-        "observe_until": observe_until(cfg, pr), "lockdown": lockdown(),
+        "observe_until": observe_until(cfg, pr), "lockdown": lockdown(), "phone": phone_summary(),
         "tickets": [dict({x: t_.get(x) for x in ("id", "state", "owner")}, job=shown_job(t_.get("job"))) for t_ in
                     (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
     }
@@ -5701,9 +5703,10 @@ def dashboard_command():
     return ("%s %s" % (py, q), "") if q else ("%s %s" % (py, name), "Run it from the Studio Lock folder.")
 
 
-def dashboard_server(cfg_path, port, token, person):
+def dashboard_server(cfg_path, port, token, person, phone=None):
     """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}: True only once the person confirmed
-    at their own terminal that this run is theirs, which alone lets the page reorder the line."""
+    at their own terminal that this run is theirs, which alone lets the page reorder the line. `phone`: the
+    dashboard's Phone link (DashPhone; the running dashboard's, for its port), or None for a page without it."""
     import hmac
     import http.server
     import socketserver
@@ -5712,6 +5715,7 @@ def dashboard_server(cfg_path, port, token, person):
         "__COMMAND__", json.dumps(dashboard_command()[0]).replace("<", "\\u003c")).replace(
         "__WHERE__", json.dumps(dashboard_command()[1]))
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
+    phone = phone or _DASH_PHONE.get(port)
 
     def keyed(headers):
         return hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
@@ -5768,14 +5772,18 @@ def dashboard_server(cfg_path, port, token, person):
                     disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
             if route == "/api/settings":
                 return self.send(200, json.dumps(dashboard_settings()))
+            if route == "/api/phone" and phone is not None:
+                return self.send(200, json.dumps(phone.view(self.headers.get("x-studio-pairing"))))
             return self.send(404, '{"error":"not found"}')
 
         def do_POST(self):
             if not self.host_ok() or self.headers.get("origin") not in origin_ok:
                 return self.send(403, '{"error":"only this page can change the mode"}')
-            if self.path not in ("/api/mode", "/api/settings", "/api/order") or not keyed(self.headers):
+            if self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
+                                 "/api/phone/forget") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            if self.path != "/api/mode" and not person["on"]:  # the order and the page's choices: the person's
+            if self.path in ("/api/settings", "/api/order") and not person["on"]:  # the order and the page's
+                #                                                     choices: the person's (Phone link asks itself)
                 return self.send(403, '{"error":"person","how":"start the dashboard from your own terminal"}')
             if self.headers.get("transfer-encoding"):   # one plain body with its length, nothing else
                 return self.send(400, '{"error":"send a content-length"}')
@@ -5789,6 +5797,16 @@ def dashboard_server(cfg_path, port, token, person):
                 body = json.loads(self.rfile.read(n))
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
+            if self.path.startswith("/api/phone/"):
+                if phone is None:
+                    return self.send(404, '{"error":"not found"}')
+                if self.path == "/api/phone/pair":      # only asks: the yes is typed at this dashboard's terminal
+                    return self.send(200, json.dumps(phone.ask()))
+                gone = body.get("device") if isinstance(body, dict) else None   # "Not my phone? Forget it":
+                if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):      # asks for less, so the page may
+                    return self.send(400, '{"error":"device is a paired phone\'s id"}')
+                found = phone.forget(gone)
+                return self.send(200 if found else 404, json.dumps({"forgot": bool(found)}))
             if self.path == "/api/settings":            # the page's look only: views, cards, size, light or dark
                 got = dashboard_settings_check(body)
                 if got is None:
@@ -5853,6 +5871,7 @@ def dashboard_person_kept(token, given):
 def dashboard(cfg_path, port, open_browser):
     token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
     person = {"on": dashboard_person_kept(token, DASHBOARD_HANDOVER.pop("person", None))}
+    phone = _DASH_PHONE[port] = DashPhone(cfg_path).start()   # opens nothing while Phone link is off
 
     def serve():
         s = dashboard_server(cfg_path, port, token, person)
@@ -5866,8 +5885,9 @@ def dashboard(cfg_path, port, open_browser):
         import webbrowser
         webbrowser.open(url)
     if not person["on"]:                                # the page works meanwhile; reordering waits for the word
-        ok, why = person_confirms("let this dashboard reorder the line (drag and drop on its Queue view)",
-                                  does="reorders the line")
+        with CONFIRM_LOCK:                              # one question at a time at this terminal
+            ok, why = person_confirms("let this dashboard reorder the line (drag and drop on its Queue view)",
+                                      does="reorders the line")
         person["on"] = ok
         print("Studio Lock dashboard: %s" % ("you can reorder the line from the page." if ok else
                                              "reordering is off (%s). The rest of the page works." % why))
@@ -5888,11 +5908,15 @@ def dashboard(cfg_path, port, open_browser):
                 write_json(keep, dict({"key": token}, **({"person": {"sig": dashboard_person_sig(token, now_),
                                                                      "time": now_}} if person["on"] else {})))
                 #                                                  (other programs can read an environment)
+                phone.close()                           # a pairing's QR code lives only in this process
                 restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
                 _remove_quiet(keep)
                 server = serve()                        # the restart failed: carry on with the code already loaded
     except KeyboardInterrupt:
         pass
+    finally:
+        _DASH_PHONE.pop(port, None)
+        phone.stop()                                    # a pairing this page opened ends with the page
     return 0
 
 
@@ -6412,7 +6436,7 @@ def needs_v4(argv):
                 "STUDIO_LOCK_OWNER")))
 
 
-LEAN_COMMANDS = {"run", "service", "dashboard", "mcp"}  # the ones that can stay running a while
+LEAN_COMMANDS = {"run", "service", "dashboard", "mcp", "phone"}  # the ones that can stay running a while
 LEAN_IF_WAITING = {"claim", "ticket"}                   # these only with --wait
 
 
@@ -8783,10 +8807,7 @@ def priority_command(a):
                                                                              qb["job"])
 
         def apply():
-            feat = lambda q: [str(q.get("owner")), q.get("type") or "other", hour_bucket()]
-            d["nudges"] = (d.get("nudges") or [])[-199:] + [{"time": iso(), "a": feat(qa), "b": feat(qb)}]
-            d["pins"] = [p for p in d.get("pins") or [] if (minutes_since(p.get("time")) or 1e9) < PIN_HOURS * 60][
-                -49:] + [{"time": iso(), "a": a.first, "b": a.before}]
+            apply_nudge(d, qa, qb, a.first, a.before)
     ok, why = person_confirms(what)
     if not ok:
         print("studio_lock: not changed: %s." % why)
@@ -9185,6 +9206,7 @@ def service_run(env_file=None, seconds=None):
         return 1
     log_event("service", action="started", pid=os.getpid())
     guard_tick(force=True, startup=True)                # a crash never leaves a job paused that needn't be
+    phone = PhoneHost(None, "service").start()          # opens nothing while Phone link is off
     print("studio_lock: the service runs (process %d): it decides the turns of waiting tickets and watches memory. "
           "Stop it with Ctrl+C; everything keeps working without it." % os.getpid(), flush=True)
     end, last_pass, last_beat = (time.time() + seconds) if seconds else float("inf"), 0.0, time.time()
@@ -9212,6 +9234,7 @@ def service_run(env_file=None, seconds=None):
     except KeyboardInterrupt:
         pass
     finally:
+        phone.stop()
         if (_read_json(path("service.json")) or {}).get("pid") == os.getpid():
             try:
                 os.remove(path("service.json"))             # tickets' runners go back to asking for themselves
@@ -11493,6 +11516,1577 @@ def revert_check():
     return 1 if todo else 0
 
 
+# ================================================================ Studio Lock 4: Phone link
+# Off by default. While it is off, Studio Lock opens no port and sends nothing, exactly as before. The person turns it
+# on at their own terminal (`studio_lock phone pair`, or the dashboard's "Pair a phone" button, which asks at the
+# terminal where the dashboard was started): the same word typed back as every other person setting, refused inside
+# an agent. Then a phone app (B7 Launcher, or any app that speaks PHONE-LINK.md) scans a QR code once and from then
+# on reads the report, asks for less (I'm using it, Pause new jobs) and moves waiting jobs in line, over TLS with a
+# pre-shared key (TLS-PSK, Python's own ssl module, Python 3.13 or newer), on the person's own network only.
+#
+# What protects what:
+#   - Every phone secret (the one-time pairing secret, each phone's key, each phone's discovery key) is derived with
+#     HMAC-SHA256 from person.key, the key that already signs the person's settings. phones.json (on or off, the
+#     port, the paired phones' names and ids, a pairing in progress) holds no secret and is signed with person.key
+#     like priorities.json: edited outside Studio Lock it is ignored and Phone link is off. So a phone's key has
+#     exactly person.key's protection, and a program that could act as a phone could already sign the person's
+#     settings: the same-user limit described at "Who may raise a priority".
+#   - Turning it on and pairing are the person's (person_confirms). Turning it off and forgetting a phone ask for
+#     less, so anyone may (like "Pause new jobs").
+#   - The pairing secret works once (the first connection that proves it burns it) and for 10 minutes.
+#   - TLS 1.3 external PSK with (EC)DHE (psk_dhe_ke: OpenSSL's default, and OP_ALLOW_NO_DHE_KEX is cleared), or
+#     TLS 1.2 ECDHE-PSK-CHACHA20-POLY1305; never plain PSK without ECDHE, no session tickets (a resumed session
+#     would skip the check of a forgotten phone), no compression, no renegotiation.
+#   - It listens on every interface but answers only addresses of the person's own networks (private, link-local,
+#     loopback, unique local including Tailscale's fd7a:115c:a1e0::/48, 100.64.0.0/10 only when this computer runs
+#     Tailscale, and up to 16 non-public ranges the person adds to config.json as "phone": {"networks": [...]});
+#     anyone else's connection is closed before a byte is read.
+#   - Limits: 32 connections in their handshake (8 per address; when full the oldest of the busiest address makes
+#     room), 3 seconds to finish it, 8 finished connections (4 per address), 120 idle seconds, 16 KB per request,
+#     20 requests at once then 1 a second, an address with 10 failed handshakes in a minute refused for a minute
+#     (per identity on an address several phones share). An unknown identity fails exactly like a wrong key.
+#     Discovery answers only a probe that proves a paired phone's key, never a stranger, never by itself.
+#   - Every pairing is shown ("Paired: NAME, just now") with a one-step undo, and the dashboard shows the QR code
+#     only to the page that asked for it, until it is used.
+#   - What goes to a phone is the report (the same document as `studio_lock report`), with the report's redaction
+#     applied to every text in it. Never agent tokens, keys or model traffic: Studio Lock never has them.
+#   - Moving a waiting job in line from a phone is the same signed change as `priority nudge`. It is allowed because
+#     the phone's key meets person.key's bar (it is derived from it) and pairing needed the person's word; nothing
+#     else loosens from a phone (no "Share it", no priority levels, no settings).
+# It answers while the dashboard, the background service or `studio_lock phone serve` runs (whichever binds the port
+# first; the others leave it alone). Away from home: the person's own VPN (Tailscale), never a relay.
+
+# ---------------------------------------------------------------- a small QR code encoder (byte mode, level M)
+# ISO/IEC 18004, the parts a pairing link needs: byte mode, error correction level M, versions 1 to 40, the mask
+# with the lowest penalty. Checked against known symbols in tests/test_v4_phone_link.py.
+
+QR_M_BLOCKS = (   # per version: error correction codewords per block, then (blocks, data codewords) per group
+    None, (10, 1, 16), (16, 1, 28), (26, 1, 44), (18, 2, 32), (24, 2, 43), (16, 4, 27), (18, 4, 31),
+    (22, 2, 38, 2, 39), (22, 3, 36, 2, 37), (26, 4, 43, 1, 44), (30, 1, 50, 4, 51), (22, 6, 36, 2, 37),
+    (22, 8, 37, 1, 38), (24, 4, 40, 5, 41), (24, 5, 41, 5, 42), (28, 7, 45, 3, 46), (28, 10, 46, 1, 47),
+    (26, 9, 43, 4, 44), (26, 3, 44, 11, 45), (26, 3, 41, 13, 42), (26, 17, 42), (28, 17, 46), (28, 4, 47, 14, 48),
+    (28, 6, 45, 14, 46), (28, 8, 47, 13, 48), (28, 19, 46, 4, 47), (28, 22, 45, 3, 46), (28, 3, 45, 23, 46),
+    (28, 21, 45, 7, 46), (28, 19, 47, 10, 48), (28, 2, 46, 29, 47), (28, 10, 46, 23, 47), (28, 14, 46, 21, 47),
+    (28, 14, 46, 23, 47), (28, 12, 47, 26, 48), (28, 6, 47, 34, 48), (28, 29, 46, 14, 47), (28, 13, 46, 32, 47),
+    (28, 40, 47, 7, 48), (28, 18, 47, 31, 48))
+
+
+def _qr_groups(ver):
+    t = QR_M_BLOCKS[ver]
+    return t[0], [t[2]] * t[1] + ([t[4]] * t[3] if len(t) > 3 else [])
+
+
+def _gf_tables():
+    exp, log, x = [0] * 512, [0] * 256, 1
+    for i in range(255):
+        exp[i], log[x] = x, i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    return exp, log
+
+
+_GF = _gf_tables()
+
+
+def _rs_remainder(data, n):
+    """The n Reed-Solomon error correction codewords of one block (GF(256), polynomial 0x11D)."""
+    exp, log = _GF
+    gen = [1]
+    for i in range(n):                                  # (x - a^0)(x - a^1)...(x - a^(n-1)), highest power first
+        nxt = gen + [0]
+        for j, c in enumerate(gen):
+            if c:
+                nxt[j + 1] ^= exp[log[c] + i]
+        gen = nxt
+    rem = [0] * n
+    for b in data:
+        f = b ^ rem[0]
+        rem = rem[1:] + [0]
+        if f:
+            for j in range(n):
+                if gen[j + 1]:
+                    rem[j] ^= exp[log[gen[j + 1]] + log[f]]
+    return rem
+
+
+def _qr_align(ver):
+    if ver == 1:
+        return []
+    n = ver // 7 + 2
+    step = (ver * 8 + n * 3 + 5) // (n * 4 - 4) * 2
+    size = ver * 4 + 17
+    return [6] + sorted(size - 7 - i * step for i in range(n - 1))
+
+
+def _qr_penalty(m):
+    size, score = len(m), 0
+
+    def runs(line):
+        nonlocal score
+        color, run, hist = False, 0, [0] * 7
+
+        def add(length):
+            if hist[0] == 0:
+                length += size                          # the light border before the first run
+            hist.pop()
+            hist.insert(0, length)
+
+        def patterns():
+            n = hist[1]
+            core = n > 0 and hist[2] == hist[4] == hist[5] == n and hist[3] == n * 3
+            return (1 if core and hist[0] >= n * 4 and hist[6] >= n else 0) + \
+                (1 if core and hist[6] >= n * 4 and hist[0] >= n else 0)
+        for cell in line:
+            if cell == color:
+                run += 1
+                score += 3 if run == 5 else 1 if run > 5 else 0
+            else:
+                add(run)
+                if not color:
+                    score += patterns() * 40
+                color, run = cell, 1
+        if color:
+            add(run)
+            run = 0
+        add(run + size)                                 # the light border after the last run
+        score += patterns() * 40
+    for row in m:
+        runs(row)
+    for col in zip(*m):
+        runs(col)
+    for y in range(size - 1):
+        for x in range(size - 1):
+            c = m[y][x]
+            if c == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                score += 3
+    dark, total = sum(map(sum, m)), size * size
+    score += (-(-abs(dark * 20 - total * 10) // total) - 1) * 10
+    return score
+
+
+QR_MASKS = (lambda y, x: (x + y) % 2 == 0, lambda y, x: y % 2 == 0, lambda y, x: x % 3 == 0,
+            lambda y, x: (x + y) % 3 == 0, lambda y, x: (x // 3 + y // 2) % 2 == 0,
+            lambda y, x: x * y % 2 + x * y % 3 == 0, lambda y, x: (x * y % 2 + x * y % 3) % 2 == 0,
+            lambda y, x: ((x + y) % 2 + x * y % 3) % 2 == 0)
+
+
+def qr_matrix(data, mask=None):
+    """The QR code of `data` (bytes) in byte mode with error correction level M, as rows of True (dark) and False
+    (light), without the quiet zone. The smallest version that fits; the mask with the lowest penalty unless one is
+    given (0 to 7)."""
+    data = bytes(data)
+    for ver in range(1, 41):
+        ecn, blocks = _qr_groups(ver)
+        cap = sum(blocks)
+        if 4 + (8 if ver < 10 else 16) + 8 * len(data) <= cap * 8:
+            break
+    else:
+        raise ValueError("too long for a QR code")
+    bits = [0, 1, 0, 0] + [int(b) for b in format(len(data), "0%db" % (8 if ver < 10 else 16))]
+    for byte in data:
+        bits += [(byte >> i) & 1 for i in range(7, -1, -1)]
+    bits += [0] * min(4, cap * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    words += [0xEC, 0x11] * ((cap - len(words)) // 2) + [0xEC] * ((cap - len(words)) % 2)
+    split, at = [], 0
+    for n in blocks:
+        split.append(words[at:at + n])
+        at += n
+    ecc = [_rs_remainder(b, ecn) for b in split]
+    final = [b[i] for i in range(max(blocks)) for b in split if i < len(b)] + \
+        [e[i] for i in range(ecn) for e in ecc]
+    size = ver * 4 + 17
+    m = [[False] * size for _ in range(size)]
+    fixed = [[False] * size for _ in range(size)]
+
+    def put(x, y, dark, into=None):
+        (into or m)[y][x] = dark
+        fixed[y][x] = True
+    for i in range(size):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                if 0 <= cx + dx < size and 0 <= cy + dy < size:
+                    put(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    pos = _qr_align(ver)
+    for i, ax in enumerate(pos):
+        for j, ay in enumerate(pos):
+            if (i, j) not in ((0, 0), (0, len(pos) - 1), (len(pos) - 1, 0)):
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        put(ax + dx, ay + dy, max(abs(dx), abs(dy)) != 1)
+
+    def format_bits(mk, into=None):
+        rem = mk                                        # level M's two bits are 00
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        f = ((mk << 10) | rem) ^ 0x5412
+        bit = lambda i: (f >> i) & 1 == 1
+        for i in range(6):
+            put(8, i, bit(i), into)
+        put(8, 7, bit(6), into)
+        put(8, 8, bit(7), into)
+        put(7, 8, bit(8), into)
+        for i in range(9, 15):
+            put(14 - i, 8, bit(i), into)
+        for i in range(8):
+            put(size - 1 - i, 8, bit(i), into)
+        for i in range(8, 15):
+            put(8, size - 15 + i, bit(i), into)
+        put(8, size - 8, True, into)                    # the dark module
+    format_bits(0)                                      # reserves the format areas
+    if ver >= 7:
+        rem = ver
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        v = (ver << 12) | rem
+        for i in range(18):
+            a, b, dark = size - 11 + i % 3, i // 3, (v >> i) & 1 == 1
+            put(a, b, dark)
+            put(b, a, dark)
+    i, total = 0, len(final) * 8
+    for right in range(size - 1, 0, -2):
+        if right <= 6:                                  # the vertical timing pattern's column is skipped
+            right -= 1
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                y = size - 1 - vert if (right + 1) & 2 == 0 else vert
+                if not fixed[y][x] and i < total:
+                    m[y][x] = (final[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+    best = None
+    for mk in (range(8) if mask is None else (mask,)):
+        fn = QR_MASKS[mk]
+        c = [[m[y][x] ^ (not fixed[y][x] and fn(y, x)) for x in range(size)] for y in range(size)]
+        format_bits(mk, c)
+        p = _qr_penalty(c) if mask is None else 0
+        if best is None or p < best[0]:
+            best = (p, c)
+    return best[1]
+
+
+PHONE_PORT = 47823
+PHONE_PROTOCOL = 1
+PHONE_PAIR_SECONDS = 600
+PHONE_MAX_DEVICES = 16
+PHONE_MAX_CONN = 8                        # finished handshakes at once (4 per address)
+PHONE_MAX_CONN_PER_IP = 4
+PHONE_MAX_HALF_OPEN = 32                  # connections still in their handshake (8 per address); when full, the
+PHONE_MAX_HALF_OPEN_PER_IP = 8            # oldest one of the busiest address is closed to make room
+PHONE_HANDSHAKE_SECONDS = 3
+PHONE_IDLE_SECONDS = 120
+PHONE_WATCH_SECONDS = 30
+PHONE_LINE_MAX = 16 * 1024
+PHONE_BURST, PHONE_PER_SECOND = 20, 1.0
+PHONE_FAILS = (10, 60.0)                  # this many failed handshakes from one address in this many seconds: refused
+PHONE_BANNED_MAX = 1024
+PHONE_PROBE_RATE = (5, 10.0)              # discovery: at most 5 probes per address in 10 s,
+PHONE_PROBE_CHECKS = 500                  # at most 500 probes checked in 10 s from everyone,
+PHONE_PROBE_ANSWERS = 50                  # and at most 50 answers in 10 s
+PHONE_NETWORKS_MAX = 16                   # ranges a person may add in config.json
+PHONE_REPORT_SECONDS = 2.0                # one report serves every phone this long
+PHONE_LABEL = b"studio-lock phone link v1\x00"
+PHONE_CIPHERS = "ECDHE-PSK-CHACHA20-POLY1305"
+PHONE_NAME_MAX = 40
+PHONE_OWN_NETWORKS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
+                      "::1/128", "fc00::/7", "fe80::/10")
+PHONE_CGNAT = "100.64.0.0/10"             # Tailscale's addresses, but also an internet provider's shared addresses:
+#                                           answered only when this computer has Tailscale, or the person adds it
+PHONE_EXTRA_OK = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7",
+                  "fe80::/10")            # what config.json may add: never a public range
+PHONE_TAILSCALE = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
+PHONE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+PHONE_PAIR_RE = re.compile(r"^[0-9a-f]{16}$")
+PHONE_OFF_TEXT = "Phone link is off"
+
+
+def phone_support():
+    """None when this Python can run Phone link, else the one line that says why not. Everything else in Studio Lock
+    keeps working on Python 3.8 and newer."""
+    if sys.version_info < (3, 13) or pinned_reading("STUDIO_LOCK_FAKE_OLD_PYTHON") == "1":
+        return "Phone link needs Python 3.13 or newer"
+    try:
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.set_ciphers(PHONE_CIPHERS)
+        if not (ssl.HAS_PSK and hasattr(ctx, "set_psk_server_callback")):
+            raise ValueError
+    except (ImportError, ValueError, AttributeError, OSError):
+        return "Phone link needs Python 3.13 or newer, with TLS-PSK in its ssl module (this one has none)"
+    return None
+
+
+def phone_secret(label, *parts, key=None):
+    """A phone secret, derived from person.key (HMAC-SHA256 with a label of its own), or None without person.key."""
+    import hmac
+    key = key or person_key()
+    if not key:
+        return None
+    return hmac.new(key, PHONE_LABEL + label + b"\x00" + b"\x00".join(
+        p if isinstance(p, bytes) else str(p).encode("utf-8") for p in parts), "sha256").digest()
+
+
+def phone_device_key(device_id, key=None):
+    return phone_secret(b"device key", device_id, key=key)
+
+
+def phone_discovery_key(device_key):
+    import hmac
+    return hmac.new(device_key, PHONE_LABEL + b"discovery key", "sha256").digest()
+
+
+def phone_pairing_secret(pairing, key=None):
+    return phone_secret(b"pairing secret", pairing["id"], pairing["expires"], key=key)
+
+
+def b64url(raw):
+    import base64
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+PHONE_DEFAULT = {"on": False, "port": PHONE_PORT, "devices": [], "pairing": None}
+
+
+def _phone_sig(key, data):
+    import hmac
+    return hmac.new(key, PHONE_LABEL + b"phones.json\x00" + _canon(data), "sha256").hexdigest()
+
+
+def _phone_clean(data):
+    """phones.json's data in its one shape; anything else is dropped."""
+    d = dict(PHONE_DEFAULT, devices=[], pairing=None)
+    if not isinstance(data, dict):
+        return d
+    d["on"] = data.get("on") is True
+    p = data.get("port")
+    d["port"] = p if isinstance(p, int) and not isinstance(p, bool) and 1024 <= p <= 65535 else PHONE_PORT
+    for x in data.get("devices") or []:
+        if isinstance(x, dict) and isinstance(x.get("id"), str) and PHONE_ID_RE.match(x["id"]) and \
+                not any(y["id"] == x["id"] for y in d["devices"]):
+            d["devices"].append({"id": x["id"], "name": phone_name(x.get("name")),
+                                 "paired": x.get("paired") if isinstance(x.get("paired"), str) else None})
+    pa = data.get("pairing")
+    if isinstance(pa, dict) and isinstance(pa.get("id"), str) and PHONE_PAIR_RE.match(pa["id"]) and \
+            isinstance(pa.get("expires"), int) and not isinstance(pa.get("expires"), bool):
+        d["pairing"] = {"id": pa["id"], "expires": pa["expires"], "used": pa.get("used") is True,
+                        "turned_on": pa.get("turned_on") is True}
+    return d
+
+
+def load_phones():
+    """{"data": Phone link's state, "ignored": why the file was ignored, or None}. A file changed outside Studio Lock,
+    or one whose person.key is gone, counts as off with no phones."""
+    import hmac
+    p = person_path("phones.json")
+    if not os.path.lexists(p):
+        return {"data": _phone_clean(None), "ignored": None}
+    raw, key = _read_json(p), person_key()
+    data = raw.get("data") if isinstance(raw, dict) else None
+    if isinstance(data, dict) and key and hmac.compare_digest(str(raw.get("sig")), _phone_sig(key, data)):
+        return {"data": _phone_clean(data), "ignored": None}
+    return {"data": _phone_clean(None), "ignored": "phones.json was changed outside Studio Lock (or person.key is "
+                                                    "gone), so Phone link is off. Pair again with `studio_lock phone "
+                                                    "pair` in your own terminal."}
+
+
+def change_phones(fn):
+    """Read, change (fn(data) -> result) and sign phones.json under its own lock. Returns fn's result."""
+    p = person_path("phones.json")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with BoardLock(p + ".lock", wait=10):
+        d = load_phones()["data"]
+        got = fn(d)
+        d = _phone_clean(d)
+        write_json(p, {"data": d, "sig": _phone_sig(person_key(create=True), d)})
+    return got
+
+
+def phone_name(text):
+    """A phone's name as shown: printable, one line, at most 40 characters."""
+    text = "".join(ch for ch in str(text or "") if ch.isprintable() and ch not in "\r\n\t")
+    return redact(text.strip())[:PHONE_NAME_MAX].strip() or "phone"
+
+
+def phone_networks(cfg=None, tailscale=None):
+    """The person's own networks: Phone link answers addresses in these only. 100.64.0.0/10 counts only when this
+    computer has Tailscale (it is also the range internet providers share between customers). config.json may add
+    up to 16 ranges, each inside a private, link-local, shared (100.64.0.0/10) or unique local range: never a public
+    one."""
+    import ipaddress
+    nets = [ipaddress.ip_network(x) for x in PHONE_OWN_NETWORKS]
+    if tailscale_here() if tailscale is None else tailscale:
+        nets.append(ipaddress.ip_network(PHONE_CGNAT))
+    ok = [ipaddress.ip_network(x) for x in PHONE_EXTRA_OK]
+    extra = ((cfg or {}).get("phone") or {}).get("networks") if isinstance((cfg or {}).get("phone"), dict) else None
+    added = 0
+    for x in extra if isinstance(extra, list) else []:
+        try:
+            n = ipaddress.ip_network(str(x), strict=False)
+        except ValueError:
+            continue
+        if added < PHONE_NETWORKS_MAX and not n.is_global and any(
+                n.version == o.version and n.subnet_of(o) for o in ok):
+            nets.append(n)
+            added += 1
+    return nets
+
+
+_TAILSCALE = {}
+
+
+def tailscale_here():
+    """Does this computer run Tailscale? An interface named for it, or an address in Tailscale's own IPv6 range
+    (fd7a:115c:a1e0::/48, which no internet provider hands out). Looked at once a minute; nothing is sent."""
+    import ipaddress
+    if time.time() - _TAILSCALE.get("at", 0) < 60 and pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS") is None:
+        return _TAILSCALE["yes"]
+    names = []
+    if pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS") is None:
+        try:
+            names += [n for _, n in socket.if_nameindex()]
+        except (OSError, AttributeError):
+            pass
+        try:
+            names += os.listdir("/sys/class/net")
+        except OSError:
+            pass
+    ts6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+    yes = any("tailscale" in str(n).lower() for n in names) or any(
+        a is not None and a.version == 6 and a in ts6 for a in map(_phone_addr, _local_addresses()))
+    _TAILSCALE.update(at=time.time(), yes=yes)
+    return yes
+
+
+def _phone_addr(text):
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(str(text).split("%")[0])
+    except ValueError:
+        return None
+    return a.ipv4_mapped if a.version == 6 and a.ipv4_mapped else a
+
+
+def phone_addr_key(ip):
+    """What the per-address limits count: an IPv4 address, or an IPv6 /64 (one network's share, which a single
+    device can fill with addresses of its own)."""
+    import ipaddress
+    a = _phone_addr(ip)
+    if a is None:
+        return str(ip)
+    return str(ipaddress.ip_network((a, 64), strict=False)) if a.version == 6 else str(a)
+
+
+def phone_peer_ok(ip, nets):
+    a = _phone_addr(ip)
+    return a is not None and any(a.version == n.version and a in n for n in nets)
+
+
+def _linux_addresses():
+    out = []
+    try:
+        with open("/proc/net/fib_trie", encoding="utf-8") as f:
+            last = None
+            for line in f:
+                s = line.strip()
+                if s.startswith("|--"):
+                    last = s[3:].strip()
+                elif "/32 host LOCAL" in s and last:
+                    out.append(last)
+    except OSError:
+        pass
+    try:
+        with open("/proc/net/if_inet6", encoding="utf-8") as f:
+            for line in f:
+                h = line.split()[0] if line.split() else ""
+                if len(h) == 32:
+                    out.append(":".join(h[i:i + 4] for i in range(0, 32, 4)))
+    except OSError:
+        pass
+    return out
+
+
+def _local_addresses():
+    """This computer's addresses, found without sending anything and without a name lookup: the system's own
+    address lists (Linux) and route lookups (a UDP socket's connect() only picks a route; no packet leaves)."""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS")
+    if fake is not None:
+        return [x.strip() for x in fake.split(",") if x.strip()]
+    found = _linux_addresses() if sys.platform.startswith("linux") else []
+    for fam, target in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET, "100.100.100.100"),
+                        (getattr(socket, "AF_INET6", None), "2001:db8::1"),
+                        (getattr(socket, "AF_INET6", None), "fd7a:115c:a1e0::53")):
+        if fam is None:
+            continue
+        try:
+            with socket.socket(fam, socket.SOCK_DGRAM) as s:
+                s.connect((target, 9))
+                found.append(s.getsockname()[0])
+        except OSError:
+            pass
+    return found
+
+
+def phone_addresses(cfg=None):
+    """This computer's addresses on the person's own networks, for the QR code: home network IPv4 first, then
+    Tailscale (or another VPN range from config), then IPv6."""
+    import ipaddress
+    nets = phone_networks(cfg)
+    tail = [ipaddress.ip_network(x) for x in PHONE_TAILSCALE]
+    seen, keep = set(), []
+    for x in _local_addresses():
+        a = _phone_addr(x)
+        if a is None or a in seen or a.is_loopback or a.is_link_local or a.is_unspecified or \
+                not phone_peer_ok(str(a), nets):
+            continue
+        seen.add(a)
+        keep.append(a)
+    rank = lambda a: (a.version, any(a.version == n.version and a in n for n in tail))
+    return [str(a) for a in sorted(keep, key=rank)][:8]
+
+
+def phone_pair_uri(ident, hosts, port, secret, pairing_id):
+    """The pairing link the QR code carries (PHONE-LINK.md, "The QR code")."""
+    import urllib.parse
+    name = ident["name"] or "computer"
+    while len(urllib.parse.quote(name, safe="")) > 64:
+        name = name[:-1]
+    return "b7sl://pair?v=%d&id=%s&n=%s&h=%s&p=%d&s=%s&i=slp1:p:%s" % (
+        PHONE_PROTOCOL, ident["id"] or "", urllib.parse.quote(name, safe=""), ",".join(hosts), port, b64url(secret),
+        pairing_id)
+
+
+def qr_text(matrix, ansi=None, encoding=None):
+    """A QR code for a terminal: two rows per line in half blocks, with the quiet zone. With ANSI colors (black on
+    white), so it scans on a dark or a light terminal; without them, light modules are drawn (for a dark terminal)."""
+    size, q = len(matrix), 4
+    full = [[False] * (size + 2 * q) for _ in range(q)] + [[False] * q + r + [False] * q for r in matrix] + \
+        [[False] * (size + 2 * q) for _ in range(q + 1)]
+    if ansi is None:
+        ansi = _tty(sys.stdout) and (not IS_WIN or _win_vt())
+    lines = []
+    for y in range(0, size + 2 * q, 2):
+        top, bot = full[y], full[y + 1]
+        if ansi:
+            row = "".join(" ▄▀█"[(t << 1) | b] for t, b in zip(top, bot))
+            lines.append("\x1b[30;47m" + row + "\x1b[0m")
+        else:
+            row = "".join(" ▄▀█"[((not t) << 1) | (not b)] for t, b in zip(top, bot))
+            lines.append(row)
+    text = "\n".join(lines)
+    try:
+        text.encode(encoding or getattr(sys.stdout, "encoding", None) or "utf-8")
+    except (UnicodeEncodeError, LookupError):       # a terminal without block characters: two columns a module
+        text = "\n".join("".join("##" if c else "  " for c in r) for r in full)
+    return text
+
+
+def _win_vt():
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h, mode = k.GetStdHandle(-11), ctypes.c_ulong(0)
+        return bool(k.GetConsoleMode(h, ctypes.byref(mode)) and k.SetConsoleMode(h, mode.value | 0x0004))
+    except (OSError, AttributeError, ImportError):
+        return False
+
+
+def _redact_deep(x, key=None):
+    """The report for a phone: every text in it redacted, except the fields Studio Lock itself writes (times, ids)."""
+    if isinstance(x, dict):
+        return {k: _redact_deep(v, k) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_redact_deep(v, key) for v in x]
+    if isinstance(x, str):
+        if key in ("time", "since", "set", "until", "ready_by", "started", "id", "studio_lock") and \
+                re.match(r"^[0-9A-Za-z:.+_-]{0,40}$", x):
+            return x
+        return redact(x)
+    return x
+
+
+def phone_report(cfg):
+    """What a phone reads: the report, redacted, without the person's own settings offers."""
+    return _redact_deep(snapshot(cfg))
+
+
+def apply_nudge(d, qa, qb, first, before):
+    """One nudge: `first` goes before `before` for a day (a pin), and Auto learns from it. The same change from
+    `priority nudge` and from a paired phone."""
+    feat = lambda q: [str(q.get("owner")), q.get("type") or "other", hour_bucket()]
+    d["nudges"] = (d.get("nudges") or [])[-199:] + [{"time": iso(), "a": feat(qa), "b": feat(qb)}]
+    d["pins"] = [p for p in d.get("pins") or [] if (minutes_since(p.get("time")) or 1e9) < PIN_HOURS * 60][
+        -49:] + [{"time": iso(), "a": first, "b": before}]
+
+
+class PhoneHost:
+    """Phone link's listener, in whichever process hosts it (the dashboard, the service, `phone serve`, `phone pair`).
+    It opens nothing while Phone link is off, and notices on, off, a forgotten phone and a new port within a second."""
+
+    def __init__(self, cfg_path=None, name="host"):
+        self.cfg_path, self.name = cfg_path, name
+        self.lock = threading.Lock()
+        self.stop_ev = threading.Event()
+        self.listening, self.port, self.thread = [], None, None
+        self.conns = {}                                 # socket -> {"ip", "t", "est", "dev", "revoke"}
+        self.state, self.state_key, self.key = _phone_clean(None), None, None
+        self.cfg, self.nets = {}, phone_networks(None, tailscale=False)
+        self.fails, self.banned, self.shared = {}, {}, {}
+        self.probes, self.nonces, self.checks, self.answers = {}, collections.OrderedDict(), [], []
+        self.report_at, self.report_etag, self.report_doc = 0.0, None, None
+        self.report_lock = threading.Lock()
+        self.dummy = secrets.token_bytes(32)            # keys for identities nobody has: every failure looks alike
+        self.logged = set()
+
+    # -------------------------------------------------- state
+    def load_state(self, force=False):
+        """Read phones.json and person.key again when either changed (or when forced)."""
+        p, kp = person_path("phones.json"), person_path("person.key")
+        try:
+            sig = tuple((os.stat(x).st_mtime_ns, os.stat(x).st_size) if os.path.exists(x) else None for x in (p, kp))
+        except OSError:
+            sig = None
+        if time.time() - getattr(self, "nets_at", 0) >= 60:   # Tailscale started or stopped
+            self.nets, self.nets_at = phone_networks(self.cfg), time.time()
+        if force or sig != self.state_key or sig is None:
+            st = load_phones()
+            self.state, self.state_key, self.key = st["data"], sig, person_key()
+            try:
+                self.cfg = load_config(config_path(self.cfg_path))
+            except (SystemExit, Exception):             # a broken config: the built-in networks only
+                self.cfg = {}
+            self.nets, self.nets_at = phone_networks(self.cfg), time.time()
+
+    def refresh(self):
+        """Act on phones.json: listen while on, close when off, end a forgotten phone's connection (it is told,
+        then closed; closed at once if it doesn't go within 2 seconds), and close a pairing that ran out."""
+        self.load_state()
+        pa = self.state["pairing"]
+        if pa and time.time() >= pa["expires"] + (35 if pa["used"] else 0):   # a used code's phone may finish
+            phone_close_pairing(pa["id"])
+            self.load_state(force=True)
+        on = self.state["on"] and phone_support() is None and bool(self.key)
+        if self.listening and (not on or self.port != self.state["port"]):
+            self.close_listeners(drop=False)            # connections are told below, then closed
+        if on and not self.listening:
+            self.listen(self.state["port"])
+        ids, t = {x["id"] for x in self.state["devices"]}, time.time()
+        late = []
+        with self.lock:
+            for sk, c in self.conns.items():
+                if (c["dev"] and c["dev"] not in ids) or not on:
+                    if c["revoke"] is None:
+                        c["revoke"] = t + 2
+                    elif t > c["revoke"]:
+                        late.append(sk)
+            for k in [k for k, until in self.banned.items() if until <= t]:
+                del self.banned[k]
+        for sk in late:
+            self.drop(sk)
+        return on
+
+    def device(self, device_id):
+        return next((x for x in self.state["devices"] if x["id"] == device_id), None)
+
+    def psk(self, identity):
+        """The key for a TLS-PSK identity, or None (a stranger, a forgotten phone, a late pairing). A used pairing
+        still has its key until it runs out, so the phone that scanned it second is told why. The state is read again
+        first: a pairing opened a moment ago, or a phone forgotten a moment ago, counts now."""
+        self.load_state()
+        if not (self.state["on"] and self.key and isinstance(identity, str)):
+            return None
+        if identity.startswith("slp1:d:") and self.device(identity[7:]):
+            return phone_device_key(identity[7:], key=self.key)
+        pa = self.state["pairing"]
+        if identity.startswith("slp1:p:") and pa and identity[7:] == pa["id"] and time.time() < pa["expires"]:
+            return phone_pairing_secret(pa, key=self.key)
+        return None
+
+    def dummy_key(self, identity):
+        import hmac
+        return hmac.new(self.dummy, str(identity).encode("utf-8", "replace"), "sha256").digest()
+
+    # -------------------------------------------------- listening
+    def listen(self, port):
+        fake = pinned_reading("STUDIO_LOCK_FAKE_PHONE_BIND")
+        binds = [(socket.AF_INET, fake)] if fake else [(socket.AF_INET, "0.0.0.0")] + (
+            [(socket.AF_INET6, "::")] if socket.has_ipv6 else [])
+        made = []
+        for fam, addr in binds:
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                try:
+                    s = socket.socket(fam, kind)
+                except OSError:
+                    continue
+                try:
+                    if IS_WIN:
+                        s.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", -5), 1)
+                    elif kind == socket.SOCK_STREAM:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    if fam == socket.AF_INET6:
+                        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    s.bind((addr, port))
+                    if kind == socket.SOCK_STREAM:
+                        s.listen(64)
+                    s.setblocking(False)
+                    made.append(s)
+                except OSError:
+                    s.close()
+        if not any(s.type == socket.SOCK_STREAM for s in made):   # the port is someone else's (another host)
+            for s in made:
+                s.close()
+            return False
+        self.listening, self.port = made, port
+        log_event("phone", action="listening", port=port, by=self.name)
+        return True
+
+    def close_listeners(self, drop=True):
+        for s in self.listening:
+            try:
+                s.close()
+            except OSError:
+                pass
+        if self.listening:
+            log_event("phone", action="closed", port=self.port, by=self.name)
+        self.listening, self.port = [], None
+        with self.lock:
+            conns = list(self.conns) if drop else []
+        for s in conns:
+            self.drop(s)
+
+    def drop(self, s):
+        """End a connection now. Its copy ("ctl") is what reaches a socket in the middle of its handshake: the TLS
+        wrapper takes over the original socket object, but a shutdown of the copy ends the connection itself."""
+        with self.lock:
+            c = self.conns.pop(s, None) or {}
+        for x in (c.get("ctl"), s):
+            if x is None:
+                continue
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                x.close()
+            except OSError:
+                pass
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, name="phone-link", daemon=True)
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.stop_ev.set()
+        if self.thread:
+            self.thread.join(5)
+        self.close_listeners()
+
+    def trouble(self, where, e):
+        """Logged once per kind of trouble: a listener that keeps failing never floods the history."""
+        k = (where, type(e).__name__)
+        if k not in self.logged:
+            self.logged.add(k)
+            log_event("phone_error", where=where, why="%s: %s" % (type(e).__name__, e))
+
+    def run(self):
+        import select
+        last = 0.0
+        while not self.stop_ev.is_set():
+            if time.time() - last >= 1.0:
+                try:
+                    self.refresh()
+                except Exception as e:                  # Phone link trouble never stops its host
+                    self.trouble("refresh", e)
+                last = time.time()
+            socks = list(self.listening)
+            if not socks:
+                self.stop_ev.wait(0.5)
+                continue
+            try:
+                ready = select.select(socks, [], [], 0.5)[0]
+            except (OSError, ValueError):
+                self.stop_ev.wait(0.2)
+                continue
+            for s in ready:
+                try:
+                    if s.type == socket.SOCK_STREAM:
+                        self.accept(s)
+                    else:
+                        self.probe(s)
+                except Exception as e:                  # one bad connection or packet never stops the listener
+                    self.trouble("accept" if s.type == socket.SOCK_STREAM else "probe", e)
+
+    def is_shared(self, ip):
+        """Several paired phones have connected from this one address (a VPN or router that forwards for them): a
+        failure there counts against the identity tried, not the whole address."""
+        return len(self.shared.get(ip, ())) >= 2
+
+    def accept(self, ls):
+        raw, peer = ls.accept()
+        t = time.time()
+        if not phone_peer_ok(peer[0], self.nets):
+            raw.close()                                 # never a byte read or written
+            return
+        ip = phone_addr_key(peer[0])                    # an address, or an IPv6 /64: one household's share
+        victim = None
+        with self.lock:
+            ok = self.is_shared(ip) or self.banned.get(ip, 0) < t
+            if ok:
+                half = [(sk, c) for sk, c in self.conns.items() if not c["est"]]
+                mine = [x for x in half if x[1]["ip"] == ip]
+                count = collections.Counter(c["ip"] for _, c in half)
+                # who makes room: a connection that hasn't said who it is, then one that named an identity nobody
+                # has, then (only if every one is a paired phone or the open pairing) the oldest; among equals the
+                # busiest address, then the oldest
+                order = lambda x: (2 if x[1]["known"] else 1 if x[1]["tried"] else 0, -count[x[1]["ip"]], x[1]["t"])
+                if len(mine) >= PHONE_MAX_HALF_OPEN_PER_IP:
+                    victim = min(mine, key=order)[0]
+                elif len(half) >= PHONE_MAX_HALF_OPEN:
+                    victim = min(half, key=order)[0]
+                try:
+                    ctl = raw.dup()
+                except OSError:
+                    ctl = None
+                self.conns[raw] = {"ip": ip, "t": t, "est": False, "dev": None, "revoke": None, "ctl": ctl,
+                                   "tried": False, "known": False}
+        if victim is not None:
+            self.drop(victim)
+        if not ok:
+            raw.close()                                 # never a byte read or written
+            return
+        threading.Thread(target=self.serve_one, args=(raw, ip), daemon=True).start()
+
+    def failed(self, ip, identity=None):
+        """A handshake that named an identity and failed. (A connection closed to make room, or one that never said
+        who it was, isn't a failure: a phone squeezed out by a flood is never refused for it.)"""
+        t = time.time()
+        key = (ip, identity) if self.is_shared(ip) else ip
+        with self.lock:
+            xs = [x for x in self.fails.get(key, []) if t - x < PHONE_FAILS[1]] + [t]
+            self.fails[key] = xs[-PHONE_FAILS[0]:]
+            if len(xs) >= PHONE_FAILS[0]:
+                self.banned[key] = t + PHONE_FAILS[1]
+            if len(self.fails) > 1024:
+                self.fails = dict(list(self.fails.items())[-512:])
+            if len(self.banned) > PHONE_BANNED_MAX:
+                self.banned = dict(sorted(self.banned.items(), key=lambda kv: kv[1])[-PHONE_BANNED_MAX // 2:])
+
+    def context(self, got, ip=None, entry=None):
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_ciphers(PHONE_CIPHERS)                  # TLS 1.2: ECDHE-PSK with an AEAD only
+        ctx.options |= ssl.OP_NO_TICKET | ssl.OP_NO_COMPRESSION | getattr(ssl, "OP_NO_RENEGOTIATION", 0)
+        ctx.options &= ~0x400                           # SSL_OP_ALLOW_NO_DHE_KEX: TLS 1.3 PSK always with (EC)DHE
+        ctx.num_tickets = 0
+
+        def callback(identity):
+            got["tried"] = identity
+            if entry is not None:
+                entry["tried"] = True
+            try:
+                k = None if self.banned.get((ip, identity), 0) > time.time() else self.psk(identity)
+            except Exception:
+                k = None
+            if k:
+                got["identity"] = identity
+                if entry is not None:
+                    entry["known"] = True                # a paired phone or the open pairing: kept when room is made
+                return k
+            return self.dummy_key(identity)             # fails exactly like a wrong key would
+        ctx.set_psk_server_callback(callback)
+        return ctx
+
+    def serve_one(self, raw, ip):
+        got, s = {}, None
+        try:
+            raw.setblocking(True)
+            raw.settimeout(PHONE_HANDSHAKE_SECONDS)
+            with self.lock:
+                entry = self.conns.get(raw)
+            try:
+                s = self.context(got, ip, entry).wrap_socket(raw, server_side=True)
+            except (OSError, ValueError):
+                with self.lock:
+                    made_room = raw not in self.conns   # closed to make room, turned off, or forgotten
+                if "tried" in got and not made_room:
+                    self.failed(ip, got.get("tried"))
+                return
+            ident = got.get("identity") or ""
+            if not ident:                               # never: an unknown identity can't finish the handshake
+                return
+            with self.lock:
+                if raw not in self.conns:               # dropped meanwhile (off, forgotten, made room)
+                    return
+                est = [c for c in self.conns.values() if c["est"]]
+                if len(est) >= PHONE_MAX_CONN or sum(1 for c in est if c["ip"] == ip) >= PHONE_MAX_CONN_PER_IP:
+                    return
+                c = self.conns.pop(raw)
+                c.update(est=True, dev=ident[7:] if ident.startswith("slp1:d:") else None)
+                self.conns[s] = c
+                if c["dev"]:
+                    self.shared.setdefault(ip, set()).add(c["dev"])
+                    if len(self.shared) > 256:
+                        self.shared = dict(list(self.shared.items())[-128:])
+            if ident.startswith("slp1:p:"):
+                self.pair_session(s, ident[7:], ip)
+            elif self.device(ident[7:]) and self.state["on"]:   # forgotten during the handshake: no session
+                self.session(s, ident[7:])
+        except Exception as e:
+            self.trouble("connection", e)
+        finally:
+            for x in (raw, s):
+                if x is not None:
+                    self.drop(x)
+
+    # -------------------------------------------------- one connection
+    def lines(self, s, deadline_fn):
+        """Request lines from s, one at a time; None when there is nothing new yet (a moment to check revocation).
+        Ends when the connection ends or times out; a line over 16 KB is answered too_large and ends it."""
+        buf = b""
+        s.settimeout(0.5)
+        while True:
+            line = None
+            if b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+            if len(line if line is not None else buf) > PHONE_LINE_MAX:
+                self.send(s, _phone_error(None, "too_large", "a request is at most 16 KB"))
+                return
+            if line is not None:
+                yield line
+                continue
+            if time.time() > deadline_fn() or self.stop_ev.is_set():
+                return
+            try:
+                chunk = s.recv(4096)
+            except (TimeoutError, socket.timeout):
+                chunk = None
+            except OSError:
+                return
+            if chunk == b"":
+                return
+            if chunk:
+                buf += chunk
+            yield None
+
+    def send(self, s, obj):
+        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        s.settimeout(10)
+        s.sendall(data)
+        s.settimeout(0.5)
+
+    def pair_session(self, s, pairing_id, ip):
+        """A connection with the pairing secret. The first one burns it and gets this phone's id and key; any later
+        one (the person's own phone, if something else scanned first) is told the code was already used."""
+        def burn(d):
+            pa = d.get("pairing")
+            if not (d.get("on") and pa and pa["id"] == pairing_id and time.time() < pa["expires"]):
+                return "late"
+            if pa.get("used"):
+                return "used"
+            pa["used"] = True
+            return "ok"
+        got = change_phones(burn)
+        if got != "ok":
+            if got == "used":
+                self.send(s, _phone_error(None, "code_used", "This code was already used by another device; check "
+                                                             "the Studio Lock window"))
+            return
+        self.load_state(force=True)
+        log_event("phone", action="pairing_used")
+        end = time.time() + 30
+        for line in self.lines(s, lambda: end):
+            if line is None:
+                continue
+            req = _phone_request(line)
+            rid = _phone_rid(req)
+            if not isinstance(req, dict) or req.get("op") not in ("hello", "pair"):
+                self.send(s, _phone_error(rid, "not_paired", "send pair first"))
+                return
+            if req["op"] == "hello":
+                self.send(s, self.hello(rid, None))
+                continue
+            name, did = phone_name(req.get("name")), secrets.token_hex(16)
+
+            def add(d):
+                if not d["on"] or len(d["devices"]) >= PHONE_MAX_DEVICES:   # turned off meanwhile, or full
+                    return False
+                d["devices"].append({"id": did, "name": name, "paired": iso()})
+                return True
+            if not change_phones(add):
+                self.send(s, _phone_error(rid, "too_many_phones", "Phone link is off, or %d phones are paired: "
+                                                                  "forget one first" % PHONE_MAX_DEVICES))
+                return
+            self.load_state(force=True)
+            key = phone_device_key(did, key=self.key)
+            ident = machine_identity(self.cfg)
+            self.send(s, {"v": PHONE_PROTOCOL, "id": rid, "ok": True, "device": {"id": did, "name": name},
+                          "identity": "slp1:d:" + did, "key": b64url(key),
+                          "machine": {"id": ident["id"], "name": ident["name"]}, "port": self.port})
+            log_event("phone", action="paired", device=did[:8])
+            audit("phone", "a phone was paired: %s (%s)" % (name, did[:8]), by="the pairing code")
+            return
+
+    def hello(self, rid, device_id):
+        ident = machine_identity(self.cfg)
+        dev = self.device(device_id) if device_id else None
+        return {"v": PHONE_PROTOCOL, "id": rid, "ok": True, "protocol": PHONE_PROTOCOL, "studio_lock": __version__,
+                "machine": {"id": ident["id"], "name": ident["name"]},
+                "device": {"id": dev["id"], "name": dev["name"]} if dev else None,
+                "ops": ["hello", "ping", "report", "watch", "mode", "reorder"] if dev else ["hello", "pair"]}
+
+    def report(self):
+        """(etag, report): one report every 2 seconds for every phone."""
+        import hashlib
+        with self.report_lock:
+            if self.report_doc is None or time.time() - self.report_at >= PHONE_REPORT_SECONDS:
+                doc = phone_report(load_config(config_path(self.cfg_path)))
+                stable = {k: v for k, v in doc.items() if k not in ("time", "live")}
+                self.report_doc, self.report_at = doc, time.time()
+                self.report_etag = hashlib.sha256(json.dumps(stable, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+            return self.report_etag, self.report_doc
+
+    def session(self, s, device_id):
+        tokens, last_t, last_req = float(PHONE_BURST), time.time(), time.time()
+        dev = self.device(device_id) or {"name": "phone"}
+        self.seen(device_id)
+        for line in self.lines(s, lambda: last_req + PHONE_IDLE_SECONDS):
+            if not self.device(device_id) or not self.state["on"]:
+                return self.revoked(s)
+            if line is None:
+                continue
+            t = time.time()
+            tokens = min(float(PHONE_BURST), tokens + (t - last_t) * PHONE_PER_SECOND)
+            last_t, last_req = t, t
+            req = _phone_request(line)
+            rid = _phone_rid(req)
+            if tokens < 1:
+                self.send(s, _phone_error(rid, "slow_down", "at most one request a second"))
+                continue
+            tokens -= 1
+            if not isinstance(req, dict) or not isinstance(req.get("op"), str):
+                self.send(s, _phone_error(rid, "bad_request", "one JSON object per line, with an op"))
+                continue
+            try:
+                out = self.answer(s, req, rid, device_id, dev)
+            except BoardError as e:
+                out = _phone_error(rid, "busy", "%s; ask again in a moment" % e)
+            except SystemExit as e:                     # a broken config.json
+                out = _phone_error(rid, "unavailable", str(e.code))
+            if out is None:                             # revoked while watching
+                return self.revoked(s)
+            self.send(s, out)
+            self.seen(device_id)
+
+    def revoked(self, s):
+        try:
+            self.send(s, {"v": PHONE_PROTOCOL, "ok": False, "event": "revoked", "error": "revoked",
+                          "message": "this phone was forgotten or Phone link was turned off"})
+        except OSError:
+            pass
+
+    def seen(self, device_id):
+        p = person_path("phones_seen.json")
+        d = _read_json(p, {}) or {}
+        if (minutes_since(d.get(device_id)) or 1e9) < 1:
+            return
+        d = {k: v for k, v in d.items() if self.device(k)}
+        d[device_id] = iso()
+        try:
+            write_json(p, d)
+        except OSError:
+            pass
+
+    def answer(self, s, req, rid, device_id, dev):
+        op = req["op"]
+        if op == "ping":
+            return {"v": PHONE_PROTOCOL, "id": rid, "ok": True}
+        if op == "hello":
+            return self.hello(rid, device_id)
+        if op == "report":
+            etag, doc = self.report()
+            return {"v": PHONE_PROTOCOL, "id": rid, "ok": True, "etag": etag, "report": doc}
+        if op == "watch":
+            secs = req.get("seconds")
+            secs = min(PHONE_WATCH_SECONDS, max(1.0, float(secs))) if isinstance(secs, (int, float)) and \
+                not isinstance(secs, bool) else PHONE_WATCH_SECONDS
+            end, have = time.time() + secs, req.get("etag")
+            while True:
+                etag, doc = self.report()
+                if etag != have:
+                    return {"v": PHONE_PROTOCOL, "id": rid, "ok": True, "changed": True, "etag": etag, "report": doc}
+                if time.time() >= end:
+                    return {"v": PHONE_PROTOCOL, "id": rid, "ok": True, "changed": False, "etag": etag}
+                self.stop_ev.wait(0.5)
+                if self.stop_ev.is_set() or not self.device(device_id) or not self.state["on"]:
+                    return None
+        if op == "mode":
+            mode = req.get("mode")
+            if mode not in ("normal", "using", "paused"):
+                return _phone_error(rid, "bad_request", "mode is using or paused")
+            if lockdown() and mode != "paused":
+                return _phone_error(rid, "lockdown", "the glass is broken: run studio_lock restore in a terminal")
+            if mode_loosens(mode):
+                return dict(_phone_error(rid, "loosen", "only the person gives agents more room, in their own "
+                                                        "terminal"), how="studio_lock mode %s" % mode)
+            o = set_mode(mode, by="phone: %s" % dev["name"])
+            return {"v": PHONE_PROTOCOL, "id": rid, "ok": True, "mode": o}
+        if op == "reorder":
+            first, before = req.get("move"), req.get("before")
+            if not (isinstance(first, str) and isinstance(before, str)) or first == before:
+                return _phone_error(rid, "bad_request", "reorder needs move and before: two waiting jobs' names")
+            found = {handle(q): q for q in load_board()["queue"]}
+            qa, qb = found.get(first), found.get(before)
+            if not qa or not qb:
+                return _phone_error(rid, "not_waiting", "%s is not waiting any more" % (first if not qa else before))
+            with priorities_lock():                     # the same lock as every other change of the priorities
+                d = json.loads(json.dumps(load_priorities()["data"]))
+                apply_nudge(d, qa, qb, first, before)
+                save_priorities(d)
+            what = "%s %r goes before %s %r" % (qa["owner"], qa["job"], qb["owner"], qb["job"])
+            log_event("priority", action="nudge", what=what, by="phone")
+            audit("setting", "priority: %s" % what, by="phone: %s" % dev["name"])
+            with self.report_lock:
+                self.report_doc = None                  # the next report shows the new order
+            return {"v": PHONE_PROTOCOL, "id": rid, "ok": True}
+        return _phone_error(rid, "unknown_op", "this Studio Lock knows: hello, ping, report, watch, mode, reorder")
+
+    # -------------------------------------------------- discovery
+    def probe(self, us):
+        """Answer a paired phone's probe (PHONE-LINK.md, "Finding the computer"); stay silent for anything else.
+        Budgets: 5 probes per address in 10 s, 500 checked from everyone, 50 answers."""
+        import hmac
+        data, peer = us.recvfrom(256)
+        ip, t, win = peer[0], time.time(), PHONE_PROBE_RATE[1]
+        if len(data) != 52 or data[:4] != b"SLD1" or not phone_peer_ok(ip, self.nets):
+            return
+        with self.lock:
+            xs = [x for x in self.probes.get(ip, []) if t - x < win]
+            self.checks = [x for x in self.checks if t - x < win]
+            if len(xs) >= PHONE_PROBE_RATE[0] or len(self.checks) >= PHONE_PROBE_CHECKS:
+                return
+            self.probes[ip] = xs + [t]
+            self.checks.append(t)
+            if len(self.probes) > 256:
+                self.probes = dict(list(self.probes.items())[-128:])
+        nonce, tag = data[4:20], data[20:52]
+        if nonce in self.nonces:
+            return
+        for dev in self.state["devices"]:
+            dk = phone_discovery_key(phone_device_key(dev["id"], key=self.key))
+            if hmac.compare_digest(hmac.new(dk, b"probe" + nonce, "sha256").digest(), tag):
+                with self.lock:
+                    self.answers = [x for x in self.answers if t - x < win]
+                    if len(self.answers) >= PHONE_PROBE_ANSWERS:
+                        return
+                    self.answers.append(t)
+                    self.nonces[nonce] = t
+                    while len(self.nonces) > 4096:
+                        self.nonces.popitem(last=False)
+                port = struct.pack(">H", self.port or 0)
+                us.sendto(b"SLR1" + port + hmac.new(dk, b"answer" + nonce + port, "sha256").digest(), peer)
+                return
+
+
+def _phone_request(line):
+    if len(line) > PHONE_LINE_MAX:
+        return None
+    try:
+        return json.loads(line.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):   # deep nesting too
+        return None
+
+
+def _phone_rid(req):
+    """The request's id, echoed only if it is a short string or a small whole number."""
+    rid = req.get("id") if isinstance(req, dict) else None
+    if isinstance(rid, str) and len(rid) <= 64 or isinstance(rid, int) and not isinstance(rid, bool) and \
+            abs(rid) <= 2 ** 53:
+        return rid
+    return None
+
+
+def _phone_error(rid, code, message):
+    return {"v": PHONE_PROTOCOL, "id": rid, "ok": False, "error": code, "message": message}
+
+
+# -------------------------------------------------- the phone command
+
+def phone_summary():
+    """For the report: on or off and how many phones, never their names, ids or keys."""
+    st = load_phones()
+    return {"on": st["data"]["on"], "phones": len(st["data"]["devices"])}
+
+
+def phone_open_pairing(port=None):
+    """Turn Phone link on and open a 10-minute pairing (the caller has the person's yes). Returns the pairing."""
+    pa = {"id": secrets.token_hex(8), "expires": int(time.time()) + PHONE_PAIR_SECONDS}
+
+    def go(d):
+        pa["turned_on"] = not d["on"]                   # only then does it turn Phone link off again at the end
+        d["on"], d["pairing"] = True, pa
+        if port:
+            d["port"] = port
+        return d["port"]
+    port = change_phones(go)
+    log_event("phone", action="pairing_open", port=port)
+    audit("phone", "Phone link on, a phone may pair for 10 minutes (port %d)" % port, by="the person")
+    return dict(pa, port=port)
+
+
+def phone_close_pairing(pairing_id):
+    """End a pairing (it ran out, Ctrl+C, the dashboard stopped). If that pairing turned Phone link on and no phone is
+    paired, Phone link turns off again."""
+    def go(d):
+        if d.get("pairing") and d["pairing"]["id"] == pairing_id:
+            if d["pairing"].get("turned_on") and not d["devices"]:
+                d["on"] = False
+            d["pairing"] = None
+    if os.path.lexists(person_path("phones.json")):
+        change_phones(go)
+
+
+def phone_forget(device_id, by=None):
+    """Forget one phone: its next handshake fails, and a connection it has now ends within seconds. Returns its
+    entry, or None when no such phone is paired."""
+    def go(d):
+        hit = next((y for y in d["devices"] if y["id"] == device_id), None)
+        d["devices"] = [y for y in d["devices"] if y["id"] != device_id]
+        return hit
+    if not os.path.lexists(person_path("phones.json")):
+        return None
+    hit = change_phones(go)
+    if hit:
+        log_event("phone", action="forgot", device=device_id[:8], by=by)
+        audit("phone", "a phone was forgotten: %s (%s)" % (hit["name"], device_id[:8]), by=by)
+    return hit
+
+
+def phone_paired_line(name, device_id):
+    """What the terminal says when a phone pairs: who, and how to undo it if it wasn't the person's phone."""
+    return ("studio_lock: Paired: %s, just now. Not your phone? Run `studio_lock phone forget %s` (or click \"Not my "
+            "phone? Forget it\" on the dashboard)." % (name, device_id[:8]))
+
+
+def phone_pairing_view(cfg, pa, hosts=None):
+    """The pairing link and its QR code."""
+    ident = machine_identity(cfg)
+    hosts = hosts if hosts else phone_addresses(cfg)
+    uri = phone_pair_uri(ident, hosts, pa["port"], phone_pairing_secret(pa), pa["id"])
+    return {"uri": uri, "qr": qr_matrix(uri.encode("utf-8")), "hosts": hosts, "expires": pa["expires"]}
+
+
+def phone_wait_paired(pa, before, until=None, stop=None):
+    """Wait until the pairing gives a new phone: that phone's {"id", "name"}. None when it expires unused, Phone link
+    is turned off, the code was used but that phone never finished pairing, or `stop` (an Event) is set."""
+    known = {x["id"] for x in before}
+    end, used = min(pa["expires"], until or pa["expires"]), None
+    while time.time() < (used + 35 if used else end) and not (stop and stop.is_set()):
+        st = load_phones()["data"]
+        new = [x for x in st["devices"] if x["id"] not in known]
+        if new:
+            return new[-1]
+        if not st["on"]:
+            return None
+        if used is None and (not st["pairing"] or st["pairing"]["id"] != pa["id"] or st["pairing"]["used"]):
+            used = time.time()                          # burned: its phone has 30 seconds to finish
+        time.sleep(0.25)
+    return None
+
+
+def phone_command(a, cp):
+    act = a.action
+    st = load_phones()
+    d = st["data"]
+    if act == "list":
+        seen = _read_json(person_path("phones_seen.json"), {}) or {}
+        print("Phone link is %s%s." % ("on" if d["on"] else "off", ", port %d" % d["port"] if d["on"] else ""))
+        if st["ignored"]:
+            print("  NOTE: " + st["ignored"])
+        for x in d["devices"]:
+            print("  %-24s %s  paired %s%s" % (x["name"], x["id"][:8], local_text(x["paired"]) if x["paired"] else
+                                             "(unknown)", ", last seen %s" % local_text(seen[x["id"]]) if
+                                             isinstance(seen.get(x["id"]), str) else ""))
+        if not d["devices"]:
+            print("  No phones paired. Pair one with `studio_lock phone pair` in your own terminal.")
+        why = phone_support()
+        if why and d["on"]:
+            print("  NOTE: %s, so this computer doesn't answer phones now." % why)
+        return 0
+    if act == "off":
+        def go(x):
+            x["on"], x["pairing"] = False, None
+        if os.path.lexists(person_path("phones.json")):   # a fresh install: already off, and nothing is written
+            change_phones(go)
+            log_event("phone", action="off")
+            audit("phone", "Phone link off")
+        print("studio_lock: Phone link is off: no port is open and nothing is sent. Paired phones are kept; "
+              "`studio_lock phone on` turns it back on.")
+        return 0
+    if act == "forget":
+        key = (a.target or "").strip()
+        hits = [x for x in d["devices"] if x["id"] == key or (len(key) >= 6 and x["id"].startswith(key))] or \
+            [x for x in d["devices"] if x["name"].lower() == key.lower()]
+        if len(hits) != 1:
+            print("studio_lock: %s. `studio_lock phone list` shows each phone's name and id." % (
+                "no paired phone is called %r" % key if not hits else "several phones are called %r: use the id" %
+                key))
+            return 1
+        gone = hits[0]["id"]
+        phone_forget(gone)
+        print("studio_lock: forgot %s (%s): it can't connect any more, and a connection it has now ends within "
+              "seconds." % (hits[0]["name"], gone[:8]))
+        return 0
+    why = phone_support()
+    if why:
+        print("studio_lock: %s. Everything else in Studio Lock works on this Python." % why)
+        return 1
+    if act == "serve":
+        if not d["on"]:
+            print("studio_lock: %s; nothing to serve. The person turns it on with `studio_lock phone pair` (or `phone "
+                  "on`) in their own terminal." % PHONE_OFF_TEXT)
+            return 1
+        return phone_serve(cp)
+    if act == "on":
+        if not d["devices"]:
+            print("studio_lock: no phone is paired yet: run `studio_lock phone pair` instead.")
+            return 1
+        ok, no = person_confirms("Phone link turns on: this computer listens on your own network for the %d phone%s "
+                                 "you paired" % (len(d["devices"]), "" if len(d["devices"]) == 1 else "s"),
+                                 does="turns on Phone link")
+        if not ok:
+            print("studio_lock: not changed: %s." % no)
+            return 1
+
+        def go(x):
+            x["on"] = True
+        change_phones(go)
+        log_event("phone", action="on")
+        audit("phone", "Phone link on", by="the person")
+        print("studio_lock: Phone link is on. It answers while the dashboard, the service or `studio_lock phone "
+              "serve` runs.")
+        return 0
+    if act == "pair":
+        cfg = load_config(cp)
+        port = a.port or d["port"]
+        if not 1024 <= port <= 65535:
+            print("studio_lock: --port is a number from 1024 to 65535.")
+            return 2
+        hosts = []
+        for h in a.host or []:
+            x = _phone_addr(h)
+            if x is None:
+                print("studio_lock: --host %s is not an IP address." % h)
+                return 2
+            hosts.append(str(x))
+        ok, no = person_confirms("Phone link turns on (this computer listens on your own network, port %d) and a "
+                                 "phone may pair in the next 10 minutes" % port, does="turns on Phone link")
+        if not ok:
+            print("studio_lock: not changed: %s." % no)
+            return 1
+        return phone_pair(cp, cfg, port, hosts)
+    return 2
+
+
+def phone_pair(cp, cfg, port, hosts, serve_after=True, until=None):
+    before = load_phones()["data"]["devices"]
+    pa = phone_open_pairing(port)
+    host = PhoneHost(cp, "phone pair").start()
+    view = phone_pairing_view(cfg, pa, hosts)
+    print(qr_text(view["qr"]))
+    print("Scan this in B7 Launcher (Connect to Studio Lock) or another Phone link app. It works once, until %s." %
+          local_text(iso(datetime.datetime.fromtimestamp(pa["expires"]).astimezone())))
+    print("This computer's addresses in it: %s (port %d). Add one with --host if your phone can't reach these." % (
+        ", ".join(view["hosts"]) or "none found", pa["port"]))
+    sys.stdout.flush()
+    try:
+        new = phone_wait_paired(pa, before, until)
+        if not new:
+            phone_close_pairing(pa["id"])
+            print("studio_lock: the code expired unused. Run `studio_lock phone pair` again for a new one.")
+            return 1
+        print(phone_paired_line(new["name"], new["id"]))
+        print("Phone link stays on; `studio_lock phone list` shows your phones.")
+        if serve_after and host.listening:
+            print("This terminal answers your phone now; Ctrl+C stops answering here (Phone link stays on, and "
+                  "the dashboard or the background service answer when they run).", flush=True)
+            while True:
+                time.sleep(1)
+        return 0
+    except KeyboardInterrupt:
+        phone_close_pairing(pa["id"])
+        return 0
+    finally:
+        host.stop()
+
+
+def phone_serve(cp, seconds=None):
+    host = PhoneHost(cp, "phone serve").start()
+    print("studio_lock: answering paired phones on your own network while this runs (Ctrl+C stops it).", flush=True)
+    end = time.time() + seconds if seconds else float("inf")
+    try:
+        while time.time() < end:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        host.stop()
+    return 0
+
+
+_DASH_PHONE = {}                                        # port: the running dashboard's Phone link
+CONFIRM_LOCK = threading.Lock()                         # the dashboard asks one question at a time at its terminal
+PAIR_TAG_WORDS = (("blue", "green", "orange", "purple", "red", "yellow", "silver", "gold"),
+                  ("fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"))
+
+
+class DashPhone:
+    """The dashboard's Phone link: its listener, and the "Pair a phone" flow (asking, refused, canceled, ready,
+    paired, forgotten, expired). The page that asks gets a two-word tag, and the question at the terminal shows the
+    same tag, so the person can tell which page asked. A second request while one is open cancels both: the person
+    starts again."""
+
+    def __init__(self, cfg_path):
+        self.cfg_path = cfg_path
+        self.host = PhoneHost(cfg_path, "dashboard")
+        self.lock = threading.Lock()
+        self.pairing, self.gen, self.flow_stop = {"state": None}, 0, threading.Event()
+
+    def start(self):
+        self.host.start()
+        return self
+
+    def stop(self):
+        self.close()
+        self.host.stop()
+
+    def close(self):
+        """End a pairing this page opened (the dashboard stops, or restarts on new code)."""
+        with self.lock:
+            pid, st = self.pairing.get("pairing_id"), self.pairing.get("state")
+            if st in ("asking", "ready"):
+                self.gen += 1
+                self.flow_stop.set()
+                self.pairing = {"state": "expired"}
+        if pid and st in ("asking", "ready"):
+            try:
+                phone_close_pairing(pid)
+            except Exception:
+                pass
+
+    def ask(self):
+        """POST /api/phone/pair."""
+        cancel, session, tag = None, None, None
+        with self.lock:
+            if self.pairing.get("state") in ("asking", "ready"):     # two requests at once: neither goes on
+                cancel = self.pairing.get("pairing_id")
+                self.gen += 1
+                self.flow_stop.set()
+                self.pairing = {"state": "canceled", "why": "two requests at once, start again"}
+            else:
+                self.gen += 1
+                self.flow_stop = threading.Event()
+                session = secrets.token_urlsafe(24)    # this page's own key to its QR code (memory only)
+                tag = "%s %s" % (secrets.choice(PAIR_TAG_WORDS[0]), secrets.choice(PAIR_TAG_WORDS[1]))
+                self.pairing = {"state": "asking", "session": session, "tag": tag}
+                threading.Thread(target=self.flow, args=(self.gen, tag, self.flow_stop), daemon=True).start()
+        if cancel:
+            phone_close_pairing(cancel)
+            print("studio_lock: pairing canceled: two requests at once. Start again from the page.", flush=True)
+        return dict(self.view(), session=session, tag=tag, how="Type the word shown in the terminal where you "
+                                                               "started the dashboard.")
+
+    def current(self, gen):
+        return gen == self.gen
+
+    def flow(self, gen, tag, stop):
+        """The page asked to pair a phone: the person says yes at this dashboard's own terminal first. Any trouble
+        ends it with the reason shown on the page; the person can click again."""
+        pa = None
+        try:
+            why = phone_support()
+            if why:
+                ok, no = False, why
+            else:
+                with CONFIRM_LOCK:
+                    if not self.current(gen):
+                        return
+                    ok, no = person_confirms(
+                        "the dashboard page showing \"%s\" asks to pair a phone: Phone link turns on (this computer "
+                        "listens on your own network) and a phone may pair in the next 10 minutes" % tag,
+                        does="turns on Phone link")
+            with self.lock:
+                if not self.current(gen):
+                    return
+                if not ok:
+                    self.pairing.update(state="refused", why=no)
+                    return
+            cfg = load_config(config_path(self.cfg_path))
+            before = load_phones()["data"]["devices"]
+            pa = phone_open_pairing()
+            view = phone_pairing_view(cfg, pa)
+            with self.lock:
+                if not self.current(gen):
+                    phone_close_pairing(pa["id"])
+                    return
+                self.pairing.update(state="ready", pairing_id=pa["id"], hosts=view["hosts"],
+                                    qr=["".join("1" if c else "0" for c in r) for r in view["qr"]],
+                                    expires=iso(datetime.datetime.fromtimestamp(pa["expires"]).astimezone()))
+            print(qr_text(view["qr"]), flush=True)
+            print("Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes.", flush=True)
+            new = phone_wait_paired(pa, before, stop=stop)
+            with self.lock:
+                mine = self.current(gen)
+                if mine:
+                    self.pairing.update(state="paired", name=new["name"], device=new["id"], at=iso(), qr=None) \
+                        if new else self.pairing.update(state="expired", qr=None)
+            if new and mine:
+                print(phone_paired_line(new["name"], new["id"]), flush=True)
+            elif not new:
+                phone_close_pairing(pa["id"])
+        except BaseException as e:                      # SystemExit from a broken config too
+            if pa:
+                try:
+                    phone_close_pairing(pa["id"])
+                except Exception:
+                    pass
+            with self.lock:
+                if self.current(gen):
+                    self.pairing = {"state": "refused", "why": "%s: %s" % (type(e).__name__, e)}
+
+    def view(self, session=None):
+        """Phone link for the page. The QR code goes only to the page that asked for this pairing (its session key,
+        held in that page's memory), and only until the code is used or runs out."""
+        import hmac
+        st = load_phones()
+        pa = st["data"]["pairing"]
+        with self.lock:
+            p = dict(self.pairing)
+        out = {k: v for k, v in p.items() if k in ("state", "why", "expires", "name", "device", "at", "hosts")}
+        live = p.get("state") == "ready" and pa and pa["id"] == p.get("pairing_id") and not pa["used"] and \
+            time.time() < pa["expires"]
+        if live and session and p.get("session") and hmac.compare_digest(
+                str(session).encode("utf-8"), p["session"].encode("utf-8")):
+            out["qr"] = p.get("qr")
+        return {"on": st["data"]["on"], "phones": len(st["data"]["devices"]), "support": phone_support(),
+                "pairing": out}
+
+    def forget(self, device_id):
+        """ "Not my phone? Forget it": asks for less, so the page may."""
+        found = phone_forget(device_id, by="dashboard")
+        with self.lock:
+            if found and self.pairing.get("device") == device_id:
+                self.pairing["state"] = "forgotten"
+        return found
+
+
 AGENT_HELP = """Studio Lock shares this computer between several AI agents and the person using it. Run every heavy
 command (builds, test suites, renders, local AI models, installs to a phone) through it, so jobs take turns and the
 computer stays usable. It never stops a job by itself (only the person can, by breaking the glass). If memory runs
@@ -11715,6 +13309,22 @@ def main(argv=None):
     md.add_argument("mode", choices=["using", "paused", "normal"])
     md.add_argument("--hours", type=float, help="end by itself after this long")
     sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
+    ph = sub.add_parser("phone", help="Phone link: Studio Lock on your phone, on your own network (off until you "
+                        "pair one; pairing is confirmed at your terminal)", formatter_class=raw, description=(
+                            "pair [--port N] [--host IP]  turn Phone link on and show a QR code to scan (once, 10 "
+                            "minutes)\n"
+                            "on                           turn it back on for the phones you paired\n"
+                            "off                          close it: no port, nothing sent (phones are kept)\n"
+                            "list                         the paired phones\n"
+                            "forget NAME|ID               that phone can't connect any more (at once)\n"
+                            "serve                        answer paired phones while this runs (the dashboard and "
+                            "the service do too)\n"
+                            "Off by default. Needs Python 3.13 or newer. The protocol: PHONE-LINK.md."))
+    ph.add_argument("action", choices=["pair", "on", "off", "list", "forget", "serve"])
+    ph.add_argument("target", nargs="?", help="with forget: the phone's name or id")
+    ph.add_argument("--port", type=int, help="with pair: the port to listen on (default %d)" % PHONE_PORT)
+    ph.add_argument("--host", action="append", help="with pair: an address of this computer to put in the code "
+                    "(repeatable), when the ones found don't reach your phone")
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
     hi.add_argument("--days", type=_count(int, "--days", 1), default=14)
     mt = sub.add_parser("metrics", help="fixed numbers from the history: jobs, waits, failures, busy causes, "
@@ -11896,6 +13506,8 @@ def main(argv=None):
         if a.cmd == "report":
             print(json.dumps(snapshot(cfg), indent=1))
             return 0
+        if a.cmd == "phone":
+            return phone_command(a, cp)
         if a.cmd == "compare":
             return compare(cfg, a.history, a.sample, a.json)
         if a.cmd == "history":
@@ -12156,6 +13768,11 @@ legend { font-weight: 750; padding: 0 6px; }
 footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 24px; }
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--paper); padding: 10px 18px; border-radius: 14px; font-size: 14px; opacity: 0; transition: opacity .3s; pointer-events: none; max-width: calc(100vw - 32px); }
 .toast.on { opacity: 1; }
+.phone { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 18px 28px; align-items: center; }
+.phone button { border: 0; background: var(--ink); color: var(--paper); padding: 9px 16px; border-radius: 999px; cursor: pointer; }
+.phone button:disabled { opacity: .5; cursor: default; }
+.phone canvas { background: #fff; border-radius: 8px; image-rendering: pixelated; }
+.phone p { margin: 0; max-width: 46ch; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { *, .pulse i { animation: none !important; transition: none !important; } }
 </style>
@@ -12217,6 +13834,8 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
   </div>
 </section>
 </main>
+
+<section class="card phone" aria-labelledby="h-phone"><div><h2 id="h-phone">Phone link</h2><p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p></div><button type="button" id="pair">Pair a phone</button><canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p id="phone-step" aria-live="polite"></p><button type="button" id="not-mine" hidden>Not my phone? Forget it</button></section>
 
 <footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>Raw data: /api/status (send the x-studio-token header)</span><span>Plug it into any dashboard: see DASHBOARD.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -12636,6 +14255,51 @@ for (const btn of document.querySelectorAll(".modes button")) btn.addEventListen
   } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
   tick();
 });
+function drawQr(rows) {
+  const c = $("qr");
+  if (!rows) { c.hidden = true; return; }
+  const n = rows.length + 8, scale = Math.max(3, Math.floor(240 / n));
+  c.width = c.height = n * scale;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.fillStyle = "#000";
+  rows.forEach((r, y) => { for (let x = 0; x < r.length; x++) if (r[x] === "1") g.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale); });
+  c.hidden = false;
+}
+
+let phoneTimer = null, pairSession = null, pairTag = null, pairedDevice = null;   // kept only in this page
+function showPhone(p) {
+  if (!p) return;
+  $("phone-line").textContent = p.support ? p.support + "." : p.on ? "On: answering " + p.phones + (p.phones === 1 ? " paired phone" : " paired phones") + " on your own network, encrypted." : "Off. Studio Lock opens no port and sends nothing until you pair a phone.";
+  const st = (p.pairing || {}).state;
+  drawQr(st === "ready" ? p.pairing.qr : null);
+  $("pair").disabled = st === "asking" || st === "ready";
+  $("phone-step").textContent = ({
+    asking: "Look at the terminal where you started the dashboard and type the word it shows" + (pairTag ? " (its question names this page: " + pairTag + ")" : "") + ". The code appears here only after that.",
+    canceled: "Canceled: two requests to pair came at once. Click Pair a phone to start again.",
+    ready: p.pairing.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." : "A phone is pairing now.",
+    paired: "Paired: " + (p.pairing.name || "a phone") + ", just now.",
+    forgotten: "Forgotten. That phone can't connect any more.",
+    expired: "The code expired unused. Pair a phone again for a new one.",
+    refused: "Not paired: " + ((p.pairing || {}).why || "the terminal said no") + ".",
+  })[st] || "";
+  pairedDevice = st === "paired" ? p.pairing.device : null;
+  $("not-mine").hidden = !pairedDevice;
+  clearTimeout(phoneTimer);
+  if (st === "asking" || st === "ready") phoneTimer = setTimeout(pollPhone, 1500);
+}
+async function pollPhone() {
+  const h = { "x-studio-token": TOKEN }; if (pairSession) h["x-studio-pairing"] = pairSession;
+  try { const r = await fetch("/api/phone", { cache: "no-store", headers: h }); if (r.ok) showPhone(await r.json()); } catch (e) { /* try again on the next tick */ }
+}
+$("pair").addEventListener("click", async () => {
+  try { const r = await fetch("/api/phone/pair", { method: "POST", headers: { "content-type": "application/json", "x-studio-token": TOKEN }, body: "{}" }); const p = await r.json(); pairSession = p.session || null; pairTag = p.tag || null; showPhone(p); } catch (e) { /* the dashboard is gone */ }
+});
+$("not-mine").addEventListener("click", async () => {
+  if (!pairedDevice) return;
+  try { await fetch("/api/phone/forget", { method: "POST", headers: { "content-type": "application/json", "x-studio-token": TOKEN }, body: JSON.stringify({ device: pairedDevice }) }); } catch (e) { /* the dashboard is gone */ }
+  pollPhone();
+});
+pollPhone();
 
 layout();
 tick();
