@@ -1442,6 +1442,7 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
     if lv.get("commit_free_gb") is not None and lv["commit_free_gb"] - c["mem_gb"] < 1:
         return "the system's memory limit (commit limit) is nearly reached (%.1f GB left)" % lv["commit_free_gb"]
     if lv.get("avail_gb") is not None:
+        lv = dict(lv, avail_gb=lv["avail_gb"] + reclaimable(b))   # what jobs paused for urgent work may give up
         floor = free_after_floor(m, lv, b)
         if lv["avail_gb"] - c["mem_gb"] < floor:
             return ("too little free memory right now: %.1f GB free, this job needs %.1f GB and %.1f GB stays free "
@@ -1589,6 +1590,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         why = held or why
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
+        if v4 and why and why.startswith("not enough room in the shared memory") and make_room(b, entry, c, m, pr):
+            why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])   # paused jobs made room
         # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
         # planner (its weights carry the levels), in My order the person's line.
         if not why and k is not None and pr["data"].get("mode", "auto") == "auto":
@@ -1596,6 +1599,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                                   weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
         elif not why and v4:
             why = rank_refusal(b, entry, m, k, pr, pres, lv, mode, hours)
+        if not why and v4:
+            why = urgent_refusal(b, entry, m, pr)
         if why:
             entry.update(seen=iso(), seen_clock=clock_stamp())
             if q is None:
@@ -4178,6 +4183,8 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
         release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
     except Exception as e:
         log_event("release_skipped", why="%s: %s" % (type(e).__name__, e), owner=a.owner, hold=h["id"])
+    if v4_owner(a.owner):
+        guard_tick(force=True)                          # jobs paused to make room for this one resume now
     try:
         waiting = [c for c in info.get("cleanup") or [] if c[2] == "waiting"]
         kept = [c for c in info.get("cleanup") or [] if c[2] != "waiting"]
@@ -4214,7 +4221,7 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
 # (Low, Normal, High, Urgent) for a job, an owner, a type of job, hours of the day, or jobs close to their ready-by
 # time add to the score. "My order" uses only the person's values and the moves of their nudges (not what nudges taught), then first come. Fair turns still come
 # first (a job that has waited 30 minutes keeps its place, whatever the priorities), overnight jobs come last, and
-# nothing here ever stops or pauses a running job.
+# nothing here ever stops a running job (pausing for urgent work: see "urgent work first").
 #
 # Who may raise a priority. Agents run as the same user as the person, so no file or flag can be truly secret from
 # them. Studio Lock makes raising one something an agent can't do through any normal command or by accident:
@@ -4670,7 +4677,9 @@ def stuck_info(h, cfg, beside=None):
 
 def counted_mem(h, beside=None):
     """The memory a booking counts for: what it booked, or, once it has been stuck past the person's timeout, what
-    it really uses (never more than it booked)."""
+    it really uses (never more than it booked). Nothing while it is paused for the person's urgent work."""
+    if h.get("paused") == "priority":
+        return 0.0
     mem = float(h.get("mem_gb") or 0)
     idle = idle_minutes(h)
     if beside and idle is not None and idle >= float(beside) and h.get("mem_now_gb") is not None:
@@ -5766,6 +5775,96 @@ def _win_task_exists():
                               timeout=20).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+# ================================================================ Studio Lock 4, milestone 4a: urgent work first
+# While a job the person marked High or Urgent waits, new jobs of lower priority (the overnight lane too) that would
+# take the room it needs wait too, so it gets the next room as soon as running jobs finish. If it still can't fit,
+# jobs marked pausable (overnight jobs are, by default) are paused, lowest priority first, just enough to fit it,
+# and resume by themselves when it ends. Paused, never stopped; a job not marked pausable is never paused for this.
+# Pausing frees memory only where the system can page a paused job out (macOS, Windows, Linux with swap), so on Linux
+# without swap only the first step applies.
+
+def person_level(q, pr):
+    lvl, src = level_of(q, pr)
+    return lvl if lvl in ("high", "urgent") and src and "set by you" in src else None
+
+
+def urgent_refusal(b, me, m, pr):
+    mine = LEVELS.index(level_of(me, pr)[0])
+    mem = sum(counted_mem(h, m.get("beside")) for h in b["holds"])
+    gpu = booked(b)[2]
+    for q in b["queue"]:
+        lvl = person_level(q, pr) if active(q) and wait_key(q) != wait_key(me) else None
+        if lvl and LEVELS.index(lvl) > mine and (
+                mem + float(q.get("mem_gb") or 0) + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9
+                or (me["gpu"] and (q.get("gpu") or gpu)) or set(q.get("resources") or []) & set(me["resources"])):
+            return "holding new starts for %s's %r (%s, set by the person), so it gets the next room" % (
+                q.get("owner"), q.get("job"), lvl.capitalize())
+    return None
+
+
+def swap_ok():
+    if IS_WIN or sys.platform == "darwin":
+        return True
+    try:
+        with open("/proc/meminfo") as f:
+            return any(line.startswith("SwapTotal:") and int(line.split()[1]) > 0 for line in f)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def reclaimable(b):
+    return sum(float(h.get("mem_gb") or 0) for h in b["holds"] if h.get("paused") == "priority") if swap_ok() \
+        else 0.0
+
+
+def make_room(b, me, c, m, pr):
+    """Pause just enough pausable, lower-priority jobs for the person's High or Urgent job. True when it now fits.
+    Called with the board locked; marks the paused bookings on it."""
+    lvl = person_level(me, pr)
+    if not lvl or not swap_ok():
+        return False
+    need = sum(counted_mem(h, m.get("beside")) for h in b["holds"]) + c["mem_gb"] - m["budget_memory_gb"]
+    host = socket.gethostname()
+    cands = sorted([h for h in b["holds"] if h.get("pausable") and not h.get("paused") and h.get("job_pid")
+                    and h.get("host") in (None, host) and v4_owner(h.get("owner"))
+                    and LEVELS.index(level_of(h, pr)[0]) < LEVELS.index(lvl)],
+                   key=lambda h: (LEVELS.index(level_of(h, pr)[0]), -float(h.get("mem_gb") or 0)))
+    pick, freed = [], 0.0
+    for h in cands:
+        if freed >= need - 1e-9:
+            break
+        pick.append(h)
+        freed += counted_mem(h, m.get("beside"))
+    if not pick or freed < need - 1e-9:
+        return False
+    why = "the person's %s job %s's %r needed the room" % (lvl.capitalize(), me.get("owner"), me.get("job"))
+    if observing(pr=pr):
+        for h in pick:
+            audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), done=False)
+        return False
+    try:
+        with BoardLock(path("guard.lock"), wait=5):
+            d = _read_json(path("paused.json"), {}) or {}
+            t, done = proc_table(), []
+            for h in pick:
+                x = pause_job(h, t, "priority", why, for_key=wait_key(me), level=level_of(h, pr)[0])
+                if x:
+                    done.append(x)
+                    h.update(paused="priority", paused_why=why)
+                    audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), owner=h.get("owner"),
+                          job=h.get("job"), ticket=h.get("ticket"))
+                    log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why)
+            write_json(path("paused.json"), {"items": (d.get("items") or []) + done})
+    except BoardError:
+        return False
+    for x in done:
+        tk = read_ticket(x["ticket"]) if x.get("ticket") else None
+        if tk and tk.get("state") == "running":
+            tk["paused"] = why
+            save_ticket(tk)
+    return len(done) == len(pick)
 
 
 # ================================================================ Studio Lock 4, milestone 4a: the memory guard

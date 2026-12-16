@@ -77,7 +77,8 @@ COUNTER = ("import os, sys, time\nn = 0\nwhile True:\n    n += 1\n    open(sys.a
            "    os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n    time.sleep(0.1)\n")
 
 
-class Guard(Base):
+class Jobs(Base):
+    """Helpers: running jobs that count, a pretend memory reading, the guard's saved state."""
     def setUp(self):
         super().setUp()
         self.in_home()
@@ -110,6 +111,8 @@ class Guard(Base):
     def seed(self, **st):
         sl.write_json(os.path.join(self.home, "guard.json"), dict({"t": time.time() - 2}, **st))
 
+
+class Guard(Jobs):
     def test_levels(self):
         st = {}
         self.assertEqual(sl.pressure_level({"total_gb": 32, "avail_gb": 20}, st, 0)[0], "normal")
@@ -218,6 +221,46 @@ class Guard(Base):
         t = {100: [1, None, 0.1, "bash"], 101: [100, None, 1.0, "java GradleDaemon"], 102: [101, None, 0.1, "x"],
              103: [100, None, 0.1, "node /usr/lib/@anthropic-ai/claude-code/cli.js"], 104: [100, None, 0.1, "cc"]}
         self.assertEqual(sorted(sl.job_pids({"job_pid": 100}, t)), [100, 104])
+
+
+class Urgent(Jobs):
+    def setUp(self):
+        super().setUp()
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"owners": {"vip": "urgent"}})
+        self.live("cpu=10,avail=40,total=64")
+        self.cfg = sl.load_config(os.path.join(self.home, "config.json"))
+
+    def test_lower_priority_starts_wait_while_urgent_work_waits(self):
+        vip = {"owner": "vip", "job": "release", "type": "build", "resources": [], "cpu": 0, "mem_gb": 20,
+               "gpu": False, "since": ago(1), "seen": sl.iso(), "expected_minutes": 20}
+        self.board(holds=[self.hold(24)], queue=[vip])
+        c = {"cpu": 2, "mem_gb": 6, "gpu": False, "source": "given"}
+        ok, why = sl.try_book(self.cfg, "b", "tests", 5, os.getpid(), "test", [], c, "claim")
+        self.assertFalse(ok)
+        self.assertIn("vip", why)                         # the planner (Auto) or the hold says so
+        me = {"owner": "b", "job": "tests", "mem_gb": 6, "gpu": False, "resources": []}
+        why = sl.urgent_refusal(sl.load_board(), me, sl.machine(self.cfg, v4=True), sl.load_priorities())
+        self.assertIn("holding new starts for vip's 'release' (Urgent, set by the person)", why)
+        ok, why = sl.try_book(self.cfg, "b", "lint", 5, os.getpid(), "test", [], dict(c, mem_gb=2), "claim")
+        self.assertTrue(ok, why)                          # it fits beside the urgent job's room
+
+    def test_pausable_jobs_make_room_and_resume_when_it_ends(self):
+        p, f, h = self.job(pausable=True, mem_gb=30)
+        p2, f2, h2 = self.job(mem_gb=10)                  # not pausable: never paused for this
+        self.board(holds=[h, h2])
+        c = {"cpu": 2, "mem_gb": 30, "gpu": False, "source": "given"}
+        with mock.patch.object(sl, "swap_ok", lambda: True):
+            ok, got = sl.try_book(self.cfg, "vip", "release", 20, os.getpid(), "build", [], c, "claim")
+        self.assertTrue(ok, got)
+        self.assertEqual(sl.paused_item(h["id"])["kind"], "priority")
+        self.assertIsNone(sl.paused_item(h2["id"]))
+        self.assertFalse(self.moving(f))
+        self.assertTrue(self.moving(f2))
+        sl.release("vip", got["id"], quiet=True)
+        sl.guard_tick(force=True)
+        self.assertIsNone(sl.paused_item(h["id"]))
+        self.assertTrue(self.moving(f))
 
 
 if __name__ == "__main__":
