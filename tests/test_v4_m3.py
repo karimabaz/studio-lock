@@ -80,8 +80,9 @@ class Base(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def board(self, holds=(), queue=()):
-        sl.write_json(os.path.join(self.home, "board.json"), {"version": 3, "down": {}, "holds": list(holds),
-                                                              "queue": list(queue)})
+        with sl.BoardLock(os.path.join(self.home, "board.json.lock")):      # never under a runner's save
+            sl.write_json(os.path.join(self.home, "board.json"), {"version": 3, "down": {}, "holds": list(holds),
+                                                                  "queue": list(queue)})
 
     def hold(self, mem, **more):
         return dict({"id": "big", "owner": "other", "job": "export", "type": "build", "resources": [], "cpu": 0,
