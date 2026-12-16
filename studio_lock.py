@@ -37,6 +37,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import struct
@@ -838,6 +839,9 @@ def _win_memstatus():
     return m if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else None
 
 
+_MAC_MEMSIZE = []
+
+
 def _mem():
     """(total GB, available GB) or (None, None)."""
     try:
@@ -847,8 +851,10 @@ def _mem():
         if sys.platform == "darwin":
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"     # full paths: works even with a bare PATH
             vm_stat = shutil.which("vm_stat") or "/usr/bin/vm_stat"
-            total = int(subprocess.run([sysctl, "-n", "hw.memsize"], capture_output=True, text=True,
-                                       timeout=5).stdout.strip()) / 2 ** 30
+            if not _MAC_MEMSIZE:                        # the size never changes while running: asked once
+                _MAC_MEMSIZE.append(int(subprocess.run([sysctl, "-n", "hw.memsize"], capture_output=True, text=True,
+                                                       timeout=5).stdout.strip()) / 2 ** 30)
+            total = _MAC_MEMSIZE[0]
             vm = subprocess.run([vm_stat], capture_output=True, text=True, timeout=5).stdout
             page = int(re.search(r"page size of (\d+)", vm).group(1))
             pages = sum(int(re.search(r"%s:\s+(\d+)" % k, vm).group(1)) for k in
@@ -908,6 +914,27 @@ def _cpu_times():
         return None
 
 
+_CPU_LAST = []                                          # this process's last counters: [time, idle, total]
+
+
+def _cpu_last(keep=None):
+    """The last processor counters any Studio Lock command read (cpu.last in the home), or keep these. A command
+    within ten seconds of another one measures from those instead of waiting a second."""
+    p = path("cpu.last")
+    if keep is not None:
+        _CPU_LAST[:] = keep
+        try:
+            write_json(p, {"at": keep[0], "idle": keep[1], "total": keep[2], "host": socket.gethostname()})
+        except OSError:
+            pass
+        return None
+    d = _read_json(p) or {}
+    got = [d.get("at"), d.get("idle"), d.get("total")] if d.get("host") == socket.gethostname() else []
+    if _CPU_LAST and (not got or not isinstance(got[0], (int, float)) or _CPU_LAST[0] >= got[0]):
+        got = list(_CPU_LAST)
+    return got if len(got) == 3 and all(isinstance(x, (int, float)) for x in got) else None
+
+
 def cpu_percent(sample_seconds=1.0):
     a = _cpu_times()
     if a is None:
@@ -918,11 +945,16 @@ def cpu_percent(sample_seconds=1.0):
             except OSError:
                 return None
         return None
-    time.sleep(sample_seconds)
-    b = _cpu_times()
-    if not b or b[1] <= a[1]:
-        return None
-    return round(100.0 * (1 - (b[0] - a[0]) / (b[1] - a[1])), 1)
+    t, prev = time.time(), _cpu_last()
+    if prev and 0.5 <= t - prev[0] <= 10 and a[1] > prev[2] and a[0] >= prev[1]:
+        b, a = a, (prev[1], prev[2])                    # measured from a reading a moment ago: no waiting
+    else:
+        time.sleep(sample_seconds)
+        b, t = _cpu_times(), time.time()
+        if not b or b[1] <= a[1]:
+            return None
+    _cpu_last([t, b[0], b[1]])
+    return round(max(0.0, min(100.0, 100.0 * (1 - (b[0] - a[0]) / (b[1] - a[1])))), 1)
 
 
 GPU_3D = r"\GPU Engine(*engtype_3D)\Utilization Percentage"
@@ -1316,7 +1348,7 @@ def load_board():
     """A missing board is empty. A board that can't be read is retried briefly, then refused, never wiped."""
     for attempt in range(10):
         try:
-            with open(board_path(), encoding="utf-8") as f:
+            with open_regular(board_path()) as f:
                 b = json.load(f)
         except FileNotFoundError:
             return {"version": 3, "holds": [], "queue": [], "down": {}}
@@ -1467,9 +1499,10 @@ def _owner_file_ok(p):
 def owner_file():
     """The kit's owner file: STUDIO_LOCK_OWNER_FILE, else the one remembered beside the board, else the service's."""
     env = os.environ.get("STUDIO_LOCK_OWNER_FILE")
+    senv = (_read_json(path("service-env.json"), {}) or {}).get("env")
     got = env or (_read_json(person_path("owner-file.json"), {}) or {}).get("path") or (
-        (_read_json(path("service-env.json"), {}) or {}).get("env") or {}).get("STUDIO_LOCK_OWNER_FILE")
-    return got if _owner_file_ok(got) else None
+        senv.get("STUDIO_LOCK_OWNER_FILE") if isinstance(senv, dict) else None)
+    return got if isinstance(got, str) and _owner_file_ok(got) else None
 
 
 def remember_owner_file():
@@ -1568,7 +1601,7 @@ def legacy_sheet(p, mirror_ok=False):
     studio_lock.json), as text, or None. A sheet whose process is gone or that is an hour past its estimate is free,
     as the kit judges it. With mirror_ok, v3's own mirror of its bookings doesn't count (they're on the board)."""
     try:
-        with open(p, encoding="utf-8") as f:
+        with open_regular(p) as f:
             s = json.load(f)
     except FileNotFoundError:
         return None
@@ -4077,9 +4110,9 @@ def week(days=7):
     return out
 
 
-def _week(days):
+def _week(days, rows=None):
     owners, down = {}, 0.0
-    for r in read_history(days=days):
+    for r in (read_history(days=days) if rows is None else rows):
         o = owners.setdefault(str(r.get("owner") or "?")[:60], {"jobs": 0, "hours": 0.0, "waited_minutes": 0.0,
                                                                 "ran_long": 0, "failed": 0, "stuck": 0})
         k = r.get("kind")
@@ -4258,14 +4291,15 @@ def status_text(cfg):
 
 
 def history(days):
-    w = week(days)
+    rows = read_history(days=days)                      # read once: the history file can be large
+    w = _week(days, rows)
     print("Studio Lock history, last %d days (%s)" % (days, history_path()))
     print("  %-24s %5s %7s %8s %6s %6s %6s" % ("owner", "jobs", "hours", "waited", "long", "failed", "stuck"))
     for o, a in sorted(w["owners"].items(), key=lambda kv: -kv[1]["hours"]):
         print("  %-24s %5d %7.1f %7.0fm %6d %6d %6d" % (o[:24], a["jobs"], a["hours"], a["waited_minutes"],
                                                         a["ran_long"], a["failed"], a["stuck"]))
     cats = {}
-    for r in read_history(days=days):
+    for r in rows:
         if r.get("kind") == "released":
             c = cats.setdefault(r.get("type") or "other", [0, 0.0, [], []])
             c[0] += 1
@@ -5032,6 +5066,11 @@ def cmd_fingerprint(cmd):
     try:
         parts = []
         for i, x in enumerate([str(x) for x in cmd[:12]]):
+            if "://" in x:                              # a URL: only its scheme and host (a webhook or signed URL
+                m = re.match(r"^([a-z][a-z0-9+.-]*://)(?:[^/@\s]*@)?([^/\s?#]*)", x, re.I)   # keeps its secret in
+                x = (m.group(1) + m.group(2)) if m else "***"                                  # the path)
+            elif i:
+                x = redact(x, names=True)               # a secret inside one word, before it is cut to its last part
             if i == 0 or "/" in x or "\\" in x:
                 x = os.path.basename(x.rstrip("/\\")) or x
             if i == 0:
@@ -5626,6 +5665,12 @@ def say(text, **data):
 
 SECRET_RES = [re.compile(x, re.I) for x in (                # every repeat is bounded: linear time on any text
     r"(bearer\s+)\S+", r"(://)[^/\s:@]+:[^/\s@]+@",
+    r"((?<![\w-])(?:proxy-)?authorization\s*:\s*(?:basic|token|digest|negotiate|aws4-hmac-sha256)?\s*)[^\s\"']+",
+    r"((?<![\w-])(?:set-)?cookie\s*:\s*)[^\"']+",
+    r"((?<![\w-])(?:--?pass(?:phrase|word)?(?:[=:]\s*|\s+)|(?:[a-z0-9]+_)*pass(?:word|phrase)?=))[^\s&]+",
+    #                                                     -pass, --passphrase X, DB_PASS=X (never python's `pass`)
+    r"((?<![\w-])--?pw(?:[=:]\s*|\s+))[^\s&]+",
+    r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",               # AWS access key ids
     r"((?<![\w-])(?:--?)?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth|credential|"
     r"private[_-]?key)[\w-]{0,40}(?:[=:]\s*|\s+))[^\s&]+",
     r"((?<![\w-])--?[\w-]{0,40}key(?:[=:]\s*|\s+))[^\s&]+",   # --key, --access-key, --sse-c-key
@@ -5635,6 +5680,11 @@ MYSQL_RE = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb\w*)(?![\w-])", re.I)
 MYSQL_PASSWORD_RE = re.compile(r"((?<!\S)-p)(?=[^\s*])\S+")      # mysql -pPASSWORD (the password glued on)
 SSHPASS_RE = re.compile(r"(?<![\w-])sshpass(?![\w-])", re.I)
 SSHPASS_PASSWORD_RE = re.compile(r"((?<!\S)-p\s*)(?=[^\s*])\S+")  # sshpass -p PASSWORD (or -pPASSWORD)
+TOOL_SECRET_FLAGS = [(re.compile(t, re.I), re.compile(f)) for t, f in (   # flags that mean "password" for one tool
+    (r"(?<![\w-])(?:curl|wget|http)(?![\w-])", r"((?<!\S)(?:-u|--user|--password)(?:\s+|=))(?=[^\s*])\S+"),
+    (r"(?<![\w-])(?:docker|podman|helm)(?![\w-])", r"((?<![\w-])login\b[^&|;]*?\s-p\s*)(?=[^\s*])\S+"),
+    (r"(?<![\w-])redis-cli(?![\w-])", r"((?<!\S)-a\s+)(?=[^\s*])\S+"),
+    (r"(?<![\w-])ssh-keygen(?![\w-])", r"((?<!\S)-[NP]\s+)(?=[^\s*])\S+"))]
 REDACT_MAX = 2000
 JOB_MAX = 200
 
@@ -5669,6 +5719,9 @@ def redact(text, names=False):
         text = MYSQL_PASSWORD_RE.sub(r"\1***", text)
     if SSHPASS_RE.search(text):
         text = SSHPASS_PASSWORD_RE.sub(r"\1***", text)
+    for tool, flag in TOOL_SECRET_FLAGS:
+        if tool.search(text):
+            text = flag.sub(r"\1***", text)
     return text
 
 
@@ -7004,7 +7057,9 @@ def parse_ready_by(text):
         return None
     m = re.match(r"^(\d{1,2}):(\d{2})$", text.strip())
     if m:
-        t = now().replace(hour=int(m.group(1)) % 24, minute=int(m.group(2)) % 60, second=0, microsecond=0)
+        if int(m.group(1)) > 23 or int(m.group(2)) > 59:
+            raise ValueError("--ready-by %s is not a time of day; use HH:MM from 00:00 to 23:59" % text.strip())
+        t = now().replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
         return iso(t + datetime.timedelta(days=1) if t < now() - datetime.timedelta(minutes=5) else t)
     t = parse_time(text.strip())
     if t is None:
@@ -7014,6 +7069,10 @@ def parse_ready_by(text):
 
 def ticket_command(a, cfg):
     if a.action == "list":
+        if getattr(a, "json", False):
+            print(json.dumps([{x: t.get(x) for x in ("id", "state", "owner", "job", "created")}
+                              for t in (ticket_check(t) for t in all_tickets()[-30:])], indent=1))
+            return 0
         for t in all_tickets()[-30:]:
             t = ticket_check(t)
             print("%s  %-8s %-20s %-30s %s" % (t["id"], t["state"], str(t.get("owner"))[:20], str(t.get("job"))[:30],
@@ -7204,7 +7263,19 @@ def mcp_call(name, args):
     cfg = load_config(config_path())
     with contextlib.redirect_stdout(buf):
         if name == "start_job":
+            for k in ("owner", "job", "type", "cwd", "ready_by", "priority"):
+                if args.get(k) is not None and not isinstance(args[k], str):
+                    raise ValueError("%s is text" % k)
+            res = args.get("resources") or []
+            if not (isinstance(res, list) and len(res) <= 16 and all(isinstance(x, str) and len(x) <= 64
+                                                                      for x in res)):
+                raise ValueError("resources is a short list of names")
+            if len(args.get("owner") or "") > 100:
+                raise ValueError("owner is at most 100 characters")
             command = args.get("command")
+            if not (isinstance(command, str) and len(command) <= 32768 or isinstance(command, list) and len(
+                    command) <= 4096 and all(isinstance(x, str) for x in command)):
+                raise ValueError("command is text, or a list of words")
             command = shlex.split(command, posix=not IS_WIN) if isinstance(command, str) else list(command or [])
             if not command:
                 raise ValueError("command is empty")
@@ -7219,8 +7290,9 @@ def mcp_call(name, args):
                                              and 0 < mins <= MAX_HOLD_MINUTES):
                     raise ValueError("minutes is a number from 1 to %d" % MAX_HOLD_MINUTES)
                 a = argparse.Namespace(owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
-                                       job=args.get("job"), minutes=mins, task_type=args.get("type"),
-                                       resources=args.get("resources") or [], cpu=None, mem=None, gpu=False,
+                                       job=(args.get("job") or "")[:JOB_MAX] or None, minutes=mins,
+                                       task_type=args.get("type") if args.get("type") in TYPES else None,
+                                       resources=res, cpu=None, mem=None, gpu=False,
                                        priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
                                        ready_by=parse_ready_by(args.get("ready_by")))
                 cmd_key = zero_flags(a, command)
@@ -7238,7 +7310,10 @@ def mcp_call(name, args):
                 raise ValueError("there is no ticket %s" % args.get("ticket"))
             data["exit"] = ticket_exit(data)
         elif name == "release":
-            bad = release(str(args.get("owner")), args.get("booking")) != 0
+            if not (isinstance(args.get("owner"), str) and len(args["owner"]) <= 100) or not (
+                    args.get("booking") is None or isinstance(args["booking"], str) and len(args["booking"]) <= 100):
+                raise ValueError("owner is text, and booking (if given) is text")
+            bad = release(args["owner"], args.get("booking")) != 0
         elif name == "status":
             s = snapshot(cfg)
             data = {k: s[k] for k in ("running", "waiting", "mode", "booked", "machine")}
@@ -7419,9 +7494,26 @@ SERVICE_ENV = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "S
                "STUDIO_LOCK_OWNER_FILE", "STUDIO_LOCK_V4_OWNERS")
 
 
+READ_MAX_BYTES = 64 * 2 ** 20    # no state file of Studio Lock's is near this; a bigger one is not read
+
+
+def open_regular(p, limit=READ_MAX_BYTES):
+    """Open a file for reading only if it is an ordinary file of sane size: a pipe, device or folder planted where a
+    state file belongs would otherwise make every Studio Lock command wait forever."""
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise OSError("not an ordinary file, or too big: %s" % p)
+        return os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _read_json(p, default=None):
     try:
-        with open(p, encoding="utf-8") as f:
+        with open_regular(p) as f:
             d = json.load(f)
         return d if isinstance(d, dict) else default
     except (OSError, ValueError):
@@ -7471,8 +7563,9 @@ SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg)), ("cleanup", lambda 
 def service_run(env_file=None, seconds=None):
     """`service run`: the loop, in the foreground. One per computer and user; a second one exits at once."""
     if env_file:
-        env = (_read_json(env_file, {}) or {}).get("env") or {}
-        os.environ.update({k: str(v) for k, v in env.items() if k in SERVICE_ENV})
+        env = (_read_json(env_file, {}) or {}).get("env")
+        os.environ.update({k: str(v) for k, v in (env if isinstance(env, dict) else {}).items()
+                           if k in SERVICE_ENV and isinstance(v, str)})
     started = iso()
     try:
         with BoardLock(path("service.lock"), wait=10):
@@ -8794,7 +8887,7 @@ def make_room(b, me, c, m, pr, pick):
                     audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), owner=h.get("owner"),
                           job=h.get("job"), ticket=h.get("ticket"))
                     log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why)
-            write_json(person_path("paused.json"), {"items": (d.get("items") or []) + done})
+            write_json(person_path("paused.json"), {"items": paused_items(d) + done})
     except BoardError:
         return False
     for x in done:
@@ -9069,6 +9162,10 @@ def _relief(t, b, st, obs, tnow):
 def guard_tick(force=False, startup=False, cfg=None):
     """One look by the memory guard (at most every 2 seconds, by whichever Studio Lock process gets there first).
     Returns its state, or None when another process is looking right now or something went wrong."""
+    if not force:                                       # looked at a moment ago: no lock, no file written
+        st = _read_json(person_path("guard.json"), {}) or {}
+        if 0 <= time.time() - (_num(st.get("t")) or 0.0) < GUARD_TICK_SECONDS:
+            return st
     try:
         with BoardLock(person_path("guard.lock"), wait=1):
             st, marks = _guard_tick(force, startup, cfg)
@@ -9106,7 +9203,7 @@ def _guard_tick(force, startup, cfg):
     holds = [h for h in b["holds"] if h.get("host") in (None, host) and v4_owner(h.get("owner"))
              and h.get("job_pid") and h.get("via") in ("run", "ticket") and not h.get("stand_in")]
     d = _read_json(person_path("paused.json"), {}) or {}
-    items = [x for x in d.get("items") or [] if isinstance(x, dict) and x.get("procs")]
+    items = [x for x in paused_items(d) if x.get("procs")]
     t = proc_table() if holds or items or level != "normal" else {}
     if not t and (holds or items):                      # the process list couldn't be read: change nothing now
         st.update(t=tnow, time=iso(), level=level, why=why)
@@ -9282,8 +9379,15 @@ def mark_paused(marks):
             save_ticket(t)
 
 
+def paused_items(d=None):
+    """The guard's paused list: only well-formed entries (a broken or forged file never crashes a look)."""
+    d = _read_json(person_path("paused.json"), {}) if d is None else d
+    items = (d or {}).get("items")
+    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+
 def paused_item(hold_id):
-    return next((x for x in (_read_json(person_path("paused.json"), {}) or {}).get("items") or []
+    return next((x for x in paused_items()
                  if x.get("hold") == hold_id), None)
 
 
@@ -9307,7 +9411,7 @@ def guard_status():
     return {"mode": setting("guard"), "level": st.get("level") if fresh else None,
             "why": st.get("why") if fresh else None, "growing": st.get("growing") if fresh else None,
             "paused": [{x: i.get(x) for x in ("hold", "owner", "job", "ticket", "kind", "why", "ask", "time")}
-                       for i in (_read_json(person_path("paused.json"), {}) or {}).get("items") or []]}
+                       for i in paused_items()]}
 
 
 def guard_command(a):
@@ -9333,7 +9437,7 @@ def guard_command(a):
         return 1
     with BoardLock(person_path("guard.lock"), wait=30):
         d = _read_json(person_path("paused.json"), {}) or {}
-        item = next((i for i in d.get("items") or [] if i.get("hold") == x["hold"]), None)
+        item = next((i for i in paused_items(d) if i.get("hold") == x["hold"]), None)
         if item:
             t = proc_table()
             if not t:
@@ -9376,15 +9480,22 @@ def guard_command(a):
 # priorities.json).
 
 def lockdown():
-    d = _read_json(person_path("lockdown.json"))
-    return d if d and d.get("since") else None
+    p = person_path("lockdown.json")
+    if not os.path.lexists(p):
+        return None
+    d = _read_json(p)
+    if isinstance(d, dict) and isinstance(d.get("since"), str) and d["since"]:
+        return d
+    return {"since": "", "unreadable": True}            # a lockdown file that can't be read still counts: only the
+    #                                                     person's `restore` (which removes it) ends a lockdown
 
 
 def glass_busy():
-    """Before any fail-open start (a broken config, a full disk, Studio Lock's own error): while the glass is broken
-    nothing starts, booked or not. True after saying BUSY."""
+    """Before any fail-open start (a broken config, a full disk, Studio Lock's own error): while the glass is broken,
+    or the person paused new jobs, nothing starts, booked or not. True after saying BUSY."""
     try:
-        why = lockdown_refusal()
+        why = lockdown_refusal() or ("the person at this computer paused new jobs" if
+                                     mode_now().get("mode") == "paused" else None)
     except Exception:
         return False
     if why:
@@ -9395,8 +9506,8 @@ def glass_busy():
 
 def lockdown_refusal():
     d = lockdown()
-    return ("the person broke the glass at %s: every job was stopped and nothing new starts until they run "
-            "`studio_lock restore`" % (d["since"][11:16])) if d else None
+    return ("the person broke the glass%s: every job was stopped and nothing new starts until they run "
+            "`studio_lock restore`" % (" at " + d["since"][11:16] if d["since"][11:16] else "")) if d else None
 
 
 def started_tree(h, t):
@@ -9498,7 +9609,7 @@ def break_glass():
     live = [tk for tk in all_tickets(live_only=True) if tk.get("host") in (None, host)]
     tree, whose = _glass_targets(released or mine if t else [], live, t) if t else ({}, {})
     if t:
-        items = (_read_json(person_path("paused.json"), {}) or {}).get("items") or []
+        items = paused_items()
         for x in items:                                 # a paused job is resumed first, so it can end cleanly
             resume_item(x, t)
         try:
@@ -9596,7 +9707,7 @@ def revert_check():
         todo.append("the background service is installed: `studio_lock service uninstall` (left installed, a running "
                     "one stops by itself within seconds of the swap, and at each login it exits at once on Studio "
                     "Lock 3)")
-    for x in (_read_json(person_path("paused.json"), {}) or {}).get("items") or []:
+    for x in paused_items():
         todo.append("%s's %r is paused (%s): `studio_lock guard resume %s` (Studio Lock 3 can't resume it)" % (
             x.get("owner"), x.get("job"), x.get("kind"), x.get("hold")))
     if lockdown():
@@ -9643,6 +9754,34 @@ object per Studio Lock line."""
 
 # ---------------------------------------------------------------- commands
 
+def _count(kind, flag, least):
+    """An argparse type: a number no smaller than least (so --cpu -1 is refused, not booked as nothing)."""
+    def read(text):
+        try:
+            v = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError("%s takes a number, not %r" % (flag, text))
+        if not v >= least or v != v or v in (float("inf"),):
+            raise argparse.ArgumentTypeError("%s must be at least %s" % (flag, least))
+        return v
+    return read
+
+
+def main_quiet_pipe():
+    """main(), where a reader that leaves early (`status --json | head`) is no error and prints no traceback. (Kept
+    out of the file's last lines: a restarting Studio Lock looks for its ending there.)"""
+    try:
+        code = main()
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except OSError:
+            pass
+        return 0
+
+
 def main(argv=None):
     safe_output()
     private_files()
@@ -9678,8 +9817,10 @@ def main(argv=None):
             " (default: learned from past runs, else the type's usual)" if zero else ""))
         p.add_argument("--type", dest="task_type", choices=sorted(TYPES), default=None if zero else "other",
                        help="the kind of job" + (" (default: worked out from the command)" if zero else ""))
-        p.add_argument("--cpu", type=int, help="cores, if the job needs more than its type's default")
-        p.add_argument("--mem", type=float, help="memory in GB, if the job needs more than its type's default")
+        p.add_argument("--cpu", type=_count(int, "--cpu", 1), help="cores, if the job needs more than its type's "
+                       "default")
+        p.add_argument("--mem", type=_count(float, "--mem", 0.0), help="memory in GB, if the job needs more than its "
+                       "type's default")
         p.add_argument("--gpu", action="store_true", help="the job needs the graphics card")
         p.add_argument("--wait", type=float, default=0, help="minutes to wait on purpose if busy (at most 60)")
         p.add_argument("--json", action="store_true", help="one JSON object per Studio Lock line")
@@ -9795,7 +9936,7 @@ def main(argv=None):
     md.add_argument("--hours", type=float, help="end by itself after this long")
     sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
-    hi.add_argument("--days", type=int, default=14)
+    hi.add_argument("--days", type=_count(int, "--days", 1), default=14)
     sub.add_parser("selftest", help="check every piece on this computer")
     sub.add_parser("reset-board", help="set an unreadable board aside (kept) and start fresh")
     dn = sub.add_parser("down", help="mark a device or tool as broken")
@@ -9906,8 +10047,10 @@ def main(argv=None):
             text, s = status_text(cfg)
             print(json.dumps(s, indent=1) if a.json else text)
             m = s["machine"]
-            return 0 if s["booked"]["cores"] + TYPES["other"][0] <= m["budget_cores"] and s["mode"]["mode"] == \
-                "normal" else 1
+            room = (s["booked"]["cores"] + TYPES["other"][0] <= m["budget_cores"]       # v3's rule, plus v4's: the
+                    and s["booked"]["memory_gb"] + TYPES["other"][1] <= m["budget_memory_gb"]   # memory share is hard
+                    and not s["waiting"])                   # and jobs already waiting means there is no room now
+            return 0 if room and s["mode"]["mode"] == "normal" else 1
         if a.cmd == "claim":
             via = "run" if os.environ.pop("STUDIO_LOCK_VIA", "") == "run" else "claim"   # a run from WSL
             extra = dict(job_extra(a), stand_in=True if os.environ.pop("STUDIO_LOCK_FROM_WSL", "") else None)
@@ -10303,7 +10446,8 @@ for (const btn of document.querySelectorAll(".modes button")) btn.addEventListen
   tick();
 });
 tick();
-setInterval(tick, 4000);
+setInterval(() => { if (!document.hidden) tick(); }, 4000);   // a tab in the background asks nothing
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 </script>
 </body>
 </html>
@@ -10312,4 +10456,4 @@ setInterval(tick, 4000);
 if __name__ == "__main__":
     lean_start(sys.argv[1:])
     restartable(sys.argv[1:])
-    sys.exit(main())
+    sys.exit(main_quiet_pipe())

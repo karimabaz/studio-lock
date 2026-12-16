@@ -82,7 +82,14 @@ class StudioLock(unittest.TestCase):
         self.assertEqual(self.claim("b", "screens", "--type", "capture")[0], 0)
         self.cli("mode", "paused")
         self.assertIn("paused", self.claim("c", "screens", "--type", "capture")[1])
-        self.cli("mode", "normal")
+        self.assertEqual(self.cli("mode", "normal", env=dict(self.env, CLAUDECODE="1"))[0], 1)  # only the person
+        old = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            studio_lock.set_mode("normal", by="the person")         # as the person's own terminal would
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
         self.assertEqual(self.claim("a", "build", "--type", "build")[0], 0)
 
     def test_busy_computer_stops_heavy_jobs_only(self):
@@ -178,18 +185,25 @@ class StudioLock(unittest.TestCase):
 
     def test_dashboard_is_local_and_the_switch_needs_its_page(self):
         port = 18765 + os.getpid() % 1000
-        key = "k" * 32                                  # the page's key, as in the printed address
-        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)],
-                             env=dict(self.env, STUDIO_LOCK_DASHBOARD_TOKEN=key),
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out = tempfile.NamedTemporaryFile("w+", suffix=".log", dir=self.home, delete=False)
+        out.close()
+        with open(out.name, "w") as f:
+            p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], env=self.env,
+                                 stdout=f, stderr=subprocess.STDOUT)
         try:
             base = "http://127.0.0.1:%d" % port
-            for _ in range(50):
-                try:
-                    page = urllib.request.urlopen(base + "/?t=" + key, timeout=2).read().decode()
-                    break
-                except OSError:
-                    time.sleep(0.1)
+            key, page = "", ""
+            for _ in range(300):                        # the page's key, from the printed address
+                with open(out.name) as f:
+                    printed = f.read()
+                if "/?t=" in printed:
+                    key = printed.split("/?t=", 1)[1].split()[0]
+                    try:
+                        page = urllib.request.urlopen(base + "/?t=" + key, timeout=2).read().decode()
+                        break
+                    except OSError:
+                        pass
+                time.sleep(0.1)
             self.assertIn("The bench", page)
             for route, headers in (("/", {}), ("/?t=wrong", {}), ("/api/status", {}),
                                    ("/api/status", {"x-studio-token": "wrong"})):

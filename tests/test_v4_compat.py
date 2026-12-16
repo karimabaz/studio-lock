@@ -504,11 +504,14 @@ class OldVersions(WithV3):
         else:
             self.skipTest("the v3.0.0 tests are not in this checkout's git history")
         os.makedirs(os.path.join(self.v3dir, "tests"))
-        with open(os.path.join(self.v3dir, "tests", "test_v300.py"), "wb") as f:   # one deliberate change: v4's
-            f.write(p.stdout.replace(                   # dashboard needs its key on every route (security review 5)
-                b"    def test_dashboard_is_local_and_the_switch_needs_its_page(self):",
-                b"    @unittest.skip('v4: the dashboard needs its key on every route')\n"
-                b"    def test_dashboard_is_local_and_the_switch_needs_its_page(self):"))
+        with open(os.path.join(self.v3dir, "tests", "test_v300.py"), "wb") as f:   # two deliberate changes:
+            f.write(p.stdout.replace(                   # v4's dashboard needs its key on every route (security
+                b"    def test_dashboard_is_local_and_the_switch_needs_its_page(self):",   # review 5), and only the
+                b"    @unittest.skip('v4: the dashboard needs its key on every route')\n"   # person loosens the
+                b"    def test_dashboard_is_local_and_the_switch_needs_its_page(self):").replace(   # mode (pre-
+                b"    def test_mode_comes_first(self):",                                    # launch review)
+                b"    @unittest.skip('v4: only the person loosens the mode')\n"
+                b"    def test_mode_comes_first(self):"))
         shutil.copy(SCRIPT, os.path.join(self.v3dir, "studio_lock.py"))      # the v4 file under the v3 tests
         tmp = os.path.join(self.v3dir, "tmp")                                 # its throwaway folders go with ours
         os.makedirs(tmp)
@@ -1014,10 +1017,15 @@ class Restart(Base):
         port = free_port()
         out = logged(self.home, "dashboard")
         self.addCleanup(out.close)
-        key = "k" * 32
         p = subprocess.Popen([sys.executable, self.script, "dashboard", "--port", str(port)],
-                             env=dict(self.env, STUDIO_LOCK_DASHBOARD_TOKEN=key), stdout=out, stderr=subprocess.STDOUT)
+                             env=self.env, stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(stop, p)
+
+        def printed_key():
+            with open(out.name) as f:
+                got = f.read()
+            return got.split("/?t=", 1)[1].split()[0] if "/?t=" in got else ""
+        key = wait_until(printed_key, what="the dashboard printing its address", log=out.name, seconds=60)
         page = wait_until(lambda: http(port, "/?t=" + key)[1], what="the dashboard starting", log=out.name,
                           seconds=60)
         token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]

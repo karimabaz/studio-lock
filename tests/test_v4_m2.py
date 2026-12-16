@@ -300,7 +300,10 @@ class OwnerSwitch(Base):
         self.assertEqual(code, 75)
         self.assertIn("paused", out)                                    # the stricter of the two counts
         self.assertEqual(self.claim("a", "x", "--mem", "1")[0], 75)      # without the variable: mode.json says using
-        self.assertEqual(self.cli("mode", "normal", env=env)[0], 0)  # an ungated caller: the v3 rules
+        self.assertEqual(self.cli("mode", "normal", env=dict(env, CLAUDECODE="1"))[0], 1)   # only the person loosens
+        with mock.patch.dict(os.environ, {k: v for k, v in self.env.items() if k.startswith("STUDIO_LOCK")}), \
+                mock.patch.dict(os.environ, env):
+            sl.set_mode("normal", by="the person")                     # as the person's own terminal would
         self.assertEqual(self.claim("a", "x", "--mem", "1", env=env)[0], 0)
 
 
