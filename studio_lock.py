@@ -110,16 +110,20 @@ def path(name):
 
 
 def pinned_reading(name):
-    """A test's pinned reading (STUDIO_LOCK_FAKE_*), or None. Honored only with STUDIO_LOCK_TESTING=1 and a throwaway
-    home and board folder, never the person's own ~/.studio-lock: an agent can't fake a reading (critical memory, a
-    full card) that the shared guard, presence or bookings would act on, and a faked reading is never written to the
-    person's own guard or presence files."""
+    """A test's pinned reading (STUDIO_LOCK_FAKE_*), or None. Honored only with STUDIO_LOCK_TESTING=1 when the home
+    and the board's folder both sit inside the system's temporary folder (or /dev/shm), never the person's own
+    ~/.studio-lock or a shared board elsewhere (the kit's): an agent can't fake a reading (critical memory, a full
+    card) that the shared guard, presence or bookings would act on, and a faked reading is never written to a guard,
+    presence or board file outside a throwaway folder."""
     v = os.environ.get(name)
     if v is None or os.environ.get("STUDIO_LOCK_TESTING") != "1":
         return None
+    import tempfile
+    roots = [os.path.normcase(os.path.realpath(r)) for r in (tempfile.gettempdir(), "/dev/shm") if os.path.isdir(r)]
     default = os.path.normcase(os.path.realpath(os.path.expanduser("~/.studio-lock")))
     for d in (home_dir(), os.path.dirname(os.path.abspath(board_path()))):
-        if os.path.normcase(os.path.realpath(d)) == default:
+        d = os.path.normcase(os.path.realpath(d))
+        if d == default or not any(d.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
             return None
     return v
 

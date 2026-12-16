@@ -69,5 +69,18 @@ class Reasons(Base):
         self.assertEqual(sl.read_ticket("t0000abcd")["why"], "the person at this computer paused new jobs")
 
 
+class Fakes(Base):
+    """Review 1: a pinned reading counts only when the home and the board both sit in a throwaway folder."""
+    def test_a_shared_board_elsewhere_ignores_fakes(self):
+        self.in_home()
+        self.assertEqual(sl.pinned_reading("STUDIO_LOCK_FAKE_LIVE"), "cpu=10,avail=40,gpu=0")   # the test's own home
+        shared = os.path.join(os.path.dirname(os.path.abspath(SCRIPT)), "kit", "studio_board.json")   # never made
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_BOARD": shared}):
+            self.assertIsNone(sl.pinned_reading("STUDIO_LOCK_FAKE_LIVE"))
+            self.assertNotEqual(sl.live_v4(with_cpu=False)["avail_gb"], 40.0)     # the real reading
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": os.path.dirname(shared)}):
+            self.assertIsNone(sl.pinned_reading("STUDIO_LOCK_FAKE_LIVE"))
+
+
 if __name__ == "__main__":
     unittest.main()
