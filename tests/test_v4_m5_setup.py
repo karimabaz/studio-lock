@@ -46,7 +46,7 @@ class SetupBase(unittest.TestCase):
         self.addCleanup(patch.stop)
         for k in TOOL_VARS + ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY"]:
             os.environ.pop(k, None)                     # restored when the patch above stops
-        for name, value in (("_which", lambda n: None), ("person_confirms", lambda what, **k: (True, None))):
+        for name, value in (("_which", lambda n: None), ("setup_interactive", lambda: False)):
             p = mock.patch.object(sl, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -148,17 +148,36 @@ class SetupAndUndo(SetupBase):
         self.assertEqual(code, 0, out)
         self.assertEqual(tree(self.root), before)
 
-    def test_writing_needs_the_person(self):
-        with mock.patch.object(sl, "person_confirms", lambda what, **k: (False, "it runs inside an agent")):
-            code, out = self.run_setup(tools=["claude"], yes=True)
-        self.assertEqual(code, 1)
-        self.assertIn("Nothing was written", out)
-        self.assertEqual(tree(self.home), {})
+    def test_an_agent_runs_setup_and_sees_every_change_and_how_to_undo(self):
         env = dict(os.environ, CLAUDECODE="1")                                     # the real command, from an agent
-        p = subprocess.run([sys.executable, SCRIPT, "setup", "--tool", "claude", "--yes"], capture_output=True,
+        p = subprocess.run([sys.executable, SCRIPT, "setup", "--tool", "claude", "--tool", "amp"], capture_output=True,
                            text=True, env=env, stdin=subprocess.DEVNULL, timeout=120)
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertEqual(tree(self.home), {})
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn("+++ ", out)                                                 # the full diff
+        self.assertIn("Done: ", out)
+        self.assertIn("studio_lock setup --undo", out)
+        self.assertIn(self.h(".claude", "settings.json"), out)
+        self.assertTrue(os.path.isfile(self.h(".claude", "settings.json")))
+        self.assertTrue(os.path.isfile(self.h(".config", "amp", "AGENTS.md")))
+        p = subprocess.run([sys.executable, SCRIPT, "setup", "--undo"], capture_output=True, text=True, env=env,
+                           stdin=subprocess.DEVNULL, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Undone: ", p.stdout)
+        self.assertFalse(os.path.exists(self.h(".claude")))
+        self.assertFalse(os.path.exists(self.h(".config")))
+
+    def test_a_person_at_a_terminal_is_asked_file_by_file(self):
+        asked = []
+        with mock.patch.object(sl, "setup_interactive", lambda: True), \
+                mock.patch.object(sl, "_setup_ask_file",
+                                  lambda p: asked.append(p) or os.path.join(".config", "amp") in p):
+            code, out = self.run_setup(tools=["claude", "amp"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(asked), 4)
+        self.assertTrue(os.path.isfile(self.h(".config", "amp", "AGENTS.md")))
+        self.assertFalse(os.path.exists(self.h(".claude", "settings.json")))       # said no
+        self.assertIn("Skipped ", out)
 
     def test_setup_twice_changes_nothing_and_detects_installed_tools(self):
         os.makedirs(self.h(".cursor"))
@@ -242,21 +261,23 @@ class SetupAndUndo(SetupBase):
         self.run_setup(undo=True, yes=True)
         self.assertEqual(self.read(p), "A\nB\n")
 
-    def test_a_file_changed_while_the_person_confirms_is_never_overwritten(self):
+    def test_a_file_changed_between_the_diff_and_the_write_is_never_overwritten(self):
         p = self.h(".config", "amp", "AGENTS.md")
         self.write(p, "mine\n")
 
-        def meanwhile(what, **k):
-            self.write(p, "mine, edited meanwhile\n")
-            return True, None
-        with mock.patch.object(sl, "person_confirms", meanwhile):
+        real_lock = sl.setup_manifest_lock
+
+        def meanwhile():
+            self.write(p, "mine, edited meanwhile\n")                          # after the diff, before the write
+            return real_lock()
+        with mock.patch.object(sl, "setup_manifest_lock", meanwhile):
             code, out = self.run_setup(tools=["amp"], yes=True)
         self.assertIn("changed after the diff was shown", out)
         self.assertEqual(self.read(p), "mine, edited meanwhile\n")
         self.assertNotIn(sl._setup_key(p), sl.setup_manifest()["files"])
         self.write(p, "mine\n")
         self.run_setup(tools=["amp"], yes=True)
-        with mock.patch.object(sl, "person_confirms", meanwhile):
+        with mock.patch.object(sl, "setup_manifest_lock", meanwhile):
             code, out = self.run_setup(undo=True, yes=True)
         self.assertIn("changed after the diff was shown", out)
         self.assertEqual(self.read(p), "mine, edited meanwhile\n")
@@ -277,14 +298,15 @@ class SetupAndUndo(SetupBase):
             self.assertNotIn(secret, out)
         self.assertIn("***", out)
 
-    def test_undo_never_drops_a_record_without_the_person(self):
+    def test_undo_keeps_the_record_of_a_file_it_did_not_put_back(self):
         self.run_setup(tools=["amp"], yes=True)
-        os.remove(self.h(".config", "amp", "AGENTS.md"))                       # every item gone
-        before = sl.setup_manifest()
-        with mock.patch.object(sl, "person_confirms", lambda what, **k: (False, "it runs inside an agent")):
-            code, out = self.run_setup(undo=True, yes=True)
-        self.assertEqual(code, 1)
-        self.assertEqual(sl.setup_manifest(), before)
+        os.remove(self.h(".config", "amp", "AGENTS.md"))
+        code, out = self.run_setup(undo=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("it is gone already", out)
+        self.assertIn(sl._setup_key(self.h(".config", "amp", "AGENTS.md")), sl.setup_manifest()["files"])
+        self.assertNotIn(sl._setup_key(self.h(".agents", "skills", "studio-lock", "SKILL.md")),
+                         sl.setup_manifest()["files"])                          # this one it did remove
 
     def test_a_second_setup_waits_for_the_first(self):
         with sl.setup_manifest_lock():
@@ -325,6 +347,58 @@ class Links(SetupBase):
 
 
 class SetupAndUndoMore(SetupBase):
+    def test_two_entries_for_one_event_both_land_in_a_new_hooks_key(self):
+        two = [("PreToolUse", {"matcher": "Bash", "hooks": [{"type": "command", "command": "a " + sl.SETUP_MARK}]}),
+               ("PreToolUse", {"matcher": "", "hooks": [{"type": "command", "command": "b " + sl.SETUP_MARK}]}),
+               ("SessionEnd", {"hooks": [{"type": "command", "command": "c " + sl.SETUP_MARK}]})]
+        with mock.patch.object(sl, "_hook_entries", lambda fmt: two):
+            text, spans, created = sl.setup_json_add('{"model": "x"}', "claude-hooks")
+        hooks = json.loads(text)["hooks"]
+        self.assertEqual([h["hooks"][0]["command"][0] for h in hooks["PreToolUse"]], ["a", "b"])
+        self.assertEqual(created, ["hooks", "hooks.PreToolUse", "hooks.SessionEnd"])
+        self.assertEqual(sl._unsplice(text, spans), '{"model": "x"}')
+
+    def test_two_setups_then_undo_puts_everything_back(self):
+        settings = '{"model": "x", "hooks": {"Stop": []}}'
+        self.write(self.h(".claude", "settings.json"), settings)
+        before = tree(self.home)
+        real = sl._hook_entries
+        def older(fmt):
+            return real(fmt)[:1]                                                # an older Studio Lock: fewer entries
+        with mock.patch.object(sl, "_hook_entries", older):
+            self.assertEqual(self.run_setup(tools=["claude"], yes=True)[0], 0)
+        self.assertEqual(self.run_setup(tools=["claude", "codex", "cursor"], yes=True)[0], 0)   # adds and makes
+        s = json.loads(self.read(self.h(".claude", "settings.json")))
+        self.assertEqual(sorted(s["hooks"]), ["PreToolUse", "SessionEnd", "Stop", "UserPromptSubmit"])  # + agent state
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(tree(self.home), before)                               # byte for byte, made files gone
+        self.assertEqual(sl.setup_manifest()["files"], {})
+
+    def test_upgrade_path_keeps_the_first_setups_record(self):
+        real = sl._hook_entries
+        with mock.patch.object(sl, "_hook_entries", lambda fmt: real(fmt)[1:]):
+            self.run_setup(tools=["claude", "codex"], yes=True)                 # made both hooks files
+        self.run_setup(tools=["claude", "codex"], yes=True)                     # the newer version adds PreToolUse
+        rec = sl.setup_manifest()["files"][sl._setup_key(self.h(".codex", "hooks.json"))]
+        self.assertEqual(rec["kind"], "created")
+        self.run_setup(undo=True, yes=True)
+        self.assertEqual(tree(self.home), {})
+
+    def test_a_file_changed_between_two_setups_loses_only_our_entries(self):
+        p = self.h(".claude", "settings.json")
+        self.write(p, '{\n  "model": "x"\n}\n')
+        real = sl._hook_entries
+        with mock.patch.object(sl, "_hook_entries", lambda fmt: real(fmt)[:1]):
+            self.run_setup(tools=["claude"], yes=True)
+        s = json.loads(self.read(p))
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "other"}]}]
+        self.write(p, json.dumps(s, indent=2) + "\n")                          # another tool, between the setups
+        self.run_setup(tools=["claude"], yes=True)
+        self.run_setup(undo=True, yes=True)
+        self.assertEqual(json.loads(self.read(p)), {"model": "x", "hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "other"}]}]}})          # no emptied PreToolUse or SessionEnd
+
     def test_an_empty_settings_file_comes_back_empty(self):
         p = self.h(".claude", "settings.json")
         self.write(p, "")
@@ -548,16 +622,6 @@ class Hooks(SetupBase):
             p = subprocess.run(sh + [cmd], input="{}", capture_output=True, text=True, timeout=120)
             self.assertEqual(p.returncode, 0, (sh, p.stderr))
             self.assertEqual(set(json.loads(p.stdout)), {"additional_context"}, sh)   # it found the file
-
-    def test_cursor_with_an_older_studio_lock_still_gets_its_documented_exit(self):
-        p = os.path.join(self.root, "old", "studio_lock.py")
-        self.write(p, "def main():\n    return 2\n")
-        cmd = sl.setup_hook_command("claude-pre-tool-use").replace(sl.SCRIPT_FILE.replace("\\", "/") if os.name ==
-                                                                   "nt" else sl.SCRIPT_FILE, p.replace("\\", "/"))
-        code, out, _ = self.hook("claude-pre-tool-use", "{}", env={"CURSOR_VERSION": "2"}, command=cmd)
-        self.assertEqual((code, out), (1, ""))
-        code, out, _ = self.hook("claude-pre-tool-use", "{}", command=cmd)
-        self.assertEqual((code, out), (0, ""))
 
     def test_cursor_session_start_gives_context_only(self):
         code, out, _ = self.hook("cursor-session-start", {"hook_event_name": "sessionStart"})

@@ -405,10 +405,7 @@ class OptInAndUndo(AgentStateBase):
         self.assertEqual(len(entries(claude, "SessionEnd")), 2)
         self.assertTrue(re.search("agent-state:claude:ended", json.dumps(claude)))
 
-    # B2 of the agent state review: a second setup replaces the first one's record, so undo leaves the first setup's
-    # entries and files. The fix belongs to claude/v4-m5-setup; take this mark off when that lands here.
-    @unittest.expectedFailure
-    def test_undo_after_two_setups_puts_everything_back(self):
+    def test_undo_after_two_setups_puts_everything_back(self):          # B2 of the agent state review
         before = tree(self.home)
         self.install(agent_state=False)
         self.install()

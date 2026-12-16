@@ -6,26 +6,28 @@ tool reads that file.
 
 ## How to use it
 
+The whole install is telling your AI agent "use Studio Lock". The agent runs setup, which prints every change it
+makes and how to undo it:
+
 ```
-python3 studio_lock.py setup --dry-run              # anyone (an agent too): show every change as a diff, write nothing
-python3 studio_lock.py setup                        # the person: the same diff, then the typed word, then file by file
-python3 studio_lock.py setup --yes                  # the person: after the typed word, every shown file at once
+python3 studio_lock.py setup                        # the tools found here; prints each diff, what changed, how to undo
+python3 studio_lock.py setup --dry-run              # show the same diffs, write nothing
 python3 studio_lock.py setup --tool claude --tool codex --project ~/code/my-app
-python3 studio_lock.py setup --undo [--tool NAME]   # take it back (also shown first; --dry-run works here too)
+python3 studio_lock.py setup --undo [--tool NAME]   # take it back (prints what it did; --dry-run works here too)
 ```
 
 Without `--tool`, setup works on the tools it finds: a documented settings folder exists, or the tool's program is
 on PATH. It never opens a sign-in file to find out.
 
-**Who may write.** Setup changes how other programs behave, so writing belongs to the person at the computer, like
-installing the service. A real run (setup or undo, even one that would only update the record) asks for the typed
-word at the computer's own terminal (`person_confirms`, the same check every person-only command uses); inside an
-agent it refuses and says to use `--dry-run`. `--yes` only skips the file-by-file questions after that word. It can't
-replace the word, because an agent can type `--yes` as easily as a person can. Setup shares that check's known limit:
-a program running as the same user that starts its own terminal (a pty) could type the word.
+**Who says yes.** When an agent runs setup, the agent tool's own prompt for running that command is the person's
+yes, so nobody has to type anything else. Setup then applies the changes and prints exactly what changed and how to
+undo it. When a person runs setup by hand at a real terminal, it asks file by file (`--yes` skips those questions).
+Undo may run from an agent too: it only takes out what Studio Lock itself put in, and prints what it did. Some things
+stay the person's alone and still ask for the typed word at the computer's own terminal: loosening the mode, Break the
+glass, Phone link pairing and dashboard integrations.
 
 **What is shown.** Every change is shown as a diff first. Anything that looks like a key is hidden as `***` in what
-is shown (a dry run is open to agents): every string under `env`, `headers` or `apiKeyHelper` in a JSON file, and
+is shown: every string under `env`, `headers` or `apiKeyHelper` in a JSON file, and
 anywhere: named keys and tokens (also `?api_key=` and `&token=` in URLs, `X-Auth:`-style headers, and the value after
 `--token`, `--api-key`, `--secret` or `--password`), `sk-`, `ghp_`, `hf_`, `npm_` and similar prefixes, Google `AIza`
 keys, JWTs, Slack webhooks and passwords in URLs. A file reached through a link is shown as `PATH (link to REAL PATH)`. Before each write,
@@ -45,7 +47,8 @@ result against the hash from before, and so puts the file back exactly as it was
 setup made it). If anything changed it since (the tool itself, or another tool adding its own entries), undo cuts out
 only Studio Lock's own entries, each marked `studio-lock:setup`, as text, and shows the diff. Nobody else's entries
 are removed, moved or reformatted. A skill or rules file that setup made and someone then edited is left in place.
-A record is dropped only after the person's word, even when its file is already gone.
+A record is dropped only together with the file change it records: if undo did not put a file back (it is gone,
+changed in a way Studio Lock won't guess at, or a skill someone edited), its record stays and undo says why.
 
 **Markers.** Hook commands carry `studio-lock:setup` as an argument. Markdown blocks sit between
 `<!-- studio-lock:setup begin ... -->` and `<!-- studio-lock:setup end -->`. Skill files carry
@@ -68,7 +71,7 @@ Every hook is fail-open:
   no double quotes or line breaks of its own. It loads studio_lock.py through Python's import system and calls its
   `hook_main`. If studio_lock.py is missing, older (no `hook_main`; Studio Lock 3 and earlier v4 builds exit 2 on an
   unknown command), half-written or broken, or anything else goes wrong inside Python, the loader exits 0 and prints
-  nothing, with no traceback. The one exception is the Cursor case below, which exits 1. Exit 2, which Claude Code,
+  nothing, with no traceback. The one exception is the Cursor case below, where `hook_main` exits 1. Exit 2, which Claude Code,
   Codex and Cursor read as "block", never comes from Studio Lock. `-I` keeps the project folder the agent works in from
   planting a Python module.
 - If Python itself is gone, the shell answers 127 (sh, bash) or 9009 (cmd), which these tools treat as a failed hook
