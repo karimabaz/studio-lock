@@ -1676,17 +1676,27 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         why = held or why
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
-        if v4 and why and why.startswith("not enough room in the shared memory") and make_room(b, entry, c, m, pr):
-            why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])   # paused jobs made room
-        # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
-        # planner (its weights carry the levels), in My order the person's line.
-        if not why and k is not None and pr["data"].get("mode", "auto") == "auto":
-            why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m,
-                                  weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
-        elif not why and v4:
-            why = rank_refusal(b, entry, m, k, pr, pres, lv, mode, hours)
-        if not why and v4:
-            why = urgent_refusal(b, entry, m, pr)
+        def arbiter(bb):
+            # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
+            # planner (its weights carry the levels), in My order the person's line.
+            if k is not None and pr["data"].get("mode", "auto") == "auto":
+                w = planner_refusal(bb, me, task_type, c, names, minutes, blocked, k, m,
+                                    weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
+            else:
+                w = rank_refusal(bb, entry, m, k, pr, pres, lv, mode, hours) if v4 else None
+            return w or (urgent_refusal(bb, entry, m, pr) if v4 else None)
+        if v4 and why and why.startswith("not enough room in the shared memory") and not held:
+            pick = room_to_make(b, entry, c, m, pr)     # pause only if the job would then really start
+            if pick:
+                ids, b2 = {h["id"] for h in pick}, json.loads(json.dumps(b))
+                for h in b2["holds"]:
+                    if h["id"] in ids:
+                        h["paused"] = "priority"
+                if not (refusal_v4(b2, me, c, names, lv, untracked, mode, m, m["beside"]) or arbiter(b2)) and \
+                        make_room(b, entry, c, m, pr, pick):
+                    why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])   # paused jobs made room
+        if not why and (k is not None or v4):
+            why = arbiter(b)
         if why:
             entry.update(seen=iso(), seen_clock=clock_stamp())
             if q is None:
@@ -6616,12 +6626,11 @@ def reclaimable(b):
         else 0.0
 
 
-def make_room(b, me, c, m, pr):
-    """Pause just enough pausable, lower-priority jobs for the person's High or Urgent job. True when it now fits.
-    Called with the board locked; marks the paused bookings on it."""
+def room_to_make(b, me, c, m, pr):
+    """The pausable, lower-priority jobs whose pausing would just fit the person's High or Urgent job, or None."""
     lvl = person_level(me, pr)
     if not lvl or not swap_ok():
-        return False
+        return None
     need = sum(counted_mem(h, m.get("beside")) for h in b["holds"]) + c["mem_gb"] - m["budget_memory_gb"]
     host = socket.gethostname()
     cands = sorted([h for h in b["holds"] if h.get("pausable") and not h.get("paused") and h.get("job_pid")
@@ -6634,8 +6643,13 @@ def make_room(b, me, c, m, pr):
             break
         pick.append(h)
         freed += counted_mem(h, m.get("beside"))
-    if not pick or freed < need - 1e-9:
-        return False
+    return pick if pick and freed >= need - 1e-9 else None
+
+
+def make_room(b, me, c, m, pr, pick):
+    """Pause the jobs room_to_make picked. True when all were paused. Called with the board locked; marks the
+    paused bookings on it."""
+    lvl = person_level(me, pr)
     why = "the person's %s job %s's %r needed the room" % (lvl.capitalize(), me.get("owner"), me.get("job"))
     if observing(pr=pr):
         for h in pick:

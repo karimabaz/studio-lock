@@ -423,5 +423,26 @@ class KitAndWslInBreakGlass(Base):
         os.remove(sl.person_path("lockdown.json"))
 
 
+class UrgentPausesOnlyWhenItWouldStart(Jobs):
+    """Review of M4a, should-fix 11: nothing is paused for urgent work that still couldn't start."""
+    def setUp(self):
+        super().setUp()
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            sl.save_priorities({"owners": {"vip": "urgent"}})
+        self.cfg = sl.load_config(os.path.join(self.home, "config.json"))
+
+    def test_no_pause_when_something_else_still_holds_it_back(self):
+        p, f, h = self.job(pausable=True, mem_gb=30)
+        self.board(holds=[h])
+        self.live("cpu=97,avail=40,total=64")                         # the processor is busy too
+        c = {"cpu": 4, "mem_gb": 30, "gpu": False, "source": "given"}
+        with mock.patch.object(sl, "swap_ok", lambda: True):
+            ok, got = sl.try_book(self.cfg, "vip", "release", 20, os.getpid(), "build", [], c, "claim")
+        self.assertFalse(ok)
+        self.assertIn("not enough room", got)
+        self.assertIsNone(sl.paused_item(h["id"]))                    # pausing alone wouldn't let it start
+        self.assertTrue(self.moving(f))
+
+
 if __name__ == "__main__":
     unittest.main()
