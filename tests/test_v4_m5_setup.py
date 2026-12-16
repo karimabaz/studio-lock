@@ -56,11 +56,18 @@ class SetupBase(unittest.TestCase):
         for k in TOOL_VARS + ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY"]:
             os.environ.pop(k, None)                     # restored when the patch above stops
         for name, value in (("_which", lambda n: None), ("setup_interactive", lambda: False),
-                            ("setup_path_risk", lambda *a, **k: None)):
+                            ("setup_path_risk", lambda *a, **k: None),
+                            ("service_run_commands", self.no_system_commands),
+                            ("_win_task_exists", lambda: os.path.exists(sl.path("service-task.xml")))):
             p = mock.patch.object(sl, name, value)
             p.start()
             self.addCleanup(p.stop)
         self.assertEqual(os.path.expanduser("~"), self.home)
+
+    def no_system_commands(self, cmds):
+        """Tests never run systemctl, launchctl or schtasks: the commands are only noted."""
+        self.system_commands = getattr(self, "system_commands", []) + [list(c) for c in cmds]
+        return []
 
     def h(self, *parts):
         return os.path.join(self.home, *parts)
@@ -163,8 +170,9 @@ class SetupAndUndo(SetupBase):
         risk = sl._real_risk()
         if risk:
             self.skipTest("this machine's Python or checkout is in a shared place (%s)" % (risk,))
-        p = subprocess.run([sys.executable, SCRIPT, "setup", "--tool", "claude", "--tool", "amp"], capture_output=True,
-                           text=True, env=env, stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
+        p = subprocess.run([sys.executable, SCRIPT, "setup", "--tool", "claude", "--tool", "amp", "--no-service"],
+                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=120,
+                           cwd=os.path.dirname(SCRIPT))
         out = p.stdout + p.stderr                                                # from its own folder, as documented
         self.assertEqual(p.returncode, 0, out)
         self.assertIn("+++ ", out)                                                 # the full diff
@@ -174,8 +182,8 @@ class SetupAndUndo(SetupBase):
         self.assertIn(self.h(".claude", "settings.json"), out)
         self.assertTrue(os.path.isfile(self.h(".claude", "settings.json")))
         self.assertTrue(os.path.isfile(self.h(".config", "amp", "AGENTS.md")))
-        p = subprocess.run([sys.executable, SCRIPT, "setup", "--undo"], capture_output=True, text=True, env=env,
-                           stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
+        p = subprocess.run([sys.executable, SCRIPT, "setup", "--undo", "--no-service"], capture_output=True, text=True,
+                           env=env, stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("Undone: ", p.stdout)
         self.assertFalse(os.path.exists(self.h(".claude")))
@@ -462,6 +470,72 @@ class SetupAndUndo(SetupBase):
         self.assertEqual(code, 1)
         self.assertIn("another setup is running", out)
         self.assertFalse(os.path.exists(self.h(".config", "amp", "AGENTS.md")))
+
+
+class Service(SetupBase):
+    def plan(self):
+        return sl.service_plan(sl.path("service-env.json"))
+
+    def test_setup_installs_the_service_and_undo_removes_it(self):
+        before = tree(self.home)
+        code, out = self.run_setup(tools=["amp"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("Background service: installed, runs %s %s at login" % (sl._real_exe(), sl._real_script()),
+                      out)
+        p = self.plan()
+        self.assertIn(p["install"][-1], self.system_commands)
+        with open(p["file"], encoding=p.get("encoding", "utf-8")) as f:
+            self.assertEqual(f.read(), p["text"])
+        code, out = self.run_setup(tools=["amp"])
+        self.assertIn("Background service: already installed", out)
+        code, out = self.run_setup(undo=True)
+        self.assertIn("Background service: removed", out)
+        self.assertIn(p["uninstall"][-1], self.system_commands)
+        self.assertFalse(os.path.exists(p["file"]))
+        self.assertEqual(tree(self.home), before)
+        if os.name != "nt":
+            self.assertFalse(os.path.exists(os.path.dirname(p["file"])))        # the folders made for it go too
+
+    def test_a_moved_studio_lock_brings_the_service_up_to_date(self):
+        with mock.patch.object(sl, "SCRIPT_FILE", os.path.join(self.root, "a", "studio_lock.py")):
+            self.run_setup(tools=["amp"])
+        code, out = self.run_setup(tools=["amp"])
+        self.assertIn("Background service: installed", out)
+        with open(self.plan()["file"], encoding=self.plan().get("encoding", "utf-8")) as f:
+            self.assertEqual(f.read(), self.plan()["text"])
+
+    def test_someone_elses_service_file_is_left_alone(self):
+        p = self.plan()
+        os.makedirs(os.path.dirname(p["file"]), exist_ok=True)
+        with open(p["file"], "w", encoding=p.get("encoding", "utf-8")) as f:
+            f.write(p["text"].replace("Studio Lock", "My own thing"))
+        code, out = self.run_setup(tools=["amp"])
+        self.assertIn("isn't Studio Lock's, so it was left alone", out)
+        code, out = self.run_setup(undo=True)
+        self.assertTrue(os.path.exists(p["file"]))
+        self.assertNotIn(p["uninstall"][-1], getattr(self, "system_commands", []))
+
+    def test_no_service_skips_it(self):
+        code, out = self.run_setup(tools=["amp"], service=False)
+        self.assertIn("skipped (--no-service)", out)
+        self.assertFalse(os.path.exists(self.plan()["file"]))
+        code, out = self.run_setup(tools=["amp"], dry_run=True)
+        self.assertIn("Background service: would be installed", out)
+
+    def test_an_agent_may_install_the_service_from_a_path_it_cant_have_picked(self):
+        import argparse
+        a = argparse.Namespace(action="install", dry_run=False, env_file=None, seconds=None)
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}), mock.patch("sys.stdout", io.StringIO()) as o:
+            self.assertEqual(sl.service_command(a), 0, o.getvalue())
+        self.assertTrue(os.path.exists(self.plan()["file"]))
+        with mock.patch.object(sl, "setup_path_risk", lambda *x, **k: ("script", "it is in a temporary folder")), \
+                mock.patch("sys.stdout", io.StringIO()) as o:
+            self.assertEqual(sl.service_command(a), 1)
+        self.assertIn("studio_lock service install: it is in a temporary folder", o.getvalue())
+        a.action = "uninstall"
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(sl.service_command(a), 0)
+        self.assertFalse(os.path.exists(self.plan()["file"]))
 
 
 @unittest.skipUnless(hasattr(os, "symlink") and os.name != "nt", "links need no special rights here")

@@ -14,6 +14,7 @@ python3 studio_lock.py setup                        # the tools found here; prin
 python3 studio_lock.py setup --dry-run              # show the same diffs, write nothing
 python3 studio_lock.py setup --tool claude --tool codex --project ~/code/my-app
 python3 studio_lock.py setup --undo [--tool NAME]   # take it back (prints what it did; --dry-run works here too)
+python3 studio_lock.py setup --no-service           # everything but the background service
 ```
 
 Without `--tool`, setup works on the tools it finds: a documented settings folder exists, or the tool's program is
@@ -71,6 +72,15 @@ agent's instructions: the instructions then say `python3 /path/to/studio_lock.py
 **Upgrades.** When a newer Studio Lock, or a studio_lock.py moved elsewhere, finds Studio Lock's own text that differs
 from what it would write now (a hook command, the block, a skill or rules file), it replaces that text where it
 stands and says so in the diff. Text someone edited is left alone, with a note.
+
+**Background service.** Setup also installs Studio Lock's background service for this user (the memory guard, the
+queue runner, integrations), with the same real Python and studio_lock.py paths and the same path checks as the
+hooks: a Scheduled Task at logon on Windows, a LaunchAgent on macOS, a systemd user service on Linux. It says so in
+its summary ("Background service: installed, runs PYTHON SCRIPT at login"), brings an older Studio Lock service
+definition up to date, and leaves a service file that isn't exactly Studio Lock's alone. `setup --undo` (for all tools)
+removes the service only if its definition is exactly Studio Lock's, with the folders setup made for it. `--no-service`
+skips it either way. `studio_lock service install` may also be run by an agent, under the same checks; `service
+uninstall` is open to anyone.
 
 **Markers.** Hook commands carry `studio-lock:setup` as an argument. Markdown blocks sit between
 `<!-- studio-lock:setup begin ... -->` and `<!-- studio-lock:setup end -->`. Skill files carry

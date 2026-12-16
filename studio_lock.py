@@ -9085,8 +9085,9 @@ def setting_command(name, value, until=None):
 
 
 # ================================================================ Studio Lock 4, milestone 4a: the background service
-# `service install` (the person only) sets up a per-user service that starts at login: a Scheduled Task at logon on
-# Windows (no admin), a LaunchAgent on macOS, a systemd user service on Linux. It runs `service run`: one loop that
+# `service install` (setup runs it too; an agent may, under setup's path checks) sets up a per-user service that
+# starts at login: a Scheduled Task at logon on Windows (no admin), a LaunchAgent on macOS, a systemd user service on
+# Linux. It runs `service run`: one loop that
 # decides the turns of waiting tickets (their runners then just wait for its word instead of each asking every few
 # seconds), runs the memory guard and the cleanup of idle leftovers. Everything works without it: tickets' runners
 # go back to asking for themselves, and the guard runs inside every watched job. It keeps running after logout where
@@ -9232,13 +9233,14 @@ SERVICE_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('',
                 % V4_MARK) + SELF_BOOT[SELF_BOOT.index("import os, runpy"):]
 
 
-def service_plan(env_file):
-    """What `service install` writes and runs on this system: {"file", "text", "install", "uninstall", "where"}."""
-    py = sys.executable
+def service_plan(env_file, py=None, script=None):
+    """What `service install` writes and runs on this system: {"file", "text", "install", "uninstall", "where"}. It
+    runs the real paths (links resolved) of this Python and this file, as setup's hooks do."""
+    py = py or _real_exe()
     if IS_WIN:
         w = os.path.join(os.path.dirname(py), "pythonw.exe")    # no console window
         py = w if os.path.exists(w) else py
-    args = [py, "-c", SERVICE_BOOT, SCRIPT_FILE, "service", "run", "--env-file", env_file]
+    args = [py, "-c", SERVICE_BOOT, script or _real_script(), "service", "run", "--env-file", env_file]
     if IS_WIN:
         user = "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", ""))
         text = """<?xml version="1.0" encoding="UTF-16"?>
@@ -9299,7 +9301,7 @@ def service_command(a):
         d = service_alive()
         print("studio_lock: service %s; %s." % (
             "installed as %s" % plan["where"] if os.path.exists(plan["file"]) or IS_WIN and _win_task_exists() else
-            "not installed (the person can run `studio_lock service install`)",
+            "not installed (`studio_lock setup` or `studio_lock service install` installs it)",
             "running as process %s since %s" % (d["pid"], d.get("started")) if d else "not running (everything "
             "still works: tickets' runners ask for themselves)"))
         return 0
@@ -9309,31 +9311,15 @@ def service_command(a):
             "\n".join("  " + subprocess.list2cmdline(c) for c in plan[a.action]),
             plan["text"] if a.action == "install" else ""))
         return 0
-    ok, why = person_confirms("%s the Studio Lock background service (%s)" % (a.action, plan["where"]),
-                              does="installs or removes the service")
-    if not ok:
-        print("studio_lock: not done: %s. Only the person at this computer installs or removes the service: run "
-              "`studio_lock service %s` in your own terminal." % (why, a.action))
-        return 1
-    if a.action == "install":
-        write_json(env_file, {"env": {k: os.environ[k] for k in SERVICE_ENV if os.environ.get(k)}})
-        os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
-        with open(plan["file"], "w", encoding=plan.get("encoding", "utf-8")) as f:
-            f.write(plan["text"])
-    bad = []
-    for c in plan[a.action]:
-        try:
-            p = subprocess.run(c, capture_output=True, text=True, timeout=60)
-            if p.returncode != 0 and c[1:2] not in (["bootout"], ["/End"]):    # not running yet is fine
-                bad.append("%s: %s" % (" ".join(c[:3]), (p.stderr or p.stdout).strip()[:200]))
-        except (OSError, subprocess.TimeoutExpired) as e:
-            bad.append("%s: %s" % (" ".join(c[:3]), e))
-    if a.action == "uninstall":
-        try:
-            os.remove(plan["file"])                     # on Windows the task's XML copy beside Studio Lock's files
-        except OSError:
-            pass
-    audit("service", "%s the background service (%s)" % (a.action, plan["where"]), by="the person",
+    if a.action == "install":                           # an agent may install it, from a path it can't have picked
+        risk = setup_path_risk()
+        if risk:
+            print(setup_risk_advice(*risk, command="service install"))
+            return 1
+        bad = service_install(plan, env_file)
+    else:
+        bad = service_uninstall(plan)                   # anyone may remove it
+    audit("service", "%s the background service (%s)" % (a.action, plan["where"]), by=agent_here() or "a command",
           problems="; ".join(bad) or None)
     if bad:
         print("studio_lock: the service %s hit trouble: %s" % (a.action, "; ".join(bad)))
@@ -9343,6 +9329,38 @@ def service_command(a):
         " To keep it running after you log out: loginctl enable-linger" if a.action == "install" and not IS_WIN
         and sys.platform != "darwin" else ""))
     return 0
+
+
+def service_run_commands(cmds):
+    """Runs the system's own commands for the service; the problems, if any."""
+    bad = []
+    for c in cmds:
+        try:
+            p = subprocess.run(c, capture_output=True, text=True, timeout=60)
+            if p.returncode != 0 and c[1:2] not in (["bootout"], ["/End"]):    # not running yet is fine
+                bad.append("%s: %s" % (" ".join(c[:3]), (p.stderr or p.stdout).strip()[:200]))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            bad.append("%s: %s" % (" ".join(c[:3]), e))
+    return bad
+
+
+def service_install(plan, env_file):
+    """Writes the service's definition and registers it with the system; the problems, if any."""
+    write_json(env_file, {"env": {k: os.environ[k] for k in SERVICE_ENV if os.environ.get(k)}})
+    os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
+    with open(plan["file"], "w", encoding=plan.get("encoding", "utf-8")) as f:
+        f.write(plan["text"])
+    return service_run_commands(plan["install"])
+
+
+def service_uninstall(plan):
+    """Unregisters the service and removes its definition; the problems, if any."""
+    bad = service_run_commands(plan["uninstall"])
+    try:
+        os.remove(plan["file"])                         # on Windows the task's XML copy beside Studio Lock's files
+    except OSError:
+        pass
+    return bad
 
 
 def _win_task_exists():
@@ -11717,21 +11735,22 @@ def setup_path_risk(exe=None, script=None):
     return None
 
 
-def setup_risk_advice(what, why):
-    """What the agent does by itself about a refused path: copy the file, or pick another Python. Never asks the
-    person."""
+def setup_risk_advice(what, why, command="setup"):
+    """What the agent does by itself about a refused path: copy the file, or pick another Python, then run the same
+    command again. Never asks the person."""
     script = _real_script()
+    shown = script if _shell_safe(script) else _dq(script)
     if what == "script":
         if IS_WIN:
-            return ("studio_lock setup: %s. Copy studio_lock.py to a folder of your own and run setup from there: "
-                    "mkdir \"%%USERPROFILE%%\\studio-lock\" & copy \"%s\" \"%%USERPROFILE%%\\studio-lock\\\" & "
-                    "py \"%%USERPROFILE%%\\studio-lock\\studio_lock.py\" setup" % (why, script))
-        return ("studio_lock setup: %s. Copy studio_lock.py to a folder of your own and run setup from there: "
-                "mkdir -p ~/studio-lock && cp %s ~/studio-lock/ && python3 ~/studio-lock/studio_lock.py setup" % (
-                    why, _dq(script) if not _shell_safe(script) else script))
-    return ("studio_lock setup: %s. Run setup with a Python installed for this computer or this user, not one in a "
-            "temporary or shared folder, for example: %s %s setup" % (
-                why, "py" if IS_WIN else "/usr/bin/python3", _dq(script) if not _shell_safe(script) else script))
+            return ("studio_lock %s: %s. Copy studio_lock.py to a folder of your own and run it from there: "
+                    "mkdir \"%%USERPROFILE%%\\studio-lock\" & copy %s \"%%USERPROFILE%%\\studio-lock\" & "
+                    "py \"%%USERPROFILE%%\\studio-lock\\studio_lock.py\" %s" % (command, why, _dq(script), command))
+        return ("studio_lock %s: %s. Copy studio_lock.py to a folder of your own and run it from there: "
+                "mkdir -p ~/studio-lock && cp %s ~/studio-lock/ && python3 ~/studio-lock/studio_lock.py %s" % (
+                    command, why, shown, command))
+    return ("studio_lock %s: %s. Run it with a Python installed for this computer or this user, not one in a "
+            "temporary or shared folder, for example: %s %s %s" % (
+                command, why, "py" if IS_WIN else "/usr/bin/python3", shown, command))
 
 
 def setup_guide(how=None):
@@ -12531,7 +12550,10 @@ def setup_manifest():
 
 
 def setup_save_manifest(m):
-    write_json(os.path.join(setup_dir(), "manifest.json"), {"version": 3, "files": m["files"]}, readable=True)
+    out = {"version": 3, "files": m["files"]}
+    if m.get("service"):
+        out["service"] = m["service"]
+    write_json(os.path.join(setup_dir(), "manifest.json"), out, readable=True)
 
 
 def setup_manifest_lock():
@@ -12584,7 +12606,7 @@ def _made_dirs(p):
     return made
 
 
-def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None):
+def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None, service=True):
     out = out or sys.stdout
     try:
         chosen = setup_tools_from(tools)
@@ -12592,7 +12614,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         print("studio_lock setup: %s" % e, file=out)
         return 2
     if undo:
-        return setup_undo(chosen, dry_run, yes, out, project=project)
+        return setup_undo(chosen, dry_run, yes, out, project=project, service=service)
     risk = setup_path_risk()
     if risk:                                            # a dry run shows the same refusal
         print(setup_risk_advice(*risk), file=out)
@@ -12638,6 +12660,8 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     for n in notes:
         print("Note: %s." % n, file=out)
     if dry_run:
+        if service:
+            print(setup_service(dry_run=True)[1], file=out)
         if changes:
             print("\nDry run: nothing was written. To make these changes, run the same command without --dry-run: "
                   "studio_lock setup%s%s" % ("".join(" --tool " + t for t in (tools and chosen) or []),
@@ -12685,14 +12709,17 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         setup_compile()
     audit("setup", "set up Studio Lock for %s: %d file%s changed" % (", ".join(chosen), len(done),
                                                                       "" if len(done) == 1 else "s"), files=done)
+    svc = setup_service()[1] if service else "Background service: skipped (--no-service)."
     if not changes:
         print("Nothing to change: Studio Lock is already set up for %s." % ", ".join(chosen), file=out)
+        print(svc, file=out)
         return 0
     print("\nDone: %d file%s changed%s" % (len(done), "" if len(done) == 1 else "s", ":" if done else "."), file=out)
     for p in done:
         print("  %s" % _shown(p), file=out)
     if done:
         print("Every new agent session will run: %s %s" % (_real_exe(), _real_script()), file=out)
+    print(svc, file=out)
     print("To take it back: studio_lock setup --undo%s (it removes only Studio Lock's own text from these files)." % (
         (" --project %s" % project) if project else ""), file=out)
     if any(p == os.path.join(_codex_home(), "hooks.json") for p in done):
@@ -12701,6 +12728,91 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
           "stdio server named studio-lock in its own MCP settings: command %s, arguments %s mcp." % (
               _real_exe(), _real_script()), file=out)
     return 0
+
+
+_SVC_SLOT = ("SVCPYSLOT7Q", "SVCSCRIPTSLOT7Q", "SVCENVSLOT7Q")
+
+
+def setup_service_is_ours(plan, text):
+    """True if text is exactly a Studio Lock service definition for this system (any Python, file or home path)."""
+    t = service_plan(*_SVC_SLOT[2:], py=_SVC_SLOT[0], script=_SVC_SLOT[1])["text"]
+    rx = re.escape(t)
+    for slot in _SVC_SLOT:
+        rx = rx.replace(re.escape(slot), "[^\n<>]*?")
+    if IS_WIN:
+        user = _xml("%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", "")))
+        rx = rx.replace(re.escape(user), "[^\n<>]*")
+    return re.match("^" + rx + "$", (text or "").replace("\r\n", "\n")) is not None
+
+
+def setup_service_state(plan):
+    """installed (exactly this definition), stale (Studio Lock's, other paths), other (someone else's file there),
+    or missing."""
+    try:
+        with open(plan["file"], encoding=plan.get("encoding", "utf-8")) as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return "missing"
+    if text == plan["text"] and (not IS_WIN or _win_task_exists()):
+        return "installed"
+    return "stale" if setup_service_is_ours(plan, text) else "other"
+
+
+def setup_service(dry_run=False):
+    """Installs (or brings up to date) the background service as part of setup: (state, message)."""
+    plan = service_plan(path("service-env.json"))
+    state = setup_service_state(plan)
+    if state == "installed":
+        return state, "Background service: already installed, runs %s %s at login." % (_real_exe(), _real_script())
+    if state == "other":
+        return state, ("Background service: %s isn't Studio Lock's, so it was left alone and no service was "
+                       "installed." % plan["file"])
+    if dry_run:
+        return state, "Background service: would be %s (%s), running %s %s at login." % (
+            "installed" if state == "missing" else "brought up to date", plan["where"], _real_exe(), _real_script())
+    made = _made_dirs(plan["file"])
+    bad = service_install(plan, path("service-env.json"))
+    try:
+        with setup_manifest_lock():
+            m = setup_manifest()
+            m["service"] = {"made_dirs": sorted(set(made) | set((m.get("service") or {}).get("made_dirs") or []),
+                                                key=len, reverse=True)}
+            setup_save_manifest(m)
+    except (BoardError, OSError):
+        pass
+    audit("service", "install the background service (%s) during setup" % plan["where"],
+          by=agent_here() or "a command", problems="; ".join(bad) or None)
+    if bad:
+        return "failed", "Background service: not installed (%s); everything else still works." % "; ".join(bad)
+    return "done", "Background service: installed, runs %s %s at login%s." % (
+        _real_exe(), _real_script(), " (to keep it running after you log out: loginctl enable-linger)" if not IS_WIN
+        and sys.platform != "darwin" else "")
+
+
+def setup_service_undo(dry_run=False):
+    """Removes the background service if its definition is exactly Studio Lock's: a message, or None."""
+    plan = service_plan(path("service-env.json"))
+    try:
+        with open(plan["file"], encoding=plan.get("encoding", "utf-8")) as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not setup_service_is_ours(plan, text):
+        return "Background service: %s isn't exactly Studio Lock's, so it was left alone." % plan["file"]
+    if dry_run:
+        return "Background service: would be removed (%s)." % plan["where"]
+    bad = service_uninstall(plan)
+    made = (setup_manifest().get("service") or {}).get("made_dirs") or []
+    for d in sorted((x for x in made if isinstance(x, str)), key=len, reverse=True):
+        if _inside(os.path.dirname(plan["file"]), d) and _inside(d, os.path.expanduser("~")) and \
+                os.path.normcase(os.path.abspath(d)) != os.path.normcase(os.path.expanduser("~")):
+            try:
+                os.rmdir(d)                             # only folders setup made for it, above its file, if empty
+            except OSError:
+                break
+    audit("service", "remove the background service (%s) during setup --undo" % plan["where"],
+          by=agent_here() or "a command", problems="; ".join(bad) or None)
+    return "Background service: removed%s." % ((" (with trouble: %s)" % "; ".join(bad)) if bad else "")
 
 
 def setup_strip(fmt, text, before=None, made=False):
@@ -12860,7 +12972,7 @@ def setup_forget(m, forget, kept, tools):
             m["files"][k]["tools"] = [t for t in m["files"][k].get("tools") or [] if t not in tools]
 
 
-def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None):
+def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service=True):
     """Takes setup back from what the files hold: for every file setup could have touched for these tools (and the
     project's, with project), only Studio Lock's own text comes out. The hints say nothing undo acts on beyond
     whether an emptied file was made by setup and whether the result is exactly what was there before."""
@@ -12898,6 +13010,9 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None):
         print("\n%s: %s\n%s" % (_shown(p), labels[what], _diff(
             p, cur_b.decode("utf-8", "replace"), None if new_b is None else new_b.decode("utf-8"))), end="", file=out)
     work = [x for x in plan if x[4] in labels]
+    svc = setup_service_undo(dry_run) if service and not chosen else None   # the service is no single tool's
+    if svc:
+        print(svc, file=out)
     if not work:
         print("Nothing to undo: no file holds Studio Lock's setup%s." % (
             " for " + ", ".join(chosen) if chosen else ""), file=out)
@@ -13184,6 +13299,8 @@ def main(argv=None):
     su.add_argument("--dry-run", action="store_true", help="show the changes and write nothing")
     su.add_argument("--yes", action="store_true", help="at a terminal, change every shown file without asking file by "
                                                        "file (an agent's run never asks)")
+    su.add_argument("--no-service", action="store_true", help="don't install (or, with --undo, remove) the background "
+                                                              "service")
     su.add_argument("--undo", action="store_true", help="take setup back: a file unchanged since is put back byte "
                                                         "for byte; otherwise only Studio Lock's own entries come out")
     sub.add_parser("mcp", help="a tiny MCP server on standard input and output (tools: start_job, job_status, "
@@ -13217,9 +13334,9 @@ def main(argv=None):
     dk.add_argument("--json", action="store_true")
     dk.add_argument("--unused-days", type=int, default=30, help="a model not used this long is listed (default 30)")
     sub.add_parser("revert-check", help="what to do before swapping back to Studio Lock 3 (exit 0: nothing)")
-    sv = sub.add_parser("service", help="the background service (install and uninstall are the person's)",
+    sv = sub.add_parser("service", help="the background service (setup installs it)",
                         description="install: start it at each login (Windows Scheduled Task, macOS LaunchAgent, Linux "
-                        "systemd user service; confirmed at your own terminal). uninstall: remove it. status: is it "
+                        "systemd user service; setup does this too). uninstall: remove it. status: is it "
                         "there and running. run: the service loop in this terminal. Everything works without it.")
     sv.add_argument("action", choices=["install", "uninstall", "status", "run"])
     sv.add_argument("--dry-run", action="store_true", help="show what install or uninstall would write and run")
@@ -13306,7 +13423,7 @@ def main(argv=None):
     if a.cmd == "mcp":
         return mcp_main()
     if a.cmd == "setup":
-        return setup_command(a.tool, a.project, a.dry_run, a.yes, a.undo)
+        return setup_command(a.tool, a.project, a.dry_run, a.yes, a.undo, service=not a.no_service)
     if a.cmd == "service":
         return service_command(a)
     if a.cmd == "break-glass":
