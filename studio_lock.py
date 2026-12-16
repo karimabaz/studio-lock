@@ -688,6 +688,27 @@ def parse_adb(out):
     return found
 
 
+def parse_simctl(out):
+    """[(udid, name)] of the booted iOS Simulators, from `xcrun simctl list devices booted -j`."""
+    try:
+        data = json.loads(out or "{}").get("devices") or {}
+    except (ValueError, AttributeError):
+        return []
+    return [(d["udid"], d.get("name") or "") for runtime in data.values() if isinstance(runtime, list)
+            for d in runtime if isinstance(d, dict) and d.get("state") == "Booted" and d.get("udid")]
+
+
+def simulators():
+    if sys.platform != "darwin" or not shutil.which("xcrun"):
+        return []
+    try:
+        out = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True,
+                             timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return parse_simctl(out)
+
+
 def ios_devices():
     if not shutil.which("idevice_id"):
         return []
@@ -714,8 +735,15 @@ def detect():
             if t.get("gpu"):
                 found[t["name"]]["gpu"] = True
     for serial, model in adb_devices():
+        if serial.startswith("emulator-"):              # a running Android emulator: one job at a time, like a phone
+            found["emulator-" + slug(model or serial)] = {"note": "Android emulator (%s, %s)." % (
+                model or "emulator", serial), "adb_serial": serial, "auto": True}
+            continue
         found["phone-" + slug(model or serial)] = {"note": "Android device over adb (%s)." % (model or serial),
                                                    "adb_serial": serial, "auto": True}
+    for udid, name in simulators():
+        found["simulator-" + slug(name or udid[-8:])] = {"note": "iOS Simulator (%s)." % (name or udid),
+                                                         "sim_udid": udid, "auto": True}
     for udid in ios_devices():
         found["ios-" + slug(udid[-8:])] = {"note": "iPhone or iPad (%s)." % udid, "ios_udid": udid, "auto": True}
     return found
@@ -773,6 +801,9 @@ def device_connected(entry):
         return None if not shutil.which("adb") else any(s == entry["adb_serial"] for s, _ in adb_devices())
     if entry.get("ios_udid"):
         return None if not shutil.which("idevice_id") else entry["ios_udid"] in ios_devices()
+    if entry.get("sim_udid"):
+        return None if sys.platform != "darwin" or not shutil.which("xcrun") else \
+            entry["sim_udid"] in {u for u, _ in simulators()}
     return None
 
 
@@ -2862,12 +2893,18 @@ DAEMONS = (("gradle", r"gradledaemon"), ("kotlin", r"kotlincompiledaemon"),
            ("ollama", r"(^|[\\/\s])ollama([\s._]|$)"),
            ("docker", r"(^|[\\/\s])(dockerd|com\.docker\.backend|vmmem|vmmemwsl)(\.exe)?(\s|$)|virtualization\.virtualmachine"),
            ("emulator", r"qemu-system|(^|[\\/\s])emulator(64)?(\.exe)?(\s|$)"),
+           ("simulator", r"coresimulator|simulator\.app/"),   # every process of a booted iOS Simulator (macOS)
            ("dotnet", r"vbcscompiler|/nodemode:|(^|[\\/\s])msbuild(\.exe|\.dll)? .*nodereuse:true"),
            ("sccache", r"(^|[\\/\s])sccache(\.exe)?(\s|$)"))
 DAEMON_RE = [(n, re.compile(rx)) for n, rx in DAEMONS]
-DAEMON_OF = {"gradle": "gradle", "gradlew": "gradle", "kotlinc": "kotlin", "adb": "adb", "ollama": "ollama",
-             "docker": "docker", "docker-compose": "docker", "podman": "docker", "emulator": "emulator",
-             "dotnet": "dotnet", "msbuild": "dotnet", "sccache": "sccache"}
+DAEMON_OF = {"gradle": "gradle", "gradlew": "gradle", "kotlinc": "kotlin", "adb": ("adb", "emulator"),
+             "ollama": "ollama", "docker": "docker", "docker-compose": "docker", "podman": "docker",
+             "emulator": "emulator", "dotnet": "dotnet", "msbuild": "dotnet", "sccache": "sccache",
+             "simctl": "simulator", "xcodebuild": "simulator",
+             # tools that boot or drive a phone emulator or the iOS Simulator for a test run or an install
+             **{w: ("emulator", "simulator") for w in ("flutter", "expo", "react-native", "cap", "detox", "maestro",
+                                                       "appium", "fastlane")}}
+EMULATOR_DAEMONS = ("emulator", "simulator")    # phone emulators: heavy, shared, never paused or stopped
 WIN_FULL_TEXT = ("java.exe", "javaw.exe", "node.exe", "bun.exe", "dotnet.exe", "msbuild.exe")   # programs whose command line says what they are
 
 
@@ -2951,7 +2988,10 @@ class Sampler:
 
     def __init__(self, cmd=None):
         self.base, self.peak, self.names, self.tree_peak, self.low, self.emergency = {}, {}, {}, 0.0, 0, False
-        self.uses = {DAEMON_OF[w] for w in words(cmd or []) if w in DAEMON_OF}
+        self.uses = set()
+        for w in words(cmd or []):
+            got = DAEMON_OF.get(w)
+            self.uses |= set(got) if isinstance(got, tuple) else {got} if got else set()
         self.uses |= {"kotlin"} if "gradle" in self.uses else set()
         self.seen, self.before = {}, set()
         self.hold, self.disk_shared, ds = None, False, disk_state()
@@ -5358,7 +5398,8 @@ DEV_SERVERS = {"node", "bun", "deno", "python", "python3", "ruby", "php", "java"
 def leaks(t=None):
     """Known leftover kinds Studio Lock can see, with their memory, for the person to pick from (nothing here is ever
     stopped): dev servers listening that an agent started (or whose parent is gone), idle local model servers,
-    browser trees started by an agent or running headless, and agent sessions that outlived their terminal."""
+    browser trees started by an agent or running headless, booted phone emulators and iOS Simulators, and agent
+    sessions that outlived their terminal."""
     t = t or proc_table()
     if not t:
         return []
@@ -5415,6 +5456,27 @@ def leaks(t=None):
                         ", headless" if "--headless" in text else ""), "memory_gb": mem(p),
                         "note": "started by an agent" if p in under else "an automated browser; close it if no agent "
                         "uses it"})
+    for p, r in sorted(t.items()):                      # booted phone emulators and iOS Simulators: heavy while up
+        kind = daemon_name(r[3])
+        if p in seen or kind not in EMULATOR_DAEMONS or daemon_name((t.get(r[0]) or [0, 0, 0, ""])[3]) == kind:
+            continue                                    # only the root of each one
+        low = r[3].lower()
+        if kind == "simulator" and "launchd_sim" not in low:
+            continue                                    # a Simulator's root is its launchd_sim
+        tree = subtree(t, p)
+        seen |= tree
+        if kind == "emulator":
+            avd = re.search(r"-avd\s+(\S+)", r[3])
+            what, note = "Android emulator%s" % (" " + avd.group(1) if avd else ""), (
+                "uses this memory while it runs; if no agent is testing on it, close its window or run "
+                "`adb -s SERIAL emu kill` (the serial is in `adb devices`)")
+        else:
+            udid = re.search(r"devices/([0-9a-f-]{36})", low)
+            what, note = "iOS Simulator%s" % (" " + udid.group(1).upper() if udid else ""), (
+                "uses this memory while it runs; if no agent is testing on it, run `xcrun simctl shutdown %s`" % (
+                    udid.group(1).upper() if udid else "DEVICE"))
+        out.append({"class": "emulator", "pid": p, "what": "%s (%d processes)" % (what, len(tree)),
+                    "memory_gb": mem(p), "note": note})
     for p in sorted(agents):                            # best effort: desktop apps (no terminal) are left out
         if gone_parent(p) and p not in seen and not re.search(r"\.app/|anthropicclaude|windowsapps|program files",
                                                               t[p][3].lower()):
