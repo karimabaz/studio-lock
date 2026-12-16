@@ -21,6 +21,7 @@ import studio_lock  # noqa: E402
 class StudioLock(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-test-")
+        self.addCleanup(__import__("shutil").rmtree, self.home, True)
         self.env = dict(os.environ, STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_CORES="16", STUDIO_LOCK_MEMORY_GB="64",
                         STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", PATH="")  # no adb, no detection noise
         self.env.pop("STUDIO_LOCK_CONFIG", None)
