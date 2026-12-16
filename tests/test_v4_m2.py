@@ -147,6 +147,19 @@ class ZeroFlags(Base):
         code, out = self.cli("run", "--", sys.executable, "-c", "print(1)", env={"STUDIO_LOCK_OWNER": "lumin"})
         self.assertEqual(self.rows("claimed")[-1]["owner"], "lumin")
 
+    def test_secrets_never_reach_the_job_name(self):
+        for text, gone in (("a: curl -H Authorization: Bearer abc.def https://x", "abc.def"),
+                           ("a: git clone https://karim:hunter2@github.com/x", "hunter2"),
+                           ("a: deploy --token s3cr3t --api-key=zzz", "s3cr3t"), ("a: x API_KEY=zzz9", "zzz9"),
+                           ("a: x GITHUB_TOKEN=ghp_abcdefghijk#", "ghp_"), ("a: run " + "f" * 40, "f" * 40)):
+            self.assertNotIn(gone, sl.redact(text))
+        for keep in ("a: npm run test:e#e", "a: gradlew assembleDebug --max-workers=#", "a: pytest -k auth_test"):
+            self.assertEqual(sl.redact(keep), keep)
+        code, out = self.cli("run", "--json", "--", sys.executable, "-c", "pass", "--password", "hunter2",
+                             env=self.v4())
+        self.assertNotIn("hunter2", out + json.dumps(self.rows()))
+        self.assertIn("hunter#", json.dumps(self.rows("claimed")[0]["cmd_key"]))   # the fingerprint stays exact
+
     def test_named_jobs_outside_the_gate_keep_the_v3_type(self):
         code, out = self.cli("run", "--owner", "kit", "--job", "nightly gates", "--minutes", "5", "--json", "--",
                              sys.executable, "-c", "pass", "gradlew")

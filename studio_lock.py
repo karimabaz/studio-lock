@@ -3816,14 +3816,31 @@ def say(text, **data):
     sys.stdout.flush()
 
 
+SECRET_RES = [re.compile(x, re.I) for x in (
+    r"(bearer\s+)\S+", r"(://)[^/\s:@]+:[^/\s@]+@",
+    r"((?:--?|\b)(?:[\w-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth|credential|private[_-]?key)"
+    r"[\w-]*)(?:[=:]\s*|\s+))[^\s&]+",
+    r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|AKIA|ASIA)[-_][\w#-]{8,}",
+    r"()[\w+/=#.-]{32,}")]
+
+
+def redact(text):
+    """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
+    URL, the value after a token, key or password flag, well-known key prefixes, and any long unbroken string."""
+    text = str(text or "")
+    for rx in SECRET_RES:
+        text = rx.sub(lambda m: (m.group(1) or "") + "***" + ("@" if m.group(0).endswith("@") else ""), text)
+    return text
+
+
 def zero_flags(a, command):
     """Fill in what `run` wasn't told: owner, type, job name, minutes. Returns the command's fingerprint."""
     cmd_key = cmd_fingerprint(command)
     a.owner = a.owner or infer_owner()
     if not a.task_type:                                 # v3 callers who name the job keep v3's default type
         a.task_type = infer_type(command) if v4_owner(a.owner) or not (a.job or a.minutes) else "other"
-    if not a.job:
-        a.job = cmd_key or " ".join(command)[:80]
+    if not a.job:                                       # the fingerprint itself stays exact (it matches the kit's)
+        a.job = redact(cmd_key or " ".join(command)[:80])
     if a.minutes is None:
         got = learned_v4(a.owner, a.task_type, a.job, cmd_key) if v4_owner(a.owner) else None
         if not got:
