@@ -17,6 +17,8 @@ SCRIPT = os.path.join(ROOT, "studio_lock.py")
 sys.path.insert(0, ROOT)
 import studio_lock  # noqa: E402
 
+V = studio_lock.__version__
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -275,9 +277,9 @@ class OwnerGate(Base):
         import datetime
         t = lambda sec: studio_lock.iso(studio_lock.now() - datetime.timedelta(seconds=sec))
         b = {"version": 3, "down": {}, "holds": [
-            {"id": "r1", "owner": "running", "job": "build", "type": "build", "resources": [], "cpu": 6, "mem_gb": 6,
+            {"id": "r1", "owner": "running", "job": "build", "type": "build", "resources": [], "cpu": 6, "mem_gb": 30,
              "gpu": False, "started": t(0), "expected_minutes": 5, "pid": os.getpid(), "host": socket.gethostname()}],
-            "queue": [{"owner": "x", "job": "quick check", "type": "test", "resources": [], "cpu": 6, "mem_gb": 6,
+            "queue": [{"owner": "x", "job": "quick check", "type": "test", "resources": [], "cpu": 6, "mem_gb": 10,
                        "gpu": False, "since": t(60), "seen": t(seen_seconds_ago), "expected_minutes": 2,
                        "waiting_on_purpose": True}]}
         with open(os.path.join(self.home, "board.json"), "w") as f:
@@ -285,7 +287,7 @@ class OwnerGate(Base):
 
     def mine(self, owners):
         return self.cli("claim", "--owner", "me", "--job", "long export", "--minutes", "60", "--pid", self.pid,
-                        "--cpu", "6", "--mem", "6", env={"STUDIO_LOCK_V4_OWNERS": owners})
+                        "--cpu", "6", "--mem", "10", env={"STUDIO_LOCK_V4_OWNERS": owners})
 
     def test_who_is_listed(self):
         saved = os.environ.get("STUDIO_LOCK_V4_OWNERS")
@@ -899,7 +901,7 @@ class Restart(Base):
         with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         if version:
-            text = text.replace('__version__ = "3.0.0"', '__version__ = "%s"' % version, 1)
+            text = text.replace('__version__ = "%s"' % V, '__version__ = "%s"' % version, 1)
         if broken:
             text += "\ndef broken(:\n"
         time.sleep(0.05)
@@ -926,12 +928,12 @@ class Restart(Base):
         self.assertEqual(self.claim("blocker", "big", "--cpu", "12", script=self.script)[0], 0)
         p = self.waiting_run()
         self.assertEqual(self.cli("release", "--owner", "blocker", script=self.script)[0], 0)
-        self.rewrite(version="3.0.0+new")
+        self.rewrite(version=V + "+new")
         out = p.communicate(timeout=90)[0]
         self.assertEqual(p.returncode, 0, out)
         self.assertEqual(out.count("JOB RAN"), 1, out)
-        self.assertEqual([r["v"] for r in self.rows("restarted")], ["3.0.0"])
-        self.assertEqual([r["v"] for r in self.rows("claimed") if r["owner"] == "w"], ["3.0.0+new"])
+        self.assertEqual([r["v"] for r in self.rows("restarted")], [V])
+        self.assertEqual([r["v"] for r in self.rows("claimed") if r["owner"] == "w"], [V + "+new"])
 
     def test_a_broken_file_is_never_started(self):
         self.assertEqual(self.claim("blocker", "big", "--cpu", "12", script=self.script)[0], 0)
@@ -940,11 +942,11 @@ class Restart(Base):
         wait_until(lambda: self.rows("restart_skipped"), what="the broken file being refused")
         self.assertEqual(p.poll(), None)                                    # still waiting on the old code
         self.assertEqual(self.cli("release", "--owner", "blocker")[0], 0)
-        self.rewrite(version="3.0.0+fixed")
+        self.rewrite(version=V + "+fixed")
         out = p.communicate(timeout=90)[0]
         self.assertEqual(p.returncode, 0, out)
         self.assertEqual(len(self.rows("restart_skipped")), 1)
-        self.assertEqual([r["v"] for r in self.rows("claimed") if r["owner"] == "w"], ["3.0.0+fixed"])
+        self.assertEqual([r["v"] for r in self.rows("claimed") if r["owner"] == "w"], [V + "+fixed"])
 
     def test_a_running_job_is_never_cut(self):
         p = subprocess.Popen([sys.executable, self.script, "run", "--owner", "r", "--job", "long", "--minutes", "1",
@@ -954,12 +956,12 @@ class Restart(Base):
                              errors="replace")
         self.addCleanup(stop, p)
         wait_until(lambda: self.board()["holds"], what="the job starting")
-        self.rewrite(version="3.0.0+new")
+        self.rewrite(version=V + "+new")
         out = p.communicate(timeout=60)[0]
         self.assertEqual(p.returncode, 0, out)
         self.assertEqual(out.count("JOB DONE"), 1, out)
         self.assertEqual(self.rows("restarted"), [])
-        self.assertEqual([r["v"] for r in self.rows("released")], ["3.0.0"])
+        self.assertEqual([r["v"] for r in self.rows("released")], [V])
 
     def test_a_wait_keeps_its_deadline(self):
         from unittest import mock
@@ -986,9 +988,9 @@ class Restart(Base):
         page = wait_until(lambda: http(port)[1], what="the dashboard starting", log=out.name,
                           seconds=60)
         token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
-        self.assertIn("Studio Lock 3.0.0<", page)
-        self.rewrite(version="3.0.0+new")
-        page = wait_until(lambda: "3.0.0+new" in http(port)[1] and http(port)[1], what="the dashboard restarting",
+        self.assertIn("Studio Lock %s<" % V, page)
+        self.rewrite(version=V + "+new")
+        page = wait_until(lambda: V + "+new" in http(port)[1] and http(port)[1], what="the dashboard restarting",
                           log=out.name, seconds=60)
         self.assertEqual(page.split('const TOKEN = "', 1)[1].split('"', 1)[0], token)    # the open page still works
         base = "http://127.0.0.1:%d" % port

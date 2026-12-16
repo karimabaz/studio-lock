@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Studio Lock 3: share one computer between many AI agents without slowing it to a crawl.
+"""Studio Lock 4 (in development): share one computer between many AI agents without slowing it to a crawl.
 
 Several agents (or people, or scripts) working on one machine share two kinds of things:
-  - The machine itself: processor cores, memory and the graphics card. Studio Lock 3 treats these as budgets. Each job
-    books only its share and starts when its share fits, so light jobs from different agents run side by side, and a
-    share is always kept free for the person using the computer.
-  - Things only one job can use at a time: a phone plugged in for testing, a heavy app, a local AI server. Each of those
-    gets a sign-out slip, as in Studio Lock 1 and 2.
+  - The machine itself: processor cores, memory and the graphics card. Each job books its share and starts when its
+    share fits, so light jobs from different agents run side by side, and a share is always kept free for the person
+    using the computer. In Studio Lock 4 memory is hard (a job books its learned peak and starts only when that fits)
+    and the processor is soft (a job starts at low priority when the processor isn't busy).
+  - Things only one job can use at a time: a phone plugged in for testing, a heavy app, a local AI server, a network
+    port (port-3000), the mouse and keyboard (desktop), the clipboard. Each of those gets a sign-out slip.
 
 It never blocks unless asked: a busy answer comes back at once (exit code 75) with who is in the way and until about
 when, so the agent can do other work. It measures what each job really used and learns from it. It keeps a history of
@@ -14,10 +15,11 @@ every job and wait, and it shows all of it on a live page on this computer (`das
 
 One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux. Apache License 2.0, copyright B7 Collective LLC. Full guide: README.md.
 
-  python studio_lock.py status [--json]
-  python studio_lock.py run [RESOURCE ...] --owner NAME --job TEXT --minutes N [--type T] [--cpu N --mem GB --gpu] -- CMD
+  python studio_lock.py run -- CMD                         zero flags: owner, type, job and minutes are worked out
+  python studio_lock.py run [RESOURCE ...] [--owner NAME --job TEXT --minutes N --type T --cpu N --mem GB --gpu] -- CMD
   python studio_lock.py claim [RESOURCE ...] --owner NAME --job TEXT --minutes N --pid PID [--type T ...]
   python studio_lock.py release --owner NAME [--hold ID | --all]
+  python studio_lock.py status [--json]   |   sweep [--json]   (what was left running; report only)
   python studio_lock.py dashboard [--port 8765] [--open]       the live page, on this computer only
   python studio_lock.py mode using|paused|normal [--hours H]   the person at the computer comes first
   python studio_lock.py report                                 the status as JSON, for any other dashboard
@@ -25,6 +27,7 @@ One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux. 
   python studio_lock.py down RESOURCE --why TEXT   |   up RESOURCE   |   reset-board   |   init
 """
 import argparse
+import collections
 import datetime
 import json
 import math
@@ -39,7 +42,7 @@ import threading
 import time
 import uuid
 
-__version__ = "3.0.0"
+__version__ = "4.0.0.dev"
 
 BUSY = 75                     # EX_TEMPFAIL: busy now, try again later
 MAX_WAIT_MINUTES = 60         # --wait never waits longer than this in one call
@@ -105,6 +108,22 @@ def path(name):
 
 def config_path(explicit=None):
     return explicit or os.environ.get("STUDIO_LOCK_CONFIG") or path("config.json")
+
+
+def history_path():
+    """The shared history. STUDIO_LOCK_HISTORY can point at another one, for example the internal kit's, so Studio
+    Lock 4 starts out knowing every job that file already holds."""
+    return os.environ.get("STUDIO_LOCK_HISTORY") or path("history.jsonl")
+
+
+def row_norm(r):
+    """A history row in Studio Lock's spelling: the internal kit writes "app" and "task_type"."""
+    if isinstance(r, dict):
+        if r.get("owner") is None and r.get("app") is not None:
+            r["owner"] = r["app"]
+        if r.get("type") is None and r.get("task_type") is not None:
+            r["type"] = r["task_type"]
+    return r
 
 
 def now():
@@ -180,9 +199,9 @@ def log_event(kind, **row):
     row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__}, **row)
     try:
         os.makedirs(home_dir(), exist_ok=True)
-        with open(path("history.jsonl"), "a", encoding="utf-8") as f:
+        with open(history_path(), "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
-        if os.path.getsize(path("history.jsonl")) > HISTORY_ROTATE_BYTES:
+        if os.path.getsize(history_path()) > HISTORY_ROTATE_BYTES:
             rotate_history()
     except OSError:
         pass
@@ -191,7 +210,7 @@ def log_event(kind, **row):
 def read_history(days=None, tail_bytes=8_000_000):
     """The newest tail_bytes of the history, reaching into the previous file (history.jsonl.1) when needed."""
     rows, since = [], (now() - datetime.timedelta(days=days)) if days else None
-    hp = path("history.jsonl")
+    hp = history_path()
     try:
         main = os.path.getsize(hp)
     except OSError:
@@ -208,7 +227,7 @@ def read_history(days=None, tail_bytes=8_000_000):
                     f.readline()
                 for line in f:
                     try:
-                        r = json.loads(line.decode("utf-8"))
+                        r = row_norm(json.loads(line.decode("utf-8")))
                     except ValueError:
                         continue
                     t = parse_time(r.get("time"))
@@ -265,7 +284,13 @@ def list_processes():
 # Starting PowerShell costs one to three seconds on every claim, run and status. The process list comes straight from
 # Windows instead (a Toolhelp snapshot, plus each command line from ntdll). PowerShell stays as the fallback.
 
-def _win_processes():
+_WIN = {}
+
+
+def _win_api():
+    """kernel32 and ntdll with their argument types set once. Every handle opened through them is closed again."""
+    if _WIN:
+        return _WIN
     import ctypes
     from ctypes import wintypes
 
@@ -278,43 +303,61 @@ def _win_processes():
 
     class USTR(ctypes.Structure):                       # UNICODE_STRING
         _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+
+    class PMC(ctypes.Structure):                        # PROCESS_MEMORY_COUNTERS
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [(n, ctypes.c_size_t) for n in (
+            "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+            "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     nt = ctypes.WinDLL("ntdll")
-    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    for fn in (k.Process32FirstW, k.Process32NextW):
-        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(ENTRY)]
-        fn.restype = wintypes.BOOL
-    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k.OpenProcess.restype = wintypes.HANDLE
-    k.CloseHandle.argtypes = [wintypes.HANDLE]
-    nt.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
-                                             ctypes.POINTER(wintypes.ULONG)]
-    nt.NtQueryInformationProcess.restype = ctypes.c_long
+    H = wintypes.HANDLE
+    for fn, args, res in ((k.CreateToolhelp32Snapshot, [wintypes.DWORD, wintypes.DWORD], H),
+                          (k.Process32FirstW, [H, ctypes.POINTER(ENTRY)], wintypes.BOOL),
+                          (k.Process32NextW, [H, ctypes.POINTER(ENTRY)], wintypes.BOOL),
+                          (k.OpenProcess, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], H),
+                          (k.CloseHandle, [H], wintypes.BOOL),
+                          (k.TerminateProcess, [H, wintypes.UINT], wintypes.BOOL),
+                          (k.K32GetProcessMemoryInfo, [H, ctypes.POINTER(PMC), wintypes.DWORD], wintypes.BOOL),
+                          (k.QueryInformationJobObject, [H, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                         ctypes.c_void_p], wintypes.BOOL),
+                          (nt.NtQueryInformationProcess, [H, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
+                                                          ctypes.POINTER(wintypes.ULONG)], ctypes.c_long)):
+        fn.argtypes, fn.restype = args, res
+    _WIN.update(ctypes=ctypes, wintypes=wintypes, k=k, nt=nt, ENTRY=ENTRY, USTR=USTR, PMC=PMC)
+    return _WIN
 
-    def command_line(pid):
-        h = k.OpenProcess(0x1000, False, pid)           # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
+
+def _win_cmdline(pid):
+    w = _win_api()
+    ctypes, k, nt = w["ctypes"], w["k"], w["nt"]
+    h = k.OpenProcess(0x1000, False, pid)               # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        need = w["wintypes"].ULONG(0)
+        nt.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(need))  # 60: ProcessCommandLineInformation
+        if not 0 < need.value <= 1 << 17:
             return ""
-        try:
-            need = wintypes.ULONG(0)
-            nt.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(need))  # 60: ProcessCommandLineInformation
-            if not 0 < need.value <= 1 << 17:
-                return ""
-            buf = ctypes.create_string_buffer(need.value)
-            if nt.NtQueryInformationProcess(h, 60, buf, need.value, ctypes.byref(need)) != 0:
-                return ""
-            u = USTR.from_buffer(buf)
-            return ctypes.wstring_at(u.Buffer, u.Length // 2) if u.Buffer else ""
-        finally:
-            k.CloseHandle(h)
+        buf = ctypes.create_string_buffer(need.value)
+        if nt.NtQueryInformationProcess(h, 60, buf, need.value, ctypes.byref(need)) != 0:
+            return ""
+        u = w["USTR"].from_buffer(buf)
+        return ctypes.wstring_at(u.Buffer, u.Length // 2) if u.Buffer else ""
+    finally:
+        k.CloseHandle(h)
+
+
+def _win_snapshot():
+    """[(pid, parent pid, program name)] from one Toolhelp snapshot."""
+    w = _win_api()
+    ctypes, k = w["ctypes"], w["k"]
     snap = k.CreateToolhelp32Snapshot(0x2, 0)           # TH32CS_SNAPPROCESS
     if snap in (None, 0, ctypes.c_void_p(-1).value):
         raise OSError("no process snapshot (error %d)" % ctypes.get_last_error())
     rows = []
     try:
-        e = ENTRY()
-        e.dwSize = ctypes.sizeof(ENTRY)
+        e = w["ENTRY"]()
+        e.dwSize = ctypes.sizeof(e)
         ok = k.Process32FirstW(snap, ctypes.byref(e))
         while ok:
             rows.append((int(e.th32ProcessID), int(e.th32ParentProcessID), e.szExeFile))
@@ -323,7 +366,50 @@ def _win_processes():
         k.CloseHandle(snap)
     if not rows:
         raise OSError("the process snapshot was empty")
-    return [(pid, ppid, ("%s %s" % (name, command_line(pid))).strip()) for pid, ppid, name in rows]
+    return rows
+
+
+def _win_processes():
+    return [(pid, ppid, ("%s %s" % (name, _win_cmdline(pid))).strip()) for pid, ppid, name in _win_snapshot()]
+
+
+def _win_rss(pid):
+    """A process's memory in use (working set) in GB, or None."""
+    w = _win_api()
+    ctypes, k = w["ctypes"], w["k"]
+    h = k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return None
+    try:
+        c = w["PMC"]()
+        c.cb = ctypes.sizeof(c)
+        return c.WorkingSetSize / 2 ** 30 if k.K32GetProcessMemoryInfo(h, ctypes.byref(c), c.cb) else None
+    finally:
+        k.CloseHandle(h)
+
+
+def _win_job_pids(job):
+    """The processes still inside a job object."""
+    w = _win_api()
+    ctypes, wt = w["ctypes"], w["wintypes"]
+
+    class IDS(ctypes.Structure):                        # JOBOBJECT_BASIC_PROCESS_ID_LIST, up to 2048 processes
+        _fields_ = [("n", wt.DWORD), ("listed", wt.DWORD), ("ids", ctypes.c_size_t * 2048)]
+    ids = IDS()
+    if not w["k"].QueryInformationJobObject(job, 3, ctypes.byref(ids), ctypes.sizeof(ids), None):
+        return []
+    return [int(x) for x in ids.ids[:min(ids.listed, 2048)]]
+
+
+def _win_stop(pid):
+    k = _win_api()["k"]
+    h = k.OpenProcess(0x0001 | 0x1000, False, pid)      # PROCESS_TERMINATE
+    if not h:
+        return False
+    try:
+        return bool(k.TerminateProcess(h, 1))
+    finally:
+        k.CloseHandle(h)
 
 
 def untracked_users(words, skip_pids=()):
@@ -435,23 +521,26 @@ def device_connected(entry):
 
 # ---------------------------------------------------------------- the machine: size and load right now
 
+def _win_memstatus():
+    import ctypes
+    from ctypes import wintypes
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD)] + [
+            (n, ctypes.c_ulonglong) for n in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                              "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                              "ullAvailExtendedVirtual")]
+    m = MEMORYSTATUSEX()
+    m.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    return m if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else None
+
+
 def _mem():
     """(total GB, available GB) or (None, None)."""
     try:
         if IS_WIN:
-            import ctypes
-            from ctypes import wintypes
-
-            class MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD)] + [
-                    (n, ctypes.c_ulonglong) for n in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
-                                                      "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
-                                                      "ullAvailExtendedVirtual")]
-            m = MEMORYSTATUSEX()
-            m.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
-                return None, None
-            return m.ullTotalPhys / 2 ** 30, m.ullAvailPhys / 2 ** 30
+            m = _win_memstatus()
+            return (m.ullTotalPhys / 2 ** 30, m.ullAvailPhys / 2 ** 30) if m else (None, None)
         if sys.platform == "darwin":
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"     # full paths: works even with a bare PATH
             vm_stat = shutil.which("vm_stat") or "/usr/bin/vm_stat"
@@ -470,6 +559,35 @@ def _mem():
         return vals.get("MemTotal"), vals.get("MemAvailable")
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
         return None, None
+
+
+def mem_state():
+    """Memory as the system sees it, never a sum of process sizes: {"total_gb", "avail_gb", "pressure",
+    "commit_free_gb"}. Pressure is the system's own smoothed signal (normal, warning, critical or None): Linux
+    /proc/pressure/memory (10-second averages), the macOS memory pressure level, and on Windows how full the commit
+    limit is (when it fills, programs fail to get memory however much the screen says is free)."""
+    total, avail = _mem()
+    out = {"total_gb": total, "avail_gb": avail, "pressure": None, "commit_free_gb": None}
+    try:
+        if IS_WIN:
+            m = _win_memstatus()
+            if m and m.ullTotalPageFile:
+                out["commit_free_gb"] = m.ullAvailPageFile / 2 ** 30
+                used = 1 - m.ullAvailPageFile / m.ullTotalPageFile
+                out["pressure"] = "critical" if used > 0.95 else "warning" if used > 0.85 else "normal"
+        elif sys.platform == "darwin":
+            sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
+            level = subprocess.run([sysctl, "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True,
+                                   text=True, timeout=5).stdout.strip()
+            out["pressure"] = {"1": "normal", "2": "warning", "4": "critical"}.get(level)
+        else:
+            with open("/proc/pressure/memory") as f:
+                psi = {line.split()[0]: float(line.split()[1].split("=")[1]) for line in f if line.strip()}
+            out["pressure"] = ("critical" if psi.get("full", 0) >= 10 else "warning" if psi.get("some", 0) >= 20
+                               else "normal")
+    except (OSError, ValueError, IndexError, AttributeError, subprocess.TimeoutExpired):
+        pass
+    return out
 
 
 def _cpu_times():
@@ -532,12 +650,33 @@ def live(with_gpu=False):
             "gpu": gpu_percent() if with_gpu else None}
 
 
-def machine(cfg):
+def live_v4(with_gpu=False, with_cpu=True):
+    """The live reading for Studio Lock 4. Memory is read before and after the one-second processor sample and the
+    better of the two counts, so a dip lasting under a second is never a reason to wait. Pressure is already a
+    smoothed signal (see mem_state)."""
+    fake = os.environ.get("STUDIO_LOCK_FAKE_LIVE")  # tests: "cpu=10,avail=40,gpu=0[,pressure=critical,commit=2]"
+    if fake:
+        d = dict(p.split("=") for p in fake.split(","))
+        return {"cpu": float(d["cpu"]), "avail_gb": float(d["avail"]), "gpu": float(d.get("gpu", 0)),
+                "pressure": d.get("pressure"), "commit_free_gb": float(d["commit"]) if "commit" in d else None}
+    a = mem_state()
+    cpu = cpu_percent() if with_cpu else None
+    if with_cpu:
+        b = mem_state()
+        a["avail_gb"] = max([x for x in (a["avail_gb"], b["avail_gb"]) if x is not None] or [None])
+    return {"cpu": cpu, "avail_gb": round(a["avail_gb"], 1) if a["avail_gb"] is not None else None,
+            "gpu": gpu_percent() if with_gpu else None, "pressure": a["pressure"],
+            "commit_free_gb": a["commit_free_gb"]}
+
+
+def machine(cfg, v4=False):
     m = cfg.get("machine") or {}
     cores = int(os.environ.get("STUDIO_LOCK_CORES") or m.get("cores") or os.cpu_count() or 2)
     mem = float(os.environ.get("STUDIO_LOCK_MEMORY_GB") or m.get("memory_gb") or _mem()[0] or 8)
     keep_c = int(m.get("keep_cores", max(1, round(cores * 0.25))))
     keep_m = float(m.get("keep_memory_gb", max(4.0, round(mem * 0.25))))
+    if v4:              # the person's share never drops below 4 GB (half the memory on machines under 8 GB)
+        keep_m = max(keep_m, min(4.0, mem / 2))
     return {"cores": cores, "memory_gb": round(mem, 1), "keep_cores": keep_c, "keep_memory_gb": keep_m,
             "budget_cores": max(1, cores - keep_c), "budget_memory_gb": max(1.0, round(mem - keep_m, 1))}
 
@@ -754,7 +893,7 @@ def tidy(b):
         if why:
             log_event("stale_cleared", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), why=why,
                       held_minutes=round(minutes_since(h.get("started")) or 0, 1))
-            print("studio_lock: cleared a booking by %s (%r) because %s" % (h.get("owner"), h.get("job"), why))
+            say("cleared a booking by %s (%r) because %s" % (h.get("owner"), h.get("job"), why), state="cleared")
         else:
             keep.append(h)
     b["holds"] = keep
@@ -895,7 +1034,9 @@ def learned_cost(owner, task_type, job):
     return cpu, float(mem), any(r[2] >= 50 for r in runs)
 
 
-def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False):
+def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False, cmd_key=None, command=None):
+    if v4_owner(owner):
+        return job_cost_v4(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
     d_cpu, d_mem, d_gpu = TYPES.get(task_type, TYPES["other"])
     learned = learned_cost(owner, task_type, job)
     src = "measured" if learned else "default"
@@ -921,8 +1062,12 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
+STATS_VERSION = 2             # 2: adds "learn", the Studio Lock 4 costs by command fingerprint (a v1 cache starts over)
+LEARN_KEEP = 20               # samples kept per command, job or owner and type
+
+
 def _stats_fresh():
-    return {"costs": {}, "runs": {}, "fails": {}, "ratio": {}, "by_type": {}, "asked": {}}
+    return {"costs": {}, "runs": {}, "fails": {}, "ratio": {}, "by_type": {}, "asked": {}, "learn": {}}
 
 
 def _remember(d, key, value, keep):
@@ -932,7 +1077,33 @@ def _remember(d, key, value, keep):
         d.pop(next(iter(d)))
 
 
+def _num(x):
+    try:
+        return None if x is None or isinstance(x, bool) else float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def learn_keys(owner, task_type, job, cmd_key):
+    """Where Studio Lock 4 looks for what a job costs, most specific first: the command fingerprint, the job name,
+    then the owner's jobs of that type."""
+    keys = ["c\n" + cmd_key] if cmd_key else []
+    return keys + ["j\n%s\n%s" % (owner, job_key(job)), "a\n%s\n%s" % (owner, task_type or "other")]
+
+
+def _learn_add(st, r):
+    """One finished run as a sample [peak memory GB, cores, minutes, crowded, graphics peak] under each of its keys.
+    The memory is the whole tree's peak plus the shared daemons' growth when Studio Lock 4 measured them."""
+    full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
+    mem = max([x for x in (_num(r.get("peak_mem_gb")), full or None) if x is not None] or [None])
+    sample = [mem, _num(r.get("peak_cores")) or _num(r.get("avg_cores")), _num(r.get("held_minutes")),
+              r.get("crowded") if isinstance(r.get("crowded"), bool) else None, _num(r.get("gpu_max")) or 0.0]
+    for k in learn_keys(r.get("owner"), r.get("type"), r.get("job"), r.get("cmd_key")):
+        _remember(st.setdefault("learn", {}), k, sample, LEARN_KEEP)
+
+
 def _stats_add(st, r):
+    r = row_norm(r)
     kind, owner, job = r.get("kind"), r.get("owner"), r.get("job")
     if kind == "busy":
         st["asked"].setdefault("%s\n%s" % (owner, job), r.get("time"))
@@ -942,6 +1113,10 @@ def _stats_add(st, r):
         st["asked"].pop("%s\n%s" % (owner, job), None)
     if kind != "released" or r.get("learn") is False:
         return
+    try:
+        _learn_add(st, r)
+    except (TypeError, ValueError):
+        pass
     try:
         if r.get("avg_cores") is not None and r.get("peak_mem_gb") is not None:
             _remember(st["costs"], "%s|%s|%s" % (owner, r.get("type"), r.get("job_key")),
@@ -988,11 +1163,11 @@ def _fold(st, p, start):
 
 def learned_stats():
     """What the history has taught so far, read from the cache and brought up to date."""
-    hp, cp = path("history.jsonl"), path("history.stats.json")
+    hp, cp = history_path(), path("history.stats.json")
     try:
         with open(cp, encoding="utf-8") as f:
             cache = json.load(f)
-        if cache.get("v") != 1 or not isinstance(cache.get("stats"), dict):
+        if cache.get("v") != STATS_VERSION or not isinstance(cache.get("stats"), dict):
             cache = {}
     except (OSError, ValueError, AttributeError):
         cache = {}
@@ -1015,7 +1190,7 @@ def learned_stats():
     end = _fold(st, hp, start)
     n = min(256, end)
     try:
-        write_json(cp, {"v": 1, "size": end, "mtime": info.st_mtime if end == info.st_size else None,
+        write_json(cp, {"v": STATS_VERSION, "size": end, "mtime": info.st_mtime if end == info.st_size else None,
                         "head_len": n, "head": _head(hp, n), "stats": st})
     except OSError:
         pass
@@ -1024,7 +1199,7 @@ def learned_stats():
 
 def rotate_history():
     """Move a history past 8 MB to history.jsonl.1, after folding it into the learned stats."""
-    hp = path("history.jsonl")
+    hp = history_path()
     flag = hp + ".rotating"
     try:
         os.close(os.open(flag, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -1056,17 +1231,9 @@ def refusal(b, me, c, names, lv, untracked, mode, cfg):
         return "the person at this computer paused new jobs"
     if mode["mode"] == "using" and not is_light(c):
         return "the person at this computer is using it, so only light jobs start (2 cores, 4 GB, no graphics)"
-    for n in names:
-        if n in b["down"]:
-            return "%s is down: %s" % (n, b["down"][n].get("why"))
-        h = next((h for h in b["holds"] if n in (h.get("resources") or [])), None)
-        if h:
-            return "%s is signed out by %s for %r until about %s" % (n, h["owner"], h["job"], ends_at(h))
-        s = legacy_slip(n)
-        if s:
-            return "%s is signed out by %s (Studio Lock 1 or 2) for %r" % (n, s.get("owner"), s.get("job"))
-        if untracked.get(n):
-            return "%s is in use without a booking by: %s" % (n, ", ".join(untracked[n][:3]))
+    why = device_refusal(b, names, untracked)
+    if why:
+        return why
     cpu, mem, gpu = booked(b)
     if not fits(b, [c], m):
         return ("not enough room: this job needs %d cores and %.0f GB; free now %d core(s) and %.0f GB" %
@@ -1089,6 +1256,75 @@ def refusal(b, me, c, names, lv, untracked, mode, cfg):
         ec = {"cpu": e["cpu"], "mem_gb": e["mem_gb"], "gpu": e.get("gpu")}
         if (not fits(b, [c, ec], m) or (c["gpu"] and ec["gpu"])
                 or set(e.get("resources") or []) & set(names)):
+            return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
+                                                                                minutes_since(e["since"]))
+    return None
+
+
+def device_refusal(b, names, untracked):
+    for n in names:
+        if n in b["down"]:
+            return "%s is down: %s" % (n, b["down"][n].get("why"))
+        h = next((h for h in b["holds"] if n in (h.get("resources") or [])), None)
+        if h:
+            return "%s is signed out by %s for %r until about %s" % (n, h["owner"], h["job"], ends_at(h))
+        s = legacy_slip(n)
+        if s:
+            return "%s is signed out by %s (Studio Lock 1 or 2) for %r" % (n, s.get("owner"), s.get("job"))
+        if untracked.get(n):
+            return "%s is in use without a booking by: %s" % (n, ", ".join(untracked[n][:3]))
+    return None
+
+
+# ================================================================ Studio Lock 4: processor is soft, memory is hard
+# For owners under the v4 gate. A job that runs out of memory crashes (or freezes the computer); a job that gets too
+# little processor only runs slower. So memory is booked by the job's learned peak and must fit twice: in the booked
+# budget, and in the memory free right now with the person's room kept. Cores are not a gate: a job starts when the
+# processor isn't busy and runs at low priority; its booked cores are kept for fairness and reporting.
+
+def free_after_floor(m, lv, b):
+    """How much memory must still be free after a job starts. The person's kept share already holds what they use,
+    so only the part of it they aren't using yet must stay free, and never less than 10% of memory (between 1.5 and
+    4 GB): below that the desktop starts to stall."""
+    using = m["memory_gb"] - lv["avail_gb"] - sum(float(h.get("mem_gb") or 0) for h in b["holds"])
+    return max(1.5, min(4.0, 0.1 * m["memory_gb"]), m["keep_memory_gb"] - max(0.0, using))
+
+
+def refusal_v4(b, me, c, names, lv, untracked, mode, m):
+    if mode["mode"] == "paused":
+        return "the person at this computer paused new jobs"
+    if mode["mode"] == "using" and not is_light(c):
+        return "the person at this computer is using it, so only light jobs start (2 cores, 4 GB, no graphics)"
+    why = device_refusal(b, names, untracked)
+    if why:
+        return why
+    _, mem, gpu = booked(b)
+    if mem + c["mem_gb"] > m["budget_memory_gb"] + 1e-9:
+        return ("not enough room in the shared memory: this job needs %.1f GB (%s); %.1f GB of %.0f GB is free" %
+                (c["mem_gb"], c.get("basis") or c["source"], max(0.0, m["budget_memory_gb"] - mem),
+                 m["budget_memory_gb"]))
+    if c["gpu"] and gpu:
+        g = next(h for h in b["holds"] if h.get("gpu"))
+        return "the graphics card is taken by %s for %r until about %s" % (g["owner"], g["job"], ends_at(g))
+    if c["gpu"] and (lv.get("gpu") or 0) > 60:
+        return "the graphics card is busy outside Studio Lock right now (%.0f%%)" % lv["gpu"]
+    if lv.get("pressure") == "critical":
+        return "the computer is short of memory right now (the system reports critical memory pressure)"
+    if lv.get("commit_free_gb") is not None and lv["commit_free_gb"] - c["mem_gb"] < 1:
+        return "the system's memory limit (commit limit) is nearly reached (%.1f GB left)" % lv["commit_free_gb"]
+    if lv.get("avail_gb") is not None:
+        floor = free_after_floor(m, lv, b)
+        if lv["avail_gb"] - c["mem_gb"] < floor:
+            return ("too little free memory right now: %.1f GB free, this job needs %.1f GB and %.1f GB stays free "
+                    "for you" % (lv["avail_gb"], c["mem_gb"], floor))
+    if not is_light(c) and lv.get("cpu") is not None and lv["cpu"] > BUSY_CPU:
+        return "the computer is busy right now (processor at %.0f%%)" % lv["cpu"]
+    elders = [q for q in b["queue"] if (q["owner"], q["job"]) != me
+              and (minutes_since(q.get("since")) or 0) >= FAIR_AFTER_MINUTES]
+    if elders and not is_light(c):
+        e = min(elders, key=lambda q: q["since"])
+        if (mem + c["mem_gb"] + float(e.get("mem_gb") or 0) > m["budget_memory_gb"] + 1e-9
+                or (c["gpu"] and e.get("gpu")) or set(e.get("resources") or []) & set(names)):
             return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
                                                                                 minutes_since(e["since"]))
     return None
@@ -1171,24 +1407,36 @@ def ends_at(h):
         return "unknown"
 
 
-def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False):
+def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False, cmd_key=None):
+    v4 = v4_owner(owner)
     slow = not is_light(c) or c["gpu"]
-    lv = live(with_gpu=c["gpu"]) if slow else {"cpu": None, "avail_gb": None, "gpu": None}
+    if v4:                                              # memory is always read: it is the hard limit
+        lv = live_v4(with_gpu=c["gpu"], with_cpu=slow)
+    else:
+        lv = live(with_gpu=c["gpu"]) if slow else {"cpu": None, "avail_gb": None, "gpu": None}
     with BoardLock():
         b = load_board()
         tidy(b)
         mine = [h.get("pid") for h in b["holds"]]
     untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid])
                  for n in names}
+    for n in names:                                     # a port named as a resource: is something already on it?
+        if port_of(n) and port_listening(port_of(n)):
+            untracked[n] = (untracked.get(n) or []) + ["something listening on port %d" % port_of(n)]
     mode = mode_now()
     me = (owner, job)
-    k = planner_knowledge() if v4_owner(owner) else None
+    k = planner_knowledge() if v4 else None
     with BoardLock():
         b = load_board()
         tidy(b)
-        why = refusal(b, me, c, names, lv, untracked, mode, cfg)
+        if v4:
+            m = machine(cfg, v4=True)
+            why = refusal_v4(b, me, c, names, lv, untracked, mode, m)
+            m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
+        else:
+            why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
         if not why and k is not None:
-            why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, machine(cfg))
+            why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m)
         if why:
             q = next((q for q in b["queue"] if (q["owner"], q["job"]) == me), None)
             if q is None:
@@ -1205,7 +1453,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
                 "started": iso(), "expected_minutes": minutes, "pid": pid, "pid_start": pid_start(pid),
                 "host": socket.gethostname(), "cpu": c["cpu"], "mem_gb": c["mem_gb"], "gpu": c["gpu"],
-                "cost_source": c["source"], "via": via, "clock": clock_stamp()}
+                "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
+        if cmd_key:
+            hold["cmd_key"] = cmd_key
+        if c.get("basis"):
+            hold.update(cost_basis=c["basis"], soft_cpu=True)
         b["holds"].append(hold)
         b["queue"] = [q for q in b["queue"] if (q["owner"], q["job"]) != me]
         save_board(b)
@@ -1218,12 +1470,13 @@ def waited_minutes(owner, job):
     return round(m, 1) if m is not None and m <= 2 * 24 * 60 else 0.0
 
 
-def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, gpu=False, wait=0, via="claim"):
+def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, gpu=False, wait=0, via="claim",
+          cmd_key=None, command=None):
     if minutes > MAX_HOLD_MINUTES:
         sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
     gpu = gpu or "gpu" in names            # check before "gpu" is taken out of the names, or it is lost
     names = sorted(set(check_name(n) for n in names if n != "gpu"))
-    c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu)
+    c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
     deadline = time.time() + min(max(wait, 0), MAX_WAIT_MINUTES) * 60
     try:                                   # a wait that restarted on a changed file keeps its first deadline
         deadline = min(deadline, float(os.environ.pop("STUDIO_LOCK_WAIT_UNTIL", "inf")))
@@ -1231,25 +1484,33 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
         pass
     while True:
         try:
-            ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0)
+            ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0,
+                               cmd_key=cmd_key)
         except BoardError as e:
             ok, got = False, str(e)
         if ok:
+            extra = {"cmd_key": cmd_key} if cmd_key else {}
+            if c.get("basis"):
+                extra["cost_basis"] = c["basis"]
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
                       mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=got["id"],
-                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job))
+                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), **extra)
             return got
-        log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0)
+        extra = {"cmd_key": cmd_key} if cmd_key else {}
+        log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
+                  **extra)
         if time.time() >= deadline:
-            print("studio_lock: BUSY, %s. Do other work and try again later%s." % (
-                got, "" if wait else ", or wait on purpose with --wait %d" % MAX_WAIT_MINUTES))
+            say("BUSY, %s. Do other work and try again later%s." % (
+                got, "" if wait else ", or wait on purpose with --wait %d" % MAX_WAIT_MINUTES), state="busy", why=got,
+                exit_code=BUSY, next="do other work, then run the same command again" if not wait else
+                "run the same command again later")
             return None
-        print("studio_lock: waiting on purpose, %s; checking again in a minute." % got)
-        sys.stdout.flush()
+        say("waiting on purpose, %s; checking again in a minute." % got, state="waiting", why=got)
         nap(min(WAIT_STEP_SECONDS, max(1, deadline - time.time())), deadline)
 
 
-def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None, measured=None):
+def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None, measured=None, extra=None,
+            quiet=False):
     for attempt in range(6):
         try:
             with BoardLock():
@@ -1264,14 +1525,17 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
                 b["holds"] = [h for h in b["holds"] if h["id"] not in gone]
                 tidy(b)
                 save_board(b)
+                others = len(b["holds"])
             break
         except BoardError:
             if attempt == 5:
-                print("studio_lock: the board was busy; the booking frees itself when its process ends")
+                say("the board was busy; the booking frees itself when its process ends. Nothing else to do.",
+                    state="release_later")
                 return 1
             time.sleep(5)
-    if not mine:
-        print("studio_lock: %s has nothing booked%s" % (owner, " as %s" % hold_id if hold_id else ""))
+    if not mine and not quiet:
+        say("%s has nothing booked%s. Nothing to release." % (owner, " as %s" % hold_id if hold_id else ""),
+            state="nothing_booked")
     for h in mine:
         held = minutes_since(h.get("started"))
         exp = float(h.get("expected_minutes") or 0)
@@ -1281,11 +1545,30 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
                    off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome)
         if exit_code is not None:
             row["exit_code"] = exit_code
+        if h.get("cmd_key"):
+            row["cmd_key"] = h["cmd_key"]
+        if "crowd" in h:                                # Studio Lock 4: did anything else run next to it?
+            row["crowded"] = bool(h.get("crowd")) or others > 0
         row.update(measured or {})
+        row.update(extra or {})
         mark_sleep(row, slept_seconds(h.get("clock")))
+        mark_disturbed(row)
         log_event("released", **row)
-        print("studio_lock: released %r" % h.get("job"))
+        if not quiet:
+            say("released %r. Nothing else to do." % h.get("job"), state="released", booking=h["id"])
     return 0
+
+
+def mark_disturbed(row):
+    """A run disturbed by a memory emergency (or that ran out of memory) is kept in the history but not learned
+    from: its peak was cut short. Its measurements move under "measured_disturbed", where no version learns."""
+    if not (row.pop("mem_emergency", None) or row.get("why") in ("out_of_memory", "killed")):
+        return row
+    row.update(learn=False, disturbed="memory")
+    row["measured_disturbed"] = {k: row.pop(k) for k in ("avg_cores", "peak_cores", "peak_mem_gb", "cpu_seconds",
+                                                         "gpu_avg", "gpu_max", "tree_peak_gb", "daemon_mem_gb")
+                                 if k in row}
+    return row
 
 
 # ---------------------------------------------------------------- Studio Lock 4: learning, planning, comparing
@@ -1677,7 +1960,7 @@ def compare(cfg, history_file=None, sample=False, as_json=False):
         jobs, source = sample_workload(), "an example day (5 agents, 8 hours, made up)"
     else:
         rows = []
-        p = history_file or path("history.jsonl")
+        p = history_file or history_path()
         try:
             with open(p, encoding="utf-8") as f:
                 for line in f:
@@ -1717,6 +2000,200 @@ def compare(cfg, history_file=None, sample=False, as_json=False):
                                              fmt_minutes(r["longest_wait"]), fmt_minutes(r["blocked_agent_minutes"])))
     print("\n" + out["note"])
     return 0
+
+
+# ================================================================ Studio Lock 4: the job's whole tree and shared daemons
+# Builds, tests and AI jobs do much of their work outside their own process: a Gradle or Kotlin daemon, adb, ollama,
+# Docker's VM, the Android emulator. While a v4 job runs, Studio Lock samples its whole process tree and these shared
+# daemons every few seconds (/proc on Linux, one `ps` on macOS, a Toolhelp snapshot on Windows, where the job object
+# already measures the tree) and adds the daemons' growth to the job's peak memory. When the job ends, processes it
+# left running are stopped, except shared daemons (they are meant to outlive a job) and anything serving another
+# booking. Only processes in the job's own process group (its job object on Windows) are ever touched.
+
+DAEMONS = (("gradle", r"gradledaemon"), ("kotlin", r"kotlincompiledaemon"),
+           ("adb", r"(^|[\\/\s])adb(\.exe)?(\s|$)"),
+           ("ollama", r"(^|[\\/\s])ollama([\s._]|$)"),
+           ("docker", r"(^|[\\/\s])(dockerd|com\.docker\.backend|vmmem|vmmemwsl)(\.exe)?(\s|$)|virtualization\.virtualmachine"),
+           ("emulator", r"qemu-system|(^|[\\/\s])emulator(64)?(\.exe)?(\s|$)"))
+DAEMON_RE = [(n, re.compile(rx)) for n, rx in DAEMONS]
+WIN_FULL_TEXT = ("java.exe", "javaw.exe", "node.exe", "bun.exe")   # programs whose command line says what they are
+
+
+def daemon_name(text):
+    low = (text or "").lower()
+    return next((n for n, rx in DAEMON_RE if rx.search(low)), None)
+
+
+def proc_table():
+    """{pid: [parent pid, process group or None, memory in use GB or None, name and command line]}, or {} when it
+    can't be read. On Windows memory is read only for shared daemons (the job object measures the job itself)."""
+    t = {}
+    try:
+        if IS_WIN:
+            for pid, ppid, exe in _win_snapshot():
+                low = exe.lower()
+                text = ("%s %s" % (exe, _win_cmdline(pid))).strip() if low in WIN_FULL_TEXT else exe
+                t[pid] = [ppid, None, _win_rss(pid) if daemon_name(text) else None, text]
+        elif sys.platform == "darwin":
+            out = subprocess.run(["ps", "-Ao", "pid=,ppid=,pgid=,rss=,args="], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=10).stdout
+            for line in out.splitlines():
+                f = line.split(None, 4)
+                if len(f) == 5 and f[0].isdigit():
+                    t[int(f[0])] = [int(f[1]), int(f[2]), int(f[3]) / 2 ** 20, f[4]]
+        else:
+            page = os.sysconf("SC_PAGE_SIZE") / 2 ** 30
+            for d in os.listdir("/proc"):
+                if not d.isdigit():
+                    continue
+                try:
+                    with open("/proc/%s/stat" % d, "rb") as f:
+                        st = f.read().decode("utf-8", "replace")
+                    comm, f = st[st.find("(") + 1:st.rfind(")")], st[st.rfind(")") + 2:].split()
+                    text = comm
+                    if comm.startswith("java") or comm in ("node", "qemu-system-x86", "qemu-system-aar"):
+                        with open("/proc/%s/cmdline" % d, "rb") as c:
+                            text = c.read().replace(b"\0", b" ").decode("utf-8", "replace").strip() or comm
+                    t[int(d)] = [int(f[1]), int(f[2]), int(f[21]) * page, text]
+                except (OSError, ValueError, IndexError):
+                    continue
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    return t
+
+
+def full_command(pid):
+    """One process's whole command line, or "" (the table keeps only names for most processes)."""
+    try:
+        if IS_WIN:
+            return _win_cmdline(pid)
+        if sys.platform.startswith("linux"):
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                return f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def job_tree(t, root):
+    """The job's processes: its process group (v4 jobs lead their own) and every descendant of the job."""
+    kids = {}
+    for pid, r in t.items():
+        kids.setdefault(r[0], []).append(pid)
+    tree = {pid for pid, r in t.items() if r[1] == root} | {root}
+    stack = list(tree)
+    while stack:
+        for c in kids.get(stack.pop(), []):
+            if c not in tree:
+                tree.add(c)
+                stack.append(c)
+    return tree & set(t)
+
+
+class Sampler:
+    """Samples a running v4 job: the tree's memory (POSIX), the shared daemons' growth, and memory emergencies."""
+
+    def __init__(self):
+        self.base, self.peak, self.names, self.tree_peak, self.low, self.emergency = {}, {}, {}, 0.0, 0, False
+        try:
+            for pid, r in proc_table().items():
+                if daemon_name(r[3]) and r[2] is not None:
+                    self.base[pid] = r[2]
+        except Exception:                               # sampling never matters more than the job
+            pass
+
+    def sample(self, root):
+        try:
+            t = proc_table()
+            for pid, r in t.items():
+                name = daemon_name(r[3])
+                if name and r[2] is not None:
+                    self.peak[pid], self.names[pid] = max(self.peak.get(pid, 0.0), r[2]), name
+            if not IS_WIN and root:
+                self.tree_peak = max(self.tree_peak, sum(t[p][2] or 0.0 for p in job_tree(t, root)
+                                                         if p not in self.names))
+            ms = mem_state()
+            bad = ms["pressure"] == "critical" or (ms["avail_gb"] is not None and ms["total_gb"] and
+                                                   ms["avail_gb"] < max(0.5, 0.03 * ms["total_gb"]))
+            self.low = self.low + 1 if bad else 0
+            self.emergency = self.emergency or self.low >= 2          # sustained: two samples in a row
+        except Exception:
+            pass
+
+    def growth(self):
+        """GB the shared daemons grew while the job ran, and which. On Windows only daemons that were already
+        running count: ones the job started are inside its job object and already measured."""
+        grew = {}
+        for pid, p in self.peak.items():
+            if IS_WIN and pid not in self.base:
+                continue
+            d = p - self.base.get(pid, 0.0)
+            if d > 0.02:
+                grew[self.names[pid]] = grew.get(self.names[pid], 0.0) + d
+        return sum(grew.values()), sorted(grew)
+
+
+def cleanup_after(root, job=None, owner=None, jobname=None):
+    """Stop what a finished job left running. Returns [(pid, what, "stopped" or "kept: why")]. Touches only the
+    job's own process group (POSIX) or job object (Windows); keeps shared daemons and anything serving another
+    booking (a booked process or one of its parents); never acts when the board can't be read."""
+    try:
+        holds = load_board()["holds"]
+    except BoardError:
+        return []
+    t = proc_table()
+    if IS_WIN:
+        left = [p for p in (_win_job_pids(job) if job else []) if p != root]
+    else:
+        left = [p for p, r in t.items() if r[1] == root and p != root]
+    serving = set()
+    for h in holds:
+        try:
+            p = int(h.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        for _ in range(64):                             # the booked process and its parents
+            if p in serving or p not in t:
+                break
+            serving.add(p)
+            p = t[p][0]
+    done, stop = [], []
+    for p in left:
+        what = full_command(p) or t.get(p, [None, None, None, "?"])[3] or "?"
+        d = daemon_name(what)
+        what = what[:80]
+        if d:
+            done.append((p, what, "kept: a shared %s daemon" % d))
+        elif p in serving:
+            done.append((p, what, "kept: it serves another booking"))
+        else:
+            stop.append((p, what))
+    for p, what in stop:
+        try:
+            if IS_WIN:
+                _win_stop(p)
+            else:
+                os.kill(p, 15)
+        except OSError:
+            pass
+    if stop and not IS_WIN:                             # a few seconds to exit cleanly, then forced
+        mine = {p for p, _ in stop}
+        end = time.time() + 3
+        while True:
+            still = [p for p, r in proc_table().items() if p in mine and r[1] == root]
+            if not still or time.time() > end:
+                break
+            time.sleep(0.2)
+        for p in still:
+            try:
+                os.kill(p, 9)
+            except OSError:
+                pass
+    for p, what in stop:
+        log_event("cleanup", owner=owner, job=jobname, pid=p, what=what, action="stopped",
+                  why="left running by the job after it ended; Studio Lock started it and it serves no other booking")
+        done.append((p, what, "stopped"))
+    return done
 
 
 # ---------------------------------------------------------------- running a job and measuring it
@@ -1783,29 +2260,83 @@ def _win_job_read(job, close=True):
             e.PeakJobMemoryUsed / 2 ** 30 if ok2 else None, a.ActiveProcesses if ok1 else None)
 
 
-def run_watched(cmd):
-    """Run the job at lower priority and measure what it really used. Returns (exit code, measurements)."""
+def _tty(stream):
+    try:
+        return stream.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _pump(src, dst, tail, lock):
+    """Copy a job's output through as it comes, keeping the last 64 KB for the failure explainer."""
+    out = getattr(dst, "buffer", None)
+    while True:
+        try:
+            chunk = src.read1(65536) if hasattr(src, "read1") else src.read(65536)
+        except (OSError, ValueError):
+            break
+        if not chunk:
+            break
+        try:
+            if out is not None:
+                out.write(chunk)
+            else:
+                dst.write(chunk.decode("utf-8", "replace"))
+            dst.flush()
+        except (OSError, ValueError):
+            pass
+        with lock:
+            tail.append(chunk)
+            while sum(len(c) for c in tail) > 65536 and len(tail) > 1:
+                tail.popleft()
+
+
+def run_watched(cmd, v4=False, info=None):
+    """Run the job at lower priority and measure what it really used. Returns (exit code, measurements).
+    v4 (owners under the v4 gate): the job leads its own process group, its whole tree and the shared daemons are
+    sampled every few seconds, its output is passed through and its tail kept (when the output isn't a terminal), and
+    what it leaves running is cleaned up. `info` receives "tail" (bytes) and "cleanup"."""
+    info = {} if info is None else info
     start, start_awake, _ = clocks()
     gpu, rates, last = [], [], [time.time(), 0.0]
     stop = threading.Event()
     job = None
+    tee = v4 and not _tty(sys.stdout)
+    pipes = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE) if tee else {}
+    sampler = Sampler() if v4 else None
     if IS_WIN:
-        p = subprocess.Popen(cmd, creationflags=0x00000004 | 0x00004000)  # suspended, below-normal priority
+        p = subprocess.Popen(cmd, creationflags=0x00000004 | 0x00004000, **pipes)  # suspended, below-normal priority
         try:
             job = _win_job_start(p)
         except RuntimeError:
             log_event("measure_off", why="the job object failed; the job ran unmeasured")
-            p = subprocess.Popen(cmd, creationflags=0x00004000)
+            for f in (p.stdout, p.stderr):
+                if f:
+                    f.close()
+            p = subprocess.Popen(cmd, creationflags=0x00004000, **pipes)
     else:
         import resource
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
-        p = subprocess.Popen(cmd, preexec_fn=lambda: os.nice(5))
+
+        def lower():
+            os.nice(5)
+            if v4:
+                os.setpgid(0, 0)                        # its own process group: its leftovers can be found
+        p = subprocess.Popen(cmd, preexec_fn=lower, **pipes)
+    tail, lock, pumps = collections.deque(), threading.Lock(), []
+    if tee:
+        for src, dst in ((p.stdout, sys.stdout), (p.stderr, sys.stderr)):
+            pumps.append(threading.Thread(target=_pump, args=(src, dst, tail, lock), daemon=True))
+            pumps[-1].start()
+    every = 5 if v4 else 15                             # v4 samples memory every 5 s; processor rate every 15 s
 
     def watch():
         n = 0
-        while not stop.wait(15):
+        while not stop.wait(2 if (v4 and n == 0) else every):
             n += 1
-            if job:
+            if sampler:
+                sampler.sample(None if IS_WIN else p.pid)
+            if job and n % (15 // every) == 0:
                 try:
                     c = _win_job_read(job, close=False)[0]
                     t = time.time()
@@ -1814,7 +2345,7 @@ def run_watched(cmd):
                         last[0], last[1] = t, c
                 except (OSError, AttributeError, ValueError):
                     pass
-            if n % 2 == 0:
+            if n % (30 // every) == 0:
                 g = gpu_percent()
                 if g is not None:
                     gpu.append(g)
@@ -1836,7 +2367,7 @@ def run_watched(cmd):
     if IS_WIN:
         if job:
             try:
-                cpu_s, peak, left = _win_job_read(job)
+                cpu_s, peak, left = _win_job_read(job, close=False)
             except (OSError, AttributeError, ValueError):
                 pass
     else:
@@ -1844,6 +2375,24 @@ def run_watched(cmd):
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu_s = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
         peak = after.ru_maxrss / (2 ** 30 if sys.platform == "darwin" else 2 ** 20)
+    if v4:
+        try:
+            info["cleanup"] = cleanup_after(p.pid, job, info.get("owner"), info.get("job"))
+        except Exception as e:                          # cleanup trouble never changes the job's result
+            log_event("cleanup_skipped", why="%s: %s" % (type(e).__name__, e))
+    if job:
+        try:
+            _win_api()["k"].CloseHandle(job)
+        except Exception:
+            pass
+    until = time.time() + 2                             # output still held open by a daemon doesn't hold us up
+    for th in pumps:
+        th.join(max(0.0, until - time.time()))
+    for f in (p.stdout, p.stderr):
+        if f and not any(th.is_alive() for th in pumps):
+            f.close()
+    with lock:
+        info["tail"] = b"".join(tail)
     m = {"wall_seconds": round(wall, 1)}
     if slept > SLEEP_GAP_SECONDS:
         m["slept_seconds"] = round(slept)
@@ -1851,6 +2400,16 @@ def run_watched(cmd):
         m.update(cpu_seconds=round(cpu_s, 1), avg_cores=round(cpu_s / wall, 2))
     if peak is not None:
         m["peak_mem_gb"] = round(peak, 2)
+    if sampler:
+        grew, names = sampler.growth()
+        if not IS_WIN:
+            m["tree_peak_gb"] = round(sampler.tree_peak, 2)
+        if grew:
+            m["daemon_mem_gb"] = round(grew, 2)
+            info["daemons"] = names
+        m["peak_mem_gb"] = round(max(peak or 0.0, sampler.tree_peak) + grew, 2)
+        if sampler.emergency:
+            m["mem_emergency"] = 1
     if rates:
         m["peak_cores"] = round(max(rates), 2)
     if left:
@@ -1911,7 +2470,10 @@ def snapshot(cfg):
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
         return out
     devices = []
-    for name, entry in sorted(cfg["resources"].items()):
+    held = {n for h in b["holds"] for n in (h.get("resources") or [])}
+    named = dict({n: {"note": BUILTIN.get(n) or ("Network port %d." % port_of(n) if port_of(n) else "")}
+                  for n in set(BUILTIN) | held}, **cfg["resources"])
+    for name, entry in sorted(named.items()):
         h = next((h for h in b["holds"] if name in (h.get("resources") or [])), None)
         devices.append({"name": name, "note": entry.get("note", ""), "gpu": bool(entry.get("gpu")),
                         "down": b["down"].get(name, {}).get("why"),
@@ -1922,8 +2484,9 @@ def snapshot(cfg):
                     "keep_memory_gb": m["keep_memory_gb"], "budget_cores": m["budget_cores"],
                     "budget_memory_gb": m["budget_memory_gb"]},
         "booked": {"cores": cpu, "memory_gb": round(mem, 1), "gpu": gpu},
-        "live": {"cpu_percent": lv["cpu"], "free_memory_gb": lv["avail_gb"], "gpu_percent": lv["gpu"]},
-        "mode": mode_now(),
+        "live": {"cpu_percent": lv["cpu"], "free_memory_gb": lv["avail_gb"], "gpu_percent": lv["gpu"],
+                 "memory_pressure": mem_state()["pressure"]},
+        "mode": mode_now(), "presence": presence(b),
         "running": [job(h) for h in b["holds"]],
         "waiting": [job(q, True) for q in sorted(b["queue"], key=lambda q: q["since"])],
         "resources": devices, "week": week(),
@@ -1954,7 +2517,7 @@ def status_text(cfg):
 
 def history(days):
     w = week(days)
-    print("Studio Lock history, last %d days (%s)" % (days, path("history.jsonl")))
+    print("Studio Lock history, last %d days (%s)" % (days, history_path()))
     print("  %-24s %5s %7s %8s %6s %6s %6s" % ("owner", "jobs", "hours", "waited", "long", "failed", "stuck"))
     for o, a in sorted(w["owners"].items(), key=lambda kv: -kv[1]["hours"]):
         print("  %-24s %5d %7.1f %7.0fm %6d %6d %6d" % (o[:24], a["jobs"], a["hours"], a["waited_minutes"],
@@ -2137,11 +2700,11 @@ def mark(resource, why=None):
         save_board(b)
     if why is not None:
         log_event("down", resource=resource, why=why)
-        print("studio_lock: %s is down (%s); jobs that need it are told so until `up %s`" % (resource, why, resource))
+        say("%s is down (%s); jobs that need it are told so until `up %s`" % (resource, why, resource), state="down")
     else:
         mins = minutes_since(since) if since else None
         log_event("up", resource=resource, down_minutes=round(mins, 1) if mins else None)
-        print("studio_lock: %s is working again" % resource)
+        say("%s is working again" % resource, state="up")
 
 
 # ================================================================ Studio Lock 4: output that never crashes
@@ -2165,7 +2728,7 @@ def safe_output():
 # If the Windows side can't be started, Studio Lock works here on its own as before (the job always runs).
 
 SCRIPT_FILE = os.path.abspath(__file__)
-WSL_PATH_VARS = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD")
+WSL_PATH_VARS = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY")
 WSL_STAND_IN = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read()"
 WSL_NOT_FOUND = (9009, 9009 & 0xFF)   # the exit code of the Microsoft Store's "Python was not found" stand-in
 
@@ -2331,6 +2894,18 @@ def _wsl_run(py, script, argv, i):
     """`run`: booked on the Windows board (held by the stand-in), run and measured here, released there."""
     end = argv.index("--")
     head, command = argv[:end], argv[end + 1:]
+    try:                                                # zero flags: worked out here, where the command and folder are
+        mins = option(head, "--minutes")
+        a = argparse.Namespace(owner=option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER"),
+                               job=option(head, "--job"), minutes=float(mins) if mins else None,
+                               task_type=option(head, "--type"))
+        cmd_key = zero_flags(a, command)
+        for name, value in (("--owner", a.owner), ("--job", a.job), ("--minutes", "%g" % a.minutes),
+                            ("--type", a.task_type), ("--cmd-key", cmd_key)):
+            if value and option(head, name) is None:
+                head = with_option(head, name, value)
+    except Exception as e:
+        log_event("wsl_forward_failed", why="zero flags: %s: %s" % (type(e).__name__, e))
     stand, pid = _stand_in(py, subprocess.PIPE)
     try:
         ask = wsl_args(with_option(head[:i] + ["claim"] + head[i + 1:], "--pid", str(pid)))
@@ -2467,6 +3042,463 @@ def nap(seconds, deadline):
             log_event("restart_skipped", why="%s: %s" % (type(e).__name__, e))
 
 
+# ================================================================ Studio Lock 4: zero flags
+# `studio_lock run -- <command>` needs nothing else. The owner is STUDIO_LOCK_OWNER, else the calling agent (from its
+# environment or a parent process) plus the folder, else the folder. The type comes from the command, the job name is
+# the command's fingerprint (the same one the internal kit 3.0.3 writes as cmd_key), and the expected minutes are
+# learned, else the type's default.
+
+TYPE_MINUTES = {"build": 15, "test": 10, "capture": 5, "render": 30, "ai": 20, "install": 3, "other": 15}
+TEST_TOOLS = {"pytest", "jest", "vitest", "mocha", "unittest", "ctest", "phpunit", "rspec", "nextest"}
+BUILD_TOOLS = {"gradle", "gradlew", "xcodebuild", "msbuild", "make", "ninja", "cmake", "tsc", "webpack", "rollup"}
+AI_TOOLS = {"ollama", "comfy", "comfyui", "lms", "llama-server", "llama-cli"}
+RENDER_TOOLS = {"blender", "ffmpeg"}
+DAEMON_TOOLS = {"gradle", "gradlew", "kotlinc", "adb", "ollama", "docker", "docker-compose", "podman", "emulator"}
+AGENT_ENV = (("CLAUDECODE", "claude"), ("CLAUDE_CODE_ENTRYPOINT", "claude"), ("CODEX_SANDBOX", "codex"),
+             ("GEMINI_CLI", "gemini"), ("CURSOR_AGENT", "cursor"), ("OPENCODE", "opencode"))
+AGENT_PROGRAMS = {"claude", "codex", "gemini", "cursor-agent", "aider", "goose", "opencode", "openclaw",
+                  "antigravity"}
+AGENT_SCRIPTS = (("claude-code", "claude"), ("@anthropic-ai/claude", "claude"), ("@openai/codex", "codex"),
+                 ("gemini-cli", "gemini"), ("cursor-agent", "cursor"), ("opencode-ai", "opencode"))
+
+
+def cmd_fingerprint(cmd):
+    """The folder plus the command with numbers and paths reduced, e.g. 'base: npm run test:e#e'. The same format as
+    the internal kit 3.0.3's cmd_key, so its history teaches Studio Lock 4. Never raises."""
+    try:
+        parts = []
+        for i, x in enumerate([str(x) for x in cmd[:12]]):
+            if i == 0 or "/" in x or "\\" in x:
+                x = os.path.basename(x.rstrip("/\\")) or x
+            if i == 0:
+                x = os.path.splitext(x)[0].lower()
+            parts.append(re.sub(r"\d+", "#", x)[:60])
+        return ("%s: %s" % (os.path.basename(os.getcwd()).lower(), " ".join(parts)))[:240]
+    except Exception:
+        return None
+
+
+def words(cmd):
+    """The command's words, lowercase, paths and program extensions stripped; `sh -c "..."` strings split too."""
+    out = []
+    for x in cmd[:16]:
+        for w in str(x).split():
+            w = os.path.basename(w.rstrip("/\\")) or w
+            out.append(re.sub(r"\.(exe|bat|cmd|ps1|sh|js|mjs|cjs|py)$", "", w.lower()))
+    return out
+
+
+def infer_type(cmd):
+    w = words(cmd)
+    s = set(w)
+    if s & TEST_TOOLS or any(re.match(r"^:?([\w.-]+:)*test", x) for x in w[1:]):
+        return "test"
+    if s & BUILD_TOOLS or any(x == "build" or x.startswith(("build:", "assemble", "bundle")) for x in w[1:]):
+        return "build"
+    if s & AI_TOOLS or any(x.startswith("llama") for x in w):
+        return "ai"
+    return "render" if s & RENDER_TOOLS else "other"
+
+
+def uses_daemon(cmd):
+    return bool(set(words(cmd)) & DAEMON_TOOLS)
+
+
+def agent_in(text):
+    low = (text or "").lower()
+    first = re.split(r"[\\/]", low.split()[0])[-1] if low.split() else ""
+    first = re.sub(r"\.(exe|cmd|js)$", "", first)
+    if first in AGENT_PROGRAMS:
+        return "cursor" if first == "cursor-agent" else first
+    return next((name for mark, name in AGENT_SCRIPTS if mark in low), None)
+
+
+def parent_agent(levels=8):
+    """The agent this command runs under, from its parent processes, or None."""
+    try:
+        if sys.platform.startswith("linux"):
+            pid = os.getppid()
+            for _ in range(levels):
+                with open("/proc/%d/cmdline" % pid, "rb") as f:
+                    hit = agent_in(f.read().replace(b"\0", b" ").decode("utf-8", "replace"))
+                if hit:
+                    return hit
+                with open("/proc/%d/stat" % pid, "rb") as f:
+                    pid = int(f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()[1])
+                if pid <= 1:
+                    return None
+            return None
+        t, pid = proc_table(), os.getppid()
+        for _ in range(levels):
+            if pid not in t:
+                return None
+            hit = agent_in(t[pid][3])
+            if hit:
+                return hit
+            pid = t[pid][0]
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def infer_owner(env=None):
+    env = os.environ if env is None else env
+    if env.get("STUDIO_LOCK_OWNER"):
+        return env["STUDIO_LOCK_OWNER"]
+    try:
+        folder = os.path.basename(os.getcwd().rstrip("/\\")).lower() or "home"
+    except OSError:
+        folder = "home"
+    agent = next((a for k, a in AGENT_ENV if env.get(k)), None) or parent_agent()
+    return "%s@%s" % (agent, folder) if agent else folder
+
+
+def learned_v4(owner, task_type, job, cmd_key, crowded=None):
+    """What the history says this job costs, from the most specific match with 3 or more clean runs: the command
+    fingerprint, then the job name, then this owner's jobs of this type. Memory is a high quantile of the peaks (the
+    90th percentile of the last 10) with a safety margin; minutes are the median, from runs alone or crowded to match
+    the moment when there are enough of those. None when nothing matches."""
+    learn = learned_stats().get("learn", {})
+    labels = (["this exact command"] if cmd_key else []) + ["this job", "this owner's %s jobs" % task_type]
+    for label, key in zip(labels, learn_keys(owner, task_type, job, cmd_key)):
+        rows = learn.get(key, [])
+        mems = [r[0] for r in rows if r[0] is not None][-10:]
+        if len(mems) < 3:
+            continue
+        cores = [r[1] for r in rows if r[1] is not None][-10:]
+        mins = [r[2] for r in rows if r[2] is not None]
+        near = [r[2] for r in rows if r[2] is not None and r[3] is crowded] if crowded is not None else []
+        mins = (near if len(near) >= 3 else mins)[-10:]
+        return {"mem_gb": max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2),
+                "cpu": max(1, int(math.ceil(quantile(cores, 0.5)))) if cores else None,
+                "gpu": any((r[4] or 0) >= 50 for r in rows[-10:]),
+                "minutes": round(quantile(mins, 0.5), 1) if len(mins) >= 3 else None,
+                "basis": "the learned peak of %d runs of %s" % (len(mems), label)}
+    return None
+
+
+def type_default(task_type, m):
+    """A type's default (cores, memory GB, graphics), scaled down on machines with 16 GB or less."""
+    cpu, mem, gpu = TYPES.get(task_type, TYPES["other"])
+    if m["memory_gb"] <= 16:
+        mem = max(1.0, round(mem * m["memory_gb"] / 16, 1))
+    return cpu, mem, gpu
+
+
+def job_cost_v4(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False, cmd_key=None, command=None):
+    m = machine(cfg, v4=True)
+    d_cpu, d_mem, d_gpu = type_default(task_type, m)
+    got = learned_v4(owner, task_type, job, cmd_key)
+    src, basis = "default", "the default for %s jobs" % task_type
+    if got:
+        src, basis = "measured", got["basis"]
+        d_mem, d_cpu, d_gpu = got["mem_gb"], got["cpu"] or d_cpu, d_gpu or got["gpu"]
+    if uses_daemon(command or str(job).split()):       # daemons hide work outside the job: never below the default
+        t_cpu, t_mem, _ = type_default(task_type, m)
+        if d_mem < t_mem or d_cpu < t_cpu:
+            d_mem, d_cpu = max(d_mem, t_mem), max(d_cpu, t_cpu)
+            basis += ", raised to the %s default because it uses a shared daemon" % task_type
+    if cpu is not None or mem is not None or gpu:
+        src, basis = "given", "what the agent asked for"
+    named_gpu = any((cfg["resources"].get(n) or {}).get("gpu") for n in names)
+    return {"cpu": min(m["cores"], max(1, int(cpu if cpu is not None else d_cpu))),
+            "mem_gb": min(m["budget_memory_gb"], max(0.5, float(mem if mem is not None else d_mem))),
+            "gpu": bool(gpu or d_gpu or named_gpu), "source": src, "basis": basis}
+
+
+# ================================================================ Studio Lock 4: desktop, clipboard and ports
+# Any job can name these without setting them up. `desktop` is the mouse, keyboard and screen (computer-use and
+# browser agents fight over them); `clipboard` is the clipboard; `port-3000` is network port 3000 (worktrees share
+# ports, so two dev servers collide). One job at a time each. A port also counts as taken when something already
+# listens on it.
+
+BUILTIN = {"desktop": "The mouse, keyboard and screen, for computer-use and browser agents.",
+           "clipboard": "The clipboard."}
+
+
+def port_of(name):
+    m = re.match(r"^port-(\d{1,5})$", name or "")
+    return int(m.group(1)) if m and 0 < int(m.group(1)) < 65536 else None
+
+
+def port_listening(port):
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, port), timeout=0.2):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def presence(b):
+    """Is the person at the computer? {"state": active|away|unknown, "idle_seconds", "why"}. While a job holds the
+    desktop, input may be the agent's own, so it reads unknown."""
+    h = next((h for h in b["holds"] if "desktop" in (h.get("resources") or [])), None)
+    if h:
+        return {"state": "unknown", "idle_seconds": None,
+                "why": "%s holds the desktop, so mouse and keyboard input may be the agent's" % h.get("owner")}
+    idle = None
+    try:
+        if IS_WIN:
+            import ctypes
+
+            class LII(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+            li = LII()
+            li.cbSize = ctypes.sizeof(li)
+            if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
+                idle = ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
+        elif sys.platform == "darwin":
+            out = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True,
+                                 timeout=5).stdout
+            m = re.search(r'"HIDIdleTime" = (\d+)', out)
+            idle = int(m.group(1)) / 1e9 if m else None
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        idle = None
+    if idle is None:
+        return {"state": "unknown", "idle_seconds": None, "why": "this system doesn't say"}
+    return {"state": "active" if idle < 300 else "away", "idle_seconds": round(idle), "why": None}
+
+
+# ================================================================ Studio Lock 4: why a job failed
+# When a run ends badly, the tail of its output is matched against a small table, and the answer says why in plain
+# words, what else was running, and what to do next. An adb device that says "offline" is marked down.
+
+EXPLAIN = (
+    ("out_of_memory", r"out ?of ?memory|outofmemoryerror|java heap space|cannot allocate memory|\benomem\b|"
+                      r"memoryerror|heap out of memory|bad_alloc", "it ran out of memory"),
+    ("port_in_use", r"address already in use|eaddrinuse|port \d+ is (already )?in use|"
+                    r"only one usage of each socket address", "a network port it needs is already taken"),
+    ("device", r"device (?:'[^']*' )?(?:offline|not found)|no devices/emulators found|install_failed_\w+|"
+               r"device unauthorized", "the phone or emulator wasn't usable"),
+    ("disk_full", r"no space left on device|\benospc\b|not enough space on the disk|disk (is )?full",
+     "the disk is full"),
+)
+
+
+def explain_failure(code, tail, others, names, cfg):
+    """{"why_code", "why", "next", "evidence", "down"} for a failed run, or None when nothing matches."""
+    text = (tail or b"")[-16384:].decode("utf-8", "replace")
+    low = text.lower()
+    hit = None
+    for why_code, rx, why in EXPLAIN:
+        m = re.search(rx, low)
+        if m:
+            line = low[:m.end()].rsplit("\n", 1)[-1] + low[m.end():].split("\n", 1)[0]
+            hit = {"why_code": why_code, "why": why, "evidence": line.strip()[:160], "down": []}
+            break
+    if hit is None and code in (-9, 137):
+        hit = {"why_code": "killed", "why": "it was killed (signal 9), most often by the system when memory runs out",
+               "evidence": "exit %d" % code, "down": []}
+    if hit is None:
+        return None
+    w = hit["why_code"]
+    if w in ("out_of_memory", "killed"):
+        big = sorted(others, key=lambda h: -float(h.get("mem_gb") or 0))[:3]
+        if big:
+            hit["why"] += "; running at the same time: " + ", ".join(
+                "%s %r (%.0f GB)" % (h.get("owner"), h.get("job"), float(h.get("mem_gb") or 0)) for h in big)
+            hit["next"] = ("Retry when those end (about %s). Studio Lock books more memory for it next time." %
+                           min(ends_at(h) for h in big))
+        else:
+            hit["next"] = "Retry; Studio Lock books more memory for it next time. Close large apps if it fails again."
+    elif w == "port_in_use":
+        m = re.search(r"(?:port|:)\s*(\d{2,5})\b", hit["evidence"])
+        hit["next"] = ("Stop whatever holds the port or use another one. Name the port as a resource (for example "
+                       "`run port-%s -- ...`) so jobs take turns." % (m.group(1) if m else "3000"))
+    elif w == "device":
+        hit["next"] = "Check the cable or restart the emulator, then run it again."
+        if "offline" in low:
+            res = cfg.get("resources") or {}
+            for n, e in sorted(res.items()):
+                if e.get("adb_serial") and (n in names or e["adb_serial"].lower() in low):
+                    mark(n, "adb says the device is offline")
+                    hit["down"].append(n)
+            if hit["down"]:
+                hit["next"] += " Marked %s down; run `studio_lock up %s` once it works." % (
+                    ", ".join(hit["down"]), hit["down"][0])
+    elif w == "disk_full":
+        try:
+            free = shutil.disk_usage(os.getcwd()).free / 2 ** 30
+            hit["next"] = "Free some disk space (%.1f GB free here now), then run it again." % free
+        except OSError:
+            hit["next"] = "Free some disk space, then run it again."
+    return hit
+
+
+# ================================================================ Studio Lock 4: sweep (report only)
+# What is left running or left behind that nobody seems to need: agent sessions and test workers whose parent is
+# gone, shared daemons and what they hold, and stale lock files from crashed processes. Studio Lock stops nothing
+# here; the person picks.
+
+LEFTOVER_RE = re.compile(r"jest-worker|vitest|tinypool|playwright|--headless|remote-debugging-port|esbuild --service|"
+                         r"gradleworkermain|tsserver|mcp-server|-mcp\b")
+
+
+def sweep(as_json=False):
+    t = proc_table()
+    booked = set()
+    try:
+        booked = {int(h.get("pid")) for h in load_board()["holds"] if str(h.get("pid")).isdigit()}
+    except BoardError:
+        pass
+    found = []
+    for pid, (ppid, _, rss, text) in sorted(t.items()):
+        if pid in booked or pid == os.getpid():
+            continue
+        orphan = ppid in (0, 1) or ppid not in t
+        d = daemon_name(text)
+        if d:
+            found.append({"kind": "daemon", "pid": pid, "what": text[:100], "memory_gb": rss and round(rss, 1),
+                          "note": "a shared %s daemon; it is meant to stay between jobs" % d})
+        elif orphan and (agent_in(text) or LEFTOVER_RE.search(text.lower())):
+            found.append({"kind": "orphan", "pid": pid, "what": text[:100], "memory_gb": rss and round(rss, 1),
+                          "note": "its parent is gone; if no agent needs it, stop it yourself"})
+    locks = [board_path() + ".lock"] + [os.path.join(home_dir(), "locks", f) for f in
+                                        (os.listdir(os.path.join(home_dir(), "locks"))
+                                         if os.path.isdir(os.path.join(home_dir(), "locks")) else [])]
+    git_lock = os.path.join(os.getcwd(), ".git", "index.lock")
+    for lp in locks + [git_lock]:
+        try:
+            age = (time.time() - os.path.getmtime(lp)) / 60
+            with open(lp, encoding="utf-8", errors="replace") as f:
+                body = f.read(4096)
+        except OSError:
+            continue
+        m = re.search(r'"pid"\s*:\s*(\d+)', body) or re.match(r"\s*(\d+)\s", body)
+        dead = m is not None and not pid_alive(int(m.group(1)))
+        stale = dead or (lp == git_lock and age > 10 and not any("git" == os.path.basename(
+            (r[3].split() or ["?"])[0]).lower().replace(".exe", "") for r in t.values()))
+        if stale:
+            found.append({"kind": "lock", "pid": None, "what": lp, "memory_gb": None,
+                          "note": "left by a process that is gone (%.0f min old); delete it if nothing is running"
+                                  % age})
+    if as_json:
+        print(json.dumps({"studio_lock": __version__, "found": found, "stopped": []}, indent=1))
+        return 0
+    print("Studio Lock sweep (report only; nothing was stopped or deleted)")
+    for f in found:
+        print("  %-7s %-7s %-60s %s" % (f["kind"], f["pid"] or "", f["what"][:60],
+                                        ("%.1f GB, " % f["memory_gb"] if f["memory_gb"] else "") + f["note"]))
+    if not found:
+        print("  nothing left behind")
+    return 0
+
+
+# ================================================================ Studio Lock 4: output for agents, and `run`
+
+OUT = {"json": False}
+
+
+def say(text, **data):
+    """One line for the agent. Every line says what to do next. With --json: one JSON object per line."""
+    if OUT["json"]:
+        print(json.dumps(dict({"studio_lock": __version__, "message": text}, **data)))
+    else:
+        print("studio_lock: " + text)
+    sys.stdout.flush()
+
+
+def zero_flags(a, command):
+    """Fill in what `run` wasn't told: owner, type, job name, minutes. Returns the command's fingerprint."""
+    cmd_key = cmd_fingerprint(command)
+    a.owner = a.owner or infer_owner()
+    a.task_type = a.task_type or infer_type(command)
+    if not a.job:
+        a.job = cmd_key or " ".join(command)[:80]
+    if a.minutes is None:
+        got = learned_v4(a.owner, a.task_type, a.job, cmd_key) if v4_owner(a.owner) else None
+        if not got:
+            k = planner_knowledge()
+            mins, _, src = k.minutes(fingerprint(a.owner, a.task_type, a.job), a.owner, a.task_type, None)
+            a.minutes = mins if src.startswith("learned") else TYPE_MINUTES.get(a.task_type, 15)
+        else:
+            a.minutes = got["minutes"] or TYPE_MINUTES.get(a.task_type, 15)
+        a.minutes = min(MAX_HOLD_MINUTES, max(1.0, round(a.minutes, 1)))
+    return cmd_key
+
+
+def run_command(cfg, a, command):
+    try:
+        cmd_key = zero_flags(a, command)
+        v4 = v4_owner(a.owner)
+        h = claim(cfg, a.owner, a.job, a.minutes, os.getpid(), a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait,
+                  via="run", cmd_key=cmd_key, command=command)
+    except (SystemExit, KeyboardInterrupt, BoardError):
+        raise
+    except Exception as e:                              # Studio Lock's own trouble never stops the job
+        why = "%s: %s" % (type(e).__name__, e)
+        try:
+            log_event("ran_unbooked", owner=a.owner, job=a.job, why=why)
+        except Exception:
+            pass
+        say("ran unbooked because Studio Lock hit an error (%s). Your command runs now without a booking." % why,
+            state="ran_unbooked", why=why)
+        try:
+            return subprocess.call(command)
+        except OSError as e2:
+            say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
+            return 127
+    if not h:
+        return BUSY
+    say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; the booking ends when it does."
+        % (h["cpu"], "" if h["cpu"] == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job, h["id"],
+           a.owner), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
+        cpu=h["cpu"], mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"))
+    info = {"owner": a.owner, "job": a.job}
+    code, measured, outcome, t0 = None, None, "stopped", time.time()
+    try:
+        code, measured = run_watched(command, v4=v4, info=info)
+        outcome = "ok" if code == 0 else "failed"
+        return code
+    except OSError as e:
+        say("the command could not start (%s). Check the command and run it again." % e, state="not_started")
+        code, outcome = 127, "failed"
+        return 127
+    finally:
+        finish_run(cfg, a, h, code, measured, outcome, info, time.time() - t0)
+
+
+def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
+    """Explain, release and report. Nothing in here can change the job's exit code."""
+    hit = None
+    if code not in (0, None, 127):
+        try:
+            b = load_board()
+            others = [x for x in b["holds"] if x.get("id") != h["id"]]
+            hit = explain_failure(code, info.get("tail"), others, a.resources, cfg)
+        except Exception as e:
+            log_event("explain_skipped", why="%s: %s" % (type(e).__name__, e))
+    extra = {"why": hit["why_code"]} if hit else {}
+    release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
+    try:
+        stopped = [c for c in info.get("cleanup") or [] if c[2] == "stopped"]
+        kept = [c for c in info.get("cleanup") or [] if c[2] != "stopped"]
+        if stopped or kept:
+            bits = (["stopped %d process(es) the job left running (%s)" % (len(stopped), ", ".join(
+                "%d %s" % (p, os.path.basename(w.split()[0]) if w.split() else "?") for p, w, _ in stopped[:5]))]
+                if stopped else []) + (["kept %s" % ", ".join("%d (%s)" % (p, why[6:]) for p, _, why in kept[:5])]
+                                       if kept else [])
+            say("cleanup: %s. Nothing to do." % "; ".join(bits), state="cleanup",
+                stopped=[c[0] for c in stopped], kept=[c[0] for c in kept])
+        mins = round(seconds / 60, 1)
+        if code == 0:
+            say("%r finished (exit 0) in %s min; its booking is released. Nothing else to do." % (a.job, mins),
+                state="finished", exit_code=0, minutes=mins, owner=a.owner, booking=h["id"])
+        elif hit:
+            say("%r failed (exit %s). Why: %s (\"%s\"). Next: %s" % (a.job, code, hit["why"], hit["evidence"],
+                                                                     hit["next"]),
+                state="failed", exit_code=code, minutes=mins, why=hit["why_code"], explanation=hit["why"],
+                evidence=hit["evidence"], next=hit["next"], marked_down=hit["down"])
+        elif code is not None:
+            say("%r failed (exit %s) after %s min; its booking is released. Next: read the error in the output "
+                "above, fix it, and run it again." % (a.job, code, mins), state="failed", exit_code=code,
+                minutes=mins)
+    except Exception as e:
+        log_event("report_skipped", why="%s: %s" % (type(e).__name__, e))
+
+
 # ---------------------------------------------------------------- commands
 
 def main(argv=None):
@@ -2478,26 +3510,38 @@ def main(argv=None):
     st = sub.add_parser("status", help="what's running, what's free, who waits")
     st.add_argument("--json", action="store_true")
 
-    def job_args(p):
-        p.add_argument("resources", nargs="*", help="devices or tools this job needs to itself (optional)")
-        p.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"), help="who is asking")
-        p.add_argument("--job", required=True, help="a few words on what the job is")
-        p.add_argument("--minutes", type=float, required=True, help="your honest estimate")
-        p.add_argument("--type", dest="task_type", choices=sorted(TYPES), default="other")
+    def job_args(p, zero=False):
+        p.add_argument("resources", nargs="*", help="devices or tools this job needs to itself (optional): a "
+                       "configured device, desktop (mouse and keyboard), clipboard, or port-NNNN (a network port)")
+        p.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"),
+                       help="who is asking" + (" (default: STUDIO_LOCK_OWNER, else agent@folder)" if zero else ""))
+        p.add_argument("--job", required=not zero, help="a few words on what the job is" + (
+            " (default: the command)" if zero else ""))
+        p.add_argument("--minutes", type=float, required=not zero, help="your honest estimate" + (
+            " (default: learned from past runs, else the type's usual)" if zero else ""))
+        p.add_argument("--type", dest="task_type", choices=sorted(TYPES), default=None if zero else "other",
+                       help="the kind of job" + (" (default: worked out from the command)" if zero else ""))
         p.add_argument("--cpu", type=int, help="cores, if the job needs more than its type's default")
         p.add_argument("--mem", type=float, help="memory in GB, if the job needs more than its type's default")
         p.add_argument("--gpu", action="store_true", help="the job needs the graphics card")
         p.add_argument("--wait", type=float, default=0, help="minutes to wait on purpose if busy (at most 60)")
+        p.add_argument("--json", action="store_true", help="one JSON object per Studio Lock line")
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
     c.add_argument("--pid", type=int, required=True, help="the job's process id")
-    r = sub.add_parser("run", help="book a share, run the command, release when it ends (even if it fails)")
-    job_args(r)
+    c.add_argument("--cmd-key", help=argparse.SUPPRESS)
+    r = sub.add_parser("run", help="book a share, run the command, release when it ends (even if it fails)",
+                       description="Zero flags work: `studio_lock run -- <command>`. Exit 75 means busy: do other "
+                       "work and run the same command again later. Any other exit code is the command's own.")
+    job_args(r, zero=True)
     rl = sub.add_parser("release", help="release a booking")
     rl.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"))
     rl.add_argument("--hold", help="the booking id (default: this owner's newest claim)")
     rl.add_argument("--all", action="store_true", help="everything this owner holds")
     rl.add_argument("--outcome", choices=["ok", "failed", "stopped"], default="ok")
+    rl.add_argument("--json", action="store_true", help="one JSON object per Studio Lock line")
+    sw = sub.add_parser("sweep", help="what was left running or left behind (report only; stops nothing)")
+    sw.add_argument("--json", action="store_true")
     db = sub.add_parser("dashboard", help="the live page, on this computer only")
     db.add_argument("--port", type=int, default=8765)
     db.add_argument("--open", action="store_true", help="open it in the browser")
@@ -2539,11 +3583,12 @@ def main(argv=None):
         i = argv.index("--")
         argv, command = argv[:i], argv[i + 1:]
     a = ap.parse_args(argv)
+    OUT["json"] = bool(getattr(a, "json", False)) and a.cmd in ("run", "claim", "release")
     cp = config_path(a.config)
     if a.cmd in ("status", "claim", "run") and load_config(cp).get("auto_detect", True):
         merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
     cfg = load_config(cp)
-    if a.cmd in ("claim", "run", "release") and not a.owner:
+    if a.cmd in ("claim", "release") and not a.owner:
         ap.error("--owner is required (or set STUDIO_LOCK_OWNER)")
     try:
         if a.cmd == "status":
@@ -2555,26 +3600,21 @@ def main(argv=None):
         if a.cmd == "claim":
             via = "run" if os.environ.pop("STUDIO_LOCK_VIA", "") == "run" else "claim"   # a run from WSL
             h = claim(cfg, a.owner, a.job, a.minutes, a.pid, a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait,
-                      via=via)
+                      via=via, cmd_key=a.cmd_key)
             if not h:
                 return BUSY
-            print("studio_lock: booked %d core%s, %.0f GB%s for %r (booking %s)" % (
-                h["cpu"], "" if h["cpu"] == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job, h["id"]))
+            say("booked %d core%s, %.0f GB%s for %r (booking %s). Start the job now; the booking ends when process %d "
+                "does, or release it sooner with `release --owner %s --hold %s`." % (
+                    h["cpu"], "" if h["cpu"] == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job,
+                    h["id"], a.pid, a.owner, h["id"]), state="booked", booking=h["id"], owner=a.owner, cpu=h["cpu"],
+                mem_gb=h["mem_gb"], gpu=h["gpu"], basis=h.get("cost_basis"))
             return 0
         if a.cmd == "run":
             if not command:
-                sys.exit("studio_lock: put the command to run after --")
-            h = claim(cfg, a.owner, a.job, a.minutes, os.getpid(), a.task_type, a.resources, a.cpu, a.mem, a.gpu,
-                      a.wait, via="run")
-            if not h:
-                return BUSY
-            code, measured, outcome = None, None, "stopped"
-            try:
-                code, measured = run_watched(command)
-                outcome = "ok" if code == 0 else "failed"
-                return code
-            finally:
-                release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured)
+                sys.exit("studio_lock: put the command to run after --, for example: studio_lock run -- npm test")
+            return run_command(cfg, a, command)
+        if a.cmd == "sweep":
+            return sweep(a.json)
         if a.cmd == "release":
             code, measured = forwarded_measurements()
             return release(a.owner, a.hold, a.all, a.outcome, exit_code=code, measured=measured)
@@ -2650,7 +3690,7 @@ def main(argv=None):
             print("studio_lock: wrote %s. Edit it to match your computer." % cp)
             return 0
     except BoardError as e:
-        print("studio_lock: BUSY, %s. Try again in a moment." % e)
+        say("BUSY, %s. Try again in a moment." % e, state="busy", why=str(e), exit_code=BUSY)
         return BUSY
     return 0
 
