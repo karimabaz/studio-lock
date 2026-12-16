@@ -2738,16 +2738,20 @@ def _out_file(name):
     return p, os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
 
 
-def job_env(token=None):
-    """The one place a job's environment is built: the caller's own, plus Studio Lock's few additions. Never written
-    to the board, a ticket, a log or the history. Today the only addition is macOS's leftover marker; later
-    milestones add their defaults here (never over a value the caller set)."""
+def job_env(token=None, width=None):
+    """The one place a job's environment is built: the caller's own, plus Studio Lock's few additions: macOS's
+    leftover marker, and a gated owner's width defaults (job_width), never over a value the caller set. Never written
+    to the board, a ticket, a log or the history."""
     env = dict(os.environ)
     for k in ("STUDIO_LOCK_RUNNER_FORK", "STUDIO_LOCK_WAIT_UNTIL", "STUDIO_LOCK_MEASURED", "STUDIO_LOCK_WSL_BUSY",
               "STUDIO_LOCK_FROM_WSL", "STUDIO_LOCK_TICKET_NEXT"):
         env.pop(k, None)                                # Studio Lock's own hand-offs stay with Studio Lock
     if token:
         env["STUDIO_LOCK_JOB"] = token                  # macOS: its processes inherit it, so leftovers are found
+    if width:
+        width["set"] = {k: v for k, v in width["vars"].items() if k not in env}
+        if not width["observe"]:
+            env.update(width["set"])
     return env
 
 
@@ -2798,7 +2802,7 @@ def _subreaper():
         pass
 
 
-def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None):
+def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, width=None):
     """Run the job at lower priority and measure what it really used. Returns (exit code, measurements).
     The job keeps the terminal experience: it stays in Studio Lock's process group (so a terminal's Ctrl+C, Ctrl+Z
     and keyboard reach it, and a harness that stops the group stops it too), its input is always inherited, and an
@@ -2824,7 +2828,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None):
                 streams[n] = fh
     sampler = Sampler(cmd) if v4 else None
     token = uuid.uuid4().hex[:16] if v4 and sys.platform == "darwin" else None
-    streams["env"] = job_env(token)
+    streams["env"] = job_env(token, width)
     if v4 and sys.platform.startswith("linux") and _restart["argv"] is not None:   # only as a program of its own
         _subreaper()
     try:
@@ -4137,14 +4141,17 @@ def run_command(cfg, a, command):
             return 127
     if not h:
         return BUSY
-    say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; nothing to do until it ends."
+    w, wtext = width_note(cfg, h, a.owner, a.job) if v4 else (None, "")
+    say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; nothing to do until it ends.%s"
         % (asked_cpu(h), "" if asked_cpu(h) == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job,
-           h["id"], a.owner), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
-        cpu=asked_cpu(h), mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"))
+           h["id"], a.owner, wtext), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
+        cpu=asked_cpu(h), mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"),
+        width=w["set"] if w else None)
     info = {"owner": a.owner, "job": a.job, "hold": h["id"]}
     code, measured, outcome, t0 = None, None, "stopped", time.time()
     try:
-        code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid))
+        code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid),
+                                     width=w)
         outcome = "ok" if code == 0 else "failed"
         return code
     except OSError as e:
@@ -4152,6 +4159,7 @@ def run_command(cfg, a, command):
         code, outcome = 127, "failed"
         return 127
     finally:
+        release_lease(w)
         finish_run(cfg, a, h, code, measured, outcome, info, time.time() - t0)
 
 
@@ -4966,7 +4974,9 @@ def run_ticket(tid, command):
               **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {}))
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
-    say("started %r (booking %s)." % (a.job, h["id"]), state="started", booking=h["id"])
+    w, wtext = width_note(cfg, h, a.owner, a.job) if v4 else (None, "")
+    say("started %r (booking %s).%s" % (a.job, h["id"], wtext), state="started", booking=h["id"],
+        width=w["set"] if w else None)
 
     def started(pid):
         t.update(job_pid=pid, job_pid_start=pid_start(pid))
@@ -4982,13 +4992,14 @@ def run_ticket(tid, command):
     out = os.fdopen(append_fd(ticket_file(tid, "log")), "ab")
     try:
         code, measured = run_watched(command, v4=v4, info=info, out=out, on_start=started,
-                                     log=ticket_file(tid, "log"))
+                                     log=ticket_file(tid, "log"), width=w)
         outcome = "ok" if code == 0 else "failed"
     except OSError as e:
         say("the command could not start (%s)." % e, state="not_started")
         code, outcome = 127, "failed"
     finally:
         out.close()
+        release_lease(w)
         hit = finish_run(cfg, a, h, code, measured, outcome, info, time.time() - t0)
         t.update(state="done" if code == 0 else "failed", exit_code=code, ended=iso(),
                  minutes_ran=round((time.time() - t0) / 60, 1))
@@ -5775,6 +5786,191 @@ def _win_task_exists():
                               timeout=20).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+# ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
+# Most tools start one worker per processor thread, so five agents' jobs each try to take the whole computer. A gated
+# owner's job gets a width that fits its share: the shared cores divided by the jobs running (the person's share kept
+# out), through settings these tools already read by themselves. Only defaults: a variable the caller set is left
+# alone, the command line is never touched, every setting is shown in the job's own output, and `width off` turns it
+# all off. The make jobserver is one pool for the whole computer: a named pipe (fifo) in Studio Lock's folder on
+# Linux and macOS, a named semaphore on Windows, holding one token per shared core but one (each client has one
+# implicit slot, per the GNU make manual). GNU make 4.4+, Ninja 1.13+, Cargo, rustc and GCC's link-time step join it.
+# GNU make 4.2 and 4.3 stop with an error on a fifo jobserver, so none is offered while one of those is on PATH. The
+# pool is refilled whenever no job holds it (a pipe keeps nothing once nobody has it open; a Windows semaphore ends
+# with its last handle), so tokens a crashed client took come back as soon as the computer has no job running.
+# The table is plain data so the tool catalog (milestone 4b) can carry more knobs.
+
+WIDTH_VARS = (                                          # (variable, what reads it)
+    ("PYTEST_XDIST_AUTO_NUM_WORKERS", "pytest-xdist's -n auto"),
+    ("PYTHON_CPU_COUNT", "Python 3.13+: os.cpu_count() and default pool sizes"),
+    ("CMAKE_BUILD_PARALLEL_LEVEL", "cmake --build"),
+    ("CTEST_PARALLEL_LEVEL", "ctest"),
+    ("CARGO_BUILD_JOBS", "cargo"),
+    ("GOMAXPROCS", "Go programs"),
+    ("RAYON_NUM_THREADS", "Rust programs using rayon"),
+    ("OMP_NUM_THREADS", "OpenMP"),
+    ("MKL_NUM_THREADS", "Intel MKL"),
+    ("OPENBLAS_NUM_THREADS", "OpenBLAS"),
+    ("NUMEXPR_MAX_THREADS", "numexpr"),
+    ("VECLIB_MAXIMUM_THREADS", "Apple Accelerate"),
+)
+
+
+def make_ok():
+    """True unless a GNU make on PATH would stop on the jobserver (4.2 and 4.3 on Linux and macOS). No make at all is
+    fine (Ninja and Cargo still join). Cached by the programs' paths and times."""
+    if IS_WIN:
+        return True                                     # every Windows GNU make reads (or ignores) the semaphore
+    found = sorted({os.path.realpath(p) for p in (shutil.which(n) for n in ("make", "gmake")) if p})
+    try:
+        key = [[p, os.path.getmtime(p)] for p in found]
+    except OSError:
+        return False
+    c = _read_json(path("make.json"), {}) or {}
+    if c.get("key") == key:
+        return bool(c.get("ok"))
+    ok = True
+    for p in found:
+        if sys.platform == "darwin" and p.startswith("/usr/bin/"):
+            continue                                    # Apple's GNU make 3.81 (running it may offer an installer)
+        try:
+            out = subprocess.run([p, "--version"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+            break
+        m = re.search(r"GNU Make (\d+)\.(\d+)", out)
+        if not m or (4, 2) <= (int(m.group(1)), int(m.group(2))) < (4, 4):
+            ok = False
+            break
+    try:
+        write_json(path("make.json"), {"key": key, "ok": ok})
+    except OSError:
+        pass
+    return ok
+
+
+def jobserver_lease(cores):
+    """Join the computer's make jobserver for one job: {"flags": the MAKEFLAGS value, "tokens"} plus what keeps it
+    open, or None where there can't be one."""
+    tokens = max(1, int(cores) - 1)
+    try:
+        if not make_ok():
+            return None
+        if IS_WIN:
+            import ctypes
+            import hashlib
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CreateSemaphoreW.restype = wintypes.HANDLE
+            k.CreateSemaphoreW.argtypes = [ctypes.c_void_p, wintypes.LONG, wintypes.LONG, wintypes.LPCWSTR]
+            name = "studio_lock_jobserver_" + hashlib.sha1(home_dir().lower().encode("utf-8")).hexdigest()[:8]
+            h = k.CreateSemaphoreW(None, tokens, tokens, name)     # an existing one keeps its count
+            return {"handle": h, "flags": " -j%d --jobserver-auth=%s" % (tokens + 1, name), "tokens": tokens} \
+                if h else None
+        import stat
+        fifo = path("jobserver.fifo")
+        if re.search(r"\s", fifo):
+            return None                                 # MAKEFLAGS is split at spaces
+        with BoardLock(path("jobserver.lock"), wait=5):
+            if not os.path.exists(fifo):
+                os.mkfifo(fifo, 0o600)
+            s = os.lstat(fifo)
+            if not stat.S_ISFIFO(s.st_mode) or s.st_uid != os.getuid():
+                return None
+            r = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            d = _read_json(path("jobserver.json"), {}) or {}
+            holders = [x for x in d.get("holders") or [] if not proc_gone(x[0], x[1])]
+            if not holders:                             # nobody holds it: start the pool full
+                try:
+                    while os.read(r, 4096):
+                        pass
+                except BlockingIOError:
+                    pass
+                os.write(w, b"+" * tokens)
+                d["tokens"] = tokens
+            me = os.getpid()
+            write_json(path("jobserver.json"), {"holders": holders + [[me, pid_start(me)]],
+                                                "tokens": d.get("tokens", tokens)})
+        n = int(d.get("tokens", tokens))
+        return {"fds": (r, w), "flags": " -j%d --jobserver-auth=fifo:%s" % (n + 1, fifo), "tokens": n}
+    except (OSError, BoardError, AttributeError, ValueError, ImportError):
+        return None
+
+
+def release_lease(w):
+    lease = (w or {}).get("lease")
+    if not lease:
+        return
+    try:
+        if "handle" in lease:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(lease["handle"]))
+            return
+        with BoardLock(path("jobserver.lock"), wait=5):
+            d = _read_json(path("jobserver.json"), {}) or {}
+            d["holders"] = [x for x in d.get("holders") or [] if x[0] != os.getpid() and not proc_gone(x[0], x[1])]
+            write_json(path("jobserver.json"), d)
+    except (OSError, BoardError, AttributeError):
+        pass
+    finally:
+        for fd in lease.get("fds") or ():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def job_width(cfg, h):
+    """The width settings for a gated owner's job, or None. job_env applies them (only where the caller set none)."""
+    if not v4_owner(h.get("owner")) or cfg.get("width") is False:
+        return None
+    pr = load_priorities()
+    if setting("width", pr) != "on":
+        return None
+    m = machine(cfg, v4=True)
+    try:
+        n = max(1, sum(1 for x in load_board()["holds"] if not x.get("paused")))
+    except BoardError:
+        n = 1
+    width = max(1, m["budget_cores"] // n)
+    w = {"n": width, "of": m["budget_cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,
+         "vars": {k: str(width) for k, _ in WIDTH_VARS if k != "VECLIB_MAXIMUM_THREADS" or sys.platform == "darwin"}}
+    if "MAKEFLAGS" not in os.environ:
+        lease = None if w["observe"] else jobserver_lease(m["budget_cores"])
+        if lease:
+            w["lease"], w["vars"]["MAKEFLAGS"] = lease, lease["flags"]
+    return w
+
+
+def width_text(w):
+    if not w or not (w["set"] or set(w["vars"]) - set(w["set"])):
+        return None
+    nums = sorted(k for k in w["set"] if k != "MAKEFLAGS")
+    bits = ["%s=%d" % (", ".join(nums), w["n"])] if nums else []
+    if "MAKEFLAGS" in w["set"]:
+        bits.append("MAKEFLAGS joins this computer's shared make jobserver (%d slots)" % (w["lease"]["tokens"] + 1))
+    left = sorted(set(w["vars"]) - set(w["set"]))
+    return "%s %d of %d shared cores (%d job%s running): %s%s. Only defaults; your command line is untouched." % (
+        "would size it to" if w["observe"] else "sized to", w["n"], w["of"], w["jobs"], "" if w["jobs"] == 1 else "s",
+        "; ".join(bits) or "nothing to set", "; left as you set them: %s" % ", ".join(left) if left else "")
+
+
+def width_note(cfg, h, owner, job):
+    """(the width settings or None, a sentence for the job's start line). Audited."""
+    try:
+        w = job_width(cfg, h)
+    except Exception as e:                              # sizing never stops a job
+        log_event("width_skipped", why="%s: %s" % (type(e).__name__, e))
+        return None, ""
+    if not w:
+        return None, ""
+    job_env(width=w)                                    # what it sets, to show before the job starts
+    text = width_text(w)
+    if text:
+        audit("width", "%s's %r: %s" % (owner, job, text), done=not w["observe"], owner=owner, job=job)
+    return w, " Width: %s" % text if text else ""
 
 
 # ================================================================ Studio Lock 4, milestone 4a: urgent work first

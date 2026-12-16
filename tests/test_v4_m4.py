@@ -263,5 +263,55 @@ class Urgent(Jobs):
         self.assertTrue(self.moving(f))
 
 
+class Width(Base):
+    def test_each_job_gets_its_share_never_over_the_callers_own(self):
+        code, out = self.cli("run", "--owner", "a", "--", *self.py(
+            "import os; print('SEEN', os.environ.get('CARGO_BUILD_JOBS'), os.environ.get('OMP_NUM_THREADS'))"),
+            env={"OMP_NUM_THREADS": "3", "PATH": ""})
+        self.assertEqual(code, 0, out)
+        self.assertIn("Width: sized to 12 of 12 shared cores (1 job running)", out)   # 16 cores, 4 kept for you
+        self.assertIn("left as you set them: OMP_NUM_THREADS", out)
+        self.assertIn("SEEN 12 3", out)
+        with open(os.path.join(self.home, "audit.jsonl")) as f:
+            self.assertIn('"action": "width"', f.read())
+
+    def test_width_off_and_observe(self):
+        self.in_home()
+        for settings, want in (({"width": "off"}, "SEEN None"), ({"observe": "on"}, "SEEN None")):
+            with mock.patch.object(sl, "parent_agent", lambda: None):
+                sl.save_priorities({"settings": settings})
+            code, out = self.cli("run", "--owner", "a", "--", *self.py(
+                "import os; print('SEEN', os.environ.get('CARGO_BUILD_JOBS'))"))
+            self.assertIn(want, out)
+            self.assertEqual("would size it to" in out, settings == {"observe": "on"}, out)
+
+    @unittest.skipIf(os.name == "nt", "a fifo jobserver is for Linux and macOS")
+    def test_one_make_jobserver_for_the_computer_refilled_when_idle(self):
+        self.in_home()
+        bin_ = os.path.join(self.home, "bin")
+        os.makedirs(bin_)
+        fake = os.path.join(bin_, "make")
+        for version, ok in (("4.3", False), ("4.4.1", True)):
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\necho 'GNU Make %s'\n" % version)
+            os.chmod(fake, 0o755)
+            os.utime(fake, (time.time(), time.time() + (1 if ok else 0)))
+            with mock.patch.dict(os.environ, {"PATH": bin_}):
+                self.assertEqual(sl.make_ok(), ok, version)
+        with mock.patch.object(sl, "make_ok", lambda: True):
+            a = sl.jobserver_lease(5)
+            self.assertEqual(a["tokens"], 4)
+            self.assertIn("--jobserver-auth=fifo:" + os.path.join(self.home, "jobserver.fifo"), a["flags"])
+            r = os.open(os.path.join(self.home, "jobserver.fifo"), os.O_RDONLY | os.O_NONBLOCK)
+            self.assertEqual(os.read(r, 1), b"+")       # a client takes one and dies holding it
+            os.close(r)
+            sl.release_lease({"lease": a})
+            b = sl.jobserver_lease(5)                    # no job held it: full again
+            r = os.open(os.path.join(self.home, "jobserver.fifo"), os.O_RDONLY | os.O_NONBLOCK)
+            self.assertEqual(len(os.read(r, 100)), 4)
+            os.close(r)
+            sl.release_lease({"lease": b})
+
+
 if __name__ == "__main__":
     unittest.main()
