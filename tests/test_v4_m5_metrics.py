@@ -15,9 +15,9 @@ sys.path.insert(0, HERE)
 from test_v4_m3 import Base, SCRIPT, sl, ago  # noqa: E402,F401
 
 
-def claimed(owner, job, waited, source="measured", minutes_ago=100):
-    return {"time": ago(minutes_ago), "kind": "claimed", "owner": owner, "job": job, "waited_minutes": waited,
-            "cost_source": source, "cpu": 2, "mem_gb": 4}
+def claimed(owner, job, waited, source="measured", minutes_ago=100, **more):
+    return dict({"time": ago(minutes_ago), "kind": "claimed", "owner": owner, "job": job, "waited_minutes": waited,
+            "cost_source": source, "cpu": 2, "mem_gb": 4}, **more)
 
 
 def released(owner, job, held, outcome="ok", cpu=4, mem=8, avg=1.0, peak_mem=2.0, minutes_ago=90, **more):
@@ -87,11 +87,51 @@ class Compute(unittest.TestCase):
         self.assertEqual(b["longest_wait_minutes"], 30.0)
         self.assertNotIn("?", m["groups"])
 
-    def test_waited_only_for_a_turn(self):
-        m = sl.metrics_compute(HISTORY)
-        c = sl._metric_row("all", m["combined"], "combined")
-        self.assertEqual(c["missed_opportunities"]["jobs"], 1)               # "lint": only ever behind others
-        self.assertEqual(c["missed_opportunities"]["minutes"], 12.0)         # "ui test" also waited for a device
+    def test_room_was_there_but_it_waited(self):
+        rows = [dict(busy("a", "j1", "waiting behind b ('x'), which has waited 3 minutes"), avail_mb=9000,
+                     ask_mb=4096, wait_id="w1"), claimed("a", "j1", 7, wait_id="w1"),
+                dict(busy("a", "j2", "not enough room in the shared memory"), avail_mb=1000, ask_mb=4096,
+                     wait_id="w2"), claimed("a", "j2", 5, wait_id="w2"),
+                dict(busy("a", "j3", "phone is signed out by b for 'x'"), avail_mb=9000, ask_mb=4096, wait_id="w3"),
+                dict(busy("a", "j4", "the person at this computer paused new jobs"), avail_mb=9000, ask_mb=1,
+                     wait_id="w4"),
+                dict(busy("a", "j5", "waiting behind b ('x'), which has waited 3 minutes"), wait_id="w5")]
+        c = sl._metric_row("all", sl.metrics_compute(rows)["combined"], "combined")
+        self.assertEqual(c["missed_opportunities"], dict(c["missed_opportunities"], jobs=1, minutes=7.0))
+
+    def test_two_waits_of_one_job_are_two_waits(self):
+        rows = [dict(busy("a", "same", "waiting behind b ('x')"), wait_id="w1"),
+                dict(busy("a", "same", "waiting behind b ('x')"), wait_id="w2"),
+                claimed("a", "same", 4, wait_id="w1"), claimed("a", "same", 6, wait_id="w2")]
+        c = sl._metric_row("all", sl.metrics_compute(rows)["combined"], "combined")
+        self.assertEqual(c["busy_by_cause"], {"queue": 2})
+
+    def test_nothing_booked_is_never_compared_with_a_peak(self):
+        rows = [released("a", "free", 10, cpu=0, mem=0, avg=3.0, peak_mem=5.0),
+                released("a", "paid", 10, cpu=4, mem=8, avg=1.0, peak_mem=2.0)]
+        c = sl._metric_row("all", sl.metrics_compute(rows)["combined"], "combined")
+        self.assertEqual((c["booked_core_minutes"], c["used_core_minutes"]), (40.0, 10.0))
+        self.assertEqual((c["booked_gb_minutes"], c["peak_gb_minutes"]), (80.0, 20.0))
+
+    def test_runs_that_slept_or_were_disturbed_still_count_for_booked_against_used(self):
+        r = released("a", "slept", 10, avg=None)
+        r["measured_across_sleep"] = {"avg_cores": 2.0, "peak_mem_gb": 4.0}
+        d = released("a", "hurt", 10, avg=None)
+        d["measured_disturbed"] = {"avg_cores": 1.0, "peak_mem_gb": 2.0}
+        c = sl._metric_row("all", sl.metrics_compute([r, d])["combined"], "combined")
+        self.assertEqual(c["measured_jobs"], 2)
+        self.assertEqual(c["used_core_minutes"], 30.0)
+
+    def test_by_project_uses_the_project_field(self):
+        rows = [released("a", "x", 5, project="site"), released("b", "y", 5, project="site"),
+                released("b", "z", 5)]
+        m = sl.metrics_compute(rows, "project")
+        self.assertEqual(sorted(m["groups"]), ["b", "site"])
+        self.assertEqual(m["groups"]["site"]["jobs"], 2)
+
+    def test_old_rows_without_the_new_fields_still_read(self):
+        c = sl._metric_row("all", sl.metrics_compute(HISTORY)["combined"], "combined")
+        self.assertEqual(c["missed_opportunities"]["jobs"], 0)
 
     def test_every_cause_has_a_word(self):
         for why, cause in (("the graphics card is taken by a", "graphics"), ("the computer is busy right now (processor "
@@ -178,6 +218,23 @@ class Commands(Base):
         self.assertNotIn(sl.socket.gethostname() if len(sl.socket.gethostname()) > 4 else "\0", raw)
         self.assertTrue(all("time" not in j and "since" not in j for j in doc["jobs"]))
         self.assertEqual(doc["combined"]["schema"], 1)
+
+    def test_the_export_replaces_home_folders_and_the_account_name(self):
+        month = sl.now().strftime("%Y-%m")
+        with open(os.path.join(self.home, "history.jsonl"), "a") as f:
+            for job in (r"build C:\Users\Lamya\proj\app", "test /Users/lamya/code", "lint /home/lamya/x", "lamya deploy"):
+                f.write(json.dumps(released("alpha", job, 3, time=sl.iso())) + "\n")
+        dest = os.path.join(self.home, "out2.json")
+        with mock.patch("getpass.getuser", return_value="lamya"):
+            self.out("export", "--month", month, "--out", dest)
+        with open(dest, encoding="utf-8") as f:
+            raw = f.read()
+        self.assertNotIn("Lamya", raw)
+        self.assertNotIn("lamya", raw)
+        jobs = {j["job"] for j in json.loads(raw)["jobs"]}
+        self.assertIn("build ~\\proj\\app", jobs)
+        self.assertIn("test ~/code", jobs)
+        self.assertIn("<user> deploy", jobs)
 
     def test_a_wrong_month_is_refused_plainly(self):
         with self.assertRaises(SystemExit) as e:

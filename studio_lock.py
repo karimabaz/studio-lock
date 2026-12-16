@@ -335,10 +335,14 @@ def neutral(v):
     return "presence" if any(w in bare for w in PRESENCE_WORDS) else v
 
 
+HISTORY_SCHEMA = 1     # every history row says which row shape it has; readers must still take rows without it
+
+
 def log_event(kind, **row):
     """One line in the shared history. Logging never breaks the lock."""
     row = {k: neutral(v) if k in REASON_KEYS else v for k, v in row.items()}
-    row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__}, **row)
+    row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__, "schema": HISTORY_SCHEMA},
+               **row)
     if row.get("owner") is not None:                    # the kit's spelling, so its weekly summary counts v4 jobs
         row.setdefault("app", row["owner"])
         row.setdefault("resource", "pc")
@@ -2995,6 +2999,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
             return None
         bits = [x for x, on in (("its agent is waiting on it", first["blocked"]), ("it's quick", first["dur"] <= 5),
                                 ("it has waited longest", first["waited"] >= FAIR_AFTER_MINUTES)) if on]
+        PLAN_NOTE["wait"] = float(sched["me"][0])
         return "letting %s (%r) start first%s; yours starts in about %s (Studio Lock 4 planner)" % (
             first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
     except Exception as e:
@@ -3024,6 +3029,121 @@ def ends_at(h):
         return "unknown"
 
 
+# ---------------------------------------------------------------- Studio Lock 4: numbers the history keeps for metrics
+# Small numbers only, never words about the person: what room there was when a job was told to wait, what was
+# predicted and what happened, who changed what. Old rows without these fields are read as they always were.
+
+_PROJECTS = {}
+LAST_ROOM = {}              # the room and the ask at this process's last booking try (for the history rows)
+PLAN_NOTE = {}              # the planner's own estimate for the last try: {"wait": minutes}
+
+
+def project_of(cwd=None):
+    """The folder name of the git project a job runs in (the folder that holds .git, looked for upward from its
+    folder), else the folder's own name. Never a path."""
+    try:
+        d = os.path.abspath(cwd or os.getcwd())
+    except OSError:
+        return None
+    if d in _PROJECTS:
+        return _PROJECTS[d]
+    top, cur = None, d
+    for _ in range(16):
+        if os.path.exists(os.path.join(cur, ".git")):
+            top = cur
+            break
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
+    name = (os.path.basename((top or d).rstrip("/\\")) or None)
+    name = name[:60] if name else None
+    if len(_PROJECTS) > 64:
+        _PROJECTS.clear()
+    _PROJECTS[d] = name
+    return name
+
+
+def agent_of(owner):
+    """claude, codex, antigravity... from the owner's own spelling (claude@folder) or the agent's environment."""
+    o = str(owner or "")
+    if "@" in o:
+        return o.split("@", 1)[0][:30] or None
+    low = o.lower()
+    for a in AGENT_PROGRAMS | {"claude", "codex", "gemini", "cursor", "opencode", "antigravity"}:
+        if low == a or low.startswith(a + "-"):
+            return a
+    return next((a for k, a in AGENT_ENV if os.environ.get(k)), None)
+
+
+def by_whom():
+    """person or agent: an agent's command runs under an agent program, a person's does not."""
+    try:
+        return "agent" if parent_agent() or any(os.environ.get(k) for k, _ in AGENT_ENV) else "person"
+    except Exception:
+        return "person"
+
+
+def avail_mb():
+    """(free memory in MB, pressure) as the system says now; (None, None) when it can't be read."""
+    try:
+        ms = mem_state()
+        return (int(ms["avail_gb"] * 1024) if ms.get("avail_gb") is not None else None), ms.get("pressure")
+    except Exception:
+        return None, None
+
+
+def wait_id_for(owner, job, first, ticket=None):
+    """One id for a job's whole wait: its ticket, else a short hash of who, what and when it joined the line."""
+    import hashlib
+    return ticket or "w" + hashlib.sha1(("%s|%s|%s" % (owner, job, first)).encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def room_snapshot(b, lv, budget_cores, c, wait_id):
+    """What room there was when a job was decided on, as plain numbers (memory and the commit limit in MB, free
+    cores against the budget, free graphics percent, the line's length) and what the job asked for."""
+    out = {"wait_id": wait_id, "queue_depth": len(b.get("queue") or []), "ask_mb": int((c.get("mem_gb") or 0) * 1024),
+           "ask_cores": c.get("cpu")}
+    if lv.get("avail_gb") is not None:
+        out["avail_mb"] = int(lv["avail_gb"] * 1024)
+    if lv.get("commit_free_gb") is not None:
+        out["commit_free_mb"] = int(lv["commit_free_gb"] * 1024)
+    try:
+        out["cores_free"] = max(0, round(budget_cores - booked(b)[0], 1))
+    except Exception:
+        pass
+    if lv.get("gpu") is not None:
+        out["gpu_free"] = max(0, round(100 - lv["gpu"]))
+    if PLAN_NOTE.get("wait") is not None:
+        out["predicted_wait_minutes"] = round(PLAN_NOTE["wait"], 1)
+    return out
+
+
+def room_fields(owner, job):
+    """The room numbers of this process's last try for this job (empty when it was another job's)."""
+    return dict(LAST_ROOM.get("fields") or {}) if LAST_ROOM.get("for") == (owner, job) else {}
+
+
+def log_machine_row(cfg):
+    """One `machine` row a day, or whenever the computer's size, system or Studio Lock's version changes: memory,
+    cores, the graphics card and its memory, the system, and the lasting machine id (a hash, never the name)."""
+    import platform
+    try:
+        total, _ = _mem()
+        sig = [round(total or 0, 1), os.cpu_count(), platform.system() + " " + platform.release(), __version__]
+        stamp, today = path("machine-row.json"), now().strftime("%Y-%m-%d")
+        old = _read_json(stamp, {}) or {}
+        if old.get("day") == today and old.get("sig") == sig:
+            return
+        card = max(gpu_cards().get("cards") or [{}], key=lambda x: x.get("total_gb") or 0)
+        log_event("machine", total_memory_mb=int((total or 0) * 1024), cores=os.cpu_count(),
+                  gpu_model=(card.get("name") or None), gpu_vram_mb=int((card.get("total_gb") or 0) * 1024) or None,
+                  os=sig[2], studio_lock=__version__, host_id=machine_identity(cfg)["id"])
+        write_json(stamp, {"day": today, "sig": sig})
+    except Exception as e:                              # a note about the computer is never worth a failed booking
+        log_event("machine_skipped", why="%s: %s" % (type(e).__name__, e))
+
+
 def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False, cmd_key=None, extra=None):
     """One try. `extra` (milestone 3) carries a ticket's id, runner, lane, level and ready-by time onto its queue
     entry and its booking."""
@@ -3033,6 +3153,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     if why:                                             # final: nobody joins the line while the glass is broken
         return False, why
     v4, night = v4_owner(owner), extra.get("lane") == "overnight"
+    project, PLAN_NOTE["wait"] = extra.pop("project", None) or project_of(where), None
     slow = not is_light(c) or c["gpu"] or night
     if v4 and c["gpu"] and not c.get("gpu_gb") and not c.get("gpu_multi") and gpu_cards()["unified"]:
         c = dict(c, gpu_shared=True)                    # unified memory: the memory rules cover graphics
@@ -3072,7 +3193,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         cores = dict(cpu=0, soft_cpu=c["cpu"]) if c.get("basis") else dict(cpu=c["cpu"])
         entry = dict({"owner": owner, "job": job, "type": task_type, "resources": names, "mem_gb": c["mem_gb"],
                       "gpu": c["gpu"], "expected_minutes": minutes, "waiting_on_purpose": blocked,
-                      "host": socket.gethostname()}, **dict(cores, **extra))
+                      "host": socket.gethostname(), "project": project}, **dict(cores, **extra))
         waiter = blocked and via in ("run", "claim")    # the process waiting on purpose: is it still there?
         entry.update(wait_pid=os.getpid() if waiter else None, wait_pid_start=pid_start(os.getpid()) if waiter
                      else None)
@@ -3089,10 +3210,13 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                         and not observing(cfg, pr))
             m["beside"], m["encoders"] = pr["data"].get("stuck_beside_minutes"), cfg.get("encoders")
             why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"]) or disk_refusal(cfg, b, c, where)
+            budget0 = m["budget_cores"]
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
         else:
             why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
+            budget0 = m["budget_cores"]
         why = held or why
+        wait_id = wait_id_for(owner, job, first, extra.get("ticket"))
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
         def arbiter(bb):
@@ -3121,6 +3245,10 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                     why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])   # paused jobs made room
         if not why and (k is not None or v4):
             why = arbiter(b)
+        try:
+            LAST_ROOM.update(**{"for": (owner, job), "fields": room_snapshot(b, lv, budget0, c, wait_id)})
+        except Exception:
+            LAST_ROOM.clear()
         if why:
             entry.update(seen=iso(), seen_clock=clock_stamp())
             if q is None:
@@ -3137,10 +3265,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
                 "started": iso(), "expected_minutes": minutes, "pid": pid, "pid_start": pid_start(pid),
                 "host": socket.gethostname(), "mem_gb": c["mem_gb"], "gpu": c["gpu"],
-                "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
+                "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"]),
+                "project": project, "wait_id": wait_id}
         hold.update(cores, queued=queued_at(entry))     # its [name] stays the same once it runs
         hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in",
-                                                             "pausable", "runner_pid", "runner_start")})
+                                                             "pausable", "runner_pid", "runner_start", "origin")})
         if cmd_key:
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
@@ -3195,13 +3324,18 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             extra = {"cmd_key": cmd_key} if cmd_key else {}
             if c.get("basis"):
                 extra["cost_basis"] = c["basis"]
+            log_machine_row(cfg)
+            room = {k: v for k, v in room_fields(owner, job).items() if k not in ("ask_mb", "ask_cores")}
+            if c.get("gpu_gb"):
+                room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
                       mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=got["id"],
-                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), **extra)
+                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), project=got.get("project"),
+                      agent=agent_of(owner), via=got.get("origin") or via, **dict(room, **extra))
             return got
         extra = {"cmd_key": cmd_key} if cmd_key else {}
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
-                  **extra)
+                  project=project_of(), **dict(room_fields(owner, job), **extra))
         LAST_BUSY["why"] = got
         if lockdown():                                  # final: never waits or queues while the glass is broken
             say("BUSY, %s. Don't run it again until they do." % got, state="stopped", why=got, exit_code=BUSY)
@@ -3268,7 +3402,9 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         row = dict(owner=owner, job=h.get("job"), type=h.get("type"), resources=h.get("resources"), hold=h["id"],
                    cpu=asked_cpu(h), mem_gb=h.get("mem_gb"), gpu=h.get("gpu"), job_key=job_key(h.get("job")),
                    expected_minutes=exp, held_minutes=round(held, 1) if held is not None else None,
-                   off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome)
+                   off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome,
+                   project=h.get("project"), agent=agent_of(owner), via=h.get("origin") or h.get("via"),
+                   wait_id=h.get("wait_id"))
         if exit_code is not None:
             row["exit_code"] = exit_code
         if h.get("cmd_key"):
@@ -3276,6 +3412,8 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         if "crowd" in h:                                # Studio Lock 4: did anything else run next to it?
             row["crowded"] = bool(h.get("crowd")) or others > 0
         row.update(measured or {})
+        if row.get("gpu_mem_gb") is not None:
+            row["peak_gpu_mb"] = int(float(row["gpu_mem_gb"]) * 1024)
         row.update(extra or {})
         mark_sleep(row, slept_seconds(h.get("clock")))
         mark_disturbed(row)
@@ -5132,11 +5270,27 @@ def _metric_group():
             "minutes_run": 0.0, "failed_runs": 0, "stopped_runs": 0, "busy_by_cause": {}, "guard_actions": {},
             "booked_core_minutes": 0.0, "used_core_minutes": 0.0, "booked_gb_minutes": 0.0, "peak_gb_minutes": 0.0,
             "measured_jobs": 0, "sized_by_learned_cost": 0, "sized_known": 0, "missed_jobs": 0,
-            "missed_minutes": 0.0, "_causes": {}, "_waits": {}}
+            "missed_minutes": 0.0, "_causes": {}, "_waits": {}, "_room": set()}
+
+
+NO_ROOM_CAUSES = ("device_down", "device_taken", "lockdown", "person")   # a wait that room could not have helped
+
+
+def _measured(r, k):
+    """A measurement from a released row, also where a sleep or a memory emergency moved it aside."""
+    v = _num(r.get(k))
+    if v is None:
+        for where in ("measured_across_sleep", "measured_disturbed"):
+            m = r.get(where)
+            if isinstance(m, dict) and _num(m.get(k)) is not None:
+                return _num(m.get(k))
+    return v
 
 
 def metrics_compute(rows, by="owner"):
-    """{"combined": {...}, "groups": {name: {...}}} from history rows. Every group has the same fields."""
+    """{"combined": {...}, "groups": {name: {...}}} from history rows. Every group has the same fields. A job's
+    wait is told apart by its wait_id (its ticket, or its place in the line) when the row has one, else by who and
+    what, so two waits of one job are two waits."""
     groups, every = {}, _metric_group()
 
     def key(r):
@@ -5145,8 +5299,11 @@ def metrics_compute(rows, by="owner"):
     def each(r):
         k = key(r)
         return (groups.setdefault(k, _metric_group()), every) if k != "?" else ()      # no owner: counted nowhere
+
+    def wid(r):
+        return r.get("wait_id") or (r.get("owner"), r.get("job"))
     for r in rows:
-        kind, held, jobkey = r.get("kind"), _num(r.get("held_minutes")), (r.get("owner"), r.get("job"))
+        kind, held = r.get("kind"), _num(r.get("held_minutes"))
         if kind == "claimed":
             w = max(0.0, _num(r.get("waited_minutes")) or 0.0)
             for g in each(r):
@@ -5157,23 +5314,31 @@ def metrics_compute(rows, by="owner"):
                 if r.get("cost_source"):
                     g["sized_known"] += 1
                     g["sized_by_learned_cost"] += 1 if r["cost_source"] == "measured" else 0
-                g["_waits"][jobkey] = g["_waits"].get(jobkey, 0.0) + w
+                g["_waits"][wid(r)] = g["_waits"].get(wid(r), 0.0) + w
         elif kind == "released":
+            cpu, mem = _num(r.get("cpu")) or 0.0, _num(r.get("mem_gb")) or 0.0
+            avg, peak = _measured(r, "avg_cores"), _measured(r, "peak_mem_gb")
             for g in each(r):
                 g["jobs"] += 1
                 g["minutes_run"] += held or 0.0
                 g["failed_runs"] += 1 if r.get("outcome") == "failed" else 0
                 g["stopped_runs"] += 1 if r.get("outcome") == "stopped" else 0
-                if held and _num(r.get("avg_cores")) is not None and _num(r.get("peak_mem_gb")) is not None:
+                if held and avg is not None and peak is not None:
                     g["measured_jobs"] += 1
-                    g["booked_core_minutes"] += (_num(r.get("cpu")) or 0.0) * held
-                    g["used_core_minutes"] += min(_num(r["avg_cores"]), _num(r.get("cpu")) or 10 ** 6) * held
-                    g["booked_gb_minutes"] += (_num(r.get("mem_gb")) or 0.0) * held
-                    g["peak_gb_minutes"] += min(_num(r["peak_mem_gb"]), _num(r.get("mem_gb")) or 10 ** 6) * held
+                if held and avg is not None and cpu > 0:       # booked nothing: nothing to compare it with
+                    g["booked_core_minutes"] += cpu * held
+                    g["used_core_minutes"] += min(avg, cpu) * held
+                if held and peak is not None and mem > 0:
+                    g["booked_gb_minutes"] += mem * held
+                    g["peak_gb_minutes"] += min(peak, mem) * held
         elif kind == "busy":
             cause = busy_cause(r.get("why"))
+            ask, free, commit = _num(r.get("ask_mb")), _num(r.get("avail_mb")), _num(r.get("commit_free_mb"))
+            room = ask is not None and free is not None and free >= ask and (commit is None or commit >= ask)
             for g in each(r):
-                g["_causes"].setdefault(jobkey, set()).add(cause)   # a job retried ten times counts once per cause
+                g["_causes"].setdefault(wid(r), set()).add(cause)   # a job retried ten times counts once per cause
+                if room and cause not in NO_ROOM_CAUSES:
+                    g["_room"].add(wid(r))
         elif kind in GUARD_KINDS and not (kind == "guard_relief" and r.get("done") is False):
             for g in (each(r) if r.get("owner") else (every,)):
                 g["guard_actions"][kind] = g["guard_actions"].get(kind, 0) + 1
@@ -5181,10 +5346,9 @@ def metrics_compute(rows, by="owner"):
         for jk, causes in g.pop("_causes").items():
             for c in causes:
                 g["busy_by_cause"][c] = g["busy_by_cause"].get(c, 0) + 1
-            waited = g["_waits"].get(jk, 0.0)
-            if waited > 0 and causes == {"queue"}:          # it waited only for its turn, never for a shortage
-                g["missed_jobs"] += 1
-                g["missed_minutes"] += waited
+        for jk in g.pop("_room"):                           # told to wait while the room to start was there
+            g["missed_jobs"] += 1
+            g["missed_minutes"] += g["_waits"].get(jk, 0.0)
         g.pop("_waits")
     return {"combined": every, "groups": groups}
 
@@ -5207,7 +5371,7 @@ def _metric_row(name, g, scope):
             "longest_wait_minutes": round(g["longest_wait_minutes"], 1),
             "guard_actions": dict(sorted(g["guard_actions"].items())),
             "missed_opportunities": {"jobs": g["missed_jobs"], "minutes": round(g["missed_minutes"], 1),
-                                     "meaning": "jobs that waited only for their turn, never for a shortage"}}
+                                     "meaning": "jobs told to wait while the free memory met what they asked for, for a reason other than a device, the lockdown or the person"}}
 
 
 def metrics(days=30, as_json=False, by="owner", rows=None):
@@ -5239,6 +5403,24 @@ def metrics(days=30, as_json=False, by="owner", rows=None):
     return 0
 
 
+HOME_PATH = re.compile(r"(?:[A-Za-z]:[\\/]+Users[\\/]+|/Users/+|/home/+)[^\\/\s\"']+", re.I)
+
+
+def scrub_home(text):
+    """A name with the person's home folder written as ~ and their account name as <user>."""
+    if text is None:
+        return None
+    text = HOME_PATH.sub("~", str(text))
+    try:
+        import getpass
+        user = getpass.getuser()
+    except Exception:
+        user = ""
+    if len(user) >= 3:
+        text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(user), "<user>", text, flags=re.I)
+    return text
+
+
 def export_month(month, out=None):
     """A redacted file of one month: the numbers above (combined and per owner) and one line per finished job
     with its owner and its job name (secrets redacted). No times: nothing in it is a timeline of the person."""
@@ -5246,11 +5428,12 @@ def export_month(month, out=None):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
     rows = [r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)]
     m = metrics_compute(rows, "owner")
-    jobs = [{"owner": str(r.get("owner") or "?")[:60], "job": redact(r.get("job"), names=True)[:80],
+    jobs = [{"owner": str(r.get("owner") or "?")[:60], "project": scrub_home(r.get("project")),
+             "job": scrub_home(redact(r.get("job"), names=True))[:80],
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
-             "memory_gb": _num(r.get("mem_gb")), "peak_cores": _num(r.get("peak_cores")),
-             "peak_memory_gb": _num(r.get("peak_mem_gb"))}
+             "memory_gb": _num(r.get("mem_gb")), "peak_cores": _measured(r, "peak_cores"),
+             "peak_memory_gb": _measured(r, "peak_mem_gb")}
             for r in rows if r.get("kind") == "released" and r.get("owner")]
     doc = {"schema": METRICS_SCHEMA, "kind": "studio-lock-export", "month": month, "studio_lock": __version__,
            "combined": _metric_row("all", m["combined"], "combined"),
@@ -5457,20 +5640,35 @@ def reset_board():
     return 0
 
 
-def mark(resource, why=None):
+def affected_ids(words):
+    """The hold or ticket a change names or touches, from words on the command line, as {"affected": [ids]}."""
+    try:
+        b = load_board()
+        ids = [h["id"] for h in b["holds"] + b["queue"] if h.get("id") and any(
+            w in (h.get("job"), h.get("owner"), h.get("id"), h.get("ticket")) for w in words)]
+        ids += [h["ticket"] for h in b["holds"] + b["queue"] if h.get("ticket") and any(
+            w in (h.get("job"), h.get("owner")) for w in words)]
+        return {"affected": sorted(set(ids))[:10]} if ids else {}
+    except Exception:
+        return {}
+
+
+def mark(resource, why=None, by=None):
     with BoardLock():
         b = load_board()
+        affected = [h["id"] for h in b["holds"] if resource in (h.get("resources") or [])][:10]
         if why is not None:
             b["down"][resource] = {"why": why, "since": iso()}
         else:
             since = (b["down"].pop(resource, None) or {}).get("since")
         save_board(b)
     if why is not None:
-        log_event("down", resource=resource, why=why)
+        log_event("down", resource=resource, why=why, by=by or "system", affected=affected)
         say("%s is down (%s); jobs that need it are told so until `up %s`" % (resource, why, resource), state="down")
     else:
         mins = minutes_since(since) if since else None
-        log_event("up", resource=resource, down_minutes=round(mins, 1) if mins else None)
+        log_event("up", resource=resource, down_minutes=round(mins, 1) if mins else None, by=by or "system",
+                  affected=affected)
         say("%s is working again" % resource, state="up")
 
 
@@ -7656,7 +7854,8 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
     t = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": a.owner, "job": a.job, "type": a.task_type,
          "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
          "command": redact(" ".join(str(x) for x in command))[:300], "command_hash": command_hash(command, cwd),
-         "cwd": cwd, "level": getattr(a, "priority", None),
+         "cwd": cwd, "level": getattr(a, "priority", None), "project": project_of(cwd),
+         "origin": getattr(a, "origin", None),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "created": iso(), "host": socket.gethostname(), "v": __version__}
@@ -7671,7 +7870,9 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
         pass
     save_ticket(t)
     prune_tickets()
-    log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"])
+    log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"],
+              project=t.get("project"), wait_id=t["id"], agent=agent_of(a.owner), via=t.get("origin") or "ticket",
+              **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {}))
     try:
         spawn_runner(t, command)
     except OSError as e:
@@ -7812,10 +8013,15 @@ def run_ticket(tid, command):
     if lockdown() or (read_ticket(tid) or {}).get("state") == "stopped":   # the glass broke as its turn came
         release(a.owner, h["id"], outcome="stopped", quiet=True, extra={"why": "break_glass", "learn": False})
         return _ticket_stopped(t)
+    log_machine_row(cfg)
+    room = {k: v for k, v in room_fields(a.owner, a.job).items() if k not in ("ask_mb", "ask_cores")}
+    if c.get("gpu_gb"):
+        room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
     log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
               mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=h["id"], expected_minutes=a.minutes,
               waited_minutes=round(minutes_since(t.get("since") or t["created"]) or 0, 1), ticket=tid,
-              **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {}))
+              project=t.get("project"), agent=agent_of(a.owner), via=t.get("origin") or "ticket",
+              **dict(room, **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {})))
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
     w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
@@ -7871,7 +8077,8 @@ def ticket_book(t, cfg, c):
         waiting = False
     extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
              "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
-             "pausable": t.get("pausable") or None, "cwd": t.get("cwd")}
+             "pausable": t.get("pausable") or None, "cwd": t.get("cwd"), "project": t.get("project"),
+             "origin": t.get("origin")}
     try:
         return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
@@ -7894,7 +8101,7 @@ def reason_changed(old, new):
 def ticket_note(t, why):
     """A waiting ticket's reason changed: in its ticket and the history."""
     log_event("busy", owner=t["owner"], job=t["job"], type=t["type"], resources=t["resources"], why=why,
-              ticket=t["id"])
+              ticket=t["id"], project=t.get("project"), **dict(room_fields(t["owner"], t["job"]), wait_id=t["id"]))
     t["why"] = why
     save_ticket(t)
 
@@ -8257,7 +8464,7 @@ def priority_command(a):
         return 1
     apply()
     save_priorities(d)
-    log_event("priority", action=a.action, what=what)
+    log_event("priority", action=a.action, what=what, by="person", **affected_ids(getattr(a, "rest", None) or []))
     audit("setting", "priority: %s" % what, by="the person")
     print("studio_lock: done: %s." % what)
     return 0
@@ -8346,7 +8553,7 @@ def mcp_call(name, args):
                 if mins is not None and not (isinstance(mins, (int, float)) and not isinstance(mins, bool)
                                              and 0 < mins <= MAX_HOLD_MINUTES):
                     raise ValueError("minutes is a number from 1 to %d" % MAX_HOLD_MINUTES)
-                a = argparse.Namespace(owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
+                a = argparse.Namespace(origin="mcp", owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
                                        job=(args.get("job") or "")[:JOB_MAX] or None, minutes=mins,
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
                                        resources=res, cpu=None, mem=None, gpu=False,
@@ -8531,7 +8738,7 @@ def setting_command(name, value, until=None):
             d["settings"]["observe_until"] = until
     save_priorities(d)
     audit("setting", what, by="the person")
-    log_event("setting", name=name, value=value)
+    log_event("setting", name=name, value=value, by="person")
     print("studio_lock: done: %s." % what)
     return 0
 
@@ -9947,7 +10154,8 @@ def make_room(b, me, c, m, pr, pick):
                     h.update(paused="priority", paused_why=why, paused_for=wait_key(me))
                     audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), owner=h.get("owner"),
                           job=h.get("job"), ticket=h.get("ticket"))
-                    log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why)
+                    log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why,
+                              avail_mb=avail_mb()[0], pressure=avail_mb()[1])
             write_json(person_path("paused.json"), {"items": paused_items(d) + done})
     except BoardError:
         return False
@@ -10218,7 +10426,7 @@ def _relief(t, b, st, obs, tnow):
         if inflight is not False or any(v["conn"] for v in conns.values()):
             continue                                    # a request may be in flight (or it can't be told): leave it
         try:
-            models = [None]
+            models, free0 = [None], avail_mb()[0]
             if ls and not obs:                          # observe-only runs nothing, not even the list
                 out = subprocess.run([exe(ls[0]) or ls[0]] + ls[1:], capture_output=True, text=True,
                                      timeout=20).stdout.splitlines()[1:]
@@ -10229,7 +10437,9 @@ def _relief(t, b, st, obs, tnow):
                 if not obs:
                     subprocess.run([exe(cmd[0]) or cmd[0]] + cmd[1:], capture_output=True, timeout=60)
                 audit("relief", text, done=not obs)
-                log_event("guard_relief", tool=name, model=m, done=not obs)
+                free1 = avail_mb()[0]
+                log_event("guard_relief", tool=name, model=m, done=not obs, **(
+                    {"freed_mb": max(0, free1 - free0)} if not obs and None not in (free0, free1) else {}))
         except (OSError, subprocess.TimeoutExpired, IndexError) as e:
             log_event("guard_relief", tool=name, why="%s: %s" % (type(e).__name__, e))
 
@@ -10348,7 +10558,10 @@ def _guard_tick(force, startup, cfg):
         text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "memory is back to normal" if x["kind"] == "memory"
                                           else "the urgent job it made room for is done")
         audit("resume", text, owner=x["owner"], job=x["job"], ticket=x.get("ticket"))
-        log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"])
+        mb, _ = avail_mb()
+        before = x.get("avail_mb0")
+        log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"], avail_mb=mb,
+                  **({"helped": mb > before} if mb is not None and before is not None else {}))
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
     waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
     commit_only = (why or "") in (COMMIT_WHY, "the commit limit is nearly full")   # pausing never lowers commit
@@ -10381,7 +10594,10 @@ def _guard_tick(force, startup, cfg):
                     keep.append(x)
                     marks.append((x, ("memory", reason)))
                     audit("pause", text, owner=v.get("owner"), job=v.get("job"), ticket=v.get("ticket"))
-                    log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason)
+                    mb, pressure = avail_mb()
+                    x["avail_mb0"] = mb
+                    log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason,
+                              avail_mb=mb, pressure=pressure)
                     notify("Paused %s's job %s (not stopped): memory was critically short. %s" % (
                         v.get("owner"), v.get("job"), "It resumes by itself." if mode != "ask" else
                         "Run `studio_lock guard resume %s` or `guard stop %s`." % (v["id"], v["id"])))
@@ -11235,10 +11451,10 @@ def main(argv=None):
         if a.cmd == "reset-board":
             return reset_board()
         if a.cmd == "down":
-            mark(check_name(a.resource), a.why)
+            mark(check_name(a.resource), a.why, by=by_whom())
             return 0
         if a.cmd == "up":
-            mark(check_name(a.resource))
+            mark(check_name(a.resource), by=by_whom())
             return 0
         if a.cmd == "detect":
             if a.write:
