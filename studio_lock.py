@@ -228,10 +228,15 @@ def load_config(p):
 
 def list_processes():
     """[(pid, parent pid, name and command line)], or [] if the list can't be read."""
+    if IS_WIN:
+        try:
+            return _win_processes()
+        except Exception as e:                          # any ctypes trouble: the slower PowerShell way still works
+            log_event("process_list_fallback", why="%s: %s" % (type(e).__name__, e))
     try:
         if IS_WIN:
-            ps = ("Get-CimInstance Win32_Process | ForEach-Object "
-                  "{ \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name) $($_.CommandLine)\" }")
+            ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
+                  "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name) $($_.CommandLine)\" }")
             out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=20).stdout
             rows = [line.split("\t", 2) for line in out.splitlines()]
@@ -243,6 +248,71 @@ def list_processes():
         return []
     return [(int(r[0]), int(r[1]), r[2]) for r in rows
             if len(r) == 3 and r[0].strip().isdigit() and r[1].strip().isdigit()]
+
+
+# ================================================================ Studio Lock 4: the Windows process list, no PowerShell
+# Starting PowerShell costs one to three seconds on every claim, run and status. The process list comes straight from
+# Windows instead (a Toolhelp snapshot, plus each command line from ntdll). PowerShell stays as the fallback.
+
+def _win_processes():
+    import ctypes
+    from ctypes import wintypes
+
+    class ENTRY(ctypes.Structure):                      # PROCESSENTRY32W
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    class USTR(ctypes.Structure):                       # UNICODE_STRING
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    nt = ctypes.WinDLL("ntdll")
+    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for fn in (k.Process32FirstW, k.Process32NextW):
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(ENTRY)]
+        fn.restype = wintypes.BOOL
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    nt.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
+                                             ctypes.POINTER(wintypes.ULONG)]
+    nt.NtQueryInformationProcess.restype = ctypes.c_long
+
+    def command_line(pid):
+        h = k.OpenProcess(0x1000, False, pid)           # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ""
+        try:
+            need = wintypes.ULONG(0)
+            nt.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(need))  # 60: ProcessCommandLineInformation
+            if not 0 < need.value <= 1 << 17:
+                return ""
+            buf = ctypes.create_string_buffer(need.value)
+            if nt.NtQueryInformationProcess(h, 60, buf, need.value, ctypes.byref(need)) != 0:
+                return ""
+            u = USTR.from_buffer(buf)
+            return ctypes.wstring_at(u.Buffer, u.Length // 2) if u.Buffer else ""
+        finally:
+            k.CloseHandle(h)
+    snap = k.CreateToolhelp32Snapshot(0x2, 0)           # TH32CS_SNAPPROCESS
+    if snap in (None, 0, ctypes.c_void_p(-1).value):
+        raise OSError("no process snapshot (error %d)" % ctypes.get_last_error())
+    rows = []
+    try:
+        e = ENTRY()
+        e.dwSize = ctypes.sizeof(ENTRY)
+        ok = k.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            rows.append((int(e.th32ProcessID), int(e.th32ParentProcessID), e.szExeFile))
+            ok = k.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k.CloseHandle(snap)
+    if not rows:
+        raise OSError("the process snapshot was empty")
+    return [(pid, ppid, ("%s %s" % (name, command_line(pid))).strip()) for pid, ppid, name in rows]
 
 
 def untracked_users(words, skip_pids=()):

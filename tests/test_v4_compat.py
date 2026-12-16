@@ -72,6 +72,53 @@ class Encoding(Base):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.board()["holds"][0]["job"], self.JOB)       # stored whole, only the screen gets "?"
 
+class Processes(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "the Windows process list")
+    def test_windows_lists_processes_without_powershell(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "studio-lock-marker"])
+        self.addCleanup(child.kill)
+        real = subprocess.run
+
+        def no_powershell(args, *a, **k):
+            if "powershell" in str(args).lower():
+                raise AssertionError("PowerShell was started")
+            return real(args, *a, **k)
+        studio_lock.subprocess.run = no_powershell
+        try:
+            procs = studio_lock.list_processes()
+        finally:
+            studio_lock.subprocess.run = real
+        me = [p for p in procs if p[0] == os.getpid()]
+        self.assertEqual(len(me), 1)
+        self.assertEqual(me[0][1], os.getppid())
+        self.assertIn("python", me[0][2].lower())
+        kid = [p for p in procs if p[0] == child.pid]
+        self.assertEqual(kid[0][1], os.getpid())
+        self.assertIn("studio-lock-marker", kid[0][2])               # the command line, not just the name
+
+    def test_the_fallback_forces_utf8(self):
+        seen = []
+
+        class Done:
+            stdout = "12\t4\tpython.exe python -c \u0628\n"
+
+        def broken():
+            raise OSError("no snapshot")
+
+        def fake_run(args, *a, **k):
+            seen.append((args, k))
+            return Done()
+        saved = (studio_lock.IS_WIN, studio_lock._win_processes, studio_lock.subprocess.run, studio_lock.log_event)
+        studio_lock.IS_WIN, studio_lock._win_processes, studio_lock.subprocess.run = True, broken, fake_run
+        studio_lock.log_event = lambda *a, **k: None
+        try:
+            self.assertEqual(studio_lock.list_processes(), [(12, 4, "python.exe python -c \u0628")])
+        finally:
+            (studio_lock.IS_WIN, studio_lock._win_processes, studio_lock.subprocess.run,
+             studio_lock.log_event) = saved
+        self.assertIn("[Console]::OutputEncoding", seen[0][0][-1])
+        self.assertEqual(seen[0][1]["encoding"], "utf-8")
+
 def v3_source():
     """Studio Lock 3.0.0 as released (the v3.0.0 tag, else origin/main), or None when git or the history is missing."""
     for ref in ("v3.0.0", "origin/main"):
