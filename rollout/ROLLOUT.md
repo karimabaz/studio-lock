@@ -53,11 +53,11 @@ puts the old one back by itself if anything looks wrong. You get a message when 
 
 ### 2. Swap: BASE first
 
-Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit`, `bd3b09c` ("Kit:
-Studio Lock 4 on claude/v4 ad00d42 (Phone link, off), BASE first"), with Karim's standing rollout yes. The PC
+Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit`, `66e748b` ("Kit:
+Studio Lock 4, phone fails closed, BASE first", built from claude/v4 ad00d42), with Karim's standing rollout yes. The PC
 syncs it within the hour. For an exact moment the coordinator also writes the new file over the live one through its
-file bridge, as the sync writes it: with a BOM and CRLF line endings, 800,384 bytes, SHA-256
-`b0381f7b4fcbc98043fb71f7ac42be6becf3a1efbfaa5c45d3e506cf9dc32204` (in git, LF and no BOM: 785,370 bytes). It is
+file bridge, as the sync writes it: with a BOM and CRLF line endings, 800,633 bytes, SHA-256
+`03450cbd4f4e677ec7e8d7cb2986b002fd1c91a53d7927f70c8baf05940d7661` (in git, LF and no BOM: 785,613 bytes). It is
 written to a temporary file in the same folder and then renamed over the live one, so no agent ever reads a
 half-written file. If `claude/claude-code-kit` has moved on since the branch was made, merge it into
 `claude/studio-lock-v4-kit` first (no rebase) so the step stays a fast-forward. Then message Karim that it is live.
@@ -78,7 +78,7 @@ Revert (REVERT.md) at the first sign of trouble, without Karim.
 
 ### 4. Every chat
 
-After a few quiet hours, fast-forward `claude/claude-code-kit` to the **every chat** commit, `a9f30df` (one line:
+After a few quiet hours, fast-forward `claude/claude-code-kit` to the **every chat** commit, `3a581ce` (one line:
 `KIT_V4_OWNERS = "*"`). Watch as in step 3, now for every app. Message Karim.
 
 ### What the kit branch holds
