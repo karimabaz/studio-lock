@@ -426,7 +426,8 @@ class KeepAwake(Base):
             with open(fake, "w") as f:
                 f.write("#!/bin/sh\nshift 4\nexec \"$@\"\n")
             os.chmod(fake, 0o755)
-        with mock.patch.object(sl.shutil, "which", lambda n: fake if n == "systemd-inhibit" else shutil.which(n)):
+        real = shutil.which
+        with mock.patch.object(sl.shutil, "which", lambda n: fake if n == "systemd-inhibit" else real(n)):
             h = sl.keep_awake(job.pid)
         if os.name == "nt":
             self.assertEqual(h, "win")
