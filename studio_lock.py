@@ -1575,10 +1575,12 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         why = held or why
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
+        # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
+        # planner (its weights carry the levels), in My order the person's line.
         if not why and k is not None and pr["data"].get("mode", "auto") == "auto":
             why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m,
                                   weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
-        if not why and v4:
+        elif not why and v4:
             why = rank_refusal(b, entry, m, k, pr, pres, lv, mode, hours)
         if why:
             entry.update(seen=iso(), seen_clock=clock_stamp())

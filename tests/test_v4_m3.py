@@ -271,6 +271,19 @@ class TurnOrder(Base):
         self.assertEqual([r[0]["owner"] for r in rows], ["patient", "vip", "n"])
 
 
+    def test_one_arbiter_so_two_waiters_never_hold_each_other_up(self):
+        a = {"owner": "a", "job": "unit tests", "type": "test", "resources": [], "cpu": 0, "mem_gb": 14, "gpu": False,
+             "since": ago(20), "seen": sl.iso(), "expected_minutes": 10}
+        b = {"owner": "b", "job": "quick", "type": "other", "resources": [], "cpu": 0, "mem_gb": 14, "gpu": False,
+             "since": ago(1), "seen": sl.iso(), "expected_minutes": 1, "waiting_on_purpose": True}
+        self.board(holds=[self.hold(22)], queue=[a, b])     # each fits alone, not both
+        got = [self.cli("claim", "--owner", o, "--job", j, "--minutes", m, "--pid", str(os.getpid()), "--mem", "14",
+                        "--type", t, *w)[0]
+               for o, j, m, t, w in (("a", "unit tests", "10", "test", ()), ("b", "quick", "1", "other",
+                                                                             ("--wait", "0.01")))]
+        self.assertIn(0, got)                            # one of them starts; neither waits for the other forever
+
+
 class Priorities(Base):
     def test_every_score_is_explained(self):
         q = {"owner": "a", "job": "unit", "type": "test", "since": ago(12), "waiting_on_purpose": True,
