@@ -447,6 +447,20 @@ class Overnight(Base):
                                   str(os.getpid()), "--mem", "30")[0], 0)
 
 
+    def test_an_overnight_entry_never_looks_like_a_fair_turn_to_v3(self):
+        self.in_home()
+        self.board(holds=[self.hold(40)])
+        c = {"cpu": 2, "mem_gb": 20, "gpu": False, "source": "given"}
+        first = ago(45)
+        ok, why = sl.try_book(sl.load_config(os.path.join(self.home, "config.json")), "n", "render", 30, os.getpid(),
+                              "render", [], c, "ticket", extra={"lane": "overnight", "since": first})
+        self.assertFalse(ok)
+        q = self.read_board()["queue"][0]
+        self.assertLess(sl.minutes_since(q["since"]), 1)          # what v3 and the kit read
+        self.assertEqual(q["queued"], first)                      # what Studio Lock 4 reads
+        self.assertGreater(sl.minutes_since(sl.queued_at(q)), 40)
+
+
 class KeepAwake(Base):
     def test_the_hold_ends_with_the_job(self):
         job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])

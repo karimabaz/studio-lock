@@ -1369,6 +1369,12 @@ def refusal(b, me, c, names, lv, untracked, mode, cfg):
     return None
 
 
+def queued_at(q):
+    """When a waiting job joined the line. Overnight entries keep it in "queued" (Studio Lock 4 only), with "since"
+    kept fresh, so v3 and the kit never count them as fair turns."""
+    return q.get("queued") or q.get("since")
+
+
 def elders_before(b, me):
     """Waiting jobs that keep their place (fair turns), oldest first. Only ones that started waiting before this job
     count, or two long waiters and one free slot would each yield to the other forever (the kit's 3.0.1 fix). Times
@@ -1564,7 +1570,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         entry = dict({"owner": owner, "job": job, "type": task_type, "resources": names, "mem_gb": c["mem_gb"],
                       "gpu": c["gpu"], "expected_minutes": minutes, "waiting_on_purpose": blocked,
                       "host": socket.gethostname()}, **dict(cores, **extra))
-        entry["since"] = (q or {}).get("since") or extra.get("since") or iso()
+        first = queued_at(q or {}) or extra.get("since") or iso()
+        if night:   # v3 and the kit treat an entry 30 minutes old as a fair turn; an overnight job never is one there
+            entry.update(since=iso(), queued=first)
+        else:
+            entry["since"] = first
         if v4:
             m = machine(cfg, v4=True)
             m["beside"] = pr["data"].get("stuck_beside_minutes")
@@ -1588,7 +1598,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 b["queue"].append(entry)
             else:
                 q.pop("soft_cpu", None)
-                q.update({x: v for x, v in entry.items() if x != "since"})
+                q.update({x: v for x, v in entry.items() if x != "since" or night})
             save_board(b)
             return False, why
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
@@ -2982,7 +2992,7 @@ def snapshot(cfg, offers=False):
         order = [[q, 0.0, []] for q in sorted(b["queue"], key=lambda q: q["since"])]
 
     def job(h, waiting=False):
-        started = h.get("since") if waiting else h.get("started")
+        started = queued_at(h) if waiting else h.get("started")
         age = (minutes_since(started) or 0) - (0 if waiting else (slept_seconds(h.get("clock")) or 0) / 60)
         out = {"owner": h.get("owner"), "job": h.get("job"), "type": h.get("type"),
                "resources": h.get("resources") or [], "cpu": asked_cpu(h), "memory_gb": h.get("mem_gb"),
@@ -4376,7 +4386,7 @@ def score_parts(q, pr, k, hours, theta, auto=True):
         parts.append(("%s (%s)" % (lvl.capitalize(), src), LEVEL_POINTS[lvl]))
     if not auto:
         return parts
-    waited = minutes_since(q.get("since")) or 0.0
+    waited = minutes_since(queued_at(q)) or 0.0
     if waited >= 1:
         parts.append(("waiting %d min" % waited, min(7.5, 0.25 * waited)))
     if q.get("waiting_on_purpose"):
@@ -4428,7 +4438,7 @@ def ranked(queue, pr, k=None, hours=None):
             a[2].append(("moved ahead of %s %r by you" % (b[0].get("owner"), b[0].get("job")), lift))
 
     def key(r):
-        waited = minutes_since(r[0].get("since")) or 0.0
+        waited = minutes_since(queued_at(r[0])) or 0.0
         night = r[0].get("lane") == "overnight"
         elder = not night and waited >= FAIR_AFTER_MINUTES
         return (elder, waited if elder else 0.0, not night, r[1], waited)
@@ -4684,7 +4694,7 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
             b = load_board()
             q = next((q for q in b["queue"] if same(q, (a.owner, a.job))), None)
             if q is not None:
-                q["ticket"], t["since"] = t["id"], q.get("since")
+                q["ticket"], t["since"] = t["id"], queued_at(q)
                 save_board(b)
     except BoardError:
         pass
