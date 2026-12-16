@@ -163,7 +163,9 @@ Exit codes: `0` done, `75` busy (try later), anything else is the job's own exit
 - **Never wiped.** A board file another program has open for a moment is retried, never treated as empty.
 - **No ghosts.** A booking whose process has ended is cleared on its own, and a reused process id never keeps someone
   else's booking. A long job keeps its booking while it runs and shows as late.
-- **Never in your way.** It never stops a running job, and its dashboard is only reachable from your own computer.
+- **Never in your way.** It never stops a running job on its own: the memory guard and your urgent work may only pause
+  one (it resumes by itself), only you can stop jobs (`break-glass`), and a program a finished job left behind is
+  stopped only once it sits idle. Its dashboard is only reachable from your own computer.
 - **Tested.** `python -m unittest discover tests` runs the whole suite, including eight agents booking at once.
 
 ## Limits
