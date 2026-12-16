@@ -680,5 +680,106 @@ class Disk(Base):
         self.assertTrue(os.path.isdir(old_wt))                        # nothing removed
 
 
+class Graphics(Base):
+    """Scope item 15: graphics memory is booked like memory, per card; the v3 slot stays the fallback."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def cards(self, text):
+        p = mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_GPU": text})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def g(self, gb=None, card=None, **more):
+        h = self.hold(4, id="g%d" % len(more), gpu=True, **more)
+        if gb:
+            h.update(gpu_gb=gb, gpu_card=card)
+        return h
+
+    def test_jobs_share_a_card_when_their_learned_needs_fit(self):
+        self.cards("nv0:24:9:RTX 4090")
+        b = {"holds": [self.g(8, "nv0")]}
+        why, f = sl.graphics_fit(b, {"gpu": True, "gpu_gb": 8.0}, {})
+        self.assertIsNone(why)
+        self.assertEqual(f, {"gpu_card": "nv0", "gpu_gb": 8.0})       # one card: nothing pinned
+        why, f = sl.graphics_fit(b, {"gpu": True, "gpu_gb": 14.0, "gpu_basis": "learned"}, {})
+        self.assertIn("not enough graphics memory: this job needs 14.0 GB", why)
+        why, f = sl.graphics_fit(b, {"gpu": True}, {})                # no learned need: the whole card
+        self.assertIn("taken by", why)
+        why, f = sl.graphics_fit({"holds": [self.g()]}, {"gpu": True, "gpu_gb": 1.0}, {})
+        self.assertIn("taken by", why)                                # a v3 or kit booking: nobody else
+
+    def test_several_cards(self):
+        self.cards("nv0:24:20:A,nv1:12:1:B")
+        why, f = sl.graphics_fit({"holds": [self.g(18, "nv0")]}, {"gpu": True, "gpu_gb": 6.0}, {})
+        self.assertEqual((why, f["gpu_card"], f["gpu_pin"]), (None, "nv1", "GPU-nv1"))
+        why, f = sl.graphics_fit({"holds": [self.g(18, "nv0")]}, {"gpu": True}, {})
+        self.assertEqual(f, {"gpu_card": "nv1", "gpu_whole": True})
+        why, f = sl.graphics_fit({"holds": []}, {"gpu": True, "gpu_gb": 2, "gpu_multi": True}, {})
+        self.assertEqual((why, f), (None, {}))                         # a job that used both books all of it
+
+    def test_unified_memory_and_nothing_readable(self):
+        self.cards("unified")
+        why, f = sl.graphics_fit({"holds": [self.g(gpu_shared=True)]}, {"gpu": True}, {})
+        self.assertEqual((why, f), (None, {"gpu_shared": True}))
+        self.cards("none")
+        why, f = sl.graphics_fit({"holds": [self.g(gpu_shared=True)]}, {"gpu": True}, {})
+        self.assertIn("taken by", why)                                 # the v3 slot
+
+    def test_learned_from_real_use_and_shown_in_status(self):
+        self.cards("nv0:24:9:RTX 4090")
+        for gb in (5.0, 6.0, 5.5):
+            sl.log_event("released", owner="a", type="ai", job="voice", job_key="voice", held_minutes=2,
+                         peak_mem_gb=2, avg_cores=1, gpu_mem_gb=gb)
+        gb, basis = sl.learned_gpu("a", "ai", "voice", None)
+        self.assertEqual(gb, 7.5)
+        cfg = sl.load_config(os.path.join(self.home, "config.json"))
+        c = sl.job_cost(cfg, "a", "ai", "voice", [])
+        self.assertEqual((c["gpu"], c["gpu_gb"]), (True, 7.5))
+        self.board(holds=[self.g(8, "nv0", owner="b", job="chat")])
+        ok, h = sl.try_book(cfg, "a", "voice", 5, os.getpid(), "ai", [], c, "run")
+        self.assertTrue(ok, h)
+        self.assertEqual((h["gpu"], h["gpu_gb"], h["gpu_card"]), (True, 7.5, "nv0"))
+        code, out = self.cli("status", env={"STUDIO_LOCK_FAKE_GPU": "nv0:24:9:RTX 4090"})
+        self.assertIn("graphics card nv0 (RTX 4090, 24 GB): 15.5 GB booked", out)
+        self.assertIn("graphics shared by memory", out)
+        self.assertIn("graphics 7.5 GB on card nv0", out)
+        sl.log_event("released", owner="a", type="ai", job="voice", job_key="voice", held_minutes=2, peak_mem_gb=2,
+                     avg_cores=1, gpu_multi=True)
+        self.assertTrue(sl.job_cost(cfg, "a", "ai", "voice", [])["gpu_multi"])
+
+    def test_the_sampler_reads_the_job_trees_graphics_memory(self):
+        sm = sl.Sampler(["x"])
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_GPU_PROCS": "11:nv0:3.0;12:nv0:1.5;99:nv0:9"}):
+            sm.n = 1
+            sm.gpu_sample({11, 12}, 6)
+        self.assertEqual((sm.gpu_peak, sm.gpu_cards_used, sm.gpu_read), (4.5, {"nv0"}, True))
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_GPU_PROCS": "11:nv0:3.0;12:nv1:2"}):
+            sm.n = 7
+            sm.gpu_sample({11, 12}, 6)
+        self.assertEqual(sm.gpu_cards_used, {"nv0", "nv1"})
+
+    def test_a_booked_card_is_the_only_one_the_job_sees(self):
+        w = sl.job_width({}, {"owner": "a", "gpu_pin": "GPU-nv1"}, ["python"])
+        self.assertEqual(w["vars"]["CUDA_VISIBLE_DEVICES"], "GPU-nv1")
+        sl.job_env(width=w)
+        self.assertIn("only the graphics card it booked", sl.width_text(w))
+
+    def test_video_encoders_are_counted(self):
+        self.cards("nv0:24:0:A")
+        self.assertTrue(sl.uses_encoder(["ffmpeg", "-i", "a.mov", "-c:v", "h264_nvenc", "b.mp4"]))
+        self.assertTrue(sl.uses_encoder(["HandBrakeCLI", "-i", "a", "-e", "nvenc_h265", "-o", "b"]))
+        self.assertFalse(sl.uses_encoder(["ffmpeg", "-i", "a.mov", "-c:v", "libx264", "b.mp4"]))
+        b = {"holds": [self.hold(1, resources=["encoder"])], "down": {}}
+        self.assertIn("all 1 video encoder is in use", sl.device_refusal(b, ["encoder"], {}, {}))
+        self.assertIsNone(sl.device_refusal(b, ["encoder"], {}, {"encoders": 2}))
+        self.assertIn("signed out", sl.device_refusal(b, ["encoder"], {}))   # v3 rules: one at a time
+        import argparse
+        a = argparse.Namespace(owner="a", resources=[])
+        sl.encoder_auto(a, ["ffmpeg", "-c:v", "hevc_videotoolbox", "x"])
+        self.assertEqual(a.resources, ["encoder"])
+
+
 if __name__ == "__main__":
     unittest.main()
