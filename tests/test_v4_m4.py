@@ -1,6 +1,7 @@
 """Studio Lock 4, milestone 4a (the background service, the memory guard, urgent work, right-sized jobs, presence,
 observe-only and the audit log, break the glass). Run: python -m unittest discover tests. Each test uses a throwaway
 folder and pins the machine's size and load. No test installs a real service."""
+import io
 import json
 import os
 import socket
@@ -35,15 +36,26 @@ class Service(Base):
         self.assertIn("<LogonType>InteractiveToken</LogonType>", p["text"])      # no admin, no stored password
         self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", p["text"])
 
-    def test_only_the_person_installs_it(self):
+    def test_an_agent_may_install_it_and_a_dry_run_writes_nothing(self):
         cfgdir = os.path.join(self.home, "xdg")
-        code, out = self.cli("service", "install", env={"XDG_CONFIG_HOME": cfgdir})
-        self.assertEqual(code, 1, out)
-        self.assertIn("Only the person at this computer installs or removes the service", out)
-        self.assertFalse(os.path.exists(cfgdir))
         code, out = self.cli("service", "install", "--dry-run", env={"XDG_CONFIG_HOME": cfgdir})
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(cfgdir))                       # a dry run writes nothing
+        self.in_home()
+        import argparse
+        ran = []
+        a = argparse.Namespace(action="install", dry_run=False, env_file=None, seconds=None)
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": cfgdir, "CLAUDECODE": "1"}), \
+                mock.patch.object(sl, "service_run_commands", lambda cmds: ran.extend(cmds) or []), \
+                mock.patch.object(sl, "setup_path_risk", lambda *x, **k: None), \
+                mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "linux"), \
+                mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(sl.service_command(a), 0)                 # from an agent, under setup's path checks
+            self.assertTrue(os.path.exists(os.path.join(cfgdir, "systemd", "user", "studio-lock.service")))
+            a.action = "uninstall"
+            self.assertEqual(sl.service_command(a), 0)
+        self.assertIn(["systemctl", "--user", "enable", "--now", "studio-lock.service"], ran)
+        self.assertFalse(os.path.exists(os.path.join(cfgdir, "systemd", "user", "studio-lock.service")))
 
     def test_the_service_decides_the_turns_of_waiting_tickets(self):
         svc = subprocess.Popen([sys.executable, SCRIPT, "service", "run", "--seconds", "60"], env=self.env,

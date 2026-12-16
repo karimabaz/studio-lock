@@ -14,6 +14,7 @@ python3 studio_lock.py setup                        # the tools found here; prin
 python3 studio_lock.py setup --dry-run              # show the same diffs, write nothing
 python3 studio_lock.py setup --tool claude --tool codex --project ~/code/my-app
 python3 studio_lock.py setup --undo [--tool NAME]   # take it back (prints what it did; --dry-run works here too)
+python3 studio_lock.py setup --no-service           # everything but the background service
 ```
 
 Without `--tool`, setup works on the tools it finds: a documented settings folder exists, or the tool's program is
@@ -33,41 +34,53 @@ anywhere: named keys and tokens (also `?api_key=` and `&token=` in URLs, `X-Auth
 keys, JWTs, Slack webhooks and passwords in URLs. A file reached through a link is shown as `PATH (link to REAL PATH)`. Before each write,
 the file is read again; if it changed after its diff was shown, it is skipped with a note, never overwritten.
 
-**What it keeps.** Every edit is an insertion of text: nothing already in a file is rewritten, re-spaced or
-reordered (a one-line JSON file stays one line; tabs, CRLF line endings and a byte order mark stay). Studio Lock's
-home gets `setup/manifest.json`, written under a lock so two setups at once don't lose records. For each file it lists
-the tools, whether setup made the file or edited it, the file's SHA-256 before and after, the keys it created, and
-exactly what text it inserted where. No copy of anyone's file is kept: the record of the insertions plus the hash
-from before is enough to put the file back exactly. Files are written in one step (a temporary file, then a rename)
-and keep their permissions. A link at the user level (dotfiles kept elsewhere) is followed and stays a link. In a
-project (`--project`), any target whose real place, through links, is outside the project folder is refused.
+**What it writes.** Every edit adds Studio Lock's own text and leaves the rest of the file as it was: nothing else is
+rewritten, re-spaced or reordered (a one-line JSON file stays one line; tabs, CRLF line endings and a byte order mark
+stay). No copy of anyone's file is kept. Studio Lock's home gets `setup/manifest.json`, written under a lock, which
+holds only hints: which tools share a file, whether setup made it (and the folders it made), and the file's hash
+from before setup. Undo never takes a path, a change or a reason to delete from it.
 
-**Undo.** If a file is unchanged since setup (same hash), undo takes the recorded insertions out again, checks the
-result against the hash from before, and so puts the file back exactly as it was, byte for byte (or removes it if
-setup made it). If anything changed it since (the tool itself, or another tool adding its own entries), undo cuts out
-only Studio Lock's own entries, each marked `studio-lock:setup`, as text, and shows the diff. Nobody else's entries
-are removed, moved or reformatted. If someone wrote inside Studio Lock's own Markdown block, that block stays (a
-person at a terminal is asked). A skill or rules file that setup made and someone then edited is left in place. A
-file that is gone, or that holds nothing of Studio Lock's any more, is forgotten; any other file undo leaves alone
-keeps its record, and undo says why.
+**Undo.** Undo looks at the files themselves. For each file setup could have touched for the chosen tools (the same
+paths setup computes; with `--project DIR`, that project's files too), it removes only Studio Lock's own text,
+recognized by its exact shape: a hook whose command is exactly one setup generates (any build, any Python or
+studio_lock.py path), a Markdown block whose text is exactly one of setup's templates, a skill or rules file that is
+exactly a template. Nothing is ever put back from a record. Everything else in the file stays, in its order and its
+formatting. If the result has the file's hash from before setup, undo says "put back exactly as it was before
+setup"; otherwise "Studio Lock's text comes out; your other changes are kept". A file is deleted only if it is
+exactly a Studio Lock template, or if nothing is left once Studio Lock's text is cut and the hints say setup made it;
+otherwise the emptied file stays. Folders go only if they are empty, above a file undo deleted and inside that tool's
+own folder (the tool's folder itself only if the hints say setup made it). If someone wrote inside Studio Lock's block
+or edited its skill file, that file is left as it is, with a note. A shared skill stays while another tool still
+uses it.
 
-**Trusting the record.** Undo acts only on a record it can trust: each record is signed with Studio Lock's own key
-(the person's key beside the board), its file must be one setup makes (a known tool's user-level file, or a
-project's `AGENTS.md` or skill file) in that file's format, a file is removed only if it still holds Studio Lock's
-mark, and every recorded insertion must be wholly Studio Lock's own text (a whole marked block, or JSON holding only
-its marked entries and a Cursor file's `"version": 1`). A record written by anything else, or one that points
-anywhere else, is reported and left alone, so a planted record can't make undo delete or cut anyone's text.
+**Why a planted record can't do harm.** Because undo decides from content alone, a record written by anything else
+(an agent can read and write Studio Lock's home, keys included) can at most change the wording of undo's report: it
+can't make undo delete a file that holds anyone's text, cut anything but Studio Lock's own entries, add anything, or
+remove a folder outside a tool's own folder.
 
-**Which code the hooks run.** Every new agent session runs the Python and studio_lock.py that ran setup, so setup
-says so ("Every new agent session will run: ...") and stops if either sits in a temporary folder, in the folder the
-command runs in or in `--project` (when that folder is below the home folder), or (off Windows) under a folder that
-other users can write to. A person at a terminal
-can override that with `--allow-path`; an agent can't. A path holding a control character (such as a line break), a
-straight or curly quote, `$`, a backtick, `!` or `%` is never written into a command or an agent's instructions:
-the instructions then say `python3 /path/to/studio_lock.py`, and no hooks are added.
+**Which code the hooks run.** Hooks and instructions name the real paths (links resolved, so a project's venv link
+becomes the Python it points to; the Windows Store Python keeps its alias path) of the Python and studio_lock.py that
+ran setup, and setup prints them ("Every new agent session will run: ..."). Setup stops, and says what the agent
+should do by itself (for example, copy studio_lock.py to `~/studio-lock` and run setup from there), if either is in a
+temporary folder, or (off Windows) if the file or a folder above it belongs to another user (not this user or root)
+or can be changed by anyone (world-writable without the sticky bit). Group permissions are not judged (a Mac's admin
+folders, containers). On Windows only the temporary folder is checked: there is no access-list check. A dry run shows
+the same refusal. A path holding a control or format character (a line break, U+2028, a right-to-left override, a
+zero-width space), a straight or curly quote, `$`, a backtick, `!` or `%` is never written into a command or an
+agent's instructions: the instructions then say `python3 /path/to/studio_lock.py`, and no hooks are added.
 
-**Upgrades.** When a newer Studio Lock finds its older hook entry for the same hook, it replaces it (recorded as a
-cut and an insertion, so undo still puts the file back exactly) and says so in the diff.
+**Upgrades.** When a newer Studio Lock, or a studio_lock.py moved elsewhere, finds Studio Lock's own text that differs
+from what it would write now (a hook command, the block, a skill or rules file), it replaces that text where it
+stands and says so in the diff. Text someone edited is left alone, with a note.
+
+**Background service.** Setup also installs Studio Lock's background service for this user (the memory guard, the
+queue runner, integrations), with the same real Python and studio_lock.py paths and the same path checks as the
+hooks: a Scheduled Task at logon on Windows, a LaunchAgent on macOS, a systemd user service on Linux. It says so in
+its summary ("Background service: installed, runs PYTHON SCRIPT at login"), brings an older Studio Lock service
+definition up to date, and leaves a service file that isn't exactly Studio Lock's alone. `setup --undo` (for all tools)
+removes the service only if its definition is exactly Studio Lock's, with the folders setup made for it. `--no-service`
+skips it either way. `studio_lock service install` may also be run by an agent, under the same checks; `service
+uninstall` is open to anyone.
 
 **Markers.** Hook commands carry `studio-lock:setup` as an argument. Markdown blocks sit between
 `<!-- studio-lock:setup begin ... -->` and `<!-- studio-lock:setup end -->`. Skill files carry
