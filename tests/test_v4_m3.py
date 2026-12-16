@@ -305,7 +305,7 @@ class Tickets(Base):
         self.addCleanup(runner.kill)
         sl.save_ticket({"id": "t0000abd0", "state": "waiting", "owner": "a", "job": "x", "runner_pid": runner.pid,
                         "runner_start": sl.pid_start(runner.pid), "host": socket.gethostname(), "created": sl.iso(),
-                        "command_hash": sl.command_hash(cmd, os.path.realpath(self.cwd))})
+                        "command_hash": sl.command_hash(cmd, self.cwd)})
         code, out = self.cli("run", "--owner", "a", "--", *cmd)
         self.assertEqual(code, 75, out)                  # its ticket waits: a plain run never makes a second copy
         self.assertIn("already waiting as ticket t0000abd0", out)

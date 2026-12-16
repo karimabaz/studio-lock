@@ -4725,7 +4725,8 @@ def command_hash(command, cwd=None):
     """A ticket keeps this (to spot the same command queued twice) and a redacted text to show, never the command
     itself: a command line may hold a token. The runner gets the real one on its own command line."""
     import hashlib
-    return hashlib.sha256(json.dumps([cwd or os.getcwd(), [str(x) for x in command]]).encode("utf-8")).hexdigest()
+    where = os.path.normcase(os.path.realpath(cwd or os.getcwd()))     # one folder, however it is spelled
+    return hashlib.sha256(json.dumps([where, [str(x) for x in command]]).encode("utf-8")).hexdigest()
 
 
 def live_ticket(owner, command):
