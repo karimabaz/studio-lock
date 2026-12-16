@@ -60,7 +60,8 @@ anywhere else, is reported and left alone, so a planted record can't make undo d
 
 **Which code the hooks run.** Every new agent session runs the Python and studio_lock.py that ran setup, so setup
 says so ("Every new agent session will run: ...") and stops if either sits in a temporary folder, in the folder the
-command runs in, in `--project`, or (off Windows) under a folder that others can write to. A person at a terminal
+command runs in or in `--project` (when that folder is below the home folder), or (off Windows) under a folder that
+other users can write to. A person at a terminal
 can override that with `--allow-path`; an agent can't. A path holding a control character (such as a line break), a
 straight or curly quote, `$`, a backtick, `!` or `%` is never written into a command or an agent's instructions:
 the instructions then say `python3 /path/to/studio_lock.py`, and no hooks are added.

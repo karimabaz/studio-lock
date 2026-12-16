@@ -10091,18 +10091,19 @@ def setup_how():
 
 def setup_path_risk(project=None, cwd=None, exe=None, script=None):
     """Why the Python and studio_lock.py that run setup shouldn't be the ones every future agent session runs, or
-    None: either sits in a temporary folder, in the folder the command runs in, in --project, or (off Windows) under a
-    folder others can write to (world-writable without the sticky bit, or group-writable by a group with other
+    None: either sits in a temporary folder, in the folder the command runs in or in --project (when that is a folder
+    below home, not home itself or above), or (off Windows) under a folder others can write to (world-writable without the sticky bit, or group-writable by a group with other
     members). Otherwise an agent could pick the code its hooks run."""
     import tempfile
     exe, script = exe or sys.executable, script or SCRIPT_FILE
+    home = os.path.expanduser("~")                      # a folder at or above home (home itself, /) holds everything
     roots = [(tempfile.gettempdir(), "a temporary folder"), (cwd or os.getcwd(), "the folder this command runs in")]
     if project:
         roots.append((os.path.expanduser(project), "the project"))
     for what, p in (("Python", exe), ("studio_lock.py", script)):
         real = os.path.realpath(p)
         for root, name in roots:
-            if root and _inside(real, root):
+            if root and _inside(real, root) and (name == "a temporary folder" or not _inside(home, root)):
                 return "%s (%s) is in %s (%s)" % (what, p, name, root)
         if IS_WIN:
             continue
@@ -10124,13 +10125,14 @@ def setup_path_risk(project=None, cwd=None, exe=None, script=None):
 
 
 def _group_has_others(gid):
-    """True unless the group is this user's own private group (no other members)."""
+    """True if users other than this one (root aside, who can change anything anyway) belong to the group, as listed
+    members or by having it as their main group."""
     try:
         import grp
         import pwd
-        g = grp.getgrgid(gid)
         me = pwd.getpwuid(os.getuid()).pw_name
-        return bool(set(g.gr_mem) - {me}) or not (gid == os.getgid() and g.gr_name == me)
+        users = set(grp.getgrgid(gid).gr_mem) | set(u.pw_name for u in pwd.getpwall() if u.pw_gid == gid)
+        return bool(users - {me, "root"})
     except (ImportError, KeyError, OSError, AttributeError):
         return True
 

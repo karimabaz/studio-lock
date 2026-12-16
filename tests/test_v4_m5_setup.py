@@ -447,8 +447,9 @@ class SetupAndUndo(SetupBase):
         self.assertIn("temporary", risk(exe=os.path.join(tempfile.gettempdir(), "x", "python3"),
                                         script=os.path.realpath(sl.SCRIPT_FILE), cwd=self.root))
         proj = os.path.join(self.root, "proj")
-        self.assertIn("folder this command runs in", risk(cwd=os.path.dirname(os.path.realpath(sl.SCRIPT_FILE))))
-        self.assertIn("project", risk(project=os.path.dirname(os.path.realpath(sl.SCRIPT_FILE)), cwd=proj))
+        here = os.path.realpath(sl.SCRIPT_FILE)
+        self.assertIn("folder this command runs in", risk(exe=here, script=here, cwd=os.path.dirname(here)))
+        self.assertIn("project", risk(exe=here, script=here, project=os.path.dirname(here), cwd=proj))
         if os.name != "nt":
             shared = os.path.join(self.root, "shared")
             os.makedirs(os.path.join(shared, "in"))
