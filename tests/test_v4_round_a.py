@@ -572,5 +572,37 @@ class DashboardKey(Base):
         self.assertEqual(set(s["presence"]), {"state"})
 
 
+class OutputFile(Base):
+    """Security 11: a job's output copy never grows on disk without bound."""
+    @unittest.skipIf(os.name == "nt", "allocated blocks are read through st_blocks (POSIX)")
+    def test_passed_on_output_gives_its_space_back(self):
+        self.in_home()
+        import io
+        import threading
+        job = ("import sys, time\nfor i in range(24):\n    sys.stdout.write('x' * (2 ** 20 - 1) + '\\n')\n"
+               "    sys.stdout.flush()\n    time.sleep(0.05)\n")
+        out_dir, most, stop = os.path.join(self.home, "out"), [0], threading.Event()
+
+        def watch():
+            while not stop.is_set():
+                try:
+                    for n in os.listdir(out_dir):
+                        most[0] = max(most[0], os.stat(os.path.join(out_dir, n)).st_blocks * 512)
+                except OSError:
+                    pass
+                time.sleep(0.02)
+        th = threading.Thread(target=watch, daemon=True)
+        th.start()
+        sink = io.StringIO()
+        with mock.patch.object(sl, "OUT_PUNCH_BYTES", 4 * 2 ** 20), mock.patch("sys.stdout", sink):
+            code, m = sl.run_watched([sys.executable, "-c", job], v4=True)
+        stop.set()
+        th.join(5)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sink.getvalue()), 24 * 2 ** 20)            # every byte was passed on
+        self.assertGreater(most[0], 0)
+        self.assertLess(most[0], 16 * 2 ** 20, "the output file kept all 24 MB on disk")
+
+
 if __name__ == "__main__":
     unittest.main()

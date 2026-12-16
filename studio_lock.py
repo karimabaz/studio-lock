@@ -3235,15 +3235,54 @@ def _tty(stream):
         return False
 
 
+OUT_PUNCH_BYTES = 8 * 2 ** 20  # a job's output file gives back the space of what was passed on, every 8 MB
+
+
+def _punch(fh, upto):
+    """Give the disk space of a file's first `upto` bytes back, keeping its size and offsets (a hole): Linux
+    fallocate, macOS F_PUNCHHOLE, Windows a sparse file's zeroed range. False where that can't be done."""
+    import ctypes
+    try:
+        fd = fh.fileno()
+        if IS_WIN:
+            import msvcrt
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                          ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                          ctypes.c_void_p]
+            k.DeviceIoControl.restype = wintypes.BOOL
+            h, n = wintypes.HANDLE(msvcrt.get_osfhandle(fd)), wintypes.DWORD(0)
+            rng = (ctypes.c_longlong * 2)(0, upto)
+            return bool(k.DeviceIoControl(h, 0x000900C4, None, 0, None, 0, ctypes.byref(n), None) and   # SPARSE
+                        k.DeviceIoControl(h, 0x000980C8, rng, ctypes.sizeof(rng), None, 0, ctypes.byref(n), None))
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "darwin":
+            class Punch(ctypes.Structure):
+                _fields_ = [("flags", ctypes.c_uint), ("reserved", ctypes.c_uint), ("offset", ctypes.c_int64),
+                            ("length", ctypes.c_int64)]
+            libc.fcntl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(Punch)]
+            return libc.fcntl(fd, 99, ctypes.byref(Punch(0, 0, 0, upto))) == 0     # F_PUNCHHOLE
+        libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
+        return libc.fallocate(fd, 0x02 | 0x01, 0, upto) == 0        # FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+    except Exception:
+        return False
+
+
 def _follow(src, dst, tail, lock, done, ends=None):
     """Pass a job's output through from the file it writes to, as it comes (flushed at once), keeping the last 64 KB
     for the failure explainer. Once the job has ended it passes on everything up to the size the file had then
-    (ends[src]), however slow the reader, and stops there: what a daemon writes later isn't the job's."""
-    out, pos, ends = getattr(dst, "buffer", None), 0, ends or {}
+    (ends[src]), however slow the reader, and stops there: what a daemon writes later isn't the job's. What has been
+    passed on gives its disk space back as it goes (_punch), so a chatty job never fills the disk with its output."""
+    out, pos, ends, punched = getattr(dst, "buffer", None), 0, ends or {}, 0
     try:
         f = open(src, "rb")
     except OSError:
         return
+    try:
+        hole = open(src, "r+b")                         # its own handle: punching needs write access
+    except OSError:
+        hole = None
     with f:
         while True:
             n = 65536
@@ -3270,6 +3309,14 @@ def _follow(src, dst, tail, lock, done, ends=None):
                 tail.append(chunk)
                 while sum(len(c) for c in tail) > 65536 and len(tail) > 1:
                     tail.popleft()
+            if hole is not None and pos - punched >= OUT_PUNCH_BYTES:
+                upto = pos - pos % (2 ** 20)            # whole megabytes: every file system's block size divides it
+                if not _punch(hole, upto):
+                    hole.close()
+                    hole = None
+                punched = upto
+    if hole is not None:
+        hole.close()
 
 
 def _out_file(name):
