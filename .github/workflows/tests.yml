@@ -39,19 +39,19 @@ jobs:
       matrix:
         include:
           - name: debian
-            image: debian:stable
+            image: public.ecr.aws/docker/library/debian:stable
             setup: apt-get update -qq && apt-get install -y -qq python3 git procps >/dev/null
           - name: fedora
-            image: fedora:latest
+            image: quay.io/fedora/fedora:latest
             setup: dnf -y -q install python3 git procps-ng util-linux shadow-utils
           - name: rhel-family
-            image: rockylinux/rockylinux:9
+            image: quay.io/rockylinux/rockylinux:9
             setup: dnf -y -q install python3 git procps-ng util-linux shadow-utils
           - name: arch
-            image: archlinux:latest
+            image: public.ecr.aws/docker/library/archlinux:latest
             setup: pacman -Sy --noconfirm --needed python git procps-ng util-linux >/dev/null
           - name: opensuse
-            image: opensuse/tumbleweed:latest
+            image: registry.opensuse.org/opensuse/tumbleweed:latest
             setup: zypper -n -q in python3 git procps util-linux shadow
     name: linux (${{ matrix.name }})
     runs-on: ubuntu-latest
