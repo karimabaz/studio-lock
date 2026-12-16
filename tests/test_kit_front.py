@@ -36,6 +36,62 @@ def kit_text(owners="B7 BASE"):
         return mk.build(v4, f.read(), owners)
 
 
+def listening_ports(pids):
+    """{pid: ["addr:port", ...]} for these processes that listen on TCP or hold a UDP port, or None where this computer
+    can't tell (read from /proc on Linux, netstat on Windows)."""
+    pids, found = {int(p) for p in pids}, {}
+    if os.name == "nt":
+        netstat = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "netstat.exe")
+        out = subprocess.run([netstat, "-ano"], capture_output=True, text=True, errors="replace", timeout=60).stdout
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 4 and f[0] in ("TCP", "UDP") and f[-1].isdigit() and int(f[-1]) in pids and \
+                    (f[0] == "UDP" or f[3] == "LISTENING"):
+                found.setdefault(int(f[-1]), []).append(f[1])
+        return found
+    if not os.path.isdir("/proc/net"):
+        return None
+    socks = {}
+    for name, listen_only in (("tcp", True), ("tcp6", True), ("udp", False), ("udp6", False)):
+        try:
+            with open("/proc/net/" + name) as f:
+                for row in f.readlines()[1:]:
+                    x = row.split()
+                    if not listen_only or x[3] == "0A":
+                        socks[x[9]] = x[1]
+        except OSError:
+            pass
+    for p in pids:
+        try:
+            for fd in os.listdir("/proc/%d/fd" % p):
+                link = os.readlink("/proc/%d/fd/%s" % (p, fd))
+                if link.startswith("socket:[") and link[8:-1] in socks:
+                    found.setdefault(p, []).append(socks[link[8:-1]])
+        except OSError:
+            pass
+    return found
+
+
+def tree_pids(root):
+    """root and every process below it (Linux /proc; elsewhere just root)."""
+    pids, kids = {root}, {}
+    if os.path.isdir("/proc/self"):
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open("/proc/%s/stat" % d) as f:
+                        kids.setdefault(int(f.read().rsplit(")", 1)[1].split()[1]), []).append(int(d))
+                except (OSError, IndexError, ValueError):
+                    pass
+    todo = [root]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            if k not in pids:
+                pids.add(k)
+                todo.append(k)
+    return pids
+
+
 class Build(unittest.TestCase):
     def test_everything_above_the_kit_block_is_studio_lock_4_unchanged(self):
         with open(SCRIPT, encoding="utf-8", newline="") as f:
@@ -500,6 +556,44 @@ class KitV3Habits(KitBase):
         code, out = self.cli("--for", "phone", "status")
         self.assertEqual(code, 0, out)
         self.assertIsNone(self.sheet())
+
+    def test_with_phone_link_off_nothing_listens(self):
+        """Phone link is off unless the person turns it on (no phones.json): the service, a run and its job, a
+        waiting run and status open no port. The dashboard, when the person starts it, listens on 127.0.0.1 only."""
+        import time
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "phones.json")))
+        env = dict(self.env, STUDIO_APP="B7 BASE")
+        quiet = dict(cwd=self.dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [subprocess.Popen([sys.executable, "-I", "-B", self.file, "service", "run", "--seconds", "8"], env=env,
+                                  **quiet),
+                 subprocess.Popen([sys.executable, "-I", "-B", self.file, "--for", "pc", "run", "--job", "busy",
+                                   "--minutes", "5", "--", sys.executable, "-c", "import time; time.sleep(6)"],
+                                  env=env, **quiet)]
+        for p in procs:
+            self.addCleanup(lambda p=p: p.poll() is None and p.kill())
+        time.sleep(3)
+        code, out = self.cli("--for", "pc", "status")
+        self.assertNotIn("Traceback", out)
+        seen = listening_ports(set().union(*[tree_pids(p.pid) for p in procs if p.poll() is None]))
+        if seen is None:
+            self.skipTest("this computer's open ports can't be read here")
+        self.assertEqual(seen, {})
+        for p in procs:
+            p.wait(60)
+        port = 18765 + os.getpid() % 1000                                  # the dashboard: on this computer only
+        dash = subprocess.Popen([sys.executable, "-I", "-B", self.file, "dashboard", "--port", str(port)], env=env,
+                                **quiet)
+        self.addCleanup(lambda: dash.poll() is None and dash.kill())
+        for _ in range(100):
+            seen = listening_ports(tree_pids(dash.pid)) or {}
+            if seen:
+                break
+            time.sleep(0.2)
+        addrs = [a for v in seen.values() for a in v]
+        self.assertTrue(addrs)
+        for a in addrs:                                                     # 127.0.0.1:port, never Phone link's
+            self.assertIn(a.rsplit(":", 1)[0], ("127.0.0.1", "0100007F"), addrs)
+            self.assertEqual(int(a.rsplit(":", 1)[1], 16 if os.name != "nt" else 10), port)
 
     def test_the_real_kit_v3_and_the_phone_both_ways(self):
         kit = os.environ.get("STUDIO_LOCK_KIT_V3")

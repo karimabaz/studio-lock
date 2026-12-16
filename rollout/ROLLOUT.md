@@ -29,6 +29,9 @@ puts the old one back by itself if anything looks wrong. You get a message when 
   (Windows Terminal, PowerShell or cmd); Git Bash, Task Scheduler, a hotkey or an agent get exit 1. Tightening
   (`owner using`, `owner paused`) works from anywhere, as before.
 - **Reload an open Studio Lock dashboard page** after the file changes.
+- **Phone link** (Studio Lock 4's link to the B7 Launcher) stays off: it opens nothing until you pair a phone at your
+  own console. With it off, nothing Studio Lock runs listens on any port; the dashboard, when you open it, listens on
+  this computer only (127.0.0.1).
 
 ---
 
@@ -50,11 +53,11 @@ puts the old one back by itself if anything looks wrong. You get a message when 
 
 ### 2. Swap: BASE first
 
-Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit`, `9603cc4` ("Kit:
-Studio Lock 4, re-review round, BASE first", built from claude/v4 02faa18), with Karim's standing rollout yes. The PC
+Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit`, `bd3b09c` ("Kit:
+Studio Lock 4 on claude/v4 ad00d42 (Phone link, off), BASE first"), with Karim's standing rollout yes. The PC
 syncs it within the hour. For an exact moment the coordinator also writes the new file over the live one through its
-file bridge, as the sync writes it: with a BOM and CRLF line endings, 717,371 bytes, SHA-256
-`219821107afbeaa1d139db1afa1a7bf811b6958945282911dc51d11a56068e5e` (in git, LF and no BOM: 704,021 bytes). It is
+file bridge, as the sync writes it: with a BOM and CRLF line endings, 800,384 bytes, SHA-256
+`b0381f7b4fcbc98043fb71f7ac42be6becf3a1efbfaa5c45d3e506cf9dc32204` (in git, LF and no BOM: 785,370 bytes). It is
 written to a temporary file in the same folder and then renamed over the live one, so no agent ever reads a
 half-written file. If `claude/claude-code-kit` has moved on since the branch was made, merge it into
 `claude/studio-lock-v4-kit` first (no rebase) so the step stays a fast-forward. Then message Karim that it is live.
@@ -75,7 +78,7 @@ Revert (REVERT.md) at the first sign of trouble, without Karim.
 
 ### 4. Every chat
 
-After a few quiet hours, fast-forward `claude/claude-code-kit` to the **every chat** commit, `406888f` (one line:
+After a few quiet hours, fast-forward `claude/claude-code-kit` to the **every chat** commit, `a9f30df` (one line:
 `KIT_V4_OWNERS = "*"`). Watch as in step 3, now for every app. Message Karim.
 
 ### What the kit branch holds
