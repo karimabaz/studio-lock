@@ -409,9 +409,10 @@ class Cleanup(Base):
     def test_powershell_gets_only_safe_quoted_names(self):
         with mock.patch.object(sl, "IS_WIN", True):
             for name in ("llama3:latest,mistral", "llama3\u2019 #", "a\u2018 -f #", "a\u201c", "a\u201e", "a\u201b",
-                         "#x", "a#b", "\u2013rf", "a\u2015b", "a\u00ab", "a@b", "a=b", "a+b", "a%b", "a~b"):
+                         "#x", "a#b", "\u2013rf", "a\u2015b", "a\u00ab", "a@b", "a=b", "a+b", "a%b", "a$b"):
                 self.assertIsNone(sl.shell_arg(name), ascii(name))
             self.assertEqual(sl.shell_arg("llama3:8b"), "'llama3:8b'")              # always quoted
+            self.assertEqual(sl.shell_arg("C:\\Users\\RUNNER~1\\x"), "'C:\\Users\\RUNNER~1\\x'")   # short names
             self.assertEqual(sl.shell_arg("C:\\x\\my proj"), "'C:\\x\\my proj'")
             self.assertEqual(sl.shell_arg("caf\u00e9-mod\u00e8le"), "'caf\u00e9-mod\u00e8le'")
 

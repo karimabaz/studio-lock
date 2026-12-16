@@ -8954,10 +8954,11 @@ DASH_LIKE = re.compile("^[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")   # a leadin
 
 
 def _win_safe(ch):
-    """PowerShell: letters and digits (any script), space and . _ - : \\ / only. Quotes of any kind (it reads the
-    curly ones as quotes too), commas (an array), # and dash-like characters other than "-" never pass."""
+    """PowerShell: letters and digits (any script), space and . _ - : \\ / ~ only (~ for Windows short names such as
+    RUNNER~1, literal inside the quotes). Quotes of any kind (it reads the curly ones as quotes too), commas (an
+    array), # and dash-like characters other than "-" never pass."""
     import unicodedata
-    return ch in " ._-:\\/" or (ch.isalnum() and unicodedata.category(ch)[0] in "LN")
+    return ch in " ._-:\\/~" or (ch.isalnum() and unicodedata.category(ch)[0] in "LN")
 
 
 def shell_arg(text):
