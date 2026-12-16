@@ -460,5 +460,42 @@ class RevertCheck(Base):
         self.assertIn("studio_lock restore", out)
 
 
+class ReviewNits(Jobs):
+    def test_restore_brings_back_the_persons_own_mode(self):
+        sl.set_mode("using", hours=2, by="test")
+        self.board()
+        with mock.patch.object(sl, "person_confirms", lambda what: (True, None)):
+            from io import StringIO
+            with mock.patch("sys.stdout", new_callable=StringIO):
+                sl.break_glass()
+                self.assertEqual(sl.mode_now()["mode"], "paused")
+                sl.restore()
+        self.assertEqual(sl.mode_now()["mode"], "using")
+
+    def test_a_ticket_never_gets_a_second_booking(self):
+        h = self.hold(2, id="tk1", owner="a", job="j", ticket="t00000abc")
+        self.board(holds=[h])
+        ok, got = sl.try_book({"resources": {}}, "a", "j", 5, os.getpid(), "test", [], {
+            "cpu": 1, "mem_gb": 1, "gpu": False, "source": "x"}, "ticket", extra={"ticket": "t00000abc"})
+        self.assertTrue(ok)
+        self.assertEqual(got["id"], "tk1")
+        self.assertEqual(len(self.read_board()["holds"]), 1)
+
+    def test_back_to_auto_resumes_what_waited_for_the_person(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        item = {"hold": h["id"], "owner": "a", "job": "tests", "kind": "memory", "why": "x", "time": sl.iso(),
+                "ask": True, "host": socket.gethostname(), "procs": [[p.pid, sl.pid_start(p.pid), None]]}
+        sl.write_json(os.path.join(self.home, "paused.json"), {"items": [item]})
+        self.live("cpu=10,avail=40,total=64")
+        self.seed(level="normal", normal_since=time.time() - 40)
+        sl.guard_tick(force=True)
+        self.assertIsNone(sl.paused_item(h["id"]))                    # guard is auto: no longer waits for the person
+
+    def test_build_daemons_are_known(self):
+        for text in ("VBCSCompiler.exe", "dotnet MSBuild.dll /nologo /nodemode:1 /nodeReuse:true", "sccache"):
+            self.assertTrue(sl.daemon_name(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()

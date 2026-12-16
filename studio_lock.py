@@ -1653,6 +1653,10 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     with BoardLock():
         b = load_board()
         tidy(b, activity=True)
+        if extra.get("ticket"):                         # booked already (the service's word got lost): that one
+            h = next((h for h in b["holds"] if h.get("ticket") == extra["ticket"]), None)
+            if h:
+                return True, h
         q = next((q for q in b["queue"] if same(q, me)), None)
         # Soft cores (v4) go on the board as 0, the ask kept in soft_cpu: v3 and the kit sum "cpu" against the
         # core budget, so a soft booking must never take cores from them.
@@ -1684,7 +1688,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                                     weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
             else:
                 w = rank_refusal(bb, entry, m, k, pr, pres, lv, mode, hours) if v4 else None
-            return w or (urgent_refusal(bb, entry, m, pr) if v4 else None)
+            u = urgent_refusal(bb, entry, m, pr) if v4 and not w else None
+            if u and observing(cfg, pr):                # observe-only: written down (once in a while), not held
+                audit_once("hold", "would hold %s's %r: %s" % (owner, job, u))
+                u = None
+            return w or u
         if v4 and why and why.startswith("not enough room in the shared memory") and not held:
             pick = room_to_make(b, entry, c, m, pr)     # pause only if the job would then really start
             if pick:
@@ -2288,11 +2296,14 @@ DAEMONS = (("gradle", r"gradledaemon"), ("kotlin", r"kotlincompiledaemon"),
            ("adb", r"(^|[\\/\s])adb(\.exe)?(\s|$)"),
            ("ollama", r"(^|[\\/\s])ollama([\s._]|$)"),
            ("docker", r"(^|[\\/\s])(dockerd|com\.docker\.backend|vmmem|vmmemwsl)(\.exe)?(\s|$)|virtualization\.virtualmachine"),
-           ("emulator", r"qemu-system|(^|[\\/\s])emulator(64)?(\.exe)?(\s|$)"))
+           ("emulator", r"qemu-system|(^|[\\/\s])emulator(64)?(\.exe)?(\s|$)"),
+           ("dotnet", r"vbcscompiler|/nodemode:|(^|[\\/\s])msbuild(\.exe|\.dll)? .*nodereuse:true"),
+           ("sccache", r"(^|[\\/\s])sccache(\.exe)?(\s|$)"))
 DAEMON_RE = [(n, re.compile(rx)) for n, rx in DAEMONS]
 DAEMON_OF = {"gradle": "gradle", "gradlew": "gradle", "kotlinc": "kotlin", "adb": "adb", "ollama": "ollama",
-             "docker": "docker", "docker-compose": "docker", "podman": "docker", "emulator": "emulator"}
-WIN_FULL_TEXT = ("java.exe", "javaw.exe", "node.exe", "bun.exe")   # programs whose command line says what they are
+             "docker": "docker", "docker-compose": "docker", "podman": "docker", "emulator": "emulator",
+             "dotnet": "dotnet", "msbuild": "dotnet", "sccache": "sccache"}
+WIN_FULL_TEXT = ("java.exe", "javaw.exe", "node.exe", "bun.exe", "dotnet.exe", "msbuild.exe")   # programs whose command line says what they are
 
 
 def daemon_name(text):
@@ -2329,7 +2340,7 @@ def proc_table():
                         st = f.read().decode("utf-8", "replace")
                     comm, f = st[st.find("(") + 1:st.rfind(")")], st[st.rfind(")") + 2:].split()
                     text = comm
-                    if comm.startswith("java") or comm in ("node", "qemu-system-x86", "qemu-system-aar"):
+                    if comm.startswith("java") or comm in ("node", "qemu-system-x86", "qemu-system-aar", "dotnet"):
                         with open("/proc/%s/cmdline" % d, "rb") as c:
                             text = c.read().replace(b"\0", b" ").decode("utf-8", "replace").strip() or comm
                     t[int(d)] = [int(f[1]), int(f[2]), int(f[21]) * page, text, sum(int(x) for x in f[11:15]) / tick]
@@ -2782,12 +2793,18 @@ def _stop_tree(tree):
     few seconds, for good."""
     t = proc_table()
     alive = [p for p, (start, sig) in tree.items() if p in t and _same_process(p, start, sig, t)]
-    for p in alive:
+    if IS_WIN and alive:                                # politely: taskkill without /F asks each to close
         try:
-            _win_stop(p) if IS_WIN else os.kill(p, 15)
+            subprocess.run(["taskkill"] + [x for p in alive for x in ("/PID", str(p))], capture_output=True,
+                           timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for p in [] if IS_WIN else alive:
+        try:
+            os.kill(p, 15)
         except OSError:
             pass
-    if IS_WIN or not alive:
+    if not alive:
         return
     end = time.time() + 3
     while time.time() < end:
@@ -2798,7 +2815,7 @@ def _stop_tree(tree):
         time.sleep(0.2)
     for p in alive:
         try:
-            os.kill(p, 9)
+            _win_stop(p) if IS_WIN else os.kill(p, 9)
         except OSError:
             pass
 
@@ -3040,7 +3057,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             on_start(p.pid)
         except Exception:
             pass
-    awake = keep_awake(p.pid) if v4 and not in_wsl() and load_config(config_path()).get("keep_awake", True) \
+    cfg_now = load_config(config_path()) if v4 else {}
+    awake = keep_awake(p.pid) if v4 and not in_wsl() and cfg_now.get("keep_awake", True) and not observing(cfg_now) \
         else None                                       # in WSL the Windows stand-in holds the computer awake
     tail, lock, pumps, ends = collections.deque(), threading.Lock(), [], {}
     for fp, _, dst in files:
@@ -3909,7 +3927,8 @@ TEST_TOOLS = {"pytest", "jest", "vitest", "mocha", "unittest", "ctest", "phpunit
 BUILD_TOOLS = {"gradle", "gradlew", "xcodebuild", "msbuild", "make", "ninja", "cmake", "tsc", "webpack", "rollup"}
 AI_TOOLS = {"ollama", "comfy", "comfyui", "lms", "llama-server", "llama-cli"}
 RENDER_TOOLS = {"blender", "ffmpeg"}
-DAEMON_TOOLS = {"gradle", "gradlew", "kotlinc", "adb", "ollama", "docker", "docker-compose", "podman", "emulator"}
+DAEMON_TOOLS = {"gradle", "gradlew", "kotlinc", "adb", "ollama", "docker", "docker-compose", "podman", "emulator",
+                "dotnet", "msbuild", "sccache"}
 AGENT_ENV = (("CLAUDECODE", "claude"), ("CLAUDE_CODE_ENTRYPOINT", "claude"), ("CODEX_SANDBOX", "codex"),
              ("GEMINI_CLI", "gemini"), ("CURSOR_AGENT", "cursor"), ("OPENCODE", "opencode"))
 AGENT_PROGRAMS = {"claude", "codex", "gemini", "cursor-agent", "aider", "goose", "opencode", "openclaw",
@@ -5978,6 +5997,22 @@ def audit(action, text, done=True, **row):
         pass
 
 
+def audit_once(action, text, minutes=10):
+    """audit(done=False) for something observe-only would do, at most once in `minutes` for the same text (a waiting
+    job asks every few seconds)."""
+    p, key = person_path("observed.json"), _sig(text)
+    d = _read_json(p, {}) or {}
+    if time.time() - float(d.get(key) or 0) < minutes * 60:
+        return
+    d = {k: v for k, v in d.items() if time.time() - float(v or 0) < minutes * 60}
+    d[key] = time.time()
+    try:
+        write_json(p, d)
+    except OSError:
+        pass
+    audit(action, text, done=False)
+
+
 def setting_command(name, value, until=None):
     """`guard auto|ask|off`, `observe on|off|until WHEN`, `width on|off`, `presence on|off`: confirmed at the
     person's terminal. `observe until`: observe-only now, live by itself at that time (nobody has to do anything)."""
@@ -6221,9 +6256,9 @@ def service_command(a):
                 bad.append("%s: %s" % (" ".join(c[:3]), (p.stderr or p.stdout).strip()[:200]))
         except (OSError, subprocess.TimeoutExpired) as e:
             bad.append("%s: %s" % (" ".join(c[:3]), e))
-    if a.action == "uninstall" and not IS_WIN:
+    if a.action == "uninstall":
         try:
-            os.remove(plan["file"])
+            os.remove(plan["file"])                     # on Windows the task's XML copy beside Studio Lock's files
         except OSError:
             pass
     audit("service", "%s the background service (%s)" % (a.action, plan["where"]), by="the person",
@@ -7010,7 +7045,7 @@ def _guard_tick(force, startup, cfg):
             need = x.get("for") in live
         elif mode == "off":
             need = False
-        elif x.get("ask") or level != "normal":
+        elif (x.get("ask") and mode == "ask") or level != "normal":    # back to auto: ask-paused ones resume
             need = True
         elif startup:
             need = False
@@ -7224,7 +7259,9 @@ def guard_command(a):
 # (Studio Lock 4 reads lockdown.json beside the board; v3 and the kit see the "paused" mode, in the kit's owner file
 # too). It never touches a process Studio Lock didn't start, an agent's own process, a shared daemon or the person's
 # apps; jobs booked with `claim` (started some other way) keep running and keep their booking. It asks for a word
-# typed back at the person's own terminal, is refused inside an agent, and is not an MCP tool.
+# typed back at the person's own terminal, is refused inside an agent, and is not an MCP tool. lockdown.json is not
+# signed: like every file here, a program running as the same user could remove it (the same-user limit of
+# priorities.json).
 
 def lockdown():
     d = _read_json(person_path("lockdown.json"))
@@ -7283,7 +7320,7 @@ def break_glass():
     if not ok:
         print("studio_lock: the glass is intact: %s." % why)
         return 1
-    write_json(person_path("lockdown.json"), {"since": iso(), "by": "the person"})
+    write_json(person_path("lockdown.json"), {"since": iso(), "by": "the person", "mode_before": mode_now()})
     set_mode("paused", by="break the glass")            # v3 and the kit honor this; v4 reads lockdown.json too
     t = {}
     for attempt in range(5):                            # an empty list (a snapshot error, ps timing out) is retried
@@ -7358,11 +7395,15 @@ def restore():
     if not ok:
         print("studio_lock: still locked down: %s." % why)
         return 1
+    before = (lockdown() or {}).get("mode_before") or {}
     try:
         os.remove(person_path("lockdown.json"))
     except OSError:
         pass
-    set_mode("normal", by="restore")
+    until = parse_time(before.get("until"))             # the person's own using or paused comes back, if still due
+    hours = (until - now()).total_seconds() / 3600 if until else None
+    keep = before.get("mode") in ("using", "paused") and (until is None or hours > 0)
+    set_mode(before["mode"] if keep else "normal", hours if keep else None, by="restore")
     audit("restore", "restored after breaking the glass: agents may book again", by="the person")
     log_event("restore")
     print("studio_lock: Glass swept up, new pane in. Agents may book jobs again.")
