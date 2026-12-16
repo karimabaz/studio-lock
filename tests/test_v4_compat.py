@@ -568,9 +568,8 @@ def http(port, route="/", data=None, headers=None):
     import urllib.request
     req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, route), data=data, headers=headers or {},
                                  method="POST" if data is not None else "GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, r.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8")
@@ -586,18 +585,27 @@ def stop(p):
     p.wait(30)
 
 
-def wait_until(fn, seconds=30, what="it"):
+def wait_until(fn, seconds=30, what="it", log=None):
     import time
-    end = time.time() + seconds
+    end, last = time.time() + seconds, None
     while time.time() < end:
         try:
             v = fn()
             if v:
                 return v
-        except (OSError, ValueError, KeyError, IndexError):
-            pass
+        except (OSError, ValueError, KeyError, IndexError) as e:
+            last = e
         time.sleep(0.1)
-    raise AssertionError("%s never happened" % what)
+    said = ""
+    if log:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            said = f.read()[-2000:]
+    raise AssertionError("%s never happened (last error: %r) %s" % (what, last, said))
+
+
+def logged(home, name):
+    """A file for a background process's output, shown if the test fails."""
+    return open(os.path.join(home, name + ".log"), "w")
 
 
 class SwapRehearsal(OldVersions):
@@ -612,10 +620,12 @@ class SwapRehearsal(OldVersions):
 
     def v3_dashboard(self):
         port = free_port()
+        out = logged(self.home, "v3-dashboard")
+        self.addCleanup(out.close)
         p = subprocess.Popen([sys.executable, self.v3, "dashboard", "--port", str(port)], env=self.env,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(stop, p)
-        wait_until(lambda: http(port)[0] == 200, what="the v3 dashboard starting")
+        wait_until(lambda: http(port)[0] == 200, what="the v3 dashboard starting", log=out.name)
         return port
 
     def rehearse(self):
@@ -963,14 +973,17 @@ class Restart(Base):
 
     def test_the_dashboard_starts_again_and_keeps_its_page_working(self):
         port = free_port()
+        out = logged(self.home, "dashboard")
+        self.addCleanup(out.close)
         p = subprocess.Popen([sys.executable, self.script, "dashboard", "--port", str(port)], env=self.env,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(stop, p)
-        page = wait_until(lambda: http(port)[1], what="the dashboard starting")
+        page = wait_until(lambda: http(port)[1], what="the dashboard starting", log=out.name)
         token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
         self.assertIn("Studio Lock 3.0.0<", page)
         self.rewrite(version="3.0.0+new")
-        page = wait_until(lambda: "3.0.0+new" in http(port)[1] and http(port)[1], what="the dashboard restarting")
+        page = wait_until(lambda: "3.0.0+new" in http(port)[1] and http(port)[1], what="the dashboard restarting",
+                          log=out.name)
         self.assertEqual(page.split('const TOKEN = "', 1)[1].split('"', 1)[0], token)    # the open page still works
         base = "http://127.0.0.1:%d" % port
         code, body = http(port, "/api/mode", b'{"mode": "paused"}', {"origin": base, "x-studio-token": token,
