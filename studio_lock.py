@@ -157,6 +157,30 @@ def check_name(name):
     return name
 
 
+WIN_SYSTEM_TOOLS = {"taskkill": "System32", "typeperf": "System32", "schtasks": "System32",
+                    "powershell": os.path.join("System32", "WindowsPowerShell", "v1.0")}
+
+
+def exe(name):
+    """A program's full path, or None. Windows runs a bare name from the current folder first, so there its own tools
+    come from the Windows folder and anything else only from an absolute folder on PATH, never the current one."""
+    if not IS_WIN:
+        return shutil.which(name)
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    if name in WIN_SYSTEM_TOOLS:
+        p = os.path.join(root, WIN_SYSTEM_TOOLS[name], name + ".exe")
+        return p if os.path.isfile(p) else None
+    here = os.path.normcase(os.path.abspath(os.getcwd()))
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or not os.path.isabs(d) or os.path.normcase(os.path.abspath(d)) == here:
+            continue
+        for ext in (".exe", ".com"):
+            p = os.path.join(d, name + ext)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
 def place(tmp, dest):
     """Move tmp onto dest only if dest doesn't exist yet: if two agents try at the same moment, exactly one wins."""
     if IS_WIN:
@@ -272,7 +296,8 @@ def list_processes():
         if IS_WIN:
             ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
                   "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name) $($_.CommandLine)\" }")
-            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+            out = subprocess.run([exe("powershell") or "powershell", "-NoProfile", "-Command", ps],
+                                 capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=20).stdout
             rows = [line.split("\t", 2) for line in out.splitlines()]
         else:
@@ -692,13 +717,14 @@ def gpu_percent():
     """Graphics load in percent, or None: Windows' own counters (any vendor), else nvidia-smi where it exists."""
     try:
         if IS_WIN:
-            out = subprocess.run(["typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage", "-sc", "2"],
+            out = subprocess.run([exe("typeperf") or "typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage",
+                                  "-sc", "2"],
                                  capture_output=True, text=True, timeout=8).stdout.splitlines()
             rows = [line for line in out if line.startswith('"') and not line.startswith('"(PDH')]
             vals = [float(v.strip('"')) for v in rows[-1].split(",")[1:] if re.match(r'^"?[\d.]+"?$', v)]
             return round(min(100.0, sum(vals)), 1) if vals else 0.0
-        if shutil.which("nvidia-smi"):
-            out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+        if exe("nvidia-smi"):
+            out = subprocess.run([exe("nvidia-smi"), "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
                                  capture_output=True, text=True, timeout=8).stdout.split()
             return float(out[0]) if out else None
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
@@ -3052,7 +3078,8 @@ def _stop_tree(tree):
     signaled = list(alive)
     if IS_WIN and alive:                                # politely: taskkill without /F asks each to close
         try:
-            subprocess.run(["taskkill"] + [x for p in alive for x in ("/PID", str(p))], capture_output=True,
+            subprocess.run([exe("taskkill") or "taskkill"] + [x for p in alive for x in ("/PID", str(p))],
+                           capture_output=True,
                            timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -3817,7 +3844,7 @@ def selftest(cfg):
     check("machine size", lambda: machine(cfg))
     check("free memory", lambda: _mem()[1])
     check("processor load", cpu_percent)
-    check("graphics load", lambda: gpu_percent() if (IS_WIN or shutil.which("nvidia-smi")) else "not measured here")
+    check("graphics load", lambda: gpu_percent() if (IS_WIN or exe("nvidia-smi")) else "not measured here")
     check("this process is seen as running", lambda: pid_alive(os.getpid()) or False)
     check("process start time", lambda: pid_start(os.getpid()) if (IS_WIN or sys.platform.startswith("linux"))
           else "not available here")
@@ -4708,19 +4735,17 @@ def leaks(t=None):
     t = t or proc_table()
     if not t:
         return []
-    kids = {}
-    for p, r in t.items():
-        kids.setdefault(r[0], []).append(p)
     agents = {p for p, r in t.items() if agent_in(r[3])}
-    under, stack = set(), list(agents)
-    while stack:
-        for c in kids.get(stack.pop(), []):
-            if c not in under and c not in agents:
-                under.add(c)
-                stack.append(c)
+    under = set().union(*[subtree(t, a) for a in agents]) - agents     # Windows: subtree checks start times
 
     def gone_parent(p):
-        return t[p][0] in (0, 1) or t[p][0] not in t
+        pp = t[p][0]
+        if pp in (0, 1) or pp not in t:
+            return True
+        if IS_WIN:                                      # Windows reuses ids: a "parent" started later is not it
+            a, b = pid_start(p), pid_start(pp)
+            return a is not None and b is not None and b > a
+        return False
 
     def mem(p):
         tree = subtree(t, p)
@@ -6906,10 +6931,10 @@ def gpu_cards(fresh=False):
         return _GPU["v"]
     cards, small, enc = [], False, 0
     try:
-        if shutil.which("nvidia-smi"):
+        if exe("nvidia-smi"):
             for fields in ("index,uuid,name,memory.total,memory.used,encoder.stats.sessionCount",
                            "index,uuid,name,memory.total,memory.used"):
-                r = subprocess.run(["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
+                r = subprocess.run([exe("nvidia-smi"), "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
                                    capture_output=True, text=True, timeout=10)
                 if r.returncode == 0:
                     break
@@ -7004,7 +7029,7 @@ def gpu_procs(pids):
     try:
         uuids = {c.get("uuid"): c["id"] for c in info["cards"] if c.get("uuid")}
         if uuids:
-            r = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
+            r = subprocess.run([exe("nvidia-smi") or "nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
                                 "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
             for line in r.stdout.splitlines() if r.returncode == 0 else []:
                 x = [v.strip() for v in line.split(",")]
@@ -7370,8 +7395,9 @@ def disk_report(roots=(), as_json=False, unused_days=30):
     for root in roots:
         end = time.time() + SCAN_SECONDS
         try:
-            got = subprocess.run(["git", "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
-                                 text=True, timeout=10).stdout
+            git = exe("git")
+            got = subprocess.run([git, "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
+                                 text=True, timeout=10).stdout if git else ""
         except (OSError, subprocess.TimeoutExpired):
             got = ""
         trees = [b.splitlines() for b in got.strip().split("\n\n") if b.strip()]

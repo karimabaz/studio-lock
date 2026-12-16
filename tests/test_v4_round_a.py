@@ -306,5 +306,38 @@ class GuardTidy(Jobs):
         self.assertIsNone(sl.guard_status()["level"])
 
 
+class WindowsNits(Base):
+    """Review nits: Windows tools by full path, and the leak report's Windows start-time rule."""
+    def test_windows_never_runs_a_program_from_the_current_folder(self):
+        self.in_home()
+        win = os.path.join(self.home, "Windows")
+        os.makedirs(os.path.join(win, "System32"))
+        open(os.path.join(win, "System32", "taskkill.exe"), "w").close()
+        bad = os.path.join(self.home, "repo")
+        os.makedirs(bad)
+        for n in ("git.exe", "nvidia-smi.exe", "taskkill.exe"):
+            open(os.path.join(bad, n), "w").close()
+        good = os.path.join(self.home, "tools")
+        os.makedirs(good)
+        open(os.path.join(good, "git.exe"), "w").close()
+        here = os.getcwd()
+        os.chdir(bad)
+        self.addCleanup(os.chdir, here)
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.dict(os.environ, {
+                "SystemRoot": win, "PATH": os.pathsep.join([".", bad, good])}):
+            self.assertEqual(sl.exe("taskkill"), os.path.join(win, "System32", "taskkill.exe"))
+            self.assertEqual(sl.exe("git"), os.path.join(good, "git.exe"))
+            self.assertIsNone(sl.exe("nvidia-smi"))
+
+    def test_the_leak_report_never_takes_a_reused_id_for_an_agent(self):
+        t = {10: [1, None, 0.1, "claude"], 20: [10, None, 0.2, "node server.js", 1.0]}
+        starts = {10: 500, 20: 100}                     # 20 started long before this pid 10: not its child
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "pid_start", starts.get), \
+                mock.patch.object(sl, "tcp_info", lambda pids: {20: {"listen": {3000}, "conn": False}}), \
+                mock.patch.object(sl, "_win_rss", lambda p: 0.1):
+            got = sl.leaks(t)
+        self.assertEqual([x["note"] for x in got if x["pid"] == 20], ["its parent is gone"])
+
+
 if __name__ == "__main__":
     unittest.main()
