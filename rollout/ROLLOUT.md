@@ -44,13 +44,18 @@ puts the old one back by itself if anything looks wrong. You get a message when 
 - No other Studio Lock copy is in use (below).
 - `C:\B7Dev\studio-lock-4\` doesn't exist yet, or its `mode.json` matches `C:\B7Dev\studio_owner.json` (REVERT.md,
   "Studio Lock 4's own switch file").
+- Then the one write before the swap: the v3 backup, `C:\B7Dev\studio-lock-4\studio_lock_v3_backup.py`, the same bytes as
+  the live file (SHA-256 above). Only the hand commands in REVERT.md use it; the coordinator's own revert writes from
+  git.
 
 ### 2. Swap: BASE first
 
 Fast-forward `claude/claude-code-kit` to the **BASE first** commit of `claude/studio-lock-v4-kit`, `aeb12d9` ("Kit:
 Studio Lock 4, fix round after the rollout review, BASE first"), with Karim's standing rollout yes. The PC
 syncs it within the hour; for an exact moment the coordinator also writes the new file over the live one through its
-file bridge. If `claude/claude-code-kit` has moved on since the branch was made, merge it into
+file bridge: the kit file with a BOM and CRLF line endings (as the sync writes it, size and SHA-256 in the
+coordinator's report), written to a temporary file in the same folder and then renamed over the live one, so no
+agent ever reads a half-written file. If `claude/claude-code-kit` has moved on since the branch was made, merge it into
 `claude/studio-lock-v4-kit` first (no rebase) so the step stays a fast-forward. Then message Karim that it is live.
 
 ### 3. Watch (the coordinator, at every check-in for the first day)
@@ -60,7 +65,9 @@ file bridge. If `claude/claude-code-kit` has moved on since the branch was made,
   few `planner_fallback`, `restart_skipped` or `ran_unbooked` rows; no `kit_sheet_skipped`.
 - `C:\B7Dev\audit.jsonl`: every pause, resume or other action Studio Lock 4 took by itself, and why.
 - Each app's wait log (`docs/metrics/studio_waits.jsonl` in its repo; BASE's on `builder/log`) keeps growing.
-- Builder reports: any exit code 2, "usage:" or "Traceback" from Studio Lock is a reason to revert at once.
+- Builder reports: any exit code 2, "usage:" or "Traceback" from Studio Lock is a reason to revert at once. (The one
+  known exit 2, `release --owner <app with spaces>` from Studio Lock 4's hint, is gone: kit agents now get the hint
+  in their own words, `--for pc release --hold <id>`.)
 - More BUSY answers than the day before for the same apps, or two agents on the phone at once.
 
 Revert (REVERT.md) at the first sign of trouble, without Karim.
@@ -109,22 +116,33 @@ SchoolOpEx, Palsadia: The Millennium Race (and "Palsadia", its old name, last se
 
 So v3 and v4 agents agree while both run, and a revert is always safe:
 
-- **The phone's sheet.** A v4 phone booking takes `phone_lock.json` first (in v3's exact format, plus `v4_hold` and
-  `v4_token`), keeps it for the booking and clears it with the booking. A v3 agent sees a v4 phone job; v4 sees a v3
-  one. If the booking's process dies, v3 and v4 both treat the sheet as stale, as v3 always did.
-- **`--for X release`** releases this app's newest booking of X (the pc or the phone), never the other kind.
+- **The phone's sheet.** A v4 phone booking takes `phone_lock.json` first, exclusively, in v3's exact format plus
+  `v4_hold` and `v4_token`; a sheet that is stale by v3's rules (its process gone, or an hour past its estimate) is
+  cleared the v3 way (moved aside, compared, removed) and taken again. The booking is made only with the sheet in hand,
+  and the board's booking carries the sheet's token (`phone_sheet`), so sheet and booking are tied. The sheet is
+  cleared with its booking, or when its booker stopped halfway. A v3 agent sees a v4 phone job; v4 sees a v3 one.
+- **A phone job of an app still on the v3 rules** books none of the PC (0 cores, 0 GB) and skips the room check and
+  the switch, exactly as v3's phone sheet did. On Studio Lock 4's rules (BASE first) it books 1 core and 1 GB unless
+  it says more, and the switch counts.
+- **`--for X release`** without `--hold` releases this app's newest claim of X (the pc or the phone), never a job
+  Studio Lock runs (its run releases it), never the other kind. With no phone claim on the board, a phone sheet this
+  app wrote with v3 (before the swap) is released the v3 way.
+- **v3's list of the app's claims** (`STUDIO_MY_HOLDS`) gets every v4 claim and loses it on release, so after a
+  revert v3's plain `--for pc release` still finds a claim made on v4.
+- **The release hint** an agent sees after a claim is in the kit's words: `--for pc release --hold <id>`.
 - **`--for X down` and `up`** are written down only (history and wait log), as in v3; nothing is held back. A real
   "down" that holds jobs back is Studio Lock 4's `down phone --why ...` (without `--for`), for later.
-- **`--for phone status`** answers for the phone (exit 0 free, 1 busy), as v3 did.
+- **`--for phone status`** answers for the phone (exit 0 free, 1 busy), as v3 did, after clearing a half-written or
+  ended v4 sheet. `--for` anything else exits 2, as in v3.
 - **Each app's wait log** (`STUDIO_LOCK_LOG` from its launcher; BASE's own beside the shared file in
   `.cache/log-wt/docs/metrics/waits.jsonl`) gets the app's `busy`, `claimed`, `released`, `stale_cleared`, `down` and
-  `up` rows in v3's shape (`app`, `app_kind`, `machine`, `resource`, `task_type`, `cause`, `commit`, ...), with
-  `"v": 4`. The shared history's rows for phone jobs say `"resource": "phone"`.
-- **`--cpu 0`** (v3 took it) books 1 core.
-- A job that runs unbooked (Studio Lock's own trouble) never inherits the kit's places, and a ticket's runner keeps
-  Studio Lock 4's folder (nothing is written to the user's home folder). The first belongs in Studio Lock 4 itself:
-  `rollout/core-patches/unbooked-job-env.patch` is the three-line change with its test, for `claude/v4`; once it is
-  there, the kit block's stand-in changes nothing.
+  `up` rows in v3's shape (`app`, `app_kind`, `machine`, `resource`, `task_type`, `commit`, `cmd_key` on claims,
+  `holder` on a phone wait, and v3's `cause` codes, "other" where v3 had none), with `"v": 4`.
+- **The shared history's rows** carry v3's fields where known: `task_type`, `machine`, `app_kind`, `by`, and `commit`
+  on claims and releases; a phone job's rows say `"resource": "phone"`.
+- **`--cpu 0`** (v3 took it) books 1 core. **A "test" job** books the kit's 2 cores and 6 GB.
+- A ticket's runner keeps Studio Lock 4's folder (nothing is written to the user's home folder). A job that runs
+  unbooked gets `job_env()` like any job (Studio Lock 4 itself, since c80f006).
 
 ## No other copy may be in use
 

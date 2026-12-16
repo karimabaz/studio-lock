@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings count only in tests
@@ -281,7 +282,8 @@ class KitV3Habits(KitBase):
         code, out = self.claim("Lap Pals", res="phone")
         self.assertEqual(code, 0, out)
         h = self.board()["holds"][0]
-        self.assertEqual((h["resources"], h.get("soft_cpu", h["cpu"]), h["mem_gb"]), (["phone"], 1, 1.0))
+        self.assertEqual((h["resources"], h["cpu"], h["mem_gb"]), (["phone"], 0, 0.0))   # v3 rules: none of the PC
+        self.assertEqual(h["phone_sheet"], self.sheet()["v4_token"])                   # sheet and booking tied
         s = self.sheet()
         self.assertEqual((s["app"], s["pid"], s["v4_hold"]), ("Lap Pals", int(self.pid), h["id"]))
         for k in ("app", "kind", "game", "job", "task_type", "by", "started", "expected_minutes", "machine"):
@@ -347,7 +349,7 @@ class KitV3Habits(KitBase):
         for r in log:
             for k in ("time", "app_kind", "machine", "job", "by", "v", "task_type"):
                 self.assertIn(k, r)
-        self.assertEqual(log[1]["cause"], "phone")
+        self.assertEqual((log[1]["cause"], log[1]["holder"]), ("other", "Lap Pals"))   # as v3 wrote it
         hist = [r for r in self.rows("studio_history.jsonl") if r.get("kind") in ("claimed", "released")]
         self.assertEqual({r["resource"] for r in hist}, {"phone"})
 
@@ -403,6 +405,101 @@ class KitV3Habits(KitBase):
                 break
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(os.path.join(home, ".studio-lock")))
+
+    def test_a_plain_release_frees_only_this_apps_claim_never_a_running_job(self):
+        run = subprocess.Popen([sys.executable, "-I", self.file, "--for", "pc", "run", "--job", "long", "--minutes",
+                                "5", "--", sys.executable, "-c", "import time; time.sleep(6)"],
+                               env=dict(self.env, STUDIO_APP="Lap Pals"), cwd=self.dir, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda: run.poll() is None and run.kill())
+        for _ in range(100):
+            if os.path.exists(os.path.join(self.dir, "studio_board.json")) and self.board()["holds"]:
+                break
+            time.sleep(0.1)
+        code, out = self.cli("--for", "pc", "release", app="Lap Pals")
+        self.assertEqual(code, 0, out)
+        self.assertIn("nothing to release", out)
+        self.assertEqual([h["job"] for h in self.board()["holds"]], ["long"])         # the running job keeps it
+        self.assertEqual(run.wait(60), 0)
+
+    def test_the_release_hint_is_in_the_kits_words(self):
+        code, out = self.claim("Real World Guardians")
+        self.assertEqual(code, 0, out)
+        self.assertIn("`--for pc release --hold ", out)
+        self.assertNotIn("--owner", out)
+        hold = out.split("--hold ")[1].split("`")[0]
+        code, out = self.cli("--for", "pc", "release", "--hold", hold, app="Real World Guardians")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.board()["holds"], [])
+
+    def test_a_stale_v3_sheet_is_cleared_the_v3_way_and_taken(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        with open(os.path.join(self.dir, "phone_lock.json"), "w", encoding="utf-8") as f:
+            json.dump({"app": "Old Agent", "job": "install", "started": "2026-12-16T00:00:00+00:00",
+                       "expected_minutes": 10, "pid": gone.pid, "machine": "x"}, f)
+        code, out = self.claim("Lap Pals", res="phone")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.sheet()["app"], "Lap Pals")
+        self.assertIn("stale_cleared", [r["kind"] for r in self.rows("studio_history.jsonl")])
+
+    def test_a_v3_phone_job_books_none_of_the_pc_and_skips_the_switch_as_v3_did(self):
+        self.assertEqual(self.cli("owner", "paused")[0], 0)
+        code, out = self.claim("Real World Guardians", res="phone")                  # v3 rules: as in v3
+        self.assertEqual(code, 0, out)
+        h = self.board()["holds"][0]
+        self.assertEqual((h["cpu"], h["mem_gb"]), (0, 0.0))
+        self.assertEqual(self.cli("--for", "phone", "release", app="Real World Guardians")[0], 0)
+        code, out = self.claim("B7 BASE", res="phone")                               # Studio Lock 4's rules
+        self.assertEqual(code, 75, out)
+        self.assertIn("paused", out)
+        self.assertIsNone(self.sheet())                                               # nothing left behind
+
+    def test_a_sheet_v3_wrote_is_released_by_its_app_after_the_swap(self):
+        with open(os.path.join(self.dir, "phone_lock.json"), "w", encoding="utf-8") as f:
+            json.dump({"app": "Lap Pals", "job": "install", "started": "2099-01-01T00:00:00+00:00",
+                       "expected_minutes": 10, "pid": int(self.pid), "machine": "x"}, f)
+        code, out = self.cli("--for", "phone", "release", app="Real World Guardians")
+        self.assertIn("nothing to release", out)
+        self.assertIsNotNone(self.sheet())                                            # not another app's
+        code, out = self.cli("--for", "phone", "release", app="Lap Pals")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(self.sheet())
+
+    def test_claims_go_on_v3s_list_of_the_apps_claims(self):
+        code, out = self.claim("SchoolOpEx")
+        self.assertEqual(code, 0, out)
+        hold = self.board()["holds"][0]["id"]
+        with open(os.path.join(self.dir, "mine.json")) as f:
+            self.assertEqual(json.load(f), [hold])
+        self.assertEqual(self.cli("--for", "pc", "release", app="SchoolOpEx")[0], 0)
+        with open(os.path.join(self.dir, "mine.json")) as f:
+            self.assertEqual(json.load(f), [])
+        kit = os.environ.get("STUDIO_LOCK_KIT_V3")
+        if kit and os.path.isfile(kit):                                               # after a revert, v3 frees it
+            self.assertEqual(self.claim("SchoolOpEx")[0], 0)
+            code, out = self.cli("--for", "pc", "release", app="SchoolOpEx", script=kit)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.board()["holds"], [])
+
+    def test_history_rows_carry_v3s_fields(self):
+        self.assertEqual(self.claim("SchoolOpEx", "--type", "test")[0], 0)
+        row = next(r for r in self.rows("studio_history.jsonl") if r["kind"] == "claimed")
+        for k in ("task_type", "machine", "app_kind", "by", "commit", "app", "resource"):
+            self.assertIn(k, row)
+        self.assertEqual(row["task_type"], "test")
+
+    def test_an_unknown_for_exits_2_as_in_v3(self):
+        code, out = self.cli("--for", "tablet", "status")
+        self.assertEqual(code, 2, out)
+
+    def test_phone_status_clears_a_half_written_studio_lock_4_sheet(self):
+        with open(os.path.join(self.dir, "phone_lock.json"), "w", encoding="utf-8") as f:
+            json.dump({"app": "Lap Pals", "job": "x", "started": "2026-12-16T00:00:00+00:00", "expected_minutes":
+                       9999, "pid": int(self.pid), "machine": "x", "v4_token": "abc", "v4_hold": None}, f)
+        code, out = self.cli("--for", "phone", "status")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(self.sheet())
 
     def test_the_real_kit_v3_and_the_phone_both_ways(self):
         kit = os.environ.get("STUDIO_LOCK_KIT_V3")

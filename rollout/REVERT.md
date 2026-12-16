@@ -20,13 +20,16 @@ These are what Studio Lock 4's `revert-check` checks, read straight from the fil
 
 ## 2. Put v3 back at once (the one step)
 
-Write the kept v3 file over the live one through the file bridge, byte for byte:
+Write the kept v3 file over the live one through the file bridge, byte for byte, to a temporary file in the same
+folder first and then renamed over the live one (no agent ever reads a half-written file):
 
 - Target: `C:\B7 Collective\- Apps\BASE\studio_lock.py`
 - Content: `kit/studio_lock_v3.py` from `claude/studio-lock-v4-kit` with a UTF-8 BOM and CRLF line endings, exactly as
   the PC's sync writes it: 78,957 bytes, SHA-256 `daddcec5b5628eea3bd144e22011d7f84ef19a03d8e1ee832c50f09b1176e8e6`.
   In Python: `b"\xef\xbb\xbf" + data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")`. Check the hash before
   writing and read the file back after.
+
+If the file bridge is down, step 3 alone reverts within the hour (the PC's sync brings the git copy).
 
 From the next command on, every agent runs v3 again. Jobs Studio Lock 4 started keep running and release normally on
 the same board; a v4 command that was waiting its turn finishes on the code it already loaded.
@@ -58,6 +61,9 @@ returns by itself:
 Then message Karim in one line: Studio Lock is back on 3.0.4, why, and what is next.
 
 ## 4. Check (read only)
+
+- If a Studio Lock 4 dashboard page is open on the PC, it keeps showing Studio Lock 4's page until it is closed or
+  reloaded; tell Karim to close it (v3 has its own `dashboard`).
 
 - The live file's SHA-256 is `daddcec5b5628eea3bd144e22011d7f84ef19a03d8e1ee832c50f09b1176e8e6` again, after the next
   hourly sync too.
