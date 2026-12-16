@@ -185,9 +185,9 @@ def exe(name):
     if name in WIN_SYSTEM_TOOLS:
         p = os.path.join(root, WIN_SYSTEM_TOOLS[name], name + ".exe")
         return p if os.path.isfile(p) else None
-    here = os.path.normcase(os.path.abspath(os.getcwd()))
+    here = os.path.normcase(os.path.realpath(os.getcwd()))
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        if not d or not os.path.isabs(d) or os.path.normcase(os.path.abspath(d)) == here:
+        if not d or not os.path.isabs(d) or os.path.normcase(os.path.realpath(d)) == here:
             continue
         for ext in (".exe", ".com"):
             p = os.path.join(d, name + ext)

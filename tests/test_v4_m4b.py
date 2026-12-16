@@ -134,7 +134,7 @@ class Catalog(Base):
         with mock.patch.object(sl, "tcp_info", lambda pids: {4242: {"listen": [11434], "conn": 0}}), \
                 mock.patch.object(sl, "tree_cpu", lambda t, pids: 5.0), \
                 mock.patch.object(sl, "conn_on_ports", lambda ports: inflight), \
-                mock.patch.object(sl.shutil, "which", lambda x: "/bin/" + x), \
+                mock.patch.object(sl, "exe", lambda x: "/bin/" + x), \
                 mock.patch.object(sl.subprocess, "run", run):
             sl._relief(t, {"holds": [], "queue": []}, st, obs, time.time())
         return calls
