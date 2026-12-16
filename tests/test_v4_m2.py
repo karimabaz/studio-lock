@@ -392,6 +392,19 @@ class Learning(Base):
         self.assertEqual((r["disturbed"], r["measured_disturbed"]), ("memory", {"peak_mem_gb": 9.0}))
         self.assertIs(r["crowded"], False)
         self.assertNotIn("mem_emergency", r)
+        self.assertNotIn("mem_floor_gb", r)                             # an emergency someone else caused
+
+    def test_running_out_of_memory_teaches_a_floor(self):
+        self.in_home()
+        for i in range(3):
+            sl.write_json(sl.board_path(), {"version": 3, "queue": [], "down": {}, "holds": [{
+                "id": "h%d" % i, "owner": "a", "job": "t", "type": "test", "resources": [], "cpu": 1, "mem_gb": 4,
+                "started": sl.iso(), "expected_minutes": 5, "pid": os.getpid()}]})
+            with contextlib.redirect_stdout(io.StringIO()):
+                sl.release("a", "h%d" % i, outcome="failed", measured={"peak_mem_gb": 3.9}, extra={"why": "out_of_memory"})
+        self.assertEqual(self.rows("released")[0]["mem_floor_gb"], 6.0)
+        got = sl.learned_v4("a", "test", "t", None)
+        self.assertGreaterEqual(got["mem_gb"], 6.0)                     # next time it books more, as promised
 
     def test_the_kit_history_teaches_a_zero_flag_run(self):
         self.in_home()

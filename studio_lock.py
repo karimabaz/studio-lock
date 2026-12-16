@@ -1181,6 +1181,12 @@ def _stats_add(st, r):
             st["asked"].pop(next(iter(st["asked"])))
     elif kind == "claimed":
         st["asked"].pop("%s\n%s" % (owner, job), None)
+    if kind == "released" and r.get("learn") is False and _num(r.get("mem_floor_gb")):
+        try:                                            # a run that ran out of memory teaches only a floor
+            _learn_add(st, {"owner": owner, "type": r.get("type"), "job": job, "cmd_key": r.get("cmd_key"),
+                            "peak_mem_gb": r["mem_floor_gb"]})
+        except (TypeError, ValueError):
+            pass
     if kind != "released" or r.get("learn") is False:
         return
     try:
@@ -1654,6 +1660,8 @@ def mark_disturbed(row):
     if not (row.pop("mem_emergency", None) or row.get("why") in ("out_of_memory", "killed")):
         return row
     row.update(learn=False, disturbed="memory")
+    if row.get("why") in ("out_of_memory", "killed") and _num(row.get("mem_gb")):
+        row["mem_floor_gb"] = round(1.5 * float(row["mem_gb"]), 1)   # learned: it needs at least this much
     row["measured_disturbed"] = {k: row.pop(k) for k in ("avg_cores", "peak_cores", "peak_mem_gb", "cpu_seconds",
                                                          "gpu_avg", "gpu_max", "tree_peak_gb", "daemon_mem_gb")
                                  if k in row}
