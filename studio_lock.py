@@ -315,19 +315,25 @@ PRESENCE_WORDS = ("you are at the computer", "you are away", "keyboard or mouse"
                   "full-screen app")
 
 
+REASON_KEYS = ("why", "timing_why", "explanation", "kept", "what")   # the fields of a log row that carry a reason
+QUOTED_NAME = re.compile(r"'[^']*'|\"[^\"]*\"")                     # a job's name, shown quoted
+
+
 def neutral(v):
-    """Text bound for a timestamped log, with nothing about the person being at the computer: a reason that is only
-    about presence becomes the code "presence", and a presence note inside another reason is dropped. The live
-    reason (status, the ticket's current why) keeps the full text; the logs never become a timeline of the person."""
+    """A reason bound for a timestamped log, with nothing about the person being at the computer: a reason that is
+    only about presence becomes the code "presence", and a presence note inside another reason is dropped. A job's
+    quoted name is never taken for a presence note. The live reason (status, the ticket's current why) keeps the
+    full text; the logs never become a timeline of the person."""
     if not isinstance(v, str):
         return v
     v = PRESENCE_CLAUSE.sub("", v)
-    return "presence" if any(w in v for w in PRESENCE_WORDS) else v
+    bare = QUOTED_NAME.sub("", v)
+    return "presence" if any(w in bare for w in PRESENCE_WORDS) else v
 
 
 def log_event(kind, **row):
     """One line in the shared history. Logging never breaks the lock."""
-    row = {k: neutral(v) for k, v in row.items()}
+    row = {k: neutral(v) if k in REASON_KEYS else v for k, v in row.items()}
     row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__}, **row)
     if row.get("owner") is not None:                    # the kit's spelling, so its weekly summary counts v4 jobs
         row.setdefault("app", row["owner"])
@@ -6279,7 +6285,7 @@ def ticket_book(t, cfg, c):
 
 
 NUMBER = re.compile(r"(?<![\w.-])\d+(?:\.\d+)?(?![\w-])")     # 4.4 or 97, never the 2 in agent2 or port-3000
-QUOTED = re.compile(r"('[^']*'|\"[^\"]*\")")                  # a job's name, shown quoted, is kept whole
+QUOTED = re.compile("(%s)" % QUOTED_NAME.pattern)              # a job's name, shown quoted, is kept whole
 
 
 def reason_changed(old, new):
@@ -6865,7 +6871,8 @@ def observe_until(cfg=None, pr=None):
 
 def audit(action, text, done=True, **row):
     """One line in the audit log. done=False: observe-only, it would have been done. Never breaks anything."""
-    row = {k: (redact(neutral(v)) if isinstance(v, str) else v) for k, v in row.items() if v is not None}
+    row = {k: (redact(neutral(v) if k in REASON_KEYS else v) if isinstance(v, str) else v) for k, v in row.items()
+           if v is not None}
     row = dict({"time": iso(), "action": action, "done": bool(done), "what": redact(neutral(text))}, **row)
     try:
         p = person_path("audit.jsonl")

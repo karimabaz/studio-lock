@@ -199,5 +199,18 @@ class Fingerprints(Base):
             self.assertEqual(sl.learn_keys("a", "test", "j", raw)[0], sl.learn_keys("a", "test", "j", mine)[0], cmd)
 
 
+class Neutral(Base):
+    """Review 5: only reasons are made neutral; a job's own name is never taken for a presence note."""
+    def test_a_job_named_like_presence_keeps_its_name(self):
+        self.in_home()
+        job = "test the full-screen app mode"
+        sl.log_event("busy", owner="a", job=job, why="waiting behind b (%r), which has waited 3 minutes" % job)
+        sl.log_event("busy", owner="a", job="x", why="the person is at the computer (keyboard or mouse)")
+        rows = history(self.home)
+        self.assertEqual(rows[0]["job"], job)
+        self.assertIn(job, rows[0]["why"])
+        self.assertEqual(rows[1]["why"], "presence")
+
+
 if __name__ == "__main__":
     unittest.main()
