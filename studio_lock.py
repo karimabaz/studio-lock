@@ -1094,6 +1094,75 @@ def refusal(b, me, c, names, lv, untracked, mode, cfg):
     return None
 
 
+# ================================================================ Studio Lock 4: the owner gate and the planner
+# New rules that change who starts when apply only to owners listed in STUDIO_LOCK_V4_OWNERS (comma separated, "*"
+# for everyone); everyone else gets exactly the v3 rules. For a listed owner whose job fits by the v3 rules, the
+# planner may still let a waiting job go first, but only one whose agent asked in the last few minutes, so the
+# computer never sits idle for an agent that isn't there. Any planner error, or a plan that takes over 200 ms, falls
+# back to the v3 rules and the history says why.
+
+PLANNER_BUDGET_SECONDS = 0.2
+PLANNER_ACTIVE_MINUTES = 3
+
+
+def v4_owner(owner):
+    names = [n.strip().casefold() for n in os.environ.get("STUDIO_LOCK_V4_OWNERS", "").split(",") if n.strip()]
+    return "*" in names or str(owner).casefold() in names
+
+
+def planner_knowledge():
+    try:
+        return Knowledge.from_stats(learned_stats())
+    except Exception as e:                              # no stats: plan with the agents' own estimates
+        log_event("planner_fallback", why="stats: %s: %s" % (type(e).__name__, e))
+        return Knowledge()
+
+
+def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m):
+    """Why the planner lets a waiting job go first, or None (start now)."""
+    t0 = time.perf_counter()
+    try:
+        def entry(i, owner, job, kind, cost, res, stated, waited, on_purpose):
+            fp = fingerprint(owner, kind, job)
+            w = dict(id=i, owner=owner, job=job, type=kind, cpu=int(cost["cpu"]), mem_gb=float(cost["mem_gb"]),
+                     gpu=bool(cost.get("gpu")), resources=list(res or []), waited=waited, blocked=on_purpose, fp=fp,
+                     dur=k.minutes(fp, owner, kind, stated)[0], fail_p=k.fail_rate(fp))
+            w["weight"] = job_weight(w)
+            return w
+        mine = next((q for q in b["queue"] if (q["owner"], q["job"]) == me), None)
+        waiting = [entry("me", me[0], me[1], task_type, c, names, minutes,
+                         minutes_since(mine["since"]) or 0.0 if mine else 0.0, blocked)]
+        for i, q in enumerate(b["queue"]):
+            age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
+            if (q["owner"], q["job"]) != me and age is not None and age < PLANNER_ACTIVE_MINUTES:
+                waiting.append(entry("q%d" % i, q["owner"], q["job"], q.get("type") or "other", q, q.get("resources"),
+                                     q.get("expected_minutes"), minutes_since(q.get("since")) or 0.0,
+                                     bool(q.get("waiting_on_purpose"))))
+        if len(waiting) == 1:
+            return None
+        running = [dict(cpu=int(h.get("cpu") or 0), mem_gb=float(h.get("mem_gb") or 0), gpu=bool(h.get("gpu")),
+                        resources=h.get("resources") or [], type=h.get("type"),
+                        finish=max(0.5, float(h.get("expected_minutes") or 0) - (minutes_since(h.get("started")) or 0)))
+                   for h in b["holds"]]
+        order, sched, _ = best_order(waiting, running, m)
+        took = time.perf_counter() - t0
+        if took > PLANNER_BUDGET_SECONDS:
+            log_event("planner_fallback", owner=me[0], job=me[1], why="the plan took %.0f ms" % (took * 1000))
+            return None
+        if sched.get("me", (0.0, 0.0))[0] < 0.5:
+            return None
+        first = next((w for w in order if w["id"] != "me" and sched[w["id"]][0] < 0.5), None)
+        if first is None:
+            return None
+        bits = [x for x, on in (("its agent is waiting on it", first["blocked"]), ("it's quick", first["dur"] <= 5),
+                                ("it has waited longest", first["waited"] >= FAIR_AFTER_MINUTES)) if on]
+        return "letting %s (%r) start first%s; yours starts in about %s (Studio Lock 4 planner)" % (
+            first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
+    except Exception as e:
+        log_event("planner_fallback", owner=me[0], job=me[1], why="%s: %s" % (type(e).__name__, e))
+        return None
+
+
 def ends_at(h):
     t = parse_time(h.get("started"))
     try:
@@ -1102,7 +1171,7 @@ def ends_at(h):
         return "unknown"
 
 
-def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via):
+def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False):
     slow = not is_light(c) or c["gpu"]
     lv = live(with_gpu=c["gpu"]) if slow else {"cpu": None, "avail_gb": None, "gpu": None}
     with BoardLock():
@@ -1113,19 +1182,24 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via):
                  for n in names}
     mode = mode_now()
     me = (owner, job)
+    k = planner_knowledge() if v4_owner(owner) else None
     with BoardLock():
         b = load_board()
         tidy(b)
         why = refusal(b, me, c, names, lv, untracked, mode, cfg)
+        if not why and k is not None:
+            why = planner_refusal(b, me, task_type, c, names, minutes, blocked, k, machine(cfg))
         if why:
             q = next((q for q in b["queue"] if (q["owner"], q["job"]) == me), None)
             if q is None:
                 b["queue"].append({"owner": owner, "job": job, "type": task_type, "resources": names,
                                    "cpu": c["cpu"], "mem_gb": c["mem_gb"], "gpu": c["gpu"], "since": iso(),
-                                   "seen": iso(), "seen_clock": clock_stamp()})
+                                   "seen": iso(), "seen_clock": clock_stamp(), "expected_minutes": minutes,
+                                   "waiting_on_purpose": blocked})
             else:
                 q.update({"seen": iso(), "seen_clock": clock_stamp(), "cpu": c["cpu"], "mem_gb": c["mem_gb"],
-                          "gpu": c["gpu"], "resources": names})
+                          "gpu": c["gpu"], "resources": names, "expected_minutes": minutes,
+                          "waiting_on_purpose": blocked})
             save_board(b)
             return False, why
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
@@ -1153,7 +1227,7 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
     deadline = time.time() + min(max(wait, 0), MAX_WAIT_MINUTES) * 60
     while True:
         try:
-            ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via)
+            ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0)
         except BoardError as e:
             ok, got = False, str(e)
         if ok:

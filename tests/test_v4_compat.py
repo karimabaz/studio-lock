@@ -270,6 +270,83 @@ class LearnedStats(unittest.TestCase):
             f.write("{not json")
         self.assertEqual(studio_lock.learned_cost("a", "test", "unit tests 0.0.1"), (3, 5.0, False))
 
+class OwnerGate(Base):
+    def setup_board(self, seen_seconds_ago=5):
+        import datetime
+        t = lambda sec: studio_lock.iso(studio_lock.now() - datetime.timedelta(seconds=sec))
+        b = {"version": 3, "down": {}, "holds": [
+            {"id": "r1", "owner": "running", "job": "build", "type": "build", "resources": [], "cpu": 6, "mem_gb": 6,
+             "gpu": False, "started": t(0), "expected_minutes": 5, "pid": os.getpid(), "host": socket.gethostname()}],
+            "queue": [{"owner": "x", "job": "quick check", "type": "test", "resources": [], "cpu": 6, "mem_gb": 6,
+                       "gpu": False, "since": t(60), "seen": t(seen_seconds_ago), "expected_minutes": 2,
+                       "waiting_on_purpose": True}]}
+        with open(os.path.join(self.home, "board.json"), "w") as f:
+            json.dump(b, f)
+
+    def mine(self, owners):
+        return self.cli("claim", "--owner", "me", "--job", "long export", "--minutes", "60", "--pid", self.pid,
+                        "--cpu", "6", "--mem", "6", env={"STUDIO_LOCK_V4_OWNERS": owners})
+
+    def test_who_is_listed(self):
+        saved = os.environ.get("STUDIO_LOCK_V4_OWNERS")
+        try:
+            for value, owner, want in (("", "a", False), ("a, B", "b", True), ("a,b", "c", False), ("*", "z", True)):
+                os.environ["STUDIO_LOCK_V4_OWNERS"] = value
+                self.assertEqual(studio_lock.v4_owner(owner), want, (value, owner))
+        finally:
+            if saved is None:
+                os.environ.pop("STUDIO_LOCK_V4_OWNERS", None)
+            else:
+                os.environ["STUDIO_LOCK_V4_OWNERS"] = saved
+
+    def test_unlisted_owners_get_exactly_v3(self):
+        self.setup_board()
+        code, out = self.mine("someone-else")
+        self.assertEqual(code, 0, out)
+
+    def test_listed_owners_get_the_planner(self):
+        self.setup_board()
+        code, out = self.mine("me,other")
+        self.assertEqual(code, 75, out)
+        self.assertIn("letting x ('quick check') start first", out)
+        q = next(q for q in self.board()["queue"] if q["owner"] == "me")
+        self.assertEqual(q["expected_minutes"], 60)
+        self.assertEqual(self.mine("*")[0], 75)
+
+    def test_the_planner_never_waits_for_an_agent_that_left(self):
+        self.setup_board(seen_seconds_ago=600)
+        self.assertEqual(self.mine("*")[0], 0)
+
+    def test_errors_and_slow_plans_fall_back_to_v3(self):
+        os.environ["STUDIO_LOCK_HOME"] = self.home
+        self.addCleanup(os.environ.pop, "STUDIO_LOCK_HOME", None)
+        self.setup_board()
+        b = studio_lock.load_board()
+        m = {"cores": 16, "memory_gb": 64.0, "keep_cores": 4, "keep_memory_gb": 16.0, "budget_cores": 12,
+             "budget_memory_gb": 48.0}
+        args = (b, ("me", "long export"), "other", {"cpu": 6, "mem_gb": 6, "gpu": False}, [], 60, False,
+                studio_lock.Knowledge(), m)
+        self.assertIn("letting x", studio_lock.planner_refusal(*args))
+        real = studio_lock.best_order
+        try:
+            def broken(*a, **k):
+                raise ValueError("boom")
+            studio_lock.best_order = broken
+            self.assertIsNone(studio_lock.planner_refusal(*args))
+
+            def slow(*a, **k):
+                import time
+                time.sleep(0.25)
+                return real(*a, **k)
+            studio_lock.best_order = slow
+            self.assertIsNone(studio_lock.planner_refusal(*args))
+        finally:
+            studio_lock.best_order = real
+        whys = [r["why"] for r in studio_lock.read_history() if r["kind"] == "planner_fallback"]
+        self.assertEqual(len(whys), 2)
+        self.assertIn("ValueError: boom", whys[0])
+        self.assertIn("the plan took", whys[1])
+
 def v3_source():
     """Studio Lock 3.0.0 as released (the v3.0.0 tag, else origin/main), or None when git or the history is missing."""
     for ref in ("v3.0.0", "origin/main"):
