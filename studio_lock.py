@@ -197,6 +197,9 @@ def write_json(dest, data):
 def log_event(kind, **row):
     """One line in the shared history. Logging never breaks the lock."""
     row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__}, **row)
+    if row.get("owner") is not None:                    # the kit's spelling, so its weekly summary counts v4 jobs
+        row.setdefault("app", row["owner"])
+        row.setdefault("resource", "pc")
     try:
         os.makedirs(home_dir(), exist_ok=True)
         with open(history_path(), "a", encoding="utf-8") as f:
@@ -393,12 +396,17 @@ def _win_job_pids(job):
     w = _win_api()
     ctypes, wt = w["ctypes"], w["wintypes"]
 
-    class IDS(ctypes.Structure):                        # JOBOBJECT_BASIC_PROCESS_ID_LIST, up to 2048 processes
-        _fields_ = [("n", wt.DWORD), ("listed", wt.DWORD), ("ids", ctypes.c_size_t * 2048)]
-    ids = IDS()
-    if not w["k"].QueryInformationJobObject(job, 3, ctypes.byref(ids), ctypes.sizeof(ids), None):
-        return []
-    return [int(x) for x in ids.ids[:min(ids.listed, 2048)]]
+    size = 2048
+    while True:
+        class IDS(ctypes.Structure):                    # JOBOBJECT_BASIC_PROCESS_ID_LIST
+            _fields_ = [("n", wt.DWORD), ("listed", wt.DWORD), ("ids", ctypes.c_size_t * size)]
+        ids = IDS()
+        ok = w["k"].QueryInformationJobObject(job, 3, ctypes.byref(ids), ctypes.sizeof(ids), None)
+        if ok and ids.n <= size:
+            return [int(x) for x in ids.ids[:min(ids.listed, size)]]
+        if size >= 1 << 16 or (not ok and ctypes.get_last_error() != 234):   # 234: more data
+            return [int(x) for x in ids.ids[:min(ids.listed, size)]] if ok else []
+        size *= 4
 
 
 def _win_stop(pid):
@@ -2551,7 +2559,9 @@ def _win_job_start(p):
     job = None
     try:
         job = k.CreateJobObjectW(None, None)
-        if not job or not k.AssignProcessToJobObject(job, wintypes.HANDLE(int(p._handle))):
+        if job and not k.AssignProcessToJobObject(job, wintypes.HANDLE(int(p._handle))):
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle(job)                          # never leak the handle
             job = None
     finally:
         try:
@@ -3405,7 +3415,10 @@ def script_changed():
         return False
     try:
         with open(SCRIPT_FILE, "rb") as f:
-            compile(f.read(), SCRIPT_FILE, "exec")
+            code = f.read()
+        compile(code, SCRIPT_FILE, "exec")
+        if b'if __name__ == "__main__":' not in code[-400:]:   # the end of the file is there, not just a part
+            raise ValueError("the file has no ending; perhaps still being written")
         return True
     except Exception as e:                              # a broken file: keep running the code already loaded
         r["bad"] = stamp
@@ -3418,7 +3431,8 @@ def restart(drop=(), **env):
     argv = [a for a in _restart["argv"] if a not in drop]
     log_event("restarted", why="the script file changed", command=(subcommand(argv)[0] or ""))
     os.environ.update(env)
-    cmd = [sys.executable, SCRIPT_FILE] + argv
+    flags = getattr(sys, "orig_argv", [])[1:len(getattr(sys, "orig_argv", [])) - len(sys.argv)]   # e.g. -X utf8
+    cmd = [sys.executable] + [f for f in flags if f != "-c"] + [SCRIPT_FILE] + argv
     try:
         sys.stdout.flush()
         sys.stderr.flush()
@@ -3905,7 +3919,10 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
         except Exception as e:
             log_event("explain_skipped", why="%s: %s" % (type(e).__name__, e))
     extra = {"why": hit["why_code"]} if hit else {}
-    release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
+    try:                                                # a board trouble here never changes the job's exit code
+        release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
+    except Exception as e:
+        log_event("release_skipped", why="%s: %s" % (type(e).__name__, e), owner=a.owner, hold=h["id"])
     try:
         waiting = [c for c in info.get("cleanup") or [] if c[2] == "waiting"]
         kept = [c for c in info.get("cleanup") or [] if c[2] != "waiting"]
