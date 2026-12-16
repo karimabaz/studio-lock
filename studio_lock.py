@@ -2113,6 +2113,8 @@ DAEMONS = (("gradle", r"gradledaemon"), ("kotlin", r"kotlincompiledaemon"),
            ("docker", r"(^|[\\/\s])(dockerd|com\.docker\.backend|vmmem|vmmemwsl)(\.exe)?(\s|$)|virtualization\.virtualmachine"),
            ("emulator", r"qemu-system|(^|[\\/\s])emulator(64)?(\.exe)?(\s|$)"))
 DAEMON_RE = [(n, re.compile(rx)) for n, rx in DAEMONS]
+DAEMON_OF = {"gradle": "gradle", "gradlew": "gradle", "kotlinc": "kotlin", "adb": "adb", "ollama": "ollama",
+             "docker": "docker", "docker-compose": "docker", "podman": "docker", "emulator": "emulator"}
 WIN_FULL_TEXT = ("java.exe", "javaw.exe", "node.exe", "bun.exe")   # programs whose command line says what they are
 
 
@@ -2194,8 +2196,10 @@ class Sampler:
     process the job started (pid and start time), so what it leaves running can be found later without putting the
     job in a process group of its own."""
 
-    def __init__(self):
+    def __init__(self, cmd=None):
         self.base, self.peak, self.names, self.tree_peak, self.low, self.emergency = {}, {}, {}, 0.0, 0, False
+        self.uses = {DAEMON_OF[w] for w in words(cmd or []) if w in DAEMON_OF}
+        self.uses |= {"kotlin"} if "gradle" in self.uses else set()
         self.seen, self.before = {}, set()
         try:
             for pid, r in proc_table().items():
@@ -2227,11 +2231,12 @@ class Sampler:
             pass
 
     def growth(self):
-        """GB the shared daemons grew while the job ran, and which. On Windows only daemons that were already
-        running count: ones the job started are inside its job object and already measured."""
+        """GB the shared daemons grew while the job ran, and which. Only daemons the job's own command drives (or
+        that it started itself) count, so a daemon another job drives isn't charged to this one. On Windows only
+        daemons that were already running count: ones the job started are inside its job object and measured."""
         grew = {}
         for pid, p in self.peak.items():
-            if IS_WIN and pid not in self.base:
+            if IS_WIN and pid not in self.base or not (self.names[pid] in self.uses or pid in self.seen):
                 continue
             d = p - self.base.get(pid, 0.0)
             if d > 0.02:
@@ -2663,8 +2668,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
                 fp, fh = _out_file(n)
                 files.append((fp, fh, dst))
                 streams[n] = fh
-    sampler = Sampler() if v4 else None
-    if v4 and sys.platform.startswith("linux"):
+    sampler = Sampler(cmd) if v4 else None
+    if v4 and sys.platform.startswith("linux") and _restart["argv"] is not None:   # only as a program of its own
         _subreaper()
     try:
         if IS_WIN:
@@ -3311,8 +3316,9 @@ def _wsl_run(py, script, argv, i):
         _end_stand_in(stand)
         return code if code in (BUSY, 2) else None      # anything else: fail open, the job runs here
     code, measured, outcome = None, None, "stopped"
-    try:
-        code, measured = run_watched(command)
+    try:                                                # gated owners: the whole tree is measured, as on Windows
+        code, measured = run_watched(command, v4=v4_owner(option(head, "--owner") or os.environ.get(
+            "STUDIO_LOCK_OWNER") or ""), info={"owner": option(head, "--owner"), "job": option(head, "--job")})
         outcome = "ok" if code == 0 else "failed"
         return code
     finally:

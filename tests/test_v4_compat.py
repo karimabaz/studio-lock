@@ -838,6 +838,13 @@ class WslForwarding(Base):
         rel = [r for r in studio_lock.read_history() if r["kind"] == "released"][-1]
         self.assertEqual((rel["owner"], rel["outcome"], rel["exit_code"]), ("wsl-agent", "ok", 0))
         self.assertIn("cpu_seconds", rel)                                  # measured on the calling side
+        self.assertNotIn("tree_peak_gb", rel)
+        os.environ["STUDIO_LOCK_V4_OWNERS"] = "wsl-agent"                  # gated: the whole tree, as on Windows
+        self.assertEqual(self.forward("run", "--owner", "wsl-agent", "--job", "gradle build", "--minutes", "2",
+                                      "--cpu", "2", "--mem", "2", "--", *self.job())[0], 0)
+        rel = [r for r in studio_lock.read_history() if r["kind"] == "released"][-1]
+        self.assertIn("tree_peak_gb", rel)
+        os.environ.pop("STUDIO_LOCK_V4_OWNERS")
         code, out = self.forward("run", "--owner", "wsl-agent", "--job", "fails", "--minutes", "1", "--cpu", "1",
                                  "--mem", "1", "--", sys.executable, "-c", "raise SystemExit(3)")
         self.assertEqual(code, 3)

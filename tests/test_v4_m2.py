@@ -439,15 +439,17 @@ class Measuring(Base):
         start = {10: [1, 10, 1.0, "java -cp x org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10"],
                  11: [1, 11, 0.5, "adb -L tcp:5037 fork-server server"]}
         with mock.patch.object(sl, "proc_table", self.table(start)), mock.patch.object(sl, "IS_WIN", False):
-            s = sl.Sampler()
+            s, other = sl.Sampler(["./gradlew", "build"]), sl.Sampler(["npm", "test"])
         later = {**start, 10: [1, 10, 2.5, start[10][3]], 100: [50, 100, 0.0, "job"],
                  101: [100, 100, 3.0, "node worker"], 102: [101, 999, 2.0, "node worker"],
                  103: [1, 100, 1.0, "esbuild"], 200: [1, 200, 7.0, "someone else"]}
         with mock.patch.object(sl, "proc_table", self.table(later)), mock.patch.object(sl, "IS_WIN", False), \
                 mock.patch.object(sl, "mem_state", lambda: {"avail_gb": 30, "total_gb": 64, "pressure": "normal"}):
             s.sample(100)
+            other.sample(100)
         self.assertEqual(s.tree_peak, 6.0)                              # 3 + 2 (a child in another group) + 1
         self.assertEqual(s.growth(), (1.5, ["gradle"]))
+        self.assertEqual(other.growth(), (0, []))                       # a job that doesn't drive gradle
         self.assertFalse(s.emergency)
         with mock.patch.object(sl, "proc_table", dict), mock.patch.object(sl, "mem_state", lambda: {
                 "avail_gb": 0.2, "total_gb": 8, "pressure": "critical"}):
