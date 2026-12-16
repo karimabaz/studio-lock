@@ -335,10 +335,14 @@ def neutral(v):
     return "presence" if any(w in bare for w in PRESENCE_WORDS) else v
 
 
+HISTORY_SCHEMA = 1     # every history row says which row shape it has; readers must still take rows without it
+
+
 def log_event(kind, **row):
     """One line in the shared history. Logging never breaks the lock."""
     row = {k: neutral(v) if k in REASON_KEYS else v for k, v in row.items()}
-    row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__}, **row)
+    row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__, "schema": HISTORY_SCHEMA},
+               **row)
     if row.get("owner") is not None:                    # the kit's spelling, so its weekly summary counts v4 jobs
         row.setdefault("app", row["owner"])
         row.setdefault("resource", "pc")
@@ -735,7 +739,682 @@ def slug(text):
     return re.sub(r"[^A-Za-z0-9]+", "-", text.lower()).strip("-")[:40] or "device"
 
 
-def detect():
+# ================================================================ Studio Lock 4: every connected device, found by itself
+# Cameras, capture cards, microphones and audio interfaces, controllers, VR headsets, MIDI gear, printers and
+# iPhones each become something agents can sign out, with no setup. Only what the system already provides is asked
+# (no installs, no network). Names never carry a serial number or a person's name: the system's product name stays
+# (shortened), and a short hash tells two of one model apart. The answer is cached for a few minutes, so a booking
+# never waits for it, and any error means fewer devices (logged once), never a failed booking.
+
+HW_CACHE_SECONDS = 300      # the system is asked at most this often (macOS system_profiler is slow)
+HW_FORGET_SECONDS = 3 * 24 * 3600   # a device that stays gone this long is forgotten (never while it is booked)
+HW_MAX = 40                 # a hub with dozens of pieces never floods the config
+HW_ROOT = ""                # a prefix for /sys, /proc and /dev (tests point it at a made-up tree)
+HW_LABELS = {"camera": "Camera", "capture-card": "Capture card", "audio": "Microphone or audio interface",
+             "controller": "Game controller", "vr": "VR headset", "midi": "MIDI gear", "printer": "Printer",
+             "iphone": "iPhone or iPad"}
+_HW_VR = re.compile(r"oculus|meta quest|\bquest [23s]|\brift\b|valve index|\bvive\b|mixed reality|hololens|"
+                    r"\bpico [0-9a-z]|psvr|\bhmd\b|\bvr headset", re.I)
+_HW_VIRTUAL = re.compile(r"virtual|\bobs\b|snap camera|manycam|droidcam|epoccam|loopback|blackhole|soundflower|"
+                         r"nvidia broadcast|voicemeeter|vb-audio|stereo mix|remote audio|dummy|\bcable (in|out)|"
+                         r"steam streaming|phone link|your phone|v4l2|unknown|\bnull\b|hdmi|displayport|\bnvidia\b.*\baudio\b|wave link", re.I)
+_HW_CAPTURE = re.compile(r"capture|cam ?link|avermedia|magewell|hd60|\bhdmi to usb|game ?bridge|"
+                         r"video grabber|\bgc[0-9]{3}\b", re.I)
+_HW_MIDI = re.compile(r"midi|launchpad|keystation|\bmpk\b|apc ?mini|\bpush [23]\b|maschine|\bnanokey|\blaunchkey",
+                      re.I)
+_HW_PAD = re.compile(r"gamepad|joystick|game ?controller|wireless controller|xbox|dualsense|dualshock|joy-?con|"
+                     r"pro controller|8bitdo|hotas|flight stick|steam controller|stadia", re.I)
+_HW_PRINTER = re.compile(r"printer|laserjet|officejet|deskjet|pixma|ecotank|workforce", re.I)
+_HW_VPRINTER = re.compile(r"pdf|xps|onenote|\bfax\b|send to|snagit|adobe|microsoft|print to|\bvirtual\b|"
+                          r"cloud print|root print|document writer", re.I)
+_HW_CAMERA = re.compile(r"webcam|camera|facecam|\bc9[0-9]{2}\b|brio|\bnexigo\b|\bpcam\b", re.I)
+_HW_AUDIO = re.compile(r"microphone|\bmic\b|audio interface|scarlett|focusrite|\byeti\b|podcaster|\bumc|presonus|"
+                       r"audient|\bmotu\b|usb audio|line in", re.I)
+
+
+def _hw_load():
+    try:
+        with open(path("hardware.json"), encoding="utf-8") as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _hw_salt():
+    """A random tag made once for this computer and kept in hardware.json, so a stored hash can't be matched against
+    a serial number (or the same device on another computer)."""
+    salt = _hw_load().get("salt")
+    if not (isinstance(salt, str) and salt):
+        salt = secrets.token_hex(8)
+        c = _hw_load()
+        c["salt"] = salt
+        try:
+            write_json(path("hardware.json"), c)
+        except OSError:
+            pass
+    return salt
+
+
+def hw_hash(text, n=8, salt=None):
+    """A short, one-way tag for a serial number or an instance id: the name stays stable, the serial never shows."""
+    import hashlib
+    salt = _hw_salt() if salt is None else salt
+    return hashlib.sha256((salt + "|" + str(text)).encode("utf-8", "replace")).hexdigest()[:n]
+
+
+_HW_POSSESSIVE = re.compile(r"^[^\W\d_][\w.-]*'s?$", re.I)
+_HW_PRODUCT_WORDS = {"usb", "hd", "pro", "wireless", "bluetooth", "stereo", "mono", "mini", "plus", "max", "air",
+                     "audio", "video", "hdmi", "xlr", "line", "digital", "analog", "array", "internal"}
+_HW_NO_NAME = {"the", "pro", "usb", "mic", "hd", "cam", "pad", "air", "max", "audio", "camera", "microphone"}
+
+
+def _hw_secret_words():
+    """The computer's name and the account's name, as separate lowercase words (a name with a space is two)."""
+    words = set()
+    texts = [socket.gethostname()]
+    try:
+        import getpass
+        texts.append(getpass.getuser())
+    except Exception:
+        pass
+    for t in texts:
+        words |= {w.lower() for w in re.split(r"[^0-9A-Za-z]+", str(t)) if len(w) > 2}
+    return {w for w in words if w not in _HW_NO_NAME}
+
+
+def _hw_product_like(word):
+    low = word.lower()
+    return bool(re.search(r"\d", word) or low in _HW_PRODUCT_WORDS or any(r.search(low) for r in (
+        _HW_VR, _HW_CAPTURE, _HW_MIDI, _HW_PAD, _HW_PRINTER, _HW_CAMERA, _HW_AUDIO)))
+
+
+def hw_product(name, kind=None):
+    """A product name fit to store and show: no person's name (everything up to a possessive, "de Lamya" tails, a
+    lone word in parentheses that isn't a product word, the account's and the computer's words), no serial-like
+    words (long digit runs, SN and # with what follows), no brand symbols, a limited length. A phone or tablet is
+    named by its model only."""
+    name = str(name or "").replace("\u2019", "'")
+    name = re.sub(r"\((r|tm|c)\)", "", name, flags=re.I)
+    name = re.sub(r"\(\s*([^()\s]+)\s*\)", lambda m: m.group(0) if _hw_product_like(m.group(1)) else "", name)
+    m = re.match(r"^\s*(microphone|mic|line in|headset|headphones|speakers|input|digital audio( \(s/pdif\))?)\s*"
+                 r"\((.+)\)\s*$", name, re.I)
+    if m:
+        name = m.group(3)                               # "Microphone (USB Audio Device)": the product is inside
+    if kind == "iphone" or re.match(r"^\s*(apple\s+)?(iphone|ipad)\b", name, re.I):
+        name = re.sub(r"\(.*?\)", "", name)
+        m = re.search(r"(iphone|ipad)[\w ]*", name, re.I)
+        name = m.group(0) if m else "iPhone"
+        name = re.sub(r"\s+(de|von|di|du|van)\s.*$", "", name, flags=re.I)
+    name = re.sub(r"\s+(de|von|di|du|van|der|da|del)\s+[A-Z]\S*.*$", "", name)
+    toks = name.split()
+    for i, w in enumerate(toks):                        # drop everything up to and with a possessive
+        if _HW_POSSESSIVE.match(w.strip("()[],;:\"")) and len(w) > 2:
+            toks = toks[i + 1:] or toks[:i]
+            break
+    secret = _hw_secret_words()
+    words = []
+    for w in toks:
+        bare = w.strip("()[],;:\"")
+        low = bare.lower()
+        if re.fullmatch(r"(sn|s/n|serial)[:#]?", low) or low.startswith("#") or re.match(r"(sn|s/n)[:#]\w", low):
+            break                                       # a serial number label: it and what follows
+        if low in secret or any(x in low for x in secret if len(x) > 3):
+            continue
+        if re.search(r"\d{6,}", bare):
+            continue
+        if len(bare) >= 8 and re.search(r"\d", bare) and re.search(r"[a-z]", bare, re.I) and \
+                re.fullmatch(r"[0-9a-zA-Z_{}-]+", bare):
+            continue                                    # a serial number or an id
+        if re.fullmatch(r"[0-9a-fA-F:-]{12,}", bare):
+            continue
+        words.append(bare)
+    return " ".join(words).strip()[:40]
+
+
+def hw_kind(name, hint="", allow=None):
+    """The kind a thing is (camera, capture-card, audio, controller, vr, midi, printer, iphone), or None. `hint` is
+    what the place it was found says (camera, audio, hid, printer, midi, joystick, usb). A virtual thing is never
+    any kind: that check comes first."""
+    low = str(name or "").lower()
+    if not low.strip() or _HW_VIRTUAL.search(low):
+        return None
+    kind = None
+    if _HW_VR.search(low):
+        kind = "vr"
+    elif hint == "printer":
+        kind = None if _HW_VPRINTER.search(low) else "printer"
+    elif re.match(r"(apple\s+)?(iphone|ipad)\b", low):
+        kind = "iphone"
+    elif hint == "midi" or _HW_MIDI.search(low):
+        kind = "midi"
+    elif hint == "joystick":
+        kind = "controller"
+    elif hint == "hid":
+        kind = "controller" if _HW_PAD.search(low) else None
+    elif hint in ("camera", "video"):
+        kind = "capture-card" if _HW_CAPTURE.search(low) else "camera"
+    elif _HW_CAPTURE.search(low):
+        kind = "capture-card"
+    elif hint == "audio":
+        kind = "audio"
+    elif _HW_PAD.search(low):
+        kind = "controller"
+    elif _HW_PRINTER.search(low) and not _HW_VPRINTER.search(low):
+        kind = "printer"
+    elif _HW_CAMERA.search(low):
+        kind = "camera"
+    elif _HW_AUDIO.search(low):
+        kind = "audio"
+    return kind if kind and (allow is None or kind in allow) else None
+
+
+def _hw_read(p, limit=300):
+    try:
+        with open(HW_ROOT + p, encoding="utf-8", errors="replace") as f:
+            return f.read(limit).strip()
+    except OSError:
+        return ""
+
+
+def _hw_ls(p):
+    try:
+        return sorted(os.listdir(HW_ROOT + p))
+    except OSError:
+        return []
+
+
+def _hw_usb_up(start):
+    """The USB device folder that holds this one (the folder with an idVendor file), or None."""
+    d = os.path.realpath(start)
+    for _ in range(6):
+        if os.path.isfile(os.path.join(d, "idVendor")):
+            return d
+        d = os.path.dirname(d)
+    return None
+
+
+def _hw_usb_id(usb):
+    """What tells this USB device apart: its serial when it has one, else where it is plugged in."""
+    serial = ""
+    try:
+        with open(os.path.join(usb, "serial"), encoding="utf-8", errors="replace") as f:
+            serial = f.read(80).strip()
+    except OSError:
+        pass
+    ids = [""]
+    for k in ("idVendor", "idProduct"):
+        try:
+            with open(os.path.join(usb, k), encoding="utf-8") as f:
+                ids.append(f.read(8).strip())
+        except OSError:
+            pass
+    return "usb:%s:%s" % (":".join(ids), serial or os.path.basename(usb))
+
+
+def _hw_linux():
+    out = []
+    for n in _hw_ls("/sys/class/video4linux"):                  # cameras and capture cards
+        base = "/sys/class/video4linux/" + n
+        name = _hw_read(base + "/name")
+        if _hw_read(base + "/index") not in ("", "0") or "metadata" in name.lower():
+            continue
+        usb = _hw_usb_up(HW_ROOT + base + "/device")
+        if not usb and not (_HW_CAMERA.search(name) or _HW_CAPTURE.search(name)):
+            continue                                            # a decoder or an image processor, not a camera
+        kind = hw_kind(name, "camera")
+        if kind:
+            out.append({"kind": kind, "name": name, "id": _hw_usb_id(usb) if usb else "v4l:" + name + n, "rank": 0})
+    cards = {}
+    for line in _hw_read("/proc/asound/cards", 20000).splitlines():
+        m = re.match(r"^\s*(\d+)\s+\[(\S+)\s*\]:\s+\S+\s+-\s+(.*)$", line)
+        if m:
+            cards[m.group(1)] = (m.group(2), m.group(3).strip())
+    for num, (cid, name) in sorted(cards.items()):             # sound cards (microphones, audio interfaces)
+        kind = hw_kind(name, "audio")
+        if not kind or kind == "midi":
+            continue
+        usb = _hw_usb_up(HW_ROOT + "/sys/class/sound/card%s/device" % num)
+        out.append({"kind": kind, "name": name, "id": _hw_usb_id(usb) if usb else "card:" + cid, "rank": 1})
+    midi_cards = set()
+    for n in _hw_ls("/dev/snd"):                                # MIDI ports
+        m = re.match(r"^midiC(\d+)D\d+$", n)
+        if m and m.group(1) in cards and m.group(1) not in midi_cards:
+            midi_cards.add(m.group(1))
+            usb = _hw_usb_up(HW_ROOT + "/sys/class/sound/card%s/device" % m.group(1))
+            name = cards[m.group(1)][1]
+            if not _HW_VIRTUAL.search(name):
+                out.append({"kind": "midi", "name": name, "rank": 1,
+                            "id": _hw_usb_id(usb) if usb else "midi:" + cards[m.group(1)][0]})
+    for n in _hw_ls("/sys/class/input"):                        # controllers
+        if re.match(r"^js\d+$", n):
+            base = "/sys/class/input/%s/device" % n
+            name = _hw_read(base + "/name")
+            kind = hw_kind(name, "joystick")
+            if kind:
+                out.append({"kind": kind, "name": name, "id": "js:" + (_hw_read(base + "/uniq") or
+                                                                        _hw_read(base + "/phys") or name)})
+    for n in _hw_ls("/sys/bus/usb/devices"):                    # VR headsets, iPhones, printers
+        base = "/sys/bus/usb/devices/" + n
+        if ":" in n or not _hw_read(base + "/idVendor"):
+            continue
+        name = _hw_read(base + "/product")
+        kind = hw_kind(name, "usb", allow=("vr", "iphone"))
+        if not kind:
+            hint = any(_hw_read(base + "/" + i + "/bInterfaceClass") == "07"
+                       for i in _hw_ls("/sys/bus/usb/devices") if i.startswith(n + ":"))
+            kind = hw_kind(name or "printer", "printer") if hint else None
+        if kind:
+            out.append({"kind": kind, "name": name or kind,
+                        "id": _hw_usb_id(os.path.realpath(HW_ROOT + base))})
+    return out
+
+
+def _hw_json(cmd, timeout):
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    return json.loads(r.stdout or "{}")
+
+
+def parse_devicectl(data):
+    """[(model, id)] of the iPhones and iPads that `xcrun devicectl list devices` says are connected now."""
+    found = []
+    try:
+        devices = data["result"]["devices"]
+    except (KeyError, TypeError):
+        return found
+    for d in devices if isinstance(devices, list) else []:
+        if not isinstance(d, dict):
+            continue
+        hw, cp = d.get("hardwareProperties") or {}, d.get("connectionProperties") or {}
+        if cp.get("tunnelState") != "connected" or hw.get("reality") not in (None, "physical") or \
+                hw.get("deviceType") not in (None, "iPhone", "iPad"):
+            continue
+        found.append((hw.get("marketingName") or hw.get("productType") or hw.get("deviceType") or "iPhone",
+                      hw.get("udid") or d.get("identifier") or ""))   # never the name the person gave the phone
+    return found
+
+
+def parse_profiler(data, with_iphones=True):
+    """Raw devices from `system_profiler -json SPCameraDataType SPAudioDataType SPUSBDataType` (macOS)."""
+    out = []
+    for c in data.get("SPCameraDataType") or []:
+        if isinstance(c, dict) and hw_kind(c.get("_name"), "camera"):
+            out.append({"kind": hw_kind(c.get("_name"), "camera"), "name": c.get("_name"), "rank": 0,
+                        "id": "cam:" + str(c.get("spcamera_unique-id") or c.get("_name")),
+                        "group": "cam:" + str(c.get("spcamera_unique-id") or c.get("_name"))})
+    cams = [d for d in out if d["kind"] in ("camera", "capture-card")]
+    for group in data.get("SPAudioDataType") or []:
+        for it in (group.get("_items") or []) if isinstance(group, dict) else []:
+            if not isinstance(it, dict):
+                continue
+            transport = str(it.get("coreaudio_device_transport", "")).lower()
+            usb = "usb" in transport
+            if "continuity" in transport or "airplay" in transport:
+                continue                                # a phone's microphone borrowed over the air, not a device
+            if it.get("coreaudio_device_input") or usb:
+                kind = hw_kind(it.get("_name"), "audio")
+                if kind and kind != "midi" or (kind == "midi" and usb):
+                    same = [d for d in cams if slug(d["name"]) == slug(str(it.get("_name")))]
+                    out.append({"kind": kind, "name": it.get("_name"), "id": "audio:" + str(it.get("_name")),
+                                "rank": 1,                  # joins a camera only when exactly one has this name
+                                "group": same[0]["group"] if len(same) == 1 else "audio:" + str(it.get("_name"))})
+
+    def walk(items):
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            name = str(it.get("_name") or "")
+            if not re.search(r"hub|root|host controller|bluetooth|internal|apple", name, re.I) or \
+                    name.lower().startswith(("iphone", "ipad")):
+                kind = hw_kind(name, "usb", allow=("vr", "iphone", "printer", "controller", "midi") if
+                               with_iphones else ("vr", "printer", "controller", "midi"))
+                if kind:                                # SPUSBHostDataType (macOS 26) names some fields differently
+                    gid = "usb:%s:%s" % (it.get("vendor_id") or it.get("USB Vendor ID") or "",
+                                         it.get("serial_num") or it.get("serial_number") or it.get("location_id")
+                                         or name)
+                    out.append({"kind": kind, "name": name, "id": gid, "rank": 2, "group": gid})
+            walk(it.get("_items"))
+    for key in ("SPUSBDataType", "SPUSBHostDataType"):
+        walk(data.get(key))
+    return out
+
+
+def _hw_mac():
+    sp = shutil.which("system_profiler") or "/usr/sbin/system_profiler"
+    types = ["SPCameraDataType", "SPAudioDataType", "SPUSBDataType", "SPUSBHostDataType"]
+    try:                                                # macOS 26 reports USB under SPUSBHostDataType
+        data = _hw_json([sp, "-json"] + types, 25)
+    except (ValueError, OSError):
+        data = {}
+    if not data:                                        # an older macOS may refuse the name it doesn't know
+        data = _hw_json([sp, "-json"] + types[:3], 25)
+    phones = []
+    xcrun = shutil.which("xcrun")
+    if xcrun:
+        tmp = path("devicectl.json")
+        try:
+            os.makedirs(home_dir(), exist_ok=True)
+            subprocess.run([xcrun, "devicectl", "list", "devices", "--json-output", tmp], capture_output=True,
+                           timeout=15)
+            with open(tmp, encoding="utf-8") as f:
+                phones = parse_devicectl(json.load(f))
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            phones = []
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    out = parse_profiler(data, with_iphones=not phones)
+    out += [{"kind": "iphone", "name": model, "id": "ios:" + udid, "rank": 0} for model, udid in phones]
+    return out
+
+
+WIN_RANKS = {"camera": 0, "image": 1, "audioendpoint": 0, "media": 1, "xnacomposite": 0, "xboxcomposite": 0,
+             "xboxgip": 0, "xusb22": 0, "hidclass": 1, "printer": 0, "printqueue": 1}
+
+
+def pnp_group(container, inst, parent=""):
+    """What one physical device is called across its several Windows entries: its container id (the same for the
+    camera, the microphone and the controller of one unit), else its USB vendor and product, else itself."""
+    if container and not re.match(r"^\{?0{8}-", str(container)):
+        return "c:" + str(container).lower()
+    if parent and parent.upper().startswith(("USB\\", "BTHENUM", "BTH\\")):      # the unit's own device node
+        return "p:" + str(parent)
+    m = re.search(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", str(inst).upper())
+    return "v:%s%s" % m.groups() if m else "i:" + str(inst)
+
+
+def classify_pnp(rows):
+    """Raw devices from Windows' list of present devices: rows of (class name, name, instance id[, container id]).
+    One physical unit gives one device (see hw_pick): a webcam with a microphone is one camera."""
+    out = []
+    rows = [tuple(r) for r in rows]
+    for row in rows:
+        cls, name, inst = row[:3]
+        cont = row[3] if len(row) > 3 else ""
+        parent = row[4] if len(row) > 4 else ""
+        c, up = str(cls or "").lower(), str(inst or "").upper()
+        low = name.lower()
+        kind = None
+        if c == "camera":
+            kind = hw_kind(name, "camera")
+        elif c == "image":                              # scanners and still cameras: only if it says it is a camera
+            kind = hw_kind(name, "camera") if _HW_CAMERA.search(low) or _HW_CAPTURE.search(low) else None
+        elif c == "audioendpoint":
+            kind = hw_kind(name, "audio") if re.search(r"microphone|\bmic\b|line in|\binput\b", low) else None
+        elif c == "media":
+            kind = hw_kind(name, "audio") if up.startswith(("USB\\", "BTH")) else \
+                ("midi" if _HW_MIDI.search(low) and not _HW_VIRTUAL.search(low) else None)
+        elif c in ("hidclass", "xboxcomposite", "xnacomposite", "xboxgip", "xusb22"):
+            kind = hw_kind(name, "joystick" if c != "hidclass" else "hid")
+        elif c == "printqueue":
+            kind = hw_kind(name, "printer")                # (its own printer shares its container: one device)
+        elif c == "printer":
+            kind = hw_kind(name, "printer")
+        elif up.startswith(("USB\\", "BTHENUM", "HID\\")):
+            kind = hw_kind(name, "usb", allow=("vr", "iphone"))
+        if kind:
+            rank = WIN_RANKS.get(c, 2) + (3 if re.match(r"hid-compliant", low) else 0)   # a named pad beats a generic
+            out.append({"kind": kind, "name": name, "id": "pnp:" + str(inst), "rank": rank,
+                        "group": pnp_group(cont, inst, parent)})
+    return out
+
+
+KIND_ORDER = ("vr", "iphone", "capture-card", "camera", "printer", "controller", "audio", "midi")
+
+
+def hw_pick(raw):
+    """One device for each physical unit. A unit that shows up as several things (a webcam is a camera and a
+    microphone; an audio interface is sound and MIDI; a wired Xbox pad is three entries) is booked as one: the
+    kind that comes first in KIND_ORDER, from its best entry. Two agents can't take the same unit."""
+    groups = {}
+    for r in raw:
+        groups.setdefault(r.get("group") or r["id"], []).append(r)
+    return [dict(min(items, key=lambda r: (KIND_ORDER.index(r["kind"]), r.get("rank", 0), r["name"])), group=g)
+            for g, items in groups.items()]
+
+
+_SETUP = {}
+
+
+def _win_setup():
+    """setupapi and its types, made once per process: a ctypes pointer type is kept for good, so making one on
+    every look would grow a long-lived dashboard by a little each time."""
+    if _SETUP:
+        return _SETUP
+    import ctypes
+    from ctypes import wintypes
+
+    class DEVINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("ClassGuid", ctypes.c_ubyte * 16), ("DevInst", wintypes.DWORD),
+                    ("Reserved", ctypes.c_void_p)]
+    P = ctypes.POINTER(DEVINFO)
+    sa = ctypes.WinDLL("setupapi", use_last_error=True)
+    sa.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    sa.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD]
+    sa.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, P]
+    sa.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
+    sa.SetupDiGetDeviceRegistryPropertyW.argtypes = [ctypes.c_void_p, P, wintypes.DWORD,
+                                                     ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+                                                     wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    sa.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
+    sa.SetupDiGetDeviceInstanceIdW.argtypes = [ctypes.c_void_p, P, wintypes.LPWSTR, wintypes.DWORD,
+                                               ctypes.POINTER(wintypes.DWORD)]
+    sa.SetupDiGetDeviceInstanceIdW.restype = wintypes.BOOL
+    sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    cm = ctypes.WinDLL("cfgmgr32")
+    cm.CM_Get_Parent.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.ULONG]
+    cm.CM_Get_Parent.restype = wintypes.DWORD
+    cm.CM_Get_Device_IDW.argtypes = [wintypes.DWORD, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG]
+    cm.CM_Get_Device_IDW.restype = wintypes.DWORD
+    _SETUP.update(sa=sa, DEVINFO=DEVINFO, P=P, cm=cm)
+    return _SETUP
+
+
+def _win_pnp_rows():
+    """(class, name, instance id, container id) of every device that is present now, straight from Windows' setup
+    API (a few milliseconds, no PowerShell, the same in every language)."""
+    import ctypes
+    from ctypes import wintypes
+    api = _win_setup()
+    sa, DEVINFO, cm = api["sa"], api["DEVINFO"], api["cm"]
+    h = sa.SetupDiGetClassDevsW(None, None, None, 0x2 | 0x4)       # DIGCF_PRESENT | DIGCF_ALLCLASSES
+    if h is None or h == ctypes.c_void_p(-1).value:
+        raise OSError("the device list can't be opened (%s)" % ctypes.get_last_error())
+    rows = []
+    buf, need, kind = ctypes.create_string_buffer(1024), wintypes.DWORD(0), wintypes.DWORD(0)
+    inst, pid_buf, par = ctypes.create_unicode_buffer(300), ctypes.create_unicode_buffer(300), wintypes.DWORD(0)
+    try:
+        di = DEVINFO()
+        di.cbSize = ctypes.sizeof(DEVINFO)
+        i = 0
+        while i < 4000 and sa.SetupDiEnumDeviceInfo(h, i, ctypes.byref(di)):
+            i += 1
+
+            def prop(code):
+                if not sa.SetupDiGetDeviceRegistryPropertyW(h, ctypes.byref(di), code, ctypes.byref(kind), buf,
+                                                            1024, ctypes.byref(need)):
+                    return ""
+                return buf.raw[:min(need.value, 1024)].decode("utf-16-le", "replace").split("\x00")[0]
+            if not sa.SetupDiGetDeviceInstanceIdW(h, ctypes.byref(di), inst, 300, None):
+                continue                                            # no id: nothing to tell it apart by
+            name = prop(0xC) or prop(0x0)                           # friendly name, else the description
+            if name:
+                parent = ""
+                if cm.CM_Get_Parent(ctypes.byref(par), di.DevInst, 0) == 0 and \
+                        cm.CM_Get_Device_IDW(par, pid_buf, 300, 0) == 0:
+                    parent = pid_buf.value
+                rows.append((prop(0x7), name, inst.value, prop(0x24), parent))   # class, container id, parent
+    finally:
+        sa.SetupDiDestroyDeviceInfoList(h)
+    return rows
+
+
+def parse_pnputil(text):
+    """The same rows from `pnputil /enum-devices /connected` (English labels only; other languages give none)."""
+    rows = []
+    for block in re.split(r"\r?\n\s*\r?\n", text or ""):
+        f = dict(m.groups() for m in re.finditer(r"^\s*([A-Za-z ]+):\s+(.*?)\s*$", block, re.M))
+        if f.get("Instance ID") and (f.get("Device Description") or f.get("Friendly Name")):
+            rows.append((f.get("Class Name", ""), f.get("Friendly Name") or f.get("Device Description"),
+                         f["Instance ID"]))
+    return rows
+
+
+def _hw_windows():
+    try:
+        rows = _win_pnp_rows()
+    except Exception as e:                                  # the slower built-in tool still works
+        log_event("hardware_fallback", why="%s: %s" % (type(e).__name__, e))
+        r = subprocess.run([exe("pnputil") or "pnputil", "/enum-devices", "/connected"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=20)
+        rows = parse_pnputil(r.stdout)
+    return classify_pnp(rows)
+
+
+def _hw_cache():
+    c = _hw_load()
+    return c if c.get("os") == sys.platform else {}
+
+
+HW_STATE = {"ok": False}                    # the last look: did it work (False when there has been none)
+HW_LOCK_STALE = 90                          # a scan lock older than this (seconds) is a scan that died
+
+
+def _hw_lock():
+    """True when this process may scan (one at a time across processes), else False. The lock file is removed by
+    hw_unlock; one left by a dead process is taken over after HW_LOCK_STALE seconds."""
+    lp = path("hardware.lock")
+    for _ in range(2):
+        try:
+            os.makedirs(home_dir(), exist_ok=True)
+            os.close(os.open(lp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lp) > HW_LOCK_STALE:
+                    os.remove(lp)
+                    continue
+            except OSError:
+                pass
+            return False
+        except OSError:
+            return True                                     # can't lock (a read-only home): look anyway
+    return False
+
+
+def _hw_unlock():
+    try:
+        os.remove(path("hardware.lock"))
+    except OSError:
+        pass
+
+
+def hw_scan(fresh=False, scan=True):
+    """The devices to list: [{"kind", "name", "hid"}]. With scan=False (claim, run and start) only what the last
+    look found is read, never a new look. A look is made at most every HW_CACHE_SECONDS (one process at a time); an
+    error keeps the last answer (or none) and is logged once."""
+    if os.environ.get("STUDIO_LOCK_NO_HARDWARE"):
+        HW_STATE["ok"] = False
+        return []
+    cache = _hw_cache()
+    due = fresh or not (0 <= time.time() - (cache.get("at") or 0) < HW_CACHE_SECONDS)
+    if not (scan and due) or not _hw_lock():
+        HW_STATE["ok"] = bool(cache.get("at")) and not cache.get("err")
+        return cache.get("found") or []
+    try:
+        salt = _hw_salt()
+        try:
+            raw = (_hw_mac if sys.platform == "darwin" else _hw_windows if IS_WIN else _hw_linux)()
+            found, have = [], set()
+            for r in hw_pick(raw):
+                hid = hw_hash(r.get("group") or r["id"], salt=salt)
+                if hid not in have and r.get("name"):
+                    have.add(hid)
+                    found.append({"kind": r["kind"], "name": hw_product(r["name"], r["kind"]) or HW_LABELS[r["kind"]],
+                                  "hid": hid})
+            found = sorted(found, key=lambda x: (x["kind"], x["name"], x["hid"]))[:HW_MAX]
+            err = None
+        except Exception as e:
+            found, err = cache.get("found") or [], "%s: %s" % (type(e).__name__, e)
+            if cache.get("err") != err[:200]:
+                log_event("hardware_skipped", why=err[:200])
+        c = _hw_load()
+        c.update(os=sys.platform, at=time.time(), found=found, err=(err or "")[:200] or None, salt=salt)
+        try:
+            write_json(path("hardware.json"), c)
+        except OSError:
+            pass
+        HW_STATE["ok"] = not err
+        return found
+    finally:
+        _hw_unlock()
+
+
+def hardware_devices(fresh=False, scan=True):
+    """{resource name: config entry} of every connected device of the kinds above. A name is the kind and the
+    product (camera-logitech-c920); two of one model get a short hash each (camera-logitech-c920-3fa9)."""
+    found = hw_scan(fresh, scan)
+    base = {}
+    for d in found:
+        base.setdefault(d["kind"] + "-" + slug(d["name"]), []).append(d)
+    out = {}
+    for b, ds in base.items():
+        for d in ds:
+            name = b if len(ds) == 1 else "%s-%s" % (b, d["hid"][:4])
+            out[name] = {"note": "%s (%s)." % (HW_LABELS[d["kind"]], d["name"]), "auto": True, "hw": d["kind"],
+                         "hw_id": d["hid"]}
+    return out
+
+
+def hardware_connected(entry):
+    """Is this found device connected, by the last look? None when there has been no look (or it failed)."""
+    c = _hw_cache()
+    if not c.get("at") or c.get("err"):
+        return None
+    return entry.get("hw_id") in {d.get("hid") for d in c.get("found") or []}
+
+
+HW_GAP_CAP = 3600           # one look counts at most this much missing time, however long the computer was off
+
+
+def forget_gone(res, present, protect):
+    """Names of found-by-itself devices (config entries marked auto with an "hw" kind) that have been missing
+    longer than HW_FORGET_SECONDS and are not booked or waited for (`protect`). Missing time is added up only
+    across looks that worked, and each look adds at most HW_GAP_CAP: a computer that was off for days forgets
+    nothing at its first look."""
+    c = _hw_cache()
+    if not c.get("at") or c.get("err"):
+        return []
+    if not _hw_lock():                                  # another process is looking or counting: not now
+        return []
+    try:
+        return _forget_counted(c, res, present, protect)
+    finally:
+        _hw_unlock()
+
+
+def _forget_counted(c, res, present, protect):
+    missing, prev = c.get("missing") or {}, c.get("counted_at")
+    if prev is None or c["at"] > prev:
+        step = 0 if prev is None else min(max(0.0, c["at"] - prev), HW_GAP_CAP)
+        keep = {}
+        for name, e in res.items():
+            if e.get("auto") and e.get("hw"):
+                if name not in present:
+                    keep[name] = (missing.get(name) or 0) + step
+        missing = keep
+        c.update(missing=missing, counted_at=c["at"])
+        try:
+            write_json(path("hardware.json"), c)
+        except OSError:
+            pass
+    return [n for n, e in res.items() if e.get("auto") and e.get("hw") and n not in present and n not in protect
+            and (missing.get(n) or 0) > HW_FORGET_SECONDS]
+
+
+def detect(fresh=False, hardware=True, scan=True):
     procs = " ".join(p[2].lower() for p in list_processes())
     found = {}
     for t in CATALOG:
@@ -757,20 +1436,33 @@ def detect():
     for udid, name in simulators():
         found["simulator-%s-%s" % (slug(name or "device")[:30], slug(udid[:8]))] = {
             "note": "iOS Simulator (%s, %s)." % (name or "device", udid), "sim_udid": udid, "auto": True}
-    for udid in ios_devices():
+    for udid in (ios_devices() if not hardware or os.environ.get("STUDIO_LOCK_NO_HARDWARE") else []):
         found["ios-" + slug(udid[-8:])] = {"note": "iPhone or iPad (%s)." % udid, "ios_udid": udid, "auto": True}
+    if hardware:
+        try:
+            for name, entry in hardware_devices(fresh, scan).items():
+                found.setdefault(name, entry)
+        except Exception as e:                          # fewer devices, never a failed booking
+            log_event("hardware_skipped", why="%s: %s" % (type(e).__name__, e))
     return found
 
 
 DETECT_EVERY_SECONDS = 600     # status, claim, run and start look for new tools and devices at most this often
 
 
-def detect_due(cp):
-    """True when it's time to look for new tools and devices for this config (and the time is noted now)."""
-    stamp = path("detected.stamp")
+def detect_due(cp, who=""):
+    """True when it's time to look for new tools and devices for this config (and the time is noted now). Each
+    config file has its own clock (the default one keeps the name detected.stamp), and `who` gives a command its own
+    (status looks at the hardware and keeps the plain clock; claim, run and start never do)."""
+    import hashlib
+    cp = os.path.abspath(cp)
+    name = "detected" + ("" if cp == os.path.abspath(path("config.json")) else "-" +
+                         hashlib.sha256(cp.encode("utf-8", "replace")).hexdigest()[:8]) + \
+        ("-" + who if who else "") + ".stamp"
+    stamp = path(name)
     try:
         with open(stamp, encoding="utf-8") as f:
-            same = f.read() == os.path.abspath(cp)
+            same = f.read() == cp
         if same and 0 <= time.time() - os.path.getmtime(stamp) < DETECT_EVERY_SECONDS:
             return False
     except OSError:
@@ -778,18 +1470,60 @@ def detect_due(cp):
     try:
         os.makedirs(home_dir(), exist_ok=True)
         with open(stamp, "w", encoding="utf-8") as f:
-            f.write(os.path.abspath(cp))
+            f.write(cp)
     except OSError:
         pass
     return True
 
 
-def merge_detected(p, quiet=False):
-    """Add newly found tools and devices. Never removes anything and never changes an entry you wrote yourself."""
+def merge_detected(p, quiet=False, fresh=False, scan=True):
+    """Add newly found tools and devices. Never changes an entry you wrote yourself. The only thing it ever removes
+    is a device it found by itself (a camera, a controller...) that has been missing for days and is not booked.
+    A found device keeps the name it was first given (matched by its hashed id), however many like it come later.
+    `scan` False reads only the last hardware look (claim, run and start never wait for one)."""
     data = raw_config(p)
     res = data.setdefault("resources", {})
     added, grown = [], []
-    for name, entry in detect().items():
+    hw_on = data.get("detect_hardware", True) is not False
+    found = detect(fresh=fresh, hardware=hw_on, scan=scan)
+    ignored = set(data.get("ignored_hw") or [])
+    by_id = {e["hw_id"]: n for n, e in res.items() if e.get("auto") and e.get("hw_id")}
+    found_ids = {e["hw_id"] for e in found.values() if e.get("hw_id")}
+    present = set()
+    for name, entry in found.items():
+        hid = entry.get("hw_id")
+        if hid:
+            if hid in ignored:
+                continue
+            if hid in by_id:                            # the same device: its first name stays; its note may change
+                n = by_id[hid]
+                present.add(n)
+                if res[n].get("note") != entry["note"] or res[n].get("hw") != entry["hw"]:
+                    res[n].update(note=entry["note"], hw=entry["hw"])
+                    grown.append(n)
+                continue
+            mine = res.get(name)
+            if mine is None:
+                pass
+            elif mine.get("auto") and mine.get("hw_id") and mine["hw_id"] not in found_ids:
+                mine.update(hw_id=hid, note=entry["note"], hw=entry["hw"])    # the same name, plugged in elsewhere
+                by_id[hid] = name
+                present.add(name)
+                grown.append(name)
+                continue
+            elif mine.get("auto") and mine.get("hw_id"):                       # a second one just like it
+                name = "%s-%s" % (name, hid[:4])
+                if name in res:
+                    name = "%s%s" % (name, hid[4:])
+                if name in res:
+                    continue
+            else:
+                continue                                # something you wrote has this name: yours wins
+            res[name] = entry
+            by_id[hid] = name
+            present.add(name)
+            added.append(name)
+            continue
         mine = res.get(name)
         if mine is None:
             res[name] = entry
@@ -802,17 +1536,32 @@ def merge_detected(p, quiet=False):
         elif mine.get("auto") and entry.get("adb_serial") and mine.get("adb_serial") != entry["adb_serial"]:
             mine["adb_serial"] = entry["adb_serial"]    # an emulator started again on another port
             grown.append(name)
-    if added or grown:
+    gone = []
+    try:
+        if hw_on and any(e.get("auto") and e.get("hw") for e in res.values()):
+            b = load_board()
+            busy = {n for h in b["holds"] + b["queue"] for n in (h.get("resources") or [])}
+            gone = forget_gone(res, present, busy)
+            for n in gone:
+                del res[n]
+    except Exception as e:                              # the board can't be read: forget nothing now
+        log_event("forget_skipped", why="%s: %s" % (type(e).__name__, e))
+        gone = []
+    if added or grown or gone:
         write_json(p, data, readable=True)
     if not quiet:
         for n in added:
             print("studio_lock: added %s (%s)" % (n, res[n].get("note", "")))
         for n in grown:
             print("studio_lock: updated %s" % n)
+        for n in gone:
+            print("studio_lock: forgot %s (gone for days)" % n)
     return added, grown
 
 
 def device_connected(entry):
+    if entry.get("hw_id"):
+        return hardware_connected(entry)
     if entry.get("adb_serial"):
         return None if not shutil.which("adb") else any(s == entry["adb_serial"] for s, _ in adb_devices())
     if entry.get("ios_udid"):
@@ -2276,6 +3025,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
             return None
         bits = [x for x, on in (("its agent is waiting on it", first["blocked"]), ("it's quick", first["dur"] <= 5),
                                 ("it has waited longest", first["waited"] >= FAIR_AFTER_MINUTES)) if on]
+        PLAN_NOTE["wait"] = float(sched["me"][0])
         return "letting %s (%r) start first%s; yours starts in about %s (Studio Lock 4 planner)" % (
             first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
     except Exception as e:
@@ -2305,6 +3055,132 @@ def ends_at(h):
         return "unknown"
 
 
+# ---------------------------------------------------------------- Studio Lock 4: numbers the history keeps for metrics
+# Small numbers only, never words about the person: what room there was when a job was told to wait, what was
+# predicted and what happened, who changed what. Old rows without these fields are read as they always were.
+
+_PROJECTS = {}
+LAST_ROOM = {}              # the room and the ask at this process's last booking try (for the history rows)
+PLAN_NOTE = {}              # the planner's own estimate for the last try: {"wait": minutes}
+
+
+def project_of(cwd=None):
+    """The folder name of the git project a job runs in (the folder that holds .git, looked for upward from its
+    folder), else the folder's own name. Never a path."""
+    try:
+        d = os.path.abspath(cwd or os.getcwd())
+    except OSError:
+        return None
+    if d in _PROJECTS:
+        return _PROJECTS[d]
+    top, cur = None, d
+    for _ in range(16):
+        if os.path.exists(os.path.join(cur, ".git")):
+            top = cur
+            break
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
+    base = top or d
+    home = os.path.abspath(os.path.expanduser("~"))
+    name = None if os.path.dirname(base) == base or os.path.normcase(base) == os.path.normcase(home) else \
+        (os.path.basename(base.rstrip("/\\")) or None)
+    if name:
+        try:
+            import getpass
+            mine = {w.lower() for w in re.split(r"[^0-9A-Za-z]+", getpass.getuser()) if len(w) > 2}
+        except Exception:
+            mine = set()
+        if mine & {w.lower() for w in re.split(r"[^0-9A-Za-z]+", name)}:
+            name = None                                 # a folder named after the person is no project name
+    name = name[:60] if name else None
+    if len(_PROJECTS) > 64:
+        _PROJECTS.clear()
+    _PROJECTS[d] = name
+    return name
+
+
+def agent_of(owner, own=False):
+    """claude, codex, antigravity... from the owner's own spelling (claude@folder) or the agent's environment."""
+    o = str(owner or "")
+    if "@" in o:
+        return o.split("@", 1)[0][:30] or None
+    low = o.lower()
+    for a in AGENT_PROGRAMS | {"claude", "codex", "gemini", "cursor", "opencode", "antigravity"}:
+        if low == a or low.startswith(a + "-"):
+            return a
+    return next((a for k, a in AGENT_ENV if os.environ.get(k)), None) if own else None
+
+
+def by_whom():
+    """person or agent: an agent's command runs under an agent program, a person's does not."""
+    try:
+        return "agent" if parent_agent() or any(os.environ.get(k) for k, _ in AGENT_ENV) else "person"
+    except Exception:
+        return "person"
+
+
+def avail_mb():
+    """(free memory in MB, pressure) as the system says now; (None, None) when it can't be read."""
+    try:
+        ms = mem_state()
+        return (int(ms["avail_gb"] * 1024) if ms.get("avail_gb") is not None else None), ms.get("pressure")
+    except Exception:
+        return None, None
+
+
+def wait_id_for(owner, job, first, ticket=None):
+    """One id for a job's whole wait: its ticket, else a short hash of who, what and when it joined the line."""
+    import hashlib
+    return ticket or "w" + hashlib.sha1(("%s|%s|%s" % (owner, job, first)).encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def room_snapshot(b, lv, budget_cores, c, wait_id):
+    """What room there was when a job was decided on, as plain numbers (memory and the commit limit in MB, free
+    cores against the budget, free graphics percent, the line's length) and what the job asked for."""
+    out = {"wait_id": wait_id, "queue_depth": len(b.get("queue") or []), "ask_mb": int((c.get("mem_gb") or 0) * 1024),
+           "ask_cores": c.get("cpu"), "ask_gpu": bool(c.get("gpu"))}
+    if lv.get("avail_gb") is not None:
+        out["avail_mb"] = int(lv["avail_gb"] * 1024)
+    if lv.get("commit_free_gb") is not None:
+        out["commit_free_mb"] = int(lv["commit_free_gb"] * 1024)
+    try:
+        out["cores_free"] = max(0, round(budget_cores - booked(b)[0], 1))
+    except Exception:
+        pass
+    if lv.get("gpu") is not None:
+        out["gpu_free"] = max(0, round(100 - lv["gpu"]))
+    if PLAN_NOTE.get("wait") is not None:
+        out["predicted_wait_minutes"] = round(PLAN_NOTE["wait"], 1)
+    return out
+
+
+def room_fields(owner, job):
+    """The room numbers of this process's last try for this job (empty when it was another job's)."""
+    return dict(LAST_ROOM.get("fields") or {}) if LAST_ROOM.get("for") == (owner, job) else {}
+
+
+def log_machine_row(cfg):
+    """One `machine` row a day, or whenever the computer's size, system or Studio Lock's version changes: memory,
+    cores, the graphics card and its memory, the system, and the lasting machine id (a hash, never the name)."""
+    import platform
+    try:
+        total, _ = _mem()
+        sig = [round(total or 0, 1), os.cpu_count(), platform.system() + " " + platform.release(), __version__]
+        stamp, today = path("machine-row.json"), now().strftime("%Y-%m-%d")
+        old = _read_json(stamp, {}) or {}
+        if old.get("day") == today and old.get("sig") == sig:
+            return
+        card = max(gpu_cards().get("cards") or [{}], key=lambda x: x.get("total_gb") or 0)
+        log_event("machine", total_memory_mb=int((total or 0) * 1024), cores=os.cpu_count(),
+                  gpu_model=(card.get("name") or None), gpu_vram_mb=int((card.get("total_gb") or 0) * 1024) or None,
+                  os=sig[2], studio_lock=__version__, host_id=machine_identity(cfg)["id"])
+        write_json(stamp, {"day": today, "sig": sig})
+    except Exception as e:                              # a note about the computer is never worth a failed booking
+        log_event("machine_skipped", why="%s: %s" % (type(e).__name__, e))
+
+
 def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False, cmd_key=None, extra=None):
     """One try. `extra` (milestone 3) carries a ticket's id, runner, lane, level and ready-by time onto its queue
     entry and its booking."""
@@ -2314,6 +3190,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     if why:                                             # final: nobody joins the line while the glass is broken
         return False, why
     v4, night = v4_owner(owner), extra.get("lane") == "overnight"
+    project, PLAN_NOTE["wait"] = extra.pop("project", None) or project_of(where), None
     slow = not is_light(c) or c["gpu"] or night
     if v4 and c["gpu"] and not c.get("gpu_gb") and not c.get("gpu_multi") and gpu_cards()["unified"]:
         c = dict(c, gpu_shared=True)                    # unified memory: the memory rules cover graphics
@@ -2353,7 +3230,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         cores = dict(cpu=0, soft_cpu=c["cpu"]) if c.get("basis") else dict(cpu=c["cpu"])
         entry = dict({"owner": owner, "job": job, "type": task_type, "resources": names, "mem_gb": c["mem_gb"],
                       "gpu": c["gpu"], "expected_minutes": minutes, "waiting_on_purpose": blocked,
-                      "host": socket.gethostname()}, **dict(cores, **extra))
+                      "host": socket.gethostname(), "project": project}, **dict(cores, **extra))
         waiter = blocked and via in ("run", "claim")    # the process waiting on purpose: is it still there?
         entry.update(wait_pid=os.getpid() if waiter else None, wait_pid_start=pid_start(os.getpid()) if waiter
                      else None)
@@ -2370,10 +3247,13 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                         and not observing(cfg, pr))
             m["beside"], m["encoders"] = pr["data"].get("stuck_beside_minutes"), cfg.get("encoders")
             why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"]) or disk_refusal(cfg, b, c, where)
+            budget0 = m["budget_cores"]
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
         else:
             why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
+            budget0 = m["budget_cores"]
         why = held or why
+        wait_id = wait_id_for(owner, job, first, extra.get("ticket"))
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
         def arbiter(bb):
@@ -2402,6 +3282,10 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                     why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])   # paused jobs made room
         if not why and (k is not None or v4):
             why = arbiter(b)
+        try:
+            LAST_ROOM.update(**{"for": (owner, job), "fields": room_snapshot(b, lv, budget0, c, wait_id)})
+        except Exception:
+            LAST_ROOM.clear()
         if why:
             entry.update(seen=iso(), seen_clock=clock_stamp())
             said = redact(neutral(why), names=True)     # what the dashboard shows: the redacted text the logs keep,
@@ -2420,10 +3304,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         hold = {"id": uuid.uuid4().hex[:10], "owner": owner, "job": job, "type": task_type, "resources": names,
                 "started": iso(), "expected_minutes": minutes, "pid": pid, "pid_start": pid_start(pid),
                 "host": socket.gethostname(), "mem_gb": c["mem_gb"], "gpu": c["gpu"],
-                "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"])}
+                "cost_source": c["source"], "via": via, "clock": clock_stamp(), "crowd": len(b["holds"]),
+                "project": project, "wait_id": wait_id}
         hold.update(cores, queued=queued_at(entry))     # its [name] stays the same once it runs
         hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in",
-                                                             "pausable", "runner_pid", "runner_start")})
+                                                             "pausable", "runner_pid", "runner_start", "origin")})
         if cmd_key:
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
@@ -2478,13 +3363,18 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             extra = {"cmd_key": cmd_key} if cmd_key else {}
             if c.get("basis"):
                 extra["cost_basis"] = c["basis"]
+            log_machine_row(cfg)
+            room = {k: v for k, v in room_fields(owner, job).items() if k not in ("ask_mb", "ask_cores")}
+            if c.get("gpu_gb"):
+                room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
                       mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=got["id"],
-                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), **extra)
+                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), project=got.get("project"),
+                      agent=agent_of(owner, own=True), via=got.get("origin") or via, **dict(room, **extra))
             return got
         extra = {"cmd_key": cmd_key} if cmd_key else {}
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
-                  **extra)
+                  project=project_of(), **dict(room_fields(owner, job), **extra))
         LAST_BUSY["why"] = got
         if lockdown():                                  # final: never waits or queues while the glass is broken
             say("BUSY, %s. Don't run it again until they do." % got, state="stopped", why=got, exit_code=BUSY)
@@ -2551,7 +3441,9 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         row = dict(owner=owner, job=h.get("job"), type=h.get("type"), resources=h.get("resources"), hold=h["id"],
                    cpu=asked_cpu(h), mem_gb=h.get("mem_gb"), gpu=h.get("gpu"), job_key=job_key(h.get("job")),
                    expected_minutes=exp, held_minutes=round(held, 1) if held is not None else None,
-                   off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome)
+                   off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome,
+                   project=h.get("project"), agent=agent_of(owner), via=h.get("origin") or h.get("via"),
+                   wait_id=h.get("wait_id"))
         if exit_code is not None:
             row["exit_code"] = exit_code
         if h.get("cmd_key"):
@@ -2559,6 +3451,8 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
         if "crowd" in h:                                # Studio Lock 4: did anything else run next to it?
             row["crowded"] = bool(h.get("crowd")) or others > 0
         row.update(measured or {})
+        if row.get("gpu_mem_gb") is not None:
+            row["peak_gpu_mb"] = int(float(row["gpu_mem_gb"]) * 1024)
         row.update(extra or {})
         mark_sleep(row, slept_seconds(h.get("clock")))
         mark_disturbed(row)
@@ -4381,6 +5275,223 @@ def status_text(cfg):
     return "\n".join(lines), s
 
 
+# ================================================================ Studio Lock 4: fixed numbers from the history
+# `studio_lock metrics` answers the same questions every time, from the history alone: how much was run and waited,
+# why jobs were told to wait, how well bookings fit what the jobs used. Nothing here is read from the person: presence
+# and mode rows are never counted, and no row is kept per time of day.
+
+METRICS_SCHEMA = 1
+GUARD_KINDS = ("guard_pause", "guard_resume", "priority_pause", "guard_relief")
+BUSY_CAUSES = (                                         # (cause, a pattern in the reason Studio Lock gave)
+    ("device_down", r"\bis down\b"),
+    ("device_taken", r"signed out by|in use without a booking"),
+    ("lockdown", r"break the glass|broke the glass|locked down|lockdown"),
+    ("person", r"the person at this computer"),
+    ("graphics", r"graphics card"),
+    ("processor", r"processor at|computer is busy"),
+    ("room", r"not enough room"),
+    ("memory", r"memory|commit limit"),
+    ("disk", r"\bdisk\b|free space"),
+    ("overnight", r"overnight|tonight"),
+    ("queue", r"waiting behind|start first|your turn|ticket cap|\bline\b"),
+)
+
+
+def busy_cause(why):
+    """One word for why a job was told to wait (see BUSY_CAUSES), from the reason Studio Lock wrote."""
+    low = str(why or "").lower()
+    for cause, pat in BUSY_CAUSES:
+        if re.search(pat, low):
+            return cause
+    return "other"
+
+
+def _metric_group():
+    return {"jobs": 0, "claimed": 0, "waited_jobs": 0, "minutes_waited": 0.0, "longest_wait_minutes": 0.0,
+            "minutes_run": 0.0, "failed_runs": 0, "stopped_runs": 0, "busy_by_cause": {}, "guard_actions": {},
+            "booked_core_minutes": 0.0, "used_core_minutes": 0.0, "booked_gb_minutes": 0.0, "peak_gb_minutes": 0.0,
+            "measured_jobs": 0, "sized_by_learned_cost": 0, "sized_known": 0, "missed_jobs": 0,
+            "missed_minutes": 0.0, "_causes": {}, "_waits": {}, "_room": set()}
+
+
+TURN_CAUSES = ("queue", "overnight")      # only a wait for a turn can be a missed chance; a shortage never is
+
+
+def _measured(r, k):
+    """A measurement from a released row, also where a sleep or a memory emergency moved it aside."""
+    v = _num(r.get(k))
+    if v is None:
+        for where in ("measured_across_sleep", "measured_disturbed"):
+            m = r.get(where)
+            if isinstance(m, dict) and _num(m.get(k)) is not None:
+                return _num(m.get(k))
+    return v
+
+
+def metrics_compute(rows, by="owner"):
+    """{"combined": {...}, "groups": {name: {...}}} from history rows. Every group has the same fields. A job's
+    wait is told apart by its wait_id (its ticket, or its place in the line) when the row has one, else by who and
+    what, so two waits of one job are two waits."""
+    groups, every = {}, _metric_group()
+
+    def key(r):
+        return str((r.get("project") if by == "project" and r.get("project") else r.get("owner")) or "?")[:60]
+
+    def each(r):
+        k = key(r)
+        return (groups.setdefault(k, _metric_group()), every) if k != "?" else ()      # no owner: counted nowhere
+
+    def wid(r):
+        return r.get("wait_id") or (r.get("owner"), r.get("job"))
+    for r in rows:
+        kind, held = r.get("kind"), _num(r.get("held_minutes"))
+        if kind == "claimed":
+            w = max(0.0, _num(r.get("waited_minutes")) or 0.0)
+            for g in each(r):
+                g["claimed"] += 1
+                g["waited_jobs"] += 1 if w > 0 else 0
+                g["minutes_waited"] += w
+                g["longest_wait_minutes"] = max(g["longest_wait_minutes"], w)
+                if r.get("cost_source"):
+                    g["sized_known"] += 1
+                    g["sized_by_learned_cost"] += 1 if r["cost_source"] == "measured" else 0
+                g["_waits"][wid(r)] = g["_waits"].get(wid(r), 0.0) + w
+        elif kind == "released":
+            cpu, mem = _num(r.get("cpu")) or 0.0, _num(r.get("mem_gb")) or 0.0
+            avg, peak = _measured(r, "avg_cores"), _measured(r, "peak_mem_gb")
+            for g in each(r):
+                g["jobs"] += 1
+                g["minutes_run"] += held or 0.0
+                g["failed_runs"] += 1 if r.get("outcome") == "failed" else 0
+                g["stopped_runs"] += 1 if r.get("outcome") == "stopped" else 0
+                if held and avg is not None and peak is not None:
+                    g["measured_jobs"] += 1
+                if held and avg is not None and cpu > 0:       # booked nothing: nothing to compare it with
+                    g["booked_core_minutes"] += cpu * held
+                    g["used_core_minutes"] += min(avg, cpu) * held
+                if held and peak is not None and mem > 0:
+                    g["booked_gb_minutes"] += mem * held
+                    g["peak_gb_minutes"] += min(peak, mem) * held
+        elif kind == "busy":
+            cause = busy_cause(r.get("why"))
+            ask, free, commit = _num(r.get("ask_mb")), _num(r.get("avail_mb")), _num(r.get("commit_free_mb"))
+            cores, ask_c, gpu = _num(r.get("cores_free")), _num(r.get("ask_cores")), _num(r.get("gpu_free"))
+            room = (ask is not None and free is not None and free >= ask and (commit is None or commit >= ask)
+                    and cores is not None and ask_c is not None and cores >= ask_c
+                    and (not r.get("ask_gpu") or (gpu is not None and gpu >= 50)))
+            for g in each(r):
+                g["_causes"].setdefault(wid(r), set()).add(cause)   # a job retried ten times counts once per cause
+                if room and cause in TURN_CAUSES:
+                    g["_room"].add(wid(r))
+        elif kind in GUARD_KINDS and not (kind == "guard_relief" and r.get("done") is False):
+            for g in (each(r) if r.get("owner") else (every,)):
+                g["guard_actions"][kind] = g["guard_actions"].get(kind, 0) + 1
+    for g in list(groups.values()) + [every]:
+        for jk, causes in g.pop("_causes").items():
+            for c in causes:
+                g["busy_by_cause"][c] = g["busy_by_cause"].get(c, 0) + 1
+        for jk in g.pop("_room"):                           # told to wait while the room to start was there
+            g["missed_jobs"] += 1
+            g["missed_minutes"] += g["_waits"].get(jk, 0.0)
+        g.pop("_waits")
+    return {"combined": every, "groups": groups}
+
+
+def _metric_row(name, g, scope):
+    run, used = g["minutes_run"], g["measured_jobs"]
+    ratio = lambda a, b: round(a / b, 2) if b else None             # noqa: E731
+    return {"schema": METRICS_SCHEMA, "scope": scope, "name": name, "jobs": g["jobs"], "claimed": g["claimed"],
+            "waited_jobs": g["waited_jobs"], "minutes_waited": round(g["minutes_waited"], 1),
+            "minutes_run": round(run, 1), "waiting_per_running_minute": ratio(g["minutes_waited"], run),
+            "failed_runs": g["failed_runs"], "stopped_runs": g["stopped_runs"],
+            "busy_by_cause": dict(sorted(g["busy_by_cause"].items())),
+            "measured_jobs": used, "booked_core_minutes": round(g["booked_core_minutes"], 1),
+            "used_core_minutes": round(g["used_core_minutes"], 1),
+            "cores_used_of_booked": ratio(g["used_core_minutes"], g["booked_core_minutes"]),
+            "booked_gb_minutes": round(g["booked_gb_minutes"], 1),
+            "peak_gb_minutes": round(g["peak_gb_minutes"], 1),
+            "memory_used_of_booked": ratio(g["peak_gb_minutes"], g["booked_gb_minutes"]),
+            "share_sized_by_learned_cost": ratio(g["sized_by_learned_cost"], g["sized_known"]),
+            "longest_wait_minutes": round(g["longest_wait_minutes"], 1),
+            "guard_actions": dict(sorted(g["guard_actions"].items())),
+            "missed_opportunities": {"jobs": g["missed_jobs"], "minutes": round(g["missed_minutes"], 1),
+                                     "meaning": "jobs told to wait only for a turn (the line or the overnight lane) while free memory, cores and graphics all covered what they asked for"}}
+
+
+def metrics(days=30, as_json=False, by="owner", rows=None):
+    rows = read_history(days=days) if rows is None else rows
+    m = metrics_compute(rows, by)
+    table = [_metric_row("all", m["combined"], "combined")] + [
+        _metric_row(n, g, by) for n, g in sorted(m["groups"].items(), key=lambda kv: -kv[1]["minutes_run"])]
+    if as_json:
+        print(json.dumps({"schema": METRICS_SCHEMA, "studio_lock": __version__, "days": days, "by": by,
+                          "rows": table}, indent=1))
+        return 0
+    print("Studio Lock metrics, last %d days, by %s (%s)" % (days, by, history_path()))
+    pct = lambda v: "n/a" if v is None else "%d%%" % round(100 * v)   # noqa: E731
+    for t in table:
+        print("%s" % ("combined" if t["scope"] == "combined" else "%s %s" % (by, t["name"])))
+        print("  jobs %d (%d failed, %d stopped), %.0f min run; %d of %d waited, %.0f min in all, longest %.0f min, "
+              "%s min waiting per min running" % (
+                  t["jobs"], t["failed_runs"], t["stopped_runs"], t["minutes_run"], t["waited_jobs"], t["claimed"],
+                  t["minutes_waited"], t["longest_wait_minutes"], "n/a" if t["waiting_per_running_minute"] is None
+                  else t["waiting_per_running_minute"]))
+        print("  told to wait by: %s" % (", ".join("%s %d" % kv for kv in t["busy_by_cause"].items()) or "nothing"))
+        print("  booked vs used (%d measured jobs): cores used %s of booked, memory peak %s of booked; sized by "
+              "learned cost: %s" % (t["measured_jobs"], pct(t["cores_used_of_booked"]),
+                                    pct(t["memory_used_of_booked"]), pct(t["share_sized_by_learned_cost"])))
+        mo = t["missed_opportunities"]
+        print("  guard actions: %s; held back for a turn although there was room: %d job%s, %.0f min" % (
+            ", ".join("%s %d" % kv for kv in t["guard_actions"].items()) or "none", mo["jobs"],
+            "" if mo["jobs"] == 1 else "s", mo["minutes"]))
+    return 0
+
+
+_SEG = r"[^\\/\"']+?(?=[\\/\"']|$)"          # one folder name, spaces allowed, up to a separator or the end
+HOME_PATH = re.compile(r"(?:\\\\[^\\/\s]+[\\/]+(?:Users|home|homes|profiles)[\\/]+|[A-Za-z]:[\\/]+Users[\\/]+|"
+                       r"/mnt/[a-z]/Users/+|/Users/+|/home/+)" + _SEG, re.I)
+
+
+def scrub_home(text):
+    """A name with the person's home folder written as ~ (also with spaces, WSL and network homes) and every part
+    of their account name as <user>."""
+    if text is None:
+        return None
+    text = HOME_PATH.sub("~", str(text))
+    try:
+        import getpass
+        parts = [w for w in re.split(r"[^0-9A-Za-z]+", getpass.getuser()) if len(w) >= 3]
+    except Exception:
+        parts = []
+    for w in sorted(parts, key=len, reverse=True):
+        text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(w), "<user>", text, flags=re.I)
+    return text
+
+
+def export_month(month, out=None):
+    """A redacted file of one month: the numbers above (combined and per owner) and one line per finished job
+    with its owner and its job name (secrets redacted). No times: nothing in it is a timeline of the person."""
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month or ""):
+        sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
+    rows = [r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)]
+    m = metrics_compute(rows, "owner")
+    jobs = [{"owner": scrub_home(str(r.get("owner") or "?")[:60]), "project": scrub_home(r.get("project")),
+             "job": scrub_home(redact(r.get("job"), names=True))[:80],
+             "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
+             "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
+             "memory_gb": _num(r.get("mem_gb")), "peak_cores": _measured(r, "peak_cores"),
+             "peak_memory_gb": _measured(r, "peak_mem_gb")}
+            for r in rows if r.get("kind") == "released" and r.get("owner")]
+    doc = {"schema": METRICS_SCHEMA, "kind": "studio-lock-export", "month": month, "studio_lock": __version__,
+           "combined": _metric_row("all", m["combined"], "combined"),
+           "owners": [_metric_row(scrub_home(n), g, "owner") for n, g in sorted(m["groups"].items())], "jobs": jobs}
+    dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
+    write_json(dest, doc, readable=True)
+    print("studio_lock: wrote %s (%d jobs, owners and job names kept; no times, no secrets, nothing about the person)"
+          % (dest, len(jobs)))
+    return 0
+
+
 def history(days):
     rows = read_history(days=days)                      # read once: the history file can be large
     w = _week(days, rows)
@@ -4840,20 +5951,35 @@ def reset_board():
     return 0
 
 
-def mark(resource, why=None):
+def affected_ids(words):
+    """The hold or ticket a change names or touches, from words on the command line, as {"affected": [ids]}."""
+    try:
+        b = load_board()
+        ids = [h["id"] for h in b["holds"] + b["queue"] if h.get("id") and any(
+            w in (h.get("job"), h.get("owner"), h.get("id"), h.get("ticket")) for w in words)]
+        ids += [h["ticket"] for h in b["holds"] + b["queue"] if h.get("ticket") and any(
+            w in (h.get("job"), h.get("owner")) for w in words)]
+        return {"affected": sorted(set(ids))[:10]} if ids else {}
+    except Exception:
+        return {}
+
+
+def mark(resource, why=None, by=None):
     with BoardLock():
         b = load_board()
+        affected = [h["id"] for h in b["holds"] if resource in (h.get("resources") or [])][:10]
         if why is not None:
             b["down"][resource] = {"why": why, "since": iso()}
         else:
             since = (b["down"].pop(resource, None) or {}).get("since")
         save_board(b)
     if why is not None:
-        log_event("down", resource=resource, why=why)
+        log_event("down", resource=resource, why=why, by=by or "system", affected=affected)
         say("%s is down (%s); jobs that need it are told so until `up %s`" % (resource, why, resource), state="down")
     else:
         mins = minutes_since(since) if since else None
-        log_event("up", resource=resource, down_minutes=round(mins, 1) if mins else None)
+        log_event("up", resource=resource, down_minutes=round(mins, 1) if mins else None, by=by or "system",
+                  affected=affected)
         say("%s is working again" % resource, state="up")
 
 
@@ -7057,7 +8183,8 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
     t = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": a.owner, "job": a.job, "type": a.task_type,
          "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
          "command": redact(" ".join(str(x) for x in command))[:300], "command_hash": command_hash(command, cwd),
-         "cwd": cwd, "level": getattr(a, "priority", None),
+         "cwd": cwd, "level": getattr(a, "priority", None), "project": project_of(cwd),
+         "origin": getattr(a, "origin", None),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "created": iso(), "host": socket.gethostname(), "v": __version__}
@@ -7072,7 +8199,9 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
         pass
     save_ticket(t)
     prune_tickets()
-    log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"])
+    log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"],
+              project=t.get("project"), wait_id=t["id"], agent=agent_of(a.owner), via=t.get("origin") or "ticket",
+              **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {}))
     try:
         spawn_runner(t, command)
     except OSError as e:
@@ -7213,10 +8342,15 @@ def run_ticket(tid, command):
     if lockdown() or (read_ticket(tid) or {}).get("state") == "stopped":   # the glass broke as its turn came
         release(a.owner, h["id"], outcome="stopped", quiet=True, extra={"why": "break_glass", "learn": False})
         return _ticket_stopped(t)
+    log_machine_row(cfg)
+    room = {k: v for k, v in room_fields(a.owner, a.job).items() if k not in ("ask_mb", "ask_cores")}
+    if c.get("gpu_gb"):
+        room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
     log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
               mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=h["id"], expected_minutes=a.minutes,
               waited_minutes=round(minutes_since(t.get("since") or t["created"]) or 0, 1), ticket=tid,
-              **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {}))
+              project=t.get("project"), agent=agent_of(a.owner), via=t.get("origin") or "ticket",
+              **dict(room, **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {})))
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
     w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
@@ -7272,7 +8406,8 @@ def ticket_book(t, cfg, c):
         waiting = False
     extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
              "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
-             "pausable": t.get("pausable") or None, "cwd": t.get("cwd")}
+             "pausable": t.get("pausable") or None, "cwd": t.get("cwd"), "project": t.get("project"),
+             "origin": t.get("origin")}
     try:
         return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
@@ -7295,7 +8430,7 @@ def reason_changed(old, new):
 def ticket_note(t, why):
     """A waiting ticket's reason changed: in its ticket and the history."""
     log_event("busy", owner=t["owner"], job=t["job"], type=t["type"], resources=t["resources"], why=why,
-              ticket=t["id"])
+              ticket=t["id"], project=t.get("project"), **dict(room_fields(t["owner"], t["job"]), wait_id=t["id"]))
     t["why"] = why
     save_ticket(t)
 
@@ -7664,7 +8799,7 @@ def priority_command(a):
     except BoardError as e:
         print("studio_lock: not changed: %s; try again in a moment." % e)
         return 1
-    log_event("priority", action=a.action, what=what)
+    log_event("priority", action=a.action, what=what, by="person", **affected_ids(getattr(a, "rest", None) or []))
     audit("setting", "priority: %s" % what, by="the person")
     print("studio_lock: done: %s." % what)
     return 0
@@ -7753,7 +8888,7 @@ def mcp_call(name, args):
                 if mins is not None and not (isinstance(mins, (int, float)) and not isinstance(mins, bool)
                                              and 0 < mins <= MAX_HOLD_MINUTES):
                     raise ValueError("minutes is a number from 1 to %d" % MAX_HOLD_MINUTES)
-                a = argparse.Namespace(owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
+                a = argparse.Namespace(origin="mcp", owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
                                        job=(args.get("job") or "")[:JOB_MAX] or None, minutes=mins,
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
                                        resources=res, cpu=None, mem=None, gpu=False,
@@ -7944,7 +9079,7 @@ def setting_command(name, value, until=None):
         print("studio_lock: not changed: %s; try again in a moment." % e)
         return 1
     audit("setting", what, by="the person")
-    log_event("setting", name=name, value=value)
+    log_event("setting", name=name, value=value, by="person")
     print("studio_lock: done: %s." % what)
     return 0
 
@@ -9475,7 +10610,8 @@ def make_room(b, me, c, m, pr, pick):
                     h.update(paused="priority", paused_why=why, paused_for=wait_key(me))
                     audit("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why), owner=h.get("owner"),
                           job=h.get("job"), ticket=h.get("ticket"))
-                    log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why)
+                    log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why,
+                              avail_mb=avail_mb()[0], pressure=avail_mb()[1])
             write_json(person_path("paused.json"), {"items": paused_items(d) + done})
     except BoardError:
         return False
@@ -9746,7 +10882,7 @@ def _relief(t, b, st, obs, tnow):
         if inflight is not False or any(v["conn"] for v in conns.values()):
             continue                                    # a request may be in flight (or it can't be told): leave it
         try:
-            models = [None]
+            models, free0 = [None], avail_mb()[0]
             if ls and not obs:                          # observe-only runs nothing, not even the list
                 out = subprocess.run([exe(ls[0]) or ls[0]] + ls[1:], capture_output=True, text=True,
                                      timeout=20).stdout.splitlines()[1:]
@@ -9757,7 +10893,9 @@ def _relief(t, b, st, obs, tnow):
                 if not obs:
                     subprocess.run([exe(cmd[0]) or cmd[0]] + cmd[1:], capture_output=True, timeout=60)
                 audit("relief", text, done=not obs)
-                log_event("guard_relief", tool=name, model=m, done=not obs)
+                free1 = avail_mb()[0]
+                log_event("guard_relief", tool=name, model=m, done=not obs, **(
+                    {"freed_mb": max(0, free1 - free0)} if not obs and None not in (free0, free1) else {}))
         except (OSError, subprocess.TimeoutExpired, IndexError) as e:
             log_event("guard_relief", tool=name, why="%s: %s" % (type(e).__name__, e))
 
@@ -9876,7 +11014,10 @@ def _guard_tick(force, startup, cfg):
         text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "memory is back to normal" if x["kind"] == "memory"
                                           else "the urgent job it made room for is done")
         audit("resume", text, owner=x["owner"], job=x["job"], ticket=x.get("ticket"))
-        log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"])
+        mb, _ = avail_mb()
+        before = x.get("avail_mb0")
+        log_event("guard_resume", owner=x["owner"], job=x["job"], hold=x["hold"], reason=x["kind"], avail_mb=mb,
+                  **({"helped": mb > before} if mb is not None and before is not None else {}))
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
     waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
     commit_only = (why or "") in (COMMIT_WHY, "the commit limit is nearly full")   # pausing never lowers commit
@@ -9909,7 +11050,10 @@ def _guard_tick(force, startup, cfg):
                     keep.append(x)
                     marks.append((x, ("memory", reason)))
                     audit("pause", text, owner=v.get("owner"), job=v.get("job"), ticket=v.get("ticket"))
-                    log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason)
+                    mb, pressure = avail_mb()
+                    x["avail_mb0"] = mb
+                    log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason,
+                              avail_mb=mb, pressure=pressure)
                     notify("Paused %s's job %s (not stopped): memory was critically short. %s" % (
                         v.get("owner"), v.get("job"), "It resumes by itself." if mode != "ask" else
                         "Run `studio_lock guard resume %s` or `guard stop %s`." % (v["id"], v["id"])))
@@ -10573,6 +11717,15 @@ def main(argv=None):
     sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
     hi.add_argument("--days", type=_count(int, "--days", 1), default=14)
+    mt = sub.add_parser("metrics", help="fixed numbers from the history: jobs, waits, failures, busy causes, "
+                                        "booked vs used, guard actions")
+    mt.add_argument("--days", type=_count(int, "--days", 1), default=30)
+    mt.add_argument("--json", action="store_true", help="one JSON document; every row carries \"schema\": 1")
+    mt.add_argument("--by", choices=("project", "owner"), default="owner",
+                    help="one row per owner (the project an agent works on) next to the combined row")
+    ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, no times, no secrets)")
+    ex.add_argument("--month", required=True, help="YYYY-MM")
+    ex.add_argument("--out", help="where to write it (default: ~/.studio-lock/exports/)")
     sub.add_parser("selftest", help="check every piece on this computer")
     sub.add_parser("reset-board", help="set an unreadable board aside (kept) and start fresh")
     dn = sub.add_parser("down", help="mark a device or tool as broken")
@@ -10582,6 +11735,8 @@ def main(argv=None):
     up.add_argument("resource")
     d = sub.add_parser("detect", help="find shared tools and devices on this computer")
     d.add_argument("--write", action="store_true")
+    ui = sub.add_parser("unignore", help="let detection add a device you removed again")
+    ui.add_argument("name")
     ad = sub.add_parser("add", help="add a device or tool detection didn't find")
     ad.add_argument("name")
     ad.add_argument("--process", action="append")
@@ -10660,8 +11815,8 @@ def main(argv=None):
     cp = config_path(a.config)
     try:
         if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True) and \
-                detect_due(cp):
-            merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
+                detect_due(cp, "" if a.cmd == "status" else "book"):
+            merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False), scan=a.cmd == "status")
         cfg = load_config(cp)
     except SystemExit as e:                             # a broken config: `run` still runs the job (fail open)
         if a.cmd != "run" or not command or not isinstance(e.code, str):
@@ -10745,23 +11900,27 @@ def main(argv=None):
             return compare(cfg, a.history, a.sample, a.json)
         if a.cmd == "history":
             return history(a.days)
+        if a.cmd == "metrics":
+            return metrics(a.days, a.json, a.by)
+        if a.cmd == "export":
+            return export_month(a.month, a.out)
         if a.cmd == "selftest":
             return selftest(cfg)
         if a.cmd == "reset-board":
             return reset_board()
         if a.cmd == "down":
-            mark(check_name(a.resource), a.why)
+            mark(check_name(a.resource), a.why, by=by_whom())
             return 0
         if a.cmd == "up":
-            mark(check_name(a.resource))
+            mark(check_name(a.resource), by=by_whom())
             return 0
         if a.cmd == "detect":
             if a.write:
-                added, grown = merge_detected(cp)
+                added, grown = merge_detected(cp, fresh=True)
                 if not (added or grown):
                     print("studio_lock: nothing new found; config unchanged (%s)" % cp)
                 return 0
-            found = detect()
+            found = detect(fresh=True, hardware=raw_config(cp).get("detect_hardware", True) is not False)
             known = raw_config(cp).get("resources", {})
             for name, entry in found.items():
                 print("%-20s %s%s" % (name, entry["note"], " (already in config)" if name in known else ""))
@@ -10789,11 +11948,34 @@ def main(argv=None):
             return 0
         if a.cmd == "remove":
             data = raw_config(cp)
-            if data.get("resources", {}).pop(check_name(a.name), None) is None:
+            gone = data.get("resources", {}).pop(check_name(a.name), None)
+            if gone is None:
                 print("studio_lock: %s isn't in the config" % a.name)
                 return 0
+            if gone.get("hw_id"):                       # a device found by itself stays removed
+                ig = data.get("ignored_hw")
+                ig = {k: "" for k in ig} if isinstance(ig, list) else dict(ig or {})
+                data["ignored_hw"] = dict(ig, **{gone["hw_id"]: a.name})
             write_json(cp, data, readable=True)
-            print("studio_lock: removed %s. Set auto_detect to false if detection keeps finding it." % a.name)
+            if gone.get("hw_id"):
+                print("studio_lock: removed %s. It was found by itself and is now ignored, so it won't come back; "
+                      "`studio_lock unignore %s` lets detection add it again." % (a.name, a.name))
+            else:
+                print("studio_lock: removed %s. Set auto_detect to false if detection keeps finding it." % a.name)
+            return 0
+        if a.cmd == "unignore":
+            data = raw_config(cp)
+            ig = data.get("ignored_hw")
+            ig = {k: "" for k in ig} if isinstance(ig, list) else dict(ig or {})
+            hit = [k for k, v in ig.items() if v == a.name or k == a.name]
+            if not hit:
+                print("studio_lock: %s isn't ignored" % a.name)
+                return 0
+            for k in hit:
+                ig.pop(k)
+            data["ignored_hw"] = ig
+            write_json(cp, data, readable=True)
+            print("studio_lock: %s will be added again the next time a device look finds it" % a.name)
             return 0
         if a.cmd == "init":
             if os.path.exists(cp):
