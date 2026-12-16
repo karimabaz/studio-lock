@@ -129,7 +129,9 @@ My dashboard is: <what it is, for example "a Next.js admin page", "Home Assistan
 Show this: <what you want, for example "a bar of booked vs free cores, the running jobs, and a red badge when anything waits over 30 minutes">
 
 How to get the data:
-- Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first.
+- Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first. Its `agents` list says which
+  AI agent sessions are working, waiting for me, done or ended (empty unless `studio_lock setup` added its agent
+  state hooks); `python studio_lock.py agents --json` prints just that list.
 - On the computer that runs the agents, `python studio_lock.py report` prints it once, and
   `python studio_lock.py dashboard` serves it at http://127.0.0.1:8765/api/status (this computer only; send the
   header `x-studio-token` with the key from the address it prints).
@@ -152,6 +154,6 @@ A few starting points the AI will know:
   computer), with template sensors for `booked.cores`, `running | count` and `waiting | count`.
 - **Grafana:** the Infinity data source reading the same URL, with a bar gauge for booked vs budget cores.
 - **A menu bar (SwiftBar or xbar on Mac, Rainmeter on Windows):** a script that runs `studio_lock.py report` and
-  prints "3 running, 1 waiting".
+  prints "3 running, 1 waiting", or "2 agents waiting for you" from the `agents` list.
 - **Your own web page:** fetch the URL and draw it, or copy the dashboard's HTML out of `studio_lock.py`
   (`DASHBOARD_HTML`) and restyle it.
