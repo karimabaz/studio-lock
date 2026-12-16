@@ -461,6 +461,18 @@ class Overnight(Base):
         self.assertGreater(sl.minutes_since(sl.queued_at(q)), 40)
 
 
+class Output(Base):
+    def test_a_slow_reader_gets_all_of_the_output(self):
+        p = subprocess.Popen([sys.executable, SCRIPT, "run", "--owner", "a", "--", *self.py(
+            "import sys; sys.stdout.write('x' * 2000000 + chr(10) + 'THE END' + chr(10))")], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=self.env, cwd=self.cwd, stdin=subprocess.DEVNULL)
+        time.sleep(4)                                    # the reader is slow: the job ends long before it reads
+        out = p.stdout.read()
+        p.wait(60)
+        self.assertIn(b"THE END", out)
+        self.assertGreaterEqual(out.count(b"x"), 2000000)
+
+
 class KeepAwake(Base):
     def test_the_hold_ends_with_the_job(self):
         job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])

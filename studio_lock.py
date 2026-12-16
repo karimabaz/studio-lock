@@ -2675,17 +2675,24 @@ def _tty(stream):
         return False
 
 
-def _follow(src, dst, tail, lock, done):
+def _follow(src, dst, tail, lock, done, ends=None):
     """Pass a job's output through from the file it writes to, as it comes (flushed at once), keeping the last 64 KB
-    for the failure explainer. Stops once the job has ended and the file is read to its end."""
-    out = getattr(dst, "buffer", None)
+    for the failure explainer. Once the job has ended it passes on everything up to the size the file had then
+    (ends[src]), however slow the reader, and stops there: what a daemon writes later isn't the job's."""
+    out, pos, ends = getattr(dst, "buffer", None), 0, ends or {}
     try:
         f = open(src, "rb")
     except OSError:
         return
     with f:
         while True:
-            chunk = f.read(65536)
+            n = 65536
+            if done.is_set() and ends.get(src) is not None:
+                if pos >= ends[src]:
+                    break
+                n = min(n, ends[src] - pos)
+            chunk = f.read(n)
+            pos += len(chunk)
             if not chunk:
                 if done.is_set():
                     break
@@ -2825,9 +2832,9 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
         except Exception:
             pass
     awake = keep_awake(p.pid) if v4 and load_config(config_path()).get("keep_awake", True) else None
-    tail, lock, pumps = collections.deque(), threading.Lock(), []
+    tail, lock, pumps, ends = collections.deque(), threading.Lock(), [], {}
     for fp, _, dst in files:
-        pumps.append(threading.Thread(target=_follow, args=(fp, dst, tail, lock, done), daemon=True))
+        pumps.append(threading.Thread(target=_follow, args=(fp, dst, tail, lock, done, ends), daemon=True))
         pumps[-1].start()
     every = 5 if v4 else 15                             # v4 samples memory every 5 s; processor rate every 15 s
 
@@ -2889,8 +2896,13 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
             _win_api()["k"].CloseHandle(job)
         except Exception:
             pass
+    for fp, _, _ in files:
+        try:
+            ends[fp] = os.path.getsize(fp)              # all the job wrote is passed on, however slow the reader
+        except OSError:
+            pass
     done.set()
-    until = time.time() + 2                             # output a daemon keeps writing doesn't hold us up
+    until = time.time() + 60                            # a reader that stalls longer than this loses the rest
     for th in pumps:
         th.join(max(0.0, until - time.time()))
     for fp, _, _ in files:
