@@ -493,38 +493,109 @@ class Cleanup(Base):
                 pass
         return not sl.pid_alive(pid)
 
-    def test_leftovers_stop_and_shared_daemons_live(self):
+    def test_leftovers_wait_until_idle_and_shared_daemons_live(self):
         (left, daemon), out = self.run_leftover(self.v4())
+        self.assertTrue(sl.pid_alive(left), out)                       # never stopped on the spot
+        self.assertIn("stopped only after 15 idle minutes", out)
+        self.assertIn("a shared gradle daemon", out)
+        self.assertEqual([r["pid"] for r in self.rows("leftover")], [left])
+        self.assertNotIn("sleep", json.dumps(self.rows("leftover")))   # program names only, never command lines
+        self.in_home()
+        self.assertEqual([x["pid"] for x in sl.check_leftovers(force=True)], [left])   # 15 minutes: still waiting
+        code, out = self.cli("sweep")
+        self.assertIn("waiting to see if idle", out)
+        self.config({"keep_cores": 4, "keep_memory_gb": 16})
+        with open(os.path.join(self.home, "config.json")) as f:
+            c = json.load(f)
+        c["leftover_idle_minutes"] = 0
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            json.dump(c, f)
+        time.sleep(1.2)
+        for _ in range(3):
+            sl.check_leftovers(force=True)
         end = time.time() + 10
         while time.time() < end and not self.gone(left):
             time.sleep(0.1)
-        self.assertTrue(self.gone(left), out)
-        self.assertTrue(sl.pid_alive(daemon), out)
-        self.assertIn("cleanup: stopped 1 process(es)", out)
-        self.assertIn("a shared gradle daemon", out)
+        self.assertTrue(self.gone(left))
+        self.assertTrue(sl.pid_alive(daemon))
         stop = self.rows("cleanup")
         self.assertEqual([(r["pid"], r["action"]) for r in stop], [(left, "stopped")])
-        self.assertIn("serves no other booking", stop[0]["why"])
+        self.assertIn("idle", stop[0]["why"])
 
-    def test_outside_the_gate_nothing_is_stopped(self):
+    def test_outside_the_gate_nothing_is_noted(self):
         (left, daemon), out = self.run_leftover({})
         time.sleep(0.5)
         self.assertTrue(sl.pid_alive(left))
-        self.assertEqual(self.rows("cleanup"), [])
+        self.assertEqual(self.rows("cleanup") + self.rows("leftover"), [])
 
-    def test_never_touches_what_serves_another_booking(self):
+    def test_never_touches_what_serves_another_booking_or_is_working(self):
         self.in_home()
-        t = {500: [1, 400, None, "server"], 501: [500, 400, None, "helper"], 502: [1, 400, None, "lonely"]}
+        t = {500: [1, 400, None, "server", 1.0], 501: [500, 400, None, "helper", 1.0],
+             502: [1, 400, None, "lonely", 1.0], 503: [1, 400, None, "busy", 1.0], 504: [503, 1, None, "kid", 1.0],
+             505: [1, 400, None, "listening", 1.0]}
         sl.write_json(sl.board_path(), {"version": 3, "queue": [], "down": {}, "holds": [
             {"id": "x", "owner": "other", "job": "uses the server", "pid": 501, "resources": []}]})
         stopped = []
+        seen = {p: (None, None) for p in (500, 501, 502, 503, 505)}
         with mock.patch.object(sl, "proc_table", lambda: t), mock.patch.object(sl, "IS_WIN", False), \
-                mock.patch.object(sl, "full_command", lambda p: ""), \
+                mock.patch.object(sl, "full_command", lambda p: ""), mock.patch.object(sl, "pid_start", lambda p: None), \
+                mock.patch.object(sl, "net_busy", lambda pids: {505} & set(pids)), \
                 mock.patch.object(sl.os, "kill", lambda p, s: stopped.append((p, s))):
-            done = sl.cleanup_after(400)
-        self.assertEqual(sorted((p, why) for p, _, why in done), [
-            (500, "kept: it serves another booking"), (501, "kept: it serves another booking"), (502, "stopped")])
-        self.assertEqual(stopped[0], (502, 15))
+            done = sl.cleanup_after(400, seen=seen)
+            self.assertEqual(sorted((p, why) for p, _, why in done), [
+                (500, "kept: it serves another booking"), (501, "kept: it serves another booking"),
+                (502, "waiting"), (503, "waiting"), (505, "waiting")])
+            self.assertEqual(stopped, [])
+            t[503][4] = 30.0                                            # 503 is still working
+            sl.check_leftovers({"leftover_idle_minutes": 0}, force=True)
+        self.assertEqual(stopped, [(502, 15), (502, 9)])                # idle and alone: stopped (it ignored 15)
+
+
+class Terminal(Base):
+    @unittest.skipIf(os.name == "nt", "POSIX terminals")
+    def test_a_job_that_reads_the_terminal_never_hangs(self):
+        import fcntl
+        import pty
+        import termios
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+
+        def own_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        p = subprocess.Popen([sys.executable, SCRIPT, "run", "--owner", "o", "--job", "asks", "--minutes", "1",
+                              "--mem", "1", "--", sys.executable, "-c", "print('got', input())"],
+                             stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal, cwd=self.cwd,
+                             env=dict(self.env, STUDIO_LOCK_V4_OWNERS="*"))
+        os.close(slave)
+        os.write(master, b"hello\n")
+        out, end = b"", time.time() + 30
+        while time.time() < end and p.poll() is None:
+            import select
+            if select.select([master], [], [], 0.2)[0]:
+                try:
+                    out += os.read(master, 4096)
+                except OSError:
+                    break
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+            self.fail("the job hung reading the terminal: %r" % out)
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn(b"got hello", out)
+
+    def test_a_daemon_left_writing_never_gets_a_broken_pipe(self):
+        mark = os.path.join(self.home, "still-writing")
+        kid = ("import time, sys\nfor i in range(25):\n    print(i, flush=True); time.sleep(0.1)\n"
+               "open(sys.argv[1], 'w').close()\n")
+        job = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])"
+        code, out = self.cli("run", "--owner", "o", "--job", "bg", "--minutes", "1", "--mem", "1", "--",
+                             sys.executable, "-c", job, kid, mark, env=self.v4())
+        self.assertEqual(code, 0, out)
+        end = time.time() + 15
+        while time.time() < end and not os.path.exists(mark):
+            time.sleep(0.2)
+        self.assertTrue(os.path.exists(mark), "the child died when Studio Lock exited")
 
 
 class Explainer(Base):

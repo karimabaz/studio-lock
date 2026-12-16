@@ -1503,6 +1503,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     for n in names:                                     # a port named as a resource: is something already on it?
         if port_of(n) and port_listening(port_of(n)):
             untracked[n] = (untracked.get(n) or []) + ["something listening on port %d" % port_of(n)]
+    leftovers_now(cfg)
     mode = mode_now()
     held = legacy_holders(cfg, names)
     me = (owner, job)
@@ -2113,8 +2114,8 @@ def daemon_name(text):
 
 
 def proc_table():
-    """{pid: [parent pid, process group or None, memory in use GB or None, name and command line]}, or {} when it
-    can't be read. On Windows memory is read only for shared daemons (the job object measures the job itself)."""
+    """{pid: [parent pid, process group or None, memory in use GB or None, name and command line, and on POSIX the
+    processor seconds it and its finished children used]}, or {} when it can't be read. On Windows memory is read only for shared daemons (the job object measures the job itself)."""
     t = {}
     try:
         if IS_WIN:
@@ -2123,15 +2124,16 @@ def proc_table():
                 text = ("%s %s" % (exe, _win_cmdline(pid))).strip() if low in WIN_FULL_TEXT else exe
                 t[pid] = [ppid, None, _win_rss(pid) if daemon_name(text) else None, text]
         elif sys.platform == "darwin":
-            out = subprocess.run([shutil.which("ps") or "/bin/ps", "-Ao", "pid=,ppid=,pgid=,rss=,args="],
+            out = subprocess.run([shutil.which("ps") or "/bin/ps", "-Ao", "pid=,ppid=,pgid=,rss=,time=,args="],
                                  capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=10).stdout
             for line in out.splitlines():
-                f = line.split(None, 4)
-                if len(f) == 5 and f[0].isdigit():
-                    t[int(f[0])] = [int(f[1]), int(f[2]), int(f[3]) / 2 ** 20, f[4]]
+                f = line.split(None, 5)
+                if len(f) == 6 and f[0].isdigit():
+                    cpu = sum(float(x) * 60 ** i for i, x in enumerate(reversed(f[4].replace("-", ":").split(":"))))
+                    t[int(f[0])] = [int(f[1]), int(f[2]), int(f[3]) / 2 ** 20, f[5], cpu]
         else:
-            page = os.sysconf("SC_PAGE_SIZE") / 2 ** 30
+            page, tick = os.sysconf("SC_PAGE_SIZE") / 2 ** 30, float(os.sysconf("SC_CLK_TCK"))
             for d in os.listdir("/proc"):
                 if not d.isdigit():
                     continue
@@ -2143,7 +2145,7 @@ def proc_table():
                     if comm.startswith("java") or comm in ("node", "qemu-system-x86", "qemu-system-aar"):
                         with open("/proc/%s/cmdline" % d, "rb") as c:
                             text = c.read().replace(b"\0", b" ").decode("utf-8", "replace").strip() or comm
-                    t[int(d)] = [int(f[1]), int(f[2]), int(f[21]) * page, text]
+                    t[int(d)] = [int(f[1]), int(f[2]), int(f[21]) * page, text, sum(int(x) for x in f[11:15]) / tick]
                 except (OSError, ValueError, IndexError):
                     continue
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -2180,14 +2182,19 @@ def job_tree(t, root):
 
 
 class Sampler:
-    """Samples a running v4 job: the tree's memory (POSIX), the shared daemons' growth, and memory emergencies."""
+    """Samples a running v4 job: the tree's memory (POSIX), the shared daemons' growth, memory emergencies, and every
+    process the job started (pid and start time), so what it leaves running can be found later without putting the
+    job in a process group of its own."""
 
     def __init__(self):
         self.base, self.peak, self.names, self.tree_peak, self.low, self.emergency = {}, {}, {}, 0.0, 0, False
+        self.seen, self.before = {}, set()
         try:
             for pid, r in proc_table().items():
                 if daemon_name(r[3]) and r[2] is not None:
                     self.base[pid] = r[2]
+                if r[0] == os.getpid():
+                    self.before.add(pid)
         except Exception:                               # sampling never matters more than the job
             pass
 
@@ -2199,8 +2206,10 @@ class Sampler:
                 if name and r[2] is not None:
                     self.peak[pid], self.names[pid] = max(self.peak.get(pid, 0.0), r[2]), name
             if not IS_WIN and root:
-                self.tree_peak = max(self.tree_peak, sum(t[p][2] or 0.0 for p in job_tree(t, root)
-                                                         if p not in self.names))
+                tree = job_tree(t, root)
+                self.tree_peak = max(self.tree_peak, sum(t[p][2] or 0.0 for p in tree if p not in self.names))
+                for p in tree - {root} - set(self.seen):
+                    self.seen[p] = (pid_start(p), _sig(t[p][3]))
             ms = mem_state()
             bad = ms["pressure"] == "critical" or (ms["avail_gb"] is not None and ms["total_gb"] and
                                                    ms["avail_gb"] < max(0.5, 0.03 * ms["total_gb"]))
@@ -2222,67 +2231,281 @@ class Sampler:
         return sum(grew.values()), sorted(grew)
 
 
-def cleanup_after(root, job=None, owner=None, jobname=None):
-    """Stop what a finished job left running. Returns [(pid, what, "stopped" or "kept: why")]. Touches only the
-    job's own process group (POSIX) or job object (Windows); keeps shared daemons and anything serving another
-    booking (a booked process or one of its parents); never acts when the board can't be read."""
+# ================================================================ Studio Lock 4: leftovers are stopped only once idle
+# When a job ends, what it started and left running is noted, never stopped on the spot. A later Studio Lock command
+# (any status, booking or sweep, at most once a minute) looks again, and stops a leftover only after it has been idle
+# for "leftover_idle_minutes" (default 15): no processor use beyond a trivial floor, no listening port or open
+# connection, and no child coming or going, across its whole subtree. Shared daemons and their subtrees, anything
+# that serves another booking (a booked process, its parents and its subtree), and anything still working are kept.
+# A process is only ever stopped when its pid still has the start time (and command) that was noted, so a reused pid
+# is never touched. Cleanup never deletes, moves or edits a file.
+
+LEFTOVER_IDLE_MINUTES = 15
+IDLE_FLOOR_CORES = 0.01         # an idle process may use up to 1% of one core (timers, heartbeats)
+
+
+def _sig(text):
+    """A short fingerprint of a command line: enough to tell a reused pid, without storing the text (it may hold a
+    token)."""
+    import hashlib
+    return hashlib.sha1((text or "").encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def program(text):
+    """Only the program's name, for anything stored or shown: a command line may hold secrets."""
+    w = (text or "").split()
+    return re.sub(r"\.exe$", "", os.path.basename(w[0].rstrip("/\\")).lower()) if w else "?"
+
+
+def subtree(t, pid):
+    kids = {}
+    for p, r in t.items():
+        kids.setdefault(r[0], []).append(p)
+    out, stack = {pid}, [pid]
+    while stack:
+        for c in kids.get(stack.pop(), []):
+            if c not in out:
+                out.add(c)
+                stack.append(c)
+    return out & set(t)
+
+
+def kept_pids(t, holds):
+    """{pid: why it is never stopped}: shared daemons and their subtrees; booked processes, their parents and their
+    subtrees."""
+    keep = {}
+    for p, r in t.items():
+        d = daemon_name(r[3])
+        if d:
+            for x in subtree(t, p):
+                keep.setdefault(x, "a shared %s daemon" % d)
+    for h in holds:
+        try:
+            p = int(h.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        for x in subtree(t, p):
+            keep.setdefault(x, "it serves another booking")
+        for _ in range(64):
+            if p not in t:
+                break
+            keep.setdefault(p, "it serves another booking")
+            p = t[p][0]
+    return keep
+
+
+def _win_cpu(pid):
+    w = _win_api()
+    ctypes, k = w["ctypes"], w["k"]
+    k.GetProcessTimes.argtypes = [w["wintypes"].HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+    h = k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return None
+    try:
+        x = [ctypes.c_ulonglong() for _ in range(4)]
+        return (x[2].value + x[3].value) / 1e7 if k.GetProcessTimes(h, *[ctypes.byref(v) for v in x]) else None
+    finally:
+        k.CloseHandle(h)
+
+
+def tree_cpu(t, pids):
+    """Processor seconds the processes used (on POSIX with their finished children), or None when unknown."""
+    if IS_WIN:
+        got = [_win_cpu(p) for p in pids]
+        return None if any(g is None for g in got) else sum(got)
+    got = [t[p][4] if len(t.get(p, ())) > 4 else None for p in pids]
+    return None if any(g is None for g in got) else sum(got)
+
+
+def net_busy(pids):
+    """The pids among these that listen on a TCP port or hold an open TCP connection, or None if that can't be read
+    (then nothing counts as idle)."""
+    pids = set(pids)
+    try:
+        if IS_WIN:
+            return _win_tcp_pids() & pids
+        if sys.platform == "darwin":
+            lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+            out = subprocess.run([lsof, "-nP", "-a", "-p", ",".join(str(p) for p in sorted(pids)), "-iTCP",
+                                  "-sTCP:LISTEN,ESTABLISHED", "-Fp"], capture_output=True, text=True,
+                                 timeout=10).stdout
+            return {int(x[1:]) for x in out.split() if x[1:].isdigit()} & pids
+        socks = {}
+        for p in pids:
+            try:
+                fds = os.listdir("/proc/%d/fd" % p)
+            except FileNotFoundError:                   # it ended meanwhile
+                continue
+            for fd in fds:
+                try:
+                    link = os.readlink("/proc/%d/fd/%s" % (p, fd))
+                except OSError:
+                    continue
+                if link.startswith("socket:["):
+                    socks[link[8:-1]] = p
+        busy = set()
+        for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(name) as f:
+                    for line in f.readlines()[1:]:
+                        x = line.split()
+                        if len(x) > 9 and x[3] in ("0A", "01") and x[9] in socks:
+                            busy.add(socks[x[9]])
+            except OSError:
+                continue
+        return busy
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _win_tcp_pids():
+    """Windows: pids with a listening or connected TCP socket (IPv4 and IPv6), from GetExtendedTcpTable."""
+    import ctypes
+    import struct
+    f = ctypes.windll.iphlpapi.GetExtendedTcpTable
+    out = set()
+    for family, size, state_at, pid_at in ((2, 24, 0, 20), (23, 56, 48, 52)):
+        n = ctypes.c_ulong(0)
+        f(None, ctypes.byref(n), False, family, 5, 0)       # 5: every TCP row with its owning pid
+        buf = ctypes.create_string_buffer(n.value + 4096)
+        n = ctypes.c_ulong(len(buf))
+        if f(buf, ctypes.byref(n), False, family, 5, 0) != 0:
+            raise OSError("no TCP table")
+        rows = struct.unpack_from("<I", buf, 0)[0]
+        for i in range(rows):
+            state, pid = struct.unpack_from("<I", buf, 4 + i * size + state_at)[0], \
+                struct.unpack_from("<I", buf, 4 + i * size + pid_at)[0]
+            if state in (2, 5):                          # listening, connected
+                out.add(pid)
+    return out
+
+
+def _leftovers():
+    try:
+        with open(path("leftovers.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) and isinstance(d.get("items"), list) else {"items": []}
+    except (OSError, ValueError):
+        return {"items": []}
+
+
+def cleanup_after(root, job=None, owner=None, jobname=None, seen=None, before=()):
+    """What a finished job left running: [(pid, program, "waiting" or "kept: why")]. Nothing is stopped here: the
+    ones not kept are noted and stopped later only once idle (check_leftovers). Candidates: on POSIX the processes
+    the job started (sampled, with start times), plus on Linux orphans that came back to Studio Lock; on Windows
+    what is still in the job's job object. Never acts when the board can't be read."""
     try:
         holds = load_board()["holds"]
     except BoardError:
         return []
     t = proc_table()
     if IS_WIN:
-        left = [p for p in (_win_job_pids(job) if job else []) if p != root]
+        cand = {p: (pid_start(p), None) for p in (_win_job_pids(job) if job else []) if p != root and p in t}
     else:
-        left = [p for p, r in t.items() if r[1] == root and p != root]
-    serving = set()
-    for h in holds:
-        try:
-            p = int(h.get("pid"))
-        except (TypeError, ValueError):
+        cand = {p: v for p, v in (seen or {}).items() if p in t and p != root and _same_process(p, v[0], v[1], t)}
+        cand.update({p: (pid_start(p), _sig(r[3])) for p, r in t.items()
+                     if r[0] == os.getpid() and p not in before and p != root})
+    keep = kept_pids(t, [h for h in holds if str(h.get("pid")) != str(os.getpid())])   # not this job's own
+    done, note = [], []
+    for p in sorted(cand):
+        what = program(full_command(p) or t[p][3])
+        d = daemon_name(full_command(p) or t[p][3])
+        if d or p in keep:
+            done.append((p, what, "kept: " + ("a shared %s daemon" % d if d else keep[p])))
             continue
-        for _ in range(64):                             # the booked process and its parents
-            if p in serving or p not in t:
-                break
-            serving.add(p)
-            p = t[p][0]
-    done, stop = [], []
-    for p in left:
-        what = full_command(p) or t.get(p, [None, None, None, "?"])[3] or "?"
-        d = daemon_name(what)
-        what = what[:80]
-        if d:
-            done.append((p, what, "kept: a shared %s daemon" % d))
-        elif p in serving:
-            done.append((p, what, "kept: it serves another booking"))
-        else:
-            stop.append((p, what))
-    for p, what in stop:
-        try:
-            if IS_WIN:
-                _win_stop(p)
+        tree = subtree(t, p)
+        note.append({"pid": p, "start": cand[p][0], "sig": cand[p][1], "program": what, "owner": owner,
+                     "job": jobname, "noted": iso(), "idle_since": iso(), "checked": iso(), "kids": sorted(tree),
+                     "cpu": tree_cpu(t, tree), "host": socket.gethostname()})
+        done.append((p, what, "waiting"))
+    if note:
+        with BoardLock():
+            d = _leftovers()
+            have = {(x.get("pid"), x.get("start")) for x in d["items"]}
+            d["items"] += [x for x in note if (x["pid"], x["start"]) not in have]
+            write_json(path("leftovers.json"), d)
+        for x in note:
+            log_event("leftover", owner=owner, job=jobname, pid=x["pid"], program=x["program"],
+                      why="left running by the job; stopped only once idle")
+    return done
+
+
+def _same_process(pid, start, sig, t):
+    now_start = pid_start(pid)
+    if start is not None and now_start is not None:
+        return now_start == start
+    return sig is None or _sig(t[pid][3]) == sig       # macOS: no start time, so the command must match
+
+
+def check_leftovers(cfg=None, force=False):
+    """Look at the noted leftovers (at most once a minute) and stop the ones idle long enough. Returns the ones
+    still waiting, each with "idle_minutes"."""
+    d = _leftovers()
+    if not d["items"] or (not force and (minutes_since(d.get("checked")) or 99) < 1):
+        return d["items"]
+    cfg = cfg or load_config(config_path())
+    limit = float(cfg.get("leftover_idle_minutes", LEFTOVER_IDLE_MINUTES))
+    t = proc_table()
+    if not t:
+        return d["items"]
+    stop = []
+    with BoardLock():
+        d = _leftovers()
+        keep = kept_pids(t, load_board()["holds"])
+        mine = [x for x in d["items"] if x.get("host") in (None, socket.gethostname())]
+        busy = net_busy(set().union(*[subtree(t, x["pid"]) for x in mine if x["pid"] in t]))
+        left = [x for x in d["items"] if x not in mine]
+        for x in mine:
+            p = x["pid"]
+            if p not in t or not _same_process(p, x.get("start"), x.get("sig"), t):
+                continue                                # gone by itself (or its pid now belongs to another)
+            tree = subtree(t, p)
+            cpu = tree_cpu(t, tree)
+            secs = max(1.0, (minutes_since(x.get("checked")) or 0) * 60)
+            working = (cpu is None or x.get("cpu") is None or cpu - x["cpu"] > IDLE_FLOOR_CORES * secs
+                       or sorted(tree) != x.get("kids") or busy is None or bool(busy & tree) or bool(set(keep) & tree))
+            x.update(cpu=cpu, kids=sorted(tree), checked=iso())
+            if working:
+                x["idle_since"] = iso()
+            x["idle_minutes"] = round(minutes_since(x["idle_since"]) or 0, 1)
+            if x["idle_minutes"] >= limit and not working:
+                stop.append((x, {q: (pid_start(q), _sig(t[q][3])) for q in tree}))
             else:
-                os.kill(p, 15)
+                left.append(x)
+        d.update(items=left, checked=iso())
+        write_json(path("leftovers.json"), d)
+    for x, tree in stop:
+        _stop_tree(tree)
+        log_event("cleanup", owner=x.get("owner"), job=x.get("job"), pid=x["pid"], program=x.get("program"),
+                  action="stopped", why="left running by its job and idle for %.0f minutes (no processor, network "
+                                        "or child activity); Studio Lock started it" % x["idle_minutes"])
+    return left
+
+
+def _stop_tree(tree):
+    """Stop these processes (each checked against its noted start time and command first): politely, then, after a
+    few seconds, for good."""
+    t = proc_table()
+    alive = [p for p, (start, sig) in tree.items() if p in t and _same_process(p, start, sig, t)]
+    for p in alive:
+        try:
+            _win_stop(p) if IS_WIN else os.kill(p, 15)
         except OSError:
             pass
-    if stop and not IS_WIN:                             # a few seconds to exit cleanly, then forced
-        mine = {p for p, _ in stop}
-        end = time.time() + 3
-        while True:
-            still = [p for p, r in proc_table().items() if p in mine and r[1] == root]
-            if not still or time.time() > end:
-                break
-            time.sleep(0.2)
-        for p in still:
-            try:
-                os.kill(p, 9)
-            except OSError:
-                pass
-    for p, what in stop:
-        log_event("cleanup", owner=owner, job=jobname, pid=p, what=what, action="stopped",
-                  why="left running by the job after it ended; Studio Lock started it and it serves no other booking")
-        done.append((p, what, "stopped"))
-    return done
+    if IS_WIN or not alive:
+        return
+    end = time.time() + 3
+    while time.time() < end:
+        t = proc_table()
+        alive = [p for p in alive if p in t and _same_process(p, tree[p][0], tree[p][1], t)]
+        if not alive:
+            return
+        time.sleep(0.2)
+    for p in alive:
+        try:
+            os.kill(p, 9)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- running a job and measuring it
@@ -2356,67 +2579,109 @@ def _tty(stream):
         return False
 
 
-def _pump(src, dst, tail, lock):
-    """Copy a job's output through as it comes, keeping the last 64 KB for the failure explainer."""
+def _follow(src, dst, tail, lock, done):
+    """Pass a job's output through from the file it writes to, as it comes (flushed at once), keeping the last 64 KB
+    for the failure explainer. Stops once the job has ended and the file is read to its end."""
     out = getattr(dst, "buffer", None)
-    while True:
+    try:
+        f = open(src, "rb")
+    except OSError:
+        return
+    with f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                if done.is_set():
+                    break
+                time.sleep(0.05)
+                continue
+            try:
+                if out is not None:
+                    out.write(chunk)
+                else:
+                    dst.write(chunk.decode("utf-8", "replace"))
+                dst.flush()
+            except (OSError, ValueError):
+                pass
+            with lock:
+                tail.append(chunk)
+                while sum(len(c) for c in tail) > 65536 and len(tail) > 1:
+                    tail.popleft()
+
+
+def _out_file(name):
+    """A private file for one stream of a job's output (removed when the job ends; old ones are swept)."""
+    d = path("out")
+    os.makedirs(d, exist_ok=True)
+    for x in os.listdir(d):
         try:
-            chunk = src.read1(65536) if hasattr(src, "read1") else src.read(65536)
-        except (OSError, ValueError):
-            break
-        if not chunk:
-            break
-        try:
-            if out is not None:
-                out.write(chunk)
-            else:
-                dst.write(chunk.decode("utf-8", "replace"))
-            dst.flush()
-        except (OSError, ValueError):
+            if time.time() - os.path.getmtime(os.path.join(d, x)) > 86400:
+                os.remove(os.path.join(d, x))
+        except OSError:
             pass
-        with lock:
-            tail.append(chunk)
-            while sum(len(c) for c in tail) > 65536 and len(tail) > 1:
-                tail.popleft()
+    p = os.path.join(d, "%d-%s.%s" % (os.getpid(), uuid.uuid4().hex[:8], name))
+    return p, os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
 
 
-def run_watched(cmd, v4=False, info=None):
+def _subreaper():
+    """Linux: orphans of the job come back to this process instead of init, so leftovers can be found."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)    # PR_SET_CHILD_SUBREAPER
+    except Exception:
+        pass
+
+
+def run_watched(cmd, v4=False, info=None, out=None, on_start=None):
     """Run the job at lower priority and measure what it really used. Returns (exit code, measurements).
-    v4 (owners under the v4 gate): the job leads its own process group, its whole tree and the shared daemons are
-    sampled every few seconds, its output is passed through and its tail kept (when the output isn't a terminal), and
-    what it leaves running is cleaned up. `info` receives "tail" (bytes) and "cleanup"."""
+    The job keeps the terminal experience: it stays in Studio Lock's process group (so a terminal's Ctrl+C, Ctrl+Z
+    and keyboard reach it, and a harness that stops the group stops it too), its input is always inherited, and an
+    output that is a terminal stays the terminal. v4 (owners under the v4 gate): its tree and the shared daemons are
+    sampled every few seconds; an output that isn't a terminal goes to a private file that is passed through as it
+    grows (a daemon the job leaves running keeps a file, never a broken pipe), keeping the tail; what it leaves
+    running is noted for cleanup once idle. `out`: a ticket run writes straight into that file. `on_start(pid)` is
+    told the job's pid. `info` receives "tail" (bytes) and "cleanup"."""
     info = {} if info is None else info
     start, start_awake, _ = clocks()
     gpu, rates, last = [], [], [time.time(), 0.0]
-    stop = threading.Event()
+    stop, done = threading.Event(), threading.Event()
     job = None
-    tee = v4 and not _tty(sys.stdout)
-    pipes = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE) if tee else {}
+    files, streams = [], dict(stdin=subprocess.DEVNULL if out is not None else None)
+    if out is not None:
+        streams.update(stdout=out, stderr=out)
+    elif v4:
+        for n, dst in (("stdout", sys.stdout), ("stderr", sys.stderr)):
+            if not _tty(dst):
+                fp, fh = _out_file(n)
+                files.append((fp, fh, dst))
+                streams[n] = fh
     sampler = Sampler() if v4 else None
-    if IS_WIN:
-        p = subprocess.Popen(cmd, creationflags=0x00000004 | 0x00004000, **pipes)  # suspended, below-normal priority
+    if v4 and sys.platform.startswith("linux"):
+        _subreaper()
+    try:
+        if IS_WIN:
+            p = subprocess.Popen(cmd, creationflags=0x00000004 | 0x00004000, **streams)  # suspended, below normal
+            try:
+                job = _win_job_start(p)
+            except RuntimeError:
+                log_event("measure_off", why="the job object failed; the job ran unmeasured")
+                p = subprocess.Popen(cmd, creationflags=0x00004000, **streams)
+        else:
+            import resource
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            p = subprocess.Popen(cmd, preexec_fn=lambda: os.nice(5), **streams)
+    finally:
+        for _, fh, _ in files:                          # the job has its own copy now
+            fh.close()
+    if on_start:
         try:
-            job = _win_job_start(p)
-        except RuntimeError:
-            log_event("measure_off", why="the job object failed; the job ran unmeasured")
-            for f in (p.stdout, p.stderr):
-                if f:
-                    f.close()
-            p = subprocess.Popen(cmd, creationflags=0x00004000, **pipes)
-    else:
-        import resource
-        before = resource.getrusage(resource.RUSAGE_CHILDREN)
-
-        def lower():
-            os.nice(5)
-            if v4:
-                os.setpgid(0, 0)                        # its own process group: its leftovers can be found
-        p = subprocess.Popen(cmd, preexec_fn=lower, **pipes)
+            on_start(p.pid)
+        except Exception:
+            pass
     tail, lock, pumps = collections.deque(), threading.Lock(), []
-    if tee:
-        for src, dst in ((p.stdout, sys.stdout), (p.stderr, sys.stderr)):
-            pumps.append(threading.Thread(target=_pump, args=(src, dst, tail, lock), daemon=True))
-            pumps[-1].start()
+    for fp, _, dst in files:
+        pumps.append(threading.Thread(target=_follow, args=(fp, dst, tail, lock, done), daemon=True))
+        pumps[-1].start()
     every = 5 if v4 else 15                             # v4 samples memory every 5 s; processor rate every 15 s
 
     def watch():
@@ -2440,11 +2705,12 @@ def run_watched(cmd, v4=False, info=None):
                     gpu.append(g)
     t = threading.Thread(target=watch, daemon=True)
     t.start()
-    try:
-        code = p.wait()
-    except KeyboardInterrupt:
-        p.terminate()
-        code = 130
+    while True:
+        try:
+            code = p.wait()
+            break
+        except KeyboardInterrupt:                       # Ctrl+C reached the job too: it decides, Studio Lock waits
+            continue
     stop.set()
     t.join(25)
     end, end_awake, _ = clocks()
@@ -2466,7 +2732,8 @@ def run_watched(cmd, v4=False, info=None):
         peak = after.ru_maxrss / (2 ** 30 if sys.platform == "darwin" else 2 ** 20)
     if v4:
         try:
-            info["cleanup"] = cleanup_after(p.pid, job, info.get("owner"), info.get("job"))
+            info["cleanup"] = cleanup_after(p.pid, job, info.get("owner"), info.get("job"), sampler.seen,
+                                            sampler.before)
         except Exception as e:                          # cleanup trouble never changes the job's result
             log_event("cleanup_skipped", why="%s: %s" % (type(e).__name__, e))
     if job:
@@ -2474,14 +2741,25 @@ def run_watched(cmd, v4=False, info=None):
             _win_api()["k"].CloseHandle(job)
         except Exception:
             pass
-    until = time.time() + 2                             # output still held open by a daemon doesn't hold us up
+    done.set()
+    until = time.time() + 2                             # output a daemon keeps writing doesn't hold us up
     for th in pumps:
         th.join(max(0.0, until - time.time()))
-    for f in (p.stdout, p.stderr):
-        if f and not any(th.is_alive() for th in pumps):
-            f.close()
+    for fp, _, _ in files:
+        try:
+            os.remove(fp)                               # Windows: still open by a daemon; swept after a day
+        except OSError:
+            pass
     with lock:
         info["tail"] = b"".join(tail)
+    if out is not None:
+        try:
+            out.flush()
+            with open(out.name, "rb") as f:
+                f.seek(max(0, os.path.getsize(out.name) - 65536))
+                info["tail"] = f.read()
+        except (OSError, AttributeError, TypeError, ValueError):
+            pass
     m = {"wall_seconds": round(wall, 1)}
     if slept > SLEEP_GAP_SECONDS:
         m["slept_seconds"] = round(slept)
@@ -2510,7 +2788,17 @@ def run_watched(cmd, v4=False, info=None):
 
 # ---------------------------------------------------------------- status, report, history
 
+def leftovers_now(cfg=None):
+    """Leftovers still waiting to be idle (and any now stopped). Trouble here never breaks anything else."""
+    try:
+        return check_leftovers(cfg)
+    except Exception as e:
+        log_event("leftovers_skipped", why="%s: %s" % (type(e).__name__, e))
+        return []
+
+
 def board_now():
+    leftovers_now()
     with BoardLock():
         b = load_board()
         tidy(b)
@@ -3434,7 +3722,7 @@ def sweep(as_json=False):
     except BoardError:
         pass
     found = []
-    for pid, (ppid, _, rss, text) in sorted(t.items()):
+    for pid, (ppid, _, rss, text) in sorted((k, r[:4]) for k, r in t.items()):
         if pid in booked or pid == os.getpid():
             continue
         orphan = ppid in (0, 1) or ppid not in t
@@ -3445,6 +3733,11 @@ def sweep(as_json=False):
         elif orphan and (agent_in(text) or LEFTOVER_RE.search(text.lower())):
             found.append({"kind": "orphan", "pid": pid, "what": text[:100], "memory_gb": rss and round(rss, 1),
                           "note": "its parent is gone; if no agent needs it, stop it yourself"})
+    for x in leftovers_now():
+        found.append({"kind": "leftover", "pid": x["pid"], "what": "%s (left by %s %r)" % (
+            x.get("program"), x.get("owner"), x.get("job")), "memory_gb": None,
+            "note": "waiting to see if idle (idle %.0f min); Studio Lock stops it once idle long enough" %
+                    float(x.get("idle_minutes") or 0)})
     locks = [board_path() + ".lock"] + [os.path.join(home_dir(), "locks", f) for f in
                                         (os.listdir(os.path.join(home_dir(), "locks"))
                                          if os.path.isdir(os.path.join(home_dir(), "locks")) else [])]
@@ -3563,15 +3856,16 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
     extra = {"why": hit["why_code"]} if hit else {}
     release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
     try:
-        stopped = [c for c in info.get("cleanup") or [] if c[2] == "stopped"]
-        kept = [c for c in info.get("cleanup") or [] if c[2] != "stopped"]
-        if stopped or kept:
-            bits = (["stopped %d process(es) the job left running (%s)" % (len(stopped), ", ".join(
-                "%d %s" % (p, os.path.basename(w.split()[0]) if w.split() else "?") for p, w, _ in stopped[:5]))]
-                if stopped else []) + (["kept %s" % ", ".join("%d (%s)" % (p, why[6:]) for p, _, why in kept[:5])]
-                                       if kept else [])
+        waiting = [c for c in info.get("cleanup") or [] if c[2] == "waiting"]
+        kept = [c for c in info.get("cleanup") or [] if c[2] != "waiting"]
+        if waiting or kept:
+            idle = float(cfg.get("leftover_idle_minutes", LEFTOVER_IDLE_MINUTES))
+            bits = (["%d process(es) it left running (%s) are stopped only after %.0f idle minutes (no processor, "
+                     "network or child activity)" % (len(waiting), ", ".join("%d %s" % (p, w) for p, w, _ in
+                                                                             waiting[:5]), idle)] if waiting else []) \
+                + (["kept %s" % ", ".join("%d (%s)" % (p, why[6:]) for p, _, why in kept[:5])] if kept else [])
             say("cleanup: %s. Nothing to do." % "; ".join(bits), state="cleanup",
-                stopped=[c[0] for c in stopped], kept=[c[0] for c in kept])
+                waiting=[c[0] for c in waiting], kept=[c[0] for c in kept])
         mins = round(seconds / 60, 1)
         if code == 0:
             say("%r finished (exit 0) in %s min; its booking is released. Nothing else to do." % (a.job, mins),
