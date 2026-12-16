@@ -1582,6 +1582,9 @@ def _remove_quiet(p):
         pass
 
 
+DASHBOARD_HANDOVER = {}
+
+
 def _dashboard_key_kept():
     """The key a dashboard restarting on a changed file handed over (in a private file named for its process), or
     "". Read once and removed."""
@@ -1589,7 +1592,9 @@ def _dashboard_key_kept():
     if not was.isdigit():
         return ""
     p = path("dashboard.key.%s" % was)
-    key = str((_read_json(p) or {}).get("key") or "")
+    d = _read_json(p) or {}
+    key = str(d.get("key") or "") if isinstance(d, dict) else ""
+    DASHBOARD_HANDOVER["person"] = d.get("person") if isinstance(d, dict) else None   # checked by its signature
     _remove_quiet(p)
     return key if re.match(r"^[A-Za-z0-9_-]{20,64}$", key) else ""
 
@@ -2363,6 +2368,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             why = arbiter(b)
         if why:
             entry.update(seen=iso(), seen_clock=clock_stamp())
+            said = redact(neutral(why), names=True)     # what the dashboard shows: the redacted text the logs keep,
+            entry["why"] = said if q is None or reason_changed(q.get("why"), said) else q.get("why")  # in words only
             if q is None:
                 b["queue"].append(entry)
                 save_board(b)
@@ -4202,6 +4209,7 @@ def snapshot(cfg, offers=False):
 
     def waiting_job(i, q, sc, parts):
         return dict(job(q, True), position=i + 1, name=handle(q), score=round(sc, 1), priority=explain(parts),
+                    why=WHY_WORDS.get(q.get("why"), q.get("why")) if isinstance(q.get("why"), str) else None,
                     level=level_of(q, pr)[0], parts=[{"why": w, "points": round(p, 1)} for w, p in parts])
     devices = []
     held = {n for h in b["holds"] for n in (h.get("resources") or [])}
@@ -4357,14 +4365,162 @@ def history(days):
 
 # ---------------------------------------------------------------- the dashboard: a live page on this computer only
 
-def dashboard(cfg_path, port, open_browser):
+WHY_WORDS = {"presence": "it waits while you are at the computer, so more is kept for you"}   # a code the logs keep
+DASH_VIEWS = ("now", "queue", "why", "cleanup")
+DASH_CARDS = ("bench", "running", "waiting", "devices", "week")
+DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system"}
+DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark")}
+WHY_KINDS = ("reorder", "busy", "claimed", "released", "guard_pause", "priority_pause", "cleanup", "mode", "break_glass",
+             "restore", "down", "up", "ticket_canceled")
+WHY_FIELDS = ("time", "kind", "owner", "job", "outcome", "mode", "by", "resource", "held_minutes", "waited_minutes",
+              "program", "stopped")
+
+
+def dashboard_reorder(keys):
+    """The person dropped a waiting job somewhere new on the Queue view (their confirmed session only). `keys` is the
+    line in its new order, by the names in [brackets]. In My order the drop sets the order; in Auto it is a nudge,
+    kept like `priority nudge` (Studio Lock learns from it and, after a few the same way, offers a rule). Only the
+    order changes: never a level, a running job or the mode. Saved in the signed priorities file."""
+    try:
+        b = load_board()
+    except BoardError as e:
+        return 503, {"error": str(e)}
+    pr = load_priorities()
+    line = [handle(q) for q, _, _ in ranked(b["queue"], pr, planner_knowledge(), week_hours() if b["queue"] else {})]
+    found = {handle(q): q for q in b["queue"]}
+    if set(keys) - set(line):
+        return 409, {"error": "the line changed; look again"}
+    was = [k for k in line if k in keys]
+    if was == keys:
+        return 200, {"done": "nothing moved"}
+    d = json.loads(json.dumps(pr["data"]))
+    moved = [k for k in keys if was.index(k) != keys.index(k)]
+    x = next((k for k in moved if [y for y in was if y != k] == [y for y in keys if y != k]), None)   # one move
+    if d.get("mode", "auto") == "auto":
+        if x is None:
+            return 400, {"error": "move one job at a time"}
+        i = keys.index(x)
+        first, before = (x, keys[i + 1]) if i + 1 < len(keys) else (keys[i - 1], x)
+        qa, qb = found[first], found[before]
+        feat = lambda q: [str(q.get("owner")), q.get("type") or "other", hour_bucket()]
+        d["nudges"] = (d.get("nudges") or [])[-199:] + [{"time": iso(), "a": feat(qa), "b": feat(qb)}]
+        d["pins"] = [p for p in d.get("pins") or [] if (minutes_since(p.get("time")) or 1e9) < PIN_HOURS * 60][
+            -49:] + [{"time": iso(), "a": first, "b": before}]
+        what = "%s %r goes before %s %r (a nudge from the dashboard; Studio Lock learns from it)" % (
+            qa.get("owner"), qa.get("job"), qb.get("owner"), qb.get("job"))
+        done = "A nudge: Studio Lock puts it ahead and learns from it. Jobs that waited over %d min keep their place."
+    else:
+        d["order"] = {"time": iso(), "keys": list(keys)}
+        what = "the line becomes %s (dragged on the dashboard)" % ", ".join(keys)
+        done = "Your order is set. High and Urgent jobs, and jobs that waited over %d min, still go first."
+    try:
+        save_priorities(d)
+    except OSError as e:
+        return 507, {"error": disk_full_text() if disk_full(e) else str(e)}
+    for k in moved if x is None else [x]:
+        up = keys.index(k) < was.index(k)
+        log_event("reorder", owner=found[k].get("owner"), job=found[k].get("job"), why="moved %s by you" % (
+            "up" if up else "down"))
+    log_event("priority", action="reorder", what=what)
+    audit("setting", "priority: %s" % what, by="the person, on the dashboard")
+    return 200, {"done": done % FAIR_AFTER_MINUTES}
+
+
+def dashboard_settings_check(d):
+    """The person's dashboard choices in their one small shape, or None: which views and cards show and in what
+    order, compact or roomy, light, dark or the system's. Nothing else is ever kept."""
+    if not isinstance(d, dict) or set(d) - set(DASH_DEFAULT):
+        return None
+    out = json.loads(json.dumps(DASH_DEFAULT))
+    for k, known in (("views", DASH_VIEWS), ("cards", DASH_CARDS)):
+        v = d.get(k, out[k])
+        if not isinstance(v, list) or len(v) > len(known) or len(set(map(str, v))) != len(v) or \
+                not all(isinstance(x, str) and x in known for x in v):
+            return None
+        out[k] = list(v)
+    for k, known in DASH_CHOICES.items():
+        if d.get(k, out[k]) not in known:
+            return None
+        out[k] = d.get(k, out[k])
+    return out if out["views"] else None
+
+
+def dashboard_settings():
+    """Kept per computer, in a private file in Studio Lock's home (never synced anywhere)."""
+    return dashboard_settings_check(_read_json(path("dashboard-settings.json"), None)) or \
+        json.loads(json.dumps(DASH_DEFAULT))
+
+
+def dashboard_why(limit=40):
+    """The latest decisions from the history, newest first, in a few plain fields. A waiting job's reason shows
+    only when it changed in words, the way tickets keep theirs."""
+    out, last = [], {}
+    for r in read_history(days=3, tail_bytes=600_000):
+        if r.get("kind") not in WHY_KINDS:
+            continue
+        why = r.get("explanation") or r.get("why") or r.get("timing_why")
+        if r["kind"] == "busy":
+            key = (r.get("owner"), r.get("job"))
+            if not reason_changed(last.get(key), why):
+                continue
+            last[key] = why
+        row = {k: r.get(k) for k in WHY_FIELDS if r.get(k) is not None}
+        if why:
+            why = redact(neutral(str(why)), names=True)
+            row["why"] = WHY_WORDS.get(why, why)
+        out.append(row)
+    return out[-limit:][::-1]
+
+
+_DISK_SEEN = {}
+
+
+def dashboard_cleanup(disk=False):
+    """The leftovers report, and on request the reclaimable disk space: read only, nothing is stopped or deleted."""
+    import contextlib
+    import io
+    out = {"leaks": [], "disk": None}
+    try:
+        out["leaks"] = leaks()
+    except Exception as e:                              # the report is extra; the page never fails for it
+        log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
+    if disk:
+        got = _DISK_SEEN.get("report")
+        if not got or time.time() - got[0] > 300:       # a scan takes seconds: reused for five minutes
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):       # the page's server prints nothing else meanwhile
+                disk_report(as_json=True)
+            try:
+                got = (time.time(), json.loads(buf.getvalue()))
+            except ValueError:
+                got = (time.time(), {"items": []})
+            _DISK_SEEN["report"] = got
+        out["disk"] = got[1]
+    return out
+
+
+def dashboard_command():
+    """How the person starts this file, so the page shows a command they can paste as is."""
+    py = os.path.basename(sys.executable or "python")
+    py = re.sub(r"(?i)\.exe$", "", py) or "python"
+    here = os.path.dirname(SCRIPT_FILE)
+    where = os.path.basename(SCRIPT_FILE) if os.path.abspath(os.getcwd()) == here else SCRIPT_FILE
+    return "%s %s" % (py, '"%s"' % where if " " in where else where)
+
+
+def dashboard_server(cfg_path, port, token, person):
+    """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}: True only once the person confirmed
+    at their own terminal that this run is theirs, which alone lets the page reorder the line."""
     import hmac
     import http.server
     import socketserver
     import urllib.parse
-    token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
-    page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__)
+    page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__).replace(
+        "__COMMAND__", json.dumps(dashboard_command()).replace("<", "\\u003c"))
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
+
+    def keyed(headers):
+        return hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -4397,31 +4553,61 @@ def dashboard(cfg_path, port, open_browser):
                 if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
                     return self.send(403, "Open the address `studio_lock dashboard` printed: it includes the page's "
                                           "key.", "text/plain; charset=utf-8")
-                return self.send(200, page, "text/html; charset=utf-8")
-            if not hmac.compare_digest(str(self.headers.get("x-studio-token") or "").encode("utf-8"),
-                                       token.encode("utf-8")):
+                return self.send(200, page.replace("__SETTINGS__", json.dumps(dashboard_settings())),
+                                 "text/html; charset=utf-8")
+            if not keyed(self.headers):
                 return self.send(403, '{"error":"send the x-studio-token header (the key in the printed address)"}')
             if route == "/api/status":
                 try:
-                    return self.send(200, json.dumps(snapshot(load_config(cfg_path))))
+                    return self.send(200, json.dumps(dict(snapshot(load_config(cfg_path)),
+                                                          dashboard={"reorder": bool(person["on"])})))
                 except BoardError as e:
                     return self.send(503, json.dumps({"error": str(e)}))
             if route == "/api/history":
                 return self.send(200, json.dumps(week(14)))
+            if route == "/api/why":
+                return self.send(200, json.dumps({"decisions": dashboard_why()}))
+            if route == "/api/cleanup":                 # read only: nothing here stops or deletes anything
+                return self.send(200, json.dumps(dashboard_cleanup(
+                    disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
+            if route == "/api/settings":
+                return self.send(200, json.dumps(dashboard_settings()))
             return self.send(404, '{"error":"not found"}')
 
         def do_POST(self):
             if not self.host_ok() or self.headers.get("origin") not in origin_ok:
                 return self.send(403, '{"error":"only this page can change the mode"}')
-            if self.path != "/api/mode" or not hmac.compare_digest(
-                    str(self.headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8")):
+            if self.path not in ("/api/mode", "/api/settings", "/api/order") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            n = int(self.headers.get("content-length") or 0)
+            if self.path == "/api/order" and not person["on"]:  # who goes first: the person's own session only
+                return self.send(403, '{"error":"person","how":"start the dashboard from your own terminal"}')
             try:
-                body = json.loads(self.rfile.read(min(n, 2048)) or b"{}")
+                n = int(self.headers.get("content-length") or 0)
+            except ValueError:
+                n = -1
+            if not 0 <= n <= 2048:
+                return self.send(413, '{"error":"too big"}')
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
-            mode = body.get("mode")
+            if self.path == "/api/settings":            # the page's look only: views, cards, size, light or dark
+                got = dashboard_settings_check(body)
+                if got is None:
+                    return self.send(400, '{"error":"views, cards, density and theme only, from the known choices"}')
+                try:
+                    write_json(path("dashboard-settings.json"), got)
+                except OSError as e:
+                    return self.send(507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)}))
+                return self.send(200, json.dumps(got))
+            if self.path == "/api/order":               # a list of waiting jobs' names, nothing else
+                keys = body.get("keys") if isinstance(body, dict) and set(body) == {"keys"} else None
+                if not isinstance(keys, list) or not 0 < len(keys) <= 200 or len(set(map(str, keys))) != len(keys) \
+                        or not all(isinstance(k, str) and 0 < len(k) <= 200 for k in keys):
+                    return self.send(400, '{"error":"keys: the waiting jobs\' names, in the new order (at most 200)"}')
+                code, got = dashboard_reorder(keys)
+                return self.send(code, json.dumps(got))
+            mode = body.get("mode") if isinstance(body, dict) else None
             if mode not in ("normal", "using", "paused"):
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
             if lockdown() and mode != "paused":
@@ -4437,8 +4623,25 @@ def dashboard(cfg_path, port, open_browser):
             socketserver.TCPServer.server_bind(self)
             self.server_name, self.server_port = "127.0.0.1", port
 
+    return Server(("127.0.0.1", port), Handler)
+
+
+def dashboard_person_sig(token):
+    """What a restarting dashboard hands over to say its run was the person's: signed with person.key, so a file an
+    agent writes for the hand-over doesn't make its own dashboard the person's."""
+    import hmac
+    key = person_key()
+    return hmac.new(key, ("dashboard-person\n" + token).encode("utf-8"), "sha256").hexdigest() if key else None
+
+
+def dashboard(cfg_path, port, open_browser):
+    import hmac
+    token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
+    sig = dashboard_person_sig(token)
+    person = {"on": bool(sig and hmac.compare_digest(str(DASHBOARD_HANDOVER.pop("person", "")), sig))}
+
     def serve():
-        s = Server(("127.0.0.1", port), Handler)
+        s = dashboard_server(cfg_path, port, token, person)
         threading.Thread(target=s.serve_forever, daemon=True).start()
         return s
     server = serve()
@@ -4448,6 +4651,13 @@ def dashboard(cfg_path, port, open_browser):
     if open_browser:
         import webbrowser
         webbrowser.open(url)
+    if not person["on"]:                                # the page works meanwhile; reordering waits for the word
+        ok, why = person_confirms("let this dashboard reorder the line (drag and drop on its Queue view)",
+                                  does="reorders the line")
+        person["on"] = ok
+        print("Studio Lock dashboard: %s" % ("you can reorder the line from the page." if ok else
+                                             "reordering is off (%s). The rest of the page works." % why))
+        sys.stdout.flush()
     try:
         while True:
             time.sleep(1)
@@ -4459,7 +4669,8 @@ def dashboard(cfg_path, port, open_browser):
                 server.shutdown()
                 server.server_close()
                 keep = path("dashboard.key.%d" % os.getpid())   # in a private file, never the environment
-                write_json(keep, {"key": token})                 # (other programs can read an environment)
+                write_json(keep, dict({"key": token}, **({"person": dashboard_person_sig(token)} if person["on"]
+                                                          else {})))  # (other programs can read an environment)
                 restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=str(os.getpid()))
                 _remove_quiet(keep)
                 server = serve()                        # the restart failed: carry on with the code already loaded
@@ -6299,11 +6510,16 @@ def ranked(queue, pr, k=None, hours=None):
             a[1] += lift
             a[2].append(("moved ahead of %s %r by you" % (b[0].get("owner"), b[0].get("job")), lift))
 
+    mine = (pr or {}).get("data", {}).get("order") if not auto else None
+    pos = {k: i for i, k in enumerate(mine.get("keys") or [])} if isinstance(mine, dict) else {}
+    place = {id(r[0]): -pos.get(h, len(pos)) for h, r in by.items()}   # My order: the person's dragged order,
+    #                                                                     within the same level (levels stay theirs)
+
     def key(r):
         waited = minutes_since(queued_at(r[0])) or 0.0
         night = r[0].get("lane") == "overnight"
         elder = not night and waited >= FAIR_AFTER_MINUTES
-        return (elder, waited if elder else 0.0, not night, r[1], waited)
+        return (elder, waited if elder else 0.0, not night, r[1], place.get(id(r[0]), 0), waited)
     out = sorted(rows, key=key, reverse=True)
     for r in out:
         if key(r)[0]:                                   # first in line because of the wait, whatever the score
@@ -10302,112 +10518,163 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta name="color-scheme" content="light dark">
 <title>Studio Lock by B7</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%2313232B'/%3E%3Crect x='10' y='17' width='29' height='7' rx='3.5' fill='%23F2B230'/%3E%3Crect x='10' y='28.5' width='19' height='7' rx='3.5' fill='%232BB3A9'/%3E%3Crect x='10' y='40' width='25' height='7' rx='3.5' fill='%23F07B5A'/%3E%3Crect x='45' y='13' width='7' height='38' rx='3.5' fill='%23F4F2EF'/%3E%3C/svg%3E">
+<script>
+"use strict";
+const SETTINGS = __SETTINGS__;
+const CMD = __COMMAND__;
+const DARK = matchMedia("(prefers-color-scheme: dark)");   /* "system" follows prefers-color-scheme, live */
+function paint() { const r = document.documentElement; r.dataset.theme = SETTINGS.theme === "system" ? (DARK.matches ? "dark" : "light") : SETTINGS.theme; r.dataset.density = SETTINGS.density; }
+DARK.addEventListener("change", paint);
+paint();
+</script>
 <style>
 :root {
-  --paper: #EEF2EF; --surface: #FFFFFF; --ink: #13232B; --soft: #5A6B70; --line: #D6DFDB; --rail: #E2E9E5;
-  --keep: #13232B; --amber: #F2B230; --ok: #1F8A70; --warn: #C9781A; --bad: #C8453A;
-  --o1: #2BB3A9; --o2: #F07B5A; --o3: #6C63D9; --o4: #2F8F5B; --o5: #3D8BD9; --o6: #B4589A; --o7: #7E9A2F; --o8: #D9566B;
-  --r: 18px; --shadow: 0 1px 0 rgba(19, 35, 43, .04), 0 10px 30px -18px rgba(19, 35, 43, .35);
+  --paper: #EEF2EF; --surface: #FFFFFF; --ink: #13232B; --soft: #4F6065; --line: #D6DFDB; --rail: #E2E9E5;
+  --keep: #13232B; --amber: #F2B230; --ok: #1A7A62; --warn: #9A5A0E; --bad: #B23A30; --red: #B3261E; --b7: #8E1B1F;
+  --o1: #2BB3A9; --o2: #F07B5A; --o3: #A39DF2; --o4: #5DBB85; --o5: #6AA9E9; --o6: #E68BC9; --o7: #A9C24F; --o8: #F08A9B;
+  --r: 18px; --pad: 22px; --gap: 22px; --shadow: 0 1px 0 rgba(19, 35, 43, .04), 0 10px 30px -18px rgba(19, 35, 43, .35);
   --font: "Avenir Next", "Segoe UI Variable Display", "Segoe UI", "Helvetica Neue", system-ui, sans-serif;
+  color-scheme: light;
 }
-@media (prefers-color-scheme: dark) {
-  :root { --paper: #0C161A; --surface: #132228; --ink: #E6EEEA; --soft: #93A6A6; --line: #22363D; --rail: #1B2E35;
-    --keep: #E6EEEA; --shadow: 0 1px 0 rgba(0, 0, 0, .2), 0 14px 34px -20px rgba(0, 0, 0, .8); }
-}
+:root[data-theme="dark"] { --paper: #0C161A; --surface: #132228; --ink: #E6EEEA; --soft: #9DB0B0; --line: #22363D;
+  --rail: #1B2E35; --keep: #E6EEEA; --ok: #4CC79F; --warn: #E8A64A; --bad: #F0857B; --red: #C9302C; --b7: #C9454A;
+  --shadow: 0 1px 0 rgba(0, 0, 0, .2), 0 14px 34px -20px rgba(0, 0, 0, .8); color-scheme: dark; }
+:root[data-density="compact"] { --r: 12px; --pad: 14px; --gap: 12px; }
 * { box-sizing: border-box; }
 html { background: var(--paper); color: var(--ink); font-family: var(--font); font-size: 16px; line-height: 1.45;
   -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
-body { margin: 0; padding: 28px clamp(16px, 4vw, 48px) 48px; max-width: 1280px; margin-inline: auto; }
+body { margin: 0 auto; padding: 24px clamp(14px, 4vw, 48px) 48px; max-width: 1280px; }
 h1, h2, h3, p { margin: 0; }
-button { font: inherit; }
+button { font: inherit; color: inherit; }
 :focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; border-radius: 10px; }
+code { font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; font-size: .92em; }
 
-header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 24px; margin-bottom: 28px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 20px; margin-bottom: 18px; }
 .brand { display: flex; align-items: center; gap: 14px; margin-right: auto; }
-.brand svg { width: 46px; height: 46px; }
+.brand svg { width: 46px; height: 46px; flex: none; }
 .brand svg .tile { fill: #13232B; }
-@media (prefers-color-scheme: dark) { .brand svg .tile { fill: #22363F; } }
-.brand h1 { font-size: 26px; font-weight: 750; letter-spacing: -.02em; line-height: 1.1; }
+:root[data-theme="dark"] .brand svg .tile { fill: #22363F; }
+.brand h1 { font-size: 26px; font-weight: 750; letter-spacing: -.02em; line-height: 1.05; }
+.brand .by { color: var(--b7); font-size: 13px; font-weight: 750; letter-spacing: .02em; }
 .brand p { color: var(--soft); font-size: 14px; }
 .pulse { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--soft); }
-.pulse i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 rgba(31, 138, 112, .5);
-  animation: beat 2.4s infinite; }
+.pulse i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); animation: beat 2.4s infinite; }
 .pulse.stale i { background: var(--bad); animation: none; }
 @keyframes beat { 0% { box-shadow: 0 0 0 0 rgba(31, 138, 112, .45); } 70% { box-shadow: 0 0 0 10px rgba(31, 138, 112, 0); } 100% { box-shadow: 0 0 0 0 rgba(31, 138, 112, 0); } }
-
-.modes { display: inline-flex; padding: 4px; border-radius: 999px; background: var(--surface); box-shadow: var(--shadow);
-  border: 1px solid var(--line); }
-.modes button { border: 0; background: none; color: var(--ink); padding: 9px 16px; border-radius: 999px; cursor: pointer;
-  font-weight: 650; font-size: 14px; min-height: 40px; }
+.modes { display: inline-flex; flex-wrap: wrap; padding: 4px; border-radius: 999px; background: var(--surface); box-shadow: var(--shadow); border: 1px solid var(--line); }
+.modes button, .btn { border: 0; background: none; padding: 9px 16px; border-radius: 999px; cursor: pointer; font-weight: 650; font-size: 14px; min-height: 40px; }
 .modes button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
-.modes button:hover:not([aria-pressed="true"]) { background: var(--rail); }
+.modes button:hover:not([aria-pressed="true"]), .btn:hover { background: var(--rail); }
+.btn { border: 1px solid var(--line); background: var(--surface); }
+.glass { background: var(--red); color: #fff; border: 0; border-radius: 14px; padding: 12px 20px; min-height: 48px; font-weight: 800; font-size: 15px; letter-spacing: .01em; cursor: pointer; box-shadow: 0 8px 20px -12px var(--red); }
+.glass:hover { filter: brightness(1.08); }
 
-.bench { background: var(--surface); border-radius: calc(var(--r) + 6px); padding: 26px clamp(18px, 3vw, 32px) 22px;
-  box-shadow: var(--shadow); border: 1px solid var(--line); margin-bottom: 22px; }
-.bench-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; margin-bottom: 22px; }
-.bench-head h2 { font-size: 30px; font-weight: 780; letter-spacing: -.025em; }
-.bench-head p { color: var(--soft); }
-.rail-row { display: grid; grid-template-columns: 112px minmax(0, 1fr) 150px; gap: 14px; align-items: center; margin: 14px 0; }
-.rail-row .lab { font-weight: 700; }
-.rail-row .lab small { display: block; color: var(--soft); font-weight: 500; font-size: 13px; }
-.rail-row .val { text-align: right; font-weight: 700; }
-.rail-row .val small { display: block; color: var(--soft); font-weight: 500; font-size: 13px; }
-.rail { position: relative; display: flex; height: 46px; border-radius: 14px; background: var(--rail); overflow: hidden; }
-.seg { height: 100%; display: flex; align-items: center; padding: 0 10px; color: #fff; font-size: 13px; font-weight: 700;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; border-right: 2px solid var(--surface);
-  transition: flex-basis .6s cubic-bezier(.2, .8, .2, 1); }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: var(--gap); border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+nav .v { border: 0; background: none; padding: 8px 14px; border-radius: 10px; cursor: pointer; font-weight: 700; color: var(--soft); min-height: 40px; }
+nav .v[aria-pressed="true"] { color: var(--ink); background: var(--surface); box-shadow: var(--shadow); }
+nav .v b:empty { display: none; }
+nav .v b { font-size: 12px; background: var(--rail); color: var(--ink); border-radius: 999px; padding: 1px 7px; margin-left: 6px; }
+nav .gear { margin-left: auto; }
+.banner { background: var(--red); color: #fff; border-radius: var(--r); padding: 14px var(--pad); margin-bottom: var(--gap); display: grid; gap: 8px; }
+.banner .cmd { background: rgba(0, 0, 0, .25); }
+
+.cards { display: grid; gap: var(--gap); grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); align-items: start; }
+.card { background: var(--surface); border-radius: var(--r); padding: var(--pad); box-shadow: var(--shadow); border: 1px solid var(--line); min-width: 0; }
+.card.wide { grid-column: 1 / -1; }
+.card h2 { font-size: 18px; font-weight: 750; margin-bottom: 12px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.card h2 span { color: var(--soft); font-weight: 600; font-size: 15px; }
+.lede { color: var(--soft); margin-bottom: 12px; }
+.bench h2 { font-size: 28px; font-weight: 780; letter-spacing: -.025em; }
+.rail-row { display: grid; grid-template-columns: 112px minmax(0, 1fr) 150px; gap: 14px; align-items: center; margin: 12px 0; }
+.rail-row .lab, .rail-row .val { font-weight: 700; }
+.rail-row small { display: block; color: var(--soft); font-weight: 500; font-size: 13px; }
+.rail-row .val { text-align: right; }
+.rail { position: relative; display: flex; height: 44px; border-radius: 14px; background: var(--rail); overflow: hidden; }
+:root[data-density="compact"] .rail { height: 30px; border-radius: 9px; }
+.seg { height: 100%; display: flex; align-items: center; padding: 0 10px; color: #13232B; font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; border-right: 2px solid var(--surface); transition: flex-basis .6s cubic-bezier(.2, .8, .2, 1); }
 .seg.free { background: transparent; color: var(--soft); font-weight: 600; border-right: 0; }
-.seg.keep { margin-left: auto; color: var(--paper); background: repeating-linear-gradient(135deg, var(--keep) 0 7px, color-mix(in srgb, var(--keep) 82%, transparent) 7px 14px);
-  border-right: 0; justify-content: center; }
-.live-line { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--amber); opacity: .95;
-  transition: left .6s cubic-bezier(.2, .8, .2, 1); pointer-events: none; }
-.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--soft); font-size: 13px; margin-top: 16px; }
+.seg.keep { margin-left: auto; color: var(--paper); background: repeating-linear-gradient(135deg, var(--keep) 0 7px, color-mix(in srgb, var(--keep) 82%, transparent) 7px 14px); border-right: 0; justify-content: center; }
+.live-line { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--amber); transition: left .6s cubic-bezier(.2, .8, .2, 1); pointer-events: none; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--soft); font-size: 13px; margin-top: 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 8px; }
 .legend b { width: 14px; height: 14px; border-radius: 4px; display: inline-block; }
 .legend .k { background: repeating-linear-gradient(135deg, var(--keep) 0 3px, transparent 3px 6px); border: 1px solid var(--keep); }
 .legend .l { width: 4px; background: var(--amber); }
-.gpu { display: inline-flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 999px; background: var(--rail);
-  font-weight: 650; font-size: 14px; }
+.gpu { display: inline-flex; align-items: center; gap: 10px; padding: 6px 14px; border-radius: 999px; background: var(--rail); font-weight: 650; font-size: 14px; }
 .gpu i { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); }
 .gpu.taken i { background: var(--amber); }
+@media (max-width: 700px) { .rail-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "lab val" "rail rail"; gap: 6px 12px; }
+  .rail-row .lab { grid-area: lab; } .rail-row .val { grid-area: val; } .rail-row .rail { grid-area: rail; } .brand h1 { font-size: 22px; } }
 
-.grid { display: grid; gap: 22px; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; }
-@media (max-width: 900px) { .grid { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 700px) { .rail-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "lab val" "rail rail"; gap: 8px 12px; }
-  .rail-row .lab { grid-area: lab; } .rail-row .val { grid-area: val; } .rail-row .rail { grid-area: rail; } }
-.card { background: var(--surface); border-radius: var(--r); padding: 22px; box-shadow: var(--shadow); border: 1px solid var(--line); }
-.card h2 { font-size: 18px; font-weight: 750; margin-bottom: 14px; display: flex; align-items: baseline; gap: 10px; }
-.card h2 span { color: var(--soft); font-weight: 600; font-size: 15px; }
-.stack { display: grid; gap: 18px; }
-.tags { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
-.tag { position: relative; border-radius: 14px; padding: 14px 16px 14px 20px; background: var(--paper); overflow: hidden; }
+.tags { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); }
+.tag { position: relative; border-radius: 14px; padding: 12px 14px 12px 20px; background: var(--paper); overflow: hidden; }
 .tag::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--c); }
-.tag .who { display: flex; align-items: center; gap: 8px; font-weight: 750; }
-.tag .who em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
-.tag .what { margin: 4px 0 10px; overflow-wrap: anywhere; }
-.tag .meta { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--soft); font-size: 13px; }
-.tag .time { height: 5px; border-radius: 5px; background: var(--rail); margin-top: 10px; overflow: hidden; }
-.tag .time i { display: block; height: 100%; background: var(--c); border-radius: 5px; transition: width .6s; }
-.tag.late .time i { background: var(--bad); }
-.tag.late .meta .when { color: var(--bad); font-weight: 650; }
-.empty { color: var(--soft); padding: 18px; border-radius: 14px; background: var(--paper); }
+.who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-weight: 750; }
+.who em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
+.what { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--soft); font-size: 13px; }
+.time { height: 5px; border-radius: 5px; background: var(--rail); margin-top: 10px; overflow: hidden; }
+.time i { display: block; height: 100%; background: var(--c); border-radius: 5px; }
+.late .time i { background: var(--bad); }
+.late .when, .bad { color: var(--bad); font-weight: 650; }
+.empty { color: var(--soft); padding: 16px; border-radius: 14px; background: var(--paper); list-style: none; }
 .rows { list-style: none; margin: 0; padding: 0; }
-.rows li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 11px 0; border-top: 1px solid var(--line); }
-.rows li:first-child { border-top: 0; }
-.rows .n { font-weight: 700; overflow-wrap: anywhere; }
-.rows .s { text-align: right; font-weight: 650; font-size: 14px; }
-.rows .d { grid-column: 1 / -1; color: var(--soft); font-size: 13px; }
+.rows > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.rows > li:first-child { border-top: 0; }
+.n { font-weight: 700; overflow-wrap: anywhere; }
+.s { text-align: right; font-weight: 650; font-size: 14px; }
+.d { grid-column: 1 / -1; color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
 .s.free { color: var(--ok); } .s.held { color: var(--warn); } .s.down { color: var(--bad); }
-.wk { display: grid; gap: 14px; }
+.line { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; counter-reset: q; }
+.line > li { position: relative; display: grid; grid-template-columns: auto 40px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 12px 14px 12px 6px; border-radius: 14px; background: var(--paper); border-left: 6px solid var(--c); transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
+.line > li.lift { z-index: 5; background: var(--surface); box-shadow: 0 18px 36px -14px rgba(0, 0, 0, .45); transition: box-shadow .2s; }
+.line.dragging { user-select: none; -webkit-user-select: none; }
+.grip { width: 30px; height: 44px; border: 0; background: none; border-radius: 8px; color: var(--soft); cursor: grab; touch-action: none; display: grid; place-items: center; }
+.grip:hover:not(:disabled) { background: var(--rail); color: var(--ink); }
+.lift .grip { cursor: grabbing; }
+.grip:disabled, .tools button:disabled { cursor: not-allowed; opacity: .4; }
+.tools { display: flex; gap: 6px; }
+.tools button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; min-width: 40px; min-height: 40px; cursor: pointer; font-weight: 700; }
+.qbody { min-width: 0; display: grid; gap: 4px; }
+.pos { font-size: 20px; font-weight: 800; color: var(--soft); text-align: center; }
+@media (max-width: 700px) { .line > li { grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "g b" "p b" "t t"; padding: 10px 12px 10px 4px; }
+  .grip { grid-area: g; width: 44px; height: 48px; } .pos { grid-area: p; align-self: start; font-size: 15px; } .qbody { grid-area: b; } .tools { grid-area: t; justify-content: flex-end; }
+  :root { --pad: 16px; } }
+.because { font-size: 15px; }
+.because b { font-weight: 700; }
+.wk { display: grid; gap: 12px; }
 .wk .top { display: flex; justify-content: space-between; gap: 12px; font-weight: 700; }
 .wk .bar { height: 8px; border-radius: 8px; background: var(--rail); overflow: hidden; margin: 6px 0 4px; }
 .wk .bar i { display: block; height: 100%; border-radius: 8px; background: var(--c); }
 .wk .sub { color: var(--soft); font-size: 13px; }
-footer { margin-top: 30px; color: var(--soft); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 24px; }
-footer a { color: inherit; }
-.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--paper);
-  padding: 10px 18px; border-radius: 999px; font-size: 14px; opacity: 0; transition: opacity .3s; pointer-events: none; }
+.when-t { color: var(--soft); font-size: 13px; white-space: nowrap; }
+.pick { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 12px; align-items: start; padding: 10px 0; border-top: 1px solid var(--line); }
+.pick:first-child { border-top: 0; }
+.pick input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--ink); }
+.pick .d { grid-column: 2 / -1; }
+.cmd { display: flex; align-items: center; gap: 10px; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 8px 8px 8px 14px; margin: 8px 0; }
+.cmd code { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; }
+.cmd button { border: 0; border-radius: 9px; padding: 6px 12px; min-height: 36px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
+.note { color: var(--soft); font-size: 14px; margin-top: 10px; }
+.split { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+dialog { border: 1px solid var(--line); border-radius: 20px; padding: 0; max-width: min(560px, calc(100vw - 24px)); width: 100%; background: var(--surface); color: var(--ink); box-shadow: 0 30px 80px -30px rgba(0, 0, 0, .6); }
+dialog::backdrop { background: rgba(8, 14, 17, .55); }
+dialog .in { padding: 22px; display: grid; gap: 12px; }
+dialog h2 { font-size: 22px; }
+dialog.danger h2 { color: var(--bad); }
+fieldset { border: 1px solid var(--line); border-radius: 14px; padding: 10px 14px; margin: 0; }
+legend { font-weight: 750; padding: 0 6px; }
+.opt { display: flex; align-items: center; gap: 10px; padding: 4px 0; flex-wrap: wrap; }
+.opt label { flex: 1; min-width: 120px; }
+.opt .mv { border: 1px solid var(--line); background: var(--paper); border-radius: 8px; min-width: 36px; min-height: 36px; cursor: pointer; }
+.opt .mv:disabled { opacity: .4; cursor: not-allowed; }
+.actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+.primary { background: var(--ink); color: var(--paper); border: 0; }
+.primary:hover { background: var(--ink); opacity: .9; }
+footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--paper); padding: 10px 18px; border-radius: 14px; font-size: 14px; opacity: 0; transition: opacity .3s; pointer-events: none; max-width: calc(100vw - 32px); }
 .toast.on { opacity: 1; }
+[hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { *, .pulse i { animation: none !important; transition: none !important; } }
 </style>
 </head>
@@ -10415,7 +10682,7 @@ footer a { color: inherit; }
 <header>
   <div class="brand">
     <svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile" width="64" height="64" rx="15"/><rect x="10" y="17" width="29" height="7" rx="3.5" fill="#F2B230"/><rect x="10" y="28.5" width="19" height="7" rx="3.5" fill="#2BB3A9"/><rect x="10" y="40" width="25" height="7" rx="3.5" fill="#F07B5A"/><rect x="45" y="13" width="7" height="38" rx="3.5" fill="#F4F2EF"/></svg>
-    <div><h1>Studio Lock</h1><p id="host">Connecting to this computer...</p></div>
+    <div><h1>Studio Lock</h1><div class="by">by B7</div><p id="host">Connecting to this computer...</p></div>
   </div>
   <span class="pulse" id="pulse"><i></i><span id="updated">Live</span></span>
   <div class="modes" role="group" aria-label="The person at this computer">
@@ -10423,32 +10690,81 @@ footer a { color: inherit; }
     <button type="button" data-mode="using" aria-pressed="false">I'm using it</button>
     <button type="button" data-mode="paused" aria-pressed="false">Pause new jobs</button>
   </div>
+  <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog">Break the glass</button>
 </header>
 
-<section class="bench" aria-labelledby="h-bench">
-  <div class="bench-head"><h2 id="h-bench">The bench</h2><p id="bench-line">How this computer is shared right now.</p><span class="gpu" id="gpu"><i></i><span>Graphics card free</span></span></div>
-  <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label=""></div><div class="val" id="cpu-val"></div></div>
-  <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label=""></div><div class="val" id="mem-val"></div></div>
-  <div class="legend"><span><b class="k"></b>Kept free for you</span><span><b class="l"></b>Actually in use right now</span><span>Each color is one agent's booked share</span></div>
+<div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. To let agents book jobs again, type this in your own terminal:</span><div class="cmd" data-cmd="restore"></div></div>
+
+<nav aria-label="Views" id="nav"></nav>
+
+<main>
+<section data-view="now" aria-label="Now">
+  <div class="cards" id="cards">
+    <section class="card bench wide" data-card="bench" aria-labelledby="h-bench">
+      <h2 id="h-bench">The bench <span id="bench-line">How this computer is shared right now.</span></h2>
+      <div class="split"><span class="gpu" id="gpu"><i></i><span>Graphics card free</span></span></div>
+      <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label=""></div><div class="val" id="cpu-val"></div></div>
+      <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label=""></div><div class="val" id="mem-val"></div></div>
+      <div class="legend"><span><b class="k"></b>Kept free for you</span><span><b class="l"></b>Actually in use right now</span><span>Each color is one agent's booked share</span></div>
+    </section>
+    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run">Running <span id="run-n"></span></h2><ul class="tags" id="running"></ul></section>
+    <section class="card" data-card="waiting" aria-labelledby="h-wait"><h2 id="h-wait">Waiting <span id="wait-n"></span></h2><ul class="tags" id="waiting"></ul></section>
+    <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
+    <section class="card" data-card="week" aria-labelledby="h-week"><h2 id="h-week">Last 7 days</h2><div class="wk" id="week"></div></section>
+  </div>
 </section>
 
-<div class="grid">
-  <div class="stack">
-    <section class="card" aria-labelledby="h-run"><h2 id="h-run">Running <span id="run-n"></span></h2><ul class="tags" id="running"></ul></section>
-    <section class="card" aria-labelledby="h-wait"><h2 id="h-wait">Waiting <span id="wait-n"></span></h2><ul class="tags" id="waiting"></ul></section>
+<section data-view="queue" aria-labelledby="h-queue" hidden>
+  <div class="card"><h2 id="h-queue">The line <span id="queue-n"></span></h2><p class="lede">In the order they start, and why each one waits.</p><p class="note" id="queue-how"></p><ol class="line" id="queue"></ol></div>
+</section>
+
+<section data-view="why" aria-labelledby="h-why" hidden>
+  <div class="cards">
+    <div class="card"><h2 id="h-why">Right now</h2><ul class="rows" id="why-now"></ul></div>
+    <div class="card"><h2>Recent decisions <span>newest first</span></h2><ul class="rows" id="why-past"><li class="empty">Loading...</li></ul></div>
   </div>
-  <div class="stack">
-    <section class="card" aria-labelledby="h-dev"><h2 id="h-dev">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
-    <section class="card" aria-labelledby="h-week"><h2 id="h-week">Last 7 days</h2><div class="wk" id="week"></div></section>
+</section>
+
+<section data-view="cleanup" aria-labelledby="h-clean" hidden>
+  <div class="cards">
+    <div class="card"><h2 id="h-clean">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
+      <div class="split"><button type="button" class="btn" id="leaks-again">Look again</button></div><div id="leaks"></div></div>
+    <div class="card"><h2>Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
+      <div class="split"><button type="button" class="btn" id="disk-go">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></div>
+    <div class="card wide"><h2>For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></div>
   </div>
-</div>
+</section>
+</main>
 
 <footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>Raw data: /api/status (send the x-studio-token header)</span><span>Plug it into any dashboard: see DASHBOARD.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<dialog class="danger" id="glass" aria-labelledby="glass-h"><div class="in">
+  <h2 id="glass-h">Break the glass</h2>
+  <p>This stops every job Studio Lock started, empties the line, and lets nothing new start until you restore. Your own apps, the agents themselves and shared tools are not touched.</p>
+  <p><strong>Only you can do this, at your own keyboard.</strong> A web page can't prove a person pressed a button, so this page never does it. Type this in your own terminal:</p>
+  <div class="cmd" data-cmd="break-glass"></div>
+  <p class="note">It asks you to type a word back to confirm. Later, to let agents book jobs again:</p>
+  <div class="cmd" data-cmd="restore"></div>
+  <div class="actions"><button type="button" class="btn primary" id="glass-close">Close</button></div>
+</div></dialog>
+
+<dialog id="prefs" aria-labelledby="prefs-h"><form class="in" id="prefs-form" method="dialog">
+  <h2 id="prefs-h">Customize this page</h2>
+  <fieldset><legend>Views, in order</legend><div id="pv"></div></fieldset>
+  <fieldset><legend>Cards on Now, in order</legend><div id="pc"></div></fieldset>
+  <fieldset><legend>Spacing</legend><div class="opt"><input type="radio" name="density" id="d-roomy" value="roomy"><label for="d-roomy">Roomy</label></div><div class="opt"><input type="radio" name="density" id="d-compact" value="compact"><label for="d-compact">Compact</label></div></fieldset>
+  <fieldset><legend>Colors</legend><div class="opt"><input type="radio" name="theme" id="t-system" value="system"><label for="t-system">Follow the system</label></div><div class="opt"><input type="radio" name="theme" id="t-light" value="light"><label for="t-light">Light</label></div><div class="opt"><input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark">Dark</label></div></fieldset>
+  <p class="note">Kept on this computer only, in Studio Lock's own folder.</p>
+  <p class="bad" id="prefs-err" role="alert"></p>
+  <div class="actions"><button type="button" class="btn" id="prefs-cancel">Cancel</button><button type="submit" class="btn primary">Save</button></div>
+</form></dialog>
+
 <script>
 "use strict";
 const TOKEN = "__TOKEN__";
+const VIEWS = { now: "Now", queue: "Queue", why: "Why", cleanup: "Cleanup" };
+const CARDS = { bench: "The bench", running: "Running", waiting: "Waiting", devices: "Devices and tools", week: "Last 7 days" };
 const PALETTE = ["--o1", "--o2", "--o3", "--o4", "--o5", "--o6", "--o7", "--o8"];
 const colorOf = (() => { const seen = new Map(); return (who) => { if (!seen.has(who)) { let h = 0; for (const ch of String(who)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; let i = h % PALETTE.length; const used = new Set(seen.values()); for (let k = 0; k < PALETTE.length && used.has(PALETTE[i]); k++) i = (i + 1) % PALETTE.length; seen.set(who, PALETTE[i]); } return "var(" + seen.get(who) + ")"; }; })();
 const $ = (id) => document.getElementById(id);
@@ -10456,7 +10772,30 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const TYPES = { build: "Build", test: "Tests", capture: "Capture", render: "Render", ai: "AI", install: "Install", other: "Other" };
 const mins = (m) => m == null ? "" : m < 1 ? "under a minute" : m < 90 ? Math.round(m) + " min" : (m / 60).toFixed(m < 600 ? 1 : 0) + " h";
 const gb = (n) => (n == null ? "?" : (Number.isInteger(n) ? n : n.toFixed(1)) + " GB");
-let lastOk = 0;
+const cap = (t) => t ? String(t).charAt(0).toUpperCase() + String(t).slice(1) : "";
+const clock = (t) => { const d = new Date(t); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
+const api = (route, opts) => fetch(route, Object.assign({ cache: "no-store" }, opts || {}, { headers: Object.assign({ "x-studio-token": TOKEN }, (opts || {}).headers || {}) }));
+let lastOk = 0, snap = null, view = SETTINGS.views[0];
+
+function toast(text) { const t = $("toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 3200); }
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) { const t = el("textarea"); t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0"; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
+  toast("Copied. Paste it in your own terminal.");
+}
+function cmdBox(text, label) {
+  const box = el("div", "cmd"), b = el("button", null, "Copy");
+  b.type = "button"; b.setAttribute("aria-label", "Copy " + (label || "the command"));
+  b.addEventListener("click", () => copy(text));
+  box.append(el("code", null, text), b);
+  return box;
+}
+for (const box of document.querySelectorAll("[data-cmd]")) box.replaceWith(cmdBox(CMD + " " + box.dataset.cmd, "the " + box.dataset.cmd + " command"));
+
+/* glass: shows the person a command for their own terminal; it calls nothing */
+$("glass-btn").addEventListener("click", () => $("glass").showModal());
+$("glass-close").addEventListener("click", () => $("glass").close());
+/* end glass */
 
 function rail(node, total, keep, parts, liveUsed, unit) {
   node.replaceChildren();
@@ -10466,53 +10805,46 @@ function rail(node, total, keep, parts, liveUsed, unit) {
     if (!p.amount) continue;
     booked += p.amount;
     const s = el("div", "seg", p.label);
-    s.style.flexBasis = (100 * p.amount / all) + "%";
-    s.style.background = p.color;
-    s.title = p.label + ": " + unit(p.amount);
+    s.style.flexBasis = (100 * p.amount / all) + "%"; s.style.background = p.color; s.title = p.label + ": " + unit(p.amount);
     node.append(s);
   }
-  const free = Math.max(0, total - booked);
-  const f = el("div", "seg free", free ? unit(free) + " free" : "");
+  const free = Math.max(0, total - booked), f = el("div", "seg free", free ? unit(free) + " free" : "");
   f.style.flexBasis = (100 * free / all) + "%";
-  node.append(f);
   const k = el("div", "seg keep", "Yours");
   k.style.flexBasis = (100 * keep / all) + "%";
-  node.append(k);
+  node.append(f, k);
   if (liveUsed != null) {
     const line = el("div", "live-line");
     line.style.left = "calc(" + Math.min(100, 100 * liveUsed / all) + "% - 1px)";
-    line.title = "Actually in use: " + unit(liveUsed);
     node.append(line);
   }
-  node.setAttribute("aria-label", unit(booked) + " of " + unit(total) + " shared booked, " + unit(keep) + " kept free for you");
+  node.setAttribute("aria-label", unit(booked) + " of " + unit(total) + " shared booked, " + unit(keep) + " kept free for you" + (liveUsed != null ? ", " + unit(liveUsed) + " in use now" : ""));
 }
+
+function needs(j) { return j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "") + (j.resources && j.resources.length ? ", " + j.resources.join(", ") : ""); }
+function who(j) { const w = el("div", "who", j.owner); w.append(el("em", null, TYPES[j.type] || "Other")); return w; }
+function whyText(j) { return j.why ? cap(j.why) + "." : "No reason written down yet: it was refused before this version kept one."; }
 
 function tag(j, waiting) {
   const li = el("li", "tag" + (!waiting && j.late_minutes > 30 ? " late" : ""));
   li.style.setProperty("--c", colorOf(j.owner));
-  const who = el("div", "who", j.owner);
-  who.append(el("em", null, TYPES[j.type] || "Other"));
-  li.append(who, el("p", "what", j.job));
+  li.append(who(j), el("p", "what", j.job));
   const meta = el("div", "meta");
-  meta.append(el("span", null, j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "")));
-  if (j.resources && j.resources.length) meta.append(el("span", null, j.resources.join(", ")));
-  if (waiting) meta.append(el("span", "when", "waiting " + mins(j.minutes)));
-  else {
-    const left = (j.expected_minutes || 0) - j.minutes;
-    meta.append(el("span", "when", left >= 0 ? "about " + mins(left) + " left" : mins(-left) + " past its estimate"));
-    const t = el("div", "time"), i = el("i");
-    i.style.width = Math.min(100, 100 * j.minutes / Math.max(1, j.expected_minutes || 1)) + "%";
-    t.append(i);
-    li.append(meta, t);
-    return li;
-  }
-  li.append(meta);
+  meta.append(el("span", null, needs(j)));
+  if (waiting) { meta.append(el("span", "when", "waiting " + mins(j.minutes))); li.append(meta, el("p", "d", whyText(j))); return li; }
+  const left = (j.expected_minutes || 0) - j.minutes;
+  meta.append(el("span", "when", left >= 0 ? "about " + mins(left) + " left" : mins(-left) + " past its estimate"));
+  if (j.paused) meta.append(el("span", "bad", "paused, not stopped: " + (j.paused_why || "")));
+  if (j.likely_stuck) meta.append(el("span", "bad", "likely stuck (Studio Lock never stops it)"));
+  const t = el("div", "time"), i = el("i");
+  i.style.width = Math.min(100, 100 * j.minutes / Math.max(1, j.expected_minutes || 1)) + "%";
+  t.append(i); li.append(meta, t);
   return li;
 }
+const list = (node, items, make, empty) => node.replaceChildren(...(items.length ? items.map(make) : [el("li", "empty", empty)]));
 
-function render(s) {
+function renderNow(s) {
   const m = s.machine, b = s.booked;
-  $("host").textContent = s.host + ": " + m.cores + " cores, " + gb(m.memory_gb);
   $("bench-line").textContent = s.running.length ? s.running.length + (s.running.length === 1 ? " job is" : " jobs are") + " sharing this computer." : "Nothing is running. The whole bench is free.";
   const byOwner = (key) => { const map = new Map(); for (const j of s.running) map.set(j.owner, (map.get(j.owner) || 0) + (j[key] || 0)); return [...map].map(([o, v]) => ({ label: o, amount: v, color: colorOf(o) })); };
   const liveCores = s.live.cpu_percent == null ? null : m.cores * s.live.cpu_percent / 100;
@@ -10521,20 +10853,20 @@ function render(s) {
   rail($("rail-mem"), m.budget_memory_gb, m.keep_memory_gb, byOwner("memory_gb"), liveMem, gb);
   $("cores-sub").textContent = m.budget_cores + " shared";
   $("mem-sub").textContent = gb(m.budget_memory_gb) + " shared";
-  $("cpu-val").replaceChildren(document.createTextNode(b.cores + " booked"), el("small", null, s.live.cpu_percent == null ? "" : Math.round(s.live.cpu_percent) + "% busy now"));
-  $("mem-val").replaceChildren(document.createTextNode(gb(b.memory_gb) + " booked"), el("small", null, s.live.free_memory_gb == null ? "" : gb(s.live.free_memory_gb) + " free now"));
+  $("cpu-val").replaceChildren(b.cores + " booked", el("small", null, s.live.cpu_percent == null ? "" : Math.round(s.live.cpu_percent) + "% busy now"));
+  $("mem-val").replaceChildren(gb(b.memory_gb) + " booked", el("small", null, s.live.free_memory_gb == null ? "" : gb(s.live.free_memory_gb) + " free now"));
   const g = $("gpu"), gj = s.running.find((j) => j.gpu);
   g.className = "gpu" + (b.gpu ? " taken" : "");
   g.lastChild.textContent = b.gpu ? "Graphics card: " + (gj ? gj.owner : "taken") : "Graphics card free" + (s.live.gpu_percent ? " (" + Math.round(s.live.gpu_percent) + "% busy)" : "");
   $("run-n").textContent = s.running.length || "";
   $("wait-n").textContent = s.waiting.length || "";
-  $("running").replaceChildren(...(s.running.length ? s.running.map((j) => tag(j, false)) : [el("li", "empty", "Nothing is running.")]));
-  $("waiting").replaceChildren(...(s.waiting.length ? s.waiting.map((j) => tag(j, true)) : [el("li", "empty", "No one is waiting.")]));
-  $("devices").replaceChildren(...(s.resources.length ? s.resources.map((d) => {
-    const li = el("li"), state = d.down ? ["down", "Down"] : d.held_by ? ["held", d.held_by.owner] : ["free", "Free"];
-    li.append(el("span", "n", d.name), el("span", "s " + state[0], state[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
+  list($("running"), s.running, (j) => tag(j, false), "Nothing is running.");
+  list($("waiting"), s.waiting, (j) => tag(j, true), "No one is waiting.");
+  list($("devices"), s.resources, (d) => {
+    const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", d.held_by.owner] : ["free", "Free"];
+    li.append(el("span", "n", d.name), el("span", "s " + st[0], st[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
-  }) : [el("li", "empty", "No devices or tools yet. Run: python studio_lock.py detect --write")]));
+  }, "No devices or tools yet. Run: " + CMD + " detect --write");
   const owners = Object.entries(s.week.owners).sort((a, b2) => b2[1].hours - a[1].hours);
   const most = Math.max(0.1, ...owners.map(([, o]) => o.hours));
   $("week").replaceChildren(...(owners.length ? owners.map(([name, o]) => {
@@ -10546,32 +10878,279 @@ function render(s) {
     d.append(top, bar, el("div", "sub", bits.join(", ")));
     return d;
   }) : [el("p", "empty", "No finished jobs yet this week.")]));
-  for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
 }
 
+const reduce = matchMedia("(prefers-reduced-motion: reduce)"), qrows = new Map();
+let drag = null, busy = false, sendT = 0;
+function flip(items, mutate) {   /* FLIP: first and last positions, then a glide on transform only */
+  const first = new Map(items.map((li) => [li, li.getBoundingClientRect().top]));
+  mutate();
+  if (!reduce.matches) {
+    for (const [li, top] of first) { const d = top - li.getBoundingClientRect().top; if (d && li.isConnected) { li.style.transition = "none"; li.style.transform = "translateY(" + d + "px)"; } }
+    document.body.offsetHeight;
+  }
+  for (const li of first.keys()) { li.style.transition = ""; li.style.transform = ""; }
+}
+const DOTS = '<svg viewBox="0 0 10 16" width="10" height="16" aria-hidden="true" fill="currentColor"><circle cx="2" cy="2" r="1.6"/><circle cx="8" cy="2" r="1.6"/><circle cx="2" cy="8" r="1.6"/><circle cx="8" cy="8" r="1.6"/><circle cx="2" cy="14" r="1.6"/><circle cx="8" cy="14" r="1.6"/></svg>';
+function qrow(key) {
+  const li = el("li"), grip = el("button", "grip"), up = el("button", null, "↑"), down = el("button", null, "↓"), tools = el("div", "tools");
+  li.dataset.key = key; grip.type = up.type = down.type = "button"; grip.innerHTML = DOTS; up.title = "Move up"; down.title = "Move down";
+  grip.addEventListener("pointerdown", (e) => startDrag(e, li, grip));
+  grip.addEventListener("pointermove", (e) => { if (drag && drag.li === li) { drag.y = e.clientY; moveDrag(); } });
+  grip.addEventListener("pointerup", () => endDrag(true));
+  grip.addEventListener("pointercancel", () => endDrag(false));
+  grip.addEventListener("keydown", (e) => { if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); step(li, e.key === "ArrowUp" ? -1 : 1, grip); } });
+  up.addEventListener("click", () => step(li, -1, up));
+  down.addEventListener("click", () => step(li, 1, down));
+  tools.append(up, down);
+  li.append(grip, el("div", "pos"), el("div", "qbody"), tools);
+  qrows.set(key, li);
+  return li;
+}
+function renumber() {
+  const items = [...$("queue").children], can = !!(snap && snap.dashboard && snap.dashboard.reorder);
+  items.forEach((li, i) => { li.children[1].textContent = "#" + (i + 1); li.children[0].disabled = !can; li.children[3].children[0].disabled = !can || !i; li.children[3].children[1].disabled = !can || i === items.length - 1; });
+}
+function renderQueue(s) {
+  const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
+  $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting" : "";
+  $("queue-how").textContent = !s.waiting.length ? "" : !can ? "To reorder, start the dashboard from your own terminal." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
+  if (drag || busy) return;
+  if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting. New jobs start right away when there is room.")); return; }
+  const keep = new Set(s.waiting.map((j) => j.name));
+  for (const [k, li] of qrows) if (!keep.has(k)) { li.remove(); qrows.delete(k); }
+  for (const x of ol.querySelectorAll(".empty")) x.remove();
+  flip([...qrows.values()], () => s.waiting.forEach((j, i) => {
+    const li = qrows.get(j.name) || qrow(j.name), [grip, , body, tools] = li.children, name = j.owner + "'s " + j.job;
+    li.style.setProperty("--c", colorOf(j.owner));
+    grip.setAttribute("aria-label", "Drag " + name + " to reorder (or arrow keys)");
+    tools.children[0].setAttribute("aria-label", "Move " + name + " up"); tools.children[1].setAttribute("aria-label", "Move " + name + " down");
+    const top = who(j), p = el("div", "because"), meta = el("div", "meta");
+    top.append(el("span", "what", j.job)); p.append(el("b", null, "Why it waits: "), whyText(j));
+    meta.append(el("span", null, "waiting " + mins(j.minutes)), el("span", null, "needs " + needs(j)));
+    if (j.lane === "overnight") meta.append(el("span", null, "overnight lane"));
+    if (j.priority) meta.append(el("span", null, "priority: " + j.priority));
+    body.replaceChildren(top, p, meta);
+    if (ol.children[i] !== li) ol.insertBefore(li, ol.children[i] || null);
+  }));
+  renumber();
+}
+function step(li, dir, focus) {
+  const ol = $("queue"), items = [...ol.children], j = items.indexOf(li) + dir;
+  if (j < 0 || j >= items.length || drag) return;
+  flip(items, () => ol.insertBefore(li, dir < 0 ? items[j] : items[j].nextSibling));
+  renumber(); focus.focus(); send();
+}
+function startDrag(e, li, grip) {
+  if (e.button > 0 || grip.disabled || drag) return;
+  e.preventDefault(); grip.setPointerCapture(e.pointerId);
+  const items = [...$("queue").children], rects = items.map((x) => x.getBoundingClientRect()), from = items.indexOf(li);
+  drag = { li, items, rects, from, to: from, y0: e.clientY, y: e.clientY, s0: scrollY, h: rects[from].height + (items.length > 1 ? rects[1].top - rects[0].bottom : 12) };
+  li.classList.add("lift"); $("queue").classList.add("dragging");
+  requestAnimationFrame(edgeScroll);
+}
+function moveDrag() {
+  const d = drag, dy = d.y - d.y0 + scrollY - d.s0, mid = d.rects[d.from].top + d.rects[d.from].height / 2 + dy;
+  d.li.style.transform = "translateY(" + dy + "px) scale(1.02)";
+  d.to = d.from;
+  d.rects.forEach((r, i) => { const c = r.top + r.height / 2; if (i < d.from && mid < c) d.to = Math.min(d.to, i); if (i > d.from && mid > c) d.to = Math.max(d.to, i); });
+  d.items.forEach((x, i) => { if (x !== d.li) { const off = d.from < i && i <= d.to ? -d.h : d.to <= i && i < d.from ? d.h : 0; x.style.transform = off ? "translateY(" + off + "px)" : ""; } });
+}
+function edgeScroll() {   /* near the top or bottom of the window, the page scrolls on its own */
+  if (!drag) return;
+  const y = drag.y, v = y < 70 ? (y - 70) / 4 : y > innerHeight - 70 ? (y - innerHeight + 70) / 4 : 0;
+  if (v) { scrollBy(0, v); moveDrag(); }
+  requestAnimationFrame(edgeScroll);
+}
+function endDrag(ok) {
+  const d = drag; if (!d) return;
+  drag = null; $("queue").classList.remove("dragging");
+  const moved = ok && d.to !== d.from;
+  flip(d.items, () => { for (const x of d.items) { x.style.transition = "none"; x.style.transform = ""; } d.li.classList.remove("lift"); if (moved) $("queue").insertBefore(d.li, d.to < d.from ? d.items[d.to] : d.items[d.to].nextSibling); });
+  renumber();
+  if (moved) send();
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drag) endDrag(false); });
+function send() {   /* one request after the person stops moving things */
+  busy = true; clearTimeout(sendT);
+  sendT = setTimeout(async () => {
+    const keys = [...$("queue").children].map((li) => li.dataset.key);
+    try {
+      const r = await api("/api/order", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ keys }) });
+      const got = await r.json().catch(() => ({}));
+      toast(r.ok ? got.done : got.error === "person" ? "To reorder, start the dashboard from your own terminal." : cap(got.error || "that didn't work") + ".");
+    } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
+    busy = false; tick();
+  }, 700);
+}
+
+function row(text, detail, when, cls) {
+  const li = el("li"); li.append(el("span", "n" + (cls ? " " + cls : ""), text), el("span", "when-t", when || ""));
+  if (detail) li.append(el("span", "d", detail));
+  return li;
+}
+function renderWhyNow(s) {
+  const out = [];
+  if (s.lockdown) out.push(row("Locked down", "The glass was broken. Nothing new starts until you restore.", clock(s.lockdown.since), "bad"));
+  if (s.mode && s.mode.mode === "using") out.push(row("You are using the computer", "Only light jobs start until you share it again."));
+  if (s.mode && s.mode.mode === "paused") out.push(row("New jobs are paused", "Running jobs finish; nothing new starts."));
+  if (s.guard && (s.guard.level === "tight" || s.guard.level === "critical")) out.push(row("Memory is " + s.guard.level, cap(s.guard.why) + ". New jobs wait; running ones go on.", "", "bad"));
+  for (const j of s.running) {
+    if (j.paused) out.push(row(j.owner + "'s \"" + j.job + "\" is paused, not stopped", cap(j.paused_why) + ". It resumes by itself."));
+    if (j.likely_stuck) out.push(row(j.owner + "'s \"" + j.job + "\" looks stuck", "Almost no processor for " + j.likely_stuck.idle_minutes + " min, often an agent waiting on a question. Studio Lock never stops it."));
+  }
+  for (const j of s.waiting) out.push(row(j.owner + "'s \"" + j.job + "\" waits (#" + j.position + ")", whyText(j), "for " + mins(j.minutes)));
+  list($("why-now"), out, (x) => x, "Nothing is held back. Jobs start as soon as they ask.");
+}
+const PAST = {
+  busy: (r) => [r.owner + "'s \"" + r.job + "\" had to wait", r.why],
+  claimed: (r) => [r.owner + "'s \"" + r.job + "\" started", r.waited_minutes ? "after waiting " + mins(r.waited_minutes) : ""],
+  released: (r) => r.why === "break_glass" ? [r.owner + "'s \"" + r.job + "\" was stopped", "the glass was broken"] : [r.owner + "'s \"" + r.job + "\" " + (r.outcome === "failed" ? "failed" : r.outcome === "stopped" ? "was stopped" : "finished"), [r.held_minutes != null ? "ran " + mins(r.held_minutes) : "", r.outcome === "failed" ? r.why : ""].filter(Boolean).join("; ")],
+  guard_pause: (r) => [r.owner + "'s \"" + r.job + "\" was paused, not stopped", r.why],
+  priority_pause: (r) => [r.owner + "'s \"" + r.job + "\" was paused so a more urgent job could start", r.why],
+  cleanup: (r) => ["Studio Lock stopped " + (r.program || "a program") + " that " + (r.owner || "a job") + "'s job left behind", r.why],
+  mode: (r) => ["The mode became " + ({ normal: "Share it", using: "I'm using it", paused: "Pause new jobs" }[r.mode] || r.mode), r.by ? "by " + r.by : ""],
+  break_glass: (r) => ["The glass was broken", (r.stopped || 0) + " jobs stopped"],
+  restore: () => ["Restored: agents may book jobs again", ""],
+  reorder: (r) => [r.owner + "'s \"" + r.job + "\" was " + (r.why || "moved by you"), "on the dashboard"],
+  down: (r) => [r.resource + " was marked down", r.why],
+  up: (r) => [r.resource + " is working again", ""],
+  ticket_canceled: (r) => [r.owner + "'s \"" + r.job + "\" was canceled", ""],
+};
+async function loadWhy() {
+  try {
+    const r = await api("/api/why"); if (!r.ok) throw new Error(r.status);
+    const rows = (await r.json()).decisions;
+    list($("why-past"), rows, (x) => { const [t, d] = (PAST[x.kind] || (() => [x.kind, x.why]))(x); return row(t, d ? cap(d) : "", clock(x.time)); }, "Nothing decided in the last three days.");
+  } catch (e) { /* the next look tries again */ }
+}
+
+const picked = new Map();
+function pickList(node, items, make, empty) {
+  node.replaceChildren();
+  if (!items.length) { node.append(el("p", "empty", empty)); return; }
+  for (const x of items) {
+    const [key, title, size, detail, todo] = make(x), lab = el("label", "pick"), box = el("input");
+    box.type = "checkbox"; box.checked = picked.has(key);
+    box.addEventListener("change", () => { if (box.checked) picked.set(key, [title, todo]); else picked.delete(key); renderPicked(); });
+    lab.append(box, el("span", "n", title), el("span", "s", size), el("span", "d", detail));
+    node.append(lab);
+  }
+}
+function renderPicked() {
+  const out = $("picked"); out.replaceChildren();
+  $("picked-lede").textContent = picked.size ? "Run these yourself, in your own terminal or the program's own window. This page runs none of them." : "Pick items above. Their own commands show here, to run in your own terminal.";
+  const cmds = [];
+  for (const [title, todo] of picked.values()) { if (todo.cmd) cmds.push(todo.cmd); else out.append(el("p", "note", title + ": " + todo.text)); }
+  if (cmds.length) out.prepend(cmdBox(cmds.join("\n"), "the picked commands"));
+}
+async function loadCleanup(disk) {
+  if (disk) $("disk-state").textContent = "Looking. This can take up to a minute...";
+  try {
+    const r = await api("/api/cleanup" + (disk ? "?disk=1" : "")); if (!r.ok) throw new Error(r.status);
+    const c = await r.json();
+    pickList($("leaks"), c.leaks, (x) => ["p" + x.pid, x.what, x.memory_gb ? gb(x.memory_gb) : "", cap(x.class) + ", process " + x.pid + ": " + x.note, { text: "end process " + x.pid + " (" + x.note + ")" }], "Nothing left running that Studio Lock can see.");
+    if (c.disk) {
+      const items = (c.disk.items || []).filter((x) => x.kind !== "note");
+      $("disk-free").textContent = c.disk.free_gb != null ? gb(c.disk.free_gb) + " free" : "";
+      $("disk-state").textContent = items.length ? "Biggest first." : "";
+      pickList($("disk"), items, (x) => ["d" + x.path, x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : ""), x.command ? { cmd: x.command } : { text: "delete it yourself if nothing needs it" }], "Nothing found to reclaim.");
+    }
+  } catch (e) { if (disk) $("disk-state").textContent = "That didn't work. Is Studio Lock still running?"; }
+}
+$("leaks-again").addEventListener("click", () => loadCleanup(false));
+$("disk-go").addEventListener("click", () => loadCleanup(true));
+
+function render(s) {
+  snap = s;
+  $("host").textContent = s.host + ": " + s.machine.cores + " cores, " + gb(s.machine.memory_gb);
+  $("locked").hidden = !s.lockdown;
+  for (const b of document.querySelectorAll("nav .v b")) b.textContent = b.parentNode.dataset.v === "queue" && s.waiting.length ? s.waiting.length : "";
+  for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
+  if (view === "now") renderNow(s); else if (view === "queue") renderQueue(s); else if (view === "why") renderWhyNow(s);
+}
 async function tick() {
   try {
-    const r = await fetch("/api/status", { cache: "no-store", headers: { "x-studio-token": TOKEN } });
-    if (!r.ok) throw new Error(r.status);
-    render(await r.json());
-    lastOk = Date.now();
+    const r = await api("/api/status"); if (!r.ok) throw new Error(r.status);
+    render(await r.json()); lastOk = Date.now();
   } catch (e) { /* keep the last picture; the pulse shows it's stale */ }
   const age = (Date.now() - lastOk) / 1000;
   $("pulse").className = "pulse" + (age > 15 ? " stale" : "");
   $("updated").textContent = lastOk ? (age > 15 ? "Last update " + Math.round(age) + " s ago" : "Live") : "Waiting for data";
 }
 
+function show(v) {
+  view = v;
+  for (const b of document.querySelectorAll("nav .v")) b.setAttribute("aria-pressed", String(b.dataset.v === v));
+  for (const sec of document.querySelectorAll("[data-view]")) sec.hidden = sec.dataset.view !== v;
+  if (snap) render(snap);
+  if (v === "why") loadWhy();
+  if (v === "cleanup") loadCleanup(false);
+}
+function layout() {
+  const nav = $("nav"); nav.replaceChildren();
+  for (const v of SETTINGS.views) { const b = el("button", "v", VIEWS[v]); b.type = "button"; b.dataset.v = v; b.append(el("b")); b.addEventListener("click", () => show(v)); nav.append(b); }
+  const gear = el("button", "btn gear", "Customize"); gear.type = "button"; gear.setAttribute("aria-haspopup", "dialog"); gear.addEventListener("click", openPrefs); nav.append(gear);
+  const cards = $("cards");
+  for (const c of cards.querySelectorAll("[data-card]")) c.hidden = !SETTINGS.cards.includes(c.dataset.card);
+  for (const id of SETTINGS.cards) cards.append(cards.querySelector('[data-card="' + id + '"]'));
+  paint();
+  show(SETTINGS.views.includes(view) ? view : SETTINGS.views[0]);
+}
+
+let draft = null;
+function orderList(node, names, key) {
+  node.replaceChildren();
+  const all = draft[key].concat(Object.keys(names).filter((k) => !draft[key].includes(k)));
+  all.forEach((k, i) => {
+    const d = el("div", "opt"), box = el("input"), lab = el("label", null, names[k]);
+    box.type = "checkbox"; box.id = key + "-" + k; box.checked = draft[key].includes(k); lab.htmlFor = box.id;
+    box.addEventListener("change", () => { draft[key] = all.filter((x) => x === k ? box.checked : draft[key].includes(x)); orderList(node, names, key); $(box.id).focus(); });
+    d.append(box, lab);
+    for (const [dir, sign] of [["up", -1], ["down", 1]]) {
+      const b = el("button", "mv", dir === "up" ? "↑" : "↓"); b.type = "button";
+      b.setAttribute("aria-label", "Move " + names[k] + " " + dir); b.disabled = !all[i + sign];
+      b.addEventListener("click", () => { const a = all.slice(); [a[i], a[i + sign]] = [a[i + sign], a[i]]; draft[key] = a.filter((x) => draft[key].includes(x)); orderList(node, names, key); const m = node.querySelectorAll(".mv"), j = 2 * (i + sign); (m[j + (sign < 0 ? 0 : 1)].disabled ? m[j + (sign < 0 ? 1 : 0)] : m[j + (sign < 0 ? 0 : 1)]).focus(); });
+      d.append(b);
+    }
+    node.append(d);
+  });
+}
+function openPrefs() {
+  draft = JSON.parse(JSON.stringify(SETTINGS));
+  orderList($("pv"), VIEWS, "views"); orderList($("pc"), CARDS, "cards");
+  $("d-" + draft.density).checked = true; $("t-" + draft.theme).checked = true; $("prefs-err").textContent = "";
+  $("prefs").showModal();
+}
+$("prefs-cancel").addEventListener("click", () => $("prefs").close());
+$("prefs-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = $("prefs-form");
+  const body = { views: draft.views, cards: draft.cards, density: f.density.value, theme: f.theme.value };
+  if (!body.views.length) { $("prefs-err").textContent = "Keep at least one view."; return; }
+  try {
+    const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(r.status);
+    Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
+  } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
+});
+
 for (const btn of document.querySelectorAll(".modes button")) btn.addEventListener("click", async () => {
-  const r = await fetch("/api/mode", { method: "POST", headers: { "content-type": "application/json", "x-studio-token": TOKEN }, body: JSON.stringify({ mode: btn.dataset.mode }) });
-  const t = $("toast");
-  const why = r.ok ? null : await r.json().catch(() => null);
-  t.textContent = r.ok ? ({ normal: "Agents share the computer again.", using: "Only light jobs start while you use it.", paused: "No new jobs start. Running jobs finish." })[btn.dataset.mode]
-    : why && why.error === "loosen" ? "To give agents more room, type " + why.how + " in your own terminal." : "That didn't work. Is Studio Lock still running?";
-  t.classList.add("on"); setTimeout(() => t.classList.remove("on"), 2600);
+  const mode = btn.dataset.mode;
+  try {
+    const r = await api("/api/mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode }) });
+    const why = r.ok ? null : await r.json().catch(() => null);
+    toast(r.ok ? { normal: "Agents share the computer again.", using: "Only light jobs start while you use it.", paused: "No new jobs start. Running jobs finish." }[mode]
+      : why && why.error === "loosen" ? "Only you can give agents more room: type " + CMD + " mode " + mode + " in your own terminal."
+      : r.status === 409 ? "The glass is broken. Type " + CMD + " restore in your own terminal." : "That didn't work. Is Studio Lock still running?");
+  } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
   tick();
 });
+
+layout();
 tick();
-setInterval(() => { if (!document.hidden) tick(); }, 4000);   // a tab in the background asks nothing
+let n = 0;
+setInterval(() => { if (document.hidden) return; tick(); if (view === "why" && ++n % 4 === 0) loadWhy(); }, 4000);   // a tab in the background asks nothing
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 </script>
 </body>
