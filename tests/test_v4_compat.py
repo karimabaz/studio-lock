@@ -364,9 +364,13 @@ class OwnerGate(Base):
         self.assertIn("ValueError: boom", whys[0])
         self.assertIn("the plan took", whys[1])
 
+V3_REFS = ("v3.0.0", "107f2bb", "origin/main")   # Studio Lock 3.0.0, the last MIT version, is commit 107f2bb
+
+
 def v3_source():
-    """Studio Lock 3.0.0 as released (the v3.0.0 tag, else origin/main), or None when git or the history is missing."""
-    for ref in ("v3.0.0", "origin/main"):
+    """Studio Lock 3.0.0 as released (the v3.0.0 tag, its commit 107f2bb, else origin/main), or None when git or the
+    history is missing. The commit stays right once v4 reaches main."""
+    for ref in V3_REFS:
         try:
             p = subprocess.run(["git", "-C", ROOT, "show", ref + ":studio_lock.py"], capture_output=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
@@ -492,7 +496,7 @@ class OldVersions(WithV3):
         self.assertEqual(self.cli("status", script=self.v3)[0] in (0, 1), True)
 
     def test_the_v3_suite_passes_against_v4(self):
-        for ref in ("v3.0.0", "origin/main"):          # CI has no tags, but main's tests are still the 3.0.0 tests
+        for ref in V3_REFS:                             # the repo has no tags: 3.0.0 is commit 107f2bb
             p = subprocess.run(["git", "-C", ROOT, "show", ref + ":tests/test_studio_lock.py"], capture_output=True,
                                timeout=30)
             if p.returncode == 0:
