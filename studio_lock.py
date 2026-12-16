@@ -362,13 +362,27 @@ def read_history(days=None, tail_bytes=8_000_000):
 # ---------------------------------------------------------------- config and detection (from Studio Lock 1)
 
 def raw_config(p):
+    """The config file as written, or a clear message and exit 2 when it is broken or the wrong shape (`run` then
+    runs the job unbooked: see main)."""
     try:
         with open(p, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except FileNotFoundError:
         return {"auto_detect": True, "resources": {}}
     except ValueError as e:
         sys.exit("studio_lock: %s is not valid JSON (%s)" % (p, e))
+    except OSError as e:
+        sys.exit("studio_lock: %s can't be read (%s)" % (p, e))
+    if not isinstance(data, dict):
+        sys.exit("studio_lock: %s should hold one JSON object ({...}), not %s; fix it or move it aside" % (
+            p, type(data).__name__))
+    for k, kind in (("resources", dict), ("machine", dict)):
+        if k in data and not isinstance(data[k], kind):
+            sys.exit("studio_lock: in %s, \"%s\" should be %s; fix it or remove it" % (
+                p, k, "an object ({...})" if kind is dict else "a list ([...])"))
+    if any(not isinstance(v, dict) for v in (data.get("resources") or {}).values()):
+        sys.exit("studio_lock: in %s, each entry of \"resources\" should be an object ({...})" % p)
+    return data
 
 
 def load_config(p):
@@ -1745,13 +1759,26 @@ def queued_at(q):
     return q.get("queued") or q.get("since")
 
 
+WAITER_GONE_MINUTES = 5         # a waiter whose process ended keeps its turn this long (time to ask again)
+
+
+def waiter_gone(q):
+    """A job that waited on purpose (run or claim --wait) whose waiting process ended and that hasn't asked again
+    for a few minutes: it no longer holds others back (its entry is forgotten later, as before)."""
+    if not q.get("wait_pid") or q.get("host") not in (None, socket.gethostname()):
+        return False
+    age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
+    return (age is None or age >= WAITER_GONE_MINUTES) and bool(proc_gone(q["wait_pid"], q.get("wait_pid_start")))
+
+
 def elders_before(b, me):
     """Waiting jobs that keep their place (fair turns), oldest first. Only ones that started waiting before this job
     count, or two long waiters and one free slot would each yield to the other forever (the kit's 3.0.1 fix). Times
     are compared as times, never as text: offsets can differ."""
     mine = next((q for q in b["queue"] if same(q, me)), None)
     my_since = (parse_time(mine.get("since")) if mine else None) or now()
-    out = [(parse_time(q.get("since")), q) for q in b["queue"] if not same(q, me) and q.get("lane") != "overnight"]
+    out = [(parse_time(q.get("since")), q) for q in b["queue"] if not same(q, me) and q.get("lane") != "overnight"
+           and not waiter_gone(q)]
     out = [(t, q) for t, q in out if t is not None and t < my_since
            and (now() - t).total_seconds() / 60 >= FAIR_AFTER_MINUTES]
     return [q for _, q in sorted(out, key=lambda x: x[0])]
@@ -1968,6 +1995,9 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         entry = dict({"owner": owner, "job": job, "type": task_type, "resources": names, "mem_gb": c["mem_gb"],
                       "gpu": c["gpu"], "expected_minutes": minutes, "waiting_on_purpose": blocked,
                       "host": socket.gethostname()}, **dict(cores, **extra))
+        waiter = blocked and via in ("run", "claim")    # the process waiting on purpose: is it still there?
+        entry.update(wait_pid=os.getpid() if waiter else None, wait_pid_start=pid_start(os.getpid()) if waiter
+                     else None)
         for x in ("gpu_gb", "gpu_shared"):
             if c.get(x):
                 entry[x] = c[x]
@@ -3749,15 +3779,15 @@ def week(days=7):
         k = r.get("kind")
         if k == "released":
             o["jobs"] += 1
-            o["hours"] += float(r.get("held_minutes") or 0) / 60
-            o["ran_long"] += 1 if float(r.get("off_by_minutes") or 0) > 0 else 0
+            o["hours"] += (_num(r.get("held_minutes")) or 0.0) / 60     # one bad row never breaks the report
+            o["ran_long"] += 1 if (_num(r.get("off_by_minutes")) or 0.0) > 0 else 0
             o["failed"] += 1 if r.get("outcome") not in (None, "ok") else 0
         elif k == "claimed":
-            o["waited_minutes"] += float(r.get("waited_minutes") or 0)
+            o["waited_minutes"] += _num(r.get("waited_minutes")) or 0.0
         elif k == "stale_cleared":
             o["stuck"] += 1
         elif k == "up":
-            down += float(r.get("down_minutes") or 0)
+            down += _num(r.get("down_minutes")) or 0.0
     owners.pop("?", None)
     for o in owners.values():
         o["hours"], o["waited_minutes"] = round(o["hours"], 1), round(o["waited_minutes"])
@@ -5851,7 +5881,13 @@ def read_ticket(tid):
     for attempt in range(20):
         try:
             with open(ticket_file(tid), encoding="utf-8") as f:
-                return json.load(f)
+                t = json.load(f)
+            if not isinstance(t, dict):
+                return None
+            t["id"] = tid                               # a damaged ticket reads as lost, never as a crash
+            if t.get("state") not in TICKET_LIVE + ("done", "failed", "lost") + TICKET_FINAL:
+                t["state"] = "lost"
+            return t
         except PermissionError:
             time.sleep(0.05)
         except (OSError, ValueError):
@@ -9170,9 +9206,21 @@ def main(argv=None):
     if a.config:                                        # the runner, keep-awake and the service read it too
         os.environ["STUDIO_LOCK_CONFIG"] = a.config
     cp = config_path(a.config)
-    if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True):
-        merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
-    cfg = load_config(cp)
+    try:
+        if a.cmd in ("status", "claim", "run", "start") and load_config(cp).get("auto_detect", True):
+            merge_detected(cp, quiet=(a.cmd != "status") or getattr(a, "json", False))
+        cfg = load_config(cp)
+    except SystemExit as e:                             # a broken config: `run` still runs the job (fail open)
+        if a.cmd != "run" or not command or not isinstance(e.code, str):
+            raise
+        why = e.code.replace("studio_lock: ", "", 1)
+        say("ran unbooked because the config can't be used (%s). Your command runs now without a booking." % why,
+            state="ran_unbooked", why=why)
+        try:
+            return subprocess.call(command, **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+        except OSError as e2:
+            say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
+            return 127
     if a.cmd in ("claim", "release") and not a.owner:
         ap.error("--owner is required (or set STUDIO_LOCK_OWNER)")
     try:

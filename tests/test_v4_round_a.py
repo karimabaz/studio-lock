@@ -746,5 +746,58 @@ class BoardRobust(Base):
         os.remove(m)
 
 
+class GoneWaiter(Base):
+    """Chaos F10: a waiter that waited on purpose and is gone no longer holds others back."""
+    def test_a_gone_waiter_stops_holding_the_line(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        q = {"owner": "w", "job": "big", "type": "build", "resources": [], "cpu": 8, "mem_gb": 45, "gpu": False,
+             "since": ago(40), "seen": ago(10), "waiting_on_purpose": True, "host": socket.gethostname(),
+             "wait_pid": dead.pid, "wait_pid_start": 1}
+        self.board(queue=[q])
+        code, out = self.cli("claim", "--owner", "a", "--job", "x", "--minutes", "5", "--pid", str(os.getpid()),
+                             "--mem", "8", "--cpu", "4")
+        self.assertEqual(code, 0, out)
+        self.board(queue=[dict(q, seen=sl.iso())])                     # it asked a moment ago: it keeps its turn
+        code, out = self.cli("claim", "--owner", "a", "--job", "y", "--minutes", "5", "--pid", str(os.getpid()),
+                             "--mem", "8", "--cpu", "4")
+        self.assertEqual(code, 75, out)
+        self.assertIn("waiting behind w", out)
+
+
+class WrongShapes(Base):
+    """Chaos F13 and security 12: wrong-shaped files never give a traceback; run still runs."""
+    def test_a_wrong_shaped_config_is_named_and_run_fails_open(self):
+        for bad in ([1, 2], {"resources": None}, {"machine": "big"}, {"resources": {"phone": "x"}}):
+            with open(os.path.join(self.home, "config.json"), "w") as f:
+                json.dump(bad, f)
+            code, out = self.cli("status")
+            self.assertNotIn("Traceback", out, bad)
+            self.assertIn("config.json", out)
+            code, out = self.cli("run", "--owner", "a", "--", *self.py("print('RAN')"))
+            self.assertEqual(code, 0, (bad, out))
+            self.assertIn("RAN", out)
+            self.assertIn("ran unbooked", out)
+
+    def test_a_ticket_without_a_state_reads_as_lost(self):
+        os.makedirs(os.path.join(self.home, "tickets"), exist_ok=True)
+        with open(os.path.join(self.home, "tickets", "t0000dead.json"), "w") as f:
+            json.dump({"owner": "a", "job": "j"}, f)
+        for args in (("ticket", "list"), ("ticket", "status", "t0000dead")):
+            code, out = self.cli(*args)
+            self.assertNotIn("Traceback", out, args)
+        self.assertIn("lost", self.cli("ticket", "list")[1])
+
+    def test_one_bad_history_row_never_breaks_the_report(self):
+        with open(os.path.join(self.home, "history.jsonl"), "w") as f:
+            f.write(json.dumps({"kind": "released", "time": sl.iso(), "owner": "a", "held_minutes": "lots",
+                                "off_by_minutes": [1]}) + "\n")
+            f.write(json.dumps({"kind": "claimed", "time": sl.iso(), "owner": "a", "waited_minutes": {}}) + "\n")
+        code, out = self.cli("status")
+        self.assertNotIn("Traceback", out)
+        self.in_home()
+        self.assertEqual(sl.week()["owners"]["a"]["jobs"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
