@@ -261,6 +261,25 @@ class FairTurns(Base):
             self.assertEqual(code, 0, out)
 
 
+class OwnerSwitch(Base):
+    def test_one_switch_with_the_kit(self):
+        kit = os.path.join(self.home, "B7Dev", "studio_owner.json")
+        env = {"STUDIO_LOCK_OWNER_FILE": kit}
+        self.assertEqual(self.cli("mode", "using", "--hours", "2", env=env)[0], 0)
+        with open(kit, encoding="utf-8") as f:
+            o = json.load(f)
+        self.assertEqual(sorted(o), ["by", "mode", "set", "until"])     # the kit's own format
+        self.assertEqual(o["mode"], "using")
+        with open(kit, "w", encoding="utf-8") as f:                    # the kit's admin board pauses
+            json.dump({"mode": "paused", "set": sl.iso(), "by": "Karim", "until": None}, f)
+        code, out = self.claim("a", "x", "--mem", "1", env=env)
+        self.assertEqual(code, 75)
+        self.assertIn("paused", out)                                    # the stricter of the two counts
+        self.assertEqual(self.claim("a", "x", "--mem", "1")[0], 75)      # without the variable: mode.json says using
+        self.assertEqual(self.cli("mode", "normal", env=env)[0], 0)
+        self.assertEqual(self.claim("a", "x", "--mem", "1", env=env)[0], 0)
+
+
 class SmallMachine(Base):
     def setUp(self):
         super().setUp()

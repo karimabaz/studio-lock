@@ -923,12 +923,22 @@ def is_light(c):
     return not c["gpu"] and c["cpu"] <= LIGHT[0] and c["mem_gb"] <= LIGHT[1]
 
 
-def mode_now():
-    """The person at the computer: {"mode": normal|using|paused, "set", "until"}. An expired mode reads as normal."""
+MODE_RANK = {"normal": 0, "using": 1, "paused": 2}
+
+
+def mode_files():
+    """Where the person's switch lives: mode.json, plus the file STUDIO_LOCK_OWNER_FILE names (the internal kit's
+    studio_owner.json), so the kit, its admin board and Studio Lock 4 share one switch."""
+    return [path("mode.json")] + [p for p in [os.environ.get("STUDIO_LOCK_OWNER_FILE")] if p]
+
+
+def _read_mode(p):
     try:
-        with open(path("mode.json"), encoding="utf-8") as f:
+        with open(p, encoding="utf-8") as f:
             o = json.load(f)
     except (OSError, ValueError):
+        return {"mode": "normal", "set": None, "until": None}
+    if not isinstance(o, dict):
         return {"mode": "normal", "set": None, "until": None}
     until = parse_time(o.get("until"))
     if o.get("mode") not in ("using", "paused"):
@@ -938,10 +948,21 @@ def mode_now():
     return o
 
 
+def mode_now():
+    """The person at the computer: {"mode": normal|using|paused, "set", "until"}. An expired mode reads as normal.
+    When there are two files (see mode_files), the stricter one counts."""
+    return max((_read_mode(p) for p in mode_files()), key=lambda o: MODE_RANK.get(o.get("mode"), 0))
+
+
 def set_mode(mode, hours=None, by="command line"):
     o = {"mode": mode, "set": iso(), "by": by,
          "until": iso(now() + datetime.timedelta(hours=hours)) if hours and mode != "normal" else None}
-    write_json(path("mode.json"), o)
+    for p in mode_files():                              # the kit's format: these four keys, compact JSON
+        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        tmp = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(o, f)
+        replace_retry(tmp, p)
     log_event("mode", mode=mode, until=o["until"], by=by)
     return o
 
