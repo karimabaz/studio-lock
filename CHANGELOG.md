@@ -7,7 +7,7 @@ shared one computer every day. The "Why" under each version is the story behind 
 
 - **License:** future versions are under the Apache License 2.0, which adds an explicit patent grant. Versions up to and including 3.0.0 stay under MIT. Still free and open source.
 - **Ownership:** B7 Collective LLC holds the copyright. The name and logo are B7 trademarks (see TRADEMARKS.md).
-- **Contributions:** outside contributions need the contributor agreement (CLA.md), so the project stays cleanly owned.
+- **Contributions:** welcome, with nothing to sign. By opening a pull request, your contribution is under Apache 2.0 and MIT (see CONTRIBUTING.md). Everyone who reports a bug or sends a fix is credited here.
 
 **Why:** Studio Lock is growing past a personal tool. A clear owner, a license companies are comfortable with, and a clear contribution path let it stay free and open for everyone while B7 keeps it healthy for the long term.
 
