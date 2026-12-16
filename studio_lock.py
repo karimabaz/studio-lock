@@ -14019,9 +14019,8 @@ def setup_redact(text):
 
 
 def _shown(p):
-    """The path as shown, with where a link really leads."""
-    real = os.path.realpath(p)
-    return p if os.path.normcase(real) == os.path.normcase(os.path.abspath(p)) else "%s (link to %s)" % (p, real)
+    """The path as shown, with where it really leads when the file itself is a link."""
+    return "%s (link to %s)" % (p, os.path.realpath(p)) if os.path.islink(p) else p
 
 
 def _diff(p, old, new):

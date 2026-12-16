@@ -497,7 +497,7 @@ class Service(SetupBase):
         p = self.plan()
         os.makedirs(os.path.dirname(p["file"]), exist_ok=True)
         with open(p["file"], "w", encoding=p.get("encoding", "utf-8")) as f:
-            f.write(p["text"].replace("Studio Lock", "My own thing"))
+            f.write("my own line\n" + p["text"])
         code, out = self.run_setup(tools=["amp"])
         self.assertIn("isn't Studio Lock's, so it was left alone", out)
         code, out = self.run_setup(undo=True)
