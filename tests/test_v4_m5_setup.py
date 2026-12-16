@@ -327,18 +327,6 @@ class SetupAndUndo(SetupBase):
         code, out = self.run_setup(undo=True)
         self.assertIn("Nothing to undo", out)
 
-    def plant(self, path, fmt, spans=None, kind="edited", before=None, after=None, sign=False):
-        """A record written by something other than setup (signed with the real key when sign=True)."""
-        cur = _read(path)
-        rec = {"path": path, "format": fmt, "tools": ["claude"], "kind": kind, "before_sha256": before,
-               "after_sha256": after or (sl._sha(cur) if cur is not None else None), "spans": spans or [],
-               "created_keys": [], "created_dirs": [], "clean": True}
-        if sign:
-            rec["sig"] = sl._setup_sign(rec)
-        os.makedirs(sl.setup_dir(), exist_ok=True)
-        with open(os.path.join(sl.setup_dir(), "manifest.json"), "w") as f:
-            json.dump({"version": 2, "files": {sl._setup_key(path): rec}}, f)
-
     def test_a_planted_record_never_deletes_or_cuts_anyones_files(self):
         settings = self.h(".claude", "settings.json")
         text = '{"permissions": {"deny": ["Bash(rm -rf *)"]}}\n'
