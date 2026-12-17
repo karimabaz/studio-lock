@@ -432,14 +432,14 @@ class ReviewFixes(unittest.TestCase):
     def test_1_person_checks_fail_closed_in_an_editor_terminal(self):
         self.assertIsNone(self.under(self.EDITOR, 10, sl.parent_agent))          # labeling: nobody
         self.assertEqual(self.under(self.EDITOR, 10, sl.by_whom), "agent")       # the person's checks: refuse
-        self.assertEqual(self.under(self.EDITOR, 10, sl.agent_here), "antigravity")
+        self.assertEqual(self.under(self.EDITOR, 10, sl.agent_here)[0], "antigravity")
         ok, why = self.under(self.EDITOR, 10, lambda: sl.person_confirms("x", check_terminal=False))
         self.assertFalse(ok)
-        self.assertIn("outside", why)                                            # says where to go instead
+        self.assertIn("Open a new terminal yourself", why)                       # says where to go instead
 
     def test_1_the_walk_goes_on_past_an_editor(self):
         self.assertEqual(self.under(self.NESTED, 10, sl.parent_agent), "aider")
-        self.assertIn(self.under(self.NESTED, 10, sl.agent_here), ("aider", "antigravity"))
+        self.assertIn(self.under(self.NESTED, 10, sl.agent_here)[0], ("aider", "antigravity"))
 
     def test_1_a_plain_terminal_is_still_the_person(self):
         rows = [(10, 9, "-bash"), (9, 8, "/usr/libexec/gnome-terminal-server"), (8, 1, "/sbin/init")]
@@ -558,7 +558,8 @@ class ReviewFixes(unittest.TestCase):
     def test_7_forwarded_values_keep_their_source(self):
         a = argparse.Namespace(report_agent="codex", report_model="gpt-5", report_effort=None,
                                report_version="0.99.0", report_src="agent:env,model:reported,agent_version:env")
-        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1"), clear=True), \
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", STUDIO_LOCK_FROM_WSL="1"),
+                             clear=True), \
                 mock.patch.object(sl, "parent_agent", lambda: None):
             i = sl.agent_info("Crescent Lands", own=True, a=a)
         self.assertEqual(i, {"agent": "codex", "agent_version": "0.99.0", "model": "gpt-5",
@@ -576,6 +577,121 @@ class ReviewFixes(unittest.TestCase):
             self.assertEqual(sl.env_agent({"GOOSE_TERMINAL": "1", "AGENT": "goose"}), "goose")
             self.assertEqual(sl.env_agent({"AGENT": "goose"}), "goose")
         self.assertEqual(sl.ai_fields({"agent": "goose"})["ai"], "Goose")
+
+
+
+class FollowUps(Base):
+    """Follow-ups after afb7d11: each failing first."""
+
+    def test_f1_the_refusal_names_the_cause(self):
+        with mock.patch.dict(os.environ, clean(AGENT="1"), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: None):
+            name, why = sl.agent_here()
+            self.assertIn("the variable AGENT is set here (AGENT=1)", why)
+            ok, msg = sl.person_confirms("x", check_terminal=False)
+            self.assertFalse(ok)
+            self.assertIn("looks like an agent's shell: the variable AGENT is set here (AGENT=1)", msg)
+            self.assertIn("Only the person at this computer changes priorities", msg)
+            self.assertIn("Open a new terminal yourself", msg)
+            self.assertIn("not from an agent or a window an agent opened", msg)
+        with mock.patch.dict(os.environ, clean(), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: "antigravity"):
+            name, why = sl.agent_here()
+            self.assertEqual(name, "antigravity")
+            self.assertIn("an agent program (antigravity) is among this command's parent processes", why)
+            self.assertIn("an editor's built-in terminal counts as its agent's", why)
+        with mock.patch.dict(os.environ, clean(), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: None):
+            self.assertIsNone(sl.agent_here())
+
+    def forwarded(self, env, parent=None):
+        a = argparse.Namespace(report_agent="claude", report_model="opus", report_effort=None,
+                               report_version="2.1.1", report_src="agent:env,model:reported,agent_version:env")
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", **env), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: parent):
+            return sl.agent_info("x", own=True, a=a)
+
+    def test_f2_forwarded_sources_only_from_wsl_forwarding(self):
+        i = self.forwarded({})
+        self.assertEqual(i["agent_src"]["agent"], "reported")            # anyone can pass the flag: a report
+        self.assertNotIn("agent_version", i)
+        i = self.forwarded({"STUDIO_LOCK_FROM_WSL": "1"})
+        self.assertEqual((i["agent"], i["agent_src"]["agent"], i["agent_version"]), ("claude", "env", "2.1.1"))
+        i = self.forwarded({"STUDIO_LOCK_FROM_WSL": "1", "CODEX_THREAD_ID": "019a"})   # local detection wins
+        self.assertEqual((i["agent"], i["agent_src"]["agent"], i["agent_reported"]), ("codex", "env", "claude"))
+
+    def test_f3_windows_parent_paths_come_from_the_image_name(self):
+        t = {10: [9, None, None, "claude.exe"], 9: [8, None, None, "x.exe"], 8: [1, None, None, "y.exe"]}
+        images = {10: "C:\\Users\\k\\.local\\bin\\claude.exe", 9: "\\\\?\\GLOBALROOT\\claude.exe",
+                  8: "\\\\server\\share\\claude.exe"}
+        with mock.patch.object(sl, "_PROC_DIRECT", False), mock.patch.object(sl, "IS_WIN", True), \
+                mock.patch.object(sl, "proc_table", lambda: t), mock.patch.object(sl.os, "getppid", lambda: 10), \
+                mock.patch.object(sl, "full_command", lambda pid: "C:\\evil\\claude.exe --x"), \
+                mock.patch.object(sl, "_win_image", lambda pid: images.get(pid)):
+            self.assertEqual(sl._parent_programs(), ["C:\\Users\\k\\.local\\bin\\claude.exe"])
+
+    @unittest.skipIf(os.name == "nt", "a symbolic link needs special rights on Windows")
+    def test_f4_the_version_output_file_is_never_a_planted_link(self):
+        self.in_home()
+        victim = os.path.join(self.home, "victim.txt")
+        with open(victim, "w") as f:
+            f.write("keep me")
+        os.symlink(victim, os.path.join(self.home, "agent_version.%d.out" % os.getpid()))
+        prog = os.path.join(self.home, "fakeclaude")
+        with open(prog, "w") as f:
+            f.write("#!/bin/sh\necho 9.9.9\n")
+        os.chmod(prog, 0o755)
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_NO_AGENT_VERSION": ""}), \
+                mock.patch.object(sl, "agent_exe", lambda p, parents=None: prog):
+            os.environ.pop("STUDIO_LOCK_NO_AGENT_VERSION", None)
+            self.assertEqual(sl.agent_version("claude"), ("9.9.9", "self"))
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep me")
+        left = [n for n in os.listdir(self.home) if n.startswith("agent_version") and n.endswith(".out")]
+        self.assertEqual(left, ["agent_version.%d.out" % os.getpid()])  # ours is gone; the planted link stays
+
+    def test_f5_the_agent_is_read_before_the_tickets_lock(self):
+        self.in_home()
+        held, seen, real = [], [], sl.BoardLock
+
+        class Spy:
+            def __init__(self, *a, **k):
+                self.lock = real(*a, **k)
+
+            def __enter__(self):
+                got = self.lock.__enter__()
+                held.append(1)
+                return got
+
+            def __exit__(self, *e):
+                held.pop()
+                return self.lock.__exit__(*e)
+
+        def info(*a, **k):
+            seen.append(bool(held))
+            return {"agent": "codex"}
+        a = argparse.Namespace(owner="o", job="j", minutes=5, task_type="other", resources=[], cpu=None, mem=None,
+                               gpu=False, priority=None, overnight=False, pausable=False, ready_by=None, origin=None)
+        old = os.getcwd()
+        os.chdir(self.cwd)
+        self.addCleanup(os.chdir, old)
+        with mock.patch.object(sl, "BoardLock", Spy), mock.patch.object(sl, "agent_info", info), \
+                mock.patch.object(sl, "spawn_runner", lambda t, c: None), \
+                mock.patch.object(sl, "say", lambda *x, **k: None):
+            t = sl.start_ticket(sl.load_config(sl.config_path()), a, [sys.executable, "-c", "pass"], None)
+        self.assertEqual(t["agent_info"], {"agent": "codex"})
+        self.assertTrue(seen)
+        self.assertEqual(seen, [False] * len(seen))
+
+    def test_f6_an_unknown_name_before_the_at_is_no_agent(self):
+        for owner in ("karim@base", "agent-1@app", "me@home", "web@site"):
+            self.assertIsNone(sl.owner_agent(owner), owner)
+            self.assertIsNone(sl.agent_of(owner), owner)
+        self.assertEqual(sl.owner_agent("codex-2@app"), "codex")
+        self.assertEqual(sl.owner_agent("claude@app"), "claude")
 
 
 if __name__ == "__main__":

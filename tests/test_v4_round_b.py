@@ -229,7 +229,7 @@ class SmallGaps(Base):
         with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
             ok, why = sl.person_confirms("mode becomes normal", does="loosens the mode")
         self.assertFalse(ok)
-        self.assertIn("only the person at this computer loosens the mode", why)
+        self.assertIn("Only the person at this computer loosens the mode", why)
 
     def test_sshpass_passwords_are_redacted(self):
         for text in ("sshpass -p hunter2 ssh host", "sshpass -phunter2 ssh host", "SSHPASS -p hunter2 scp a b:"):

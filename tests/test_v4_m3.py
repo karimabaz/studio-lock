@@ -445,7 +445,7 @@ class Priorities(Base):
         self.assertEqual(code, 1)
         self.assertIn("not changed", out)
         code, out = self.cli("priority", "set", "owner", "me", "urgent", env={"CLAUDECODE": "1"})
-        self.assertIn("runs inside an agent (claude)", out)
+        self.assertIn("looks like an agent's shell: the variable CLAUDECODE is set here (CLAUDECODE=1)", out)
         self.assertFalse(os.path.exists(os.path.join(self.home, "priorities.json")))
 
     def test_a_hand_edited_file_is_ignored(self):

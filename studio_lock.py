@@ -503,6 +503,8 @@ def _win_api():
                                                  ctypes.POINTER(ctypes.c_size_t)], wintypes.BOOL),
                           (k.OpenJobObjectW, [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR], H),
                           (k.IsProcessInJob, [H, H, ctypes.POINTER(wintypes.BOOL)], wintypes.BOOL),
+                          (k.QueryFullProcessImageNameW, [H, wintypes.DWORD, wintypes.LPWSTR,
+                                                          ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
                           (nt.NtQueryInformationProcess, [H, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
                                                           ctypes.POINTER(wintypes.ULONG)], ctypes.c_long)):
         fn.argtypes, fn.restype = args, res
@@ -526,6 +528,21 @@ def _win_cmdline(pid):
             return ""
         u = w["USTR"].from_buffer(buf)
         return ctypes.wstring_at(u.Buffer, u.Length // 2) if u.Buffer else ""
+    finally:
+        k.CloseHandle(h)
+
+
+def _win_image(pid):
+    """A process's program file, its full Win32 path (QueryFullProcessImageNameW), or ""."""
+    w = _win_api()
+    ctypes, k = w["ctypes"], w["k"]
+    h = k.OpenProcess(0x1000, False, pid)               # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        size = w["wintypes"].DWORD(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        return buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
     finally:
         k.CloseHandle(h)
 
@@ -3238,7 +3255,7 @@ def owner_agent(owner):
     for n in AGENT_NAMES_LONGEST:                       # codex-2@app, claude-review@app
         if head.startswith(n + "-"):
             return AGENT_PROGRAM_NAMES.get(n, n)
-    return head[:30]
+    return None                                         # karim@base names a person, not an agent
 
 
 _DETECTED = {}
@@ -3314,7 +3331,7 @@ def _parent_programs(levels=8):
     """The full paths of this process's parent programs, nearest first (best effort; [] when unknown)."""
     out = []
     try:
-        if sys.platform.startswith("linux"):
+        if _PROC_DIRECT:
             pid = os.getppid()
             for _ in range(levels):
                 if pid <= 1:
@@ -3330,10 +3347,9 @@ def _parent_programs(levels=8):
             for _ in range(levels):
                 if pid not in t or pid <= 0:
                     break
-                words = (full_command(pid) or "").strip()
-                first = words[1:].split('"', 1)[0] if words.startswith('"') else words.split(" ", 1)[0]
-                if first:
-                    out.append(first)
+                image = _win_image(pid) or ""             # the program file itself, never its command line
+                if image and not image.startswith("\\\\"):  # \\?\ and \\server\ paths are not taken
+                    out.append(image)
                 pid = t[pid][0]
     except (OSError, ValueError, IndexError):
         pass
@@ -3348,7 +3364,7 @@ def agent_exe(prog, parents=None):
     for p in (_parent_programs() if parents is None else parents):
         base, ext = os.path.splitext(os.path.basename(p))
         if base.lower() == prog and (ext.lower() in exts or not IS_WIN and not ext) and os.path.isabs(p) \
-                and os.path.isfile(p):
+                and not p.startswith("\\\\") and os.path.isfile(p):
             return p
     try:
         here = os.path.normcase(os.path.realpath(os.getcwd()))
@@ -3364,36 +3380,35 @@ def agent_exe(prog, parents=None):
     return None
 
 
-def _run_version(argv, out):
-    """Run argv with its output to the file `out` (not a pipe a grandchild could hold open), at most
+def _run_version(argv, f):
+    """Run argv with its output to the open file `f` (not a pipe a grandchild could hold open), at most
     AGENT_VERSION_SECONDS; on a timeout the whole process tree is ended. The output's text, or None."""
-    with open(out, "w", encoding="utf-8") as f:
-        kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        if IS_WIN:
-            kw["creationflags"] = 0x08000000 | 0x00000200   # no window; its own process group
-        else:
-            kw["start_new_session"] = True
-        p = subprocess.Popen(argv, **kw)
+    kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if IS_WIN:
+        kw["creationflags"] = 0x08000000 | 0x00000200   # no window; its own process group
+    else:
+        kw["start_new_session"] = True
+    p = subprocess.Popen(argv, **kw)
+    try:
+        p.wait(timeout=AGENT_VERSION_SECONDS)
+    except subprocess.TimeoutExpired:
         try:
-            p.wait(timeout=AGENT_VERSION_SECONDS)
-        except subprocess.TimeoutExpired:
-            try:
-                if IS_WIN:
-                    subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
-                                   capture_output=True, timeout=15, creationflags=0x08000000)
-                else:
-                    import signal
-                    os.killpg(p.pid, signal.SIGKILL)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            try:
-                p.kill()
-                p.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            return None
-    with open(out, encoding="utf-8", errors="replace") as f:
-        return f.read(4000)
+            if IS_WIN:
+                subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
+                               capture_output=True, timeout=15, creationflags=0x08000000)
+            else:
+                import signal
+                os.killpg(p.pid, signal.SIGKILL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            p.kill()
+            p.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+    f.seek(0)
+    return f.read(4000).decode("utf-8", "replace")
 
 
 def agent_version(agent):
@@ -3426,17 +3441,21 @@ def agent_version(agent):
             return None, None
         found, prog_path = None, agent_exe(prog)
         if prog_path:
-            out = path("agent_version.%d.out" % os.getpid())
-            try:
-                text = _run_version((list(prog_path) if isinstance(prog_path, list) else [prog_path]) +
-                                    ["--version"], out)
+            import tempfile
+            out = None
+            try:                                        # a new file of our own (0600, never an existing name or link)
+                fd, out = tempfile.mkstemp(prefix="agent_version.", suffix=".out", dir=home_dir())
+                with os.fdopen(fd, "w+b") as f:
+                    text = _run_version((list(prog_path) if isinstance(prog_path, list) else [prog_path]) +
+                                        ["--version"], f)
                 m = re.search(r"\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.]+)?", text or "")
                 found = m.group(0) if m else None
             except (OSError, subprocess.SubprocessError, ValueError):
                 found = None
             finally:
                 try:
-                    os.remove(out)
+                    if out:
+                        os.remove(out)
                 except OSError:
                     pass
         if found:
@@ -3446,6 +3465,9 @@ def agent_version(agent):
             except OSError:
                 pass
     return (agent_value(seen[agent]), "self") if seen.get(agent) else (None, None)
+
+
+FORWARDED = {}          # {"wsl": True} while a claim forwarded from Studio Lock on the WSL side is handled
 
 
 def _forwarded_src(text):
@@ -3479,8 +3501,10 @@ def agent_info(owner, own=False, a=None):
                (agent_value(os.environ.get("STUDIO_LOCK_" + k.upper())) if own else None)
                for k in ("agent", "model", "effort")}
         said = agent_name(rep["agent"]) or (agent_value(rep["agent"], lower=True) if rep["agent"] else None)
-        fwd = _forwarded_src(getattr(a, "report_src", None) if a is not None else None)
-        if fwd:                                         # told by Studio Lock on the WSL side: as it was there
+        fwd = _forwarded_src(getattr(a, "report_src", None) if a is not None else None) if (
+            os.environ.get("STUDIO_LOCK_FROM_WSL") or FORWARDED.get("wsl")) else {}
+        local = detected_agent()[0] if fwd and own else None
+        if fwd and (not local or local == said):        # told by Studio Lock on the WSL side: as it was there
             out = {"agent": said}
             for k, v in (("agent", said), ("agent_version", agent_value(getattr(a, "report_version", None))),
                          ("model", rep["model"]), ("effort", rep["effort"])):
@@ -8210,20 +8234,31 @@ def save_priorities(data):
 
 
 def agent_here():
-    """The agent this command runs inside (from its environment or its parent processes), or None. A marker that
-    names no agent (or a person's terminal an agent's editor marks) still counts: the person's checks fail closed."""
-    weak = next((a for k, a in AGENT_ENV if k in AGENT_WEAK_ENV and os.environ.get(k)), None)
-    return detected_agent()[0] or weak or parent_any_agent() or ("an agent" if any_agent_env() else None)
+    """(agent, why) when this command runs inside an agent, from its environment or its parent processes, else None.
+    `why` names the cause for the person. A marker that names no agent (or a person's terminal in an agent's editor)
+    still counts: the person's checks fail closed."""
+    env = os.environ
+    keys = ([k for k, _ in AGENT_ENV] + list(AGENT_NAMED_ENV) + list(AGENT_ANY_ENV) + list(AGENT_STRONG_CLAUDE))
+    k = next((k for k in keys if env.get(k)), None)
+    if k:
+        name = env_agent() or dict(AGENT_ENV).get(k) or agent_name(env.get(k)) or "an agent"
+        return name, "the variable %s is set here (%s=%s)" % (k, k, agent_value(env[k]) or "***")
+    name = parent_agent_cached() or parent_any_agent()
+    if name:
+        return name, ("an agent program (%s) is among this command's parent processes; an editor's built-in "
+                      "terminal counts as its agent's" % name)
+    return None
 
 
 def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does="changes priorities"):
     """(True, None) once the person typed the shown word at this computer's own terminal, else (False, why). `does`
     names what only the person may do, for the refusal."""
-    agent = agent_here()
-    if agent:
-        return False, ("this runs inside an agent (%s), and only the person at this computer %s. Run it in your own "
-                       "terminal, outside any agent or its editor (an editor's built-in terminal counts as the "
-                       "agent's)" % (agent, does))
+    here = agent_here()
+    if here:
+        return False, ("this looks like an agent's shell: %s. Only the person at this computer %s. Open a new "
+                       "terminal yourself (%s, not from an agent or a window an agent opened) and run it there" % (
+                           here[1], does, "Start menu or desktop" if IS_WIN else "from the Dock or Spotlight" if
+                           sys.platform == "darwin" else "from your desktop's menu"))
     if check_terminal and not (_tty(sys.stdin) and (not IS_WIN or _win_console_in())):
         return False, "it has to be typed in your own terminal (standard input isn't one)"
     word = secrets.choice(CONFIRM_WORDS)
@@ -8816,14 +8851,15 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
         say("BUSY, %s. Nothing was queued. Do other work; ask `studio_lock status` later." % why, state="busy",
             why=why, exit_code=BUSY)
         return None
+    who = agent_info(a.owner, own=True, a=a)            # before the lock: it may ask the agent's --version
     try:
         try:
             with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
-                return _start_ticket(cfg, a, command, cmd_key, busy_why)
+                return _start_ticket(cfg, a, command, cmd_key, busy_why, who)
         except BoardError as e:
             if e.kind == "disk":
                 raise OSError(errno.ENOSPC, str(e))
-            return _start_ticket(cfg, a, command, cmd_key, busy_why)
+            return _start_ticket(cfg, a, command, cmd_key, busy_why, who)
     except OSError as e:
         why = disk_full_text() if disk_full(e) else "its ticket can't be written (%s)" % e
         say("BUSY, %s. Nothing was queued. Next: run it with `studio_lock run -- ...`, or try again later." % why,
@@ -8835,7 +8871,7 @@ TICKETS_PER_OWNER = 8           # live (waiting or running) tickets one owner ma
 TICKETS_TOTAL = 64              # and everyone together: each is a process of its own
 
 
-def _start_ticket(cfg, a, command, cmd_key, busy_why):
+def _start_ticket(cfg, a, command, cmd_key, busy_why, who=None):
     cwd = os.getcwd()
     t = live_ticket(a.owner, command)
     if t:
@@ -8856,7 +8892,8 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
          "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
          "command": redact(" ".join(str(x) for x in command))[:300], "command_hash": command_hash(command, cwd),
          "cwd": cwd, "level": getattr(a, "priority", None), "project": project_of(cwd),
-         "origin": getattr(a, "origin", None), "agent_info": agent_info(a.owner, own=True, a=a),
+         "origin": getattr(a, "origin", None),
+         "agent_info": who if who is not None else agent_info(a.owner, own=True, a=a),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "created": iso(), "host": socket.gethostname(), "v": __version__}
@@ -14267,7 +14304,9 @@ def main(argv=None):
             return 0 if room and s["mode"]["mode"] == "normal" else 1
         if a.cmd == "claim":
             via = "run" if os.environ.pop("STUDIO_LOCK_VIA", "") == "run" else "claim"   # a run from WSL
-            extra = dict(job_extra(a), stand_in=True if os.environ.pop("STUDIO_LOCK_FROM_WSL", "") else None)
+            from_wsl = os.environ.pop("STUDIO_LOCK_FROM_WSL", "")
+            FORWARDED["wsl"] = bool(from_wsl)            # its agent fields keep the sources they had there
+            extra = dict(job_extra(a), stand_in=True if from_wsl else None)
             h = claim(cfg, a.owner, a.job, a.minutes, a.pid, a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait,
                       via=via, cmd_key=a.cmd_key, extra=extra)
             if not h:
