@@ -1616,9 +1616,111 @@ def _mem():
             for line in f:
                 k, v = line.split(":", 1)
                 vals[k] = int(v.split()[0]) / 2 ** 20
-        return vals.get("MemTotal"), vals.get("MemAvailable")
+        return cgroup_memory(vals.get("MemTotal"), vals.get("MemAvailable"))
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
         return None, None
+
+
+# Linux containers and limited slices: a Docker or Podman container started with a memory or processor limit, a dev
+# container, an agent's sandbox, or a systemd slice with MemoryMax, is a smaller computer than /proc/meminfo and the
+# processor count say. The limit of the cgroup this process runs in (and of every cgroup above it) is read, cgroup v2
+# (memory.max, memory.high, cpu.max) or v1 (memory.limit_in_bytes, cpu.cfs_quota_us), and the smaller size wins.
+CG_ROOT = ""                    # a prefix for /proc/self/cgroup and /sys/fs/cgroup (tests point it at a made-up tree)
+CG_NO_LIMIT = 2 ** 60           # v1 says "no limit" with a huge number
+
+
+def _cg_read(p):
+    try:
+        with open(CG_ROOT + p, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _cg_dirs(base, rel):
+    """The cgroup's own folder and each one above it, up to the mount (inside a container the cgroup's path may not
+    exist under the mount, which is then the container's own cgroup)."""
+    rel = (rel or "/").strip("/")
+    out = []
+    while True:
+        d = base + ("/" + rel if rel else "")
+        if os.path.isdir(CG_ROOT + d):
+            out.append(d)
+        if not rel:
+            return out
+        rel = rel.rpartition("/")[0]
+
+
+def cgroup_limits():
+    """{"memory_gb": limit or None, "used_gb": in use (without reclaimable cache) or None, "cores": limit or None}
+    of the cgroup this process runs in, on Linux; all None where there is no limit or nothing can be read."""
+    out = {"memory_gb": None, "used_gb": None, "cores": None}
+    if not sys.platform.startswith("linux"):
+        return out
+    rows = [line.split(":", 2) for line in (_cg_read("/proc/self/cgroup") or "").splitlines() if line.count(":") >= 2]
+    v2 = next((r[2] for r in rows if r[0] == "0" and r[1] == ""), None)
+    v1 = {c: r[2] for r in rows if r[1] for c in r[1].split(",")}
+    mem, cpu = [], []
+    try:
+        if "memory" in v1 or "cpu" in v1:
+            for d in _cg_dirs("/sys/fs/cgroup/memory", v1.get("memory")) if "memory" in v1 else []:
+                lim = int(_cg_read(d + "/memory.limit_in_bytes") or CG_NO_LIMIT)
+                if lim < CG_NO_LIMIT:
+                    mem.append(lim)
+                if out["used_gb"] is None and _cg_read(d + "/memory.usage_in_bytes"):
+                    st = dict(x.split() for x in (_cg_read(d + "/memory.stat") or "").splitlines() if " " in x)
+                    out["used_gb"] = max(0, int(_cg_read(d + "/memory.usage_in_bytes")) -
+                                         int(st.get("total_inactive_file", 0))) / 2 ** 30
+            for name in ("cpu,cpuacct", "cpu"):
+                for d in _cg_dirs("/sys/fs/cgroup/" + name, v1.get("cpu")) if "cpu" in v1 else []:
+                    q, per = _cg_read(d + "/cpu.cfs_quota_us"), _cg_read(d + "/cpu.cfs_period_us")
+                    if q and per and int(q) > 0 and int(per) > 0:
+                        cpu.append(int(q) / int(per))
+                if cpu:
+                    break
+        elif v2 is not None:
+            for i, d in enumerate(_cg_dirs("/sys/fs/cgroup", v2)):
+                for f in ("memory.max", "memory.high"):
+                    v = _cg_read(d + "/" + f)
+                    if v and v.isdigit():
+                        mem.append(int(v))
+                if i == 0 and (_cg_read(d + "/memory.current") or "").isdigit():
+                    st = dict(x.split() for x in (_cg_read(d + "/memory.stat") or "").splitlines() if " " in x)
+                    out["used_gb"] = max(0, int(_cg_read(d + "/memory.current")) -
+                                         int(st.get("inactive_file", 0))) / 2 ** 30
+                q = (_cg_read(d + "/cpu.max") or "").split()
+                if len(q) == 2 and q[0].isdigit() and q[1].isdigit() and int(q[1]) > 0:
+                    cpu.append(int(q[0]) / int(q[1]))
+    except (ValueError, IndexError):
+        pass
+    if mem:
+        out["memory_gb"] = min(mem) / 2 ** 30
+    else:
+        out["used_gb"] = None                           # no limit: the system's own numbers say it all
+    if cpu:
+        out["cores"] = max(1, int(math.ceil(min(cpu) - 0.01)))
+    return out
+
+
+def cgroup_memory(total, avail):
+    """(total GB, available GB) as the system says them, made smaller by this cgroup's memory limit if it has one."""
+    lim = cgroup_limits()
+    if lim["memory_gb"] is None or total is None or lim["memory_gb"] >= total:
+        return total, avail
+    room = lim["memory_gb"] - (lim["used_gb"] or 0.0)
+    return lim["memory_gb"], max(0.0, min(avail if avail is not None else room, room))
+
+
+def usable_cores():
+    """The processors this process may use: the count, made smaller by its affinity (taskset, a cpuset) and its
+    cgroup's processor limit (a container's --cpus)."""
+    n = os.cpu_count() or 2
+    try:
+        n = min(n, len(os.sched_getaffinity(0)) or n)
+    except (AttributeError, OSError):
+        pass
+    lim = cgroup_limits()["cores"]
+    return max(1, min(n, lim) if lim else n)
 
 
 def mem_state():
@@ -1727,10 +1829,10 @@ def gpu_percent():
             rows = [line for line in out if line.startswith('"') and not line.startswith('"(PDH')]
             vals = [float(v.strip('"')) for v in rows[-1].split(",")[1:] if re.match(r'^"?[\d.]+"?$', v)]
             return round(min(100.0, sum(vals)), 1) if vals else 0.0
-        if exe("nvidia-smi"):
-            out = subprocess.run([exe("nvidia-smi"), "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
-                                 capture_output=True, text=True, timeout=8).stdout.split()
-            return float(out[0]) if out else None
+        if nvidia_smi_here():                           # the busiest chip; "[N/A]" is no reading
+            code, out = nvidia_smi("--query-gpu=utilization.gpu", "--format=csv,noheader,nounits")
+            got = [v for v in (nv_number(x) for x in out.splitlines()) if v is not None] if code == 0 else []
+            return max(got) if got else None
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         pass
     return None
@@ -1896,7 +1998,7 @@ def machine(cfg, v4=False, present=False):
     """The computer's size and the shares. `present` (the person is at the computer): their share grows, so fewer
     new jobs start; running jobs are never touched."""
     m = cfg.get("machine") or {}
-    cores = int(os.environ.get("STUDIO_LOCK_CORES") or m.get("cores") or os.cpu_count() or 2)
+    cores = int(os.environ.get("STUDIO_LOCK_CORES") or m.get("cores") or usable_cores())
     mem = float(os.environ.get("STUDIO_LOCK_MEMORY_GB") or m.get("memory_gb") or _mem()[0] or 8)
     keep_c = int(m.get("keep_cores", max(1, round(cores * 0.25))))
     keep_m = float(m.get("keep_memory_gb", max(4.0, round(mem * 0.25))))
@@ -2706,6 +2808,14 @@ STATS_SAVE_BYTES = 64 * 1024   # the stats cache file is rewritten once this muc
 _STATS = {}                    # this process's copy: the history it was folded from, and how far
 
 
+def file_sig(p):
+    """What changes whenever a file is written: its size, time and identity. On Windows the clock behind file times
+    ticks about every 15 ms, so two writes in one tick (same size) look unchanged by size and time alone; a file
+    replaced by a new one (write_json, a rotated history) has a new identity."""
+    st = os.stat(p)
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
 def learned_stats():
     """What the history has taught so far: this process's copy while the history is unchanged, brought up to date
     in memory when it grew; else the cache file, brought up to date. The cache file is rewritten only after
@@ -2717,11 +2827,11 @@ def learned_stats():
         info = None
     m = _STATS
     if info is not None and m.get("hp") == (hp, home_dir()):
-        if m["key"] == (info.st_size, info.st_mtime):
+        if m["key"] == (info.st_size, info.st_mtime, info.st_ino):
             return m["st"]
         if m["size"] <= info.st_size and m["head_len"] and _head(hp, m["head_len"]) == m["head"]:
             end = _fold(m["st"], hp, m["size"])         # the same file, grown: fold only the new lines
-            m.update(size=end, key=(info.st_size, info.st_mtime) if end == info.st_size else None)
+            m.update(size=end, key=(info.st_size, info.st_mtime, info.st_ino) if end == info.st_size else None)
             if end - m["saved"] >= STATS_SAVE_BYTES:
                 _save_stats(m, info)
             return m["st"]
@@ -2732,7 +2842,8 @@ def learned_stats():
 def _save_stats(m, info):
     try:
         write_json(path("history.stats.json"), {"v": STATS_VERSION, "size": m["size"], "mtime": info.st_mtime if
-                                                m["size"] == info.st_size else None, "head_len": m["head_len"],
+                                                m["size"] == info.st_size else None, "ino": info.st_ino,
+                                                "head_len": m["head_len"],
                                                 "head": m["head"], "stats": m["st"]})
         m["saved"] = m["size"]
     except OSError:
@@ -2752,7 +2863,8 @@ def _stats_from_file(hp, info):
     if info is None:
         return cache.get("stats") or _stats_fresh()
     n = int(cache.get("head_len") or 0)
-    if cache.get("size") == info.st_size and cache.get("mtime") == info.st_mtime:
+    if cache.get("size") == info.st_size and cache.get("mtime") == info.st_mtime and cache.get("ino") in (
+            None, info.st_ino):                         # (a cache from before "ino": size and time, as then)
         st, start, saved = cache["stats"], info.st_size, info.st_size
     elif cache and n and _head(hp, n) == cache.get("head") and cache.get("size", 0) <= info.st_size:
         st, start, saved = cache["stats"], cache["size"], cache["size"]   # the same file, grown: the new lines
@@ -2765,7 +2877,8 @@ def _stats_from_file(hp, info):
     end = _fold(st, hp, start)
     n = min(256, end)
     m = _STATS
-    m.update(hp=(hp, home_dir()), st=st, size=end, key=(info.st_size, info.st_mtime) if end == info.st_size else None,
+    m.update(hp=(hp, home_dir()), st=st, size=end, key=(info.st_size, info.st_mtime, info.st_ino) if end ==
+             info.st_size else None,
              head_len=n, head=_head(hp, n), saved=saved)
     if end - saved >= STATS_SAVE_BYTES:
         _save_stats(m, info)
@@ -5730,7 +5843,24 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
         def log_message(self, *a):
             pass
 
+        def drain(self):
+            """A refused POST's small body is read before the answer: closing a connection with unread data resets
+            it (on Windows the page then loses the answer, "connection aborted")."""
+            if self.command != "POST" or getattr(self, "body_read", False):
+                return
+            self.body_read = True
+            try:
+                n = int(self.headers.get("content-length") or 0)
+            except ValueError:
+                return
+            if 0 < n <= 4096 and not self.headers.get("transfer-encoding"):
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+
         def send(self, code, body, kind="application/json; charset=utf-8"):
+            self.drain()
             data = body.encode("utf-8") if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("content-type", kind)
@@ -5798,6 +5928,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
             if not 0 < n <= (4096 if self.path == "/api/order" else 2048):
                 return self.send(413 if n > 0 else 400, '{"error":"%s"}' % ("too big" if n > 0 else "empty"))
             try:
+                self.body_read = True
                 body = json.loads(self.rfile.read(n))
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
@@ -5939,6 +6070,7 @@ def selftest(cfg):
     check("free memory", lambda: _mem()[1])
     check("processor load", cpu_percent)
     check("graphics load", lambda: gpu_percent() if (IS_WIN or exe("nvidia-smi")) else "not measured here")
+    check("processor and Python", arch_text)
     check("this process is seen as running", lambda: pid_alive(os.getpid()) or False)
     check("process start time", lambda: pid_start(os.getpid()) if (IS_WIN or sys.platform.startswith("linux"))
           else "not available here")
@@ -7221,17 +7353,31 @@ def say(text, **data):
 
 
 SECRET_RES = [re.compile(x, re.I) for x in (                # every repeat is bounded: linear time on any text
-    r"(bearer\s+)\S+", r"(://)[^/\s:@]+:[^/\s@]+@",
-    r"((?<![\w-])(?:proxy-)?authorization\s*:\s*(?:basic|token|digest|negotiate|aws4-hmac-sha256)?\s*)[^\s\"']+",
-    r"((?<![\w-])(?:set-)?cookie\s*:\s*)[^\"']+",
-    r"((?<![\w-])(?:--?pass(?:phrase|word)?(?:[=:]\s*|\s+)|(?:[a-z0-9]+_)*pass(?:word|phrase)?=))[^\s&]+",
-    #                                                     -pass, --passphrase X, DB_PASS=X (never python's `pass`)
-    r"((?<![\w-])--?pw(?:[=:]\s*|\s+))[^\s&]+",
-    r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",               # AWS access key ids
-    r"((?<![\w-])(?:--?)?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth|credential|"
-    r"private[_-]?key)[\w-]{0,40}(?:[=:]\s*|\s+))[^\s&]+",
-    r"((?<![\w-])--?[\w-]{0,40}key(?:[=:]\s*|\s+))[^\s&]+",   # --key, --access-key, --sse-c-key
-    r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|AKIA|ASIA)[-_][\w#-]{8,}",
+    #                                                     the one list for job names, logs, the dashboard and setup
+    r"()-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----",
+    r"(\"(?:[^\"\n]{0,80}(?:token|secret|passw|api[_-]?key|apikey|credential|authori[sz]ation|bearer|cookie|"
+    r"private[_-]?key|access[_-]?key|session[_-]?(?:id|key|token|secret))[^\"\n]{0,80}|[^\"\n]{0,80}[_-](?:key|pass)"
+    r"|pass)\"\s*:\s*)\"(?:[^\"\\\n]|\\.){1,4000}\"",     # "OPENAI_KEY": "...", "pass": "..." (JSON)
+    r"(\"--?[\w-]{0,40}(?:token|secret|key|password|pass|auth(?!or))[\w-]{0,40}\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
+    r"(\"-[pka]\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",        # ["-p", "..."] in a JSON argument list
+    r"((?<![\w-])(?:proxy-)?authori[sz]ation[\"']?\s*[:=]\s*[\"']?(?:(?:basic|bearer|token|digest|negotiate|"
+    r"aws4-hmac-sha256)\s+)?)[^\s\"']+",
+    r"(bearer\s+)[^\s\"']+", r"(://)[^/\s:@\"']{0,200}:[^/\s@\"']+(?=@)",
+    r"((?<![\w-])(?:set-)?cookie\s*:\s*)[^\"'\n]+",
+    r"((?<![\w-])(?:--?pass(?:phrase|word)?(?:[=:]\s*|\s+)|(?:[a-z0-9]+_){0,8}pass(?:word|phrase)?=))[^\s&\"']+",
+    r"((?<![\w-])--?pw(?:[=:]\s*|\s+))[^\s&\"']+",
+    r"((?<![\w-])--?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth(?!or)|credential|"
+    r"private[_-]?key|key)[\w-]{0,40}(?:[=:]\s*|\s+)[\"']?)[^\s&\"',]+",   # a flag: --token X, --access-key=X
+    r"((?:^|(?<=[\s,;{(?&\"':/]))[\w.-]{0,40}?(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|auth(?!or)|"
+    r"credential|private[_-]?key|[_-]key)[\w.-]{0,40}[\"']?\s*[:=]\s*[\"']?(?:(?:basic|bearer|token|digest)\s+)?)"
+    r"[^\s\"',;&]{2,}",                                    # an assignment: API_KEY=X, x-auth-token: X, _authToken=X
+    r"((?:^|(?<=[\s,;{(?&\"':/]))(?:[A-Za-z0-9]+_){0,8}(?:pass|passwd|password|passphrase|pwd|secret|token|key)"
+    r"(?:_[A-Za-z0-9]+){0,8}\s*=\s*[\"']?)[^\s\"',;&]{2,}",   # PASS=X, key=X (whole names: never BYPASS=, monkey=)
+    r"([?&](?:key|sig|signature|access_token|token|auth|code|api_key|apikey)=)[^&\s\"'#]+",
+    r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", r"()\bAIza[0-9A-Za-z_-]{30,}",
+    r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|hf|npm)[-_][\w#-]{8,}",
+    r"()\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}", r"()https://hooks\.slack\.com/services/[\w/]+",
+    r"()https://(?:[\w-]+\.)?discord(?:app)?\.com/api/webhooks/[\w/-]+",
     r"()[\w+/=#.-]{32,}")]
 MYSQL_RE = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb\w*)(?![\w-])", re.I)
 MYSQL_PASSWORD_RE = re.compile(r"((?<!\S)-p)(?=[^\s*])\S+")      # mysql -pPASSWORD (the password glued on)
@@ -7246,9 +7392,10 @@ REDACT_MAX = 2000
 JOB_MAX = 200
 
 
-NAME_BREAKS = re.compile(r"[._/]")
-NAME_PART = re.compile(r"^(?:[a-z0-9#-]*|[A-Za-z][a-z0-9#]*(?:[A-Z][a-z0-9#]+)*)$")   # lowercase words, a ClassName,
-#                                                                                       or a camelCase name
+NAME_BREAKS = re.compile(r"[._/\\-]")
+NAME_PART = re.compile(r"^(?:[a-z0-9#]*|[A-Za-z][a-z0-9#]*(?:[A-Z][a-z0-9#]+)*|[A-Z]{1,12}[0-9]{0,4}|[^\W\d_]+)$")
+#                         lowercase words, a ClassName or camelCase name, a short all-caps name (a user's JDOE), or a
+#                         word in another script (Zoë, 李)
 
 
 def _long(m, names):
@@ -7263,14 +7410,25 @@ def _long(m, names):
     return "***"
 
 
-def redact(text, names=False):
-    """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
-    URL, the value after a token, key or password flag, mysql's -pPASSWORD, sshpass's -p PASSWORD, well-known key
-    prefixes, and any long unbroken string (with `names`, not a file or class name: see _long). Long text is cut first, so this stays
-    fast."""
-    text = str(text or "")[:REDACT_MAX]
+def _hide(m):
+    """A match's prefix, then *** (in quotes when the secret was a quoted string)."""
+    rest = m.group(0)[len(m.group(1) or ""):]
+    return (m.group(1) or "") + ('"***"' if rest.startswith('"') and rest.endswith('"') and len(rest) > 1 else
+                                 "***") + ("@" if rest.endswith("@") else "")
+
+
+def redact(text, names=False, limit=REDACT_MAX):
+    """Text with anything that looks like a secret replaced by ***: Studio Lock's one set of rules, for job names,
+    logs, the dashboard, a phone and setup's diffs alike. A token after "Bearer" or an Authorization header, a
+    password in a URL, the value of a secret-named flag, assignment or JSON key, mysql's -pPASSWORD, sshpass's -p
+    PASSWORD, well-known key prefixes (sk-, ghp_, hf_, npm_, AIza, AKIA), JWTs, webhook URLs, private key blocks, and
+    any long unbroken string (with `names`, not a file, path or class name: see _long). Prose stays as it is ("the
+    token limit", "author: ..."). Text is cut to `limit` first (None: never), so this stays fast."""
+    text = str(text or "")
+    if limit is not None:
+        text = text[:limit]
     for rx in SECRET_RES[:-1]:
-        text = rx.sub(lambda m: (m.group(1) or "") + "***" + ("@" if m.group(0).endswith("@") else ""), text)
+        text = rx.sub(_hide, text)
     text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
     if MYSQL_RE.search(text):
         text = MYSQL_PASSWORD_RE.sub(r"\1***", text)
@@ -9445,6 +9603,12 @@ def service_command(a):
     env_file = service_env_file()
     if a.action == "run":
         return service_run(a.env_file, a.seconds)
+    why = service_unavailable() if a.action == "install" and not a.dry_run else None
+    if why:
+        print("studio_lock: no background service was installed: %s. Nothing is lost: tickets' runners ask for "
+              "their own turns and every command works without it. To have it anyway, keep `studio_lock service "
+              "run` open in a terminal%s." % (why, " on the host" if "container" in why else ""))
+        return 0
     plan = service_plan(env_file)
     if a.action == "status":
         d = service_alive()
@@ -9553,14 +9717,32 @@ def service_check(env_file):
     return None
 
 
-def service_query_task():
-    """Windows: the Scheduled Task named SERVICE_TASK as the system holds it (its XML), or None."""
+TASK_UNKNOWN = object()     # schtasks couldn't say (a timeout, no access): never read as "not registered"
+
+
+def win_task_query():
+    """Windows: the Scheduled Task named SERVICE_TASK as the system holds it (its XML), None when it is not
+    registered, or TASK_UNKNOWN. schtasks' error text is in the system's language, so "not registered" is decided by
+    a second, successful query that lists every task by name and doesn't have it; any other failure is unknown."""
     try:
         p = subprocess.run(["schtasks", "/Query", "/TN", SERVICE_TASK, "/XML"], capture_output=True, text=True,
                            timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return p.stdout if p.returncode == 0 and p.stdout.strip() else None
+        if p.returncode == 0 and (p.stdout or "").strip():
+            return p.stdout
+        every = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                               timeout=60)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return TASK_UNKNOWN
+    if every.returncode != 0 or not (every.stdout or "").strip():
+        return TASK_UNKNOWN
+    names = set(re.findall(r'^"\\?([^"\n]*)"', every.stdout, re.M))
+    return TASK_UNKNOWN if SERVICE_TASK in names else None    # listed, yet its XML can't be read: unknown
+
+
+def service_query_task():
+    """Windows: the task's XML, or None (not registered or unknown; see win_task_query for which)."""
+    got = win_task_query()
+    return None if got is TASK_UNKNOWN else got
 
 
 def _task_action(xml):
@@ -9578,11 +9760,7 @@ def _task_action(xml):
 
 
 def _win_task_exists():
-    try:
-        return subprocess.run(["schtasks", "/Query", "/TN", SERVICE_TASK], capture_output=True,
-                              timeout=20).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    return win_task_query() is not None                 # registered, or unknown: never "missing" on a failure
 
 
 # ================================================================ Studio Lock 4, milestone 4b: the open tool catalog
@@ -9763,6 +9941,143 @@ def _fake_gpu():
     return {"cards": cards, "unified": False, "encoders": len(cards)}
 
 
+# NVIDIA chips that share the computer's memory instead of having their own: DGX Spark's GB10 (Arm Linux), RTX Spark's
+# N1X and N1 (Windows on Arm), and the Jetson parts. On them nvidia-smi says "Not Supported" or "[N/A]" for the memory
+# size and use (NVIDIA's DGX Spark known issues and GB10 FAQ: "only reports memory utilization when there is a
+# dedicated GPU VRAM"), or, on Windows, gives the size of a small carve-out of the shared memory (the RTX Spark
+# porting guide: NVML "reports dedicated memory only. On UMA, that value is the dedicated carveout"). Either way the
+# chip is treated as unified memory, like Apple Silicon: graphics jobs share it and the memory rules cover them.
+NV_SHARED_RX = re.compile(r"\bGB10\b|\bN1X?\b|RTX Spark|\bThor\b|\bOrin\b|\bXavier\b|\bTegra\b", re.I)
+_NV_NUMBER = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+def nvidia_smi_here():
+    return bool(pinned_reading("STUDIO_LOCK_FAKE_NVIDIA_SMI") or exe("nvidia-smi"))
+
+
+def nvidia_smi(*args):
+    """(exit code, output) of nvidia-smi with these arguments. Tests pin its answers with STUDIO_LOCK_FAKE_NVIDIA_SMI:
+    a JSON file of {"the first argument": "what nvidia-smi prints"}, copied from real machines; an argument with no
+    answer there fails, as nvidia-smi does for a field the driver doesn't know."""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_NVIDIA_SMI")
+    if fake:
+        with open(fake, encoding="utf-8") as f:
+            answers = json.load(f)
+        got = answers.get(args[0]) if args else None
+        return (0, got) if isinstance(got, str) else (2, "")
+    r = subprocess.run([exe("nvidia-smi") or "nvidia-smi"] + list(args), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=10)
+    return r.returncode, r.stdout or ""
+
+
+def nv_number(v):
+    """A number nvidia-smi printed, or None for "[N/A]", "[Not Supported]", "N/A" and the like."""
+    v = (v or "").strip()
+    return float(v) if _NV_NUMBER.match(v) else None
+
+
+def nvidia_cards(text):
+    """(cards, a chip with shared memory was seen, encode engines) from nvidia-smi's
+    "index,uuid,name,memory.total,memory.used[,encoder.stats.sessionCount]" lines. A chip that shares the computer's
+    memory is never a card to book: its memory is the computer's memory."""
+    cards, shared, enc = [], False, 0
+    for line in (text or "").splitlines():
+        x = [v.strip() for v in line.split(",")]
+        if len(x) < 5 or not x[0].isdigit():
+            continue
+        total, used = nv_number(x[3]), nv_number(x[4])
+        if NV_SHARED_RX.search(x[2]) or total is None:
+            shared = True                               # "Not Supported" or "[N/A]": no memory of its own
+        elif total > 0:
+            cards.append({"id": "nv" + x[0], "uuid": x[1], "name": x[2], "total_gb": total / 1024,
+                          "used_gb": (used or 0.0) / 1024, "src": "nvidia-smi"})
+        enc += 1 if len(x) > 5 and nv_number(x[5]) is not None else 0
+    return cards, shared, enc
+
+
+_ARCH = {}
+_ARCH_NAMES = {"amd64": "x64", "x86_64": "x64", "x64": "x64", "arm64": "arm64", "aarch64": "arm64",
+               "armv8l": "arm64", "i386": "x86", "i686": "x86", "x86": "x86"}
+
+
+def native_arch():
+    """{"machine": the processor's own architecture, "python": this Python's, "emulated": bool}, as "x64", "arm64"
+    or the system's own name. An x64 Python on Windows on Arm (run by the system's emulation) or under Rosetta on an
+    Apple Silicon Mac sees an x64 processor; the system is asked which one it really is. Asked once per process."""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_ARCH")      # tests: "arm64" or "arm64/x64" (processor/Python)
+    if fake:
+        m, _, py = fake.partition("/")
+        return {"machine": m, "python": py or m, "emulated": bool(py) and py != m}
+    if _ARCH:
+        return dict(_ARCH)
+    import platform
+    import sysconfig
+    own = sysconfig.get_platform().rsplit("-", 1)[-1] if IS_WIN else platform.machine()
+    py = _ARCH_NAMES.get(own.lower(), own.lower() or "unknown")
+    machine = py
+    try:
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            f = getattr(k, "IsWow64Process2", None)     # Windows 10 1709 and later
+            if f is not None:
+                f.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT)]
+                f.restype = wintypes.BOOL
+                k.GetCurrentProcess.restype = wintypes.HANDLE
+                proc, nat = wintypes.USHORT(0), wintypes.USHORT(0)
+                if f(k.GetCurrentProcess(), ctypes.byref(proc), ctypes.byref(nat)):
+                    machine = {0xAA64: "arm64", 0x8664: "x64", 0x014C: "x86"}.get(nat.value, machine)
+        elif sys.platform == "darwin" and py == "x64":
+            r = subprocess.run([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "sysctl.proc_translated"],
+                               capture_output=True, text=True, timeout=5)
+            machine = "arm64" if r.stdout.strip() == "1" else machine       # Rosetta
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        pass
+    _ARCH.update(machine=machine, python=py, emulated=machine != py and not (machine, py) == ("x64", "x86"))
+    return dict(_ARCH)
+
+
+PLATFORM_ROOT = ""              # a prefix for /run, /.dockerenv and /proc/version (tests point it at a made-up tree)
+
+
+def service_unavailable():
+    """Why this Linux system can't keep Studio Lock's background service the usual way (a systemd user service), or
+    None. A container (toolbox, distrobox, Docker, Podman), WSL without systemd and a distribution without systemd
+    have none; there the service is simply left out, plainly, and everything still works without it."""
+    if IS_WIN or sys.platform == "darwin" or not sys.platform.startswith("linux"):
+        return None
+    r, fake = PLATFORM_ROOT, pinned_reading("STUDIO_LOCK_FAKE_SERVICE_MANAGER")   # tests: "systemd" or "none"
+    systemd = fake == "systemd" or not fake and os.path.isdir(r + "/run/systemd/system") and bool(
+        shutil.which("systemctl"))
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % uid
+    manager = fake == "systemd" or any(os.path.exists(r + d + "/systemd/private") for d in (runtime,
+                                                                                         "/run/user/%d" % uid))
+    if systemd and manager:
+        return None
+    if os.path.exists(r + "/run/.containerenv") or os.path.exists(r + "/.dockerenv") or os.environ.get("container"):
+        where = ("this runs inside a container (toolbox, distrobox, Docker or Podman), which has no service manager "
+                 "of its own, and a service set up from here would start outside it with this container's paths")
+    elif in_wsl(r + "/proc/version"):
+        where = ("this WSL distribution runs without systemd (turn it on with systemd=true under [boot] in "
+                 "/etc/wsl.conf, then `wsl --shutdown`)")
+    elif systemd:
+        where = "systemd's user manager isn't running for this login (no user session from logind)"
+    else:
+        where = "this system doesn't run systemd"
+    return where
+
+
+def arch_text():
+    """The processor and Python, for selftest: what runs natively and what is emulated, with advice when slow."""
+    a = native_arch()
+    if not a["emulated"]:
+        return "%s, Python runs natively" % a["machine"]
+    return ("%s processor, Python is %s under emulation: it works, but the native %s Python from python.org is "
+            "faster" % (a["machine"], a["python"], a["machine"]))
+
+
 def gpu_cards(fresh=False):
     """{"cards": [{"id", "name", "total_gb", "used_gb", "src", "uuid"?}], "unified": bool, "encoders": count}: the
     dedicated graphics cards whose size and use can be read (cached a few seconds)."""
@@ -9773,21 +10088,17 @@ def gpu_cards(fresh=False):
         return _GPU["v"]
     cards, small, enc = [], False, 0
     try:
-        if exe("nvidia-smi"):
+        if nvidia_smi_here():
             for fields in ("index,uuid,name,memory.total,memory.used,encoder.stats.sessionCount",
                            "index,uuid,name,memory.total,memory.used"):
-                r = subprocess.run([exe("nvidia-smi"), "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
-                                   capture_output=True, text=True, timeout=10)
-                if r.returncode == 0:
+                code, out = nvidia_smi("--query-gpu=" + fields, "--format=csv,noheader,nounits")
+                if code == 0:
                     break
-            for line in r.stdout.splitlines() if r.returncode == 0 else []:
-                x = [v.strip() for v in line.split(",")]
-                if len(x) >= 5 and x[3].replace(".", "").isdigit():
-                    cards.append({"id": "nv" + x[0], "uuid": x[1], "name": x[2], "total_gb": float(x[3]) / 1024,
-                                  "used_gb": float(x[4]) / 1024 if x[4].replace(".", "").isdigit() else 0.0,
-                                  "src": "nvidia-smi"})
-                    enc += 1 if len(x) > 5 and x[5].isdigit() else 0
-        if sys.platform.startswith("linux"):
+            got, small_nv, enc = nvidia_cards(out if code == 0 else "")
+            cards, small = cards + got, small or small_nv
+        if IS_WIN and native_arch()["machine"] == "arm64":
+            cards, small = [], True                     # Windows on Arm has no separate cards: every graphics
+        elif sys.platform.startswith("linux"):          # chip there shares the memory (Snapdragon, RTX Spark)
             import glob
             for d in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/mem_info_vram_total")):
                 dev = os.path.dirname(d)
@@ -9801,8 +10112,8 @@ def gpu_cards(fresh=False):
                 cards.append({"id": os.path.basename(os.path.dirname(dev)), "name": "AMD graphics (%s)" %
                               os.path.basename(os.path.dirname(dev)), "total_gb": total, "used_gb": used,
                               "src": "amdgpu", "pdev": os.path.basename(os.path.realpath(dev))})
-        elif IS_WIN and not cards:
-            cards, small, enc = _win_gpu_cards()
+        elif IS_WIN and not cards and not small:        # (an NVIDIA chip with shared memory: its carve-out is
+            cards, small, enc = _win_gpu_cards()        # no card to book either)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     unified = not cards and (sys.platform == "darwin" or small)
@@ -9871,15 +10182,14 @@ def gpu_procs(pids):
     try:
         uuids = {c.get("uuid"): c["id"] for c in info["cards"] if c.get("uuid")}
         if uuids:
-            r = subprocess.run([exe("nvidia-smi") or "nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
-                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
-            for line in r.stdout.splitlines() if r.returncode == 0 else []:
+            code, text = nvidia_smi("--query-compute-apps=pid,gpu_uuid,used_memory", "--format=csv,noheader,nounits")
+            for line in text.splitlines() if code == 0 else []:
                 x = [v.strip() for v in line.split(",")]
-                if len(x) == 3 and x[0].isdigit() and x[2].isdigit():
+                if len(x) == 3 and x[0].isdigit() and nv_number(x[2]) is not None:     # never "[N/A]"
                     read = True
                     if int(x[0]) in pids:
-                        out.setdefault(int(x[0]), {})[uuids.get(x[1], x[1])] = float(x[2]) / 1024
-            read = read or r.returncode == 0
+                        out.setdefault(int(x[0]), {})[uuids.get(x[1], x[1])] = nv_number(x[2]) / 1024
+            read = read or code == 0
         if IS_WIN and not out:
             got = (pdh_values([r"\GPU Process Memory(*)\Dedicated Usage"]) or {}).get(
                 r"\GPU Process Memory(*)\Dedicated Usage")
@@ -10449,7 +10759,8 @@ def disk_items(roots=(), unused_days=30):
         try:
             git = exe("git")
             got = subprocess.run([git, "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
-                                 text=True, timeout=10).stdout if git else ""
+                                 text=True, encoding="utf-8", errors="replace",     # Git prints paths in UTF-8
+                                 timeout=10).stdout or "" if git else ""
         except (OSError, subprocess.TimeoutExpired):
             got = ""
         trees = [b.splitlines() for b in got.strip().split("\n\n") if b.strip()]
@@ -12354,7 +12665,7 @@ class PhoneHost:
         """Read phones.json and person.key again when either changed (or when forced)."""
         p, kp = person_path("phones.json"), person_path("person.key")
         try:
-            sig = tuple((os.stat(x).st_mtime_ns, os.stat(x).st_size) if os.path.exists(x) else None for x in (p, kp))
+            sig = tuple(file_sig(x) if os.path.exists(x) else None for x in (p, kp))
         except OSError:
             sig = None
         if time.time() - getattr(self, "nets_at", 0) >= 60:   # Tailscale started or stopped
@@ -13489,9 +13800,11 @@ def _real_exe():
     /usr/bin/python3, which a minor upgrade keeps, where the versioned file behind it may go). Only a project's venv
     is left: its links are followed one step at a time to the first path outside the venv. The Windows Store alias
     keeps its own path."""
+    if IS_WIN:                                          # Windows' own path rules (ntpath is os.path there)
+        import ntpath
+        exe = ntpath.abspath(sys.executable)
+        return exe if "windowsapps" in exe.lower() else ntpath.realpath(exe)
     exe = os.path.abspath(sys.executable)
-    if IS_WIN:
-        return exe if "windowsapps" in exe.lower() else os.path.realpath(exe)
     venv = _in_venv(exe)
     if not venv:
         return exe
@@ -13508,6 +13821,9 @@ def _real_exe():
 
 
 def _real_script():
+    if IS_WIN:
+        import ntpath
+        return ntpath.realpath(SCRIPT_FILE)
     return os.path.realpath(SCRIPT_FILE)
 
 
@@ -14419,19 +14735,21 @@ def _jinsert(text, node, value, key=None):
     return node.start + 1, nl + child + piece + ("" if inner else nl + base)
 
 
-def _jcut_range(node, idx):
-    """(start, end) of element idx of node with the comma and space that went with it."""
+def _jcut_range(node, idx, keep_inner=False):
+    """(start, end) of element idx of node with the comma and space that went with it. The only element goes with
+    everything inside the brackets, or (keep_inner) with what came before it only, so what was inside the empty
+    brackets before it was added stays."""
     items = node.items
     if idx > 0:
         return items[idx - 1][1].end, items[idx][1].end
     if len(items) > 1:
         return items[0][0], items[1][0]
-    return node.start + 1, node.end - 1
+    return node.start + 1, (items[0][1].end if keep_inner else node.end - 1)
 
 
-def _jcut_item(text, node, idx):
+def _jcut_item(text, node, idx, keep_inner=False):
     """text without element idx of node (and the comma and space that went with it)."""
-    a, b = _jcut_range(node, idx)
+    a, b = _jcut_range(node, idx, keep_inner)
     return text[:a] + text[b:]
 
 
@@ -14558,12 +14876,14 @@ def setup_json_add(text, fmt):
     return text, spans, created
 
 
-def setup_json_remove(text, created=(), tidy=True):
+def setup_json_remove(text, created=(), tidy=True, keep_inner=False):
     """The text without Studio Lock's own hook entries (recognized by their exact commands; a group left empty by that
     goes too), cut out as text, so everyone else's entries keep their order and their formatting. With tidy, an event
     list or "hooks" object emptied by taking Studio Lock's out goes too (tidy="events": the lists only;
     tidy="created": only the keys named in `created`, setup's hint of the keys it made, and a Cursor file's
-    "version" if it is all that is left). The hint only narrows what goes: nothing but an emptied key ever does."""
+    "version" if no hooks are left to use it). The hint only narrows what goes: nothing but an emptied key ever does.
+    keep_inner: the only member of an object or list is cut alone, so the blank space that was inside before setup's
+    first entry ({ }, {\n}) stays."""
     created = set(created or ())
     emptied = set()
     while True:
@@ -14577,29 +14897,30 @@ def setup_json_remove(text, created=(), tidy=True):
                 for i, (_, item) in enumerate(lst.items):
                     v = _jtext_value(text, item)
                     if _ours(v) or (_has_ours(v) and all(_ours(h) for h in v["hooks"])):
-                        cut = _jcut_item(text, lst, i)
+                        cut = _jcut_item(text, lst, i, keep_inner)
                         if len(lst.items) == 1:
                             emptied.add(event)          # emptied by taking Studio Lock's own out: the key goes too
                     elif _has_ours(v):
                         j = next(k for k, h in enumerate(v["hooks"]) if _ours(h))
-                        cut = _jcut_item(text, _jget(item, "hooks"), j)
+                        cut = _jcut_item(text, _jget(item, "hooks"), j, keep_inner)
                     if cut is not None:
                         break
                 if cut is None and not lst.items and tidy and event in emptied and (
                         tidy != "created" or "hooks." + event in created):
-                    cut = _jcut_item(text, hooks, hooks.index[event])
+                    cut = _jcut_item(text, hooks, hooks.index[event], keep_inner)
                     if not [k for k in hooks.keys if k != event]:
                         emptied.add("hooks")
                 if cut is not None:
                     break
             if cut is None and not hooks.items and "hooks" in emptied and (
                     tidy is True or tidy == "created" and "hooks" in created):
-                cut = _jcut_item(text, root, root.index["hooks"])
-        if cut is None and tidy == "created" and "version" in created and emptied and root.keys == ["version"] and \
-                _jtext_value(text, root) == {"version": 1}:
-            cut = _jcut_item(text, root, 0)
+                cut = _jcut_item(text, root, root.index["hooks"], keep_inner)
+        ver = _jget(root, "version")
+        if cut is None and tidy == "created" and "version" in created and emptied and "hooks" not in root.index \
+                and ver is not None and _jtext_value(text, ver) == 1:   # setup's version, and no hooks left use it
+            cut = _jcut_item(text, root, root.index["version"], keep_inner)
         if cut is None:
-            cut = _sandbox_cut(text, root, created, tidy, emptied)
+            cut = _sandbox_cut(text, root, created, tidy, emptied, keep_inner)
         if cut is None:
             return text
         text = cut
@@ -14608,7 +14929,7 @@ def setup_json_remove(text, created=(), tidy=True):
 SETUP_SANDBOX_KEYS = ("sandbox", "sandbox.filesystem", "sandbox.filesystem.allowWrite")
 
 
-def _sandbox_cut(text, root, created, tidy, emptied):
+def _sandbox_cut(text, root, created, tidy, emptied, keep_inner=False):
     """One cut of Claude Code's sandbox.filesystem.allowWrite: a folder the hints say setup added ("allowWrite:PATH"),
     or a key emptied by that cut (with tidy, as for the hooks). None when there is nothing to cut."""
     roots = [k[len("allowWrite:"):] for k in created if isinstance(k, str) and k.startswith("allowWrite:")]
@@ -14623,17 +14944,17 @@ def _sandbox_cut(text, root, created, tidy, emptied):
             if item.kind == "str" and _jtext_value(text, item) in roots:
                 if len(aw.items) == 1:
                     emptied.add("sandbox.filesystem.allowWrite")
-                return _jcut_item(text, aw, i)
+                return _jcut_item(text, aw, i, keep_inner)
         if not aw.items and goes("sandbox.filesystem.allowWrite"):
             if fs.keys == ["allowWrite"]:
                 emptied.add("sandbox.filesystem")
-            return _jcut_item(text, fs, fs.index["allowWrite"])
+            return _jcut_item(text, fs, fs.index["allowWrite"], keep_inner)
     if fs is not None and not fs.items and goes("sandbox.filesystem"):
         if sb.keys == ["filesystem"]:
             emptied.add("sandbox")
-        return _jcut_item(text, sb, sb.index["filesystem"])
+        return _jcut_item(text, sb, sb.index["filesystem"], keep_inner)
     if sb is not None and sb.kind == "obj" and not sb.items and goes("sandbox"):
-        return _jcut_item(text, root, root.index["sandbox"])
+        return _jcut_item(text, root, root.index["sandbox"], keep_inner)
     return None
 
 
@@ -14747,36 +15068,12 @@ def _read_or(p, default="x"):
         return default
 
 
-SETUP_SECRET_RES = [re.compile(x, re.I) for x in (
-    r"()-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    r"(\"(?:[^\"\n]{0,80}(?:token|secret|passw|api[_-]?key|apikey|credential|authori[sz]ation|bearer|cookie|session|"
-    r"private[_-]?key|access[_-]?key|[_-]key)[^\"\n]{0,80}|(?:[^\"\n]{0,80}[_-])?pass)\"\s*:\s*)"
-    r"\"(?:[^\"\\\n]|\\.){1,4000}\"",
-    r"((?:^|[\s,;{?&\"':/])(?:[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|[_-]key)[\w.-]*|x-[\w-]*"
-    r"(?:auth|key|token)[\w-]*|authorization)[\"']?\s*[:=]\s*[\"']?(?:(?:basic|bearer|token|digest)\s+)?)"
-    r"[^\s\"',;&]{2,}",
-    r"((?:^|[\s\"'])--?[\w-]*(?:token|secret|key|password|pass|auth)[\w-]*(?:\s+|=)[\"']?)[^\s\"',]{2,}",
-    r"(\"--?[\w-]*(?:token|secret|key|password|pass|auth)[\w-]*\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
-    r"((?:^|[\s\"'])(?:mysql\w*|mariadb\w*)\b[^\n\"']*?\s-p)(?=[^\s\"'])[^\s\"']+",
-    r"((?:^|[\s\"'])sshpass\b[^\n\"']*?\s-p\s*)[^\s\"']+", r"(\"-[pka]\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
-    r"((?:^|[\s,;{?&\"':/])(?:[A-Za-z0-9]+_)*(?:pass|passwd|password|passphrase|pwd|secret|token|key)"
-    r"(?:_[A-Za-z0-9]+)*\s*=\s*[\"']?)[^\s\"',;&]{2,}",
-    r"((?:^|[\s\"'])redis-cli\b[^\n\"']*?\s-a\s+)[^\s\"']+",
-    r"((?:^|[\s\"'])(?:docker|podman|helm|nerdctl)\b[^\n\"']*?\blogin\b[^\n\"']*?\s-p\s*)[^\s\"']+",
-    r"((?:^|\s)-u\s+[^\s:\"']+:)[^\s\"']+", r"([?&](?:key|sig|signature|access_token|auth|code)=)[^&\s\"'#]+",
-    r"((?:basic|bearer)\s+)[\w.~+/=-]{8,}",
-    r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|hf|npm)[-_][\w-]{8,}",
-    r"()\bAIza[0-9A-Za-z_-]{30,}", r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
-    r"()\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}", r"()https://hooks\.slack\.com/services/[\w/]+",
-    r"(://)[^/\s:@\"']*:[^/\s@\"']+(?=@)",
-    r"()https://(?:[\w-]+\.)?discord(?:app)?\.com/api/webhooks/[\w/-]+")]
 SETUP_SECRET_KEYS = ("env", "headers", "apiKeyHelper", "http_headers", "env_http_headers")
 
 
 def setup_redact(text):
     """The text with anything that looks like a key hidden, for showing (a dry run is open to agents): every string
-    under env, headers or apiKeyHelper in a JSON file, then the patterns (named keys, tokens with known prefixes,
-    Google keys, JWTs, Slack webhooks, passwords in URLs)."""
+    under env, headers or apiKeyHelper in a JSON file, then redact's rules (the same as everywhere else)."""
     if text is None:
         return None
     try:
@@ -14793,10 +15090,7 @@ def setup_redact(text):
             text = text[:a] + '"***"' + text[b:]
     except ValueError:
         pass
-    for rx in SETUP_SECRET_RES:
-        text = rx.sub(lambda m: m.group(1) + ('"***"' if m.group(0)[len(m.group(1)):].startswith('"') else "***"),
-                      text)
-    return text
+    return redact(text, names=True, limit=None)       # then Studio Lock's one set of rules, on the whole text
 
 
 def _shown(p):
@@ -14950,22 +15244,72 @@ def setup_manifest():
             m = json.load(f)
     except (OSError, ValueError):
         m = None
+    if m is not None and not (isinstance(m, dict) and isinstance(m.get("files"), dict) and
+                              m.get("version") in (2, 3)):
+        _SETUP_BAD_HINTS[:] = ["the record as a whole"]
     if not (isinstance(m, dict) and isinstance(m.get("files"), dict) and m.get("version") in (2, 3)):
         return {"version": 3, "files": {}}
     files = {}
     for k, v in m["files"].items():
-        if not isinstance(v, dict):
+        if not isinstance(v, dict) or not isinstance(k, str):
+            _SETUP_BAD_HINTS.append(str(k)[:80])
             continue
         if m.get("version") == 2:
-            v = {"path": v.get("path"), "format": v.get("format"), "tools": v.get("tools") or [],
-                 "kind": v.get("kind"), "before_sha256": v.get("before_sha256"),
-                 "created_keys": v.get("created_keys") or [], "made_dirs": v.get("created_dirs") or [],
-                 "when": v.get("when"), "from_build": 2}
+            v = dict(v, made_dirs=v.get("created_dirs"), from_build=2)
+        v, bad = _setup_clean_hint(v)
+        if bad:
+            _SETUP_BAD_HINTS.append("%s (%s)" % (str(k)[:80], ", ".join(bad)))
         files[k] = v
     out = {"version": 3, "files": files}
-    if isinstance(m.get("service"), dict):
-        out["service"] = m["service"]
+    svc = m.get("service")
+    if isinstance(svc, dict):
+        dirs = svc.get("made_dirs")
+        ok = isinstance(dirs, list) and all(isinstance(x, str) for x in dirs)
+        if not ok:
+            _SETUP_BAD_HINTS.append("the service's record")
+        out["service"] = {"made_dirs": dirs if ok else []}
+    elif svc is not None:
+        _SETUP_BAD_HINTS.append("the service's record")
     return out
+
+
+_SETUP_BAD_HINTS = []       # parts of the record that couldn't be read this run (ignored, and said so)
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _setup_clean_hint(v):
+    """(a hint with every field in its one shape, [names of fields that weren't and were dropped]). The record is
+    untrusted: a field of another shape is ignored, never used, so nothing can crash on it."""
+    bad, out = [], {}
+
+    def strs(x):
+        return isinstance(x, list) and all(isinstance(y, str) for y in x)
+    for name, ok, default in (("path", lambda x: isinstance(x, str), None),
+                              ("format", lambda x: isinstance(x, str), None),
+                              ("tools", strs, []), ("kind", lambda x: x in ("created", "edited"), None),
+                              ("before_sha256", lambda x: isinstance(x, str) and _SHA_RE.match(x), None),
+                              ("created_keys", strs, []), ("made_dirs", strs, []),
+                              ("when", lambda x: isinstance(x, str), None)):
+        x = v.get(name)
+        if x is None or ok(x):
+            out[name] = default if x is None else x
+        else:
+            bad.append(name)
+            out[name] = default
+    out["tools"] = [t for t in out["tools"] if t in SETUP_TOOLS]
+    if v.get("from_build") == 2:
+        out["from_build"] = 2
+    return out, bad
+
+
+def setup_bad_hint_note():
+    """A note for what of the record couldn't be read, once per run, or None."""
+    if not _SETUP_BAD_HINTS:
+        return None
+    got = sorted(set(_SETUP_BAD_HINTS))
+    _SETUP_BAD_HINTS[:] = []
+    return ("parts of Studio Lock's setup record couldn't be read and were ignored (%s); setup and undo go by the "
+            "files themselves" % "; ".join(got[:5]))
 
 
 def setup_save_manifest(m):
@@ -15103,6 +15447,11 @@ def _setup_command(tools=None, project=None, dry_run=False, yes=False, undo=Fals
         print("studio_lock setup: %s" % e, file=out)
         return 2
     notes += setup_sandbox_prepare(chosen, dry_run)
+    _SETUP_BAD_HINTS[:] = []
+    setup_manifest()
+    bad = setup_bad_hint_note()
+    if bad:
+        notes.append(bad)
     changes, share = [], []
     for p, fmt, who in targets:
         try:
@@ -15231,10 +15580,12 @@ def setup_service_is_ours(plan, text):
 
 def setup_service_state(plan):
     """installed (exactly this definition), stale (Studio Lock's, other paths), other (someone else's definition in
-    its place), or missing. On Windows the task as the system holds it is judged (by its one action), not the XML copy
+    its place), missing, or unknown (Windows: schtasks couldn't say). On Windows the task as the system holds it is judged (by its one action), not the XML copy
     beside Studio Lock's files."""
     if IS_WIN:
-        xml = service_query_task()
+        xml = win_task_query()
+        if xml is TASK_UNKNOWN:
+            return "unknown"
         if xml is None:
             return "missing"
         action = _task_action(xml)
@@ -15260,11 +15611,18 @@ def setup_service_state(plan):
 
 def setup_service(dry_run=False):
     """Installs (or brings up to date) the background service as part of setup: (state, message)."""
+    why = service_unavailable()
+    if why:
+        return "unavailable", ("Background service: not installed: %s. Everything works without it (tickets' runners "
+                               "ask for their own turns)." % why)
     why = service_check(service_env_file())
     if why:
         return "refused", "Background service: %s." % why
     plan = service_plan(service_env_file())
     state = setup_service_state(plan)
+    if state == "unknown":
+        return state, ("Background service: whether Studio Lock's task is registered can't be told right now "
+                       "(schtasks didn't answer), so it was left as it is. Run setup again in a moment.")
     if state == "installed":
         return state, "Background service: already installed, runs %s %s at login." % (_real_exe(), _real_script())
     if state == "other":
@@ -15302,18 +15660,17 @@ def setup_service_undo(dry_run=False):
         return "Background service: %s isn't exactly Studio Lock's, so it was left alone." % plan["where"]
     if dry_run:
         return "Background service: would be removed (%s)." % plan["where"]
+    if state == "unknown":
+        return ("Background service: whether Studio Lock's task is registered can't be told right now, so it was "
+                "left as it is. Run undo again in a moment.")
     bad = service_uninstall(plan)
     made = (setup_manifest().get("service") or {}).get("made_dirs") or []
-    for d in sorted((x for x in made if isinstance(x, str)), key=len, reverse=True):
-        if _inside(os.path.dirname(plan["file"]), d) and _inside(d, os.path.expanduser("~")) and \
-                os.path.normcase(os.path.abspath(d)) != os.path.normcase(os.path.expanduser("~")):
-            try:
-                os.rmdir(d)                             # only folders setup made for it, above its file, if empty
-            except OSError:
-                break
+    left = [d for d in made if _inside(os.path.dirname(plan["file"]), d) and os.path.isdir(d) and not os.listdir(d)]
     audit("service", "remove the background service (%s) during setup --undo" % plan["where"],
           by=agent_here() or "a command", problems="; ".join(bad) or None)
-    return "Background service: removed%s." % ((" (with trouble: %s)" % "; ".join(bad)) if bad else "")
+    return "Background service: removed%s.%s" % ((" (with trouble: %s)" % "; ".join(bad)) if bad else "", (
+        " Its empty folder stays (a record alone never removes a folder): %s." % ", ".join(sorted(left, key=len)))
+        if left else "")
 
 
 def setup_strip(fmt, text, before=None, made=False, created=()):
@@ -15357,6 +15714,7 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
     try:
         options = [setup_json_remove(text, created, tidy="created"), setup_json_remove(text, created, tidy=False),
                    setup_json_remove(text, created, tidy="events"), setup_json_remove(text, created)]
+        options += [setup_json_remove(text, created, tidy=t, keep_inner=True) for t in ("created", False, "events")]
     except ValueError as e:
         return text, False, ("Studio Lock won't rewrite it (%s); take out the hooks with %s in their command "
                              "yourself" % (e, SETUP_MARK)) if SETUP_MARK in text else None
@@ -15380,6 +15738,10 @@ def _sandbox_undo_hints(fmt):
     return [("codex-root:" if fmt == "codex-toml" else "allowWrite:") + r for r in roots]
 
 
+SETUP_EMPTY = {"block": "", "codex-toml": "", "claude-hooks": "{}\n", "codex-hooks": "{}\n", "cursor-hooks": "{}\n"}
+#                 what a file setup makes from nothing holds once Studio Lock's text is out of it
+
+
 def setup_left_empty(fmt, text):
     """True if nothing but blank space (Markdown), or an empty object (JSON; a Cursor file's "version": 1 aside),
     is left."""
@@ -15393,13 +15755,12 @@ def setup_left_empty(fmt, text):
 
 
 def setup_hint(m, p, fmt, who, old_b, old, created=()):
-    """Notes in the hints that these tools use p. A file setup makes, or one that held nothing but Studio Lock's
-    text already (an earlier setup made it), is noted as made by setup; the first hash from before, and every JSON key
-    and folder setup made, are kept."""
+    """Notes in the hints that these tools use p. Only a file this setup makes is noted as made by setup (a file found
+    with Studio Lock's text in it and no record is the person's, as far as anyone can prove); the first hash from
+    before, and every JSON key and folder setup made, are kept."""
     key = _setup_key(p)
     prev = m["files"].get(key) or {}
-    made = old_b is None or (old is not None and SETUP_MARK in old and          # only an earlier setup's own
-                             setup_left_empty(fmt, setup_strip(fmt, old)[0]))  # file, never one that was just empty
+    made = old_b is None                                # only a file setup itself makes; never guessed later
     keys = list(prev.get("created_keys") or [])
     m["files"][key] = {"path": p, "format": fmt, "tools": sorted(set(who) | set(prev.get("tools") or [])),
                        "kind": prev.get("kind") or ("created" if made else "edited"),
@@ -15423,13 +15784,19 @@ def _setup_root(p, project=None):
     return max(inside, key=len) if inside else None
 
 
+SETUP_OWN_DIRS = ("studio-lock",)              # named for Studio Lock: only setup makes them
+SETUP_INNER_DIRS = ("skills", "rules", "Rules")  # the folders setup makes for its own file inside a tool's folder
+
+
 def setup_prune(p, project=None, made=()):
-    """Removes the folders above p that the hints say setup made, each one only while empty, from p's folder up, and
-    never above its tool's own folder: a folder of the person's own stays, empty or not. Folders are compared by their
-    real paths (Windows can name one folder by its short 8.3 name or its long one)."""
+    """Removes empty folders above p, from p's folder up, never as far as its tool's own folder. A folder named for
+    Studio Lock (studio-lock) goes once empty; a skills or rules folder goes only if the record also says setup made
+    it. Any other folder stays, empty or not: a record alone never removes one. Returns the folders the record says
+    setup made that stay (empty ones are named to the person). Folders are compared by their real paths (Windows can
+    name one folder by its short 8.3 name or its long one)."""
     root = _setup_root(p, project)
     if not root:
-        return
+        return []
 
     def real(x):
         return os.path.normcase(os.path.realpath(x))
@@ -15438,15 +15805,23 @@ def setup_prune(p, project=None, made=()):
     d = os.path.dirname(os.path.abspath(p))
     while True:
         here = real(d)                                  # read while the folder is still there
-        if not _inside(here, top) or here not in made:
-            return
+        name = os.path.basename(os.path.normpath(d))
+        if not _inside(here, top) or here == top or not (
+                name in SETUP_OWN_DIRS or (name in SETUP_INNER_DIRS and here in made)):
+            break
         try:
             os.rmdir(d)
         except OSError:
-            return
-        if here == top:
-            return
+            break
         d = os.path.dirname(d)
+    left = []
+    while _inside(real(d), top):                         # what setup made and leaves: said, never removed
+        if real(d) in made and os.path.isdir(d) and not os.listdir(d):
+            left.append(d)
+        if real(d) == top:
+            break
+        d = os.path.dirname(d)
+    return left
 
 
 def setup_still_used(tool, rows, m, shared):
@@ -15494,8 +15869,10 @@ def setup_undo_file(p, fmt, hint):
         if os.path.islink(p):
             return "keep", None, "it is a link now, so it was left alone"
         return "remove", None, None
-    if setup_left_empty(fmt, new) and hint.get("kind") == "created" and not os.path.islink(p):
-        return "remove", None, None
+    if hint.get("kind") == "created" and new == SETUP_EMPTY.get(fmt, None) and not os.path.islink(p):
+        return "remove", None, None                     # the record says setup made it, and the file itself holds
+    #                                                     nothing but Studio Lock's text in exactly the shape setup
+    #                                                     writes from nothing: a hint alone never deletes a file
     return ("restore" if exact else "entries"), new.encode("utf-8"), None
 
 
@@ -15522,7 +15899,11 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
         print("studio_lock setup: %s" % e, file=out)
         return 2
     sharers = dict((p, who) for p, _, who in every_rows)
+    _SETUP_BAD_HINTS[:] = []
     m = setup_manifest()
+    bad = setup_bad_hint_note()
+    if bad:
+        print("Note: %s." % bad, file=out)
     plan, forget, kept = [], [], []
     for p, fmt, who in rows:
         others = [t for t in sharers.get(p, who) if t not in tools]
@@ -15594,8 +15975,9 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
                 continue
             done.append((p, labels[what]))
             m["files"].pop(_setup_key(p), None)
+        left = []
         for p in removed:                               # after every removal, so the order of files doesn't matter
-            setup_prune(p, project, made)
+            left += [d for d in setup_prune(p, project, made) if d not in left]
         setup_save_manifest(m)
     finally:
         lock.__exit__(None, None, None)
@@ -15605,6 +15987,10 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
           file=out)
     for p, what in done:
         print("  %s: %s" % (_shown(p), what), file=out)
+    left = [d for d in left if os.path.isdir(d) and not os.listdir(d)]
+    if left:
+        print("These empty folders stay (Studio Lock can't prove it made them): %s. Remove them yourself if you "
+              "like." % ", ".join(left), file=out)
     return 0
 
 

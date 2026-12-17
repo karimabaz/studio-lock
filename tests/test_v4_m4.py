@@ -38,14 +38,16 @@ class Service(Base):
 
     def test_an_agent_may_install_it_and_a_dry_run_writes_nothing(self):
         cfgdir = os.path.join(self.home, "xdg")
-        code, out = self.cli("service", "install", "--dry-run", env={"XDG_CONFIG_HOME": cfgdir})
+        code, out = self.cli("service", "install", "--dry-run", env={"XDG_CONFIG_HOME": cfgdir,
+                                                                    "STUDIO_LOCK_FAKE_SERVICE_MANAGER": "systemd"})
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(cfgdir))                       # a dry run writes nothing
         self.in_home()
         import argparse
         ran = []
         a = argparse.Namespace(action="install", dry_run=False, env_file=None, seconds=None)
-        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": cfgdir, "CLAUDECODE": "1"}), \
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": cfgdir, "CLAUDECODE": "1",
+                                          "STUDIO_LOCK_FAKE_SERVICE_MANAGER": "systemd"}), \
                 mock.patch.object(sl, "service_run_commands", lambda cmds: ran.extend(cmds) or []), \
                 mock.patch.object(sl, "setup_path_risk", lambda *x, **k: None), \
                 mock.patch.object(sl, "_path_risk", lambda p: None), \
@@ -318,6 +320,8 @@ class Width(Base):
 
     @unittest.skipIf(os.name == "nt", "a fifo jobserver is for Linux and macOS")
     def test_one_make_jobserver_for_the_computer_refilled_when_idle(self):
+        if any(ch.isspace() for ch in self.home):
+            self.skipTest("MAKEFLAGS is split at spaces, so a home with spaces has no shared jobserver")
         self.in_home()
         bin_ = os.path.join(self.home, "bin")
         os.makedirs(bin_)

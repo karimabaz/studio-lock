@@ -16,7 +16,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_v4_m3 import Base, sl  # noqa: E402
-from test_v4_m5_setup import SetupBase, tree  # noqa: E402
+from test_v4_m5_setup import SetupBase, tree, tree_home  # noqa: E402
 
 
 def sha(text):
@@ -288,7 +288,7 @@ class SetupSandboxes(SetupBase):
         settings = '{\n  "model": "x",\n  "sandbox": {\n    "enabled": true\n  }\n}\n'
         self.write(self.h(".codex", "config.toml"), toml)
         self.write(self.h(".claude", "settings.json"), settings)
-        before = tree(self.home)
+        before = tree_home(self.home)
         code, out = self.run_setup(tools=["codex", "claude"], yes=True)
         self.assertEqual(code, 0, out)
         got = self.read(self.h(".codex", "config.toml"))
@@ -302,7 +302,7 @@ class SetupSandboxes(SetupBase):
         self.assertNotIn("add a stdio server", out)
         code, out = self.run_setup(undo=True, yes=True)
         self.assertEqual(code, 0, out)
-        self.assertEqual(tree(self.home), before)
+        self.assertEqual(tree_home(self.home), before)
 
     def test_no_config_at_all_is_made_and_taken_away(self):
         os.makedirs(self.h(".codex"))
