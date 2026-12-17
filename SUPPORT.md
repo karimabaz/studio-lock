@@ -13,7 +13,7 @@ computer, how it is tested and what is known to be different there. "CI" means t
 | Windows 11 (Home and Pro) | x64 | CI: `windows-latest` (Windows Server 2025), Python 3.8, 3.12 and 3.13; one job with spaces and letters from several languages in the temporary folder's name | CI runs Windows Server, not Home or Pro; see "Windows editions" below |
 | Windows 11 on Arm (Home and Pro), including Snapdragon X laptops | Arm64 | CI: `windows-11-arm` with native Arm64 Python 3.13, and with x64 Python 3.13 under the system's emulation | x64 Python works but is slower; `selftest` says so and suggests the Arm64 Python from python.org |
 | Windows 10 (22H2) | x64 | CI: `windows-2022` (Windows Server 2022, an older Windows build) with Python 3.11, as the closest stand-in | Microsoft ended Windows 10 support in October 2025. Studio Lock needs Windows 10 version 1709 or later (camera and microphone use is read from version 1903), so it keeps working; not run on a real Windows 10 PC |
-| RTX Spark laptops and desktops (NVIDIA N1X or N1, Windows on Arm, up to 128 GB shared memory) | Arm64 | Windows on Arm itself: CI (above). The NVIDIA chip: mocked from NVIDIA's RTX Spark porting guide | Unverified on real hardware. The graphics chip is treated as shared memory, like Apple Silicon. The chip's name in nvidia-smi is not documented; on Windows on Arm, Studio Lock treats an NVIDIA chip as shared unless its name is a discrete card's (GeForce RTX with a model number, RTX PRO, RTX A, Quadro), never by size: the RTX Spark carve-out can be about 16 GB |
+| RTX Spark laptops and desktops (NVIDIA N1X or N1, Windows on Arm, up to 128 GB shared memory) | Arm64 | Windows on Arm itself: CI (above). The NVIDIA chip: mocked from NVIDIA's RTX Spark porting guide | Unverified on real hardware. The graphics chip is treated as shared memory, like Apple Silicon. The chip's name in nvidia-smi is not documented; on Windows on Arm, Studio Lock treats an NVIDIA chip as shared unless its name is a discrete card's (GeForce RTX or GTX with a model number, RTX with a model number, RTX PRO, RTX A, Quadro, TITAN), never by size: the RTX Spark carve-out can be about 16 GB. By name only: see "Not yet verified" |
 | macOS on Apple Silicon: MacBook Air and Pro, Mac mini, Mac Studio, iMac | Arm64 (M1 and later) | CI: `macos-latest` (Apple Silicon), Python 3.13 | Intel Macs are not supported. A Mac mini or Mac Studio needs nothing different from a laptop: keep-awake uses `caffeinate -i`, which works on mains power, and presence reads the keyboard and mouse idle time, which desktops report too. The camera and microphone are not read on macOS (that needs special permission) |
 | Ubuntu, Debian, Fedora, Rocky and other RHEL-family, Arch, openSUSE | x64 | CI: Ubuntu runners (Python 3.8, 3.10, 3.11, 3.13, 3.14) and five distribution containers, each with the Python it ships, run as an ordinary user | The containers have no systemd: there `service install` says so plainly and installs nothing (also checked in CI) |
 | Linux on Arm (Ubuntu, Fedora) | Arm64 | CI: `ubuntu-24.04-arm` with Python 3.12, and Fedora in a container on an Arm runner | |
@@ -29,7 +29,7 @@ computer, how it is tested and what is known to be different there. "CI" means t
 | NVIDIA cards (GeForce, RTX, workstation) | Each card's size and use from nvidia-smi; jobs book graphics memory per card. On Windows, what a job's graphics spills past the card into the computer's memory (the "Shared Usage" counters) is shown and kept in the history; it is not added to the job's memory need, because Windows already counts it in the job's committed memory, which is what Studio Lock measures there | CI (mocked nvidia-smi output) |
 | NVIDIA chips with shared memory (GB10, N1X, N1, Jetson) | Shared memory, like Apple Silicon: never "no graphics" | Mocked; unverified on real hardware |
 | AMD cards on Linux | Each card's size and use from the amdgpu driver | Mocked |
-| AMD Strix Halo (Radeon 8060S, 8050S) and other AMD built-in chips (890M, 880M, 780M, 760M, Vega, "Radeon Graphics") on Windows, with a large carve-out set in the firmware (for example 96 GB of 128) | The carve-out as a card of that size, marked as a built-in chip and booked per card: it is memory only graphics can use. Windows reports only the rest as the computer's memory, so the memory rules work from that. What a job's graphics needs past the carve-out spills into the computer's memory (Windows' "Shared Usage" counters): `status` and `selftest` show it and the history keeps it, and the job's measured memory (its commit) already includes it, so it is not added again. See "Carve-out memory in the commit" below | Mocked (a Windows test with a 96 GB carve-out, and the counters faked); unverified on real hardware |
+| AMD Strix Halo (Radeon 8060S, 8050S) and other AMD built-in chips (8040S, any three-digit M model such as 890M or 780M, Vega and RX Vega, "Radeon Graphics") on Windows, with a large carve-out set in the firmware (for example 96 GB of 128) | The carve-out as a card of that size, marked as a built-in chip and booked per card: it is memory only graphics can use. Windows reports only the rest as the computer's memory, so the memory rules work from that. What a job's graphics needs past the carve-out spills into the computer's memory (Windows' "Shared Usage" counters): `status` and `selftest` show it and the history keeps it, and the job's measured memory (its commit) already includes it, so it is not added again. See "Graphics memory in the commit" below | Mocked (a Windows test with a 96 GB carve-out, and the counters faked); unverified on real hardware |
 | The same chips with a small carve-out (under 4 GB, such as the firmware's Auto setting), and Intel built-in graphics | Shared memory: graphics uses the computer's memory, which the memory rules and the memory guard (including the commit limit) cover. On Windows the spill (here, all of the graphics memory) is shown and kept in the history | Mocked; unverified on real hardware |
 | AMD built-in chips on Linux | A carve-out of 4 GB or more is a card from the amdgpu driver; it is not marked as built-in, and memory in the driver's shared pool (GTT) is not counted per job yet | Mocked |
 | Any card on Windows | Use from Windows' own counters; a card's size from the registry when exactly one card can be matched | CI (counters only; runners have no graphics card) |
@@ -47,19 +47,16 @@ agree. When agents that share one board run with different limits (one in a limi
 judges room by its own size; give them the same limits, or set the size in the config (`machine.cores`,
 `machine.memory_gb`) so all of them use one.
 
-## Carve-out memory in the commit (awaiting real-hardware data)
+## Graphics memory in the commit (expected, to be confirmed)
 
 On Windows, Studio Lock measures a job's memory as its committed memory (the job object's peak). Graphics memory a
-driver keeps in the computer's memory is backed by committed memory too, so it is already in that number. What is not
-known yet is whether a built-in chip's carve-out (memory the firmware set aside, booked on its own as graphics memory)
-also lands in the job's commit. If it does, a graphics job on such a chip would learn a memory need that counts its
-graphics memory twice, and could be held back for no reason.
-
-To find out, every graphics job on Windows writes its peaks side by side in the history: `diag_commit_gb`,
-`diag_working_set_gb`, `diag_gpu_dedicated_gb` and `diag_gpu_shared_gb`. If real machines show the commit at least as
-big as dedicated plus working set, the person can set `"apu_commit_includes_vram": true` in config.json: then, for a job
-that booked a built-in chip's carve-out and whose own readings show exactly that, the dedicated peak is taken back out
-of what it learns (`gpu_in_commit_gb` in the history). The default is `null` (not known), which changes nothing.
+driver keeps in the computer's memory (the "Shared Usage" counters) is backed by committed memory, by the way WDDM
+backs graphics allocations, so it is expected to be in that number already; Studio Lock never adds it again. Whether
+a built-in chip's carve-out also lands in a job's commit is not known yet. Neither point is verified on real
+hardware: every graphics job on Windows writes its peaks side by side in the history (`diag_commit_gb`, the job
+object's own peak before any shared daemon's growth; `diag_daemon_growth_gb`; `diag_working_set_gb`;
+`diag_gpu_dedicated_gb`, on the card it booked; `diag_gpu_shared_gb`), so real machines can show it. Any adjustment
+waits for that data.
 
 ## Windows editions
 
@@ -104,6 +101,12 @@ Lock's own files sit in short paths, so this only matters for a job's own files.
   writes only in your home folder, so no effect is expected).
 - WSL2 with and without systemd.
 - AMD Strix Halo and other AMD built-in graphics on Windows: the carve-out, the spill counters and the chip names are
-  mocked from how Windows and AMD's drivers name them; not yet run on a real one. Whether the carve-out lands in a
-  job's commit is the open question above.
+  mocked from how Windows and AMD's drivers name them; not yet run on a real one.
+- That graphics memory in the computer's memory is already in a job's commit on Windows (expected from how WDDM backs
+  allocations), and whether a carve-out is too: the `diag_` fields of graphics jobs will show it.
+- Windows on Arm with an external NVIDIA card: cards are told from the built-in chip by name only (GeForce RTX or GTX
+  with a model number, RTX PRO, RTX A, RTX with a model number, Quadro, TITAN). Windows' own flag for a built-in
+  adapter (DXCore's IsIntegrated) is a COM interface, not cheap to reach from Python without extra packages, so it is
+  not read: a built-in chip that nvidia-smi named like a discrete card ("GeForce RTX 50xx") would be booked as a card
+  until this is verified on hardware.
 - Python 3.9 on Windows and macOS (3.9 runs in CI on Rocky Linux 9).

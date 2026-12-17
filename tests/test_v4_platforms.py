@@ -110,7 +110,9 @@ class NvidiaSharedMemory(Base):
             for name in ("NVIDIA Graphics Device", "NVIDIA RTX Spark"):  # never a card by size alone
                 g = self.smi({GPU_Q: "0, GPU-9, %s, 32768, 410, 0\n" % name}, arch="arm64")
                 self.assertEqual((g["cards"], g["unified"]), ([], True), name)
-            for name in ("NVIDIA RTX PRO 6000 Blackwell", "NVIDIA RTX A4000", "Quadro RTX 8000"):
+            for name in ("NVIDIA RTX PRO 6000 Blackwell", "NVIDIA RTX A4000", "Quadro RTX 8000",
+                         "NVIDIA RTX 2000E Ada Generation", "NVIDIA RTX 6000 Ada Generation", "NVIDIA TITAN RTX",
+                         "NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce RTX 5090"):
                 g = self.smi({GPU_Q: "0, GPU-9, %s, 16376, 410, 0\n" % name}, arch="arm64")
                 self.assertEqual(len(g["cards"]), 1, name)
 
@@ -519,11 +521,12 @@ class StrixHalo(Base):
     def test_built_in_names(self):
         for name in (STRIX, "AMD Radeon(TM) 8050S Graphics", "AMD Radeon 890M Graphics", "AMD Radeon(TM) 880M",
                      "AMD Radeon 780M Graphics", "AMD Radeon(TM) 760M Graphics", "AMD Radeon(TM) Graphics",
-                     "AMD Radeon(TM) Vega 8 Graphics", "AMD Radeon 610M Graphics"):
+                     "AMD Radeon(TM) Vega 8 Graphics", "AMD Radeon 610M Graphics", "AMD Radeon 610M",
+                     "AMD Radeon(TM) 8040S Graphics", "AMD Radeon(TM) RX Vega 11 Graphics", "AMD Radeon 660M"):
             self.assertTrue(sl.AMD_APU_RX.search(name), name)
         for name in ("AMD Radeon RX 7900 XTX", "AMD Radeon PRO W7900", "AMD Radeon RX 9070 XT", "NVIDIA RTX 4090",
-                     "AMD Radeon RX 6500M", "AMD Radeon RX Vega 56 Graphics", "AMD Radeon 610M",
-                     "Radeon RX 7600M XT Graphics"):
+                     "AMD Radeon RX 6500M", "AMD Radeon RX Vega 56", "Radeon RX 7600M XT Graphics",
+                     "AMD Radeon RX 7900M"):
             self.assertFalse(sl.AMD_APU_RX.search(name), name)
 
     def test_spill_is_never_added_to_the_jobs_memory(self):
@@ -537,37 +540,46 @@ class StrixHalo(Base):
         self.assertEqual(got["mem_gb"], math.ceil((22.0 * 1.15 + 0.25) * 2) / 2)     # the measured peak alone
 
     def test_windows_graphics_jobs_record_their_peaks_side_by_side(self):
+        """The job object's own peak commit (daemon growth apart) and the booked card's own dedicated peak."""
         smp = sl.Sampler()
-        smp.gpu_read, smp.gpu_peak, smp.spill_read, smp.spill_peak, smp.ws_peak = True, 60.123, True, 1.5, 3.456
+        smp.gpu_read, smp.gpu_peak, smp.spill_read, smp.spill_peak, smp.ws_peak = True, 72.0, True, 1.5, 3.456
+        smp.gpu_card_peak = {"win:a": 60.123, "win:b": 11.9}
         with mock.patch.object(sl, "IS_WIN", True):
-            d = sl.graphics_diag(smp, 70.0, {"gpu": True})
-            self.assertEqual(d, {"diag_commit_gb": 70.0, "diag_working_set_gb": 3.46, "diag_gpu_dedicated_gb": 60.12,
-                                 "diag_gpu_shared_gb": 1.5})
+            d = sl.graphics_diag(smp, 70.0, {"gpu": True, "gpu_card": "win:a"}, 2.25)
+            self.assertEqual(d, {"diag_commit_gb": 70.0, "diag_daemon_growth_gb": 2.25, "diag_working_set_gb": 3.46,
+                                 "diag_gpu_dedicated_gb": 60.12, "diag_gpu_shared_gb": 1.5})
+            smp.gpu_card_peak = {"win:b": 11.9}
+            d = sl.graphics_diag(smp, 70.0, {"gpu": True})                # booked none: the one card it used
+            self.assertEqual((d["diag_gpu_dedicated_gb"], "diag_daemon_growth_gb" in d), (11.9, False))
             smp.gpu_peak, smp.spill_peak = 0.0, 0.0
             self.assertEqual(sl.graphics_diag(smp, 4.0, {"gpu": False}), {})   # not a graphics job
         smp.gpu_peak = 60.0
         with mock.patch.object(sl, "IS_WIN", False):
             self.assertEqual(sl.graphics_diag(smp, 70.0, {"gpu": True}), {})      # Windows only
 
-    def test_the_carve_out_in_commit_is_taken_out_only_when_the_person_says_so_and_the_readings_agree(self):
-        card = {"id": "win:luid_x", "name": STRIX, "total_gb": 96.0, "used_gb": 3.0, "src": "windows", "apu": True,
-                "carveout": True}
-        info = {"cards": [card], "unified": False, "encoders": 1}
-        h = {"gpu_card": "win:luid_x"}
-        m = {"diag_commit_gb": 64.0, "diag_working_set_gb": 3.0, "diag_gpu_dedicated_gb": 60.0}
-        with mock.patch.object(sl, "gpu_cards", lambda fresh=False: info):
-            self.assertEqual(sl.apu_commit_fields({}, h, m), {})                                 # default: unknown
-            self.assertEqual(sl.apu_commit_fields({"apu_commit_includes_vram": None}, h, m), {})
-            on = {"apu_commit_includes_vram": True}
-            self.assertEqual(sl.apu_commit_fields(on, h, m), {"gpu_in_commit_gb": 60.0})
-            self.assertEqual(sl.apu_commit_fields(on, h, dict(m, diag_commit_gb=40.0)), {})      # readings disagree
-            self.assertEqual(sl.apu_commit_fields(on, {"gpu_card": "nv0"}, m), {})               # not this chip
-            card["apu"] = False
-            self.assertEqual(sl.apu_commit_fields(on, h, m), {})                                 # a card of its own
+    def test_no_setting_takes_graphics_memory_out_of_what_a_job_learns(self):
+        """Coordinator: any adjustment waits for real data from the studio PC; a history row can't ask for one."""
         for i in range(3):
             sl.log_event("released", owner="a", type="ai", job="img", job_key="img", held_minutes=2, outcome="ok",
                          peak_mem_gb=64.0, avg_cores=1, gpu_mem_gb=60.0, gpu_in_commit_gb=60.0, hold="h%d" % i)
-        self.assertEqual(sl.learned_v4("a", "ai", "img", None)["mem_gb"], math.ceil((4.0 * 1.15 + 0.25) * 2) / 2)
+        self.assertEqual(sl.learned_v4("a", "ai", "img", None)["mem_gb"], math.ceil((64.0 * 1.15 + 0.25) * 2) / 2)
+        self.assertFalse(hasattr(sl, "apu_commit_fields"))
+
+    def test_a_learned_cache_from_before_is_folded_again(self):
+        """STATS_VERSION 5: a cache from version 4 (whose learned memory may hold spill) is never reused."""
+        os.makedirs(self.home, exist_ok=True)
+        sl.log_event("released", owner="a", type="ai", job="chat", job_key="chat", held_minutes=2, outcome="ok",
+                     peak_mem_gb=2.0, avg_cores=1, hold="h0")
+        hp = os.path.join(self.home, "history.jsonl")
+        st = os.stat(hp)
+        old = sl._stats_fresh()
+        old["learn"] = {k: [[99.0, 1, 2, None, 0, None, None, None, False]] * 3
+                        for k in sl.learn_keys("a", "ai", "chat", None)}
+        with open(os.path.join(self.home, "history.stats.json"), "w", encoding="utf-8") as f:
+            json.dump({"v": 4, "size": st.st_size, "mtime": st.st_mtime, "ino": st.st_ino, "head_len": 0, "head": "",
+                       "stats": old}, f)
+        sl._STATS.clear()
+        self.assertIsNone(sl.learned_v4("a", "ai", "chat", None))      # one real run: nothing learned yet
 
     def test_one_counter_query_per_sample(self):
         """Review: dedicated and shared graphics memory come from one counter query per sample."""
