@@ -14,6 +14,7 @@ sys.path.insert(0, HERE)
 from test_v4_m2 import Base, sl  # noqa: E402
 
 CFG = {"resources": {}}
+REAL_ENV = dict(os.environ)                                             # this computer's own, before any test
 STRIP = ("CODEX_", "XDG_", "PIP_", "npm_config", "NPM_CONFIG", "pnpm_config", "PNPM_", "HF_", "HUGGINGFACE", "GO",
          "YARN_", "BUN_", "UV_", "POETRY_", "NUGET_", "PLAYWRIGHT_", "electron_config", "VIRTUAL_ENV",
          "STUDIO_LOCK_CACHE_REDIRECT")
@@ -40,9 +41,15 @@ class Case(Base):
         self.addCleanup(sl._PROBED.clear)
         self.w = os.path.realpath(os.path.join(self.home, "proj"))
         os.makedirs(self.w)
-        p = mock.patch.object(sl, "_other_user", return_value=False)
-        p.start()
-        self.addCleanup(p.stop)
+        self.other_user_mock = mock.patch.object(sl, "_other_user", return_value=False)
+        self.other_user_mock.start()
+        self.addCleanup(self.stop_other_user_mock)
+
+    def stop_other_user_mock(self):
+        try:
+            self.other_user_mock.stop()
+        except RuntimeError:                                            # stopped already (WindowsUsers)
+            pass
 
     def blocked(self, *frags):
         """A _writable where folders containing one of these parts can't be written."""
@@ -257,7 +264,7 @@ class WindowsUsers(Case):
     """Finding 7: the Windows "another user" check compares the account, not names."""
     def setUp(self):
         super().setUp()
-        mock.patch.stopall()                                            # the real _other_user here
+        self.stop_other_user_mock()                                     # the real _other_user here
 
     def other(self, sid, profile, home):
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_user_sid", return_value=sid), \
@@ -274,7 +281,10 @@ class WindowsUsers(Case):
 
     @unittest.skipUnless(sl.IS_WIN, "Windows only")
     def test_the_real_account_on_this_computer(self):
-        self.assertFalse(sl._other_user())
+        with mock.patch.dict(os.environ, {k: REAL_ENV[k] for k in ("USERPROFILE", "HOME") if k in REAL_ENV}):
+            if "HOME" not in REAL_ENV:
+                os.environ.pop("HOME", None)
+            self.assertFalse(sl._other_user())
 
 
 class NothingWrittenUnlessMoved(Case):
@@ -340,6 +350,23 @@ class WordsAndCare(Case):
         sl._TOOLS.clear()
         t = {x["name"]: x for x in sl.tools()}["mytool"]
         self.assertEqual(t["cache_groups"][0]["folders"], ["~/.mytool/cache"])
+
+
+class TicketPruneStamp(Base):
+    """Found by two Windows CI jobs: a stamp written a moment ago can read a hair in the future there."""
+    def test_a_stamp_just_written_counts_as_now(self):
+        self.in_home()
+        sl.prune_tickets()
+        stamp = sl.path("tickets.pruned")
+        ahead = sl.time.time() + 0.5
+        os.utime(stamp, (ahead, ahead))
+        with mock.patch.object(sl.os, "listdir", side_effect=AssertionError("pruned again within the hour")):
+            sl.prune_tickets()
+        far = sl.time.time() + 3 * 3600                                 # the clock moved back: prune as before
+        os.utime(stamp, (far, far))
+        with mock.patch.object(sl.os, "listdir", side_effect=OSError("listed")) as ls:
+            sl.prune_tickets()
+        self.assertEqual(ls.call_count, 1)
 
 
 if __name__ == "__main__":
