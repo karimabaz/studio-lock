@@ -14630,7 +14630,8 @@ def setup_hint(m, p, fmt, who, old_b, old, created=()):
     and folder setup made, are kept."""
     key = _setup_key(p)
     prev = m["files"].get(key) or {}
-    made = old_b is None or setup_left_empty(fmt, setup_strip(fmt, old)[0])
+    made = old_b is None or (old is not None and SETUP_MARK in old and          # only an earlier setup's own
+                             setup_left_empty(fmt, setup_strip(fmt, old)[0]))  # file, never one that was just empty
     keys = list(prev.get("created_keys") or [])
     m["files"][key] = {"path": p, "format": fmt, "tools": sorted(set(who) | set(prev.get("tools") or [])),
                        "kind": prev.get("kind") or ("created" if made else "edited"),

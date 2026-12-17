@@ -681,6 +681,35 @@ class SetupAndUndoMore(SetupBase):
         self.run_setup(undo=True)
         self.assertEqual(self.read(p), text)
 
+    def test_a_cursor_file_of_the_persons_with_only_its_version_stays(self):
+        p = self.h(".cursor", "hooks.json")
+        for text in ('{"version": 1}', '\ufeff{\n  "version": 1\n}\n'):
+            self.write(p, text)
+            self.run_setup(tools=["cursor"], yes=True)
+            self.assertIn(sl.SETUP_MARK, self.read(p))
+            code, out = self.run_setup(undo=True)
+            self.assertEqual(self.read(p), text)                               # kept, byte for byte
+            self.write(p, text)
+            self.run_setup(tools=["cursor"], yes=True)
+            self.write(p, self.read(p) + "\n")                                 # changed since: no exact path
+            self.run_setup(undo=True)
+            self.assertTrue(os.path.isfile(p))                                  # an emptied file of theirs stays
+            self.assertEqual(json.loads(self.read(p).lstrip("\ufeff")), {"version": 1})
+
+    def test_an_empty_list_of_the_persons_that_hooks_were_added_to_stays(self):
+        p = self.h(".claude", "settings.json")
+        text = '{"hooks": {"Stop": [], "PreToolUse": []}}'
+        self.write(p, text)
+        cmd = sl.setup_hook_command("claude-pre-tool-use")
+        stop = cmd.replace("claude-pre-tool-use", "claude-stop")
+        extra = [("Stop", {"hooks": [{"type": "command", "command": stop}]})]
+        real = sl._hook_entries
+        with mock.patch.object(sl, "_hook_entries", lambda fmt: real(fmt) + extra):
+            self.run_setup(tools=["claude"], yes=True)
+        self.write(p, self.read(p) + "\n")                                     # changed since: no exact path
+        self.run_setup(undo=True)
+        self.assertEqual(json.loads(self.read(p)), {"hooks": {"Stop": [], "PreToolUse": []}})
+
     def test_a_folder_of_the_persons_own_stays_even_when_empty(self):
         os.makedirs(self.h(".gemini", "config", "rules"))
         self.run_setup(tools=["antigravity"], yes=True)
