@@ -823,6 +823,9 @@ class WslDetection(unittest.TestCase):
             "cpu_seconds": 4.5, "peak_mem_gb": 1.2, "note": "text is dropped", "flag": True}})
         self.assertEqual(studio_lock.forwarded_measurements(), (3, {"cpu_seconds": 4.5, "peak_mem_gb": 1.2}))
         self.assertNotIn("STUDIO_LOCK_MEASURED", os.environ)
+        os.environ["STUDIO_LOCK_MEASURED"] = json.dumps({"exit_code": 0, "measured": {   # a fixed allow list:
+            "peak_mem_gb": 2.0, "gpu_in_commit_gb": 60.0, "learn": 1, "outcome_code": 5, "diag_commit_gb": 3.0}})
+        self.assertEqual(studio_lock.forwarded_measurements(), (0, {"peak_mem_gb": 2.0, "diag_commit_gb": 3.0}))
         os.environ["STUDIO_LOCK_MEASURED"] = "{broken"
         self.assertEqual(studio_lock.forwarded_measurements(), (None, None))
         self.assertEqual(studio_lock.forwarded_measurements(), (None, None))
