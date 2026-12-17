@@ -7750,23 +7750,51 @@ class PrivateUnsafe(Exception):
     depends on the person's files goes on. Not an OSError, so no "can't read it, use the default" path swallows it."""
 
 
+_WSEC = {}
+
+
+def _win_sec():
+    """advapi32, kernel32, shell32 and ole32 (own handles, so their argument types are set here and nowhere else),
+    with every argument and result typed: a pointer is passed whole, never cut to 32 bits."""
+    if _WSEC:
+        return _WSEC
+    import ctypes
+    from ctypes import wintypes as w
+    a = ctypes.WinDLL("advapi32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    sh = ctypes.WinDLL("shell32")
+    ole = ctypes.WinDLL("ole32")
+    P, PP = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    for fn, args, res in (
+            (k.GetCurrentProcess, [], w.HANDLE), (k.CloseHandle, [w.HANDLE], w.BOOL), (k.LocalFree, [P], P),
+            (k.CreateDirectoryW, [w.LPCWSTR, P], w.BOOL),
+            (a.OpenProcessToken, [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)], w.BOOL),
+            (a.GetTokenInformation, [w.HANDLE, ctypes.c_int, P, w.DWORD, ctypes.POINTER(w.DWORD)], w.BOOL),
+            (a.ConvertSidToStringSidW, [P, ctypes.POINTER(w.LPWSTR)], w.BOOL),
+            (a.GetNamedSecurityInfoW, [w.LPCWSTR, ctypes.c_int, w.DWORD, PP, PP, PP, PP, PP], w.DWORD),
+            (a.GetAce, [P, w.DWORD, PP], w.BOOL),
+            (a.ConvertStringSecurityDescriptorToSecurityDescriptorW, [w.LPCWSTR, w.DWORD, PP, P], w.BOOL),
+            (sh.SHGetKnownFolderPath, [P, w.DWORD, w.HANDLE, ctypes.POINTER(w.LPWSTR)], ctypes.c_long),
+            (ole.CoTaskMemFree, [P], None)):
+        fn.argtypes, fn.restype = args, res
+    _WSEC.update(ctypes=ctypes, w=w, a=a, k=k, sh=sh, ole=ole)
+    return _WSEC
+
+
 def _win_known_folder(guid):
     """Windows: a known folder's path from the system itself (never from an environment variable), or None."""
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        class GUID(ctypes.Structure):
-            _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
-        g = uuid.UUID(guid)
-        x = GUID(g.fields[0], g.fields[1], g.fields[2], (ctypes.c_ubyte * 8)(*g.bytes[8:]))
-        out = ctypes.c_wchar_p()
-        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(x), 0, None, ctypes.byref(out)) != 0:
+        x = _win_sec()
+        ctypes, w = x["ctypes"], x["w"]
+        g = uuid.UUID(guid).bytes_le
+        buf = ctypes.create_string_buffer(g, 16)
+        out = w.LPWSTR()
+        if x["sh"].SHGetKnownFolderPath(ctypes.cast(buf, ctypes.c_void_p), 0, None, ctypes.byref(out)) != 0:
             return None
         try:
             return out.value
         finally:
-            ctypes.windll.ole32.CoTaskMemFree(out)
+            x["ole"].CoTaskMemFree(ctypes.cast(out, ctypes.c_void_p))
     except Exception:
         return None
 
@@ -7786,35 +7814,35 @@ def private_dir():
     return os.path.join(head, tail + "-private") if tail else os.path.join(d, ".studio-lock-private")
 
 
-def _win_sid_text(ctypes, psid):
-    if isinstance(psid, int):
-        psid = ctypes.c_void_p(psid)                    # a whole pointer, never cut to 32 bits
-    s = ctypes.c_wchar_p()
-    if not ctypes.windll.advapi32.ConvertSidToStringSidW(psid, ctypes.byref(s)):
+def _win_sid_text(psid):
+    """A SID (a pointer) as text, or None."""
+    x = _win_sec()
+    ctypes = x["ctypes"]
+    s = x["w"].LPWSTR()
+    if not x["a"].ConvertSidToStringSidW(ctypes.c_void_p(psid) if isinstance(psid, int) else psid,
+                                         ctypes.byref(s)):
         return None
     try:
         return s.value
     finally:
-        ctypes.windll.kernel32.LocalFree(s)
+        x["k"].LocalFree(ctypes.cast(s, ctypes.c_void_p))
 
 
 def _win_user_sid():
     """Windows: this process's user SID as text (S-1-5-21-...), or None."""
     try:
-        import ctypes
-        from ctypes import wintypes
-        k, a = ctypes.windll.kernel32, ctypes.windll.advapi32
-        k.GetCurrentProcess.restype = wintypes.HANDLE
-        tok = wintypes.HANDLE()
+        x = _win_sec()
+        ctypes, w, a, k = x["ctypes"], x["w"], x["a"], x["k"]
+        tok = w.HANDLE()
         if not a.OpenProcessToken(k.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):   # TOKEN_QUERY
             return None
         try:
-            n = wintypes.DWORD()
+            n = w.DWORD()
             a.GetTokenInformation(tok, 1, None, 0, ctypes.byref(n))                # TokenUser
             buf = ctypes.create_string_buffer(n.value)
-            if not a.GetTokenInformation(tok, 1, buf, n, ctypes.byref(n)):
+            if not a.GetTokenInformation(tok, 1, ctypes.cast(buf, ctypes.c_void_p), n, ctypes.byref(n)):
                 return None
-            return _win_sid_text(ctypes, ctypes.c_void_p.from_buffer(buf).value)
+            return _win_sid_text(ctypes.c_void_p.from_buffer(buf).value)
         finally:
             k.CloseHandle(tok)
     except Exception:
@@ -7829,28 +7857,27 @@ def _win_folder_problem(p):
     """Windows: why the folder's owner or access list lets someone else in, or None. Its owner must be this user (or
     Administrators), and no allow entry may give anyone but this user, SYSTEM or Administrators a way to write."""
     try:
-        import ctypes
-        from ctypes import wintypes
-        a = ctypes.windll.advapi32
+        x = _win_sec()
+        ctypes, w, a = x["ctypes"], x["w"], x["a"]
         owner, dacl, sd = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        if a.GetNamedSecurityInfoW(ctypes.c_wchar_p(p), 1, 0x1 | 0x4, ctypes.byref(owner), None, ctypes.byref(dacl),
-                                   None, ctypes.byref(sd)) != 0:               # SE_FILE_OBJECT; OWNER, DACL
+        if a.GetNamedSecurityInfoW(p, 1, 0x1 | 0x4, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+                                   ctypes.byref(sd)) != 0:                     # SE_FILE_OBJECT; OWNER, DACL
             return "its access list can't be read"
         try:
             me = _win_user_sid()
-            who = _win_sid_text(ctypes, owner)
+            who = _win_sid_text(owner.value)
             if not me or who not in (me,) + WIN_TRUSTED_SIDS[1:]:
                 return "it belongs to someone else (%s)" % who
             if not dacl.value:
                 return "it has no access list (everyone may write it)"
 
             class ACL(ctypes.Structure):
-                _fields_ = [("rev", ctypes.c_ubyte), ("pad", ctypes.c_ubyte), ("size", wintypes.WORD),
-                            ("count", wintypes.WORD), ("pad2", wintypes.WORD)]
+                _fields_ = [("rev", ctypes.c_ubyte), ("pad", ctypes.c_ubyte), ("size", w.WORD),
+                            ("count", w.WORD), ("pad2", w.WORD)]
 
             class ACE(ctypes.Structure):
-                _fields_ = [("type", ctypes.c_ubyte), ("flags", ctypes.c_ubyte), ("size", wintypes.WORD),
-                            ("mask", wintypes.DWORD), ("sid", wintypes.DWORD)]
+                _fields_ = [("type", ctypes.c_ubyte), ("flags", ctypes.c_ubyte), ("size", w.WORD),
+                            ("mask", w.DWORD), ("sid", w.DWORD)]
             acl = ACL.from_address(dacl.value)
             for i in range(acl.count):
                 ace = ctypes.c_void_p()
@@ -7859,14 +7886,14 @@ def _win_folder_problem(p):
                 e = ACE.from_address(ace.value)
                 if e.type != 0 or e.flags & 0x8 or not e.mask & WIN_WRITE_BITS:   # allow entries that apply here
                     continue
-                sid = _win_sid_text(ctypes, ace.value + ACE.sid.offset)
+                sid = _win_sid_text(ace.value + ACE.sid.offset)
                 if sid not in (me,) + WIN_TRUSTED_SIDS:
                     return "%s may write it" % sid
             return None
         finally:
-            ctypes.windll.kernel32.LocalFree(sd)
+            x["k"].LocalFree(sd)
     except Exception as e:
-        return "its access list can't be read (%s)" % type(e).__name__
+        return "its access list can't be read (%s: %s)" % (type(e).__name__, e)
 
 
 def private_problem(pd=None):
@@ -7952,25 +7979,24 @@ def make_private_folder(p):
     if os.name != "nt":
         os.mkdir(p, 0o700)
         return
-    import ctypes
-    from ctypes import wintypes
+    x = _win_sec()
+    ctypes, w = x["ctypes"], x["w"]
     me = _win_user_sid()
     if not me:
         raise OSError("this user's id can't be read, so a private folder can't be made")
     sddl = "O:%sD:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" % (me, me)
     sd = ctypes.c_void_p()
-    if not ctypes.windll.advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            ctypes.c_wchar_p(sddl), 1, ctypes.byref(sd), None):
-        raise OSError("a private access list can't be made (error %d)" % ctypes.GetLastError())
+    if not x["a"].ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+        raise OSError("a private access list can't be made (error %d)" % ctypes.get_last_error())
 
     class SA(ctypes.Structure):
-        _fields_ = [("n", wintypes.DWORD), ("sd", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+        _fields_ = [("n", w.DWORD), ("sd", ctypes.c_void_p), ("inherit", w.BOOL)]
     try:
         sa = SA(ctypes.sizeof(SA), sd, False)
-        if not ctypes.windll.kernel32.CreateDirectoryW(ctypes.c_wchar_p(p), ctypes.byref(sa)):
-            raise OSError(ctypes.GetLastError(), "the private folder can't be made", p)
+        if not x["k"].CreateDirectoryW(p, ctypes.addressof(sa)):
+            raise OSError(ctypes.get_last_error(), "the private folder can't be made", p)
     finally:
-        ctypes.windll.kernel32.LocalFree(sd)
+        x["k"].LocalFree(sd)
 
 
 def migrate_private():
