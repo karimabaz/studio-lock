@@ -714,9 +714,11 @@ class AsciiTemp(unittest.TestCase):
         with mock.patch.dict(os.environ, {"TEMP": os.path.join(base, "Zo\u00eb \u674e"), "PROGRAMDATA": base}):
             got, made = sl._ascii_temp()
         if made:                                        # (a short 8.3 name may come first on Windows)
-            self.assertTrue(made.startswith(base))
+            self.addCleanup(__import__("shutil").rmtree, made, True)
             self.assertTrue(os.path.isdir(made))
-        self.assertTrue(all(ord(c) < 128 for c in got) or not all(ord(c) < 128 for c in base))
+            self.assertEqual(got, made)
+        if made or all(ord(c) < 128 for c in base):     # a plain folder was found: it is plain ASCII
+            self.assertTrue(all(ord(c) < 128 for c in got), got)
 
 
 class Autostart(Base):
