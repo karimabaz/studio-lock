@@ -40,17 +40,11 @@ terminal it drives itself) could. This keeps honest agents honest and makes ever
 
 ## Dashboard integrations
 
-`integrate add` (the person only, confirmed at their own terminal) lets Studio Lock's service hand the redacted report
-to a program the person chose; Studio Lock itself still sends nothing. Only two shapes pass: an interpreter with an
-existing script file, or the person's own compiled program outside system and package-manager folders. Every other
-program is refused. The program (when the user could change it), the script, every file named on the line and the
-config files node, bun and deno read are fingerprinted and checked before and right after each start; the variables
-that make interpreters load extra code are removed. INTEGRATE.md has the details.
-
-The same limit as above applies: person.key, the list of taken-back integrations and the approved files are the
-person's own files, so a program running as the person that sets out to change them, or to swap a file between the
-check and the start, can get past this. It keeps honest agents honest; it is not a wall against hostile software
-running as you.
+Studio Lock runs no integration code. Dashboards read it: `report`, the two report files the background service
+keeps fresh in Studio Lock's own folder (report.json and report.prom, at a fixed place nobody can redirect, replaced
+in one go so a link planted there is never followed, private to your user), and the dashboard's `/api/report` and
+`/metrics` (with the page's key). All of them carry the same redacted report. Sending the report somewhere else is
+the person's own scheduled task, outside Studio Lock (INTEGRATE.md).
 
 ## The dashboard
 
