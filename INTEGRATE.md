@@ -228,12 +228,20 @@ except (urllib.error.URLError, OSError) as e:
 ## The data
 
 **Job names.** Anything in a job name that looks like a secret shows as `***`, and secrets win over readability.
-The name is read in pieces between `/`, `\`, `.`, `:`, `=`, `@` and spaces: a piece of 4 or more groups joined by `-`
-(a passphrase, a recovery code, a key in groups, a UUID) is hidden whole, so is one of 2 or 3 groups that looks
-generated or mixes letters and digits over 16 or more characters, and so is any run of 24 or more letters and digits.
-The other pieces stay readable (`/home/u/vault/***`, `tests/test_checkout.py`). Whenever anything in a name was
-hidden, a short tag follows it, like `deploy --token *** [~kgkqez]`: made from the real name with a private key, it
-tells two jobs apart without showing anything. Treat it as part of the name.
+Values go first: the value after a token, key, password, passphrase, one-time code or auth flag or name (`--token X`,
+`KEY=X`, `ENCRYPTION_KEY=X`, `setx DB_PASSWORD X`, `"passphrase": "X"`), a quoted value whole (`--password "a b c"`),
+and text written with `%XX` is read decoded once (`--token%3DX`). Then the name is read in pieces between `/`, `\`,
+`.`, `:`, `=`, `@` and spaces: a piece of 4 or more groups joined by `-` (a passphrase, a recovery code, a key in
+groups, a UUID) is hidden whole, so is one of 2 or 3 groups that looks generated or mixes letters and digits over 16
+or more characters, so is a piece with no `-` or `_` of 16 or more characters that mixes letters and digits, and so is
+any run of 24 or more letters and digits. The other pieces stay readable (`/home/u/vault/***`,
+`tests/test_checkout.py`). Whenever anything in a name was hidden, or a name was cut to its 200 characters, a short
+tag follows it, like `deploy --token *** [~kgkqez]`: made from the real name with a private key, it tells two jobs
+apart without showing anything. Treat it as part of the name.
+
+Known limits: a passphrase joined by `_` (`my_correct_horse_battery`), a letters-only piece under 24 characters, three
+or fewer letters-only words joined by `-`, and a password given unquoted as several words (`--password a b c`: only
+`a` is hidden) still show. Never put a secret in a job name or a command line; pass it in a file or the environment.
 
 ### JSON (`report`, `report.json`, `/api/report`)
 

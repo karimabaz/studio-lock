@@ -2713,12 +2713,14 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 8             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+STATS_VERSION = 9             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
 #                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
 #                               5 to 7 meant different things on two branches (the graphics spill fold on one, the
 #                               redaction of "-" pieces and long runs on the other), so 8 covers both: the learned
 #                               memory of graphics jobs folded without spill, and one rule for pieces joined by "-"
-#                               and long runs everywhere
+#                               and long runs everywhere; 9: learning keys redact more (KEY=x, a value after a
+#                               secret's name, quoted values, one 16+ piece mixing letters and digits, %XX decoded)
+#                               and names cut to JOB_MAX carry a tag
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
@@ -3311,8 +3313,21 @@ AGENT_FIELD_MAX = 40
 
 MODEL_NAME = re.compile(r"^(?:claude|gpt|o[134]|chatgpt|gemini|gemma|llama|codellama|qwen|qwq|mistral|mixtral|"
                         r"codestral|devstral|magistral|deepseek|phi|grok|command|kimi|glm|sonar|nova|opus|sonnet|"
-                        r"haiku|granite|olmo|nemotron|starcoder|yi|minimax)[a-z0-9.:_-]{0,36}$", re.I)
-#   a model's own name (claude-opus-4-5, gemini-2.5-pro-preview-06-05): its "-" groups are its name, not a code
+                        r"haiku|granite|olmo|nemotron|starcoder|yi|minimax)(?=[-.:_\d]|$)[a-z0-9.:_-]{0,36}$", re.I)
+#   a model's own name (claude-opus-4-5, gemini-2.5-pro-preview-06-05): a family name, then a separator or a digit
+#   right away ("yikes-horse-..." and "phial-cork-..." are not models), and groups that read like a model's
+MODEL_GROUP = re.compile(r"^(?:\d+|[A-Za-z]+|[A-Za-z][a-z]{2,}\d+[a-z]?|[A-Za-z]\d+[A-Za-z]?"
+                         r"|\d+[A-Za-z]{1,2}\d*[A-Za-z]?|[A-Z]{2,4}\d{1,2})$")
+#   12345678 (a date), opus, Maverick, qwen2, starcoder2, o1, a3b, r1, 70b, 4o, 128k, 8x7b, FP8
+
+
+def _model_group(g):
+    """One group of a model's name between "-" and "_": 12 characters or fewer, read like a model's (a word, a number,
+    a size, a version) and digits-only or not generated-looking (_random_part), except the short size forms a35b and
+    480b, which are hex to _random_part. "Zx81" and "Kq92" (a code in groups) read like none of them."""
+    if len(g) > 12 or not MODEL_GROUP.match(g):
+        return False
+    return g.isdigit() or not _random_part(g) or bool(re.match(r"^(?:[A-Za-z]\d+[A-Za-z]|\d+[A-Za-z])$", g))
 
 
 def agent_value(v, lower=False):
@@ -3324,7 +3339,8 @@ def agent_value(v, lower=False):
         return None
     s = "".join(" " if ch.isspace() else ch for ch in str(v)[:200])
     s = "".join(ch for ch in s if unicodedata.category(ch) not in ("Cc", "Cf"))
-    s = " ".join(redact(s, names=True, pieces=not MODEL_NAME.match(s.strip())).split())[:AGENT_FIELD_MAX].strip()
+    s = " ".join(redact(s, names=True, pieces="model" if MODEL_NAME.match(s.strip()) else True).split())
+    s = s[:AGENT_FIELD_MAX].strip()
     return (s.lower() if lower else s) or None
 
 
@@ -7944,19 +7960,39 @@ def say(text, **data):
     sys.stdout.flush()
 
 
+SECRET_VALUE = r"""(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'|\*\*\*(?=[\s,;)}\]"']|$)|[^\s&]+)"""   # a quoted value whole,
+#                                                     a value already hidden (with what follows it kept), or a word
+SECRET_SEP = r"""['"]?(?:[=:]\s*|\s+)"""                     # between a name and its value ('--token' 'abc' too)
 SECRET_RES = [re.compile(x, re.I) for x in (                # every repeat is bounded: linear time on any text
     r"(bearer\s+)\S+", r"(://)[^/\s:@]+:[^/\s@]+@",
     r"((?<![\w-])(?:proxy-)?authorization\s*:\s*(?:basic|token|digest|negotiate|aws4-hmac-sha256)?\s*)[^\s\"']+",
     r"((?<![\w-])(?:set-)?cookie\s*:\s*)[^\"']+",
-    r"((?<![\w-])(?:--?pass(?:phrase|word)?(?:[=:]\s*|\s+)|(?:[a-z0-9]+_)*pass(?:word|phrase)?=))[^\s&]+",
+    r"((?<![\w-])(?:--?pass(?:phrase|word)?" + SECRET_SEP + r"|(?:[a-z0-9]+_)*pass(?:word|phrase)?=))" + SECRET_VALUE,
     #                                                     -pass, --passphrase X, DB_PASS=X (never python's `pass`)
-    r"((?<![\w-])--?pw(?:[=:]\s*|\s+))[^\s&]+",
+    r"((?<![\w-])--?pw" + SECRET_SEP + ")" + SECRET_VALUE,
+    r"((?<![\w-])--?(?:t?otp|mfa)[\w-]{0,20}" + SECRET_SEP + ")" + SECRET_VALUE,   # --otp 123456, --mfa-code X
     r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",               # AWS access key ids
     r"((?<![\w-])(?:--?)?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth|credential|"
-    r"private[_-]?key)[\w-]{0,40}(?:[=:]\s*|\s+))[^\s&]+",
-    r"((?<![\w-])--?[\w-]{0,40}key(?:[=:]\s*|\s+))[^\s&]+",   # --key, --access-key, --sse-c-key
+    r"private[_-]?key)[\w-]{0,40}" + SECRET_SEP + ")" + SECRET_VALUE,
+    r"((?<![\w-])--?[\w-]{0,40}key" + SECRET_SEP + ")" + SECRET_VALUE,   # --key, --access-key, --sse-c-key
+    r"((?<![\w-])(?:[a-z0-9]+_)*key=)" + SECRET_VALUE,  # KEY=x, ENCRYPTION_KEY=x, signing_key=x
+    r"""("[\w-]{0,40}?(?:passphrase|session|otp)[\w-]{0,40}"\s*:\s*)""" + SECRET_VALUE,   # JSON: "passphrase": "x"
     r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|AKIA|ASIA)[-_][\w#-]{8,}",
     r"()[\w+/=#.-]{32,}")]
+SECRET_NAME_ARG = re.compile(                               # a secret's name with no "=": its value is the next word
+    r"((?<![\w-])(?:(?:[A-Z0-9]+_)*[A-Z0-9]*(?:TOKEN|SECRET|PASSWORD|PASSPHRASE|KEY|CREDENTIAL)S?(?:_[A-Z0-9]+)*"
+    r"|(?:[a-z0-9]+_)+(?:token|secret|password|passphrase|key|credential)s?(?:_[a-z0-9]+)*"
+    r"|(?:token|secret|password|passphrase|key|credential)s?(?:_[a-z0-9]+)+)['\"]?\s+)(?=[^\s*-])" + SECRET_VALUE)
+
+
+def hide_values_after_secret_names(text):
+    """The value right after an ALL_CAPS or snake_case name that holds TOKEN, SECRET, PASSWORD, PASSPHRASE, KEY or
+    CREDENTIAL, with no "=" between them (setx DB_PASSWORD x, set -x DB_TOKEN x, aws configure set
+    aws_secret_access_key x), becomes ***. Lowercase prose ("sort key order") is not a name and stays as it is. The one
+    home of this rule: a copy elsewhere merges into this one."""
+    return SECRET_NAME_ARG.sub(r"\1***", text)
+
+
 MYSQL_RE = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb\w*)(?![\w-])", re.I)
 MYSQL_PASSWORD_RE = re.compile(r"((?<!\S)-p)(?=[^\s*])\S+")      # mysql -pPASSWORD (the password glued on)
 SSHPASS_RE = re.compile(r"(?<![\w-])sshpass(?![\w-])", re.I)
@@ -7965,7 +8001,9 @@ TOOL_SECRET_FLAGS = [(re.compile(t, re.I), re.compile(f)) for t, f in (   # flag
     (r"(?<![\w-])(?:curl|wget|http)(?![\w-])", r"((?<!\S)(?:-u|--user|--password)(?:\s+|=))(?=[^\s*])\S+"),
     (r"(?<![\w-])(?:docker|podman|helm)(?![\w-])", r"((?<![\w-])login\b[^&|;]*?\s-p\s*)(?=[^\s*])\S+"),
     (r"(?<![\w-])redis-cli(?![\w-])", r"((?<!\S)-a\s+)(?=[^\s*])\S+"),
-    (r"(?<![\w-])ssh-keygen(?![\w-])", r"((?<!\S)-[NP]\s+)(?=[^\s*])\S+"))]
+    (r"(?<![\w-])ssh-keygen(?![\w-])", r"((?<!\S)-[NP]\s+)(?=[^\s*])\S+"),
+    (r"(?<![\w-])smbclient(?![\w-])", r"((?<!\S)(?:-U|--user)(?:\s+|=)[^\s%]*%)(?=[^\s*])\S+"),   # -U user%pw
+    (r"(?<![\w-])lftp(?![\w-])", r"((?<!\S)(?:-u|--user)(?:\s+|=)[^\s,]*,)(?=[^\s*])\S+"))]   # -u user,pw
 REDACT_MAX = 2000
 JOB_MAX = 200
 
@@ -7998,8 +8036,9 @@ def _piece(m):
     """One piece, hidden whole when it looks like a secret, whatever surrounds it (bare, in a path, after a dot, in
     an address without a scheme, before a file's extension): 4 or more groups joined by "-" (a passphrase, a recovery
     code, a key in groups, a UUID); 2 or 3 groups that look generated or mix letters and digits over 16 or more
-    characters; or any letters-and-digits run of 24 or more. Readability loses to secrets here: a job's tag keeps its
-    identity."""
+    characters; one piece with no "-" of 16 or more characters that mixes letters and digits or looks generated (a
+    key between dots), unless it holds "_" (an identifier such as test_v4_flow); or any letters-and-digits run of 24
+    or more. Readability loses to secrets here: a job's tag keeps its identity."""
     w = m.group(0)
     if "*" in w:
         return w
@@ -8011,6 +8050,20 @@ def _piece(m):
         if _random_part(joined) or (len(joined) >= 16 and re.search(r"[A-Za-z]", joined)
                                     and re.search(r"\d", joined)):
             return "***"
+    if len(groups) == 1 and len(w) >= 16 and "_" not in w and (
+            _random_part(w) or (re.search(r"[A-Za-z]", w) and re.search(r"\d", w))):
+        return "***"
+    return w
+
+
+def _model_piece(m):
+    """A piece of a model's own name (agent_value): kept when every group between "-" and "_" reads like a model's
+    (_model_group), hidden whole otherwise. The 24-character run rule is always on."""
+    w = m.group(0)
+    if "*" in w:
+        return w
+    if ALNUM_RUN.search(w) or not all(_model_group(g) for g in re.split(r"[-_]", w) if g):
+        return "***"
     return w
 
 
@@ -8040,7 +8093,24 @@ TAIL_RUN = re.compile(r"[\w+/=#.-]+$")
 
 
 JOB_TAG = re.compile(r" \[~[a-z]{6}\]$")                # a job's tag, always last: " [~abcdef]"
-_TAG_KEY = {"told": False}
+_TAG_KEY = {"told": False, "id": None, "key": None}
+
+
+def _key_file_bytes(p):
+    """The bytes of a key file, stripped, and the identity of the file they came from (path, device, inode, size,
+    change and modify times)."""
+    with open(p, "rb") as f:
+        st = os.fstat(f.fileno())
+        got = f.read(4096).strip()
+    return got, (p, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
+
+
+def _key_file_id(p):
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (p, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
 
 
 def _tag_split(text):
@@ -8053,18 +8123,25 @@ def _tag_split(text):
 def _job_tag_key():
     """A random key beside the board, private (0600; on Windows, the person's own profile folder), shared by every
     Studio Lock 4 that uses this board. Made in one go (a temporary file linked into place, never over one already
-    there), read again briefly while another process is making it, and made again if it is damaged. None, said once
+    there), read again briefly while another process is making it, and made again if it is damaged: read once more
+    just before it is moved aside, and moved only if it still holds the same damaged bytes (never a good key another
+    process wrote meanwhile). Kept in memory while the file stays the same file (a new one is read). None, said once
     in the history, when it can't be had (then names that redaction changed carry no tag)."""
     p = person_path("job-names.key")
+    if _TAG_KEY["key"] and _TAG_KEY["id"] is not None and _key_file_id(p) == _TAG_KEY["id"]:
+        return _TAG_KEY["key"]
     ok = re.compile(rb"^[0-9a-f]{64}$")
     for attempt in range(40):
         try:
-            with open(p, "rb") as f:
-                got = f.read().strip()
+            got, ident = _key_file_bytes(p)
             if ok.match(got):
+                _TAG_KEY.update(key=got, id=ident)
                 return got
             if attempt < 10:
                 time.sleep(0.02)                        # another process may be writing it right now
+                continue
+            again, _ = _key_file_bytes(p)
+            if again != got:                            # it changed while we looked: read it afresh
                 continue
             aside = p + ".damaged.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
             try:                                        # damaged: moved aside to a fresh name; the next pass makes
@@ -8119,11 +8196,12 @@ def job_name(raw, shown=None):
         return raw                                      # already a job name: unchanged
     given = shown is not None
     shown = clip(raw if shown is None else shown, JOB_MAX, names=True)
-    hid = (redact(raw, names=True) != raw or shown.count("*") > raw.count("*")
+    hid = (len(raw) > JOB_MAX or redact(raw, names=True) != raw or shown.count("*") > raw.count("*")
            or redact(shown, names=True) != shown or (not given and shown != raw[:JOB_MAX]))
     if not raw or not hid:
-        return shown                                    # nothing was hidden: no tag
-    return clip(shown + job_tag(raw), JOB_MAX, names=True) if job_tag(raw) else shown
+        return shown                                    # nothing was hidden or cut: no tag
+    tag = job_tag(raw)                                  # a name cut to JOB_MAX is tagged too: two long names that
+    return clip(shown + tag, JOB_MAX, names=True) if tag else shown   # share their start stay two jobs
 
 
 def clip(text, most, names=False):
@@ -8133,21 +8211,44 @@ def clip(text, most, names=False):
     return body[:max(0, most - len(tag))] + tag if tag else body[:most]
 
 
+PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
+
+
+def _percent_decoded(text):
+    """The text with each %XX that stands for a printable ASCII character decoded, once (https%3A%2F%2Fuser%3Apw%40h,
+    --token%3Dabc). Other %XX (%03d in a file pattern, bytes of a longer character) stay as they are."""
+    return PERCENT.sub(lambda m: chr(int(m.group(1), 16)) if 0x20 <= int(m.group(1), 16) < 0x7f else m.group(0), text)
+
+
 def redact(text, names=False, pieces=True):
     """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
-    URL, the value after a token, key or password flag, mysql's -pPASSWORD, sshpass's -p PASSWORD, well-known key
-    prefixes, and any long unbroken string (with `names`, not a file or class name: see _long). Long text is cut first, so this stays
-    fast."""
+    URL, the value after a token, key or password flag or name, mysql's -pPASSWORD, sshpass's -p PASSWORD, well-known
+    key prefixes, pieces that look generated, and any long unbroken string (with `names`, not a file or class name: see
+    _long). Text that holds %XX is read decoded once as well: when the decoded text has something to hide, it is what
+    comes back, redacted. Long text is cut first, so this stays fast. `pieces`: False skips the piece rule, "model"
+    reads pieces as a model's own name (agent_value)."""
     full, tag = _tag_split(text)
     if tag:                                             # a job's tag is never taken for a secret
         return redact(full, names=names, pieces=pieces) + tag
+    out = _redact_plain(full, names, pieces)
+    if "%" in full:
+        dec = _percent_decoded(full)
+        if dec != full:
+            got = _redact_plain(dec, names, pieces)
+            if got != dec:                              # an encoded secret (or one beside it): the decoded, redacted
+                return got
+    return out
+
+
+def _redact_plain(full, names, pieces):
     text = full[:REDACT_MAX]
     if len(full) > REDACT_MAX:                          # a run of token characters cut off here may be part of a secret
         text = TAIL_RUN.sub("***", text)
     for rx in SECRET_RES[:-1]:
         text = rx.sub(lambda m: (m.group(1) or "") + "***" + ("@" if m.group(0).endswith("@") else ""), text)
+    text = hide_values_after_secret_names(text)
     if pieces:                                          # pieces first: a path keeps its other parts readable
-        text = PIECE.sub(_piece, text)
+        text = PIECE.sub(_model_piece if pieces == "model" else _piece, text)
     text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
     if MYSQL_RE.search(text):
         text = MYSQL_PASSWORD_RE.sub(r"\1***", text)

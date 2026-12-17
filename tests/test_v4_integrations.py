@@ -821,6 +821,139 @@ class FuzzSecretShapes(InHome):
             self.assertTrue(sl.JOB_TAG.search(j), (text, j))       # hidden: tagged
 
 
+class FinalCheckOfAbeee5b(InHome):
+    """The final check of abeee5b: each finding with a test that fails without its fix."""
+    def test_f1_a_model_name_needs_a_separator_and_groups_that_read_like_a_models(self):
+        for m in ("claude-opus-4-5", "claude-sonnet-4-5-20250929", "gpt-5", "gpt-4o-mini", "gemini-2.5-pro",
+                  "llama-3.1-70b-instruct", "qwen2.5-coder-32b", "o1-mini", "o3", "qwen3-coder-30b-a3b",
+                  "gemini-2.5-pro-preview-06-05", "deepseek-r1:671b", "mixtral-8x7b-instruct-v0.1"):
+            self.assertEqual(sl.agent_value(m), m)
+        for code, secret in (("claude-Xk9fQ2mZ7pL4wR8tY3aB5cD", "Xk9fQ2mZ7pL4wR8tY3aB5cD"),
+                             ("glm-4:Ab3dEf6hIj9kLm2nOp5qRs8t", "Ab3dEf6hIj9kLm2nOp5qRs8t"),
+                             ("sonnet:hunter2hunter2hunter2hunter", "hunter2hunter2"),
+                             ("yikes-horse-battery-staple", "battery-staple"),
+                             ("phial-cork-lamp-tree-moon", "lamp-tree-moon"),
+                             ("o1-a1b2c3d4-e5f6-7890-abcd", "a1b2c3d4"),
+                             ("command-Zx81-Kq92-Lm03-Pn44", "Kq92")):
+            got = sl.agent_value(code)
+            self.assertNotIn(secret, got, code)
+            self.assertIn("***", got, code)
+        self.assertIsNone(sl.MODEL_NAME.match("yikes-horse"))
+        self.assertIsNone(sl.MODEL_NAME.match("phial-cork"))
+
+    def test_f1_a_random_token_after_a_model_family_is_hidden_whole(self):
+        import random
+        import string
+        rnd = random.Random(5517)
+        families = ["claude", "gpt", "gemini", "llama", "qwen", "o3", "phi", "yi", "grok", "sonnet", "glm", "command"]
+        for _ in range(3000):
+            fam, sep = rnd.choice(families), rnd.choice(["-", "-", ":", "_", "."])
+            tok = "".join(rnd.choice(string.ascii_letters + string.digits) for _ in range(rnd.randint(16, 34)))
+            got = sl.agent_value(fam + sep + tok)
+            self.assertIn(got, ("***", fam + sep + "***"), fam + sep + tok)
+
+    def test_f2_key_assignments_and_values_after_a_secrets_name_hide(self):
+        for text, secret in (("ENCRYPTION_KEY=s3cr3tv4lue", "s3cr3tv4lue"), ("SIGNING_KEY=abc", "abc"),
+                             ("deploy KEY=hunter2", "hunter2"), ("deploy key=hunter2", "hunter2"),
+                             ("setx DB_PASSWORD q1w2e3", "q1w2e3"), ("set -x DB_TOKEN q1w2e3", "q1w2e3"),
+                             ("aws configure set aws_secret_access_key q1w2e3", "q1w2e3"),
+                             ("setx ENCRYPTION_KEY q1w2e3", "q1w2e3"), ("set MY_PASSPHRASE q1w2e3", "q1w2e3"),
+                             ("deploy --otp 918273", "918273"), ("smbclient //h/share -U karl%q1w2e3", "q1w2e3"),
+                             ("lftp -u karl,q1w2e3 host", "q1w2e3"),
+                             ('push {"passphrase": "q1w2e3 z9", "session": "zz8812"}', "q1w2e3"),
+                             ('push {"passphrase": "q1w2e3 z9", "session": "zz8812"}', "zz8812")):
+            self.assertNotIn(secret, sl.redact(text, names=True), text)
+            j = sl.job_name(text)
+            self.assertNotIn(secret, j, text)
+            self.assertEqual(sl.job_name(j), j, text)
+        for prose in ("sort key order", "update the api key docs", "raise the token limit", "test_auth_flow"):
+            self.assertEqual(sl.hide_values_after_secret_names(prose), prose)
+        self.assertEqual(sl.redact("sort key order", names=True), "sort key order")
+
+    def test_f3_one_piece_of_16_to_23_mixing_letters_and_digits_hides(self):
+        for text, secret in (("deploy Xk9fQ2mZ7pL4wR8tY3aB5", "Xk9fQ2mZ7pL4wR8tY3aB5"),
+                             ("a1b2c3d4e5f6a7b8c9d0", "a1b2c3d4e5f6a7b8c9d0"),
+                             ("a.wJalrXUtnFEMIK7MDENG.b", "wJalrXUtnFEMIK7MDENG")):
+            self.assertNotIn(secret, sl.redact(text, names=True), text)
+            self.assertNotIn(secret, sl.job_name(text), text)
+        for name in ("tests/test_v4_payment_flow.py", "test_v4_payment_flow", "com.b7collective.reader.ReaderTest"):
+            self.assertEqual(sl.redact(name, names=True), name)
+
+    def test_f4_percent_encoded_and_quoted_values_hide(self):
+        for text, secrets_ in (("https%3A%2F%2Fuser%3Ahunter2%40host", ["hunter2"]),
+                               ("--token%3Ds3cr3tv4lue", ["s3cr3tv4lue"]), ("token%3Ds3cr3tv4lue", ["s3cr3tv4lue"]),
+                               ("deploy '--token' 's3cr3tv4lue'", ["s3cr3tv4lue"]),
+                               ('deploy --password "correct horse battery"', ["correct", "horse", "battery"])):
+            for out in (sl.redact(text, names=True), sl.job_name(text)):
+                for x in secrets_:
+                    self.assertNotIn(x, out, text)
+        for kept in ("ffmpeg -i img%03d.png out%5d.png", "date +%Y%m%d", "run 100%25 done"):
+            self.assertEqual(sl.redact(kept, names=True), kept)
+
+    def test_f5_a_name_cut_to_job_max_is_tagged(self):
+        a, b = sl.job_name("x " * 120 + "alpha"), sl.job_name("x " * 120 + "bravo")
+        self.assertTrue(sl.JOB_TAG.search(a) and sl.JOB_TAG.search(b), (a, b))
+        self.assertNotEqual(a, b)
+        self.assertLessEqual(len(a), sl.JOB_MAX)
+        self.assertEqual(sl.job_name(a), a)
+        self.assertEqual(sl.job_name("x " * 10), "x " * 10)          # short and plain: no tag
+
+    def test_f6_a_good_key_written_meanwhile_is_never_moved_aside(self):
+        p = os.path.join(self.home, "job-names.key")
+        os.makedirs(self.home, exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"damaged")
+        good = b"ab" * 32
+        real, calls = sl._key_file_bytes, []
+
+        def reading(path):
+            calls.append(path)
+            if len(calls) == 12:                        # after the last damaged read, before the move: fixed
+                tmp = path + ".fixed"
+                with open(tmp, "wb") as f:
+                    f.write(good)
+                os.replace(tmp, path)
+            return real(path)
+        sl._TAG_KEY.update(key=None, id=None)
+        with mock.patch.object(sl, "_key_file_bytes", reading), mock.patch.object(sl.time, "sleep", lambda s: None):
+            self.assertEqual(sl._job_tag_key(), good)
+        self.assertFalse([n for n in os.listdir(self.home) if n.startswith("job-names.key.damaged.")])
+
+    def test_f6_the_key_is_read_once_while_its_file_stays_the_same(self):
+        p = os.path.join(self.home, "job-names.key")
+        first = sl.job_name("deploy --token q1w2e3")
+        real, calls = sl._key_file_bytes, []
+        with mock.patch.object(sl, "_key_file_bytes", lambda path: calls.append(path) or real(path)):
+            for _ in range(5):
+                self.assertEqual(sl.job_name("deploy --token q1w2e3"), first)
+            self.assertEqual(calls, [])
+            tmp = p + ".new"
+            with open(tmp, "wb") as f:
+                f.write(b"cd" * 32)
+            os.replace(tmp, p)                          # a new key file: read again, once
+            again = sl.job_name("deploy --token q1w2e3")
+            self.assertNotEqual(again, first)
+            self.assertEqual(len(calls), 1)
+
+    def test_no_learned_cache_from_an_earlier_meaning_is_reused(self):
+        """STATS_VERSION 9: 5 to 7 meant different rules on two branches, 8 redacted learning keys more loosely."""
+        for v in (5, 6, 7, 8):
+            hp = os.path.join(self.home, "history.jsonl")
+            if os.path.exists(hp):
+                os.remove(hp)
+            sl.log_event("released", owner="a", type="ai", job="chat", job_key="chat", held_minutes=2, outcome="ok",
+                         peak_mem_gb=2.0, avg_cores=1, hold="h0")
+            st = os.stat(hp)
+            old = sl._stats_fresh()
+            old["learn"] = {k: [[99.0, 1, 2, None, 0, None, None, None, False]] * 3
+                            for k in sl.learn_keys("a", "ai", "chat", None)}
+            with open(os.path.join(self.home, "history.stats.json"), "w", encoding="utf-8") as f:
+                json.dump({"v": v, "size": st.st_size, "mtime": st.st_mtime, "ino": st.st_ino, "head_len": 0,
+                           "head": "", "stats": old}, f)
+            sl._STATS.clear()
+            self.assertIsNone(sl.learned_v4("a", "ai", "chat", None), v)
+
+
 class ReportFilesSettle(InHome):
     def test_a_waiting_jobs_score_and_the_cards_use_alone_never_rewrite_them(self):
         q = {"owner": "art", "job": "render", "type": "ai", "resources": [], "cpu": 0, "mem_gb": 2, "gpu": False,
