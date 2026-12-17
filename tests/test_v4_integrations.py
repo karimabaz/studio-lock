@@ -2,6 +2,9 @@
 JSON, Prometheus text and plain text, `report --out` written in one go, the two report files the background service
 keeps fresh in Studio Lock's own home (`report --where`), and /api/report and /metrics on the local dashboard. Run:
 python -m unittest discover tests. Each test uses a throwaway folder and stops every process it started."""
+import contextlib
+import datetime
+import io
 import json
 import os
 import re
@@ -522,6 +525,95 @@ class OutNeverOverStudioLocksFiles(InHome):
         i = [c[0] for c in calls].index(os.path.realpath(self.out))
         self.assertTrue(calls[i + 1][0].startswith("r.prom.tmp."))
         self.assertIsNotNone(calls[i + 1][1])            # the temporary file: opened relative to that folder
+
+
+class JobIdentity(InHome):
+    """Last round: a job's shown name is redacted, but two different jobs never collapse into one."""
+    def test_names_that_redact_alike_stay_two_jobs(self):
+        a, b = sl.job_name("deploy --token AAAA1111"), sl.job_name("deploy --token BBBB2222")
+        self.assertTrue(a.startswith("deploy --token ***") and b.startswith("deploy --token ***"), (a, b))
+        self.assertNotEqual(a, b)
+        self.assertNotIn("AAAA1111", a)
+        self.assertEqual(sl.job_name("deploy --token AAAA1111"), a)        # the same text: the same name
+        self.assertEqual(sl.job_name("plain tests"), "plain tests")       # nothing redacted: nothing added
+        self.assertNotEqual(sl.learn_keys("o", "build", a, None), sl.learn_keys("o", "build", b, None))
+
+    def test_long_names_stay_readable_and_hashes_do_not(self):
+        for name in ("release-2026-12-17-android-tv-build-candidate-one", "com.b7collective.reader.ReaderTestSuite",
+                     "tests/test_payment_gateway_v2_flow_end_to_end.py"):
+            self.assertEqual(sl.redact(name, names=True), name)
+            self.assertEqual(sl.job_name(name), name)
+        for secret in ("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3", "123e4567-e89b-12d3-a456-426614174000",
+                       "Zq8vR2mN-7xKp4LwT9-bYc3HfJ6dGs1AeU5oPi"):
+            self.assertEqual(sl.redact(secret, names=True), "***", secret)
+
+    def test_two_waiting_jobs_whose_names_redact_alike_keep_two_places_in_line(self):
+        self.board(holds=[self.hold(60, id="hog", owner="big", job="hog")])     # nothing else fits
+        for token in ("AAAA1111aaaa2222bbbb3333cccc4444dddd", "EEEE5555ffff6666gggg7777hhhh8888iiii"):
+            code, out = self.cli("claim", "--owner", "a", "--job", "build " + token, "--minutes", "5", "--pid",
+                                 str(os.getpid()), "--mem", "20")
+            self.assertEqual(code, sl.BUSY, out)
+        queue = [q for q in self.read_board()["queue"] if q.get("owner") == "a"]
+        self.assertEqual(len(queue), 2, queue)
+        self.assertEqual(len({q["job"] for q in queue}), 2)
+        self.assertFalse([q for q in queue if "AAAA1111" in q["job"] or "EEEE5555" in q["job"]])
+
+
+class ReportFilesLastRound(InHome):
+    def test_a_running_jobs_clock_alone_never_rewrites_them(self):
+        h = self.hold(6, id="h1", owner="web", job="tests", started=sl.iso(sl.now() - datetime.timedelta(minutes=5)))
+        self.board(holds=[h])
+        self.assertTrue(sl.refresh_report_files(self.cfg))
+        real = sl.minutes_since
+        with mock.patch.object(sl, "minutes_since", lambda t: None if real(t) is None else real(t) + 4):
+            self.assertFalse(sl.refresh_report_files(self.cfg))      # four minutes later: only its clock moved
+        self.board(holds=[h, self.hold(2, id="h2", owner="art", job="render")])
+        self.assertTrue(sl.refresh_report_files(self.cfg))           # a new job: rewritten
+
+    def test_graphics_come_from_a_recent_reading_or_not_at_all(self):
+        self.board(holds=[self.hold(6, id="h1", owner="web", job="render", gpu=True)])
+        card = {"cards": [{"id": "nv0", "name": "card", "total_gb": 24.0, "used_gb": 3.0}], "unified": False}
+        with mock.patch.dict(sl._GPU, {"v": card, "t": time.time() - 600}), \
+                mock.patch.object(sl, "gpu_cards", side_effect=AssertionError("a graphics probe ran")):
+            g = sl.shared_report(self.cfg, quick=True)["graphics"]
+            self.assertEqual((g["cards"], g.get("graphics_stale")), ([], True))
+        with mock.patch.dict(sl._GPU, {"v": card, "t": time.time() - 5}), \
+                mock.patch.object(sl, "gpu_cards", side_effect=AssertionError("a graphics probe ran")):
+            g = sl.shared_report(self.cfg, quick=True)["graphics"]
+            self.assertEqual([c["id"] for c in g["cards"]], ["nv0"])
+            self.assertNotIn("graphics_stale", g)
+
+    def test_the_hourly_notice_survives_a_clock_set_back(self):
+        sl._REPORT_FILES.update(told=time.time() + 10 ** 6, t=0.0)
+        with mock.patch.object(sl, "refresh_report_files", side_effect=OSError("disk")), \
+                mock.patch.object(sl, "log_event") as logged:
+            sl.report_files_tick(self.cfg)
+            sl._REPORT_FILES["thread"].join(5)
+        self.assertTrue([c for c in logged.call_args_list if c.args[0] == "service_error"])
+
+
+class ListsRedactBeforeCutting(InHome):
+    TOKEN = "Zq8vR2mN7xKp4LwT9bYc3HfJ6dGs1AeU5oPi"
+
+    def test_ticket_list(self):
+        t = {"id": "t0123abcd", "state": "waiting", "owner": "agent " + self.TOKEN, "job": "deploy " + self.TOKEN,
+             "created": sl.iso()}
+        with mock.patch.object(sl, "all_tickets", return_value=[t]), mock.patch.object(sl, "ticket_check", lambda x: x):
+            for js in (False, True):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    sl.ticket_command(mock.Mock(action="list", json=js, id=None), self.cfg)
+                self.assertNotIn(self.TOKEN[:10], out.getvalue())
+
+    def test_sweep(self):
+        left = [{"pid": 4242, "program": "node", "owner": "a", "job": "deploy " + self.TOKEN, "idle_minutes": 3}]
+        orphan = {4243: (1, 0, 0.1, "node server.js --api-key " + self.TOKEN + " --headless")}
+        with mock.patch.object(sl, "proc_table", return_value=orphan), \
+                mock.patch.object(sl, "leftovers_now", return_value=left), \
+                mock.patch.object(sl, "leaks", return_value=[]):
+            for js in (False, True):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    sl.sweep(js)
+                self.assertNotIn(self.TOKEN[:10], out.getvalue())
 
 
 class AgentHelp(Base):

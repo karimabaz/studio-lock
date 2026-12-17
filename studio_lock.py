@@ -2598,8 +2598,9 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 4             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
-#                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt
+STATS_VERSION = 5             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+#                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
+#                               5: names joined by "-" are kept too
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
@@ -5173,8 +5174,19 @@ def snapshot(cfg, offers=False, quick=False):
                         "held_by": {"owner": h["owner"], "job": shown_job(h["job"]), "since": h["started"]}
                         if h else None})
     ds, ident = disk_state(), machine_identity(cfg)
-    gfx = (_GPU.get("v") if quick else gpu_cards()) if any(h.get("gpu") for h in b["holds"]) or gpu else None
+    stale = False
+    if any(h.get("gpu") for h in b["holds"]) or gpu:
+        if not quick:
+            gfx = gpu_cards()
+        elif _GPU.get("v") is not None and abs(time.time() - float(_GPU.get("t") or 0)) < 60:
+            gfx = _GPU["v"]                             # a reading from the last minute
+        else:
+            gfx, stale = None, True                     # none recent: no cards rather than wrong numbers
+    else:
+        gfx = None
     gfx = gfx or {"cards": [], "unified": None}
+    if stale:
+        gfx = dict(gfx, graphics_stale=True)            # the cards are left out: no reading from the last minute
     gfx = dict(gfx, cards=[dict({k: (round(v, 1) if isinstance(v, float) else v) for k, v in c_.items()
                                  if k in ("id", "name", "total_gb", "used_gb")},
                                 booked_gb=round(sum(float(h.get("gpu_gb") or 0) for h in b["holds"]
@@ -7169,14 +7181,14 @@ def sweep(as_json=False):
         orphan = ppid in (0, 1) or ppid not in t
         d = daemon_name(text)
         if d:
-            found.append({"kind": "daemon", "pid": pid, "what": text[:100], "memory_gb": rss and round(rss, 1),
+            found.append({"kind": "daemon", "pid": pid, "what": clip(text, 100), "memory_gb": rss and round(rss, 1),
                           "note": "a shared %s daemon; it is meant to stay between jobs" % d})
         elif orphan and (agent_in(text) or LEFTOVER_RE.search(text.lower())):
-            found.append({"kind": "orphan", "pid": pid, "what": text[:100], "memory_gb": rss and round(rss, 1),
+            found.append({"kind": "orphan", "pid": pid, "what": clip(text, 100), "memory_gb": rss and round(rss, 1),
                           "note": "its parent is gone; if no agent needs it, stop it yourself"})
     for x in leftovers_now():
         found.append({"kind": "leftover", "pid": x["pid"], "what": "%s (left by %s %r)" % (
-            x.get("program"), x.get("owner"), x.get("job")), "memory_gb": None,
+            redact(x.get("program")), redact(x.get("owner")), redact(x.get("job"), names=True)), "memory_gb": None,
             "note": "waiting to see if idle (idle %.0f min); Studio Lock stops it once idle long enough" %
                     float(x.get("idle_minutes") or 0)})
     locks = [board_path() + ".lock"] + [os.path.join(home_dir(), "locks", f) for f in
@@ -7211,7 +7223,7 @@ def sweep(as_json=False):
         return 0
     print("Studio Lock sweep (report only; nothing was stopped or deleted)")
     for f in found:
-        print("  %-7s %-7s %-60s %s" % (f["kind"], f["pid"] or "", f["what"][:60],
+        print("  %-7s %-7s %-60s %s" % (f["kind"], f["pid"] or "", clip(f["what"], 60),
                                         ("%.1f GB, " % f["memory_gb"] if f["memory_gb"] else "") + f["note"]))
     if not found:
         print("  nothing left behind")
@@ -7258,24 +7270,73 @@ REDACT_MAX = 2000
 JOB_MAX = 200
 
 
-NAME_BREAKS = re.compile(r"[._/]")
+NAME_BREAKS = re.compile(r"[-._/]")
 NAME_PART = re.compile(r"^(?:[a-z0-9#-]*|[A-Za-z][a-z0-9#]*(?:[A-Z][a-z0-9#]+)*)$")   # lowercase words, a ClassName,
 #                                                                                       or a camelCase name
 
 
+def _random_part(x):
+    """A part of a name that looks generated rather than written: hex with digits and letters (a hash, a UUID
+    piece), or 8 or more characters mixing letters with 3 or more digits."""
+    if len(x) < 8 or not re.search(r"\d", x) or not re.search(r"[A-Za-z]", x):
+        return False
+    return bool(re.match(r"^[0-9a-fA-F]+$", x)) or len(re.findall(r"\d", x)) >= 3
+
+
 def _long(m, names):
     """The long-string rule. With `names` (fingerprints and learning keys), a file or class name such as
-    test_payment_gateway_v#.py or com.b7collective.ReaderTest is kept when each of its parts between ".", "_" and
-    "/" is shorter than the rule's 32 characters and reads like a name (lowercase words, or a ClassName), so
-    different test files don't all become ***. A key broken up by "/" or "." (wJalrXUtnFEMI/K7MDENG/bPxRfiCY...)
+    test_payment_gateway_v#.py, com.b7collective.ReaderTest or release-2026-12-17-android-tv-build is kept when each
+    of its parts between "-", ".", "_" and "/" is shorter than the rule's 32 characters, reads like a name (lowercase
+    words, or a ClassName) and doesn't look generated (_random_part: a hash, a UUID piece), so different test files
+    and build names don't all become ***. A key broken up by "/" or "." (wJalrXUtnFEMI/K7MDENG/bPxRfiCY...)
     mixes cases and digits inside its parts: still ***."""
     w = m.group(0)
-    if names and NAME_BREAKS.search(w) and all(len(x) < 32 and NAME_PART.match(x) for x in NAME_BREAKS.split(w)):
-        return w
+    if names and NAME_BREAKS.search(w) and all(len(x) < 32 and NAME_PART.match(x) and not _random_part(x)
+                                                for x in NAME_BREAKS.split(w)):
+        return w                                        # a slug, a test class, a path: readable; a key or hash: ***
     return "***"
 
 
 TAIL_RUN = re.compile(r"[\w+/=#.-]+$")
+
+
+def _job_tag_key():
+    """A random key beside the board (made once, private), shared by every Studio Lock 4 that uses this board."""
+    p = person_path("job-names.key")
+    for _ in range(2):
+        try:
+            with open(p, "rb") as f:
+                got = f.read().strip()
+            if len(got) >= 32:
+                return got
+        except OSError:
+            pass
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(secrets.token_hex(32).encode("ascii"))
+        except OSError:
+            pass
+    return None
+
+
+def job_name(raw):
+    """A job name as Studio Lock stores and shows it: redacted, then cut to JOB_MAX. When redaction changed it, a
+    short tag made from the raw text with a private key (letters only, never the text itself) is added, so two
+    different jobs whose names redact alike ("--token A" and "--token B") stay two jobs in the line, the history and
+    what Studio Lock learns."""
+    raw = str(raw or "")
+    shown = clip(raw, JOB_MAX, names=True)
+    if not raw or shown == raw[:JOB_MAX]:
+        return shown
+    key = _job_tag_key()
+    if not key:
+        return shown
+    import hmac
+    d = hmac.new(key, raw.encode("utf-8", "replace"), "sha256").digest()
+    tag = "~" + "".join("abcdefghijklmnopqrstuvwxyz"[b % 26] for b in d[:6])
+    return shown[:JOB_MAX - len(tag) - 1] + " " + tag
 
 
 def clip(text, most, names=False):
@@ -8725,12 +8786,14 @@ def parse_ready_by(text):
 def ticket_command(a, cfg):
     if a.action == "list":
         if getattr(a, "json", False):
-            print(json.dumps([{x: t.get(x) for x in ("id", "state", "owner", "job", "created")}
+            print(json.dumps([dict({x: t.get(x) for x in ("id", "state", "created")}, owner=redact(t.get("owner")),
+                                   job=redact(t.get("job"), names=True))
                               for t in (ticket_check(t) for t in all_tickets()[-30:])], indent=1))
             return 0
         for t in all_tickets()[-30:]:
             t = ticket_check(t)
-            print("%s  %-8s %-20s %-30s %s" % (t["id"], t["state"], str(t.get("owner"))[:20], str(t.get("job"))[:30],
+            print("%s  %-8s %-20s %-30s %s" % (t["id"], t["state"], clip(t.get("owner"), 20), clip(t.get("job"), 30,
+                                                                                                 names=True),
                                                (t.get("created") or "")[:16]))
         return 0
     if not a.id:
@@ -8948,7 +9011,7 @@ def mcp_call(name, args):
                                              and 0 < mins <= MAX_HOLD_MINUTES):
                     raise ValueError("minutes is a number from 1 to %d" % MAX_HOLD_MINUTES)
                 a = argparse.Namespace(origin="mcp", owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
-                                       job=clip(args.get("job") or "", JOB_MAX, names=True) or None, minutes=mins,
+                                       job=job_name(args.get("job") or "") or None, minutes=mins,
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
                                        resources=res, cpu=None, mem=None, gpu=False,
                                        priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
@@ -9712,6 +9775,7 @@ def _in_home(p):
 REPORT_FILES_SECONDS = 10
 REPORT_FILES_LIVE_SECONDS = 60     # the live numbers alone (processor, memory, disk) are written at most this often
 REPORT_FILES_STEADY = ("time", "live", "disk")     # left out when deciding whether the report changed
+JOB_CLOCK = ("minutes", "late_minutes", "likely_stuck")    # and these of each running or waiting job
 _REPORT_FILES = {"t": 0.0, "last": None, "written": 0.0, "thread": None, "told": 0.0, "cpu": None}
 
 
@@ -9766,6 +9830,8 @@ def refresh_report_files(cfg=None, force=False):
     st = _REPORT_FILES
     s = shared_report(cfg or load_config(config_path()), quick=True)
     same = {k: v for k, v in s.items() if k not in REPORT_FILES_STEADY}
+    for k in ("running", "waiting"):                    # how long each has run or waited moves every minute
+        same[k] = [{x: y for x, y in j.items() if x not in JOB_CLOCK} for j in same.get(k) or []]
     if not force and same == st["last"] and abs(time.time() - st["written"]) < REPORT_FILES_LIVE_SECONDS and \
             all(os.path.isfile(p) and not os.path.islink(p) for p in report_files()):
         return False
@@ -9791,7 +9857,7 @@ def report_files_tick(cfg=None):
         try:
             refresh_report_files(cfg)
         except Exception as e:                          # never the service's trouble; said once an hour
-            if time.time() - st["told"] > 3600:
+            if abs(time.time() - st["told"]) > 3600:
                 st["told"] = time.time()
                 log_event("service_error", task="report files", why="%s: %s" % (type(e).__name__, e))
     st["thread"] = threading.Thread(target=work, daemon=True, name="studio-lock-report-files")
@@ -13632,7 +13698,7 @@ def main(argv=None):
                        "configured device, desktop (mouse and keyboard), clipboard, or port-NNNN (a network port)")
         p.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"),
                        help="who is asking" + (" (default: STUDIO_LOCK_OWNER, else agent@folder)" if zero else ""))
-        p.add_argument("--job", required=not zero, type=lambda x: clip(x, JOB_MAX, names=True), help="a few words on what the job "
+        p.add_argument("--job", required=not zero, type=job_name, help="a few words on what the job "
                        "is (at most %d characters)" % JOB_MAX + (" (default: the command)" if zero else ""))
         p.add_argument("--minutes", type=float, required=not zero, help="your honest estimate" + (
             " (default: learned from past runs, else the type's usual)" if zero else ""))

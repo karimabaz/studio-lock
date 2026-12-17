@@ -15,8 +15,10 @@ of the person's own, outside Studio Lock.
 - **The report files.** `studio_lock report --where` prints two paths in Studio Lock's own folder: `report.json` (the
   JSON) and `report.prom` (the Prometheus text). The background service keeps them fresh: it rewrites them when who
   runs or waits, the devices, the switch or anything else in the report changed (checked every 10 seconds), and at
-  least once a minute for the live numbers (processor, memory, disk), each in one go, so a reader never sees half a
-  file. Their place is fixed;
+  least once a minute for the numbers that move on their own (processor, memory, disk, and how long each job has run
+  or waited), each in one go, so a reader never sees half a file. They are built from readings Studio Lock already
+  has, never a new probe: the graphics cards appear only from a reading of the last minute, else `graphics` says
+  `"graphics_stale": true` and lists none. Their place is fixed;
   nobody can point them somewhere else. They are private to the user (like every file of Studio Lock's), so a reader
   has to run as the same user as the agents. The service starts at login once the person installs it
   (`studio_lock service install`, at their own terminal); without it the files are missing or old, and each says when
