@@ -48,24 +48,32 @@ exactly a template. Nothing is ever put back from a record. Everything else in t
 formatting. If the result has the file's hash from before setup, undo says "put back exactly as it was before
 setup"; otherwise "Studio Lock's text comes out; your other changes are kept". A file is deleted only if it is
 exactly a Studio Lock template, or if nothing is left once Studio Lock's text is cut and the hints say setup made it;
-otherwise the emptied file stays. Folders go only if they are empty, above a file undo deleted and inside that tool's
-own folder (the tool's folder itself only if the hints say setup made it). If someone wrote inside Studio Lock's block
-or edited its skill file, that file is left as it is, with a note. A shared skill stays while another tool still
-uses it.
+otherwise the emptied file stays. A folder goes only if the hints say setup made that very folder, it is empty, and it
+is above a file undo deleted, inside that tool's own folder; a folder of yours stays even when empty, and folders
+above a tool's own folder (such as `~/.config` or `~/Documents`) are never removed. Line breaks are taken back only
+where setup added them: a line of yours is never joined to the next, and a file that had no final line break gets
+none. JSON keys setup made (an event list, a `"hooks"` object) go once empty; one that was already there, even
+empty, stays. If someone wrote inside Studio Lock's block or edited its skill file, that file is left as it is, with
+a note. A shared skill stays while another tool still uses it. A target that can't be read (a folder where a file
+belongs, no permission) is skipped with a note, and the other files go on. Records from earlier builds (December 16,
+2026) give the same hints, so an upgraded setup still comes back exactly.
 
 **Why a planted record can't do harm.** Because undo decides from content alone, a record written by anything else
 (an agent can read and write Studio Lock's home, keys included) can at most change the wording of undo's report: it
 can't make undo delete a file that holds anyone's text, cut anything but Studio Lock's own entries, add anything, or
 remove a folder outside a tool's own folder.
 
-**Which code the hooks run.** Hooks and instructions name the real paths (links resolved, so a project's venv link
-becomes the Python it points to; the Windows Store Python keeps its alias path) of the Python and studio_lock.py that
-ran setup, and setup prints them ("Every new agent session will run: ..."). Setup stops, and says what the agent
-should do by itself (for example, copy studio_lock.py to `~/studio-lock` and run setup from there), if either is in a
-temporary folder, or (off Windows) if the file or a folder above it belongs to another user (not this user or root)
-or can be changed by anyone (world-writable without the sticky bit). Group permissions are not judged (a Mac's admin
-folders, containers). On Windows only the temporary folder is checked: there is no access-list check. A dry run shows
-the same refusal. A path holding a control or format character (a line break, U+2028, a right-to-left override, a
+**Which code the hooks run.** Hooks, instructions and the service name the Python and studio_lock.py that ran setup,
+and setup prints them ("Every new agent session will run: ..."). For Python that is the path it was started by,
+kept as it is: a shim such as `/opt/homebrew/bin/python3` or `/usr/bin/python3` survives a Python upgrade, where the
+versioned file behind it may be removed. Only a project's venv is left behind: its links are followed one step at a
+time to the first Python outside the venv (the Windows Store Python keeps its alias path; other Windows Pythons are
+named by their real path). studio_lock.py is named by its real path. Setup stops if either is in a temporary folder,
+or (off Windows) if the file or a folder above it (through a link too) belongs to another user (not this user or
+root) or can be changed by anyone (world-writable without the sticky bit), and says in words what the agent should
+do by itself: copy studio_lock.py to a folder only you can write, such as `~/studio-lock`, and run setup from there,
+or use another Python. A ready command line is added only when the path is plain (letters, digits and `_ . / ~ + -`,
+quoted with shlex); a refused path is never put into a command. A dry run shows the same refusal. A path holding a control or format character (a line break, U+2028, a right-to-left override, a
 zero-width space), a straight or curly quote, `$`, a backtick, `!` or `%` is never written into a command or an
 agent's instructions: the instructions then say `python3 /path/to/studio_lock.py`, and no hooks are added.
 
@@ -77,10 +85,16 @@ stands and says so in the diff. Text someone edited is left alone, with a note.
 queue runner, integrations), with the same real Python and studio_lock.py paths and the same path checks as the
 hooks: a Scheduled Task at logon on Windows, a LaunchAgent on macOS, a systemd user service on Linux. It says so in
 its summary ("Background service: installed, runs PYTHON SCRIPT at login"), brings an older Studio Lock service
-definition up to date, and leaves a service file that isn't exactly Studio Lock's alone. `setup --undo` (for all tools)
-removes the service only if its definition is exactly Studio Lock's, with the folders setup made for it. `--no-service`
-skips it either way. `studio_lock service install` may also be run by an agent, under the same checks; `service
-uninstall` is open to anyone.
+definition up to date, and leaves a definition that isn't exactly Studio Lock's alone. Before writing one, it checks
+every value that goes into it (Python, studio_lock.py, Studio Lock's home, the service's settings file): none may hold
+a line break, a control or format character, a quote, `$`, a backtick, `!` or `%`, and Studio Lock's home
+(`STUDIO_LOCK_HOME`, if set) must not be in a temporary folder, belong to another user or be changeable by anyone.
+In a systemd unit `$` is also written as `$$`. On Windows the task as the system holds it (`schtasks /Query /XML`) is
+judged by its one action (program and arguments), not the copy beside Studio Lock's files, because Task Scheduler
+rewrites the XML it stores. `setup --undo` (for all tools) removes the service only if its definition is exactly
+Studio Lock's, with the folders setup made for it. `--no-service` skips it either way. `studio_lock service install`
+may also be run by an agent, under the same checks; `service install` and `service uninstall` both refuse to replace
+or remove a definition that isn't Studio Lock's.
 
 **Markers.** Hook commands carry `studio-lock:setup` as an argument. Markdown blocks sit between
 `<!-- studio-lock:setup begin ... -->` and `<!-- studio-lock:setup end -->`. Skill files carry
@@ -177,6 +191,17 @@ the same text with this computer's own Python and studio_lock.py paths filled in
   plugin has nothing to contribute yet. It hasn't been run through `pnpm validate:plugin`. Listing it would also
   mean adding the `orca-plugin` topic to the repository and pushing a version tag; that is the owner's call. Move it
   to `orca-plugin.json` at the root once Orca ships skills or MCP servers.
+
+## Limits
+
+- Off Windows, group permissions are not judged: a Python or studio_lock.py in a folder its group can change passes.
+- On Windows only the temporary folder is checked. There is no access-list check, so a folder such as one directly
+  under `C:\`, which Authenticated Users can change by default, passes.
+- The compiled copy Python keeps beside studio_lock.py (`__pycache__`) isn't checked; setup writes it as one that
+  Python checks against the file's hash, so an edited studio_lock.py is never run stale, but a planted copy in a
+  folder others can write isn't caught by setup.
+- Setup and undo run as you, with your permissions, as every agent does: they guard against mistakes and planted
+  files, not against a program that already runs as you.
 
 ## Not verified
 

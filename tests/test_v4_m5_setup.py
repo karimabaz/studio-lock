@@ -18,6 +18,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from test_v4_m3 import SCRIPT, sl  # noqa: E402
 sl._real_risk = sl.setup_path_risk                                              # SetupBase stubs it
+sl._real_path_risk = sl._path_risk
 
 TOOL_VARS = [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "GEMINI_", "CURSOR_", "OPENCODE", "COPILOT_"))]
 
@@ -31,13 +32,25 @@ def _read(p):
 
 
 def tree(root):
-    """{relative path: bytes} for every file under root."""
+    """{relative path: bytes} for every file under root, and {relative path + "/": None} for every folder."""
     out = {}
-    for d, _, files in os.walk(root):
+    for d, dirs, files in os.walk(root):
+        for n in dirs:
+            out[os.path.relpath(os.path.join(d, n), root) + "/"] = None
         for n in files:
             p = os.path.join(d, n)
             with open(p, "rb") as f:
                 out[os.path.relpath(p, root)] = f.read()
+    return out
+
+
+def tree_home(root):
+    """tree(), without ~/.config and ~/Documents when they are empty: folders above a tool's own folder, which undo
+    never removes."""
+    out = tree(root)
+    for g in (".config" + os.sep, "Documents" + os.sep):
+        if g.replace(os.sep, "/") in out and not any(k != g.replace(os.sep, "/") and k.startswith(g) for k in out):
+            del out[g.replace(os.sep, "/")]
     return out
 
 
@@ -58,12 +71,21 @@ class SetupBase(unittest.TestCase):
             os.environ.pop(k, None)                     # restored when the patch above stops
         for name, value in (("_which", lambda n: None), ("setup_interactive", lambda: False),
                             ("setup_path_risk", lambda *a, **k: None),
-                            ("service_run_commands", self.no_system_commands),
+                            ("service_run_commands", self.no_system_commands), ("_path_risk", lambda p: None),
+                            ("service_query_task", self.registered_task),
                             ("_win_task_exists", lambda: os.path.exists(sl.path("service-task.xml")))):
             p = mock.patch.object(sl, name, value)
             p.start()
             self.addCleanup(p.stop)
         self.assertEqual(os.path.expanduser("~"), self.home)
+
+    def registered_task(self):
+        """Windows: the task as the system would hold it (the XML that setup wrote, in these tests), or None."""
+        try:
+            with open(sl.path("service-task.xml"), encoding="utf-16") as f:
+                return f.read()
+        except OSError:
+            return None
 
     def no_system_commands(self, cmds):
         """Tests never run systemctl, launchctl or schtasks: the commands are only noted."""
@@ -115,7 +137,7 @@ class SetupAndUndo(SetupBase):
         self.assertTrue(all(k.startswith(os.path.normcase(os.path.realpath(self.home))) for k in m["files"]))
         code, out = self.run_setup(undo=True, yes=True)
         self.assertEqual(code, 0, out)
-        self.assertEqual(tree(self.home), before)                                  # every byte, every file
+        self.assertEqual(tree_home(self.home), before)                            # every byte, file and folder
         self.assertEqual(sorted(os.listdir(self.home)), sorted([".claude", ".config", ".codex", "Documents"]))
         self.assertEqual(os.listdir(self.h("Documents")), [])     # made folders go, up to the tools' own
         self.assertEqual(sl.setup_manifest()["files"], {})
@@ -434,6 +456,9 @@ class SetupAndUndo(SetupBase):
         risk = sl._real_risk
         import tempfile
         in_tmp = os.path.join(tempfile.gettempdir(), "x", "studio_lock.py")
+        patch = mock.patch.object(sl, "_path_risk", sl._real_path_risk)
+        patch.start()
+        self.addCleanup(patch.stop)
         what, why = risk(exe=in_tmp, script=in_tmp)
         self.assertIn("temporary", why)
         if os.name != "nt":
@@ -448,7 +473,7 @@ class SetupAndUndo(SetupBase):
             for dry in (False, True):                                          # a dry run shows the same refusal
                 code, out = self.run_setup(tools=["amp"], dry_run=dry)
                 self.assertEqual(code, 1)
-                self.assertIn("Copy studio_lock.py to a folder of your own", out)
+                self.assertIn("Copy studio_lock.py to a folder only you can write", out)
         self.assertFalse(os.path.exists(self.h(".config", "amp", "AGENTS.md")))
 
     def test_a_second_setup_waits_for_the_first(self):
@@ -481,7 +506,7 @@ class Service(SetupBase):
         self.assertIn("Background service: removed", out)
         self.assertIn(p["uninstall"][-1], self.system_commands)
         self.assertFalse(os.path.exists(p["file"]))
-        self.assertEqual(tree(self.home), before)
+        self.assertEqual(tree_home(self.home), before)
         if os.name != "nt":
             self.assertFalse(os.path.exists(os.path.dirname(p["file"])))        # the folders made for it go too
 
@@ -492,6 +517,40 @@ class Service(SetupBase):
         self.assertIn("Background service: installed", out)
         with open(self.plan()["file"], encoding=self.plan().get("encoding", "utf-8")) as f:
             self.assertEqual(f.read(), self.plan()["text"])
+
+    def test_install_and_uninstall_leave_someone_elses_definition_alone(self):
+        import argparse
+        p = self.plan()
+        os.makedirs(os.path.dirname(p["file"]), exist_ok=True)
+        if os.name == "nt":
+            mine = p["text"].replace("service", "other", 1)
+            with open(p["file"], "w", encoding="utf-16") as f:
+                f.write(mine.replace(p["arguments"].replace('"', "&quot;"), "C:/my/own/tool.exe"))
+        else:
+            with open(p["file"], "w", encoding="utf-8") as f:
+                f.write("my own line\n" + p["text"])
+        for action in ("install", "uninstall"):
+            a = argparse.Namespace(action=action, dry_run=False, env_file=None, seconds=None)
+            with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}), mock.patch("sys.stdout", io.StringIO()) as o:
+                self.assertEqual(sl.service_command(a), 1, action)
+            self.assertIn("isn't Studio Lock's", o.getvalue())
+        self.assertTrue(os.path.exists(p["file"]))
+        self.assertEqual(getattr(self, "system_commands", []), [])
+
+    def test_windows_judges_the_registered_task_by_its_action(self):
+        with mock.patch.object(sl, "IS_WIN", True):
+            p = sl.service_plan("C:/h/e.json", py="C:/Py/python.exe", script="C:/s/studio_lock.py")
+            ours = p["text"]
+            with mock.patch.object(sl, "service_query_task", lambda: ours):
+                self.assertEqual(sl.setup_service_state(p), "installed")
+            moved = sl.service_plan("C:/h/e.json", py="C:/Py/python.exe", script="C:/t/studio_lock.py")
+            with mock.patch.object(sl, "service_query_task", lambda: moved["text"]):
+                self.assertEqual(sl.setup_service_state(p), "stale")
+            other = ours.replace("<Command>", "<Command>C:/evil/x.exe</Command><Command>", 1)
+            with mock.patch.object(sl, "service_query_task", lambda: other):
+                self.assertEqual(sl.setup_service_state(p), "other")
+            with mock.patch.object(sl, "service_query_task", lambda: None):
+                self.assertEqual(sl.setup_service_state(p), "missing")
 
     def test_someone_elses_service_file_is_left_alone(self):
         p = self.plan()
@@ -570,6 +629,72 @@ class SetupAndUndoMore(SetupBase):
         self.assertEqual(created, ["hooks", "hooks.PreToolUse", "hooks.SessionEnd"])
         self.assertEqual(sl.setup_json_remove(text), '{"model": "x"}')
 
+    def test_advice_never_puts_a_refused_path_into_a_command(self):
+        for bad in ("/x/$(touch /x/PWNED)/studio_lock.py", "/x/`id`/studio_lock.py", "/x/a b/studio_lock.py"):
+            with mock.patch.object(sl, "SCRIPT_FILE", bad), mock.patch.object(sl, "IS_WIN", False):
+                for what in ("script", "python"):
+                    text = sl.setup_risk_advice(what, "it is in a temporary folder")
+                    self.assertNotIn("For example", text)
+                    self.assertNotIn(bad, text)
+        with mock.patch.object(sl, "SCRIPT_FILE", "/home/me/odd/studio_lock.py"), \
+                mock.patch.object(sl, "IS_WIN", False):
+            text = sl.setup_risk_advice("script", "it is in a temporary folder")
+        self.assertIn("cp /home/me/odd/studio_lock.py ~/studio-lock/", text)        # a plain path: a command
+
+    def test_the_service_refuses_unsafe_values(self):
+        evil = os.path.join(self.root, 'sl"\nExecStartPre=/bin/touch PWNED\n#')
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": evil}):
+            state, msg = sl.setup_service()
+        self.assertEqual(state, "refused", msg)
+        self.assertIn("no service was installed", msg)
+        self.assertNotIn("ExecStartPre", "".join(tree(self.home)))
+        self.assertFalse(os.path.exists(sl.service_plan(os.path.join(self.sl_home, "e.json"))["file"]))
+        with mock.patch.object(sl, "_path_risk", sl.__dict__["_real_path_risk"]):
+            state, msg = sl.setup_service()                                   # this test's home is in temp
+        self.assertEqual(state, "refused")
+        self.assertIn("temporary folder", msg)
+        with mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "linux"):
+            text = sl.service_plan("/h/e.json", py="/usr/bin/python3", script="/a$HOME/s.py")["text"]
+        self.assertIn("/a$$HOME/s.py", text)                                    # systemd would expand $HOME
+
+    def test_a_line_of_the_persons_own_is_never_joined_to_the_next(self):
+        with open(os.path.join(ROOT, "docs", "AGENTS-block.md"), encoding="utf-8") as f:
+            block = f.read()
+        p = self.h(".codex", "AGENTS.md")
+        self.write(p, "intro line\n" + block + "my own rule after\n")
+        code, out = self.run_setup(tools=["codex"], undo=True)
+        self.assertEqual(self.read(p), "intro line\nmy own rule after\n")
+
+    def test_an_empty_event_list_of_the_persons_comes_back(self):
+        p = self.h(".claude", "settings.json")
+        text = '{"hooks": {"PreToolUse": []}}'
+        self.write(p, text)
+        self.run_setup(tools=["claude"], yes=True)
+        self.write(p, self.read(p) + "\n")                                       # changed since: no exact path
+        self.run_setup(undo=True)
+        self.assertEqual(json.loads(self.read(p)), {"hooks": {"PreToolUse": []}})
+        self.write(p, text)
+        self.run_setup(tools=["claude"], yes=True)
+        self.run_setup(undo=True)
+        self.assertEqual(self.read(p), text)
+
+    def test_a_folder_of_the_persons_own_stays_even_when_empty(self):
+        os.makedirs(self.h(".gemini", "config", "rules"))
+        self.run_setup(tools=["antigravity"], yes=True)
+        self.run_setup(undo=True)
+        self.assertTrue(os.path.isdir(self.h(".gemini", "config", "rules")))
+
+    def test_a_target_that_cant_be_read_is_skipped_and_the_rest_carries_on(self):
+        os.makedirs(self.h(".claude", "settings.json"))                         # a folder where a file should be
+        code, out = self.run_setup(tools=["claude", "amp"], yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("can't be read", out)
+        self.assertTrue(os.path.isfile(self.h(".config", "amp", "AGENTS.md")))
+        code, out = self.run_setup(undo=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("can't be read", out)
+        self.assertFalse(os.path.exists(self.h(".config", "amp", "AGENTS.md")))
+
     def test_two_setups_then_undo_puts_everything_back(self):
         settings = '{"model": "x", "hooks": {"Stop": []}}'
         self.write(self.h(".claude", "settings.json"), settings)
@@ -626,6 +751,13 @@ class SetupAndUndoMore(SetupBase):
         for text, secret in shapes.items():
             self.assertNotIn(secret, sl.setup_redact(text), text)
         self.assertIn("mydb", sl.setup_redact("mysql -u bob -p mydb"))         # a lone -p asks; the next word stays
+        for text, secret in (("DB_PASS=tok0101xyz", "tok0101xyz"), ("PASS=tok0102xyz", "tok0102xyz"),
+                             ("MY_PASSPHRASE=tok0103xyz", "tok0103xyz"), ("redis-cli -a tok0104xyz ping", "tok0104xyz"),
+                             ("docker login -p tok0105xyz", "tok0105xyz"),
+                             ('"args": ["-k", "tok0106xyz"]', "tok0106xyz")):
+            self.assertNotIn(secret, sl.setup_redact(text), text)
+        for plain in ("BYPASS=on", "compass=north", "passive mode"):              # whole names only
+            self.assertEqual(sl.setup_redact(plain), plain)
 
     def old_build(self, commit):
         """Studio Lock's setup from an earlier commit, loaded as its own module (skipped without the history)."""
@@ -650,15 +782,18 @@ class SetupAndUndoMore(SetupBase):
             os.makedirs(self.home)
             shutil.rmtree(self.sl_home, True)
             self.write(self.h(".claude", "settings.json"), '{\n  "model": "x"\n}\n')
-            self.write(self.h(".config", "amp", "AGENTS.md"), "# Mine\n")
-            before = tree(self.home)
+            self.write(self.h(".config", "amp", "AGENTS.md"), "# Mine, no final line break")
+            self.write(self.h(".codex", "AGENTS.md"), "\ufeff# Notes\r\nNo final line break")
+            proj = os.path.join(self.root, "proj-" + commit)
+            self.write(os.path.join(proj, "AGENTS.md"), "# Project\r\n")
+            before, before_proj = tree(self.home), tree(proj)
             old = self.old_build(commit)
             with mock.patch.object(old, "person_confirms", lambda what, **k: (True, None), create=True), \
                     mock.patch.object(old, "_which", lambda n: None):
-                code = old.setup_command(["claude", "codex", "cursor", "amp"], yes=True, out=io.StringIO())
+                code = old.setup_command(["claude", "codex", "cursor", "amp"], proj, yes=True, out=io.StringIO())
             self.assertEqual(code, 0, commit)
             self.assertIn("old-" + commit, self.read(self.h(".config", "amp", "AGENTS.md")))
-            code, out = self.run_setup(tools=["claude", "codex", "cursor", "amp"], yes=True)
+            code, out = self.run_setup(tools=["claude", "codex", "cursor", "amp"], project=proj, yes=True)
             self.assertEqual(code, 0, out)
             self.assertIn("up to date", out)
             here = sl._slashes(sl._real_script())
@@ -668,9 +803,10 @@ class SetupAndUndoMore(SetupBase):
                 self.assertIn(here, self.read(p).replace("\\\\", "\\"), (commit, p))
             s = json.loads(self.read(self.h(".claude", "settings.json")))
             self.assertEqual(len(s["hooks"]["PreToolUse"]), 1)                 # replaced, not doubled
-            code, out = self.run_setup(undo=True)
+            code, out = self.run_setup(undo=True, project=proj)
             self.assertEqual(code, 0, out)
-            self.assertEqual(tree(self.home), before, commit)
+            self.assertEqual(tree(self.home), before, commit)                  # files and folders, every byte
+            self.assertEqual(tree(proj), before_proj, commit)
 
     def test_a_moved_studio_lock_refreshes_every_file(self):
         first = os.path.join(self.root, "a", "studio_lock.py")
@@ -686,13 +822,14 @@ class SetupAndUndoMore(SetupBase):
             self.assertIn(sl._slashes(os.path.realpath(second)), text, p)
             self.assertNotIn(sl._slashes(os.path.realpath(first)), text, p)
         self.run_setup(undo=True)
-        self.assertEqual(tree(self.home), {})
+        self.assertEqual(tree_home(self.home), {})
 
     def test_a_project_venv_link_puts_the_real_python_in_the_hook(self):
         if os.name == "nt":
             self.skipTest("making links needs rights the Windows runners don't have")
         link = os.path.join(self.root, "proj", ".venv", "bin", "python")
         os.makedirs(os.path.dirname(link))
+        self.write(os.path.join(self.root, "proj", ".venv", "pyvenv.cfg"), "home = /usr/bin\n")
         os.symlink(os.path.realpath(sys.executable), link)
         with mock.patch.object(sl.sys, "executable", link):
             cmd = sl.setup_hook_command("claude-pre-tool-use")
@@ -700,6 +837,16 @@ class SetupAndUndoMore(SetupBase):
         self.assertNotIn(".venv", cmd)
         self.assertNotIn(".venv", how)
         self.assertIn(os.path.realpath(sys.executable).split(os.sep)[-1], cmd.split(" -I ")[0])
+
+    def test_the_interpreter_path_stays_the_one_that_survives_upgrades(self):
+        if os.name == "nt":
+            self.skipTest("making links needs rights the Windows runners don't have")
+        shim = os.path.join(self.root, "brew", "bin", "python3")                 # a shim that links to a versioned
+        os.makedirs(os.path.dirname(shim))                                      # file a cleanup may remove
+        os.symlink(os.path.realpath(sys.executable), shim)
+        with mock.patch.object(sl.sys, "executable", shim):
+            self.assertEqual(sl._real_exe(), shim)
+            self.assertTrue(sl.setup_hook_command("claude-pre-tool-use").startswith(shim + " "))
 
     def test_format_and_separator_characters_are_refused(self):
         for ch in ("\x85", " ", " ", "‮", "​", "\x1b"):

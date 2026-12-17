@@ -9281,6 +9281,7 @@ def service_plan(env_file, py=None, script=None):
 """ % (_xml(user), _xml(user), _xml(args[0]), _xml(subprocess.list2cmdline(args[1:])))
         f = path("service-task.xml")
         return {"file": f, "text": text, "encoding": "utf-16", "where": "a Scheduled Task named %r" % SERVICE_TASK,
+                "command": args[0], "arguments": subprocess.list2cmdline(args[1:]),
                 "install": [["schtasks", "/Create", "/TN", SERVICE_TASK, "/XML", f, "/F"],
                             ["schtasks", "/Run", "/TN", SERVICE_TASK]],
                 "uninstall": [["schtasks", "/End", "/TN", SERVICE_TASK], ["schtasks", "/Delete", "/TN", SERVICE_TASK,
@@ -9306,7 +9307,8 @@ def service_plan(env_file, py=None, script=None):
                 "uninstall": [["launchctl", "bootout", "%s/%s" % (dom, SERVICE_LABEL)]]}
     unit = "studio-lock.service"
     f = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd", "user", unit)
-    q = " ".join('"%s"' % a.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") for a in args)
+    q = " ".join('"%s"' % a.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+                 for a in args)
     text = ("[Unit]\nDescription=Studio Lock: shares this computer between AI agents\n\n[Service]\nExecStart=%s\n"
             "Restart=on-failure\nRestartSec=10\n# Stopping the service never stops the jobs it started\n"
             "KillMode=process\n\n[Install]\nWantedBy=default.target\n" % q)
@@ -9334,13 +9336,26 @@ def service_command(a):
             "\n".join("  " + subprocess.list2cmdline(c) for c in plan[a.action]),
             plan["text"] if a.action == "install" else ""))
         return 0
+    state = setup_service_state(plan)
+    if state == "other":
+        print("studio_lock: not done: %s holds a service definition that isn't Studio Lock's, so it was left alone. "
+              "If it is an old Studio Lock you changed by hand, remove it with the system's own tools first." %
+              plan["where"])
+        return 1
     if a.action == "install":                           # an agent may install it, from a path it can't have picked
         risk = setup_path_risk()
         if risk:
             print(setup_risk_advice(*risk, command="service install"))
             return 1
+        why = service_check(env_file)
+        if why:
+            print("studio_lock: not done: %s" % why)
+            return 1
         bad = service_install(plan, env_file)
     else:
+        if state == "missing":
+            print("studio_lock: the background service isn't installed; nothing to remove.")
+            return 0
         bad = service_uninstall(plan)                   # anyone may remove it
     audit("service", "%s the background service (%s)" % (a.action, plan["where"]), by=agent_here() or "a command",
           problems="; ".join(bad) or None)
@@ -9384,6 +9399,48 @@ def service_uninstall(plan):
     except OSError:
         pass
     return bad
+
+
+def service_check(env_file):
+    """Why a service definition can't be written with these values, or None: every value that goes into it (Python,
+    studio_lock.py, Studio Lock's home, the env file, the definition's own path) must be free of line breaks, control
+    and format characters, quotes, $, `, ! and %, and Studio Lock's home must not be in a temporary folder, belong to
+    another user or be changeable by anyone."""
+    values = [("Python", _real_exe()), ("studio_lock.py", _real_script()), ("Studio Lock's home", home_dir()),
+              ("the service's settings file", env_file)]
+    for name, v in values:
+        why = setup_path_problem(v)
+        if why:
+            return "%s: %s, so no service was installed" % (name, why)
+    why = _path_risk(home_dir())
+    if why:
+        return ("Studio Lock's home: %s, so no service was installed (point STUDIO_LOCK_HOME at a folder only you can "
+                "write, or leave it unset)" % why)
+    return None
+
+
+def service_query_task():
+    """Windows: the Scheduled Task named SERVICE_TASK as the system holds it (its XML), or None."""
+    try:
+        p = subprocess.run(["schtasks", "/Query", "/TN", SERVICE_TASK, "/XML"], capture_output=True, text=True,
+                           timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 and p.stdout.strip() else None
+
+
+def _task_action(xml):
+    """(command, arguments) of a task's one Exec action, or None."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", xml or "", count=1))
+    except ET.ParseError:
+        return None
+    ns = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+    execs = root.findall(".//%sExec" % ns)
+    if len(execs) != 1 or len(root.findall(".//%sActions/*" % ns)) != 1:
+        return None
+    return (execs[0].findtext(ns + "Command") or "").strip(), (execs[0].findtext(ns + "Arguments") or "").strip()
 
 
 def _win_task_exists():
@@ -13270,11 +13327,34 @@ def setup_path_problem(p):
     return None
 
 
+def _in_venv(p):
+    """The virtual environment folder p (a Python inside it) belongs to, or None."""
+    d = os.path.dirname(os.path.dirname(os.path.abspath(p)))
+    return d if os.path.isfile(os.path.join(d, "pyvenv.cfg")) else None
+
+
 def _real_exe():
-    """This Python's real path (links resolved, so a project's venv link gives the Python it points to), except the
-    Windows Store alias, which only works through its own path."""
-    exe = sys.executable
-    return exe if IS_WIN and "windowsapps" in exe.lower() else os.path.realpath(exe)
+    """The Python that hooks, instructions and the service name: a stable path that survives an upgrade. The path
+    this Python was started by is kept as it is (a Homebrew or distro shim such as /opt/homebrew/bin/python3 or
+    /usr/bin/python3, which a minor upgrade keeps, where the versioned file behind it may go). Only a project's venv
+    is left: its links are followed one step at a time to the first path outside the venv. The Windows Store alias
+    keeps its own path."""
+    exe = os.path.abspath(sys.executable)
+    if IS_WIN:
+        return exe if "windowsapps" in exe.lower() else os.path.realpath(exe)
+    venv = _in_venv(exe)
+    if not venv:
+        return exe
+    seen = 0
+    p = exe
+    while os.path.islink(p) and seen < 20:
+        nxt = os.readlink(p)
+        p = os.path.normpath(os.path.join(os.path.dirname(p), nxt))
+        seen += 1
+        if os.path.normcase(os.path.commonpath([os.path.abspath(p), venv])) != os.path.normcase(venv):
+            return p                                    # the first path outside the venv
+    base = getattr(sys, "_base_executable", None)       # a venv with a copied Python: the one it was made from
+    return base if base and os.path.isfile(base) and not _in_venv(base) else os.path.realpath(exe)
 
 
 def _real_script():
@@ -13290,28 +13370,21 @@ def setup_how():
     return " ".join(x if _shell_safe(x) else _dq(x) for x in (exe, script))
 
 
-def setup_path_risk(exe=None, script=None):
-    """(which, why) if the Python or studio_lock.py that run setup shouldn't be what every future agent session runs,
-    else None: a path that can't be written safely, a temporary folder, or (off Windows) the file or a folder above it
-    that belongs to another user (not this user or root) or that anyone can change (world-writable without the sticky
-    bit). Group permissions are not judged (a Mac's admin folders, containers). Windows: only the temporary folder
-    (no access-list check)."""
+def _path_risk(p):
+    """Why a path (its own folders, and through links, its real place) shouldn't be trusted, or None: a temporary
+    folder, or (off Windows) a file or folder above it that belongs to another user (not this user or root) or that
+    anyone can change (world-writable without the sticky bit)."""
     import tempfile
-    exe, script = exe or _real_exe(), script or _real_script()
     tmp = os.path.realpath(tempfile.gettempdir())
-    for what, p in (("python", exe), ("script", script)):
-        why = setup_path_problem(p)
-        if why:
-            return what, why
-        real = os.path.realpath(p)
-        if _inside(real, tmp):
-            return what, "%r is in a temporary folder (%s)" % (p, tmp)
+    for q in dict.fromkeys([os.path.abspath(p), os.path.realpath(p)]):
+        if _inside(q, tmp):
+            return "%r is in a temporary folder (%s)" % (p, tmp)
         if IS_WIN:
             continue
-        d = real
+        d = q
         while True:
             try:
-                st = os.stat(d)
+                st = os.lstat(d) if d != q else os.stat(d)
             except OSError:                             # not there (yet): judge the folders above it
                 up = os.path.dirname(d)
                 if up == d:
@@ -13319,9 +13392,9 @@ def setup_path_risk(exe=None, script=None):
                 d = up
                 continue
             if st.st_uid not in (os.getuid(), 0):
-                return what, "%r is under %s, which belongs to another user" % (p, d)
-            if st.st_mode & 0o002 and (d == real or not st.st_mode & stat.S_ISVTX):
-                return what, "%r is under %s, which anyone can change" % (p, d)
+                return "%r is under %s, which belongs to another user" % (p, d)
+            if not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o002 and (d == q or not st.st_mode & stat.S_ISVTX):
+                return "%r is under %s, which anyone can change" % (p, d)
             up = os.path.dirname(d)
             if up == d:
                 break
@@ -13329,22 +13402,41 @@ def setup_path_risk(exe=None, script=None):
     return None
 
 
+def setup_path_risk(exe=None, script=None):
+    """(which, why) if the Python or studio_lock.py that run setup shouldn't be what every future agent session runs,
+    else None: a path that can't be written safely, or one _path_risk refuses. Group permissions are not judged (a
+    Mac's admin folders, containers). Windows: only the temporary folder (no access-list check)."""
+    exe, script = exe or _real_exe(), script or _real_script()
+    for what, p in (("python", exe), ("script", script)):
+        why = setup_path_problem(p) or _path_risk(p)
+        if why:
+            return what, why
+    return None
+
+
+SETUP_PLAIN_PATH = re.compile(r"^[A-Za-z0-9_./~+-]+$")
+
+
 def setup_risk_advice(what, why, command="setup"):
-    """What the agent does by itself about a refused path: copy the file, or pick another Python, then run the same
-    command again. Never asks the person."""
+    """What the agent does by itself about a refused path, in words: copy the file, or pick another Python, then run
+    the same command again. A command line is added only when every path in it is plain (letters, digits and
+    _ . / ~ + -), quoted with shlex off Windows; a refused path is never put into a command. Never asks the person."""
+    import shlex
     script = _real_script()
-    shown = script if _shell_safe(script) else _dq(script)
     if what == "script":
-        if IS_WIN:
-            return ("studio_lock %s: %s. Copy studio_lock.py to a folder of your own and run it from there: "
-                    "mkdir \"%%USERPROFILE%%\\studio-lock\" & copy %s \"%%USERPROFILE%%\\studio-lock\" & "
-                    "py \"%%USERPROFILE%%\\studio-lock\\studio_lock.py\" %s" % (command, why, _dq(script), command))
-        return ("studio_lock %s: %s. Copy studio_lock.py to a folder of your own and run it from there: "
-                "mkdir -p ~/studio-lock && cp %s ~/studio-lock/ && python3 ~/studio-lock/studio_lock.py %s" % (
-                    command, why, shown, command))
-    return ("studio_lock %s: %s. Run it with a Python installed for this computer or this user, not one in a "
-            "temporary or shared folder, for example: %s %s %s" % (
-                command, why, "py" if IS_WIN else "/usr/bin/python3", shown, command))
+        text = ("studio_lock %s: %s. Copy studio_lock.py to a folder only you can write, such as %s, and run %s "
+                "from there with the same command." % (command, why, "%USERPROFILE%\\studio-lock" if IS_WIN else
+                                                        "~/studio-lock", command))
+        if not IS_WIN and SETUP_PLAIN_PATH.match(script):
+            text += " For example: mkdir -p ~/studio-lock && cp %s ~/studio-lock/ && python3 " \
+                    "~/studio-lock/studio_lock.py %s" % (shlex.quote(script), command)
+        return text
+    text = ("studio_lock %s: %s. Run it with a Python installed for this computer or this user (not one in a "
+            "temporary or shared folder), such as %s, with the same command." % (
+                command, why, "py" if IS_WIN else "/usr/bin/python3"))
+    if not IS_WIN and SETUP_PLAIN_PATH.match(script):
+        text += " For example: /usr/bin/python3 %s %s" % (shlex.quote(script), command)
+    return text
 
 
 def setup_guide(how=None):
@@ -13887,8 +13979,10 @@ def setup_json_add(text, fmt):
 def setup_json_remove(text, created=(), tidy=True):
     """The text without Studio Lock's own hook entries (recognized by their exact commands; a group left empty by that
     goes too), cut out as text, so everyone else's entries keep their order and their formatting. With tidy, an event
-    list or "hooks" object emptied by taking Studio Lock's out goes too (tidy="events": the lists only). `created` is
-    ignored (kept for callers)."""
+    list or "hooks" object emptied by taking Studio Lock's out goes too (tidy="events": the lists only;
+    tidy="created": only the keys named in `created`, setup's hint of the keys it made, and a Cursor file's
+    "version" if it is all that is left). The hint only narrows what goes: nothing but an emptied key ever does."""
+    created = set(created or ())
     emptied = set()
     while True:
         root = setup_jparse(text)
@@ -13909,14 +14003,19 @@ def setup_json_remove(text, created=(), tidy=True):
                         cut = _jcut_item(text, _jget(item, "hooks"), j)
                     if cut is not None:
                         break
-                if cut is None and not lst.items and tidy and event in emptied:
+                if cut is None and not lst.items and tidy and event in emptied and (
+                        tidy != "created" or "hooks." + event in created):
                     cut = _jcut_item(text, hooks, hooks.index[event])
                     if not [k for k in hooks.keys if k != event]:
                         emptied.add("hooks")
                 if cut is not None:
                     break
-            if cut is None and not hooks.items and tidy is True and "hooks" in emptied:
+            if cut is None and not hooks.items and "hooks" in emptied and (
+                    tidy is True or tidy == "created" and "hooks" in created):
                 cut = _jcut_item(text, root, root.index["hooks"])
+        if cut is None and tidy == "created" and "version" in created and emptied and root.keys == ["version"] and \
+                _jtext_value(text, root) == {"version": 1}:
+            cut = _jcut_item(text, root, 0)
         if cut is None:
             return text
         text = cut
@@ -13938,7 +14037,9 @@ def setup_block_add(text):
 
 def setup_block_remove(text, eol="", lead=""):
     """The text without Studio Lock's marked block, the line break after it, and the blank line setup put before it
-    (and, when the block was last, the line break setup added to end the file's last line)."""
+    (and, when the block was last, the line break setup added to end the file's last line). A line break before the
+    block is taken only while what stays still ends in one (or nothing follows), so a line of the person's own is never
+    joined to the next."""
     i = text.find(SETUP_BLOCK_BEGIN)
     j = text.find(SETUP_BLOCK_END, i) if i >= 0 else -1
     if j < 0:
@@ -13951,7 +14052,10 @@ def setup_block_remove(text, eol="", lead=""):
     head, tail = text[:i], text[j:]
     for part in ([lead] + ([eol] if not tail else [])):
         if part and head.endswith(part):
-            head = head[:-len(part)]
+            rest = head[:-len(part)]
+            if tail and not rest.endswith("\n") and rest:
+                continue
+            head = rest
     return head + tail
 
 
@@ -13962,12 +14066,28 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest() if data is not None else None
 
 
+class SetupUnreadable(OSError):
+    """A target that is there but can't be read (a folder, no permission)."""
+
+
 def _read_bytes(p):
+    """The file's bytes, None if it isn't there, or SetupUnreadable if it is there and can't be read."""
     try:
         with open(p, "rb") as f:
             return f.read()
     except FileNotFoundError:
         return None
+    except OSError as e:
+        raise SetupUnreadable("%s can't be read (%s): fix its permissions or move it out of the way, then run the "
+                              "same command again" % (p, e.strerror or type(e).__name__))
+
+
+def _read_or(p, default="x"):
+    """_read_bytes, with an unreadable file as `default` (never equal to any real content's hash)."""
+    try:
+        return _read_bytes(p)
+    except SetupUnreadable:
+        return default
 
 
 SETUP_SECRET_RES = [re.compile(x, re.I) for x in (
@@ -13981,7 +14101,11 @@ SETUP_SECRET_RES = [re.compile(x, re.I) for x in (
     r"((?:^|[\s\"'])--?[\w-]*(?:token|secret|key|password|pass|auth)[\w-]*(?:\s+|=)[\"']?)[^\s\"',]{2,}",
     r"(\"--?[\w-]*(?:token|secret|key|password|pass|auth)[\w-]*\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
     r"((?:^|[\s\"'])(?:mysql\w*|mariadb\w*)\b[^\n\"']*?\s-p)(?=[^\s\"'])[^\s\"']+",
-    r"((?:^|[\s\"'])sshpass\b[^\n\"']*?\s-p\s*)[^\s\"']+", r"(\"-p\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
+    r"((?:^|[\s\"'])sshpass\b[^\n\"']*?\s-p\s*)[^\s\"']+", r"(\"-[pka]\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
+    r"((?:^|[\s,;{?&\"':/])(?:[A-Za-z0-9]+_)*(?:pass|passwd|password|passphrase|pwd|secret|token|key)"
+    r"(?:_[A-Za-z0-9]+)*\s*=\s*[\"']?)[^\s\"',;&]{2,}",
+    r"((?:^|[\s\"'])redis-cli\b[^\n\"']*?\s-a\s+)[^\s\"']+",
+    r"((?:^|[\s\"'])(?:docker|podman|helm|nerdctl)\b[^\n\"']*?\blogin\b[^\n\"']*?\s-p\s*)[^\s\"']+",
     r"((?:^|\s)-u\s+[^\s:\"']+:)[^\s\"']+", r"([?&](?:key|sig|signature|access_token|auth|code)=)[^&\s\"'#]+",
     r"((?:basic|bearer)\s+)[\w.~+/=-]{8,}",
     r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|hf|npm)[-_][\w-]{8,}",
@@ -14128,18 +14252,32 @@ def setup_dir():
 
 
 def setup_manifest():
-    """The hints: {"version": 3, "files": {key: {"path", "format", "tools", "kind", "before_sha256", "when"}}}. Hints
-    only say which tools share a file, whether setup made it, and its hash from before; undo never takes a path or a
-    change from them. Records from earlier builds (version 2 or none) are treated as missing."""
+    """The hints: {"version": 3, "files": {key: {"path", "format", "tools", "kind", "before_sha256", "created_keys",
+    "made_dirs", "when"}}}. Hints only say which tools share a file, whether setup made it (and which folders and JSON
+    keys), and its hash from before; undo never takes a path or a change from them, and uses them only to choose among
+    the results it works out from the file itself. A record from an earlier build (version 2) gives the same hints:
+    its kind, hash from before, created keys and folders."""
     try:
         with open(os.path.join(setup_dir(), "manifest.json"), encoding="utf-8") as f:
             m = json.load(f)
-        if isinstance(m, dict) and m.get("version") == 3 and isinstance(m.get("files"), dict):
-            m["files"] = dict((k, v) for k, v in m["files"].items() if isinstance(v, dict))
-            return m
     except (OSError, ValueError):
-        pass
-    return {"version": 3, "files": {}}
+        m = None
+    if not (isinstance(m, dict) and isinstance(m.get("files"), dict) and m.get("version") in (2, 3)):
+        return {"version": 3, "files": {}}
+    files = {}
+    for k, v in m["files"].items():
+        if not isinstance(v, dict):
+            continue
+        if m.get("version") == 2:
+            v = {"path": v.get("path"), "format": v.get("format"), "tools": v.get("tools") or [],
+                 "kind": v.get("kind"), "before_sha256": v.get("before_sha256"),
+                 "created_keys": v.get("created_keys") or [], "made_dirs": v.get("created_dirs") or [],
+                 "when": v.get("when"), "from_build": 2}
+        files[k] = v
+    out = {"version": 3, "files": files}
+    if isinstance(m.get("service"), dict):
+        out["service"] = m["service"]
+    return out
 
 
 def setup_save_manifest(m):
@@ -14227,7 +14365,11 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         return 2
     changes, share = [], []
     for p, fmt, who in targets:
-        old_b = _read_bytes(p)
+        try:
+            old_b = _read_bytes(p)
+        except SetupUnreadable as e:
+            notes.append(str(e))
+            continue
         old = _decode(old_b)
         if old_b is not None and old is None:
             notes.append("%s isn't UTF-8 text, so it was left alone" % _shown(p))
@@ -14278,7 +14420,10 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
             if ask and not _setup_ask_file(_shown(p)):
                 print("Skipped %s." % p, file=out)
                 continue
-            now_b = _read_bytes(p)
+            now_b = _read_or(p)
+            if now_b == "x":
+                print("Skipped %s: it can't be read now." % _shown(p), file=out)
+                continue
             if _sha(now_b) != _sha(old_b):              # changed after its diff was shown: never overwrite
                 now = _decode(now_b)
                 if now is not None and SETUP_MARK in now and setup_new_text(p, fmt, now)["new"] is None:
@@ -14287,7 +14432,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
                     print("Skipped %s: it changed after the diff was shown. Run setup again to see the new diff." %
                           _shown(p), file=out)
                 continue
-            setup_hint(m, p, fmt, who, old_b, old)
+            setup_hint(m, p, fmt, who, old_b, old, r.get("created"))
             setup_save_manifest(m)
             try:
                 _setup_write(p, r["new"].encode("utf-8"))
@@ -14339,27 +14484,46 @@ def setup_service_is_ours(plan, text):
 
 
 def setup_service_state(plan):
-    """installed (exactly this definition), stale (Studio Lock's, other paths), other (someone else's file there),
-    or missing."""
+    """installed (exactly this definition), stale (Studio Lock's, other paths), other (someone else's definition in
+    its place), or missing. On Windows the task as the system holds it is judged (by its one action), not the XML copy
+    beside Studio Lock's files."""
+    if IS_WIN:
+        xml = service_query_task()
+        if xml is None:
+            return "missing"
+        action = _task_action(xml)
+        if action is None:
+            return "other"
+        if action == (plan["command"], plan["arguments"]):
+            return "installed"
+        t = service_plan(*_SVC_SLOT[2:], py=_SVC_SLOT[0], script=_SVC_SLOT[1])["arguments"]
+        rx = re.escape(t)
+        for slot in _SVC_SLOT[1:]:
+            rx = rx.replace(re.escape(slot), r'(?:"[^"\n]*"|[^\s"]+)')
+        ours = re.match("^" + rx + "$", action[1]) and re.match(r"(?i)^.*[\\/]pythonw?\.exe$", action[0])
+        return "stale" if ours else "other"
     try:
         with open(plan["file"], encoding=plan.get("encoding", "utf-8")) as f:
             text = f.read()
     except (OSError, UnicodeDecodeError):
         return "missing"
-    if text == plan["text"] and (not IS_WIN or _win_task_exists()):
+    if text == plan["text"]:
         return "installed"
     return "stale" if setup_service_is_ours(plan, text) else "other"
 
 
 def setup_service(dry_run=False):
     """Installs (or brings up to date) the background service as part of setup: (state, message)."""
+    why = service_check(path("service-env.json"))
+    if why:
+        return "refused", "Background service: %s." % why
     plan = service_plan(path("service-env.json"))
     state = setup_service_state(plan)
     if state == "installed":
         return state, "Background service: already installed, runs %s %s at login." % (_real_exe(), _real_script())
     if state == "other":
         return state, ("Background service: %s isn't Studio Lock's, so it was left alone and no service was "
-                       "installed." % plan["file"])
+                       "installed." % plan["where"])
     if dry_run:
         return state, "Background service: would be %s (%s), running %s %s at login." % (
             "installed" if state == "missing" else "brought up to date", plan["where"], _real_exe(), _real_script())
@@ -14385,13 +14549,11 @@ def setup_service(dry_run=False):
 def setup_service_undo(dry_run=False):
     """Removes the background service if its definition is exactly Studio Lock's: a message, or None."""
     plan = service_plan(path("service-env.json"))
-    try:
-        with open(plan["file"], encoding=plan.get("encoding", "utf-8")) as f:
-            text = f.read()
-    except (OSError, UnicodeDecodeError):
+    state = setup_service_state(plan)
+    if state == "missing":
         return None
-    if not setup_service_is_ours(plan, text):
-        return "Background service: %s isn't exactly Studio Lock's, so it was left alone." % plan["file"]
+    if state == "other":
+        return "Background service: %s isn't exactly Studio Lock's, so it was left alone." % plan["where"]
     if dry_run:
         return "Background service: would be removed (%s)." % plan["where"]
     bad = service_uninstall(plan)
@@ -14408,7 +14570,7 @@ def setup_service_undo(dry_run=False):
     return "Background service: removed%s." % ((" (with trouble: %s)" % "; ".join(bad)) if bad else "")
 
 
-def setup_strip(fmt, text, before=None, made=False):
+def setup_strip(fmt, text, before=None, made=False, created=()):
     """(text without Studio Lock's own text, exact, why kept): what undo would leave. Only text recognized by its
     exact shape goes: hooks whose commands are ones setup generates, a block that is exactly one of setup's templates
     (with the line break after it and the blank line setup put before it), a whole file that is exactly a template
@@ -14437,17 +14599,17 @@ def setup_strip(fmt, text, before=None, made=False):
                 return o, True, None
         return options[0], False, None
     try:
-        options = [setup_json_remove(text, tidy=False), setup_json_remove(text, tidy="events"),
-                   setup_json_remove(text)]
+        options = [setup_json_remove(text, created, tidy="created"), setup_json_remove(text, tidy=False),
+                   setup_json_remove(text, tidy="events"), setup_json_remove(text)]
     except ValueError as e:
         return text, False, ("Studio Lock won't rewrite it (%s); take out the hooks with %s in their command "
                              "yourself" % (e, SETUP_MARK)) if SETUP_MARK in text else None
     for o in options:
         if before is not None and o != text and _sha(o.encode("utf-8")) == before:
             return o, True, None
-    if before == _sha(b"") and options[2] != text and setup_left_empty(fmt, options[2]):
+    if before == _sha(b"") and options[3] != text and setup_left_empty(fmt, options[3]):
         return "", True, None                           # it was an empty file
-    return options[2], False, None
+    return (options[0] if created else options[3]), False, None
 
 
 def setup_left_empty(fmt, text):
@@ -14462,17 +14624,21 @@ def setup_left_empty(fmt, text):
     return root.keys in ([], ["version"]) and _jtext_value(text, root) in ({}, {"version": 1})
 
 
-def setup_hint(m, p, fmt, who, old_b, old):
+def setup_hint(m, p, fmt, who, old_b, old, created=()):
     """Notes in the hints that these tools use p. A file setup makes, or one that held nothing but Studio Lock's
-    text already (an earlier setup made it), is noted as made by setup; the first hash from before is kept."""
+    text already (an earlier setup made it), is noted as made by setup; the first hash from before, and every JSON key
+    and folder setup made, are kept."""
     key = _setup_key(p)
     prev = m["files"].get(key) or {}
     made = old_b is None or setup_left_empty(fmt, setup_strip(fmt, old)[0])
+    keys = list(prev.get("created_keys") or [])
     m["files"][key] = {"path": p, "format": fmt, "tools": sorted(set(who) | set(prev.get("tools") or [])),
                        "kind": prev.get("kind") or ("created" if made else "edited"),
                        "before_sha256": prev["before_sha256"] if "before_sha256" in prev else (
                            None if made else _sha(old_b)), "when": prev.get("when") or iso(),
-                       "made_dirs": prev.get("made_dirs") or _made_dirs(p)}
+                       "created_keys": keys + [k for k in created or () if k not in keys],
+                       "made_dirs": sorted(set(prev.get("made_dirs") or []) | set(_made_dirs(p)), key=len,
+                                           reverse=True)}
 
 
 def _setup_root(p, project=None):
@@ -14489,12 +14655,13 @@ def _setup_root(p, project=None):
 
 
 def setup_prune(p, project=None, made=()):
-    """Removes the now empty folders above p inside its tool's folder; the tool's folder itself goes only if it is
-    empty and the hints say setup made it. Nothing above it. Folders are compared by their real paths (Windows can
-    name one folder by its short 8.3 name or its long one)."""
+    """Removes the folders above p that the hints say setup made, each one only while empty, from p's folder up, and
+    never above its tool's own folder: a folder of the person's own stays, empty or not. Folders are compared by their
+    real paths (Windows can name one folder by its short 8.3 name or its long one)."""
     root = _setup_root(p, project)
     if not root:
         return
+
     def real(x):
         return os.path.normcase(os.path.realpath(x))
     top = real(root)
@@ -14502,7 +14669,7 @@ def setup_prune(p, project=None, made=()):
     d = os.path.dirname(os.path.abspath(p))
     while True:
         here = real(d)                                  # read while the folder is still there
-        if not _inside(here, top) or (here == top and here not in made):
+        if not _inside(here, top) or here not in made:
             return
         try:
             os.rmdir(d)
@@ -14517,7 +14684,7 @@ def setup_still_used(tool, rows, m, shared):
     """True if `tool` still has Studio Lock's text in one of its own files, or the hints say it uses `shared`."""
     for p, fmt, who in rows:
         if who == [tool] and p != shared:
-            t = _decode(_read_bytes(p))
+            t = _decode(_read_or(p, None))
             if t and SETUP_MARK in t:
                 return True
     return tool in ((m["files"].get(_setup_key(shared)) or {}).get("tools") or [])
@@ -14538,14 +14705,18 @@ def setup_compile():
 def setup_undo_file(p, fmt, hint):
     """(what, new bytes or None, why): none (nothing of Studio Lock's), keep (why), remove (the file goes), restore
     (back exactly as before setup) or entries (Studio Lock's text out, everything else kept)."""
-    cur_b = _read_bytes(p)
+    try:
+        cur_b = _read_bytes(p)
+    except SetupUnreadable as e:
+        return "keep", None, str(e)
     if cur_b is None:
         return "none", None, None
     cur = _decode(cur_b)
     if cur is None:
         return ("keep", None, "it isn't UTF-8 text, so it was left alone") if SETUP_MARK.encode() in cur_b else (
             "none", None, None)
-    new, exact, why = setup_strip(fmt, cur, hint.get("before_sha256"), hint.get("kind") == "created")
+    new, exact, why = setup_strip(fmt, cur, hint.get("before_sha256"), hint.get("kind") == "created",
+                                  hint.get("created_keys") or ())
     if why:
         return "keep", None, why
     if new == cur:
@@ -14597,7 +14768,7 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
         if what == "none":
             forget.append(_setup_key(p))
             continue
-        plan.append((p, fmt, _read_bytes(p), new_b, what, why))
+        plan.append((p, fmt, _read_or(p, None), new_b, what, why))
     labels = {"restore": "put back exactly as it was before setup", "remove": "removed (it held only Studio Lock's "
               "text)", "entries": "Studio Lock's text comes out; your other changes are kept"}
     for p, fmt, cur_b, new_b, what, why in plan:
@@ -14639,7 +14810,7 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
             if ask and not _setup_ask_file(_shown(p)):
                 print("Skipped %s." % p, file=out)
                 continue
-            if _sha(_read_bytes(p)) != _sha(cur_b):
+            if _sha(_read_or(p)) != _sha(cur_b):
                 print("Skipped %s: it changed after the diff was shown. Run undo again to see the new diff." %
                       _shown(p), file=out)
                 continue
