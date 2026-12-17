@@ -1270,7 +1270,10 @@ class CodeLoadingVariables(InHome):
     def test_integrate_test_from_an_agents_shell(self):
         got = os.path.join(self.out, "env.json")
         self.add("dump", self.py(self.DUMP, got))
-        code, out = self.cli("integrate", "test", "dump", env=dict(self.BAD, PYTHONHOME="", KEEP_ME="yes"))
+        env = {k: v for k, v in self.BAD.items() if not k.startswith(("LD_", "DYLD_"))}   # (the system's loader would
+        code, out = self.cli("integrate", "test", "dump", env=dict(env, PYTHONHOME="", KEEP_ME="yes"))  # act on Studio
+        #                                                                     Lock itself first; the in-process test
+        #                                                                     above covers those)
         self.assertEqual(code, 0, out)
         self.check(got)
 
