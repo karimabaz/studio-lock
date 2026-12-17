@@ -138,7 +138,9 @@ python studio_lock.py phone pair                   Phone link: show a code for y
 python studio_lock.py selftest                     check every piece on this computer
 ```
 
-Exit codes: `0` done, `75` busy (try later), anything else is the job's own exit code.
+Exit codes: `0` done, `75` busy (try later), `3` from `service install` on a system with no service manager (a
+container, or Linux or WSL without systemd: nothing was installed, and everything works without it), anything else is
+the job's own exit code.
 
 Starting faster: Python compiles the whole file each time it runs `python studio_lock.py`. Studio Lock starts its own
 helper processes, and on Mac and Linux any command that stays running (a run, a wait, the service, the dashboard), from
