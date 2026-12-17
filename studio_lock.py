@@ -6137,7 +6137,7 @@ def detached_env():
     """The environment of a background Studio Lock process, built here and not inherited: the system's own folders
     in PATH, the user's own home, Studio Lock's real home, and nothing of the caller's (no PYTHON* variables, no
     other STUDIO_LOCK_* settings, no display, no tokens, no agent markers). Only a test in a throwaway home passes on
-    its two test switches."""
+    its two test switches and its temporary folder."""
     env = {}
     if IS_WIN:
         root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or "C:\\Windows"
@@ -6157,7 +6157,7 @@ def detached_env():
                    LANG="en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8")
     env["STUDIO_LOCK_HOME"] = home_dir()
     if os.environ.get("STUDIO_LOCK_TESTING") == "1" and _throwaway_home():
-        for k in ("STUDIO_LOCK_TESTING", "STUDIO_LOCK_DASH_IDLE"):
+        for k in ("STUDIO_LOCK_TESTING", "STUDIO_LOCK_DASH_IDLE", "TMPDIR"):    # (macOS: where its temp folder is)
             if os.environ.get(k):
                 env[k] = os.environ[k]
     return env
@@ -6862,25 +6862,64 @@ def _desktop_arg(a):
     return '"%s"' % a.replace("\\", "\\\\").replace("%", "%%")
 
 
+WIN_LINK_CS = r"""
+using System; using System.Text; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
+[ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IStudioLockShellLinkW {
+  void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder f, int n, IntPtr fd, uint fl);
+  void GetIDList(out IntPtr p); void SetIDList(IntPtr p);
+  void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder s, int n);
+  void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string s);
+  void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder s, int n);
+  void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string s);
+  void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder s, int n);
+  void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string s);
+  void GetHotkey(out short k); void SetHotkey(short k);
+  void GetShowCmd(out int c); void SetShowCmd(int c);
+  void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder s, int n, out int i);
+  void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string s, int i);
+  void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string s, uint r);
+  void Resolve(IntPtr w, uint fl);
+  void SetPath([MarshalAs(UnmanagedType.LPWStr)] string s);
+}
+[ComImport, Guid("00021401-0000-0000-C000-000000000046")] public class StudioLockShellLink {}
+public static class StudioLockLink {
+  public static void Write(string lnk, string target, string args, string dir, int show) {
+    IStudioLockShellLinkW l = (IStudioLockShellLinkW)new StudioLockShellLink();
+    l.SetPath(target); l.SetArguments(args); l.SetWorkingDirectory(dir); l.SetDescription("Studio Lock");
+    l.SetShowCmd(show); ((IPersistFile)l).Save(lnk, true);
+  }
+  public static string Read(string lnk) {
+    IStudioLockShellLinkW l = (IStudioLockShellLinkW)new StudioLockShellLink();
+    ((IPersistFile)l).Load(lnk, 0);
+    StringBuilder t = new StringBuilder(32768), a = new StringBuilder(32768);
+    l.GetPath(t, t.Capacity, IntPtr.Zero, 4); l.GetArguments(a, a.Capacity);
+    return t.ToString() + "\n" + a.ToString();
+  }
+}
+"""
+
+
 def _win_shortcut(action, p, target=None, args=None, style=7):
-    """Windows: write or read a .lnk with the system's own WScript.Shell (through PowerShell; the paths go in its
-    environment, never in its command line). Read gives (target, arguments) or None."""
-    ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SL_LNK); " +
-          ("$s.TargetPath = $env:SL_TARGET; $s.Arguments = $env:SL_ARGS; $s.WorkingDirectory = $env:SL_DIR; "
-           "$s.Description = 'Studio Lock'; $s.WindowStyle = [int]$env:SL_STYLE; $s.Save()" if action == "write"
-           else "[Console]::Out.Write($s.TargetPath + \"`n\" + $s.Arguments)"))
-    env = dict(os.environ, SL_LNK=p, SL_TARGET=target or "", SL_ARGS=args or "",
+    """Windows: write or read a .lnk through the system's own shell link object (IShellLinkW, so any Unicode path
+    works), from PowerShell; the paths go in its environment, never in its command line. Read gives (target,
+    arguments) or None."""
+    ps = ("$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+          "Add-Type -TypeDefinition $env:SL_CS; " +
+          ("[StudioLockLink]::Write($env:SL_LNK, $env:SL_TARGET, $env:SL_ARGS, $env:SL_DIR, [int]$env:SL_STYLE)"
+           if action == "write" else "[Console]::Out.Write([StudioLockLink]::Read($env:SL_LNK))"))
+    env = dict(os.environ, SL_CS=WIN_LINK_CS, SL_LNK=p, SL_TARGET=target or "", SL_ARGS=args or "",
                SL_DIR=os.path.dirname(target or "") or "", SL_STYLE=str(int(style)))
     r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                       capture_output=True, text=True, timeout=60, env=env,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                       capture_output=True, timeout=120, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    out = (r.stdout or b"").decode("utf-8", "replace").lstrip("\ufeff")
     if action == "write":
         if r.returncode != 0:
-            raise OSError((r.stderr or r.stdout).strip()[:200] or "PowerShell failed")
+            raise OSError((r.stderr or b"").decode("utf-8", "replace").strip()[:300] or "PowerShell failed")
         return None
     if r.returncode != 0:
         return None
-    got = (r.stdout or "").split("\n")
+    got = out.split("\n")
     return (got[0].strip(), "\n".join(got[1:]).strip()) if got and got[0].strip() else None
 
 
