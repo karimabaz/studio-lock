@@ -1,9 +1,11 @@
 """Studio Lock 4: the dashboard with no window to keep open. `dashboard` returns at once and the page lives in the
-service or a small background page process; the page closes after a while with no visit; its key sits only in a
-private file; reordering needs the person's own proof for that one page (two words typed into a window Studio Lock
-opens), which an agent holding every file still can't give; the "Studio Lock" shortcut and its undo on each system;
-the service starting on the first claim, for this login only; Break the glass never happens from the page; and the
-page's tooltips. Run: python -m unittest discover tests."""
+service or a small background page process, reused only after checking who serves it; `dashboard --open` always
+starts a fresh page of its own and hands it a one-time launch code through a pipe; reordering needs a launch the
+person confirmed at their own terminal (`--open --reorder`), which nothing over HTTP can start; background processes
+run isolated with an environment Studio Lock builds; logs never follow links or block on pipes; sessions with a grant
+are never pushed out and new ones are limited; the two shortcuts and their undo on each system; the service starting
+on the first claim, for this login only and only on the person's own files; Break the glass never happens from the
+page; and the page's tooltips. Run: python -m unittest discover tests."""
 import json
 import os
 import re
@@ -81,17 +83,38 @@ class Http:
         return re.search(r'SESSION = "([A-Za-z0-9_-]+)"', page).group(1)
 
 
+
+def kill_launches(home):
+    d = sl._read_json(os.path.join(home, sl.DASH_LAUNCH)) or {}
+    for x in d.get("pages") or []:
+        kill(x.get("pid"))
+    kill((sl._read_json(os.path.join(home, sl.DASH_PAGE)) or {}).get("pid"))
+
+
+def fake_page_server(port):
+    """A program that answers like a page (/api/alive) but isn't Studio Lock: (process, hits file)."""
+    hits = tempfile.mktemp()
+    code = ("import http.server, sys\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        open(sys.argv[2], 'a').write('x')\n"
+            "        b = b'{\"ok\": true, \"grant\": false}'\n"
+            "        self.send_response(200); self.send_header('content-length', str(len(b))); self.end_headers()\n"
+            "        self.wfile.write(b)\n"
+            "http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n")
+    p = subprocess.Popen([sys.executable, "-c", code, str(port), hits])
+    wait_for(lambda: socket.socket().connect_ex(("127.0.0.1", port)) == 0, 20)
+    return p, hits
+
+
 class Background(Base, Http):
-    """The real command, as an agent or the shortcut runs it."""
+    """`dashboard` as an agent (or another dashboard) runs it: a background page, reused only when verified."""
     def setUp(self):
         super().setUp()
         self.port = free_port()
         self.env["STUDIO_LOCK_DASH_IDLE"] = "600"
-        self.addCleanup(self.stop_page)
-
-    def stop_page(self):
-        d = sl._read_json(os.path.join(self.home, sl.DASH_PAGE)) or {}
-        kill(d.get("pid"))
+        self.addCleanup(kill_launches, self.home)
 
     def page_record(self):
         return sl._read_json(os.path.join(self.home, sl.DASH_PAGE))
@@ -106,23 +129,30 @@ class Background(Base, Http):
         self.assertEqual((d["key"], d["port"], d["by"]), (key, self.port, "page"))
         self.assertTrue(sl.pid_alive(d["pid"]))         # the page lives on in its own process
         code, body = self.http("/api/alive", token=key)
-        self.assertEqual((code, json.loads(body)), (200, {"ok": True}))
+        self.assertEqual((code, json.loads(body)), (200, {"ok": True, "grant": False}))
         code, out2 = self.cli("dashboard", "--port", str(self.port), timeout=60)
         self.assertEqual(code, 0, out2)
         self.assertIn("already open", out2)
-        self.assertIn("?t=" + key, out2)
         self.assertEqual(self.page_record()["pid"], d["pid"])
 
-    def test_the_key_is_in_a_private_file_only(self):
-        code, out = self.cli("dashboard", "--port", str(self.port), timeout=60)
+    def test_the_key_is_in_a_private_file_only_and_the_page_runs_isolated(self):
+        code, out = self.cli("dashboard", "--port", str(self.port), timeout=60,
+                             env={"PYTHONPATH": "/nowhere", "STUDIO_LOCK_CONFIG": os.path.join(self.home, "x.json")})
         self.assertEqual(code, 0, out)
         d = self.page_record()
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.home, sl.DASH_PAGE)).st_mode), 0o600)
-        if sys.platform.startswith("linux"):            # not in the page process's command line or environment
-            for part in ("cmdline", "environ"):
-                with open("/proc/%d/%s" % (d["pid"], part), "rb") as f:
-                    self.assertNotIn(d["key"].encode(), f.read(), part)
+        if sys.platform.startswith("linux"):
+            with open("/proc/%d/cmdline" % d["pid"], "rb") as f:
+                cmd = f.read().split(b"\0")
+            self.assertIn(b"-I", cmd)
+            with open("/proc/%d/environ" % d["pid"], "rb") as f:
+                env = dict(x.split(b"=", 1) for x in f.read().split(b"\0") if b"=" in x)
+            for k in (b"PYTHONPATH", b"STUDIO_LOCK_CONFIG", b"DISPLAY", b"CLAUDECODE"):
+                self.assertNotIn(k, env)
+            self.assertEqual(env[b"PATH"], b":".join(x.encode() for x in sl.SYSTEM_PATH))
+            for part in (b"".join(cmd), b"".join(env.values())):
+                self.assertNotIn(d["key"].encode(), part)
         with open(os.path.join(self.home, sl.DASH_LOG), encoding="utf-8") as f:
             self.assertNotIn(d["key"], f.read())
 
@@ -136,18 +166,21 @@ class Background(Base, Http):
                  "page = o.open(base + '/?t=' + d['key']).read().decode()\n"
                  "sid = page.split('SESSION = \"', 1)[1].split('\"', 1)[0]\n"
                  "codes = []\n"
+                 "def post(route, body, h):\n"
+                 "    r = urllib.request.Request(base + route, data=json.dumps(body).encode(), method='POST',\n"
+                 "        headers=dict({'x-studio-token': d['key'], 'origin': base, 'content-type': 'application/json'}, **h))\n"
+                 "    try:\n"
+                 "        return o.open(r).status\n"
+                 "    except urllib.error.HTTPError as e:\n"
+                 "        return e.code\n"
                  "for h in ({}, {'x-studio-session': sid}):\n"
-                 "    for route, body in (('/api/order', {'keys': ['q000000']}), ('/api/settings', {'density': 'compact'})):\n"
-                 "        r = urllib.request.Request(base + route, data=json.dumps(body).encode(), method='POST',\n"
-                 "            headers=dict({'x-studio-token': d['key'], 'origin': base, 'content-type': 'application/json'}, **h))\n"
-                 "        try:\n"
-                 "            codes.append(o.open(r).status)\n"
-                 "        except urllib.error.HTTPError as e:\n"
-                 "            codes.append(e.code)\n"
+                 "    for route, body in (('/api/order', {'keys': ['q000000']}), ('/api/settings', {'density': 'compact'}),\n"
+                 "                        ('/api/person/ask', {}), ('/api/launch', {'code': 'c' * 32})):\n"
+                 "        codes.append(post(route, body, h))\n"
                  "print(json.dumps(codes))\n")
         p = subprocess.run([sys.executable, "-c", agent, os.path.join(self.home, sl.DASH_PAGE)], capture_output=True,
                            text=True, timeout=60, env=dict(self.env, CLAUDECODE="1"))
-        self.assertEqual(json.loads(p.stdout), [403, 403, 403, 403], p.stderr)
+        self.assertEqual(json.loads(p.stdout), [403, 403, 403, 403, 403, 403, 403, 409], p.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.home, "priorities.json")))
 
     def test_the_page_closes_by_itself_after_no_visit(self):
@@ -159,7 +192,18 @@ class Background(Base, Http):
         with socket.socket() as s:                      # the port is closed again
             self.assertNotEqual(s.connect_ex(("127.0.0.1", self.port)), 0)
 
-    def test_foreground_keeps_todays_behavior(self):
+    def test_a_record_naming_a_program_that_isnt_studio_lock_is_never_followed(self):
+        fake, hits = fake_page_server(self.port)
+        self.addCleanup(fake.wait)
+        self.addCleanup(fake.kill)
+        sl.write_json(os.path.join(self.home, sl.DASH_PAGE), {
+            "pid": fake.pid, "start": sl.pid_start(fake.pid), "host": socket.gethostname(), "port": self.port,
+            "key": TOKEN, "by": "page"})
+        self.in_home()
+        self.assertIsNone(sl.dashboard_live())
+        self.assertFalse(os.path.exists(hits))          # not even asked: the process isn't Studio Lock's page
+
+    def test_foreground_keeps_todays_behavior_and_writes_no_key_file(self):
         p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--foreground", "--port", str(self.port)],
                              env=self.env, cwd=self.cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, text=True)
@@ -168,8 +212,83 @@ class Background(Base, Http):
         self.addCleanup(p.kill)
         line = p.stdout.readline()
         self.assertIn("Ctrl+C stops it", line)
+        time.sleep(1)
         self.assertIsNone(p.poll())                     # it stays, as before
-        self.assertEqual(wait_for(lambda: (self.page_record() or {}).get("by")), "terminal")
+        self.assertIsNone(self.page_record())           # its key stays in its terminal
+
+
+class Launch(Base, Http):
+    """`dashboard --open`: a fresh page of the launch's own, a one-time code through a pipe and the fragment."""
+    def setUp(self):
+        super().setUp()
+        self.env["STUDIO_LOCK_DASH_IDLE"] = "600"
+        self.in_home()
+        self.port = free_port()
+        self.opened = []
+        self.addCleanup(kill_launches, self.home)
+
+    def launch(self, reorder=False, port=None):
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), mock.patch("sys.stdout"):
+            code = sl.dashboard_launch(sl.config_path(), port or self.port, reorder=reorder,
+                                       opener=lambda url: self.opened.append(url) or True)
+        self.assertEqual(code, 0, sl._log_tail(sl.path(sl.DASH_LOG)))
+        m = re.match(r"^http://127\.0\.0\.1:(\d+)/\?t=([\w-]+)#c=([\w-]+)$", self.opened[-1])
+        return int(m.group(1)), m.group(2), m.group(3)
+
+    def test_a_launch_code_works_once_and_carries_no_grant_without_the_persons_word(self):
+        port, key, code = self.launch()
+        self.port = port
+        mine, other = self.session(key), self.session(key)
+        st, body = self.http("/api/launch", {"code": code}, token=key, session=mine)
+        self.assertEqual((st, json.loads(body)), (200, {"reorder": False, "launch": True}))
+        self.assertEqual(self.http("/api/launch", {"code": code}, token=key, session=other)[0], 409)
+        self.assertEqual(self.http("/api/settings", {"density": "compact"}, token=key, session=mine)[0], 403)
+        self.assertIsNone(sl.dash_page_record())        # a launch's page is never offered for reuse
+        rec = sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"][-1]
+        self.assertTrue(sl.page_process_ok(rec))
+
+    def test_a_confirmed_launch_lets_that_page_reorder_and_no_other(self):
+        port, key, code = self.launch(reorder=True)
+        self.port = port
+        mine, agents = self.session(key), self.session(key)
+        self.assertEqual(json.loads(self.http("/api/alive", token=key)[1])["grant"], True)
+        st, body = self.http("/api/launch", {"code": code}, token=key, session=mine)
+        self.assertEqual(json.loads(body), {"reorder": True, "launch": True})
+        self.assertEqual(self.http("/api/settings", {"density": "compact"}, token=key, session=mine)[0], 200)
+        for sid in (agents, None, "x" * 32):
+            self.assertEqual(self.http("/api/settings", {"density": "roomy"}, token=key, session=sid)[0], 403)
+        self.assertEqual(sl.dashboard_settings()["density"], "compact")
+
+    def test_an_agent_cant_start_the_proof(self):
+        code, out = self.cli("dashboard", "--open", "--reorder", "--port", str(self.port), env={"CLAUDECODE": "1"},
+                             timeout=60)
+        self.assertEqual(code, 1, out)
+        self.assertIn("not opened for reordering", out)
+        self.assertFalse(os.path.exists(sl.path(sl.DASH_LAUNCH)))
+
+    def test_a_launch_never_follows_the_page_record(self):
+        fake, hits = fake_page_server(self.port)
+        self.addCleanup(fake.wait)
+        self.addCleanup(fake.kill)
+        sl.write_json(sl.path(sl.DASH_PAGE), {"pid": fake.pid, "start": sl.pid_start(fake.pid),
+                                              "host": socket.gethostname(), "port": self.port, "key": TOKEN})
+        sl.write_json(sl.path(sl.DASH_LAUNCH), {"pages": [{"pid": fake.pid, "start": sl.pid_start(fake.pid),
+                                                           "host": socket.gethostname(), "port": self.port,
+                                                           "key": TOKEN}]})
+        port, key, code = self.launch()
+        self.assertNotEqual(port, self.port)            # its own page, elsewhere
+        self.assertIsNone(fake.poll())                  # a program that isn't Studio Lock's page is never stopped
+        self.assertFalse(os.path.exists(hits))
+
+    def test_a_confirmed_launch_closes_older_launches_and_an_unconfirmed_one_spares_a_grant(self):
+        p1, k1, _ = self.launch(reorder=True, port=free_port())
+        p2, k2, _ = self.launch(port=free_port())        # an --open (an agent's, say) leaves the grant's page alone
+        pages = sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"]
+        self.assertEqual([x["port"] for x in pages], [p1, p2])
+        self.assertTrue(all(sl.page_process_ok(x) for x in pages))
+        p3, k3, _ = self.launch(reorder=True, port=free_port())
+        self.assertTrue(wait_for(lambda: not any(sl.pid_alive(x["pid"]) for x in pages), 20))
+        self.assertEqual([x["port"] for x in sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"]], [p3])
 
 
 class Open(Base):
@@ -179,14 +298,11 @@ class Open(Base):
         self.in_home()
 
     def test_it_asks_the_service_first_and_starts_nothing_of_its_own(self):
-        calls = {"live": 0}
-
         def live():
-            calls["live"] += 1
             return "http://127.0.0.1:1/?t=x" if os.path.exists(sl.path(sl.DASH_WANT)) else None
         with mock.patch.object(sl, "dashboard_live", live), mock.patch.object(sl, "service_alive", lambda: {"pid": 1}), \
                 mock.patch.object(sl, "dashboard_spawn") as spawn, mock.patch("sys.stdout"):
-            self.assertEqual(sl.dashboard_open(sl.config_path(), 8765, False), 0)
+            self.assertEqual(sl.dashboard_open(sl.config_path(), 8765), 0)
         spawn.assert_not_called()
         self.assertEqual(sl._read_json(sl.path(sl.DASH_WANT))["port"], 8765)
 
@@ -201,7 +317,7 @@ class Open(Base):
                 mock.patch.object(sl, "service_alive", lambda: None), \
                 mock.patch.object(sl, "dashboard_spawn", lambda cfg, port: P()), mock.patch("sys.stdout"):
             t0 = time.time()
-            self.assertEqual(sl.dashboard_open(sl.config_path(), 8765, False), 0)
+            self.assertEqual(sl.dashboard_open(sl.config_path(), 8765), 0)
         self.assertLess(time.time() - t0, 5)
 
     def test_a_page_that_never_answers_is_reported_with_its_log(self):
@@ -216,20 +332,139 @@ class Open(Base):
         with mock.patch.object(sl, "dashboard_live", lambda: None), mock.patch.object(sl, "service_alive", lambda: None), \
                 mock.patch.object(sl, "dashboard_spawn", lambda cfg, port: P()), \
                 mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
-            self.assertEqual(sl.dashboard_open(sl.config_path(), 8765, False), 1)
+            self.assertEqual(sl.dashboard_open(sl.config_path(), 8765), 1)
         self.assertIn("try --port", out[-1])
 
-    def test_the_spawned_page_gets_no_agent_secrets_and_no_key_on_its_command_line(self):
-        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-secret", "CLAUDECODE": "1",
-                                          "GITHUB_TOKEN": "ghp-secret", "STUDIO_LOCK_TESTING": "0"}):
+
+class Isolation(Base):
+    """Every background process: isolated Python, an environment Studio Lock builds, this file's own path."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_the_environment_is_built_not_inherited(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-secret", "CLAUDECODE": "1", "PYTHONPATH": "/evil",
+                                          "PYTHONSTARTUP": "/evil/x.py", "DISPLAY": ":9", "WAYLAND_DISPLAY": "w",
+                                          "XAUTHORITY": "/x", "DBUS_SESSION_BUS_ADDRESS": "unix:x",
+                                          "STUDIO_LOCK_CONFIG": "/evil.json", "STUDIO_LOCK_BOARD": "/evil",
+                                          "PATH": "/evil/bin" + os.pathsep + os.environ.get("PATH", ""),
+                                          "STUDIO_LOCK_TESTING": "0"}):
             env = sl.detached_env()
-        for k in ("ANTHROPIC_API_KEY", "CLAUDECODE", "GITHUB_TOKEN"):
+        for k in ("ANTHROPIC_API_KEY", "CLAUDECODE", "PYTHONPATH", "PYTHONSTARTUP", "DISPLAY", "WAYLAND_DISPLAY",
+                  "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD",
+                  "STUDIO_LOCK_TESTING", "STUDIO_LOCK_DASH_IDLE"):
             self.assertNotIn(k, env)
-        self.assertIn("STUDIO_LOCK_HOME", env)
-        with mock.patch.object(sl, "spawn_detached", lambda argv, log, env: argv) as _:
-            argv = sl.dashboard_spawn(sl.config_path(), 8765)
-        self.assertIn("--serve", argv)
-        self.assertFalse(any(re.match(r"^[A-Za-z0-9_-]{32}$", a) for a in argv))
+        self.assertNotIn("evil", env["PATH"])
+        self.assertEqual(env["STUDIO_LOCK_HOME"], sl.home_dir())
+
+    def test_isolated_python_and_this_files_own_real_path(self):
+        argv = sl.background_command(["dashboard", "--serve"])
+        self.assertEqual(argv[1:4], ["-I", "-X", "utf8"])
+        self.assertEqual(argv[6], os.path.realpath(SCRIPT))
+
+    @unittest.skipIf(os.name == "nt", "file owners and modes are POSIX")
+    def test_a_copy_anyone_could_change_is_never_started(self):
+        with mock.patch.object(sl, "SCRIPT_FILE", "/tmp/studio_lock.py"):   # /tmp: anyone may write there
+            self.assertIsNone(sl.own_script())
+            self.assertIsNone(sl.background_command(["service", "run"]))
+
+    def test_no_job_object_breakaway(self):
+        seen = {}
+
+        class P:
+            pid = 7
+        with mock.patch.object(sl, "IS_WIN", True), \
+                mock.patch.object(sl.subprocess, "Popen", lambda argv, **kw: seen.update(kw) or P()):
+            sl.spawn_detached(["x"], sl.path("t.log"), {})
+        self.assertFalse(seen["creationflags"] & 0x01000000)
+        self.assertTrue(seen["creationflags"] & 0x08000000)
+
+
+@unittest.skipIf(os.name == "nt", "links and pipes as POSIX makes them")
+class Logs(Base):
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_a_link_is_never_followed(self):
+        victim = os.path.join(self.home, "victim")
+        with open(victim, "w") as f:
+            f.write("keep")
+        os.symlink(victim, sl.path(sl.DASH_LOG))
+        self.assertIsNone(sl.open_log(sl.path(sl.DASH_LOG)))
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep")
+
+    def test_a_pipe_never_blocks(self):
+        os.mkfifo(sl.path(sl.DASH_LOG))
+        t0 = time.time()
+        self.assertIsNone(sl.open_log(sl.path(sl.DASH_LOG)))
+        self.assertEqual(sl._log_tail(sl.path(sl.DASH_LOG)), "")
+        self.assertLess(time.time() - t0, 2)
+
+    def test_it_is_kept_small_through_its_own_handle(self):
+        with open(sl.path(sl.DASH_LOG), "wb") as f:
+            f.write(b"x" * 3000 + b"\nlast line\n")
+        fd = sl.open_log(sl.path(sl.DASH_LOG), limit=1000)
+        os.close(fd)
+        self.assertLessEqual(os.path.getsize(sl.path(sl.DASH_LOG)), 1000)
+        self.assertEqual(sl._log_tail(sl.path(sl.DASH_LOG), 1), "last line")
+        self.assertEqual(stat.S_IMODE(os.stat(sl.path(sl.DASH_LOG)).st_mode) & 0o077, 0)
+
+
+class Sessions(Base, Http):
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        self.port = free_port()
+
+    def test_a_granted_session_is_never_pushed_out(self):
+        s = sl.DashSessions()
+        sid = s.new()
+        s.add_code("c" * 32, True)
+        self.assertEqual(s.claim(sid, "c" * 32)[0], 200)
+        with mock.patch.object(sl, "DASH_SESSIONS_PER_MINUTE", 10 ** 6):
+            for _ in range(sl.DASH_SESSIONS_MAX * 3):
+                s.new()
+        self.assertTrue(s.granted(sid))
+
+    def test_new_sessions_are_limited_per_minute(self):
+        page = sl.DashPage(sl.config_path(), self.port, TOKEN, "page").open()
+        self.addCleanup(page.close)
+        got = [self.http("/?t=" + TOKEN, token=None, origin=False)[0] for _ in range(sl.DASH_SESSIONS_PER_MINUTE + 3)]
+        self.assertEqual(got.count(200), sl.DASH_SESSIONS_PER_MINUTE)
+        self.assertEqual(got[-1], 429)
+
+    def test_an_old_code_is_refused(self):
+        s = sl.DashSessions()
+        sid = s.new()
+        s.add_code("c" * 32, True)
+        with mock.patch.object(sl.time, "time", lambda: time.monotonic() + 10 ** 10):
+            self.assertEqual(s.claim(sid, "c" * 32)[0], 409)
+        self.assertFalse(s.granted(sid))
+
+    def test_on_a_launched_page_only_the_launch_session_keeps_it_open(self):
+        page = sl.DashPage(sl.config_path(), self.port, TOKEN, "launch", idle=1.0, launched=True).open()
+        self.addCleanup(page.close)
+        page.sessions.add_code("c" * 32, False)
+        mine, agents = self.session(), self.session()
+        self.assertEqual(self.http("/api/launch", {"code": "c" * 32}, session=mine)[0], 200)
+        for _ in range(4):
+            time.sleep(0.4)
+            self.http("/api/alive", session=mine)
+        self.assertFalse(page.idle())
+        for _ in range(4):
+            time.sleep(0.4)
+            self.http("/api/alive", session=agents)     # keyed, but not the launch's: no say
+            self.http("/api/alive")
+        self.assertTrue(page.idle())
+
+    @unittest.skipUnless(os.name == "nt", "Windows' exclusive address")
+    def test_windows_page_socket_is_exclusive(self):
+        page = sl.DashPage(sl.config_path(), self.port, TOKEN, "page").open()
+        self.addCleanup(page.close)
+        self.assertEqual(page.server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE), 1)
+        self.assertEqual(page.server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), 0)
 
 
 class Idle(Base, Http):
@@ -238,7 +473,7 @@ class Idle(Base, Http):
         self.in_home()
         self.port = free_port()
 
-    def test_requests_with_the_key_keep_it_open_and_others_do_not(self):
+    def test_requests_with_the_key_keep_a_background_page_open_and_others_do_not(self):
         page = sl.DashPage(sl.config_path(), self.port, TOKEN, "page", idle=1.0).open()
         self.addCleanup(page.close)
         for _ in range(4):
@@ -249,11 +484,6 @@ class Idle(Base, Http):
             time.sleep(0.4)
             self.http("/api/alive", token="wrong" * 8)  # without the key: no say
         self.assertTrue(page.idle())
-
-    def test_a_persons_terminal_page_never_closes_on_its_own(self):
-        page = sl.DashPage(sl.config_path(), self.port, TOKEN, "terminal", idle=0.01)
-        time.sleep(0.05)
-        self.assertFalse(page.idle())
 
     def test_the_service_opens_the_page_only_when_asked_and_closes_it_when_idle(self):
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_DASH_IDLE": "1"}):
@@ -267,7 +497,7 @@ class Idle(Base, Http):
             self.assertFalse(os.path.exists(sl.path(sl.DASH_WANT)))
             d = sl.dash_page_record()
             self.assertEqual((d["by"], d["pid"], d["port"]), ("service", os.getpid(), self.port))
-            self.assertEqual(self.http("/api/alive", token=d["key"])[0], 200)
+            self.assertEqual(json.loads(self.http("/api/alive", token=d["key"])[1])["grant"], False)
             time.sleep(1.6)
             sp.tick()
             self.assertIsNone(sp.page)
@@ -292,146 +522,8 @@ class Idle(Base, Http):
         self.assertEqual((again.page.port, again.page.token), (self.port, TOKEN))
 
 
-class Proof(Base, Http):
-    """Reordering from a page needs the person's two words, typed into the window Studio Lock opens."""
-    def setUp(self):
-        super().setUp()
-        self.in_home()
-        self.port = free_port()
-        self.typed = {"text": None, "why": "closed"}
-        self.window_opened = threading.Event()
-        self.answer = threading.Event()
-
-        def window(text, seconds):                      # the window: only what is typed into it comes back
-            self.window_opened.set()
-            self.answer.wait(10)
-            return (self.typed["text"], None) if self.typed["text"] is not None else (None, self.typed["why"])
-        self.page = sl.DashPage(sl.config_path(), self.port, TOKEN, "page", asker=window).open()
-        self.addCleanup(self.page.close)
-
-    def ask(self, sid):
-        code, body = self.http("/api/person/ask", {}, session=sid)
-        self.assertEqual(code, 200, body)
-        return json.loads(body)
-
-    def settle(self, sid):
-        self.answer.set()
-        return wait_for(lambda: (lambda v: v if v["state"] != "asking" else None)(
-            json.loads(self.http("/api/person", session=sid)[1])), 10)
-
-    def test_the_two_words_typed_in_the_window_let_that_page_reorder_and_no_other(self):
-        mine, agents = self.session(), self.session()
-        got = self.ask(mine)
-        self.assertEqual(got["state"], "asking")
-        self.assertRegex(got["word"], r"^[a-z]+ [a-z]+$")
-        self.assertTrue(self.window_opened.wait(5))
-        self.typed["text"] = "  " + got["word"].upper() + " "   # as a person types it: case and spaces don't matter
-        self.assertEqual(self.settle(mine)["state"], "granted")
-        status = json.loads(self.http("/api/status", session=mine)[1])["dashboard"]
-        self.assertTrue(status["reorder"])
-        self.assertFalse(json.loads(self.http("/api/status", session=agents)[1])["dashboard"]["reorder"])
-        code, body = self.http("/api/settings", {"density": "compact"}, session=mine)
-        self.assertEqual(code, 200, body)
-        for sid in (agents, None, "x" * 32):            # the key alone, another session, a made-up one
-            self.assertEqual(self.http("/api/settings", {"density": "roomy"}, session=sid)[0], 403)
-        self.assertEqual(sl.dashboard_settings()["density"], "compact")
-
-    def test_an_agents_own_ask_gets_nothing_from_what_the_person_types(self):
-        agents = self.session()
-        got = self.ask(agents)
-        self.assertTrue(self.window_opened.wait(5))
-        self.typed["text"] = "amber basil" if got["word"] != "amber basil" else "cedar delta"
-        v = self.settle(agents)
-        self.assertEqual((v["state"], v["reorder"]), ("refused", False))
-        self.assertIn("didn't match", v["why"])
-
-    def test_a_closed_window_refuses(self):
-        sid = self.session()
-        self.ask(sid)
-        self.typed["why"] = "the window was closed without an answer"
-        v = self.settle(sid)
-        self.assertEqual((v["state"], v["reorder"]), ("refused", False))
-
-    def test_two_asks_at_once_cancel_both(self):
-        a, b = self.session(), self.session()
-        self.ask(a)
-        got = self.ask(b)
-        self.assertEqual(got["state"], "canceled")
-        self.assertEqual(json.loads(self.http("/api/person", session=a)[1])["state"], "canceled")
-        self.answer.set()
-
-    def test_the_word_is_shown_only_to_the_page_that_asked(self):
-        mine, agents = self.session(), self.session()
-        word = self.ask(mine)["word"]
-        self.assertNotIn("word", json.loads(self.http("/api/person", session=agents)[1]))
-        self.assertNotIn(word, self.http("/api/status", session=agents)[1])
-        self.answer.set()
-
-    def test_no_session_secret_or_word_is_written_anywhere(self):
-        sid = self.session()
-        word = self.ask(sid)["word"]
-        self.typed["text"] = word
-        self.settle(sid)
-        for root, _, files in os.walk(self.home):
-            for n in files:
-                with open(os.path.join(root, n), "rb") as f:
-                    data = f.read()
-                self.assertNotIn(sid.encode(), data, n)
-                self.assertNotIn(word.encode(), data, n)
-
-    def test_asking_needs_the_key_the_origin_and_a_session(self):
-        sid = self.session()
-        self.assertEqual(self.http("/api/person/ask", {}, session=sid, token="bad" * 11)[0], 403)
-        self.assertEqual(self.http("/api/person/ask", {}, session=sid, origin=False)[0], 403)
-        self.assertEqual(self.http("/api/person/ask", {})[0], 403)
-        self.assertFalse(self.window_opened.is_set())
-
-
-class Window(Base):
-    """The window comes only from a program the system owns; an agent's program first in PATH never answers."""
-    def test_a_program_anyone_could_have_put_there_is_not_the_systems(self):
-        if os.name == "nt":
-            self.skipTest("Windows uses its own console for the window")
-        d = tempfile.mkdtemp()
-        self.addCleanup(lambda: (os.remove(os.path.join(d, "zenity")), os.rmdir(d)))
-        with open(os.path.join(d, "zenity"), "w") as f:
-            f.write("#!/bin/sh\necho amber basil\n")
-        os.chmod(os.path.join(d, "zenity"), 0o755)
-        self.assertIsNone(sl._system_program(os.path.join(d, "zenity")))
-
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux's window")
-    def test_linux_without_a_desktop_says_so_and_names_the_terminal_way(self):
-        with mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}):
-            argv, why = sl.person_window_command("x", 10)
-            got, why2 = sl.person_window("x", 10)
-        self.assertIsNone(argv)
-        self.assertIsNone(got)
-        self.assertIn("--foreground", why2)
-
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux's window")
-    def test_linux_uses_the_systems_zenity_by_its_full_path(self):
-        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}), \
-                mock.patch.object(sl, "_system_program", lambda p: p if p == "/usr/bin/zenity" else None):
-            argv, kw = sl.person_window_command("Type it", 30)
-        self.assertEqual(argv[0], "/usr/bin/zenity")
-        self.assertIn("--entry", argv)
-
-    @unittest.skipUnless(sys.platform == "darwin", "macOS's window")
-    def test_macos_uses_osascript_from_the_system(self):
-        argv, kw = sl.person_window_command("Type it", 30)
-        self.assertEqual(argv[0], "/usr/bin/osascript")
-        self.assertEqual(argv[-1], "Type it")
-
-    @unittest.skipUnless(os.name == "nt", "Windows' console")
-    def test_windows_opens_a_new_console_with_python(self):
-        argv, kw = sl.person_window_command("Type it", 30)
-        self.assertTrue(argv[0].lower().endswith("python.exe"), argv[0])
-        self.assertIn("--ask-window", argv)
-        self.assertTrue(kw["creationflags"] & 0x10)
-
-
 class Shortcut(unittest.TestCase):
-    """The "Studio Lock" shortcut on each system, in a throwaway home; undo takes back only Studio Lock's own."""
+    """Both shortcuts on each system, in a throwaway home; undo takes back only Studio Lock's own."""
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-sc-")
         self.addCleanup(__import__("shutil").rmtree, self.home, True)
@@ -447,8 +539,8 @@ class Shortcut(unittest.TestCase):
         return [mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", name),
                 mock.patch.dict(os.environ, {"XDG_DATA_HOME": ""})]
 
-    def plan(self, py="/usr/bin/python3", script="/opt/sl/studio_lock.py"):
-        return sl.shortcut_plan(py=py, script=script, home=self.home)
+    def plans(self, py="/usr/bin/python3", script="/opt/sl/studio_lock.py"):
+        return [sl.shortcut_plan(k, py=py, script=script, home=self.home) for k in sl.SHORTCUT_KINDS]
 
     def run_system(self, name, fn):
         ps = self.system(name)
@@ -462,119 +554,152 @@ class Shortcut(unittest.TestCase):
 
     def check_posix(self, name):
         def go():
-            plan = self.plan()
-            self.assertEqual(sl.shortcut_state(plan), "missing")
-            state, msg, made = sl.setup_shortcut(plan=plan)
+            plans = self.plans()
+            self.assertEqual([sl.shortcut_state(p) for p in plans], ["missing", "missing"])
+            state, msg, made = sl.setup_shortcut(plans=plans)
             self.assertEqual(state, "done", msg)
-            self.assertEqual(sl.shortcut_state(plan), "installed")
-            for f, text, mode in plan["files"]:
-                with open(f) as fh:
-                    self.assertEqual(fh.read(), text)
-                self.assertIn("dashboard --open", text) if f.endswith(("studio-lock", ".desktop")) else None
-                if os.name != "nt":                     # Windows has no such modes
-                    self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), mode)
-            self.assertEqual(sl.setup_shortcut(plan=plan)[0], "installed")
-            moved = self.plan(py="/opt/py/bin/python3.13", script="/home/x/My Tools/studio_lock.py")
-            self.assertEqual(sl.shortcut_state(moved), "stale")      # Studio Lock's own, other paths
-            self.assertEqual(sl.setup_shortcut(plan=moved)[0], "done")
-            self.assertEqual(sl.shortcut_state(moved), "installed")
-            self.assertIn("removed", sl.setup_shortcut_undo(plan=moved, made=made))
-            for f, _, _ in moved["files"]:
-                self.assertFalse(os.path.lexists(f))
+            self.assertEqual([sl.shortcut_state(p) for p in plans], ["installed", "installed"])
+            for plan in plans:
+                for f, text, mode in plan["files"]:
+                    with open(f) as fh:
+                        self.assertEqual(fh.read(), text)
+                    if os.name != "nt":                 # Windows has no such modes
+                        self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), mode)
+            runs = "".join(t for p in plans for _, t, _ in p["files"])
+            self.assertIn("-I '/opt/sl/studio_lock.py' dashboard --open" if name == "darwin" else
+                          '-I "/opt/sl/studio_lock.py" dashboard --open', runs)
+            self.assertIn("dashboard --open --reorder", runs)
+            self.assertEqual(sl.setup_shortcut(plans=plans)[0], "installed")
+            moved = self.plans(py="/opt/py/bin/python3.13", script="/home/x/My Tools/studio_lock.py")
+            self.assertEqual([sl.shortcut_state(p) for p in moved], ["stale", "stale"])
+            self.assertEqual(sl.setup_shortcut(plans=moved)[0], "done")
+            self.assertIn("removed", sl.setup_shortcut_undo(plans=moved, made=made))
+            for plan in moved:
+                for f, _, _ in plan["files"]:
+                    self.assertFalse(os.path.lexists(f))
             for d in made:
                 self.assertFalse(os.path.exists(d), d)
             self.assertTrue(os.path.isdir(self.home))
-            self.assertIsNone(sl.setup_shortcut_undo(plan=moved))
-            return plan
+            self.assertIsNone(sl.setup_shortcut_undo(plans=moved))
+            return plans
         return self.run_system(name, go)
 
-    def test_linux_desktop_file(self):
-        plan = self.check_posix("linux")
-        self.assertTrue(plan["files"][0][0].endswith(os.path.join(".local", "share", "applications",
-                                                                  "studio-lock.desktop")))
-        self.assertIn("Terminal=false", plan["files"][0][1])
+    def test_linux_desktop_files(self):
+        plans = self.check_posix("linux")
+        self.assertTrue(plans[0]["files"][0][0].endswith(os.path.join("applications", "studio-lock.desktop")))
+        self.assertIn("Terminal=false", plans[0]["files"][0][1])
+        self.assertIn("Terminal=true", plans[1]["files"][0][1])     # the reorder one asks in a console
 
-    def test_macos_app_in_the_persons_applications(self):
-        plan = self.check_posix("darwin")
-        self.assertTrue(plan["bundle"].endswith(os.path.join("Applications", "Studio Lock.app")))
-        self.assertFalse(os.path.exists(plan["bundle"]))
+    def test_macos_app_and_reorder_command(self):
+        plans = self.check_posix("darwin")
+        self.assertTrue(plans[0]["bundle"].endswith(os.path.join("Applications", "Studio Lock.app")))
+        self.assertTrue(plans[1]["files"][0][0].endswith("Studio Lock reorder.command"))
+
+    def test_a_path_with_a_line_break_is_refused(self):
+        def go():
+            with self.assertRaises(ValueError):
+                sl.shortcut_plan("open", py="/usr/bin/python3\nExec=evil", script="/opt/s.py", home=self.home)
+            with mock.patch.object(sl, "shortcut_plan", side_effect=ValueError("line break")):
+                self.assertEqual(sl.setup_shortcut()[0], "refused")
+        self.run_system("linux", go)
+
+    def test_only_studio_locks_exact_lines_count_as_its_own(self):
+        def go():
+            plan = self.plans()[0]
+            sl.setup_shortcut(plans=[plan])
+            f = plan["files"][0][0]
+            for bad in ('"/usr/bin/python3; rm -rf ~"', '"/usr/bin/python3" "x"'):
+                with open(f) as fh:
+                    text = fh.read()
+                with open(f, "w") as fh:
+                    fh.write(text.replace('"/usr/bin/python3"', bad, 1))
+                self.assertEqual(sl.shortcut_state(plan), "other", bad)
+                with open(f, "w") as fh:
+                    fh.write(text)
+        self.run_system("linux", go)
 
     def test_a_file_someone_edited_is_left_alone(self):
         def go():
-            plan = self.plan()
-            sl.setup_shortcut(plan=plan)
+            plan = self.plans()[0]
+            sl.setup_shortcut(plans=[plan])
             f = plan["files"][0][0]
             with open(f, "a") as fh:
                 fh.write("Icon=mine\n")
             self.assertEqual(sl.shortcut_state(plan), "other")
-            self.assertIn("left alone", sl.setup_shortcut_undo(plan=plan))
+            self.assertIn("left alone", sl.setup_shortcut_undo(plans=[plan]))
             self.assertTrue(os.path.exists(f))
-            self.assertEqual(sl.setup_shortcut(plan=plan)[0], "other")
+            self.assertEqual(sl.setup_shortcut(plans=[plan])[0], "other")
             with open(f) as fh:
                 self.assertIn("Icon=mine", fh.read())
         self.run_system("linux", go)
 
-    def test_someone_elses_file_in_its_place_is_never_overwritten(self):
+    @unittest.skipIf(os.name == "nt", "links as POSIX makes them")
+    def test_a_link_in_its_place_is_never_written_through(self):
         def go():
-            plan = self.plan()
-            os.makedirs(os.path.dirname(plan["files"][0][0]))
-            with open(plan["files"][0][0], "w") as fh:
-                fh.write("[Desktop Entry]\nName=Mine\n")
-            self.assertEqual(sl.setup_shortcut(plan=plan)[0], "other")
-            with open(plan["files"][0][0]) as fh:
-                self.assertEqual(fh.read(), "[Desktop Entry]\nName=Mine\n")
+            plan = self.plans()[0]
+            victim = os.path.join(self.home, "victim")
+            with open(victim, "w") as fh:
+                fh.write("keep")
+            os.makedirs(plan["dir"])
+            os.symlink(victim, plan["files"][0][0])
+            self.assertEqual(sl.setup_shortcut(plans=[plan])[0], "other")
+            with open(victim) as fh:
+                self.assertEqual(fh.read(), "keep")
+            self.assertEqual([n for n in os.listdir(plan["dir"]) if n.endswith(".tmp")], [])
         self.run_system("linux", go)
 
     def test_a_folder_that_was_already_there_stays(self):
         def go():
-            plan = self.plan()
-            os.makedirs(plan["dir"])
-            state, msg, made = sl.setup_shortcut(plan=plan)
+            plans = self.plans()
+            os.makedirs(plans[0]["dir"])
+            state, msg, made = sl.setup_shortcut(plans=plans)
             self.assertEqual(made, [])
-            sl.setup_shortcut_undo(plan=plan, made=made)
-            self.assertTrue(os.path.isdir(plan["dir"]))
+            sl.setup_shortcut_undo(plans=plans, made=made)
+            self.assertTrue(os.path.isdir(plans[0]["dir"]))
         self.run_system("linux", go)
 
-    def test_windows_start_menu_link(self):
+    def test_windows_start_menu_links(self):
         links = {}
 
-        def win(action, p, target=None, args=None):    # stands in for WScript.Shell
+        def win(action, p, target=None, args=None, style=7):   # stands in for WScript.Shell
             if action == "write":
                 with open(p, "wb") as f:
                     f.write(b"L\0\0\0")
-                links[p] = (target, args)
+                links[p] = (target, args, style)
                 return None
-            return links.get(p)
+            return links[p][:2] if p in links else None
 
         def go():
-            plan = self.plan(py="C:\\Python313\\pythonw.exe", script="C:\\Users\\k\\studio_lock.py")
-            f = plan["files"][0][0]
-            self.assertIn(os.path.join("Start Menu", "Programs", "Studio Lock.lnk"), f)
-            self.assertEqual(plan["windows"], ("C:\\Python313\\pythonw.exe", "C:\\Users\\k\\studio_lock.py dashboard --open"))
-            self.assertEqual(sl.setup_shortcut(plan=plan, win=win)[0], "done")
-            self.assertEqual(sl.shortcut_state(plan, read=win), "installed")
-            links[f] = ("C:\\Other\\pythonw.exe", '"C:\\Users\\k\\My Tools\\studio_lock.py" dashboard --open')
-            self.assertEqual(sl.shortcut_state(plan, read=win), "stale")
-            links[f] = ("C:\\Windows\\notepad.exe", "x")
-            self.assertEqual(sl.shortcut_state(plan, read=win), "other")
-            self.assertIn("left alone", sl.setup_shortcut_undo(plan=plan, win=win))
-            self.assertTrue(os.path.exists(f))
-            links[f] = plan["windows"]
-            self.assertIn("removed", sl.setup_shortcut_undo(plan=plan, win=win))
-            self.assertFalse(os.path.exists(f))
+            plans = self.plans(py="C:\\Python313\\pythonw.exe", script="C:\\Users\\k\\studio_lock.py")
+            f0, f1 = plans[0]["files"][0][0], plans[1]["files"][0][0]
+            self.assertIn(os.path.join("Start Menu", "Programs", "Studio Lock.lnk"), f0)
+            self.assertIn(os.path.join("Start Menu", "Programs", "Studio Lock reorder.lnk"), f1)
+            self.assertEqual(plans[0]["windows"][1], "-I C:\\Users\\k\\studio_lock.py dashboard --open")
+            self.assertEqual(plans[1]["windows"][1], "-I C:\\Users\\k\\studio_lock.py dashboard --open --reorder")
+            self.assertEqual(sl.setup_shortcut(plans=plans, win=win)[0], "done")
+            self.assertEqual(links[f1][2], 1)           # the reorder one: a console the person sees
+            self.assertEqual(sl.shortcut_state(plans[0], read=win), "installed")
+            links[f0] = ("C:\\Other\\pythonw.exe", '-I "C:\\Users\\k\\My Tools\\studio_lock.py" dashboard --open', 7)
+            self.assertEqual(sl.shortcut_state(plans[0], read=win), "stale")
+            links[f0] = ("C:\\Windows\\notepad.exe", "x", 7)
+            self.assertEqual(sl.shortcut_state(plans[0], read=win), "other")
+            got = sl.setup_shortcut_undo(plans=plans, win=win)
+            self.assertIn("left alone", got)
+            self.assertTrue(os.path.exists(f0))
+            self.assertFalse(os.path.exists(f1))
         self.run_system("windows", go)
 
-
     @unittest.skipUnless(os.name == "nt", "a real Start menu link needs Windows")
-    def test_windows_real_link_through_wscript_shell(self):
+    def test_windows_real_links_through_wscript_shell(self):
         def go():
-            plan = self.plan(py=sys.executable, script=SCRIPT)
-            state, msg, made = sl.setup_shortcut(plan=plan)
+            plans = self.plans(py=sys.executable, script=SCRIPT)
+            state, msg, made = sl.setup_shortcut(plans=plans)
             self.assertEqual(state, "done", msg)
-            self.assertEqual(sl.shortcut_state(plan), "installed")
-            self.assertEqual(sl.setup_shortcut(plan=plan)[0], "installed")
-            self.assertIn("removed", sl.setup_shortcut_undo(plan=plan, made=made))
-            self.assertFalse(os.path.exists(plan["files"][0][0]))
+            self.assertEqual([sl.shortcut_state(p) for p in plans], ["installed", "installed"])
+            self.assertEqual(sl.setup_shortcut(plans=plans)[0], "installed")
+            self.assertIn("removed", sl.setup_shortcut_undo(plans=plans, made=made))
+            for p in plans:
+                self.assertFalse(os.path.exists(p["files"][0][0]))
         self.run_system("windows", go)
 
 
@@ -583,47 +708,47 @@ class Autostart(Base):
         super().setUp()
         self.in_home()
         self.spawned = []
-        p = mock.patch.object(sl, "spawn_detached", lambda argv, log, env: self.spawned.append((argv, env)) or
-                              mock.Mock(pid=4242))
-        p.start()
-        self.addCleanup(p.stop)
-
-    def live(self, **more):
-        return [mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "0", "ANTHROPIC_API_KEY": "sk-x"}),
-                mock.patch.object(sl, "_throwaway_home", lambda: False), mock.patch.object(sl, "in_wsl", lambda: False),
-                mock.patch.object(sl, "service_alive", more.get("alive", lambda: None)),
-                mock.patch.object(sl, "agent_here", lambda: None)]
-
-    def go(self, cfg=None, **more):
-        ps = self.live(**more)
-        for p in ps:
+        for target, value in (("spawn_detached", lambda argv, log, env, stdin=None: self.spawned.append((argv, env))
+                                               or mock.Mock(pid=4242)), ("_default_home", lambda: os.path.normcase(
+                                os.path.realpath(self.home))), ("_throwaway_home", lambda: False),
+                              ("in_wsl", lambda: False), ("agent_here", lambda: None)):
+            p = mock.patch.object(sl, target, value)
             p.start()
-        try:
-            return sl.service_autostart(cfg or {})
-        finally:
-            for p in reversed(ps):
-                p.stop()
+            self.addCleanup(p.stop)
+
+    def go(self, alive=None, **env):
+        with mock.patch.dict(os.environ, dict({"STUDIO_LOCK_TESTING": "0", "ANTHROPIC_API_KEY": "sk-x"}, **env)), \
+                mock.patch.object(sl, "service_alive", alive or (lambda: None)):
+            return sl.service_autostart()
 
     def test_the_first_claim_starts_the_service_for_this_login_only(self):
-        self.assertIsNotNone(self.go())
-        argv, env = self.spawned[0]
-        self.assertEqual(argv[-2:], ["service", "run"])
-        self.assertNotIn("--env-file", argv)
-        self.assertNotIn("ANTHROPIC_API_KEY", env)
-        self.assertIsNone(self.go())                    # once a minute at most
-        self.assertEqual(len(self.spawned), 1)
-
-    def test_not_when_it_runs_turned_off_or_in_a_test(self):
-        self.assertIsNone(self.go(alive=lambda: {"pid": 1}))
-        self.assertIsNone(self.go(cfg={"service_autostart": False}))
-        self.assertIsNone(sl.service_autostart({}))     # STUDIO_LOCK_TESTING=1 in a throwaway home
-        self.assertEqual(self.spawned, [])
-
-    def test_it_writes_no_login_item(self):
         with mock.patch.object(sl, "service_plan", side_effect=AssertionError("no login item")), \
                 mock.patch.object(subprocess, "run", side_effect=AssertionError("no schtasks, launchctl or systemctl")):
             self.assertIsNotNone(self.go())
+        argv, env = self.spawned[0]
+        self.assertEqual(argv[-2:], ["service", "run"])
+        self.assertEqual(argv[1:4], ["-I", "-X", "utf8"])
+        self.assertIn(sl.SERVICE_BOOT, argv)
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertIsNone(self.go())                    # once a minute at most
+        self.assertEqual(len(self.spawned), 1)
         self.assertFalse(os.path.exists(sl.path("service-env.json")))
+
+    def test_only_the_persons_own_files_count(self):
+        for k in sl.SERVICE_OVERRIDES:                  # an agent pointing Studio Lock elsewhere starts nothing
+            self.assertIsNone(self.go(**{k: os.path.join(self.home, "elsewhere")}))
+        with open(sl.path("config.json"), "w") as f:
+            json.dump({"service_autostart": False}, f)
+        self.assertIsNone(self.go())                    # the person's own config says no
+        with mock.patch.object(sl, "_default_home", lambda: "/somewhere/else"):
+            self.assertIsNone(self.go())                # another home than the person's
+        self.assertEqual(self.spawned, [])
+
+    def test_not_when_it_runs_or_in_a_test(self):
+        self.assertIsNone(self.go(alive=lambda: {"pid": 1}))
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "1"}):
+            self.assertIsNone(sl.service_autostart())
+        self.assertEqual(self.spawned, [])
 
     def test_trouble_never_stops_the_claim(self):
         with mock.patch.object(sl, "spawn_detached", side_effect=OSError("no")):

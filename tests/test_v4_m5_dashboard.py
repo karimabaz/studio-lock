@@ -100,7 +100,7 @@ class Views(Page):
             code, body = self.http(route)
             self.assertEqual(code, 200, body)
         self.assertEqual(json.loads(self.http("/api/status")[1])["dashboard"],
-                         {"reorder": False, "terminal": False, "proof": {"state": None, "reorder": False}})
+                         {"reorder": False, "terminal": False, "launch": False})
         got = json.loads(self.http("/api/cleanup")[1])
         self.assertIsInstance(got["leaks"], list)
         self.assertIsNone(got["disk"])                                 # the disk is looked at only when asked
@@ -319,7 +319,7 @@ class Reorder(Page):
     def test_the_page_has_handles_and_buttons_for_everyone(self):
         page = self.page()
         for x in ('"grip"', "Move up", "Move down", "ArrowUp", "pointerdown", "prefers-reduced-motion",
-                  "To reorder, click Let me reorder.", "Let me reorder"):
+                  "Only you can reorder the line", "Let me reorder", "dashboard --open --reorder"):
             self.assertIn(x, page)
 
 

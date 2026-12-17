@@ -5824,9 +5824,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}: True only once the person confirmed
     at their own terminal that this run is theirs (a dashboard started with --foreground), which lets every page of it
     reorder the line. Otherwise each page load is its own session (a secret held only in that page's memory), and a
-    session may reorder once the person typed that page's two words into a window Studio Lock opened (DashSessions).
-    `phone`: the dashboard's Phone link (DashPhone; the running dashboard's, for its port), or None for a page without
-    it. `touch`: called on every request that carries the page's key (the idle clock of a background page)."""
+    session may reorder only after trading the one-time code of a launch the person confirmed at their own terminal
+    (DashSessions; nothing over HTTP can start that proof). `phone`: the dashboard's Phone link (DashPhone; the
+    running dashboard's, for its port), or None for a page without it. `touch`: called with the session on every
+    request that carries the page's key (the idle clock of a background page)."""
     import hmac
     import http.server
     import socketserver
@@ -5841,7 +5842,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     def keyed(headers):
         ok = hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
         if ok and touch:
-            touch()
+            touch(headers.get("x-studio-session"))
         return ok
 
     def may_reorder(headers):
@@ -5897,24 +5898,23 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
                     return self.send(403, "Open the address `studio_lock dashboard` printed: it includes the page's "
                                           "key.", "text/plain; charset=utf-8")
-                if touch:
-                    touch()
+                sid = sessions.new()
+                if sid is None:                         # page loads are limited per minute
+                    return self.send(429, "Too many page loads; wait a minute.", "text/plain; charset=utf-8")
                 return self.send(200, page.replace("__SETTINGS__", json.dumps(dashboard_settings())).replace(
-                    "__SESSION__", sessions.new()), "text/html; charset=utf-8")
+                    "__SESSION__", sid), "text/html; charset=utf-8")
             if not keyed(self.headers):
                 return self.send(403, '{"error":"send the x-studio-token header (the key in the printed address)"}')
             if route == "/api/alive":                   # the page's keep-alive while its tab is in the background
-                return self.send(200, '{"ok":true}')
+                return self.send(200, json.dumps({"ok": True, "grant": sessions.any_grant()}))
             if route == "/api/status":
                 try:
                     sid = self.headers.get("x-studio-session")
                     return self.send(200, json.dumps(dict(snapshot(load_config(cfg_path)), dashboard={
                         "reorder": may_reorder(self.headers), "terminal": bool(person["on"]),
-                        "proof": sessions.view(sid)})))
+                        "launch": sessions.is_launch(sid)})))
                 except BoardError as e:
                     return self.send(503, json.dumps({"error": str(e)}))
-            if route == "/api/person":
-                return self.send(200, json.dumps(sessions.view(self.headers.get("x-studio-session"))))
             if route == "/api/history":
                 return self.send(200, json.dumps(week(14)))
             if route == "/api/why":
@@ -5932,15 +5932,12 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if not self.host_ok() or self.headers.get("origin") not in origin_ok:
                 return self.send(403, '{"error":"only this page can change the mode"}')
             if self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
-                                 "/api/phone/forget", "/api/person/ask") or not keyed(self.headers):
+                                 "/api/phone/forget", "/api/launch") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            if self.path == "/api/person/ask":           # opens a window that asks for this page's two words
-                got = sessions.ask(self.headers.get("x-studio-session"))
-                return self.send(403 if got is None else 200, json.dumps(got or {"error": "reload the page"}))
             if self.path in ("/api/settings", "/api/order") and not may_reorder(self.headers):  # the order and the
                 #                                         page's choices: the person's (Phone link asks itself)
-                return self.send(403, '{"error":"person","how":"click Let me reorder and type this page\'s two '
-                                      'words in the window Studio Lock opens"}')
+                return self.send(403, '{"error":"person","how":"open Studio Lock reorder (or run dashboard --open '
+                                      '--reorder in your own terminal)"}')
             if self.headers.get("transfer-encoding"):   # one plain body with its length, nothing else
                 return self.send(400, '{"error":"send a content-length"}')
             try:
@@ -5954,6 +5951,11 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 body = json.loads(self.rfile.read(n))
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
+            if self.path == "/api/launch":              # a launch's one-time code, from the address's fragment
+                code = body.get("code") if isinstance(body, dict) and set(body) == {"code"} else None
+                st, got = sessions.claim(self.headers.get("x-studio-session"), code) if isinstance(code, str) else (
+                    400, {"error": "code"})
+                return self.send(st, json.dumps(got))
             if self.path.startswith("/api/phone/"):
                 if phone is None:
                     return self.send(404, '{"error":"not found"}')
@@ -5994,7 +5996,11 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return self.send(200, json.dumps(mode_now()))
 
     class Server(http.server.ThreadingHTTPServer):
+        allow_reuse_address = not IS_WIN                # Windows: no other program may bind the page's port too
+
         def server_bind(self):                          # skips the name lookup that takes ~30 s on some Macs
+            if IS_WIN and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             socketserver.TCPServer.server_bind(self)
             self.server_name, self.server_port = "127.0.0.1", port
 
@@ -6035,14 +6041,7 @@ def dashboard(cfg_path, port, open_browser):
     def serve():
         s = dashboard_server(cfg_path, port, token, person)
         threading.Thread(target=s.serve_forever, daemon=True).start()
-        try:                                            # so `dashboard` finds this page instead of starting one
-            me = os.getpid()
-            write_json(path(DASH_PAGE), {"pid": me, "start": pid_start(me), "host": socket.gethostname(),
-                                         "port": port, "key": token, "by": "terminal", "v": __version__,
-                                         "opened": iso()})
-        except OSError:
-            pass
-        return s
+        return s                                        # its key stays in this terminal, never in a file
     server = serve()
     url = "http://127.0.0.1:%d/?t=%s" % (port, token)
     print("Studio Lock dashboard: %s  (only this computer can open it, and only with this key; Ctrl+C stops it)" % url)
@@ -6083,49 +6082,37 @@ def dashboard(cfg_path, port, open_browser):
     finally:
         _DASH_PHONE.pop(port, None)
         phone.stop()                                    # a pairing this page opened ends with the page
-        if (_read_json(path(DASH_PAGE)) or {}).get("pid") == os.getpid():
-            _remove_quiet(path(DASH_PAGE))
     return 0
 
 
 # ---------------------------------------------------------------- the dashboard without a window to keep open
-# `dashboard` returns at once: it finds the page a background Studio Lock process already serves, or asks the running
-# service to open it, or starts a small page process of its own (no console window, output to dashboard.log), waits
-# until the page answers, prints the address and, with --open, opens the browser. The page's port opens only when
-# the person asks for the dashboard and closes by itself after DASH_IDLE_SECONDS with no request that carries its key
-# (an open tab asks every few seconds, and every few minutes while it is in the background, so an open tab keeps it).
-# The page's key is a fresh secret per page, kept only in dashboard-page.json in Studio Lock's home (this user's
-# alone: 0600, or inside the user's own profile on Windows), never in an environment or a command line.
+# `dashboard` (an agent's, or a dashboard on the person's own screen asking for data) returns at once: it reuses a
+# background page that answers (only after checking that the recorded process owns the port and runs Studio Lock's
+# own page), or asks the running service to open one, or starts a small page process (no window, output to
+# dashboard.log). `dashboard --open` is a launch: the "Studio Lock" shortcut, or a command typed by the person. A
+# launch never follows dashboard-page.json; it always starts a fresh page process of its own and hands it, through a
+# pipe, the page's key and a one-time launch code. The browser it opens gets the code in the address's fragment (never
+# sent to the server in the address, removed from the address bar at once, and good once, for two minutes); the page
+# trades it for a launch session held only in its memory.
 #
-# Reordering the line stays the person's alone, with no window to keep open. Each page load gets a session secret,
-# delivered in the page itself (no-store, never in an address, a file or the browser's history) and held only in that
-# page's memory. "Let me reorder" makes the page process open a small window of its own (a console on Windows, a
-# dialog on macOS and Linux), started from a fixed system program, whose answer comes back only through a pipe to
-# the page process; the page shows two words, and the session may reorder once those two words are typed into that
-# window. The grant lives in the page process's memory and ends with the page. An agent that reads every file of the
-# person's (the page key, person.key, the browser's history) gets a session of its own, but its words are shown only
-# to it, and the window only takes keys typed into it: reading files can't type there. As before, software that
-# types into other programs' windows, or reads other processes' memory, is beyond what any check by a program
-# running as the same user can stop (DASHBOARD.md, "the same-user limit").
+# Reordering stays the person's alone, and only a person's launch can start the proof: `dashboard --open --reorder`,
+# typed in the person's own terminal or started by the "Studio Lock reorder" shortcut (a short-lived console), asks
+# person_confirms (the same word at the terminal, refused inside an agent), and only then starts the page whose launch
+# code carries the grant. Nothing over HTTP can start or answer the proof. The grant lives in that page process's
+# memory and ends with it. The port opens when someone (the person or an agent) asks for the dashboard, only on
+# 127.0.0.1, and closes after DASH_IDLE_SECONDS unused; on a launched page only the launch session keeps it open.
 
 DASH_IDLE_SECONDS = 30 * 60
-DASH_PAGE = "dashboard-page.json"           # private: the open page's process, port and key
+DASH_PAGE = "dashboard-page.json"           # private: a background page agents may reuse (never a launch's)
+DASH_LAUNCH = "dashboard-launch.json"       # private: the pages launches opened, closed by a later launch
 DASH_WANT = "dashboard-want.json"           # the service is asked to open the page (holds no secret)
 DASH_LOG = "dashboard.log"
 DASH_LOG_MAX = 1 << 20
-DASH_ASK_SECONDS = 120
 DASH_SESSIONS_MAX = 64
-DASH_ASK_TEXT = ("Studio Lock: a dashboard page asks to reorder the line. If you clicked \"Let me reorder\" on your "
-                 "Studio Lock page just now, type the two words that page shows, then press Enter. If you didn't, "
-                 "close this window.")
-DETACHED_ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ",
-                     "TMPDIR", "TEMP", "TMP", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
-                     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
-                     "DBUS_SESSION_BUS_ADDRESS", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
-                     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMDATA", "PROGRAMFILES",
-                     "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "USERNAME", "USERDOMAIN",
-                     "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "PYTHONUTF8",
-                     "PYTHONIOENCODING", "SSL_CERT_FILE")
+DASH_SESSIONS_PER_MINUTE = 30
+DASH_CODE_SECONDS = 120
+SYSTEM_PATH = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+KEY_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
 
 
 def dash_idle_seconds():
@@ -6139,26 +6126,152 @@ def dash_idle_seconds():
     return DASH_IDLE_SECONDS
 
 
-def detached_env(extra=None):
-    """The environment of a background Studio Lock process (the page, the service it starts): the system's own
-    variables and Studio Lock's places, nothing else of the agent's (no tokens, no keys, no agent markers)."""
-    keep = set(DETACHED_ENV_KEEP) | set(SERVICE_ENV)
+def _throwaway_home():
+    """A home inside the system's temporary folder (a test's): nothing is started from it on its own."""
+    import tempfile
+    tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir())).rstrip(os.sep) + os.sep
+    return os.path.normcase(os.path.realpath(home_dir())).startswith(tmp)
+
+
+def detached_env():
+    """The environment of a background Studio Lock process, built here and not inherited: the system's own folders
+    in PATH, the user's own home, Studio Lock's real home, and nothing of the caller's (no PYTHON* variables, no
+    other STUDIO_LOCK_* settings, no display, no tokens, no agent markers). Only a test in a throwaway home passes on
+    its two test switches."""
+    env = {}
+    if IS_WIN:
+        root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or "C:\\Windows"
+        for k in ("SYSTEMDRIVE", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH", "USERNAME",
+                  "USERDOMAIN", "COMPUTERNAME", "PROGRAMDATA", "PROGRAMFILES", "NUMBER_OF_PROCESSORS",
+                  "PROCESSOR_ARCHITECTURE", "OS", "TEMP", "TMP"):
+            if os.environ.get(k):
+                env[k] = os.environ[k]
+        sys32 = os.path.join(root, "System32")
+        env.update(SYSTEMROOT=root, WINDIR=root, COMSPEC=os.path.join(sys32, "cmd.exe"),
+                   PATHEXT=".COM;.EXE;.BAT;.CMD", PATH=";".join([sys32, root, os.path.join(sys32, "Wbem"), os.path.join(
+                       sys32, "WindowsPowerShell", "v1.0")]))
+    else:
+        import pwd
+        pw = pwd.getpwuid(os.getuid())
+        env.update(HOME=pw.pw_dir, USER=pw.pw_name, LOGNAME=pw.pw_name, PATH=":".join(SYSTEM_PATH),
+                   LANG="en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8")
+    env["STUDIO_LOCK_HOME"] = home_dir()
     if os.environ.get("STUDIO_LOCK_TESTING") == "1" and _throwaway_home():
-        keep |= {k for k in os.environ if k.startswith("STUDIO_LOCK_")}    # a test's own settings, in its own home
-    env = {k: v for k, v in os.environ.items() if k.upper() in keep or k in keep}
-    env.update(extra or {})
+        for k in ("STUDIO_LOCK_TESTING", "STUDIO_LOCK_DASH_IDLE"):
+            if os.environ.get(k):
+                env[k] = os.environ[k]
     return env
 
 
+def own_script():
+    """The file background processes run: this file's real path, if it is this user's own (owned by them or the
+    system, in a folder nobody else may change). None otherwise: nothing is started from a copy anyone could edit."""
+    p = os.path.realpath(SCRIPT_FILE)
+    if IS_WIN:
+        return p if os.path.isfile(p) else None
+    try:
+        for x in (p, os.path.dirname(p)):
+            st = os.stat(x)
+            if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o002:
+                return None
+    except OSError:
+        return None
+    return p
+
+
+def windowless_python():
+    """The Python that starts with no console window: pythonw.exe on Windows when there is one."""
+    py = sys.executable
+    if IS_WIN:
+        w = os.path.join(os.path.dirname(py), "pythonw.exe")
+        py = w if os.path.exists(w) else py
+    return py
+
+
+def background_command(argv, boot=None):
+    """The command line of a background Studio Lock process: isolated Python (-I: no PYTHON* variables, no user
+    site, no current folder), UTF-8, and this file's own real path; None when the file isn't the user's own."""
+    script = own_script()
+    if not script:
+        return None
+    return [windowless_python(), "-I", "-X", "utf8", "-c", boot or SELF_BOOT, script] + list(argv)
+
+
 def _streams_ok(log=None):
-    """A process without a console (pythonw) has no standard output: give it the log, or nothing, so a print or a
-    flush never fails."""
+    """A process without a console (pythonw) has no standard output: give it somewhere to go, so a print or a flush
+    never fails."""
     for name in ("stdout", "stderr"):
         if getattr(sys, name, None) is None:
-            try:
-                setattr(sys, name, open(log or os.devnull, "a", encoding="utf-8", errors="replace"))
-            except OSError:
-                setattr(sys, name, open(os.devnull, "w"))
+            setattr(sys, name, open(os.devnull, "w"))
+
+
+def open_log(p, limit=DASH_LOG_MAX):
+    """A file descriptor to append a background process's output to, or None. Never through a link (or a Windows
+    reparse point), never a pipe or device (opened without blocking), only an ordinary file of this user's; kept
+    under `limit` through the same handle."""
+    if IS_WIN:
+        try:
+            if getattr(os.lstat(p), "st_file_attributes", 0) & 0x400:     # FILE_ATTRIBUTE_REPARSE_POINT
+                return None
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) |
+                     getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0), 0o600)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (not IS_WIN and st.st_uid != os.getuid()):
+            os.close(fd)
+            return None
+        if not IS_WIN and stat.S_IMODE(st.st_mode) & 0o077:
+            os.fchmod(fd, 0o600)                        # this user's alone, like every file of Studio Lock's
+        if st.st_size > limit:
+            os.lseek(fd, -(limit // 2), os.SEEK_END)
+            tail = os.read(fd, limit // 2)
+            os.ftruncate(fd, 0)
+            os.write(fd, tail)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _log_tail(p, lines=6):
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) |
+                     getattr(os, "O_BINARY", 0))
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        with os.fdopen(os.dup(fd), "rb") as f:
+            return b"".join(f.read().splitlines(True)[-lines:]).decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
+
+def spawn_detached(argv, log, env, stdin=None):
+    """Start a Studio Lock process that outlives this one, with no window and no terminal: its output goes to `log`
+    (or nowhere, when the log can't be opened safely). Returns the Popen."""
+    fd = open_log(log)
+    try:
+        kw = {"stdin": stdin if stdin is not None else subprocess.DEVNULL,
+              "stdout": fd if fd is not None else subprocess.DEVNULL, "stderr": subprocess.STDOUT, "env": env,
+              "cwd": home_dir(), "close_fds": True}
+        if IS_WIN:                                      # DETACHED_PROCESS, NEW_PROCESS_GROUP, NO_WINDOW
+            return subprocess.Popen(argv, creationflags=0x00000008 | 0x00000200 | 0x08000000, **kw)
+        return subprocess.Popen(argv, start_new_session=True, **kw)
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _local_get(port, route, token, timeout=2.0):
@@ -6176,18 +6289,47 @@ def _local_get(port, route, token, timeout=2.0):
         return None, None
 
 
-def dash_page_record():
-    d = _read_json(path(DASH_PAGE))
+def process_command(pid):
+    """A process's whole command line, or ""."""
+    if sys.platform == "darwin":
+        try:
+            return subprocess.run(["/bin/ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return ""
+    return full_command(pid)
+
+
+def page_process_ok(d):
+    """True only if the process a page record names is still that process, is the one listening on its port, and
+    runs Studio Lock's own page (or service). A record anyone could have written is never followed blindly."""
+    try:
+        pid, port = int(d.get("pid")), int(d.get("port"))
+    except (TypeError, ValueError):
+        return False
+    if proc_gone(pid, d.get("start")):
+        return False
+    got = tcp_info({pid})
+    if not got or port not in (got.get(pid) or {}).get("listen", []):
+        return False
+    cmd = process_command(pid)
+    name = os.path.basename(os.path.realpath(SCRIPT_FILE))
+    return name in cmd and bool(re.search(r"\sdashboard\s.*--serve(\s|$)|\sservice\s+run(\s|$)", cmd))
+
+
+def dash_page_record(name=DASH_PAGE):
+    d = _read_json(path(name))
     if not d or d.get("host") != socket.gethostname() or not isinstance(d.get("port"), int) or \
-            not re.match(r"^[A-Za-z0-9_-]{20,64}$", str(d.get("key") or "")):
+            not KEY_RE.match(str(d.get("key") or "")):
         return None
     return d
 
 
-def dashboard_live():
-    """The open page's address (with its key), if a Studio Lock process serves it and it answers now; else None."""
-    d = dash_page_record()
-    if not d or proc_gone(d.get("pid"), d.get("start")):
+def dashboard_live(d=None):
+    """The reusable background page's address (with its key), if a verified Studio Lock process serves it and it
+    answers now; else None."""
+    d = d or dash_page_record()
+    if not d or not page_process_ok(d):
         return None
     code, got = _local_get(d["port"], "/api/alive", d["key"])
     if code != 200 or not isinstance(got, dict) or got.get("ok") is not True:
@@ -6196,221 +6338,109 @@ def dashboard_live():
 
 
 class DashSessions:
-    """One session per page load. A session's secret is in its page only; it is kept here by its hash. A session
-    may reorder once the person typed its two words into the window Studio Lock opened for it. One question at a
-    time: a second "Let me reorder" while one is open cancels both, as Pair a phone does."""
+    """One session per page load, kept by its hash; its secret is only in that page. A launch session is one that
+    traded a launch's one-time code (the browser the person's launch opened); it may reorder when that launch was
+    confirmed. Sessions that may reorder, and launch sessions, are never pushed out; new sessions are limited per
+    minute."""
 
-    def __init__(self, asker=None):
+    def __init__(self):
         self.lock = threading.Lock()
         self.s = collections.OrderedDict()
-        self.asker = asker
-        self.gen, self.open_key, self.done_at = 0, None, 0.0
+        self.codes = {}
+        self.made = collections.deque()
 
     @staticmethod
     def _key(sid):
         import hashlib
-        if not isinstance(sid, str) or not re.match(r"^[A-Za-z0-9_-]{20,64}$", sid):
+        if not isinstance(sid, str) or not KEY_RE.match(sid):
             return None
         return hashlib.sha256(sid.encode("ascii")).hexdigest()
 
     def new(self):
-        sid = secrets.token_urlsafe(24)
+        """A new session's secret, or None when too many came in the last minute."""
+        now_ = time.time()
         with self.lock:
-            self.s[self._key(sid)] = {"grant": False, "state": None, "word": None, "why": None}
-            while len(self.s) > DASH_SESSIONS_MAX:
-                k, _ = self.s.popitem(last=False)
-                if k == self.open_key:
-                    self.gen, self.open_key = self.gen + 1, None
+            while self.made and now_ - self.made[0] > 60:
+                self.made.popleft()
+            if len(self.made) >= DASH_SESSIONS_PER_MINUTE:
+                return None
+            while len(self.s) >= DASH_SESSIONS_MAX:
+                old = next((k for k, e in self.s.items() if not e["grant"] and not e["launch"]), None)
+                if old is None:
+                    return None
+                del self.s[old]
+            sid = secrets.token_urlsafe(24)
+            self.s[self._key(sid)] = {"grant": False, "launch": False}
+            self.made.append(now_)
         return sid
+
+    def add_code(self, code, grant):
+        with self.lock:
+            self.codes[self._key(code)] = {"grant": bool(grant), "until": time.time() + DASH_CODE_SECONDS}
+
+    def claim(self, sid, code):
+        """POST /api/launch: (status, answer). The code works once, for DASH_CODE_SECONDS."""
+        k, c = self._key(sid), self._key(code)
+        with self.lock:
+            e = self.s.get(k)
+            if not e:
+                return 403, {"error": "reload the page"}
+            got = self.codes.pop(c, None) if c else None
+            if not got or time.time() > got["until"]:
+                return 409, {"error": "used", "how": "this launch was already used or is too old; open Studio "
+                                                     "Lock again"}
+            e["launch"] = True
+            e["grant"] = e["grant"] or got["grant"]
+            grant = e["grant"]
+        if got["grant"]:
+            audit("setting", "a dashboard page the person opened may reorder the line until it closes",
+                  by="the person, confirmed at their own terminal")
+        return 200, {"reorder": grant, "launch": True}
 
     def granted(self, sid):
         with self.lock:
             e = self.s.get(self._key(sid))
             return bool(e and e["grant"])
 
-    def view(self, sid):
+    def is_launch(self, sid):
         with self.lock:
             e = self.s.get(self._key(sid))
-            if not e:
-                return {"state": None, "reorder": False}
-            out = {"state": e["state"], "reorder": e["grant"], "why": e["why"]}
-            if e["state"] == "asking":
-                out["word"] = e["word"]
-            return out
+            return bool(e and e["launch"])
 
-    def ask(self, sid):
-        """POST /api/person/ask: None for an unknown session, else the session's view."""
-        k = self._key(sid)
+    def any_grant(self):
         with self.lock:
-            e = self.s.get(k)
-            if not e:
-                return None
-            if e["grant"]:
-                pass
-            elif self.open_key is not None:             # two questions at once: neither goes on
-                other = self.s.get(self.open_key)
-                for x in (e, other):
-                    if x:
-                        x.update(state="canceled", word=None, why="two pages asked at once; click again")
-                self.gen, self.open_key, self.done_at = self.gen + 1, None, time.time()
-            elif time.time() - self.done_at < 3:
-                e.update(state="refused", word=None, why="wait a few seconds, then click again")
-            else:
-                a, b = secrets.choice(CONFIRM_WORDS), secrets.choice(CONFIRM_WORDS)
-                while b == a:
-                    b = secrets.choice(CONFIRM_WORDS)
-                self.gen += 1
-                self.open_key = k
-                e.update(state="asking", word="%s %s" % (a, b), why=None)
-                threading.Thread(target=self.flow, args=(k, e["word"], self.gen), daemon=True).start()
-        return self.view(sid)
-
-    def flow(self, k, word, gen):
-        import hmac
-        try:
-            got, why = (self.asker or person_window)(DASH_ASK_TEXT, DASH_ASK_SECONDS)
-        except Exception as ex:                         # never takes the page down
-            got, why = None, "%s: %s" % (type(ex).__name__, ex)
-        typed = " ".join(str(got or "").lower().split())
-        ok = got is not None and hmac.compare_digest(typed.encode("utf-8"), word.encode("utf-8"))
-        with self.lock:
-            if gen != self.gen:
-                return                                  # canceled meanwhile
-            self.open_key, self.done_at = None, time.time()
-            e = self.s.get(k)
-            if not e:
-                return
-            if ok:
-                e.update(grant=True, state="granted", word=None, why=None)
-            else:
-                e.update(state="refused", word=None, why=why if got is None else "the words didn't match")
-        if ok:
-            audit("setting", "this dashboard page may reorder the line until it closes", by="the person, in a "
-                  "window Studio Lock opened on this computer")
-
-
-def _system_program(p):
-    """p, if it is a program the system itself owns (root's, in a folder only root can change), else None. A
-    program an agent could put first in PATH never answers for the person."""
-    if IS_WIN or not p or not os.path.isabs(p):
-        return None
-    try:
-        x = os.path.realpath(p)
-        while True:                                     # the program and every folder above it
-            st = os.stat(x)
-            if st.st_uid != 0 or st.st_mode & 0o022:
-                return None
-            if os.path.dirname(x) == x:
-                break
-            x = os.path.dirname(x)
-        return p if os.access(p, os.X_OK) else None
-    except OSError:
-        return None
-
-
-TK_ASK = ("import sys, tkinter as t\nr = t.Tk(); r.title('Studio Lock'); r.attributes('-topmost', True)\n"
-          "t.Label(r, text=sys.argv[1], wraplength=420, justify='left').pack(padx=16, pady=(16, 8))\n"
-          "v = t.StringVar(); e = t.Entry(r, textvariable=v, width=30); e.pack(padx=16, pady=8); e.focus_force()\n"
-          "out = []\nr.bind('<Return>', lambda _: (out.append(v.get()), r.destroy()))\n"
-          "r.bind('<Escape>', lambda _: r.destroy())\nr.after(int(sys.argv[2]) * 1000, r.destroy)\nr.mainloop()\n"
-          "print(out[0] if out else '', flush=True)\nsys.exit(0 if out else 1)\n")
-
-
-def person_window_command(text, seconds):
-    """(argv, popen keywords) for a small window of the system's that asks the person to type, or (None, why)."""
-    if IS_WIN:
-        here = os.path.dirname(sys.executable or "")
-        py = os.path.join(here, "python.exe")
-        py = py if os.path.isfile(py) else sys.executable
-        return [py, "-c", SELF_BOOT, SCRIPT_FILE, "dashboard", "--ask-window"], {
-            "creationflags": getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)}
-    if sys.platform == "darwin":
-        osa = _system_program("/usr/bin/osascript")
-        if not osa:
-            return None, "macOS's osascript is missing"
-        return [osa, "-e", "on run argv", "-e",
-                'set r to display dialog (item 1 of argv) default answer "" with title "Studio Lock" '
-                'buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" giving up after %d' % seconds,
-                "-e", 'if gave up of r then return ""', "-e", "return text returned of r", "-e", "end run",
-                text], {}
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        return None, "no desktop is open here to show a window in"
-    for d in ("/usr/bin", "/bin"):
-        z = _system_program(os.path.join(d, "zenity"))
-        if z:
-            return [z, "--entry", "--title=Studio Lock", "--text=" + text, "--timeout=%d" % seconds], {}
-        kd = _system_program(os.path.join(d, "kdialog"))
-        if kd:
-            return [kd, "--title", "Studio Lock", "--inputbox", text], {}
-    try:
-        import importlib.util
-        if importlib.util.find_spec("tkinter"):
-            return [sys.executable, "-I", "-c", TK_ASK, text, str(seconds)], {}
-    except (ImportError, ValueError):
-        pass
-    return None, "this computer has no way to show a question window (zenity, kdialog or Python's tkinter)"
-
-
-def person_window(text, seconds=DASH_ASK_SECONDS):
-    """(what the person typed, None) or (None, why): a window of its own that this process starts, whose answer comes
-    back only through a pipe to this process."""
-    argv, kw = person_window_command(text, seconds)
-    if argv is None:
-        return None, "%s; to reorder, run `%s dashboard --foreground` in your own terminal" % (
-            kw, dashboard_command()[0])
-    try:
-        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=seconds + 20, env=detached_env(), **kw)
-    except subprocess.TimeoutExpired:
-        return None, "no answer in the window within %d seconds" % seconds
-    except OSError as e:
-        return None, "the window couldn't open (%s)" % e
-    got = (p.stdout or b"").decode("utf-8", "replace").strip().splitlines()
-    if p.returncode != 0 or not got or not got[0].strip():
-        return None, "the window was closed without an answer"
-    return got[0], None
-
-
-def dashboard_ask_window():
-    """Windows: the console that `person_window` opens. It asks at its own console and tells the page process only,
-    through standard output (a pipe)."""
-    _streams_ok()
-    try:
-        got = _ask_console(DASH_ASK_TEXT + "\n\nThe two words: ", DASH_ASK_SECONDS)
-    except (OSError, ImportError, ValueError):
-        got = None
-    if got:
-        sys.stdout.write(got.strip() + "\n")
-        sys.stdout.flush()
-    return 0 if got else 1
+            return any(e["grant"] for e in self.s.values()) or any(c["grant"] for c in self.codes.values())
 
 
 class DashPage:
     """One open page: its server and key, its sessions, and its idle clock. `by` is who hosts it: the service, a
-    page process (page) or a person's terminal (terminal)."""
+    background page process (page) or a launch (launch). A launched page is kept open only by its launch sessions."""
 
-    def __init__(self, cfg_path, port, token, by, person=None, phone=None, idle=None, asker=None):
+    def __init__(self, cfg_path, port, token, by, person=None, phone=None, idle=None, launched=False):
         self.cfg_path, self.port, self.token, self.by = cfg_path, port, token, by
         self.person = person if person is not None else {"on": False}
         self.phone, self.idle_after = phone, idle if idle is not None else dash_idle_seconds()
-        self.sessions = DashSessions(asker)
+        self.launched = launched
+        self.sessions = DashSessions()
         self.last = time.time()
         self.server = None
 
-    def touch(self):
-        self.last = time.time()
+    def touch(self, sid=None):
+        if not self.launched or self.sessions.is_launch(sid):
+            self.last = time.time()
 
     def idle(self):
-        return self.by != "terminal" and time.time() - self.last > self.idle_after
+        return time.time() - self.last > self.idle_after
 
     def open(self):
         self.server = dashboard_server(self.cfg_path, self.port, self.token, self.person, phone=self.phone,
                                        sessions=self.sessions, touch=self.touch)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        me = os.getpid()
-        write_json(path(DASH_PAGE), {"pid": me, "start": pid_start(me), "host": socket.gethostname(),
-                                     "port": self.port, "key": self.token, "by": self.by, "v": __version__,
-                                     "opened": iso()})
+        if not self.launched:                           # a launch's page is never offered for reuse
+            me = os.getpid()
+            write_json(path(DASH_PAGE), {"pid": me, "start": pid_start(me), "host": socket.gethostname(),
+                                         "port": self.port, "key": self.token, "by": self.by, "v": __version__,
+                                         "opened": iso()})
         log_event("dashboard", action="opened", by=self.by, port=self.port)
         return self
 
@@ -6426,69 +6456,135 @@ class DashPage:
         if (_read_json(path(DASH_PAGE)) or {}).get("pid") == os.getpid():
             _remove_quiet(path(DASH_PAGE))
 
-    def url(self):
-        return "http://127.0.0.1:%d/?t=%s" % (self.port, self.token)
+
+def dashboard_spawn(cfg_path, port, launched=False):
+    """A background page process, or None when this file isn't the user's own. A launched one reads its key and
+    launch code from standard input (a pipe), never from its command line or environment."""
+    argv = background_command(["dashboard", "--serve", "--port", str(port)] + (["--launched"] if launched else []))
+    if argv is None:
+        return None
+    return spawn_detached(argv, path(DASH_LOG), detached_env(), stdin=subprocess.PIPE if launched else None)
 
 
-def _cap_log(p, limit=DASH_LOG_MAX):
+def _port_free(port):
+    with socket.socket() as s:
+        try:
+            if IS_WIN and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def stop_page_process(pid):
+    """Ends one of Studio Lock's own page processes (checked by page_process_ok first)."""
     try:
-        if os.path.getsize(p) > limit:
-            with open(p, "rb") as f:
-                f.seek(-limit // 2, 2)
-                tail = f.read()
-            with open(p, "wb") as f:
-                f.write(tail)
-    except OSError:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/F", "/PID", str(int(pid))], capture_output=True, timeout=20)
+        else:
+            import signal
+            os.kill(int(pid), signal.SIGTERM)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
 
 
-def _log_tail(p, lines=6):
+def close_older_launches(confirmed):
+    """A new launch closes the pages earlier launches opened: all of them for a confirmed launch, else only those
+    that hold no grant (an agent's --open never ends the person's reordering page). Only verified Studio Lock page
+    processes are ever stopped."""
+    d = _read_json(path(DASH_LAUNCH)) or {}
+    keep = []
+    for x in d.get("pages") if isinstance(d.get("pages"), list) else []:
+        if not isinstance(x, dict) or x.get("host") != socket.gethostname() or not page_process_ok(x):
+            continue
+        code, got = _local_get(int(x["port"]), "/api/alive", str(x.get("key") or ""))
+        if confirmed or (code == 200 and isinstance(got, dict) and got.get("grant") is False):
+            stop_page_process(x["pid"])
+        else:
+            keep.append(x)
+    return keep
+
+
+def _pause(seconds=20):
+    """Keeps a short-lived console (the reorder shortcut's) open long enough to read, until Enter."""
+    if not _tty(sys.stdin):
+        return
+    import select
     try:
-        with open(p, encoding="utf-8", errors="replace") as f:
-            return "".join(f.readlines()[-lines:]).strip()
-    except OSError:
-        return ""
-
-
-def windowless_python():
-    """The Python that starts with no console window: pythonw.exe on Windows when there is one."""
-    py = sys.executable
-    if IS_WIN:
-        w = os.path.join(os.path.dirname(py), "pythonw.exe")
-        py = w if os.path.exists(w) else py
-    return py
-
-
-def spawn_detached(argv, log, env):
-    """Start a Studio Lock process that outlives this one, with no window and no terminal: its output goes to `log`.
-    Returns the Popen."""
-    os.makedirs(os.path.dirname(log), exist_ok=True)
-    _cap_log(log)
-    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
-    out = os.fdopen(fd, "ab")
-    try:
-        kw = {"stdin": subprocess.DEVNULL, "stdout": out, "stderr": subprocess.STDOUT, "env": env, "cwd": home_dir(),
-              "close_fds": True}
         if IS_WIN:
-            flags = 0x00000008 | 0x00000200 | 0x08000000    # DETACHED_PROCESS, NEW_PROCESS_GROUP, NO_WINDOW
-            try:                                        # out of an agent's job object, if it allows it
-                return subprocess.Popen(argv, creationflags=flags | 0x01000000, **kw)
-            except OSError:
-                return subprocess.Popen(argv, creationflags=flags, **kw)
-        return subprocess.Popen(argv, start_new_session=True, **kw)
-    finally:
-        out.close()
+            import msvcrt
+            end = time.time() + seconds
+            while time.time() < end and not msvcrt.kbhit():
+                time.sleep(0.1)
+        else:
+            select.select([sys.stdin], [], [], seconds)
+    except (OSError, ValueError, ImportError):
+        pass
 
 
-def dashboard_spawn(cfg_path, port):
-    env = detached_env({"STUDIO_LOCK_CONFIG": os.path.abspath(cfg_path)} if cfg_path else None)
-    return spawn_detached(self_command(["dashboard", "--serve", "--port", str(port)], [windowless_python()]),
-                          path(DASH_LOG), env)
+def dashboard_launch(cfg_path, port, reorder=False, wait=25.0, opener=None):
+    """`dashboard --open [--reorder]`: a fresh page of this launch's own, opened in the browser. With --reorder the
+    person confirms at their own terminal first, and only then does the page's launch code carry the grant."""
+    if reorder:
+        ok, why = person_confirms("open a dashboard page that may reorder the line (drag and drop on its Queue view) "
+                                  "until it closes", does="reorders the line")
+        if not ok:
+            print("studio_lock: not opened for reordering: %s." % why)
+            sys.stdout.flush()
+            _pause()
+            return 1
+    if own_script() is None:
+        print("studio_lock: the dashboard wasn't opened: %s isn't yours alone (owned by you, in a folder only you "
+              "can change), so Studio Lock won't start it in the background." % SCRIPT_FILE)
+        return 1
+    keep = close_older_launches(reorder)
+    if not _port_free(port):
+        port = _free_port()
+    key, code = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+    p = dashboard_spawn(cfg_path, port, launched=True)
+    try:
+        p.stdin.write((json.dumps({"key": key, "code": code, "grant": bool(reorder)}) + "\n").encode("ascii"))
+        p.stdin.close()
+    except (OSError, ValueError, AttributeError):
+        pass
+    rec = {"pid": p.pid, "start": pid_start(p.pid), "host": socket.gethostname(), "port": port, "key": key}
+    end, up = time.time() + wait, False
+    while not up and time.time() < end and p.poll() is None:
+        time.sleep(0.2)
+        up = page_process_ok(rec) and _local_get(port, "/api/alive", key)[0] == 200
+    if not up:
+        tail = _log_tail(path(DASH_LOG))
+        print("studio_lock: the dashboard didn't open. %s" % (("Its log says:\n" + tail) if tail else ""))
+        _pause()
+        return 1
+    write_json(path(DASH_LAUNCH), {"pages": keep + [rec]})
+    url = "http://127.0.0.1:%d/?t=%s" % (port, key)
+    try:
+        import webbrowser
+        shown = (opener or webbrowser.open)(url + "#c=" + code)
+    except Exception:
+        shown = False
+    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it. It closes by itself after %d minutes "
+          "with no visit from this page. Nothing to keep open.)" % (
+              url + ("" if shown else "#c=" + code),
+              ("opened in your browser" if shown else "open this address in your browser") +
+              (", and it may reorder the line until it closes" if reorder else ""), DASH_IDLE_SECONDS // 60))
+    sys.stdout.flush()
+    if reorder and _tty(sys.stdin):
+        time.sleep(1.5)                                 # the shortcut's console: long enough to read, then it closes
+    return 0
 
 
-def dashboard_open(cfg_path, port, open_browser, wait=25.0):
-    """`dashboard`: the page's address at once, from whichever Studio Lock process serves it (started if need be).
-    Nothing to keep open."""
+def dashboard_open(cfg_path, port, wait=25.0):
+    """`dashboard`: the background page's address at once, from whichever verified Studio Lock process serves it
+    (started if need be). Nothing to keep open. Such a page never carries a grant."""
     url, how = dashboard_live(), "already open"
     if not url:
         try:
@@ -6504,6 +6600,10 @@ def dashboard_open(cfg_path, port, open_browser, wait=25.0):
                 if not url:
                     _remove_quiet(path(DASH_WANT))
                     p, how = dashboard_spawn(cfg_path, port), "opened in the background"
+                    if p is None:
+                        print("studio_lock: the dashboard wasn't opened: %s isn't yours alone, so Studio Lock "
+                              "won't start it in the background." % SCRIPT_FILE)
+                        return 1
                     end = time.time() + wait
                     while not url and time.time() < end and p.poll() is None:
                         time.sleep(0.2)
@@ -6520,24 +6620,54 @@ def dashboard_open(cfg_path, port, open_browser, wait=25.0):
             "10048" in tail else "", ("Its log says:\n" + tail) if tail else ""))
         return 1
     print("Studio Lock dashboard: %s\n  (%s; only this computer can open it, and only with this key. It closes by "
-          "itself after %d minutes with no visit. Nothing to keep open.)" % (url, how, DASH_IDLE_SECONDS // 60))
+          "itself after %d minutes unused. Nothing to keep open.)" % (url, how, DASH_IDLE_SECONDS // 60))
     sys.stdout.flush()
-    if open_browser:
-        import webbrowser
-        webbrowser.open(url)
     return 0
 
 
-def dashboard_serve(cfg_path, port):
-    """`dashboard --serve`: the small page process `dashboard` starts when the service doesn't run. It serves the
-    page until no request has come for DASH_IDLE_SECONDS, then ends."""
-    _streams_ok(path(DASH_LOG))
-    if dashboard_live():
-        return 0                                        # another one won the race
-    token = _dashboard_key_kept() or secrets.token_urlsafe(24)
+def _read_launch(seconds=10.0):
+    """A launched page's key and code, from the pipe its launch wrote to: {"key", "code", "grant"} or None."""
+    box = {}
+
+    def read():
+        try:
+            box["line"] = sys.stdin.buffer.readline(4096) if sys.stdin else b""
+        except (OSError, ValueError, AttributeError):
+            box["line"] = b""
+    t = threading.Thread(target=read, daemon=True)
+    t.start()
+    t.join(seconds)
+    try:
+        d = json.loads((box.get("line") or b"").decode("ascii"))
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or not KEY_RE.match(str(d.get("key"))) or not KEY_RE.match(str(d.get("code"))) or \
+            not isinstance(d.get("grant"), bool):
+        return None
+    return d
+
+
+def dashboard_serve(cfg_path, port, launched=False):
+    """`dashboard --serve`: a background page process. It serves the page until it has been unused for
+    DASH_IDLE_SECONDS, then ends. A launched one (--launched) gets its key and launch code through its standard
+    input from the launch that started it."""
+    _streams_ok()
+    got = None
+    if launched:
+        got = _read_launch()
+        if not got:
+            print("studio_lock: a launched page got no key from its launch; it ends.", flush=True)
+            return 1
+        token = got["key"]
+    else:
+        if dashboard_live():
+            return 0                                    # another one won the race
+        token = _dashboard_key_kept() or secrets.token_urlsafe(24)
     phone = _DASH_PHONE[port] = DashPhone(cfg_path).start()   # opens nothing while Phone link is off
-    page = DashPage(cfg_path, port, token, "page", phone=phone)
-    if DASH_LAST:
+    page = DashPage(cfg_path, port, token, "launch" if launched else "page", phone=phone, launched=launched)
+    if got:
+        page.sessions.add_code(got["code"], got["grant"])
+    if DASH_LAST and not launched:
         page.last = DASH_LAST.pop()
     try:
         page.open()
@@ -6549,6 +6679,8 @@ def dashboard_serve(cfg_path, port):
     try:
         while not page.idle():
             time.sleep(1)
+            if launched:
+                continue                                # a launch's page ends with its grant; never restarted
             try:
                 changed = script_changed()
             except Exception:
@@ -6565,7 +6697,7 @@ def dashboard_serve(cfg_path, port):
     except KeyboardInterrupt:
         pass
     finally:
-        page.close("closed after %d minutes with no visit" % (DASH_IDLE_SECONDS // 60) if page.idle() else "closed")
+        page.close("closed after %d minutes unused" % (DASH_IDLE_SECONDS // 60) if page.idle() else "closed")
         _DASH_PHONE.pop(port, None)
         phone.stop()
     return 0
@@ -6576,7 +6708,8 @@ DASH_LAST = []
 
 class ServicePage:
     """The page, hosted by the service when it runs: opened when `dashboard` asks (dashboard-want.json), closed
-    after DASH_IDLE_SECONDS with no visit. The service opens no port otherwise."""
+    after DASH_IDLE_SECONDS unused. It never carries a grant (only a launch's page can). The service opens no port
+    otherwise."""
 
     def __init__(self, cfg_path=None):
         self.cfg_path, self.page = cfg_path, None
@@ -6597,7 +6730,7 @@ class ServicePage:
 
     def tick(self):
         want = path(DASH_WANT)
-        if os.path.exists(want):
+        if os.path.lexists(want):
             d = _read_json(want) or {}
             _remove_quiet(want)
             port = d.get("port") if isinstance(d.get("port"), int) and 1024 <= d.get("port") < 65536 else 8765
@@ -6607,7 +6740,7 @@ class ServicePage:
             elif fresh:
                 self.page.touch()
         if self.page is not None and self.page.idle():
-            self.close("closed after %d minutes with no visit" % (DASH_IDLE_SECONDS // 60))
+            self.close("closed after %d minutes unused" % (DASH_IDLE_SECONDS // 60))
 
     def close(self, why="closed"):
         if self.page is not None:
@@ -6618,26 +6751,32 @@ class ServicePage:
 SERVICE_AUTOSTART_EVERY = 60
 
 
-def _throwaway_home():
-    """A home inside the system's temporary folder (a test's): nothing is started from it on its own."""
-    import tempfile
-    tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir())).rstrip(os.sep) + os.sep
-    return os.path.normcase(os.path.realpath(home_dir())).startswith(tmp)
+def _default_home():
+    return os.path.normcase(os.path.realpath(os.path.expanduser("~/.studio-lock")))
+SERVICE_OVERRIDES = ("STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY", "STUDIO_LOCK_OWNER_FILE")
 
 
-def service_autostart(cfg=None):
-    """The first claim or run on a computer where the service isn't running starts it in the background: for this
-    login only (no login item, no scheduled task, no admin). `service install` (the person's) stays the way to start
-    it at every login. Off with "service_autostart": false in the config. Returns the Popen, or None."""
+def service_autostart():
+    """The first claim, run or start on a computer where the service isn't running starts it in the background: for
+    this login only (no login item, no scheduled task, no admin). `service install` (the person's) stays the way to
+    start it at every login. It follows the person's own config.json in Studio Lock's home ("service_autostart":
+    false turns it off): never a --config or STUDIO_LOCK_CONFIG, and nothing starts when the caller points Studio Lock
+    at other files (a board, config or history elsewhere) or another home. Returns the Popen, or None."""
     try:
         if os.environ.get("STUDIO_LOCK_TESTING") == "1" or _throwaway_home() or in_wsl() or \
-                (cfg or {}).get("service_autostart") is False or service_alive():
+                any(os.environ.get(k) for k in SERVICE_OVERRIDES):
+            return None
+        if os.path.normcase(os.path.realpath(home_dir())) != _default_home():
+            return None
+        if (_read_json(path("config.json")) or {}).get("service_autostart") is False or service_alive():
             return None
         stamp = path("service-autostart.json")
         if 0 <= time.time() - (_num((_read_json(stamp) or {}).get("time")) or 0) < SERVICE_AUTOSTART_EVERY:
             return None
+        argv = background_command(["service", "run"], boot=SERVICE_BOOT)
+        if argv is None:
+            return None
         write_json(stamp, {"time": time.time()})
-        argv = [windowless_python(), "-c", SERVICE_BOOT, SCRIPT_FILE, "service", "run"]
         p = spawn_detached(argv, path("service.log"), detached_env())
         log_event("service", action="autostarted", pid=p.pid, by=agent_here() or "a command")
         return p
@@ -6646,63 +6785,92 @@ def service_autostart(cfg=None):
         return None
 
 
-# ---- the "Studio Lock" shortcut: opens the dashboard like an app, no terminal
+# ---- the shortcuts: "Studio Lock" opens the dashboard like an app; "Studio Lock reorder" opens a short-lived
+# console that asks the person's word, then a page that may reorder the line
 
 SHORTCUT_NAME = "Studio Lock"
+SHORTCUT_REORDER = "Studio Lock reorder"
 SHORTCUT_ID = "com.b7collective.studio-lock.dashboard"
+SHORTCUT_KINDS = ("open", "reorder")
 _SC_SLOT = ("SCPYSLOT7Q", "SCSCRIPTSLOT7Q")
+_SC_SLOT_RX = r"[^\n\r\"'`$\\;&|<>]*"           # a path in its place, never a quote, escape or second line
 
 
-def shortcut_plan(py=None, script=None, home=None):
-    """What the shortcut is on this system: {"files": [(path, text, mode)], "where", "dir", "windows": (target,
-    arguments) on Windows}. It runs `dashboard --open` with no window."""
-    script = script or SCRIPT_FILE
+def shortcut_plan(kind="open", py=None, script=None, home=None):
+    """What a shortcut is on this system: {"files": [(path, text, mode)], "where", "dir", "home", "windows":
+    (target, arguments, window style) on Windows}. "open" runs `dashboard --open` with no window; "reorder" runs
+    `dashboard --open --reorder` in a console of its own. A path with a line break (or a quote on Windows) is
+    refused (ValueError)."""
+    script = script or os.path.realpath(SCRIPT_FILE)
     home = home or os.path.expanduser("~")
+    reorder = kind == "reorder"
+    for x in (py, script, home):
+        if x is not None and ("\n" in x or "\r" in x or "\0" in x or (IS_WIN and '"' in x)):
+            raise ValueError("a path with a line break or a quote can't go in a shortcut: %r" % x)
+    args = ["dashboard", "--open"] + (["--reorder"] if reorder else [])
     if IS_WIN:
-        py = py or windowless_python()
+        if py is None:
+            py = windowless_python() if not reorder else os.path.join(os.path.dirname(sys.executable), "python.exe")
         start = os.path.join(os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming"),
                              "Microsoft", "Windows", "Start Menu", "Programs")
-        f = os.path.join(start, SHORTCUT_NAME + ".lnk")
-        return {"files": [(f, None, None)], "dir": start, "where": "the Start menu (%s)" % f, "home": home,
-                "windows": (py, subprocess.list2cmdline([script, "dashboard", "--open"]))}
+        f = os.path.join(start, (SHORTCUT_REORDER if reorder else SHORTCUT_NAME) + ".lnk")
+        return {"kind": kind, "files": [(f, None, None)], "dir": start, "home": home,
+                "where": "the Start menu (%s)" % f,
+                "windows": (py, subprocess.list2cmdline(["-I", script] + args), 1 if reorder else 7)}
     py = py or sys.executable
-    q = shell_quote(py) + " " + shell_quote(script)
+    run = " ".join(args)
     if sys.platform == "darwin":
-        app = os.path.join(home, "Applications", SHORTCUT_NAME + ".app")
+        apps = os.path.join(home, "Applications")
+        if reorder:
+            f = os.path.join(apps, SHORTCUT_REORDER + ".command")
+            text = ("#!/bin/sh\n# Studio Lock: asks your word, then opens a dashboard page that may reorder the line "
+                    "(made by studio_lock setup)\nexec %s -I %s %s\n" % (shell_quote(py), shell_quote(script), run))
+            return {"kind": kind, "files": [(f, text, 0o755)], "dir": apps, "home": home,
+                    "where": "Applications (%s)" % f}
+        app = os.path.join(apps, SHORTCUT_NAME + ".app")
         plist = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
                  "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n"
                  "  <key>CFBundleName</key><string>%s</string>\n  <key>CFBundleIdentifier</key><string>%s</string>\n"
                  "  <key>CFBundleExecutable</key><string>studio-lock</string>\n"
                  "  <key>CFBundlePackageType</key><string>APPL</string>\n  <key>LSUIElement</key><true/>\n"
                  "</dict></plist>\n" % (SHORTCUT_NAME, SHORTCUT_ID))
-        run = "#!/bin/sh\n# Studio Lock: opens the dashboard (made by studio_lock setup)\nexec %s dashboard --open " \
-              ">/dev/null 2>&1\n" % q
-        return {"files": [(os.path.join(app, "Contents", "Info.plist"), plist, 0o644),
-                          (os.path.join(app, "Contents", "MacOS", "studio-lock"), run, 0o755)],
-                "dir": os.path.join(home, "Applications"), "bundle": app, "where": "Applications (%s)" % app,
-                "home": home}
+        text = ("#!/bin/sh\n# Studio Lock: opens the dashboard (made by studio_lock setup)\nexec %s -I %s %s "
+                ">/dev/null 2>&1\n" % (shell_quote(py), shell_quote(script), run))
+        return {"kind": kind, "files": [(os.path.join(app, "Contents", "Info.plist"), plist, 0o644),
+                                        (os.path.join(app, "Contents", "MacOS", "studio-lock"), text, 0o755)],
+                "dir": apps, "bundle": app, "home": home, "where": "Applications (%s)" % app}
     apps = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), "applications")
-    f = os.path.join(apps, "studio-lock.desktop")
-    exec_ = " ".join('"%s"' % a.replace("\\", "\\\\\\\\").replace('"', '\\\\"').replace("`", "\\\\`").replace(
-        "$", "\\\\$").replace("%", "%%") for a in (py, script)) + " dashboard --open"
-    text = ("[Desktop Entry]\nType=Application\nName=%s\nComment=Open the Studio Lock dashboard (made by studio_lock "
-            "setup)\nExec=%s\nTerminal=false\nCategories=Utility;\nStartupNotify=false\n" % (SHORTCUT_NAME, exec_))
-    return {"files": [(f, text, 0o644)], "dir": apps, "where": "your applications menu (%s)" % f, "home": home}
+    f = os.path.join(apps, "studio-lock-reorder.desktop" if reorder else "studio-lock.desktop")
+    exec_ = "%s -I %s %s" % (_desktop_arg(py), _desktop_arg(script), run)
+    text = ("[Desktop Entry]\nType=Application\nName=%s\nComment=%s (made by studio_lock setup)\nExec=%s\n"
+            "Terminal=%s\nCategories=Utility;\nStartupNotify=false\n" % (
+                "Studio Lock: reorder" if reorder else SHORTCUT_NAME,
+                "Asks your word, then opens a dashboard page that may reorder the line" if reorder else
+                "Open the Studio Lock dashboard", exec_, "true" if reorder else "false"))
+    return {"kind": kind, "files": [(f, text, 0o644)], "dir": apps, "home": home,
+            "where": "your applications menu (%s)" % f}
 
 
 def shell_quote(s):
     return "'" + str(s).replace("'", "'\\''") + "'"
 
 
-def _win_shortcut(action, p, target=None, args=None):
+def _desktop_arg(a):
+    """One quoted argument of a .desktop file's Exec line (the Desktop Entry spec's quoting, then its escapes)."""
+    for ch in ("\\", '"', "`", "$"):
+        a = a.replace(ch, "\\" + ch)
+    return '"%s"' % a.replace("\\", "\\\\").replace("%", "%%")
+
+
+def _win_shortcut(action, p, target=None, args=None, style=7):
     """Windows: write or read a .lnk with the system's own WScript.Shell (through PowerShell; the paths go in its
     environment, never in its command line). Read gives (target, arguments) or None."""
     ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SL_LNK); " +
           ("$s.TargetPath = $env:SL_TARGET; $s.Arguments = $env:SL_ARGS; $s.WorkingDirectory = $env:SL_DIR; "
-           "$s.Description = 'Open the Studio Lock dashboard'; $s.WindowStyle = 7; $s.Save()" if action == "write"
+           "$s.Description = 'Studio Lock'; $s.WindowStyle = [int]$env:SL_STYLE; $s.Save()" if action == "write"
            else "[Console]::Out.Write($s.TargetPath + \"`n\" + $s.Arguments)"))
     env = dict(os.environ, SL_LNK=p, SL_TARGET=target or "", SL_ARGS=args or "",
-               SL_DIR=os.path.dirname(target or "") or "")
+               SL_DIR=os.path.dirname(target or "") or "", SL_STYLE=str(int(style)))
     r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
                        capture_output=True, text=True, timeout=60, env=env,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -6718,14 +6886,15 @@ def _win_shortcut(action, p, target=None, args=None):
 
 def _slot_text(plan, i):
     """The i-th file's text with slots where the Python and the file's path go (same system, same home)."""
-    return shortcut_plan(*_SC_SLOT, home=plan["home"])["files"][i][1]
+    return shortcut_plan(plan["kind"], *_SC_SLOT, home=plan["home"])["files"][i][1]
 
 
 def _fits_slots(text, template):
+    """True if text is exactly Studio Lock's template, line for line, with a plain path in each slot."""
     rx = re.escape(template)
     for slot in _SC_SLOT:
-        rx = rx.replace(re.escape(slot), "[^\n]*?")
-    return re.match("^" + rx + "$", text or "") is not None
+        rx = rx.replace(re.escape(slot), _SC_SLOT_RX)
+    return re.fullmatch(rx, text or "") is not None
 
 
 def shortcut_state(plan, read=None):
@@ -6738,10 +6907,12 @@ def shortcut_state(plan, read=None):
         got = (read or _win_shortcut)("read", f)
         if not got:
             return "other"
-        if (os.path.normcase(got[0]), got[1]) == (os.path.normcase(plan["windows"][0]), plan["windows"][1]):
+        want = plan["windows"]
+        if (os.path.normcase(got[0]), got[1]) == (os.path.normcase(want[0]), want[1]):
             return "installed"
-        ours = re.match(r"(?i)^.*[\\/]pythonw?\.exe$", got[0]) and \
-            re.match(r'^(?:"[^"\n]*"|[^\s"]+) dashboard --open$', got[1])
+        tail = " dashboard --open" + (" --reorder" if plan["kind"] == "reorder" else "")
+        ours = re.match(r"(?i)^[^\n\"]*[\\/]pythonw?\.exe$", got[0]) and \
+            re.match(r'^-I (?:"[^"\n]*"|[^\s"]+)%s$' % re.escape(tail), got[1])
         return "stale" if ours else "other"
     seen, exact, ours = 0, True, True
     for i, (f, text, mode) in enumerate(plan["files"]):
@@ -6766,8 +6937,8 @@ def shortcut_state(plan, read=None):
 
 
 def shortcut_write(plan, write=None):
-    """Writes the shortcut: the folders made for it (to note for undo). Windows writes the .lnk through
-    WScript.Shell."""
+    """Writes one shortcut: the folders made for it (to note for undo). Each file goes through a new temporary file
+    with a random name (never following a link), then takes its place."""
     made = []
     for f, text, mode in plan["files"]:
         d = os.path.dirname(f)
@@ -6780,67 +6951,99 @@ def shortcut_write(plan, write=None):
         return sorted(made, key=len, reverse=True)
     for f, text, mode in plan["files"]:
         os.makedirs(os.path.dirname(f), exist_ok=True)
-        tmp = f + ".studio-lock.%d" % os.getpid()
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, f)
+        tmp = os.path.join(os.path.dirname(f), ".%s.%s.tmp" % (os.path.basename(f), uuid.uuid4().hex))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(tmp, mode)
+            os.replace(tmp, f)
+        except BaseException:
+            _remove_quiet(tmp)
+            raise
     return sorted(made, key=len, reverse=True)
 
 
-def setup_shortcut(dry_run=False, plan=None, win=None):
-    """The shortcut, as part of setup: (state, message, folders made). Exactly like the service: something that
-    isn't Studio Lock's in its place is left alone."""
-    plan = plan or shortcut_plan()
-    state = shortcut_state(plan, read=win)
-    if state == "installed":
-        return state, "Studio Lock shortcut: already in %s." % plan["where"], []
-    if state == "other":
-        return state, ("Studio Lock shortcut: %s holds something that isn't Studio Lock's, so it was left alone."
-                       % plan["where"]), []
-    if dry_run:
-        return state, "Studio Lock shortcut: would be %s in %s." % (
-            "added" if state == "missing" else "brought up to date", plan["where"]), []
+def setup_shortcut(dry_run=False, plans=None, win=None):
+    """Both shortcuts, as part of setup: (state, message, folders made). Exactly like the service: something that
+    isn't Studio Lock's in a shortcut's place is left alone. state is done, installed, other, failed or refused (the
+    worst of the two)."""
     try:
-        made = shortcut_write(plan, write=win)
-    except OSError as e:
-        return "failed", "Studio Lock shortcut: not added (%s); `studio_lock dashboard --open` still works." % e, []
-    audit("setup", "add the Studio Lock shortcut (%s)" % plan["where"], by=agent_here() or "a command")
-    return "done", ("Studio Lock shortcut: added in %s. Click \"Studio Lock\" to open the dashboard; no terminal "
-                    "needed." % plan["where"]), made
+        plans = plans or [shortcut_plan(k) for k in SHORTCUT_KINDS]
+    except ValueError as e:
+        return "refused", "Studio Lock shortcuts: not added (%s)." % e, []
+    states, lines, made = [], [], []
+    for plan in plans:
+        name = SHORTCUT_REORDER if plan["kind"] == "reorder" else SHORTCUT_NAME
+        state = shortcut_state(plan, read=win)
+        if state in ("installed", "other"):
+            states.append(state)
+            lines.append("%s: %s" % (name, "already in %s" % plan["where"] if state == "installed" else
+                                     "%s holds something that isn't Studio Lock's, so it was left alone" %
+                                     plan["where"]))
+            continue
+        if dry_run:
+            states.append(state)
+            lines.append("%s: would be %s in %s" % (name, "added" if state == "missing" else "brought up to date",
+                                                    plan["where"]))
+            continue
+        try:
+            made += shortcut_write(plan, write=win)
+        except OSError as e:
+            states.append("failed")
+            lines.append("%s: not added (%s)" % (name, e))
+            continue
+        states.append("done")
+        lines.append("%s: added in %s" % (name, plan["where"]))
+        audit("setup", "add the %s shortcut (%s)" % (name, plan["where"]), by=agent_here() or "a command")
+    rank = ("failed", "other", "done", "missing", "stale", "installed")
+    state = min(states, key=rank.index) if states else "installed"
+    return state, "Studio Lock shortcuts: %s. Click \"Studio Lock\" to open the dashboard; \"Studio Lock reorder\" " \
+                  "asks your word first and opens a page that may reorder the line." % "; ".join(lines), \
+        sorted(set(made), key=len, reverse=True)
 
 
-def setup_shortcut_undo(dry_run=False, plan=None, made=(), win=None):
-    """Removes the shortcut only if it is exactly Studio Lock's (any Python, any file path), and the folders setup
-    made for it if they are empty: a message, or None when there is none."""
-    plan = plan or shortcut_plan()
-    state = shortcut_state(plan, read=win)
-    if state == "missing":
-        return None
-    if state == "other":
-        return "Studio Lock shortcut: %s isn't exactly Studio Lock's, so it was left alone." % plan["where"]
-    if dry_run:
-        return "Studio Lock shortcut: would be removed (%s)." % plan["where"]
-    for f, _, _ in plan["files"]:
-        _remove_quiet(f)
-    if plan.get("bundle"):                              # the app's own folders, only while empty
-        for d in (os.path.join(plan["bundle"], "Contents", "MacOS"), os.path.join(plan["bundle"], "Contents"),
-                  plan["bundle"]):
-            try:
-                os.rmdir(d)
-            except OSError:
-                break
-    home = os.path.normcase(os.path.abspath(plan.get("home") or os.path.expanduser("~")))
-    for d in sorted((x for x in made or () if isinstance(x, str)), key=len, reverse=True):
-        a = os.path.normcase(os.path.abspath(d))
-        if a != home and a.startswith(home.rstrip("\\/") + os.sep) and \
-                os.path.normcase(os.path.abspath(plan["dir"])).startswith(a):
-            try:
-                os.rmdir(d)                             # only folders setup made for it, if empty
-            except OSError:
-                break
-    audit("setup_undo", "remove the Studio Lock shortcut (%s)" % plan["where"], by=agent_here() or "a command")
-    return "Studio Lock shortcut: removed."
+def setup_shortcut_undo(dry_run=False, plans=None, made=(), win=None):
+    """Removes each shortcut only if it is exactly Studio Lock's (any Python, any file path), and the folders setup
+    made for them if empty: a message, or None when there is none."""
+    try:
+        plans = plans or [shortcut_plan(k) for k in SHORTCUT_KINDS]
+    except ValueError as e:
+        return "Studio Lock shortcuts: left alone (%s)." % e
+    lines = []
+    for plan in plans:
+        name = SHORTCUT_REORDER if plan["kind"] == "reorder" else SHORTCUT_NAME
+        state = shortcut_state(plan, read=win)
+        if state == "missing":
+            continue
+        if state == "other":
+            lines.append("%s: %s isn't exactly Studio Lock's, so it was left alone" % (name, plan["where"]))
+            continue
+        if dry_run:
+            lines.append("%s: would be removed (%s)" % (name, plan["where"]))
+            continue
+        for f, _, _ in plan["files"]:
+            _remove_quiet(f)
+        if plan.get("bundle"):                          # the app's own folders, only while empty
+            for d in (os.path.join(plan["bundle"], "Contents", "MacOS"), os.path.join(plan["bundle"], "Contents"),
+                      plan["bundle"]):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    break
+        lines.append("%s: removed" % name)
+        audit("setup_undo", "remove the %s shortcut (%s)" % (name, plan["where"]), by=agent_here() or "a command")
+    if plans and not dry_run:
+        home = os.path.normcase(os.path.abspath(plans[0]["home"]))
+        for d in sorted((x for x in made or () if isinstance(x, str)), key=len, reverse=True):
+            a = os.path.normcase(os.path.abspath(d))
+            if a != home and a.startswith(home.rstrip("\\/") + os.sep) and \
+                    any(os.path.normcase(os.path.abspath(p["dir"])).startswith(a) for p in plans):
+                try:
+                    os.rmdir(d)                         # only folders setup made for them, if empty
+                except OSError:
+                    pass
+    return ("Studio Lock shortcuts: %s." % "; ".join(lines)) if lines else None
 
 
 # ---------------------------------------------------------------- selftest, recovery, down and up
@@ -14384,8 +14587,10 @@ def main(argv=None):
     db.add_argument("--open", action="store_true", help="open it in the browser")
     db.add_argument("--foreground", action="store_true", help="serve it from this terminal until Ctrl+C (the word "
                     "typed here lets the page reorder the line)")
+    db.add_argument("--reorder", action="store_true", help="with --open: ask your word at this terminal, then open a "
+                    "page that may reorder the line until it closes (the person only)")
     db.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
-    db.add_argument("--ask-window", action="store_true", help=argparse.SUPPRESS)
+    db.add_argument("--launched", action="store_true", help=argparse.SUPPRESS)
     md = sub.add_parser("mode", help="the person at the computer: using, paused or normal")
     md.add_argument("mode", choices=["using", "paused", "normal"])
     md.add_argument("--hours", type=float, help="end by itself after this long")
@@ -14525,7 +14730,7 @@ def main(argv=None):
     if a.cmd in ("claim", "release") and not a.owner:
         ap.error("--owner is required (or set STUDIO_LOCK_OWNER)")
     if a.cmd in ("claim", "run", "start"):
-        service_autostart(cfg)                          # this login only; never in the way of the job
+        service_autostart()                             # this login only; never in the way of the job
     try:
         if a.cmd == "status":
             text, s = status_text(cfg)
@@ -14572,13 +14777,13 @@ def main(argv=None):
             code, measured = forwarded_measurements()
             return release(a.owner, a.hold, a.all, a.outcome, exit_code=code, measured=measured)
         if a.cmd == "dashboard":
-            if a.ask_window:
-                return dashboard_ask_window()
             if a.serve:
-                return dashboard_serve(cp, a.port)
+                return dashboard_serve(cp, a.port, launched=a.launched)
             if a.foreground:
                 return dashboard(cp, a.port, a.open)
-            return dashboard_open(cp, a.port, a.open)
+            if a.open or a.reorder:
+                return dashboard_launch(cp, a.port, reorder=a.reorder)
+            return dashboard_open(cp, a.port)
         if a.cmd == "mode":
             if lockdown() and a.mode != "paused":
                 print("studio_lock: not changed: the glass is broken; `studio_lock restore` ends the lockdown.")
@@ -14874,7 +15079,7 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
     <svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile" width="64" height="64" rx="15"/><rect x="10" y="17" width="29" height="7" rx="3.5" fill="#F2B230"/><rect x="10" y="28.5" width="19" height="7" rx="3.5" fill="#2BB3A9"/><rect x="10" y="40" width="25" height="7" rx="3.5" fill="#F07B5A"/><rect x="45" y="13" width="7" height="38" rx="3.5" fill="#F4F2EF"/></svg>
     <div><h1>Studio Lock</h1><div class="by">by B7</div><p id="host" data-tip="This computer's name, its processor cores and its memory.">Connecting to this computer...</p></div>
   </div>
-  <span class="pulse" id="pulse" data-tip="Green and pulsing: fresh data every few seconds. Red: the last update is old, or the page closed after 30 minutes without a visit."><i></i><span id="updated">Live</span></span>
+  <span class="pulse" id="pulse" data-tip="Green and pulsing: fresh data every few seconds. Red: the last update is old, or the page closed after 30 minutes unused."><i></i><span id="updated">Live</span></span>
   <div class="modes" role="group" aria-label="The person at this computer">
     <button type="button" data-mode="normal" aria-pressed="true" data-tip="Agents share this computer as usual. Switching back to this is typed in your own terminal; the page shows the command.">Share it</button>
     <button type="button" data-mode="using" aria-pressed="false" data-tip="You are using the computer: only light jobs start. Running jobs keep going.">I'm using it</button>
@@ -14905,7 +15110,7 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 </section>
 
 <section data-view="queue" aria-labelledby="h-queue" hidden>
-  <div class="card"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><p class="lede">In the order they start, and why each one waits.</p><p class="note" id="queue-how"></p><div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Opens a small Studio Lock window on this computer. Type the two words this page shows there, and this page may reorder the line until it closes.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div><ol class="line" id="queue"></ol></div>
+  <div class="card"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><p class="lede">In the order they start, and why each one waits.</p><p class="note" id="queue-how"></p><div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Shows how to open a page that may reorder the line. Only you can, from your own Studio Lock reorder shortcut or terminal.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div><ol class="line" id="queue"></ol></div>
 </section>
 
 <section data-view="why" aria-labelledby="h-why" hidden>
@@ -15141,8 +15346,8 @@ function renumber() {
 function renderQueue(s) {
   const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
   $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting" : "";
-  showProof(s.dashboard && s.dashboard.proof, can, s.waiting.length);
-  $("queue-how").textContent = !s.waiting.length ? "" : !can ? "To reorder, click Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
+  $("reorder-box").hidden = !s.waiting.length || can;
+  $("queue-how").textContent = !s.waiting.length ? "" : !can ? "Only you can reorder the line: see Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
   if (drag || busy) return;
   if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting. New jobs start right away when there is room.")); return; }
   const keep = new Set(s.waiting.map((j) => j.name));
@@ -15212,29 +15417,24 @@ async function order(keys, moved, again) {
       const at = prev >= 0 ? prev + 1 : next >= 0 ? next : -1;
       if (at >= 0) { k.splice(at, 0, moved); return order(k, moved, true); }
     }
-    toast(r.ok ? got.done : got.error === "person" ? "To reorder, click Let me reorder first." : cap(got.error || "that didn't work") + ".");
+    toast(r.ok ? got.done : got.error === "person" ? "To reorder, open Studio Lock reorder (see Let me reorder)." : cap(got.error || "that didn't work") + ".");
   } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
 }
 
-let proofTimer = null;
-function showProof(p, can, n) {   /* the person's proof for this page: the two words typed in Studio Lock's window */
-  const st = (p || {}).state;
-  $("reorder-box").hidden = !n || (can && st !== "granted");
-  $("reorder-ask").hidden = can;
-  $("reorder-ask").disabled = st === "asking";
-  const step = $("reorder-step"); step.replaceChildren();
-  if (st === "asking" && p.word) { step.append("Type ", el("strong", null, p.word), " in the Studio Lock window that just opened (it may be behind this one), then press Enter."); }
-  else step.textContent = can ? "This page may reorder the line until it closes." : st === "refused" ? "Not allowed: " + (p.why || "no answer") + "." : st === "canceled" ? "Canceled: " + (p.why || "click again") + "." : "";
-  clearTimeout(proofTimer);
-  if (st === "asking") proofTimer = setTimeout(pollProof, 1500);
-}
-async function pollProof() {
-  try { const r = await api("/api/person"); if (r.ok) { const p = await r.json(); if (p.reorder && snap) snap.dashboard.reorder = true; showProof(p, p.reorder, snap ? snap.waiting.length : 1); if (p.reorder) { renumber(); tick(); } } } catch (e) { /* the next look tries again */ }
-}
-$("reorder-ask").addEventListener("click", async () => {
-  try { const r = await api("/api/person/ask", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }); const p = await r.json(); showProof(p, !!p.reorder, snap ? snap.waiting.length : 1); }
-  catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
+/* reordering: only a launch the person confirmed at their own terminal can give a page that power; this button only
+   says how */
+$("reorder-ask").addEventListener("click", () => {
+  const step = $("reorder-step");
+  step.textContent = step.textContent ? "" : "Open \"Studio Lock reorder\" from your Start menu, Applications or apps menu, or type " + CMD + " dashboard --open --reorder in your own terminal. It asks you to type a word there, then opens a page that may reorder the line until it closes.";
 });
+(function launch() {   /* a launch's one-time code comes in the address's fragment: taken out at once, traded once */
+  const m = /^#c=([A-Za-z0-9_-]{20,64})$/.exec(location.hash);
+  if (!m) return;
+  history.replaceState(null, "", location.pathname + location.search);
+  api("/api/launch", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: m[1] }) })
+    .then(async (r) => { const g = await r.json().catch(() => ({})); toast(r.ok ? (g.reorder ? "This page may reorder the line until it closes." : "Opened on this computer.") : "This launch was already used or is too old. Open Studio Lock again."); tick(); })
+    .catch(() => {});
+})();
 
 function row(text, detail, when, cls) {
   const li = el("li"); li.append(el("span", "n" + (cls ? " " + cls : ""), text), el("span", "when-t", when || ""));
@@ -15385,7 +15585,7 @@ $("prefs-form").addEventListener("submit", async (ev) => {
   if (!body.views.length) { $("prefs-err").textContent = "Keep at least one view."; return; }
   try {
     const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (r.status === 403) { $("prefs-err").textContent = "To change these, click Let me reorder on the Queue view first."; return; }
+    if (r.status === 403) { $("prefs-err").textContent = "To change these, open Studio Lock reorder (see Let me reorder on the Queue view)."; return; }
     if (!r.ok) throw new Error(r.status);
     Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
