@@ -3220,14 +3220,25 @@ def agent_of(owner, own=False):
     """claude, codex, antigravity... from the owner's own spelling (claude@folder), else (for this process's own
     jobs) the agent's environment, else the agent program it runs under (its parent processes). A launcher that sets
     STUDIO_LOCK_OWNER to an app's name ("Crescent Lands") still gets the agent recorded."""
+    return (detected_agent()[0] if own else None) or owner_agent(owner)
+
+
+def owner_agent(owner):
+    """The agent in an owner's own spelling, agent@folder (claude@app, agy@app, cursor-agent@app), or None. A bare
+    name is a project or a person, never an agent (amp-site, copilot-notes). Known names first, longest first."""
     o = str(owner or "")
-    if "@" in o:
-        return o.split("@", 1)[0][:30] or None
-    low = o.lower()
-    for a in AGENT_PROGRAMS | {"claude", "codex", "gemini", "cursor", "opencode", "antigravity"}:
-        if low == a or low.startswith(a + "-"):
-            return a
-    return detected_agent()[0] if own else None
+    if "@" not in o:
+        return None
+    head = (agent_value(o.split("@", 1)[0], lower=True) or "").replace(" ", "-")
+    if not head:
+        return None
+    known = agent_name(head)
+    if known:
+        return known
+    for n in AGENT_NAMES_LONGEST:                       # codex-2@app, claude-review@app
+        if head.startswith(n + "-"):
+            return AGENT_PROGRAM_NAMES.get(n, n)
+    return head[:30]
 
 
 _DETECTED = {}
@@ -3259,7 +3270,7 @@ def parent_agent_cached():
 def by_whom():
     """person or agent: an agent's command runs under an agent program, a person's does not."""
     try:
-        return "agent" if any_agent_env() or detected_agent()[0] else "person"
+        return "agent" if any_agent_env() or detected_agent()[0] or parent_any_agent() else "person"
     except Exception:
         return "person"
 
@@ -3268,33 +3279,134 @@ AGENT_FIELD_MAX = 40
 
 
 def agent_value(v, lower=False):
-    """A short field (a version, a model, an effort level) safe for the history: secrets redacted, control and
-    format characters (Unicode Cc and Cf) dropped, at most 40 characters. None when nothing is left."""
+    """A short field (a version, a model, an effort level) safe for the history: line breaks and tabs become spaces,
+    control and format characters (Unicode Cc and Cf) are dropped before secrets are redacted (so a hidden character
+    can't split a key and let its tail through), and it is cut to 40 characters. None when nothing is left."""
     import unicodedata
     if v is None or isinstance(v, (dict, list, tuple, bool)):
         return None
-    s = " ".join(redact(str(v)[:200], names=True).split())             # line breaks and tabs become spaces
-    s = "".join(ch for ch in s if unicodedata.category(ch) not in ("Cc", "Cf"))[:AGENT_FIELD_MAX].strip()
+    s = "".join(" " if ch.isspace() else ch for ch in str(v)[:200])
+    s = "".join(ch for ch in s if unicodedata.category(ch) not in ("Cc", "Cf"))
+    s = " ".join(redact(s, names=True).split())[:AGENT_FIELD_MAX].strip()
     return (s.lower() if lower else s) or None
+
+
+AI_AGENT_FORM = re.compile(r"^([a-z0-9][a-z0-9.-]*?)_(\d+\.\d+[0-9a-z.+-]*)_agent$")   # claude-code_2.1.300_agent
 
 
 def agent_name(v):
     """One of the short names (claude, codex, antigravity, cursor, gemini, copilot, opencode, amp, cline, hermes,
-    openclaw), from a tool's own spelling of itself; None when it isn't one of them."""
+    openclaw), from a tool's own spelling of itself (also Claude Code's AI_AGENT form, claude-code_VERSION_agent);
+    None when it isn't one of them."""
     low = (agent_value(v, lower=True) or "").replace(" ", "-")
-    return AGENT_ALIASES.get(low) or (low if low in AGENT_NAMES else None)
+    m = AI_AGENT_FORM.match(low)
+    if m:
+        low = m.group(1)
+    return AGENT_ALIASES.get(low) or AGENT_PROGRAM_NAMES.get(low) or (low if low in AGENT_NAMES else None)
 
 
 AGENT_VERSION_TOOLS = {"claude": "claude"}      # `claude --version` (Claude Code CLI reference): prints, exits
+AGENT_VERSION_SECONDS = 8
+AGENT_SOURCES = ("env", "parent", "owner", "self", "reported")
+
+
+def _parent_programs(levels=8):
+    """The full paths of this process's parent programs, nearest first (best effort; [] when unknown)."""
+    out = []
+    try:
+        if sys.platform.startswith("linux"):
+            pid = os.getppid()
+            for _ in range(levels):
+                if pid <= 1:
+                    break
+                try:
+                    out.append(os.readlink("/proc/%d/exe" % pid))
+                except OSError:
+                    pass
+                with open("/proc/%d/stat" % pid, "rb") as f:
+                    pid = int(f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()[1])
+        elif IS_WIN:
+            t, pid = proc_table(), os.getppid()
+            for _ in range(levels):
+                if pid not in t or pid <= 0:
+                    break
+                words = (full_command(pid) or "").strip()
+                first = words[1:].split('"', 1)[0] if words.startswith('"') else words.split(" ", 1)[0]
+                if first:
+                    out.append(first)
+                pid = t[pid][0]
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def agent_exe(prog, parents=None):
+    """The agent program's full path, for its --version: the running agent's own program when it is among the
+    parent processes, else only absolute folders on PATH, never the current folder (Windows would run a planted
+    claude.bat from the project first). On Windows claude.exe is preferred, then claude.cmd. None when not found."""
+    exts = (".exe", ".cmd") if IS_WIN else ("",)
+    for p in (_parent_programs() if parents is None else parents):
+        base, ext = os.path.splitext(os.path.basename(p))
+        if base.lower() == prog and (ext.lower() in exts or not IS_WIN and not ext) and os.path.isabs(p) \
+                and os.path.isfile(p):
+            return p
+    try:
+        here = os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError:
+        here = None
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d and os.path.isabs(d) and os.path.normcase(os.path.realpath(d)) != here]
+    for ext in exts:                                    # every folder for .exe before any .cmd
+        for d in dirs:
+            p = os.path.join(d, prog + ext)
+            if os.path.isfile(p) and (IS_WIN or os.access(p, os.X_OK)):
+                return p
+    return None
+
+
+def _run_version(argv, out):
+    """Run argv with its output to the file `out` (not a pipe a grandchild could hold open), at most
+    AGENT_VERSION_SECONDS; on a timeout the whole process tree is ended. The output's text, or None."""
+    with open(out, "w", encoding="utf-8") as f:
+        kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        if IS_WIN:
+            kw["creationflags"] = 0x08000000 | 0x00000200   # no window; its own process group
+        else:
+            kw["start_new_session"] = True
+        p = subprocess.Popen(argv, **kw)
+        try:
+            p.wait(timeout=AGENT_VERSION_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                if IS_WIN:
+                    subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
+                                   capture_output=True, timeout=15, creationflags=0x08000000)
+                else:
+                    import signal
+                    os.killpg(p.pid, signal.SIGKILL)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                p.kill()
+                p.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return None
+    with open(out, encoding="utf-8", errors="replace") as f:
+        return f.read(4000)
 
 
 def agent_version(agent):
-    """The agent tool's own version: from its environment when it sets one, else its own `--version`, at most once
-    a day per tool (kept in agent_versions.json; a failure is kept too, so it is not tried again that day).
-    Returns (version, source) or (None, None)."""
+    """The agent tool's own version: from its environment when it sets one (CODEX_VERSION; Claude Code's AI_AGENT
+    form claude-code_VERSION_agent), else its own `--version`, at most once a day per tool: the try is written down
+    (agent_versions.json) before it runs, so a hang or a failure is not tried again that day. Never called inside the
+    board's lock. Returns (version, source) or (None, None)."""
     for k, a in AGENT_VERSION_ENV:
         if a == agent and os.environ.get(k):
             return agent_value(os.environ[k]), "env"
+    m = AI_AGENT_FORM.match((agent_value(os.environ.get("AI_AGENT"), lower=True) or "").replace(" ", "-"))
+    if m and agent_name(m.group(1)) == agent:
+        return agent_value(m.group(2)), "env"
     prog = AGENT_VERSION_TOOLS.get(agent)
     if not prog or os.environ.get("STUDIO_LOCK_NO_AGENT_VERSION"):
         return None, None
@@ -3307,53 +3419,95 @@ def agent_version(agent):
     except (OSError, ValueError):
         seen = {}
     if agent not in seen:
-        found = None
-        exe = shutil.which(prog)
-        if exe:
+        seen = dict(seen, day=day, **{agent: ""})
+        try:
+            write_json(dest, seen)                      # tried today, whatever happens next
+        except OSError:
+            return None, None
+        found, prog_path = None, agent_exe(prog)
+        if prog_path:
+            out = path("agent_version.%d.out" % os.getpid())
             try:
-                out = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8",
-                                     errors="replace", timeout=8, stdin=subprocess.DEVNULL,
-                                     creationflags=0x08000000 if IS_WIN else 0).stdout
-                m = re.search(r"\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.]+)?", out or "")
+                text = _run_version((list(prog_path) if isinstance(prog_path, list) else [prog_path]) +
+                                    ["--version"], out)
+                m = re.search(r"\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.]+)?", text or "")
                 found = m.group(0) if m else None
             except (OSError, subprocess.SubprocessError, ValueError):
                 found = None
-        seen = dict(seen, day=day, **{agent: found or ""})
-        try:
-            write_json(dest, seen)
-        except OSError:
-            pass
+            finally:
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+        if found:
+            seen[agent] = found
+            try:
+                write_json(dest, seen)
+            except OSError:
+                pass
     return (agent_value(seen[agent]), "self") if seen.get(agent) else (None, None)
 
 
+def _forwarded_src(text):
+    """{field: source} from a forwarded --agent-src (agent:env,model:reported), known fields and sources only."""
+    out = {}
+    for part in str(text or "").split(",")[:8]:
+        k, _, v = part.partition(":")
+        if k.strip() in AGENT_INFO_KEYS[:4] and v.strip() in AGENT_SOURCES:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def agent_src_text(info):
+    """An agent_info's sources as one short word list for forwarding (agent:env,model:reported)."""
+    src = (info or {}).get("agent_src") or {}
+    return ",".join("%s:%s" % (k, src[k]) for k in sorted(src) if k in AGENT_INFO_KEYS[:4] and src[k] in
+                    AGENT_SOURCES) or None
+
+
 def agent_info(owner, own=False, a=None):
-    """Which agent ran a job, and what is known of it: {"agent", "agent_version", "model", "effort", "agent_src"}
-    (plus "agent_reported" when the agent named itself differently from what was detected). Detected values come
-    from documented environment markers (env), the parent processes (parent) or the owner's own spelling (owner);
-    reported ones from --agent/--model/--effort or STUDIO_LOCK_AGENT/_MODEL/_EFFORT (reported). Nothing here reads
-    prompts, chats, accounts, keys or another tool's settings files. Never raises."""
+    """Which agent ran a job, and what is known of it: {"agent", "agent_version", "model", "effort", "agent_src"}.
+    Detected values come from documented environment markers (env) or the parent processes (parent) and win; then
+    the owner's own spelling (owner, agent@folder); then what the agent reported with --agent/--model/--effort or
+    STUDIO_LOCK_AGENT/_MODEL/_EFFORT (reported). A spelling or report that differs from what was detected is kept
+    beside it (agent_reported, model_reported, effort_reported). Values forwarded from the other side of WSL keep the
+    sources they had there. Nothing here reads prompts, chats, accounts, keys or another tool's settings files.
+    Never raises."""
     try:
         src = {}
         rep = {k: agent_value(getattr(a, "report_" + k, None) if a is not None else None) or
                (agent_value(os.environ.get("STUDIO_LOCK_" + k.upper())) if own else None)
                for k in ("agent", "model", "effort")}
-        name = agent_of(owner)
-        if name:
-            src["agent"] = "owner"
-        elif own:
-            name, how = detected_agent()
-            if name:
-                src["agent"] = how
-        out = {"agent": name}
         said = agent_name(rep["agent"]) or (agent_value(rep["agent"], lower=True) if rep["agent"] else None)
-        if said and not name:
-            out["agent"], src["agent"] = said, "reported"
-        elif said and said != name:
-            out["agent_reported"] = said
+        fwd = _forwarded_src(getattr(a, "report_src", None) if a is not None else None)
+        if fwd:                                         # told by Studio Lock on the WSL side: as it was there
+            out = {"agent": said}
+            for k, v in (("agent", said), ("agent_version", agent_value(getattr(a, "report_version", None))),
+                         ("model", rep["model"]), ("effort", rep["effort"])):
+                if v:
+                    out[k], src[k] = v, fwd.get(k, "reported")
+            if src:
+                out["agent_src"] = src
+            return out
+        owned = owner_agent(owner)
+        found, how = detected_agent() if own else (None, None)
+        if found:
+            out, src["agent"] = {"agent": found}, how
+            other = next((x for x in (said, owned) if x and x != found), None)
+            if other:
+                out["agent_reported"] = other
+        elif owned:
+            out, src["agent"] = {"agent": owned}, "owner"
+            if said and said != owned:
+                out["agent_reported"] = said
+        elif said:
+            out, src["agent"] = {"agent": said}, "reported"
+        else:
+            out = {"agent": None}
         if own and out["agent"] and src.get("agent") != "reported":
-            ver, how = agent_version(out["agent"])
+            ver, vhow = agent_version(out["agent"])
             if ver:
-                out["agent_version"], src["agent_version"] = ver, how
+                out["agent_version"], src["agent_version"] = ver, vhow
         if own:
             for k, a2 in AGENT_EFFORT_ENV:
                 if a2 == out["agent"] and os.environ.get(k) and agent_value(os.environ[k]):
@@ -3392,10 +3546,17 @@ def ai_fields(info, owner=None):
 def agent_fields(info):
     """The history row's agent fields: agent always (None when unknown), the rest only when known."""
     info = info if isinstance(info, dict) else {}
-    out = {"agent": info.get("agent")}
+    out = {"agent": agent_value(info.get("agent"), lower=True)}
     for k in AGENT_INFO_KEYS[1:]:
-        if info.get(k) not in (None, "", {}):
-            out[k] = info[k]
+        if k == "agent_src":
+            src = info.get(k) if isinstance(info.get(k), dict) else {}
+            src = {x: v for x, v in src.items() if x in AGENT_INFO_KEYS[:4] and v in AGENT_SOURCES}
+            if src:
+                out[k] = src
+            continue
+        v = agent_value(info.get(k), lower=k in ("agent_reported",))
+        if v:
+            out[k] = v
     return out
 
 
@@ -5606,8 +5767,8 @@ def agent_group(r, by):
     """A row's agent group: the agent, its model, its effort level, or all three ("claude / opus / high"). Rows
     that don't say are "unknown", so the comparison still adds up to everything."""
     if by == "agent_model":
-        return " / ".join(str(r.get(k) or "unknown")[:40] for k in ("agent", "model", "effort"))
-    return str(r.get(by) or "unknown")[:60]
+        return " / ".join(agent_value(r.get(k)) or "unknown" for k in ("agent", "model", "effort"))
+    return agent_value(r.get(by)) or "unknown"
 
 
 TURN_CAUSES = ("queue", "overnight")      # only a wait for a turn can be a missed chance; a shortage never is
@@ -5798,7 +5959,8 @@ def export_month(month, out=None):
            "owners": [_metric_row(scrub_home(n), g, "owner") for n, g in sorted(m["groups"].items())], "jobs": jobs}
     for by, name in (("project", "projects"), ("agent", "agents"), ("model", "models"), ("effort", "efforts"),
                      ("agent_model", "agent_models")):      # the same numbers per project and per agent, to compare
-        doc[name] = [_metric_row(scrub_home(n) if by == "project" else n, g, by)
+        doc[name] = [_metric_row(scrub_home(n) if by == "project" else n if by == "agent_model" else
+                                 agent_value(n) or "unknown", g, by)
                      for n, g in sorted(metrics_compute(rows, by)["groups"].items())]
     dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
     write_json(dest, doc, readable=True)
@@ -6684,7 +6846,8 @@ def _wsl_run(py, script, argv, i, ticket=False):
                                                                    ("agent", "model", "effort")}))
         for name, value in (("--owner", a.owner), ("--job", a.job), ("--minutes", "%g" % a.minutes),
                             ("--type", a.task_type), ("--cmd-key", cmd_key), ("--agent", who.get("agent")),
-                            ("--model", who.get("model")), ("--effort", who.get("effort"))):
+                            ("--model", who.get("model")), ("--effort", who.get("effort")),
+                            ("--agent-version", who.get("agent_version")), ("--agent-src", agent_src_text(who))):
             if value and option(head, name) is None:
                 head = with_option(head, name, value)
     except Exception as e:
@@ -6961,6 +7124,8 @@ AGENT_ENV = (
                                                # OPENCLAW_TERMINAL, which is the person's terminal in its gateway
     ("COPILOT_AGENT", "copilot"),              # VS Code agent terminal (microsoft/vscode#340244, kept for back compat)
     ("COPILOT_CLI", "copilot"),                # GitHub Copilot CLI (unjs/std-env src/agents.ts, verified there)
+    ("GOOSE_TERMINAL", "goose"),               # block/goose crates/goose/src/agents/platform_extensions/developer/
+                                               # shell.rs AGENT_ENVIRONMENT (also AGENT=goose)
 )
 # Set in a person's terminal too, so it names an agent only together with a stronger sign (another Claude Code
 # marker, or Claude Code among the parent processes). It still counts as "an agent" for the person's own checks.
@@ -6974,7 +7139,7 @@ AGENT_ANY_ENV = ("VSCODE_AGENT",)
 AGENT_VERSION_ENV = (("CODEX_VERSION", "codex"),)   # codex-rs/core/src/exec_env.rs inject_session_env
 AGENT_EFFORT_ENV = (("CLAUDE_EFFORT", "claude"),)   # code.claude.com/docs/en/env-vars: Bash tool and hooks
 AGENT_NAMES = ("claude", "codex", "antigravity", "cursor", "gemini", "copilot", "opencode", "amp", "cline", "hermes",
-               "openclaw")
+               "openclaw", "goose")
 AGENT_ALIASES = {"claude-code": "claude", "claudecode": "claude", "anthropic-claude-code": "claude",
                  "openai-codex": "codex", "codex-cli": "codex", "google-antigravity": "antigravity", "agy": "antigravity",
                  "cursor-agent": "cursor", "cursor-cli": "cursor", "gemini-cli": "gemini",
@@ -6982,6 +7147,8 @@ AGENT_ALIASES = {"claude-code": "claude", "claudecode": "claude", "anthropic-cla
                  "github_copilot_vscode_agent": "copilot", "github_copilot_cloud_agent": "copilot",
                  "opencode-ai": "opencode", "amp-cli": "amp", "ampcode": "amp", "sourcegraph-amp": "amp",
                  "hermes-agent": "hermes", "nous-hermes": "hermes"}
+AGENT_NAMES_LONGEST = tuple(sorted(set(AGENT_NAMES) | {"cursor-agent", "agy", "aider", "goose"},
+                                   key=lambda n: (-len(n), n)))
 AGENT_INFO_KEYS = ("agent", "agent_version", "model", "effort", "agent_src", "agent_reported", "model_reported",
                    "effort_reported")
 AGENT_PROGRAMS = {"claude", "codex", "gemini", "cursor-agent", "aider", "goose", "opencode", "openclaw",
@@ -7078,7 +7245,9 @@ def chain_agent(chain):
     for text in chain:
         a = agent_in(text)
         if program_of(text) in AGENT_HOST_APPS:
-            return a if server else None
+            if server:
+                return a
+            continue                                    # the person's terminal in the editor: look further up
         if a:
             return a
         if AGENT_HOST_SERVER.match(program_of(text)):
@@ -7117,11 +7286,24 @@ def parent_chain(levels=8):
 
 
 def parent_agent(levels=8):
-    """The agent this command runs under, from its parent processes, or None."""
+    """The agent this command runs under, from its parent processes, or None. For labeling only: an editor's own
+    terminal names nobody here (see parent_any_agent for the person's own checks)."""
     try:
         return chain_agent(parent_chain(levels))
     except Exception:
         return None
+
+
+def parent_any_agent(levels=8):
+    """For the person-only checks, which fail closed: the first parent process that is any agent's program, an
+    agent's editor included (so its integrated terminal counts as the agent's), or None. Read once per process."""
+    key = ("any", os.getpid(), parent_chain)
+    if key not in _DETECTED:
+        try:
+            _DETECTED[key] = next((a for a in (agent_in(x) for x in parent_chain(levels)) if a), None)
+        except Exception:
+            _DETECTED[key] = None
+    return _DETECTED[key]
 
 
 def env_agent(env=None):
@@ -7149,7 +7331,7 @@ def any_agent_env(env=None):
     """Whether an agent's marker is set at all (also one that names no agent): for the person's own checks."""
     env = os.environ if env is None else env
     return bool(any(env.get(k) for k, _ in AGENT_ENV) or any(env.get(k) for k in AGENT_ANY_ENV) or
-                env_agent(env))
+                any(env.get(k) for k in AGENT_NAMED_ENV) or env_agent(env))
 
 
 def infer_owner(env=None):
@@ -8031,7 +8213,7 @@ def agent_here():
     """The agent this command runs inside (from its environment or its parent processes), or None. A marker that
     names no agent (or a person's terminal an agent's editor marks) still counts: the person's checks fail closed."""
     weak = next((a for k, a in AGENT_ENV if k in AGENT_WEAK_ENV and os.environ.get(k)), None)
-    return detected_agent()[0] or weak or ("an agent" if any_agent_env() else None)
+    return detected_agent()[0] or weak or parent_any_agent() or ("an agent" if any_agent_env() else None)
 
 
 def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does="changes priorities"):
@@ -8040,7 +8222,8 @@ def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does=
     agent = agent_here()
     if agent:
         return False, ("this runs inside an agent (%s), and only the person at this computer %s. Run it in your own "
-                       "terminal" % (agent, does))
+                       "terminal, outside any agent or its editor (an editor's built-in terminal counts as the "
+                       "agent's)" % (agent, does))
     if check_terminal and not (_tty(sys.stdin) and (not IS_WIN or _win_console_in())):
         return False, "it has to be typed in your own terminal (standard input isn't one)"
     word = secrets.choice(CONFIRM_WORDS)
@@ -8975,7 +9158,8 @@ def _ticket_wsl(t, plan, command):
     who = t.get("agent_info") or {}                     # the Windows side can't see this side's agent: it is told
     for flag, v in (("--cpu", t.get("cpu")), ("--mem", t.get("mem")), ("--priority", t.get("level")),
                     ("--ready-by", t.get("ready_by")), ("--agent", who.get("agent")), ("--model", who.get("model")),
-                    ("--effort", who.get("effort"))):
+                    ("--effort", who.get("effort")), ("--agent-version", who.get("agent_version")),
+                    ("--agent-src", agent_src_text(who))):
         if v is not None:
             argv += [flag, str(v)]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
@@ -13827,6 +14011,8 @@ def main(argv=None):
                        "$STUDIO_LOCK_MODEL)")
         p.add_argument("--effort", dest="report_effort", help="your effort or reasoning level, in your tool's own "
                        "words (default: $STUDIO_LOCK_EFFORT)")
+        p.add_argument("--agent-version", dest="report_version", help=argparse.SUPPRESS)   # WSL forwarding: the
+        p.add_argument("--agent-src", dest="report_src", help=argparse.SUPPRESS)           # values' own sources
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
     c.add_argument("--pid", type=int, required=True, help="the job's process id")
