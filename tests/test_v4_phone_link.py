@@ -483,9 +483,7 @@ class DashboardPairing(PhoneBase):
                     return m
                 time.sleep(0.05)
             self.fail("not shown in the terminal: %r (saw %r)" % (rx, seen[0][-400:]))
-        key = read_until(rb"\?t=([\w-]+)").group(1).decode()
-        first = read_until(rb"Type (\w+) and press Enter")          # the dashboard's own question (reordering)
-        os.write(fd, first.group(1) + b"\n")
+        key = read_until(rb"\?t=([\w-]+)").group(1).decode()   # (it asks nothing for itself: no reordering)
         base = "http://127.0.0.1:%d" % dash
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

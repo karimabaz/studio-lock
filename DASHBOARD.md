@@ -39,8 +39,8 @@ own path, only when the file is yours alone (owned by you, in a folder nobody el
 stops a page only after checking that process's exact arguments (this file, this Python, a dashboard page) and that
 the page answers with its key; it never stops the service.
 
-`--foreground` keeps the old way: the page is served from that terminal until Ctrl+C, and the word you type there at
-the start lets every page of that run reorder the line and pair a phone.
+`--foreground` keeps the old way of serving the page: from that terminal until Ctrl+C. It never lets a page reorder
+the line (its key reaches every program that can read it); "Pair a phone" still asks you at that terminal.
 
 What you see, in four views (pick which show, their order, compact or roomy, and light, dark or the system's
 colors under **Customize**; kept on this computer only, in `dashboard-settings.json` in Studio Lock's home. Changing
@@ -65,7 +65,9 @@ them needs the same proof as reordering, below, and Now with Running and Waiting
   handle). Only you can do this, never an agent. Open **Studio Lock reorder** from your Start menu, Applications or
   applications menu (or type `python studio_lock.py dashboard --open --reorder` in your own terminal). A console
   window opens and serves a fresh page, which opens in your browser. On that page's Queue view, under "Let me
-  reorder", the page shows two words. Type those two words into the console and press Enter: that page may then
+  reorder", the page shows two words. The console tells you the page's address (`http://127.0.0.1:PORT/`): type the
+  words only if your browser's address bar shows exactly that address, not a look-alike such as `127.0.0.2` or
+  `localhost` or another port. Type those two words into the console and press Enter: that page may then
   reorder the line while the console stays open (closing the console closes the page; it also closes after 30 minutes
   unused). Only the first time the page loads does it get words: if it is loaded again before you answer (a reload,
   another tab, or anything else asking for it), Studio Lock stops, grants nothing and says so in the console; start
@@ -73,7 +75,7 @@ them needs the same proof as reordering, below, and Now with Running and Waiting
   you. The console refuses inside an agent and without a real terminal. In Auto a move is a nudge (Studio Lock puts
   the job ahead and learns from it, like `priority nudge`); in My order your order is the line. High and Urgent jobs,
   and jobs that waited over 30 minutes, still go first. It changes the order only, saved in your signed priorities
-  file. A dashboard started with `--foreground` uses the word typed at its terminal instead.
+  file. Only the reorder console can let a page reorder; no other dashboard can.
 - **Tooltips:** hover over, or move the keyboard focus to, any button, view, card heading, number or pill for a
   short explanation. Screen readers read the same text.
 - **Phone link:** off, or on with how many phones are paired. "Pair a phone" works on a dashboard started with
@@ -93,8 +95,9 @@ check on the switch. So other websites you visit can neither read it nor flip it
 The key lets anyone on this computer who holds it (an agent too) look at the page and ask for less ("I'm using it",
 "Pause new jobs"). It never lets anyone reorder the line. Nothing over the web can start or answer that proof: only
 the console of your own reorder launch serves a page that can, the two words go only to that page's first load, and
-only what you type into that console counts. An agent that reads your files gets the page's key, not a grant; if it
-loads the page itself, the page stops before anything is granted.
+only what you type into that console counts. An agent that reads your files, or the list of running programs (the
+browser's command line), gets the page's key, not a grant; if it loads the page itself, the page stops before
+anything is granted.
 
 The same-user limit: agents run as you, so a program set on getting around Studio Lock could still reorder the line
 or change your settings. For example:
@@ -105,6 +108,8 @@ or change your settings. For example:
   passes the agent check, as it does for `priority` and every other command that asks for your word;
 - a program that can type into or read your console, or read other programs' memory (on macOS, a Python without the
   hardened runtime can be attached by a program with Developer Tools access);
+- one that stops your browser from opening Studio Lock's page and shows you its own copy of the page instead (check
+  the address the console names);
 - one that gets you to type words from somewhere else. Never type words you didn't see on the page you just opened
   yourself; Studio Lock never shows them anywhere else, not even in its own console.
 

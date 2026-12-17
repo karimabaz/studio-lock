@@ -279,6 +279,10 @@ class Reorder(Base, Http):
         self.assertTrue(seen["status"]["reorder"])
         self.assertEqual(sl.dashboard_settings()["density"], "compact")
         self.assertIn("Studio Lock never shows the words anywhere else, including in this window", seen["prompt"])
+        self.assertIn("exactly http://127.0.0.1:%d/" % self.port, seen["prompt"])
+        self.assertIn("Not 127.0.0.2, not localhost", seen["prompt"])
+        self.assertTrue(any("Your Studio Lock page is at http://127.0.0.1:%d/ " % self.port in x for x in self.out))
+        self.assertFalse(any(self.key in x for x in self.out))      # the key isn't printed when the browser opened
         self.assertIn("If you reloaded the page or see more than one, close this and start again", seen["prompt"])
         self.assertFalse(os.path.exists(sl.path(sl.DASH_LAUNCH)))   # never recorded: nothing else may close it
         with socket.socket() as so:                     # the console is done: its page is gone
@@ -313,6 +317,25 @@ class Reorder(Base, Http):
         self.assertNotIn("granted", seen)
         self.assertEqual(sl.dashboard_settings()["density"], "roomy")
 
+    def test_a_stop_ends_the_question_at_once(self):
+        page = sl.DashPage(sl.config_path(), self.port, TOKEN, "reorder", record=False).open()
+        self.addCleanup(page.close)
+        self.key = TOKEN
+        self.load()
+        got, t0 = {}, time.time()
+        th = threading.Thread(target=lambda: got.update(v=sl._ask_until("x", 60, page.ended)), daemon=True)
+        with mock.patch.object(sl, "_ask_tty", lambda prompt, secs, tty, check, stop=None: (
+                stop.wait(secs), None)[1]), mock.patch.object(sl, "_ask_console", lambda prompt, secs, stop=None: (
+                    stop.wait(secs), None)[1]):
+            th.start()
+            time.sleep(0.3)
+            self.load()                                 # a second load stops it
+            th.join(10)
+        self.assertFalse(th.is_alive())
+        self.assertIsNone(got["v"])
+        self.assertLess(time.time() - t0, 10)
+        self.assertEqual(page.sessions.stopped, "reload")
+
     def test_wrong_words_close_the_page_grant_nothing_and_warn(self):
         def ask(prompt, secs):
             _, _, words = self.load()
@@ -337,7 +360,7 @@ class Reorder(Base, Http):
         def hold(page):
             with mock.patch("sys.stdout"):
                 sl.dashboard_launch(sl.config_path(), free_port(), opener=lambda u: True)   # an agent's --open
-            sl.close_older_launches(True)
+            sl.close_older_launches()
             seen["after"] = self.http("/api/alive", token=self.key, session=seen["mine"])[0]
         self.assertEqual(self.run_launch(ask, hold), 0, self.out)
         self.assertEqual(seen["after"], 200)
@@ -415,21 +438,16 @@ class Launch(Base, Http):
             time.sleep(0.5)
             rec = {"pid": p.pid, "start": sl.pid_start(p.pid), "host": socket.gethostname(), "port": port, "key": TOKEN}
             sl.write_json(sl.path(sl.DASH_LAUNCH), {"pages": [rec]})
-            self.assertEqual(sl.close_older_launches(True), [])
+            self.assertEqual(sl.close_older_launches(), [])
             self.assertIsNone(p.poll(), argv)
         self.assertFalse(sl.studio_lock_process(os.getpid()))
 
-    def test_a_confirmed_close_ends_older_launches_and_a_plain_launch_spares_a_grant(self):
+    def test_a_new_open_closes_the_pages_older_opens_opened(self):
         p1, k1 = self.launch(port=free_port())
         rec1 = sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"][-1]
-        with mock.patch.object(sl, "_local_get", lambda port, route, key, timeout=2.0: (
-                200, {"ok": True, "pid": rec1["pid"], "grant": True}) if port == p1 else _real_get(port, route, key)):
-            p2, k2 = self.launch(port=free_port())      # a plain launch leaves a page with a grant alone
-            self.assertTrue(sl.pid_alive(rec1["pid"]))
-        pages = sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"]
-        self.assertEqual([x["port"] for x in pages], [p1, p2])
-        self.assertEqual(sl.close_older_launches(True), [])
-        self.assertTrue(wait_for(lambda: not any(alive(x["pid"]) for x in pages), 20))
+        p2, k2 = self.launch(port=free_port())
+        self.assertTrue(wait_for(lambda: not alive(rec1["pid"]), 20))
+        self.assertEqual([x["port"] for x in sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"]], [p2])
 
 
 def alive(pid):
@@ -440,9 +458,6 @@ def alive(pid):
         except (ChildProcessError, OSError):
             pass
     return sl.pid_alive(pid)
-
-
-_real_get = sl._local_get
 
 
 class Open(Base):

@@ -2481,7 +2481,6 @@ def _remove_quiet(p):
 
 
 _DASH_KEY_SLOT = []
-DASHBOARD_HANDOVER = {}
 
 
 def _dashboard_key_kept():
@@ -2495,7 +2494,6 @@ def _dashboard_key_kept():
     p = path("dashboard.key.%s" % was)
     d = _read_json(p) or {}
     key = str(d.get("key") or "") if isinstance(d, dict) else ""
-    DASHBOARD_HANDOVER["person"] = d.get("person") if isinstance(d, dict) else None   # checked by its signature
     last = d.get("last") if isinstance(d, dict) else None
     if isinstance(last, (int, float)) and not isinstance(last, bool) and math.isfinite(last) and \
             0 <= time.time() - last < 24 * 3600:
@@ -6231,9 +6229,9 @@ def dashboard_command():
 
 
 def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, touch=None):
-    """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}: True only once the person confirmed
-    at their own terminal that this run is theirs (a dashboard started with --foreground), which lets every page of it
-    reorder the line. Otherwise each page load is its own session (a secret held only in that page's memory), and a
+    """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}, which lets every page of this server
+    reorder the line; Studio Lock itself always passes False (a key reaches any program that can read it). Each page
+    load is its own session (a secret held only in that page's memory), and a
     session may reorder only once the person typed that session's check code into the console of the reorder launch
     that started this page (DashSessions; nothing over HTTP can start or answer that proof). `phone`: the dashboard's Phone link (DashPhone; the
     running dashboard's, for its port), or None for a page without it. `touch`: called with the session on every
@@ -6417,32 +6415,12 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
 DASH_HANDOVER_SECONDS = 60
 
 
-def dashboard_person_sig(token, stamp):
-    """What a restarting dashboard hands over to say its run was the person's: the key and the time, signed with
-    person.key, so a file an agent writes for the hand-over doesn't make its own dashboard the person's, and an old
-    hand-over can't be played again later."""
-    import hmac
-    key = person_key()
-    return hmac.new(key, ("dashboard-person\n%s\n%d" % (token, int(stamp))).encode("utf-8"), "sha256").hexdigest() \
-        if key else None
-
-
-def dashboard_person_kept(token, given):
-    """Was the hand-over a person's run (signed, and made in the last minute)?"""
-    import hmac
-    if not isinstance(given, dict) or not isinstance(given.get("time"), (int, float)) or \
-            isinstance(given.get("time"), bool) or not math.isfinite(given["time"]):
-        return False
-    sig = dashboard_person_sig(token, given["time"])
-    return bool(sig) and abs(time.time() - given["time"]) <= DASH_HANDOVER_SECONDS and \
-        hmac.compare_digest(str(given.get("sig") or ""), sig)
-
-
 def dashboard(cfg_path, port, open_browser):
-    """`dashboard --foreground`: the page in this terminal until Ctrl+C, as before version 4's background page. The
-    word typed here at the start lets every page of this run reorder the line."""
+    """`dashboard --foreground`: the page in this terminal until Ctrl+C, as before version 4's background page. It never
+    lets anyone reorder the line (its key reaches every program that can read it): reordering is only through the
+    reorder console (dashboard_reorder_launch). Pair a phone still asks at this terminal."""
     token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
-    person = {"on": dashboard_person_kept(token, DASHBOARD_HANDOVER.pop("person", None))}
+    person = {"on": False}
     phone = _DASH_PHONE[port] = DashPhone(cfg_path).start()   # opens nothing while Phone link is off
 
     def serve():
@@ -6456,14 +6434,6 @@ def dashboard(cfg_path, port, open_browser):
     if open_browser:
         import webbrowser
         webbrowser.open(url)
-    if not person["on"]:                                # the page works meanwhile; reordering waits for the word
-        with CONFIRM_LOCK:                              # one question at a time at this terminal
-            ok, why = person_confirms("let this dashboard reorder the line (drag and drop on its Queue view)",
-                                      does="reorders the line")
-        person["on"] = ok
-        print("Studio Lock dashboard: %s" % ("you can reorder the line from the page." if ok else
-                                             "reordering is off (%s). The rest of the page works." % why))
-        sys.stdout.flush()
     try:
         while True:
             time.sleep(1)
@@ -6476,10 +6446,7 @@ def dashboard(cfg_path, port, open_browser):
                 server.server_close()
                 slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
                 keep = path("dashboard.key.%s" % slot)          # in a private file, never the environment
-                now_ = int(time.time())
-                write_json(keep, dict({"key": token}, **({"person": {"sig": dashboard_person_sig(token, now_),
-                                                                     "time": now_}} if person["on"] else {})))
-                #                                                  (other programs can read an environment)
+                write_json(keep, {"key": token})        # (other programs can read an environment)
                 phone.close()                           # a pairing's QR code lives only in this process
                 restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
                 _remove_quiet(keep)
@@ -6816,9 +6783,9 @@ def python_of_this_install(py):
         os.path.isfile(real)
 
 
-def studio_lock_process(pid, kinds=("page", "launch")):
+def studio_lock_process(pid, kinds=("page",)):
     """True only if the process runs this very file (its script argument is own_script()) with a Python this
-    installation uses, as a dashboard page (page: `dashboard --serve`; launch: `dashboard --open`) or the service."""
+    installation uses, as a background dashboard page (page: `dashboard --serve`) or the service (service)."""
     got = split_argv(process_argv(pid) or [])
     me = own_script()
     if not got or not me or not _same_file(got[1], me):
@@ -6827,7 +6794,6 @@ def studio_lock_process(pid, kinds=("page", "launch")):
     if not python_of_this_install(py):
         return False
     return ("page" in kinds and rest[:2] == ["dashboard", "--serve"]) or \
-        ("launch" in kinds and rest[:2] == ["dashboard", "--open"]) or \
         ("service" in kinds and rest[:2] == ["service", "run"])
 
 
@@ -6841,7 +6807,7 @@ def page_process_ok(d, kinds=("page", "service")):
         return False
     if proc_gone(pid, d.get("start")) or not studio_lock_process(pid, kinds):
         return False
-    got = tcp_info({pid})                               # (unreadable for an undumpable launch page: the key decides)
+    got = tcp_info({pid})                               # (when it can't be read, the page's key decides)
     if got and pid in got and port not in got[pid].get("listen", []):
         return False
     code, alive = _local_get(port, "/api/alive", str(d.get("key") or ""))
@@ -6876,11 +6842,18 @@ class DashSessions:
                  "mismatch": "The words didn't match, so nothing was granted and this page closed.",
                  "again": "A second answer came, so everything was revoked and this page closed."}
 
-    def __init__(self, checks=False):
+    def __init__(self, checks=False, on_stop=None):
         self.lock = threading.Lock()
         self.s = collections.OrderedDict()
         self.made = collections.deque()
         self.checks, self.loads, self.answered, self.stopped = checks, 0, False, None
+        self.on_stop = on_stop                          # called once something stops the page (it closes)
+
+    def _stop(self, why):
+        self.stopped = why
+        self._revoke()
+        if self.on_stop:
+            self.on_stop()
 
     @staticmethod
     def _key(sid):
@@ -6898,8 +6871,7 @@ class DashSessions:
                     return None, None
                 self.loads += 1
                 if self.loads > 1:                      # a second load before the answer: stop everything
-                    self.stopped = "reload"
-                    self._revoke()
+                    self._stop("reload")
                     return None, None
                 a = secrets.choice(CHECK_WORDS)
                 b = secrets.choice([w for w in CHECK_WORDS if w != a])
@@ -6929,8 +6901,7 @@ class DashSessions:
             if self.stopped:
                 return "stopped"
             if self.answered:
-                self.stopped = "again"
-                self._revoke()
+                self._stop("again")
                 return "again"
             self.answered = True
             hits = [e for e in self.s.values() if e["check"] is not None and
@@ -6938,11 +6909,10 @@ class DashSessions:
             for e in self.s.values():
                 e["check"] = None                       # no code counts twice
             if not self.s:
-                self.stopped = "mismatch"
+                self._stop("mismatch")
                 return "unloaded"
             if len(hits) != 1:
-                self.stopped = "mismatch"
-                self._revoke()
+                self._stop("mismatch")
                 return "mismatch"
             hits[0]["grant"] = True
         audit("setting", "a dashboard page the person opened may reorder the line until it closes",
@@ -6978,10 +6948,10 @@ class DashPage:
         self.person = person if person is not None else {"on": False}
         self.phone, self.idle_after = phone, idle if idle is not None else dash_idle_seconds()
         self.record = record
-        self.sessions = DashSessions(checks=by == "reorder")
+        self.ended = threading.Event()
+        self.sessions = DashSessions(checks=by == "reorder", on_stop=self.ended.set)
         self.last = time.time()
         self.server = None
-        self.ended = threading.Event()
 
     def touch(self, sid=None):
         if self.by != "reorder" or not self.sessions.any_grant() or self.sessions.granted(sid):
@@ -7055,23 +7025,16 @@ def stop_page_process(pid):
         pass
 
 
-def close_older_launches(confirmed):
-    """A new --open closes the pages earlier --open launches opened (all of them when `confirmed`, else only those
-    that hold no grant). Only page processes a launch recorded itself, confirmed as Studio Lock's own by their
-    arguments and by the page's key, are ever stopped: never the service, never a background page, never a reorder
-    console's page (it is never recorded: it lives in the person's console and ends with it)."""
+def close_older_launches():
+    """A new --open closes the pages earlier --open launches opened. Only page processes a launch recorded itself,
+    confirmed as Studio Lock's own by their arguments and by the page's key, are ever stopped: never the service,
+    never a background page, never a reorder console's page (it is never recorded: it lives in the person's console
+    and ends with it)."""
     d = _read_json(path(DASH_LAUNCH)) or {}
-    keep = []
     for x in d.get("pages") if isinstance(d.get("pages"), list) else []:
-        if not isinstance(x, dict) or x.get("host") != socket.gethostname() or \
-                not page_process_ok(x, kinds=("page",)):
-            continue
-        alive = _local_get(int(x["port"]), "/api/alive", str(x.get("key") or ""))[1] or {}
-        if confirmed or alive.get("grant") is False:
+        if isinstance(x, dict) and x.get("host") == socket.gethostname() and page_process_ok(x):
             stop_page_process(x["pid"])
-        else:
-            keep.append(x)
-    return keep
+    return []
 
 
 def _pause(seconds=20):
@@ -7117,7 +7080,7 @@ def dashboard_launch(cfg_path, port, wait=25.0, opener=None):
         print("studio_lock: the dashboard wasn't opened: %s isn't yours alone (owned by you, in a folder only you "
               "can change), so Studio Lock won't start it in the background." % SCRIPT_FILE)
         return 1
-    keep = close_older_launches(False)
+    keep = close_older_launches()
     if not _port_free(port):
         port = _free_port()
     key = secrets.token_urlsafe(24)
@@ -7169,51 +7132,14 @@ def _ask_until(prompt, seconds, stop):
     """A line typed at this console within `seconds`, or None (also as soon as `stop` is set). Only this computer's
     own terminal in the foreground, like person_confirms."""
     try:
-        if IS_WIN:
-            import msvcrt
-            with open("CONOUT$", "w", encoding="utf-8", errors="replace") as out:
-                out.write(prompt)
-                out.flush()
-                got, end = "", time.time() + seconds
-                while time.time() < end and not stop.is_set():
-                    if not msvcrt.kbhit():
-                        time.sleep(0.05)
-                        continue
-                    ch = msvcrt.getwch()
-                    if ch in "\r\n":
-                        out.write("\n")
-                        return got
-                    if ch == "\x03":
-                        break
-                    got = got[:-1] if ch == "\b" else got + ch
-                    msvcrt.putwch(ch)
-                out.write("\n")
-            return None
-        import select
-        fd = os.open("/dev/tty", os.O_RDWR | getattr(os, "O_NOCTTY", 0))
-        try:
-            if not os.isatty(fd) or os.tcgetpgrp(fd) != os.getpgrp():
-                return None
-            os.write(fd, prompt.encode("utf-8"))
-            buf, end = b"", time.time() + seconds
-            while b"\n" not in buf and time.time() < end and not stop.is_set():
-                if not select.select([fd], [], [], 0.3)[0]:
-                    continue
-                chunk = os.read(fd, 256)
-                if not chunk:
-                    break
-                buf += chunk
-            if b"\n" not in buf:
-                os.write(fd, b"\n")
-                return None
-            return buf.split(b"\n")[0].decode("utf-8", "replace")
-        finally:
-            os.close(fd)
+        return _ask_console(prompt, seconds, stop) if IS_WIN else _ask_tty(prompt, seconds, "/dev/tty", True, stop)
     except (OSError, ImportError, ValueError):
         return None
 
 
-REORDER_PROMPT = ("Type the two words shown on the Studio Lock page you just opened. If you reloaded the page or see "
+REORDER_PROMPT = ("Type the two words shown on the Studio Lock page you just opened, only if your browser's address "
+                  "bar shows exactly http://127.0.0.1:%d/ (then ?t= and the key). Not 127.0.0.2, not localhost, not "
+                  "another number after the colon: then close this and start again. If you reloaded the page or see "
                   "more than one, close this and start again. Studio Lock never shows the words anywhere else, "
                   "including in this window.\nThe two words: ")
 
@@ -7244,13 +7170,13 @@ def dashboard_reorder_launch(cfg_path, port, opener=None, ask=None, hold=None):
     try:
         url = "http://127.0.0.1:%d/?t=%s" % (port, key)
         shown = _open_browser(url, opener)
-        print("Studio Lock: %s. Keep this window open while you reorder: closing it closes that page (it also "
-              "closes after %d minutes unused).\n" % (
-                  "a page opened in your browser" if shown else "open %s in your browser" % url,
+        print("Your Studio Lock page is at http://127.0.0.1:%d/ (%s). Keep this window open while you reorder: "
+              "closing it closes that page (it also closes after %d minutes unused).\n" % (
+                  port, "opened in your browser" if shown else "open %s in your browser" % url,
                   DASH_IDLE_SECONDS // 60))
         sys.stdout.flush()
-        typed = ask(REORDER_PROMPT, DASH_TYPE_SECONDS) if ask else _ask_until(REORDER_PROMPT, DASH_TYPE_SECONDS,
-                                                                                page.ended)
+        prompt = REORDER_PROMPT % port
+        typed = ask(prompt, DASH_TYPE_SECONDS) if ask else _ask_until(prompt, DASH_TYPE_SECONDS, page.ended)
         if page.sessions.stopped == "reload":
             got = "stopped"
         elif typed is None:
@@ -9627,7 +9553,9 @@ def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does=
     return True, None
 
 
-def _ask_tty(prompt, seconds, tty, check_terminal):
+def _ask_tty(prompt, seconds, tty, check_terminal, stop=None):
+    """A line typed at this terminal within `seconds` (in the foreground, with check_terminal), or None; also None
+    as soon as `stop` (an Event) is set."""
     import select
     fd = os.open(tty, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
     try:
@@ -9635,9 +9563,9 @@ def _ask_tty(prompt, seconds, tty, check_terminal):
             return None
         os.write(fd, prompt.encode("utf-8"))
         buf, end = b"", time.time() + seconds
-        while b"\n" not in buf and time.time() < end:
-            if not select.select([fd], [], [], max(0.0, end - time.time()))[0]:
-                break
+        while b"\n" not in buf and time.time() < end and not (stop and stop.is_set()):
+            if not select.select([fd], [], [], max(0.0, min(0.3, end - time.time())))[0]:
+                continue
             chunk = os.read(fd, 256)
             if not chunk:
                 break
@@ -9662,13 +9590,13 @@ def _win_console_in():
         return False
 
 
-def _ask_console(prompt, seconds):
+def _ask_console(prompt, seconds, stop=None):
     import msvcrt
     with open("CONOUT$", "w", encoding="utf-8", errors="replace") as out:
         out.write(prompt)
         out.flush()
         got, end = "", time.time() + seconds
-        while time.time() < end:
+        while time.time() < end and not (stop and stop.is_set()):
             if not msvcrt.kbhit():
                 time.sleep(0.05)
                 continue

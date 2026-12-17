@@ -525,58 +525,33 @@ class PersonSession(Base):
         super().setUp()
         self.in_home()
 
-    def run_dashboard(self, confirmed):
-        seen = {}
+    def run_dashboard(self, handed=None):
+        seen, asked = {}, []
 
         class Fake:
             def serve_forever(self):
                 pass
 
         def fake_server(cfg_path, port, token, person):
-            seen["person"] = person
+            seen["person"], seen["token"] = person, token
             return Fake()
         with mock.patch.object(sl, "dashboard_server", fake_server), \
-                mock.patch.object(sl, "person_confirms", lambda what, **k: (confirmed, None if confirmed else "no")), \
+                mock.patch.object(sl, "person_confirms", lambda what, **k: asked.append(what) or (True, None)), \
                 mock.patch.object(sl, "script_changed", side_effect=KeyboardInterrupt), \
                 mock.patch("sys.stdout"):
             sl.dashboard(sl.config_path(), free_port(), False)
-        return seen["person"]["on"]
+        return seen, asked
 
-    def test_only_a_confirmed_start_may_reorder(self):
-        self.assertTrue(self.run_dashboard(True))
-        self.assertFalse(self.run_dashboard(False))
+    def test_the_foreground_page_never_grants_reordering(self):
+        seen, asked = self.run_dashboard()
+        self.assertFalse(seen["person"]["on"])          # its key reaches every program that can read it
+        self.assertEqual(asked, [])                     # so it doesn't even ask: reordering is the reorder console's
 
-    def test_a_strange_hand_over_time_is_simply_not_the_persons(self):
-        sl.person_key(create=True)
-        for t in (float("nan"), float("inf"), -float("inf"), True, "1", None):
-            self.assertFalse(sl.dashboard_person_kept(TOKEN, {"sig": "0" * 64, "time": t}), t)
-
-    def test_a_handed_over_flag_counts_only_when_signed(self):
-        sl.person_key(create=True)
-        t = int(time.time())
-        sig = sl.dashboard_person_sig(TOKEN, t)
-        self.assertTrue(sig)
-        self.assertNotEqual(sig, sl.dashboard_person_sig("other" * 8, t))
-        old = t - 3600
-        for given, want in (("forged", False), ({"sig": "0" * 64, "time": t}, False),
-                            ({"sig": sl.dashboard_person_sig(TOKEN, old), "time": old}, False),   # an old one, again
-                            ({"sig": sig, "time": t}, True)):
-            sl.write_json(sl.path("dashboard.key.4242"), {"key": TOKEN, "person": given})
-            with mock.patch.dict(os.environ, {"STUDIO_LOCK_DASHBOARD_KEY_FROM": "4242"}), \
-                    mock.patch.object(sl, "person_confirms", lambda what, **k: (False, "no")):
-                seen = {}
-
-                class Fake:
-                    def serve_forever(self):
-                        pass
-
-                def fake_server(cfg_path, port, token, person, seen=seen):
-                    seen["person"], seen["token"] = person, token
-                    return Fake()
-                with mock.patch.object(sl, "dashboard_server", fake_server), \
-                        mock.patch.object(sl, "script_changed", side_effect=KeyboardInterrupt), mock.patch("sys.stdout"):
-                    sl.dashboard(sl.config_path(), free_port(), False)
-            self.assertEqual((seen["token"], seen["person"]["on"]), (TOKEN, want))
+    def test_a_restart_hands_over_the_key_and_nothing_more(self):
+        sl.write_json(sl.path("dashboard.key.4242"), {"key": TOKEN, "person": {"sig": "0" * 64, "time": time.time()}})
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_DASHBOARD_KEY_FROM": "4242"}):
+            seen, asked = self.run_dashboard()
+        self.assertEqual((seen["token"], seen["person"]["on"]), (TOKEN, False))
 
 
 class Ports(Base):
