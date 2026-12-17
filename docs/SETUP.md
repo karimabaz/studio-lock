@@ -146,8 +146,10 @@ Setup also adds hooks that tell Studio Lock which AI agent sessions are active o
 `studio_lock agents` (or `agents --json`), the report's `agents` field (DASHBOARD.md), the dashboard's Agents card and
 the B7 Launcher on a phone (through the Phone link) show it. Setup's output says so in one line ("Share agent state
 with Studio Lock (working, waiting, done; never what you or the agent wrote)"), and its diff shows every entry first.
-`setup --no-agent-state` sets up everything else without them; `setup --undo` removes them like every other marked
-entry.
+`setup --no-agent-state` sets up everything else without them, and takes out state hooks an earlier setup added
+(as undo cuts them: everyone else's entries and formatting stay, and an event list goes only if setup made it);
+`setup --undo` removes them like every other marked entry. Each run brings Studio Lock's own entries to exactly what
+that run wants and says what it took out.
 
 | State | Shown as | Means |
 |---|---|---|
@@ -171,7 +173,7 @@ its name looks like an agent (`claude`, `node`, `codex`, `cursor`, `cursor-agent
 Windows and macOS (no cheap check), fall back to the 6 hours.
 
 **A loader of their own: fast, and independent of studio_lock.py.** A state hook runs
-`PYTHON -I -S -c CODE STUDIO_LOCK_HOME EVENT studio-lock:setup SECONDS`, where CODE is about 3 KB of plain Python kept
+`PYTHON -I -S -c CODE STUDIO_LOCK_HOME EVENT studio-lock:setup SECONDS`, where CODE is about 5 KB of plain Python kept
 in studio_lock.py (`AGENT_STATE_SRC` and `AGENT_STATE_RUN`; Studio Lock runs the same `record` code itself). It
 doesn't load studio_lock.py, so it takes about 20 ms on Linux and keeps working while that file is missing, broken or
 being replaced. If Studio Lock's home folder is gone, it writes nothing. It reads the input whole (up to 8 MB is
@@ -183,11 +185,18 @@ that is itself gone, or something that ends the process from outside, is the she
 as non-blocking. Inside Cursor, which also runs the hooks in `~/.claude/settings.json`, the Claude Code state hooks
 exit 1 ("logged, and the action proceeds") and write nothing, so a Cursor session isn't counted twice. The command
 line holds no double quote, `$`, backtick, `%`, `!` or backslash, and its paths are quoted like the other hooks'.
+The hook and the report never follow a link or wait on a pipe planted in Studio Lock's home: `agents` must be a real
+folder (checked without following links; the hook writes nothing and changes no permissions otherwise), and each
+session file is opened without following links and without blocking, must be a regular file, and is read only up to
+4 KB. Anything else is skipped. A session "seen" more than 5 minutes in the future is dropped. Owner labels lose
+control and format characters (Unicode Cc and Cf: line breaks, bidi overrides, zero-width marks) wherever they are
+made or shown.
 
 **Claude Code's version decides some events.** Claude Code before 2.1.101 ignores a whole `~/.claude/settings.json`
 (the person's permission rules included) when it names a hook event it doesn't know, and versions up to 2.1.331 open
-a dialog at start for one; the IDE extensions, the desktop app and Agent SDK programs read the same file and may run
-older code. So setup asks `claude --version` and writes:
+a dialog at start for one. The same file is read by IDE extensions and Agent SDK programs, which may bundle a Claude
+Code older than the `claude` on PATH; setup can't see those versions. So setup decides conservatively: it asks
+`claude --version` and writes:
 
 | Event | Only for Claude Code | Changelog |
 |---|---|---|
@@ -195,12 +204,15 @@ older code. So setup asks `claude --version` and writes:
 | `StopFailure` | 2.1.101 or newer (the event came in 2.1.78) | 2.1.78: "Added `StopFailure` hook event"; 2.1.101: "an unrecognized hook event name in `settings.json` no longer causes the entire file to be ignored" |
 | `Interrupt` | 2.1.335 or newer | 2.1.335: "Added an `Interrupt` hook event"; 2.1.332 notes that older versions open "a dialog at start" for an event they don't know |
 
-When `claude` isn't on PATH or doesn't say its version, all three are left out (no "needs you" state, and an
-interrupted or failed turn shows working until the next event), and setup says so in one line. Running setup again
-after updating Claude Code adds them. The manifest records the version and what was left out; undo doesn't depend on
-it. Source: the Claude Code changelog,
+When `claude` isn't on PATH, doesn't say its version, or several different `claude` programs are on PATH, all three
+are left out (no "needs you" state, and an interrupted or failed turn shows working until the next event), and setup
+says so in one line. Running setup again after updating Claude Code adds them, and running it with an older Claude Code
+takes out what that version doesn't know, so the file and the note always agree. The manifest records the version and
+what was left out; undo doesn't depend on it. If an IDE extension or SDK program on this computer runs an older Claude
+Code, run setup with that version's `claude` first on PATH. Source: the Claude Code changelog,
 [github.com/anthropics/claude-code/blob/main/CHANGELOG.md](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md),
-checked 2026-12-16. Codex ignores events it doesn't know, so it needs no such check.
+checked 2026-12-16. Codex's hooks page doesn't say what Codex does with an event it doesn't know; every Codex event
+setup writes is on that page today.
 
 | Tool | Event (matcher) | State | Source (checked 2026-12-16) |
 |---|---|---|---|
@@ -216,7 +228,7 @@ checked 2026-12-16. Codex ignores events it doesn't know, so it needs no such ch
 | Codex | `Stop` | done | same |
 | Codex | `Interrupt` | done | same |
 | Codex | `SessionEnd` (also after 30 idle minutes outside a client) | ended | same |
-| Cursor | `beforeSubmitPrompt` | working | [cursor.com/docs/hooks](https://docs.grok.com/build/agents-window/hooks.md) (redirects there) |
+| Cursor | `beforeSubmitPrompt` | working | [docs.grok.com/build/agents-window/hooks](https://docs.grok.com/build/agents-window/hooks.md) (cursor.com/docs/hooks redirects there) |
 | Cursor | `stop` | done | same |
 | Cursor | `sessionEnd` | ended | same |
 
@@ -241,7 +253,8 @@ Notes on each:
 
 **Folder names.** Owner labels show a folder's last name (in the report, the dashboard and on a phone). To show
 something else, add `"owner_aliases": {"secret-client": "client-a"}` to `config.json` (folder names in lowercase).
-It applies to jobs' owners and agent sessions alike, and is off until set.
+It changes only what is shown (status, `agents`, the report's agent list, the dashboard and a phone), never who owns
+a job: ownership, cancel and every permission check use the real folder name. Off until set.
 
 An MCP server is optional. Setup doesn't write MCP settings, because those files often hold other servers' tokens. If
 a tool needs one, add a stdio server named `studio-lock` that runs `<python> <path>/studio_lock.py mcp`.

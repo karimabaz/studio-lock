@@ -5232,7 +5232,7 @@ def status_text(cfg):
             " %s" % j["gpu_card"] if j.get("gpu_card") else "")
     for j in s["running"]:
         lines.append("  running  %-16s %s (%s, %d core%s, %.0f GB%s)%s" % (
-            j["owner"], j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"], gfx(j),
+            shown_owner(j["owner"]), j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"], gfx(j),
             ", %.0f min past its estimate" % j["late_minutes"] if j["late_minutes"] > 30 else ""))
         if j.get("paused"):
             lines.append("           paused (not stopped): %s. It resumes by itself." % j.get("paused_why"))
@@ -5244,7 +5244,7 @@ def status_text(cfg):
                              "stuck-after MINUTES`.")))
     for j in s["waiting"]:
         lines.append("  waiting  #%d %-16s %s for %.0f min [%s]%s" % (
-            j["position"], j["owner"], j["job"], j["minutes"], j["name"], " (overnight lane)" if j.get("lane") ==
+            j["position"], shown_owner(j["owner"]), j["job"], j["minutes"], j["name"], " (overnight lane)" if j.get("lane") ==
             "overnight" else ""))
         lines.append("           priority %.1f: %s" % (j["score"], j["priority"]))
     if s.get("lockdown"):
@@ -6706,10 +6706,9 @@ def infer_owner(env=None):
     if env.get("STUDIO_LOCK_OWNER"):
         return env["STUDIO_LOCK_OWNER"]
     try:
-        folder = os.path.basename(os.getcwd().rstrip("/\\")).lower() or "home"
+        folder = clean_label(os.path.basename(os.getcwd().rstrip("/\\")).lower()) or "home"
     except OSError:
         folder = "home"
-    folder = owner_aliases().get(folder, folder)       # config "owner_aliases": a name to show for a folder
     agent = next((a for k, a in AGENT_ENV if env.get(k)), None) or parent_agent()
     return "%s@%s" % (agent, folder) if agent else folder
 
@@ -13890,14 +13889,18 @@ def setup_hook_role(command):
         mark = re.escape(SETUP_MARK)
         state = (AGENT_STATE_HOOK_CODE,) + tuple(AGENT_STATE_OLD_HOOK_CODES)
         _SHAPES.clear()
+        # a program or path: quoted without a quote, $, backtick or control character; or bare without any of those,
+        # a space, or ' ; & | < > ( ); matched to the end (\\Z, so no trailing line break slips through)
+        tok = r'(?:"[^"$`\x00-\x1f\x7f]*"|[^\s"\'$`;&|<>()\x00-\x1f\x7f]+)'
+        qtok = r'"[^"$`\x00-\x1f\x7f]*"'
         _SHAPES[codes] = [                              # the agent state hook: its own loader, Studio Lock's home
-            re.compile(r'^(?:"[^"\n]*"|[^\s"]+) -I -S -c "(?:%s)" (?:"[^"\n]*"|[^\s"]+) (agent-state:[a-z]+:[a-z]+) '
-                       r'%s \d+(?:\.\d+)?$' % ("|".join(re.escape(c) for c in state), mark)),
-            re.compile(r'^(?:"[^"\n]*"|[^\s"]+) -I -c "(?:%s)" "[^"\n]*" ([a-z][a-z0-9-]*) %s(?: \d+(?:\.\d+)?)?$' % (
-                "|".join(re.escape(c) for c in codes), mark)),
-            re.compile(r'^"[^"\n]*" -I -c "import os,sys,runpy;p=\'[^\'\n]*\';os\.path\.isfile\(p\) or '
+            re.compile(r'^%s -I -S -c "(?:%s)" %s (agent-state:[a-z]+:[a-z]+) %s \d+(?:\.\d+)?\Z' % (
+                tok, "|".join(re.escape(c) for c in state), tok, mark)),
+            re.compile(r'^%s -I -c "(?:%s)" %s ([a-z][a-z0-9-]*) %s(?: \d+(?:\.\d+)?)?\Z' % (
+                tok, "|".join(re.escape(c) for c in codes), qtok, mark)),
+            re.compile(r'^%s -I -c "import os,sys,runpy;p=\'[^\'\x00-\x1f\x7f]*\';os\.path\.isfile\(p\) or '
                        r'sys\.exit\(0\);sys\.argv=\[p,\'hook\',\'([a-z][a-z0-9-]*)\',\'%s\'\];'
-                       r'runpy\.run_path\(p,run_name=\'__main__\'\)"$' % mark)]
+                       r'runpy\.run_path\(p,run_name=\'__main__\'\)"\Z' % (qtok, mark))]
     for rx in _SHAPES[codes]:
         m = rx.match(command)
         if m:
@@ -14012,6 +14015,47 @@ def setup_json_add(text, fmt, agent_state=True):
             continue
         put(lst, entry)
     return text, spans, created
+
+
+def setup_json_prune(text, fmt, agent_state=True, created_before=()):
+    """(new text, [events]): Studio Lock's own hook entries that this run doesn't want (agent state turned off with
+    --no-agent-state, or an event this Claude Code is too old for) cut out as text, as undo cuts them, so everyone
+    else's entries and formatting stay. An event list emptied by that goes too, but only when setup made it (in
+    created_before, from the hints); a list the person had stays. Only commands setup_hook_role recognizes count."""
+    entries = _hook_entries(fmt) if agent_state else _hook_entries(fmt, False)
+    wanted = set((e, r) for e, x in entries for r in _roles(x))
+    created_before = set(k for k in created_before or () if isinstance(k, str))
+    emptied, removed = set(), []
+    while True:
+        root = setup_jparse(text)
+        hooks = _jget(root, "hooks")
+        if hooks is None or hooks.kind != "obj":
+            return text, removed
+        cut = None
+        for event, (_, lst) in zip(hooks.keys, hooks.items):
+            if lst.kind != "arr":
+                continue
+            for i, (_, item) in enumerate(lst.items):
+                v = _jtext_value(text, item)
+                hs = [v] if _ours(v) else v["hooks"] if _has_ours(v) else []
+                bad = [k for k, h in enumerate(hs) if _ours(h) and (event, setup_hook_role(h["command"])) not in wanted]
+                if not bad:
+                    continue
+                if _ours(v) or len(bad) == len(hs):
+                    cut = _jcut_item(text, lst, i)
+                    if len(lst.items) == 1:
+                        emptied.add(event)
+                else:
+                    cut = _jcut_item(text, _jget(item, "hooks"), bad[0])
+                removed.append(event)
+                break
+            if cut is None and not lst.items and event in emptied and "hooks." + event in created_before:
+                cut = _jcut_item(text, hooks, hooks.index[event])
+            if cut is not None:
+                break
+        if cut is None:
+            return text, sorted(set(removed), key=removed.index)
+        text = cut
 
 
 def setup_json_remove(text, created=(), tidy=True):
@@ -14202,7 +14246,7 @@ def _decode(b):
         return None
 
 
-def setup_new_text(p, fmt, old, agent_state=True):
+def setup_new_text(p, fmt, old, agent_state=True, created_before=()):
     """{"new": text or None when nothing changes, "created": keys made, "note": why it was left alone, or None,
     "refreshed": what was brought up to date, or None}. Studio Lock's own text from an older build, or with another
     studio_lock.py path, is replaced where it stands."""
@@ -14248,15 +14292,18 @@ def setup_new_text(p, fmt, old, agent_state=True):
         r.update(new=new, created=created)
         return r
     try:
-        new, spans, created = setup_json_add(old, fmt, agent_state)
+        pruned, gone = setup_json_prune(old, fmt, agent_state, created_before)
+        new, spans, created = setup_json_add(pruned, fmt, agent_state)
     except ValueError as e:
         r["note"] = ("Studio Lock won't rewrite it (%s). To add the hooks yourself, see docs/SETUP.md" % (
             str(e)[:100]))
         return r
-    if spans:
+    if spans or gone:
         replaced = [x[2][len("replaced "):] for x in spans if len(x) > 2]
-        r.update(new=new, spans=spans, created=created,
-                 refreshed=("replaced Studio Lock's older hook for %s" % ", ".join(replaced)) if replaced else None)
+        said = (["replaced Studio Lock's older hook for %s" % ", ".join(replaced)] if replaced else []) + (
+            ["took out Studio Lock's hook%s it no longer sets up for %s" % ("s" if len(gone) > 1 else "",
+                                                                          ", ".join(gone))] if gone else [])
+        r.update(new=new, spans=spans, created=created, refreshed="; ".join(said) or None)
     return r
 
 
@@ -14403,6 +14450,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         print("studio_lock setup: %s" % e, file=out)
         return 2
     changes, share = [], []
+    hints = setup_manifest()["files"]                   # only to know which event lists an earlier setup made
     for p, fmt, who in targets:
         try:
             old_b = _read_bytes(p)
@@ -14414,7 +14462,8 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
             notes.append("%s isn't UTF-8 text, so it was left alone" % _shown(p))
             continue
         try:
-            r = setup_new_text(p, fmt, old, agent_state)
+            r = setup_new_text(p, fmt, old, agent_state,
+                               (hints.get(_setup_key(p)) or {}).get("created_keys") or ())
         except ValueError as e:
             if not fmt.endswith("hooks"):
                 print("studio_lock setup: %s" % e, file=out)
@@ -14441,7 +14490,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         v = setup_claude_version()
         notes.append("Claude Code %s, so its %s hook%s left out (an older Claude Code ignores a settings file that "
                      "names an event it doesn't know). Run setup again after updating Claude Code" % (
-                         "is %s" % ".".join(map(str, v)) if v else "didn't tell its version (`claude --version`)",
+                         "is %s" % ".".join(map(str, v)) if v else _CLAUDE_VERSION.get("why", "has no known version"),
                          " and ".join(agent_state_events("claude-hooks")[1]),
                          " was" if len(agent_state_events("claude-hooks")[1]) == 1 else "s were"))
     for n in notes:
@@ -14909,11 +14958,12 @@ AGENT_LABELS = {"working": "Working", "waiting": "Needs you: question or permiss
                 "ended": "Ended"}
 AGENT_STALE_SECONDS = 6 * 3600                  # no event for this long: the session drops out
 AGENT_ENDED_SECONDS = 15 * 60                   # an ended session shows this long, then drops out
+AGENT_FUTURE_SLACK = 5 * 60                     # a session seen further in the future than this is dropped
 AGENT_NAMES = {"claude": "claude-code", "codex": "codex", "cursor": "cursor"}
 AGENT_FILE_RE = re.compile(r"^[0-9a-f]{24}\.json$")
 # (event, matcher or None, state, timeout seconds, the oldest Claude Code that may be given the event or None).
 # Claude Code before 2.1.101 ignores a whole settings.json that names an event it doesn't know (the person's
-# permission rules included) and later versions up to about 2.1.334 complain at every start, so StopFailure (2.1.78)
+# permission rules included) and later versions up to 2.1.331 open a dialog at every start, so StopFailure (2.1.78)
 # and Interrupt (2.1.335) are written only for a Claude Code new enough, and Notification's matcher values need 2.0.37.
 # The Notification matcher keeps only the types that mean "a question or permission needs you", so the hook never
 # reads the notification; idle_prompt is left out (it only says again that the turn is done).
@@ -14936,7 +14986,7 @@ AGENT_STATE_LINE = "Share agent state with Studio Lock (working, waiting, done; 
 # about 20 ms and works while studio_lock.py is missing, broken or being replaced. Written without double quotes, $,
 # backticks, %, ! or backslashes, so it goes into a command line unchanged in sh, bash, cmd and PowerShell.
 AGENT_STATE_SRC = r"""
-import os, sys, json, time, hashlib
+import os, sys, json, time, hashlib, stat, unicodedata
 NAMES = {'claude': 'claude-code', 'codex': 'codex', 'cursor': 'cursor'}
 STATES = ('working', 'waiting', 'done', 'ended')
 SHELLS = ('sh', 'bash', 'dash', 'zsh', 'fish', 'ksh', 'mksh', 'busybox', 'env', 'timeout', 'nice')
@@ -14964,6 +15014,32 @@ def agent_pid():
     return None
 
 
+def clean(text):
+    return ''.join(c for c in text if unicodedata.category(c) not in ('Cc', 'Cf'))
+
+
+def read_small(p):
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+    try:
+        fd = os.open(p, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, 4097)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > 4096:
+        return None
+    try:
+        return json.loads(data.decode('utf-8'))
+    except ValueError:
+        return None
+
+
 def record(home, agent, state, data, t=None, make_home=False):
     if agent not in NAMES or state not in STATES or not isinstance(data, dict):
         return None
@@ -14974,35 +15050,35 @@ def record(home, agent, state, data, t=None, make_home=False):
     if not isinstance(folder, str) or not folder:
         roots = data.get('workspace_roots')
         folder = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else ''
-    name = os.path.basename(folder.rstrip('/' + chr(92))).lower()
-    name = ''.join(c for c in name if ord(c) > 31 and not ord(c) == 127)[:64] or 'home'
+    name = clean(os.path.basename(folder.rstrip('/' + chr(92))).lower())[:64] or 'home'
     if not os.path.isdir(home):
         if not make_home:
             return None
         os.makedirs(home, exist_ok=True)
     d = os.path.join(home, 'agents')
+    try:
+        os.mkdir(d, 0o700)
+    except FileExistsError:
+        pass
+    ld = os.lstat(d)
+    if not stat.S_ISDIR(ld.st_mode):
+        return None
+    if os.name == 'posix' and ld.st_mode & 0o077:
+        os.chmod(d, 0o700)
     key = hashlib.sha256(('studio-lock-agent' + chr(0) + agent + chr(0) + sid).encode('utf-8', 'replace'))
     p = os.path.join(d, key.hexdigest()[:24] + '.json')
     t = int(time.time() if t is None else t)
     since = t
-    try:
-        with open(p, encoding='utf-8') as f:
-            old = json.load(f)
+    old = read_small(p)
+    if old is not None:
         if isinstance(old, dict) and old.get('state') == state and isinstance(old.get('since'), int):
             since = old['since']
             if isinstance(old.get('seen'), int) and 0 <= t - old['seen'] < 60:
                 return p
-    except (OSError, ValueError):
-        pass
     rec = {'agent': NAMES[agent], 'owner': agent + '@' + name, 'state': state, 'since': since, 'seen': t}
     proc = None if state == 'ended' else agent_pid()
     if proc:
         rec['pid'], rec['pid_start'] = proc
-    try:
-        os.mkdir(d, 0o700)
-    except FileExistsError:
-        if os.name == 'posix' and os.stat(d).st_mode & 0o077:
-            os.chmod(d, 0o700)
     tmp = p + '.tmp.' + str(os.getpid()) + '.' + os.urandom(3).hex()
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -15024,7 +15100,7 @@ def record(home, agent, state, data, t=None, make_home=False):
         raise
     return p
 """
-# The rest of the hook command: read the input (at most 1 MB is kept, the rest is read and thrown away so the tool's
+# The rest of the hook command: read the input (at most 8 MB is kept, the rest is read and thrown away so the tool's
 # write never fails), skip Cursor's run of Claude Code's hooks (exit 1, "logged, the action proceeds"; Cursor's own
 # hooks report its sessions), record, and exit 0 by the deadline (the last argument) whatever happens inside Python.
 AGENT_STATE_RUN = r"""
@@ -15123,13 +15199,33 @@ def agents_dir():
 _CLAUDE_VERSION = {}
 
 
+def _claude_programs(first):
+    """Every distinct `claude` program on PATH (first: the one PATH picks)."""
+    seen = [os.path.normcase(os.path.realpath(first))]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        for n in ("claude", "claude.exe", "claude.cmd"):
+            c = os.path.join(d, n) if d and os.path.isabs(d) else None
+            if c and os.path.isfile(c) and os.access(c, os.X_OK):
+                r = os.path.normcase(os.path.realpath(c))
+                if r not in seen:
+                    seen.append(r)
+    return seen
+
+
 def setup_claude_version():
-    """Claude Code's version as a tuple, from `claude --version`, or None when claude isn't on PATH or doesn't say.
-    Asked once per process."""
+    """Claude Code's version as a tuple, from `claude --version`, or None when claude isn't on PATH, doesn't say, or
+    several different claude programs are on PATH (then which one a tool runs is unknown). IDE extensions and Agent SDK
+    programs may bundle their own, older Claude Code, which no check here can see (docs/SETUP.md). Asked once."""
     if "v" not in _CLAUDE_VERSION:
         v = None
+        _CLAUDE_VERSION["why"] = "didn't tell its version (`claude --version`)"
         try:
             prog = _which("claude")
+            if prog and len(_claude_programs(prog)) > 1:
+                _CLAUDE_VERSION["why"] = "is on PATH more than once, so which one runs is unknown"
+                prog = None
+            elif not prog:
+                _CLAUDE_VERSION["why"] = "isn't on PATH, so its version is unknown"
             if prog:
                 out = subprocess.run([prog, "--version"], capture_output=True, text=True, encoding="utf-8",
                                      errors="replace", timeout=15, stdin=subprocess.DEVNULL).stdout
@@ -15180,9 +15276,30 @@ def agent_state_record(agent, state, data, t=None):
 _ALIASES = {}
 
 
+def clean_label(text):
+    """An owner label without control or format characters (Cc, Cf: line breaks, bidi overrides, zero-width marks)."""
+    return _AGENT_NS["clean"](text) if isinstance(text, str) else text
+
+
+def shown_owner(owner):
+    """An owner as shown to the person (status, agents, the dashboard, a phone): clean, and with its folder's alias
+    from config.json's "owner_aliases" when one is set. Display only: ownership, cancel and every permission check
+    use the real owner."""
+    owner = clean_label(owner)
+    if not isinstance(owner, str):
+        return owner
+    who, at, folder = owner.partition("@")
+    aliases = owner_aliases()
+    if at and folder in aliases:
+        return "%s@%s" % (who, aliases[folder])
+    if not at and who in aliases:
+        return aliases[who]
+    return owner
+
+
 def owner_aliases():
-    """{folder name: what to show instead} from config.json's optional "owner_aliases", for jobs' owners and agent
-    sessions alike (off unless set). Read again when the file changes."""
+    """{folder name: what to show instead} from config.json's optional "owner_aliases" (off unless set), applied only
+    where owners are shown, never to who owns a job. Read again when the file changes."""
     p = config_path()
     try:
         key = (p, os.path.getmtime(p))
@@ -15208,17 +15325,19 @@ def agents_now(t=None, tidy_files=True, limit=500):
     d = agents_dir()
     files = []
     try:
+        if not stat.S_ISDIR(os.lstat(d).st_mode):
+            return []                                   # a link or anything else planted there: nothing is read
         with os.scandir(d) as it:
             for e in it:
-                if AGENT_FILE_RE.match(e.name):
+                if AGENT_FILE_RE.match(e.name) and e.is_file(follow_symlinks=False):    # regular files only
                     try:
-                        files.append((e.stat().st_mtime, e.path))
+                        files.append((e.stat(follow_symlinks=False).st_mtime, e.path))
                     except OSError:
                         pass
     except OSError:
         return []
     files.sort(reverse=True)
-    aliases, out = owner_aliases(), []
+    out = []
     for i, (mt, p) in enumerate(files):
         if i >= limit:
             if tidy_files and t - mt > AGENT_STALE_SECONDS:
@@ -15227,15 +15346,13 @@ def agents_now(t=None, tidy_files=True, limit=500):
                 except OSError:
                     pass
             continue
-        try:
-            with open(p, encoding="utf-8") as f:
-                rec = json.load(f)
-        except (OSError, ValueError):
-            continue                                    # mid-replace on Windows, or gone: next time
+        rec = _AGENT_NS["read_small"](p)                # no links, never a pipe, at most 4 KB
+        if rec is None:
+            continue                                    # mid-replace on Windows, gone, or not a session file
         ok = (isinstance(rec, dict) and rec.get("state") in AGENT_STATES and rec.get("agent") in AGENT_NAMES.values()
               and isinstance(rec.get("since"), int) and isinstance(rec.get("seen"), int)
               and isinstance(rec.get("owner"), str))
-        drop = not ok or t - rec["seen"] > AGENT_STALE_SECONDS or (
+        drop = not ok or t - rec["seen"] > AGENT_STALE_SECONDS or rec["seen"] > t + AGENT_FUTURE_SLACK or (
             rec["state"] == "ended" and t - rec["since"] > AGENT_ENDED_SECONDS) or (
             rec["state"] != "ended" and _agent_pid_gone(rec))
         if drop:
@@ -15245,8 +15362,7 @@ def agents_now(t=None, tidy_files=True, limit=500):
                 except OSError:
                     pass
             continue
-        who, _, folder = rec["owner"].partition("@")
-        owner = "%s@%s" % (who, aliases[folder]) if folder in aliases else rec["owner"]
+        owner = shown_owner(rec["owner"])
         out.append({"agent": rec["agent"], "owner": owner, "state": rec["state"], "since": rec["since"]})
     out.sort(key=lambda a: (-a["since"], a["owner"]))
     return out
@@ -15327,12 +15443,8 @@ def hook_main(argv):
         data = data if isinstance(data, dict) else {}
         cursor = "cursor_version" in data or bool(os.environ.get("CURSOR_VERSION") and not
                                                   os.environ.get("CLAUDECODE"))
-        if event.startswith("agent-state:"):
-            _, agent, state = (event.split(":") + ["", ""])[:3]
-            if agent == "claude" and cursor:
-                return 1                                # Cursor imports Claude hooks: "logged, proceeds"; its own
-            agent_state_record(agent, state, data)      # hooks report a Cursor session, so nothing is written here
-            return 0                                    # nothing on standard output, ever (some tools read it)
+        if event.startswith("agent-state:"):            # the agent state hooks run their own loader, never this
+            return 1 if cursor and event.startswith("agent-state:claude:") else 0
         if event in ("claude-pre-tool-use", "codex-pre-tool-use"):
             if cursor and event == "claude-pre-tool-use":
                 return 1
