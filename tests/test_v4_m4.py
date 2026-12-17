@@ -163,7 +163,7 @@ class Guard(Jobs):
         self.assertIn("the memory guard holds new starts: memory is critical (only 2.0 GB of 64 GB free)", out)
         code, out = self.cli("status")
         self.assertIn("MEMORY CRITICAL", out)
-        with open(os.path.join(self.home, "audit.jsonl")) as f:
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as f:
             self.assertIn("new jobs wait, running ones go on", f.read())
 
     def test_pauses_on_sustained_critical_memory_and_resumes_by_itself(self):
@@ -186,7 +186,7 @@ class Guard(Jobs):
         self.assertIsNone(sl.paused_item(h["id"]))
         self.assertTrue(self.moving(f))                   # running again
         self.assertNotIn("paused", self.read_board()["holds"][0])
-        with open(os.path.join(self.home, "audit.jsonl")) as a:
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as a:
             text = a.read()
         self.assertIn('"action": "pause"', text)
         self.assertIn('"action": "resume"', text)
@@ -214,7 +214,7 @@ class Guard(Jobs):
             sl.guard_tick(force=True)
             self.assertIsNone(sl.paused_item(h["id"]), settings)
             self.assertTrue(self.moving(f))
-        with open(os.path.join(self.home, "audit.jsonl")) as a:
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as a:
             self.assertIn('"done": false, "what": "pause a\'s', a.read())    # observe: what it would have done
 
     def test_ask_first_waits_for_the_person(self):
@@ -303,7 +303,7 @@ class Width(Base):
         self.assertIn("Width: sized to 12 of 12 shared cores (1 job running)", out)   # 16 cores, 4 kept for you
         self.assertIn("left as you set them: OMP_NUM_THREADS", out)
         self.assertIn("SEEN 12 3", out)
-        with open(os.path.join(self.home, "audit.jsonl")) as f:
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as f:
             self.assertIn('"action": "width"', f.read())
 
     def test_width_off_and_observe(self):
@@ -372,7 +372,7 @@ class Presence(Base):
         p = self.fresh()
         self.assertEqual(p["state"], "active")
         self.assertIn("camera", p["why"])
-        self.assertFalse(os.path.exists(os.path.join(self.home, "audit.jsonl")))   # never a timeline of the person
+        self.assertFalse(os.path.exists(os.path.join(self.home + "-private", "audit.jsonl")))   # never a timeline of the person
         self.signals(idle=None)
         self.assertEqual(self.fresh()["state"], "unknown")
         with open(os.path.join(self.home, "presence.json")) as f:
@@ -428,7 +428,7 @@ class Observe(Base):
         cfg = {}
         sl.check_leftovers(cfg, force=True)
         self.assertTrue(sl.pid_alive(child.pid))                      # observe-only: never stopped
-        with open(os.path.join(self.home, "audit.jsonl")) as f:
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as f:
             rows = [json.loads(x) for x in f]
         self.assertEqual([(r["action"], r["done"]) for r in rows], [("cleanup", False)])
         self.assertNotIn("sleep(60)", json.dumps(rows))               # never a command line
@@ -440,15 +440,15 @@ class Observe(Base):
         sl.set_mode("using", by="test")
         with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             sl.setting_command("observe", "on")
-        with open(os.path.join(self.home, "audit.jsonl")) as f:
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as f:
             text = f.read()
         self.assertIn("mode becomes using", text)
         self.assertIn("observe becomes on", text)
         self.assertEqual(sl.setting("observe"), "on")
         with mock.patch.object(sl, "AUDIT_ROTATE_BYTES", 10):
             sl.audit("test", "rotate token=abcdefgh123")
-        self.assertTrue(os.path.exists(os.path.join(self.home, "audit.jsonl.1")))   # rotated by size
-        with open(os.path.join(self.home, "audit.jsonl")) as f:
+        self.assertTrue(os.path.exists(os.path.join(self.home + "-private", "audit.jsonl.1")))   # rotated by size
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as f:
             self.assertIn("token=***", f.read())                           # redacted
 
 
@@ -457,7 +457,7 @@ class BreakGlass(Jobs):
         code, out = self.cli("break-glass")
         self.assertEqual(code, 1, out)
         self.assertIn("the glass is intact", out)
-        self.assertFalse(os.path.exists(os.path.join(self.home, "lockdown.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home + "-private", "lockdown.json")))
 
     def test_stops_what_studio_lock_started_and_locks_down_until_restore(self):
         p, f, h = self.job()
@@ -488,7 +488,7 @@ class BreakGlass(Jobs):
         self.assertIn("Nothing was queued", out)
         self.assertIn("LOCKED DOWN", self.cli("status")[1])
         self.assertEqual(self.cli("mode", "normal")[0], 1)     # only restore ends it
-        with open(os.path.join(self.home, "audit.jsonl")) as a:
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as a:
             self.assertIn("broke the glass: stopped 1 job", a.read())
         with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)):
             self.assertEqual(sl.restore(), 0)

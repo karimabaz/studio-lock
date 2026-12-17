@@ -33,24 +33,24 @@ class DashboardKeyAcrossRestarts(Jobs):
     the name it came in with."""
     def test_a_handed_over_key_is_handed_on_under_the_same_name(self):
         key = "k" * 32
-        sl.write_json(os.path.join(self.home, "dashboard.key.4242"), {"key": key})
+        sl.write_json(sl.private_file("dashboard.key.4242", None), {"key": key})     # the private folder
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_DASHBOARD_KEY_FROM": "4242"}):
             self.assertEqual(sl._dashboard_key_kept(), key)
         self.addCleanup(sl._DASH_KEY_SLOT.clear)
         self.assertEqual(sl._DASH_KEY_SLOT, ["4242"])
-        self.assertFalse(os.path.exists(os.path.join(self.home, "dashboard.key.4242")))   # read once, removed
+        self.assertFalse(os.path.exists(sl.private_file("dashboard.key.4242", None)))   # read once, removed
 
     def test_a_bad_name_or_key_is_ignored(self):
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_DASHBOARD_KEY_FROM": "../x"}):
             self.assertEqual(sl._dashboard_key_kept(), "")
-        sl.write_json(os.path.join(self.home, "dashboard.key.7"), {"key": "short"})
+        sl.write_json(sl.private_file("dashboard.key.7", None), {"key": "short"})
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_DASHBOARD_KEY_FROM": "7"}):
             self.assertEqual(sl._dashboard_key_kept(), "")
 
 
 class LockdownAndPause(Jobs):
     def test_an_unreadable_lockdown_file_counts_as_locked_down(self):
-        with open(os.path.join(self.home, "lockdown.json"), "w") as f:
+        with open(sl.person_path("lockdown.json"), "w") as f:
             f.write("{not json")
         self.assertTrue(sl.lockdown())
         self.assertTrue(sl.lockdown_refusal())

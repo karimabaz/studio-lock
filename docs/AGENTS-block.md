@@ -12,7 +12,10 @@ the computer stays usable. Below, `studio_lock` stands for `python3 /path/to/stu
   command twice while its ticket waits or runs.
 - `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
 - `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
-  makes and how to undo it (`studio_lock setup --undo`).
+  makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
+  --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
+- Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
+  `studio_lock setup` and start a new session; never run the job some other way to get around it.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop

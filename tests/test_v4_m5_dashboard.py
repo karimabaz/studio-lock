@@ -137,7 +137,7 @@ class Settings(Page):
         good = {"views": ["now"], "cards": ["running", "waiting"], "density": "compact", "theme": "dark"}
         code, body = self.http("/api/settings", good)
         self.assertEqual((code, json.loads(body)["error"]), (403, "person"))
-        self.assertFalse(os.path.exists(os.path.join(self.home, "dashboard-settings.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home + "-private", "dashboard-settings.json")))
 
     def test_now_running_and_waiting_can_never_be_hidden(self):
         self.person["on"] = True
@@ -163,7 +163,7 @@ class Settings(Page):
                 got += chunk
         code = int(got.split()[1])
         self.assertEqual(code, 400)
-        self.assertFalse(os.path.exists(os.path.join(self.home, "dashboard-settings.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home + "-private", "dashboard-settings.json")))
 
     def test_choices_are_checked_and_kept_private(self):
         self.person["on"] = True
@@ -171,7 +171,7 @@ class Settings(Page):
                 "theme": "dark"}
         code, body = self.http("/api/settings", good)
         self.assertEqual(code, 200, body)
-        p = os.path.join(self.home, "dashboard-settings.json")
+        p = os.path.join(self.home + "-private", "dashboard-settings.json")
         with open(p, encoding="utf-8") as f:
             self.assertEqual(json.load(f), good)
         if os.name != "nt":
@@ -188,7 +188,7 @@ class Settings(Page):
             self.assertEqual(json.load(f), good)                       # nothing refused was written
 
     def test_a_broken_file_falls_back_to_the_defaults(self):
-        with open(os.path.join(self.home, "dashboard-settings.json"), "w") as f:
+        with open(sl.private_file("dashboard-settings.json", None), "w") as f:
             f.write('{"views": ["now"], "sync": "base"}')
         self.assertEqual(sl.dashboard_settings(), sl.DASH_DEFAULT)
 
@@ -260,7 +260,7 @@ class Reorder(Page):
         keys = self.line()
         code, body = self.http("/api/order", {"keys": keys[::-1]})
         self.assertEqual((code, json.loads(body)["error"]), (403, "person"))
-        self.assertFalse(os.path.exists(os.path.join(self.home, "priorities.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home + "-private", "priorities.json")))
 
     def test_only_a_list_of_names_is_taken(self):
         self.person["on"] = True
@@ -310,7 +310,7 @@ class Reorder(Page):
 
     def test_a_forged_order_on_disk_is_ignored(self):
         a, b, c = self.line()
-        sl.write_json(os.path.join(self.home, "priorities.json"),
+        sl.write_json(os.path.join(self.home + "-private", "priorities.json"),
                       {"data": {"mode": "my-order", "order": {"time": sl.iso(), "keys": [c, b, a]}}, "sig": "0" * 64})
         self.assertTrue(sl.load_priorities()["ignored"])
         self.assertEqual(self.line(), [a, b, c])
@@ -334,7 +334,7 @@ class Reorder(Page):
         self.assertGreater(self.line().index(a), self.line().index(c))
         why = sl.dashboard_why()
         self.assertEqual((why[0]["owner"], why[0]["why"]), ("a", "moved down by you"))
-        with open(os.path.join(self.home, "audit.jsonl"), encoding="utf-8") as f:
+        with open(os.path.join(self.home + "-private", "audit.jsonl"), encoding="utf-8") as f:
             last = json.loads(f.read().splitlines()[-1])
         self.assertIn("c 'third' goes before a 'first'", last["what"])
 
@@ -371,7 +371,7 @@ class Reorder(Page):
     def test_a_busy_priorities_file_says_so(self):
         with sl.priorities_lock():
             with self.assertRaises(sl.BoardError) as e:
-                with sl._PrioritiesLock(os.path.join(self.home, "priorities.json.lock"), wait=0.5):
+                with sl._PrioritiesLock(os.path.join(self.home + "-private", "priorities.json.lock"), wait=0.5):
                     pass
         self.assertIn("the priorities file stayed locked", str(e.exception))
 
@@ -560,7 +560,7 @@ class PersonSession(Base):
         for given, want in (("forged", False), ({"sig": "0" * 64, "time": t}, False),
                             ({"sig": sl.dashboard_person_sig(TOKEN, old), "time": old}, False),   # an old one, again
                             ({"sig": sig, "time": t}, True)):
-            sl.write_json(sl.path("dashboard.key.4242"), {"key": TOKEN, "person": given})
+            sl.write_json(sl.private_file("dashboard.key.4242", None), {"key": TOKEN, "person": given})
             with mock.patch.dict(os.environ, {"STUDIO_LOCK_DASHBOARD_KEY_FROM": "4242"}), \
                     mock.patch.object(sl, "person_confirms", lambda what, **k: (False, "no")):
                 seen = {}

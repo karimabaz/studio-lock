@@ -1,0 +1,373 @@
+"""Studio Lock 4, sandboxes (round A): the private folder for the person's own files, and setup adding only Studio
+Lock's shared folder to Codex's and Claude Code's sandboxes, with an undo that cuts exactly that. Run: python -m
+unittest discover tests. Every test uses throwaway folders; nothing runs outside them."""
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_v4_m3 import Base, sl  # noqa: E402
+from test_v4_m5_setup import SetupBase, tree  # noqa: E402
+
+
+def sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class PrivateFolder(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": self.home})
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY", "STUDIO_LOCK_OWNER_FILE"):
+            os.environ.pop(k, None)
+        self.private = self.home + "-private"
+
+    def old(self, name, data):
+        with open(os.path.join(self.home, name), "w", encoding="utf-8") as f:
+            f.write(data)
+
+    def test_it_sits_beside_the_board_folder_never_inside_it(self):
+        self.assertEqual(sl.private_dir(), self.private)
+        kit = os.path.join(self.home, "B7Dev")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_BOARD": os.path.join(kit, "studio_board.json")}):
+            self.assertEqual(sl.private_dir(), kit + "-private")      # the kit's C:\B7Dev: C:\B7Dev-private
+        self.assertFalse(sl._inside(sl.private_dir(), self.home))
+
+    def test_the_persons_files_move_in_once_and_the_old_places_are_never_read_again(self):
+        for name in ("person.key", "priorities.json", "lockdown.json", "phones.json", "owner-file.json",
+                     "audit.jsonl", "dashboard-settings.json", "mode.json"):
+            self.old(name, '{"from": "%s"}' % name)
+        self.assertFalse(os.path.isdir(self.private))
+        self.assertEqual(sl.person_path("lockdown.json"), os.path.join(self.private, "lockdown.json"))
+        for name in ("person.key", "priorities.json", "lockdown.json", "phones.json", "owner-file.json",
+                     "audit.jsonl", "dashboard-settings.json"):
+            with open(os.path.join(self.private, name), encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"from": name})
+            self.assertFalse(os.path.exists(os.path.join(self.home, name)), name)   # moved, not copied
+        self.assertTrue(os.path.exists(os.path.join(self.home, "mode.json")))       # copied: it stays, stricter-only
+        with open(os.path.join(self.private, "mode.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"from": "mode.json"})
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(self.private).st_mode), 0o700)
+        self.old("lockdown.json", '{"since": "2026-01-01T00:00:00+00:00"}')          # planted in the shared folder
+        os.remove(os.path.join(self.private, "lockdown.json"))
+        self.assertFalse(sl.lockdown())                                               # never read again
+        self.assertFalse(sl.migrate_private())                                        # once only
+
+    def test_before_the_private_folder_exists_the_old_places_still_count(self):
+        sl._PRIVATE_TRIED.add(self.private)            # as in a sandbox that can't make it
+        self.addCleanup(sl._PRIVATE_TRIED.discard, self.private)
+        with mock.patch.object(sl, "migrate_private", lambda: False):
+            sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso(), "by": "the person"})
+            self.assertTrue(sl.lockdown())
+            self.assertEqual(sl.person_path("person.key"), os.path.join(self.home, "person.key"))
+
+    def test_a_forged_switch_in_the_shared_folder_only_ever_tightens(self):
+        sl.set_mode("paused")
+        self.assertEqual(sl.mode_now()["mode"], "paused")
+        sl.write_json(os.path.join(self.home, "mode.json"), {"mode": "normal"})       # an agent loosens it: no
+        self.assertEqual(sl.mode_now()["mode"], "paused")
+        sl.set_mode("normal")
+        sl.write_json(os.path.join(self.home, "mode.json"), {"mode": "using"})        # asks for less: counts
+        self.assertEqual(sl.mode_now()["mode"], "using")
+
+    def test_settings_signed_with_a_key_read_from_the_shared_folder_do_not_count(self):
+        sl.save_priorities({"mode": "my-order"})
+        self.assertEqual(sl.load_priorities()["data"], {"mode": "my-order"})
+        planted = os.path.join(self.home, "priorities.json")                          # where an agent may write
+        sl.write_json(planted, {"data": {"mode": "auto"}, "sig": "0" * 64})
+        self.assertEqual(sl.load_priorities()["data"], {"mode": "my-order"})          # only the private one counts
+
+    def test_an_agent_that_cant_write_the_private_folder_still_asks_for_less(self):
+        sl.private_ready()
+        real = sl.replace_retry
+
+        def no_private(tmp, dest):
+            if sl._inside(dest, self.private):
+                raise PermissionError(13, "Permission denied", dest)
+            return real(tmp, dest)
+        failed = []
+        with mock.patch.object(sl, "replace_retry", no_private):
+            sl.set_mode("paused", failed=failed)
+        self.assertEqual([os.path.dirname(p) for p, _ in failed], [self.private])
+        self.assertEqual(sl.mode_now()["mode"], "paused")                             # the shared file counts
+
+    def test_an_audit_line_from_a_sandbox_goes_beside_the_board(self):
+        sl.private_ready()
+        real = os.open
+
+        def no_private(p, *a, **k):
+            if sl._inside(p, self.private):
+                raise PermissionError(13, "Permission denied", p)
+            return real(p, *a, **k)
+        with mock.patch.object(sl.os, "open", no_private):
+            sl.audit("test", "from a sandbox")
+        with open(os.path.join(self.home, "audit.jsonl"), encoding="utf-8") as f:
+            self.assertEqual(json.loads(f.readline())["what"], "from a sandbox")
+
+    def test_a_person_only_write_from_a_sandbox_says_so_in_words(self):
+        target = os.path.join(sl.private_dir(), "phones.json")
+
+        def denied(argv=None):
+            raise PermissionError(13, "Permission denied", target)
+        err = io.StringIO()
+        with mock.patch.object(sl, "main", denied), mock.patch("sys.stderr", err):
+            self.assertEqual(sl.main_quiet_pipe(), 1)
+        self.assertIn("is the person's own", err.getvalue())
+        self.assertIn("own terminal", err.getvalue())
+
+    def test_the_service_settings_live_in_the_private_folder(self):
+        self.assertEqual(sl.service_env_file(), os.path.join(self.private, "service-env.json"))
+        old = os.path.join(self.home, "service-env.json")
+        sl.write_json(old, {"env": {}})
+        plan = sl.service_plan(sl.service_env_file())
+        with mock.patch.object(sl, "service_run_commands", lambda cmds: []), \
+                mock.patch.object(sl, "service_plan", lambda *a, **k: dict(plan, file=os.path.join(
+                    self.home, "unit"))):
+            sl.service_install(dict(plan, file=os.path.join(self.home, "unit")), sl.service_env_file())
+        self.assertFalse(os.path.exists(old))                                          # the shared copy is gone
+        self.assertTrue(os.path.exists(sl.service_env_file()))
+        self.assertIn(sl.service_env_file(), plan["text"] if os.name != "nt" else plan["arguments"])
+
+    @unittest.skipIf(os.name == "nt", "the boot line's restart path off Windows")
+    def test_without_a_private_folder_no_compiled_copy_is_kept_anywhere(self):
+        d = os.path.join(self.home, "code")
+        os.makedirs(d)
+        p = os.path.join(d, "probe_boot.py")
+        with open(p, "w") as f:
+            f.write("import json, sys\nprint(json.dumps(sys.argv))\n")
+        env = dict(os.environ, STUDIO_LOCK_HOME=self.home)
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        r = subprocess.run(sl.self_command(["x"], script=p), capture_output=True, text=True, env=env, cwd=d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.private))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "pycache")))
+        self.assertEqual(sorted(os.listdir(d)), ["probe_boot.py"])
+
+    def test_the_persons_guard_allow_lives_in_the_private_folder_not_on_the_board(self):
+        item = {"hold": "h1", "owner": "a", "job": "j", "ticket": None, "ask": False}
+        a = mock.Mock(action="allow", id="h1")
+        with mock.patch.object(sl, "guard_status", lambda: {"paused": [item]}), \
+                mock.patch.object(sl, "person_confirms", lambda *x, **k: (True, None)), \
+                mock.patch.object(sl, "mark_paused", lambda *x: None), \
+                mock.patch.object(sl, "load_board", lambda: {"holds": [{"id": "h1"}], "queue": []}), \
+                mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(sl.guard_command(a), 0)
+        self.assertEqual(sl.guard_allowed(), {"h1"})
+        with open(os.path.join(self.private, "guard-allow.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"holds": ["h1"]})
+        with open(sl.__file__, encoding="utf-8") as f:
+            self.assertNotIn('h.get("guard_allow")', f.read())                # a flag on the board counts for nothing
+
+    def test_another_users_process_is_never_taken_for_gone(self):
+        with mock.patch.object(sl, "pid_alive", lambda pid: True), mock.patch.object(sl, "pid_start",
+                                                                                   lambda pid: None):
+            self.assertIsNone(sl.proc_gone(4242, "2026-12-17T00:00:00"))   # Codex's sandbox user: kept
+
+
+ROOT_HOME = "/home/u/.studio-lock" if os.name != "nt" else "C:\\Users\\u\\.studio-lock"
+KIT = "/k/B7Dev" if os.name != "nt" else "C:\\B7Dev"
+
+
+class CodexConfig(unittest.TestCase):
+    """setup's edit of Codex's config.toml: only the shared folder goes in, and undo cuts exactly that."""
+    cases = {
+        "no file": "",
+        "comments": "# my codex\nmodel = \"o5\"  # fast\napproval_policy = \"on-request\"\n\n[tui]\ntheme = 'dark'\n",
+        "crlf": "sandbox_mode = \"workspace-write\"\r\n[sandbox_workspace_write]\r\nnetwork_access = true\r\n",
+        "existing array": "sandbox_mode = \"workspace-write\"\n[sandbox_workspace_write]\n"
+                          "writable_roots = [\"/a\", '/b'] # mine\nnetwork_access = false\n",
+        "multi-line array": "[sandbox_workspace_write]\r\nwritable_roots = [\r\n  \"/a\", # one\r\n  \"/b\",\r\n]\r\n",
+        "empty array": "[sandbox_workspace_write]\nwritable_roots = []\n",
+        "existing table": "[sandbox_workspace_write]\nexclude_slash_tmp = true\n\n[tui]\ntheme = \"dark\"\n",
+        "no final line break": "model = \"o5\"",
+        "table at the end": "[sandbox_workspace_write]",
+        "a profile": "default_permissions = \"dev\"\n[permissions.dev]\nextends = \":workspace\"\n"
+                     "[permissions.dev.filesystem]\n\"~/x\" = \"read\"\n",
+        "a profile without its table": "default_permissions = \"dev\"\n[permissions.dev]\nextends = \":workspace\"\n",
+        "a look-alike in a string": "instructions = \"\"\"\n[sandbox_workspace_write]\nwritable_roots = []\n\"\"\"\n",
+    }
+
+    def test_add_then_undo_is_byte_for_byte_in_every_shape(self):
+        for name, text in self.cases.items():
+            with self.subTest(name):
+                new, changes, hints, note = sl.codex_toml_add(text, [ROOT_HOME, KIT])
+                self.assertIsNone(note)
+                self.assertNotEqual(new, text)
+                self.assertEqual(sl.toml_statements(new)[0]["kind"] in ("key", "table"), True)
+                for line in text.splitlines():                                  # nothing of theirs changed
+                    if "writable_roots" not in line:
+                        self.assertIn(line, new)
+                for k in ("sandbox_mode", "approval_policy", "default_permissions", "network_access"):
+                    self.assertEqual(new.count(k), text.count(k), k)          # no other key is touched
+                back, exact = sl.codex_toml_remove(new, hints, sha(text))
+                self.assertEqual(back, text)
+                self.assertTrue(exact)
+                again, changes, _, note = sl.codex_toml_add(new, [ROOT_HOME, KIT])
+                self.assertEqual((again, changes), (new, []))                  # already there: nothing to do
+
+    def test_both_folders_land_where_codex_reads_them(self):
+        new = sl.codex_toml_add(self.cases["existing array"], [ROOT_HOME])[0]
+        st = [s for s in sl.toml_statements(new) if s["path"] == ("sandbox_workspace_write", "writable_roots")]
+        arr = sl.toml_array(new, *st[0]["value"])
+        self.assertEqual([v for _, _, v in arr["items"]], ["/a", "/b", ROOT_HOME])
+        new = sl.codex_toml_add(self.cases["a profile"], [ROOT_HOME])[0]
+        st = [s for s in sl.toml_statements(new) if s["path"] == ("permissions", "dev", "filesystem", ROOT_HOME)]
+        self.assertEqual(new[st[0]["value"][0]:st[0]["value"][1]], '"write"')
+        new = sl.codex_toml_add(self.cases["a look-alike in a string"], [ROOT_HOME])[0]
+        self.assertTrue(new.startswith(self.cases["a look-alike in a string"]))   # a real table, after the string
+
+    def test_what_studio_lock_wont_edit_gets_words_not_a_change(self):
+        for text, words in (("default_permissions = \":workspace\"\n", "built-in :workspace"),
+                            ("sandbox_workspace_write.writable_roots = [\"/a\"]\n", "dotted key"),
+                            ("sandbox_workspace_write = { writable_roots = [] }\n", "inline"),
+                            ("[sandbox_workspace_write]\nwritable_roots = \"/a\"\n", "plain list")):
+            new, changes, hints, note = sl.codex_toml_add(text, [ROOT_HOME])
+            self.assertEqual((new, changes), (text, []))
+            self.assertIn(words, note)
+        self.assertEqual(sl.codex_toml_add("default_permissions = \":danger-full-access\"\n", [ROOT_HOME])[1:],
+                         ([], [], None))                                     # every folder is writable already
+        with self.assertRaises(ValueError):
+            sl.codex_toml_add("x = \"never ends\n", [ROOT_HOME])
+
+    def test_a_folder_the_person_listed_is_theirs(self):
+        text = "[sandbox_workspace_write]\nwritable_roots = [%s]\n" % sl.toml_str(ROOT_HOME)
+        self.assertEqual(sl.codex_toml_add(text, [ROOT_HOME])[1], [])
+        text = "default_permissions = \"dev\"\n[permissions.dev.filesystem]\n%s = \"deny\"\n" % sl.toml_str(ROOT_HOME)
+        self.assertEqual(sl.codex_toml_add(text, [ROOT_HOME])[1], [])        # their deny stays a deny
+
+    def test_a_key_someone_put_under_setups_table_keeps_the_table(self):
+        new, _, hints, _ = sl.codex_toml_add("model = \"o5\"\n", [ROOT_HOME])
+        new += "network_access = true\n"
+        back, exact = sl.codex_toml_remove(new, hints)
+        self.assertIn("[sandbox_workspace_write]", back)
+        self.assertIn("network_access = true", back)
+        self.assertNotIn(ROOT_HOME, back)
+        self.assertFalse(exact)
+
+    def test_the_windows_sandbox_mode_is_read(self):
+        self.assertEqual(sl.codex_windows_sandbox("[windows]\nsandbox = \"elevated\"\n"), "elevated")
+        self.assertEqual(sl.codex_windows_sandbox("windows.sandbox = 'mxc'\n"), "mxc")
+        self.assertIsNone(sl.codex_windows_sandbox("model = 'x'\n"))
+
+
+class ClaudeSettings(unittest.TestCase):
+    def test_allow_write_goes_in_and_comes_out_exactly(self):
+        for text in ('{}\n', '{\n  "model": "x",\n  "sandbox": {\n    "enabled": true\n  }\n}\n',
+                     '{"sandbox":{"filesystem":{"allowWrite":["/tmp/b"]}}}',
+                     '{\r\n\t"sandbox": {"filesystem": {"allowWrite": []}}\r\n}\r\n'):
+            with self.subTest(text):
+                new, spans, hints = sl.setup_sandbox_json_add(text, [ROOT_HOME])
+                self.assertIn(ROOT_HOME, json.loads(new)["sandbox"]["filesystem"]["allowWrite"])
+                self.assertEqual(sl.setup_strip("claude-hooks", new, sha(text), False, hints)[:2], (text, True))
+        new, spans, hints = sl.setup_sandbox_json_add('{"sandbox":{"filesystem":{"allowWrite":["%s"]}}}' %
+                                                      ROOT_HOME.replace("\\", "\\\\"), [ROOT_HOME])
+        self.assertEqual(spans, [])                                          # listed already
+
+
+class SetupSandboxes(SetupBase):
+    def roots(self):
+        return [self.sl_home]
+
+    def test_setup_adds_the_shared_folder_and_undo_puts_both_files_back(self):
+        if os.name == "nt":
+            self.skipTest("Claude Code's sandbox runs on macOS, Linux and WSL2 only")
+        toml = "# mine\r\nmodel = \"o5\"\r\nsandbox_mode = \"workspace-write\"\r\n[sandbox_workspace_write]\r\n" \
+               "writable_roots = [\"/opt/x\"]\r\n"
+        settings = '{\n  "model": "x",\n  "sandbox": {\n    "enabled": true\n  }\n}\n'
+        self.write(self.h(".codex", "config.toml"), toml)
+        self.write(self.h(".claude", "settings.json"), settings)
+        before = tree(self.home)
+        code, out = self.run_setup(tools=["codex", "claude"], yes=True)
+        self.assertEqual(code, 0, out)
+        got = self.read(self.h(".codex", "config.toml"))
+        self.assertIn('writable_roots = ["/opt/x", %s]' % sl.toml_str(self.sl_home), got)
+        self.assertEqual(got.replace(", %s" % sl.toml_str(self.sl_home), ""), toml)
+        s = json.loads(self.read(self.h(".claude", "settings.json")))
+        self.assertEqual(s["sandbox"], {"enabled": True, "filesystem": {"allowWrite": self.roots()}})
+        self.assertTrue(os.path.isdir(self.sl_home + "-private"))                 # made before any sandbox may write
+        self.assertIn("may now write Studio Lock's shared folder", out)
+        self.assertIn("studio_lock status", out)
+        self.assertNotIn("add a stdio server", out)
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(tree(self.home), before)
+
+    def test_no_config_at_all_is_made_and_taken_away(self):
+        os.makedirs(self.h(".codex"))
+        code, out = self.run_setup(tools=["codex"], yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn(sl.toml_str(self.sl_home), self.read(self.h(".codex", "config.toml")))
+        os.remove(os.path.join(sl.setup_dir(), "manifest.json"))                # even with the record lost
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(self.h(".codex", "config.toml")) and
+                         sl.SETUP_MARK in self.read(self.h(".codex", "config.toml")))
+
+    def test_a_dry_run_shows_the_change_and_makes_no_private_folder(self):
+        code, out = self.run_setup(tools=["codex"], dry_run=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("writable_roots", out)
+        self.assertFalse(os.path.exists(self.sl_home + "-private"))
+        self.assertFalse(os.path.exists(self.h(".codex", "config.toml")))
+
+    def test_a_shared_folder_that_holds_too_much_is_refused(self):
+        for env, words in (({"STUDIO_LOCK_HOME": self.home}, "whole home folder"),
+                           ({"STUDIO_LOCK_HOME": os.path.join(self.root, "x", "sl"),
+                             "STUDIO_LOCK_HISTORY": os.path.join(self.root, "x", "h.jsonl")}, "private folder")):
+            with self.subTest(words), mock.patch.dict(os.environ, env):
+                code, out = self.run_setup(tools=["codex"], yes=True, service=False)
+                self.assertEqual(code, 0, out)
+                self.assertIn("no folder was added to the agents' sandboxes", out)
+                self.assertIn(words, out)
+                self.assertFalse(os.path.exists(self.h(".codex", "config.toml")))
+        with mock.patch.object(sl, "_real_script", lambda: os.path.join(self.sl_home, "studio_lock.py")):
+            roots, why = sl.setup_sandbox_roots()
+        self.assertEqual(roots, [])
+        self.assertIn("studio_lock.py", why)
+
+    def test_the_kits_folders_are_shared_and_its_private_folder_is_beside_them(self):
+        kit = os.path.join(self.root, "B7Dev")
+        os.makedirs(kit)
+        env = {"STUDIO_LOCK_BOARD": os.path.join(kit, "studio_board.json"),
+               "STUDIO_LOCK_HISTORY": os.path.join(kit, "studio_history.jsonl"),
+               "STUDIO_LOCK_OWNER_FILE": os.path.join(kit, "studio_owner.json")}
+        with mock.patch.dict(os.environ, env):
+            roots, why = sl.setup_sandbox_roots()
+            self.assertIsNone(why)
+            self.assertEqual(roots, [self.sl_home, kit])
+            self.assertEqual(sl.private_dir(), kit + "-private")
+            sl.set_mode("paused")
+            with open(os.path.join(kit, "studio_owner.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["mode"], "paused")                 # v3 agents still read the switch
+            self.assertEqual(sorted(os.listdir(kit)), ["studio_history.jsonl", "studio_owner.json"])
+
+    def test_codexs_elevated_windows_sandbox_gets_a_note(self):
+        self.write(self.h(".codex", "config.toml"), "[windows]\nsandbox = \"elevated\"\n")
+        with mock.patch.object(sl, "IS_WIN", True):
+            notes = sl.setup_sandbox_prepare(["codex"], dry_run=True)
+        self.assertTrue(any("elevated" in n and "not verified" in n for n in notes), notes)
+        self.assertFalse(any("elevated" in n for n in sl.setup_sandbox_prepare(["codex"], dry_run=True)))
+
+    def test_a_studio_lock_inside_the_folder_agents_work_in_gets_a_note(self):
+        work = os.path.join(self.root, "project")
+        os.makedirs(work)
+        with mock.patch.object(sl, "_real_script", lambda: os.path.join(work, "studio_lock.py")), \
+                mock.patch.object(sl.os, "getcwd", lambda: work):
+            notes = sl.setup_sandbox_prepare(["claude"], dry_run=True)
+        self.assertTrue(any("copy it to a folder of its own" in n for n in notes), notes)
+
+
+if __name__ == "__main__":
+    unittest.main()

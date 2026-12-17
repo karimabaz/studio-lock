@@ -2304,11 +2304,15 @@ MODE_RANK = {"normal": 0, "using": 1, "paused": 2}
 
 
 def mode_files():
-    """Where the person's switch lives: mode.json, plus the internal kit's studio_owner.json (the file
-    STUDIO_LOCK_OWNER_FILE names), so the kit, its admin board and Studio Lock 4 share one switch. The kit's file is
-    remembered beside the board when the person runs one of their own confirmed commands from a shell that has the
-    variable, so a later command from a shell without it (break the glass, restore) still reaches the kit."""
-    return [path("mode.json")] + [p for p in [owner_file()] if p]
+    """Where the person's switch lives: mode.json in the private folder; the shared mode.json in the home (agents may
+    write it, so like every file here it only ever counts when it is stricter: see mode_now); and the internal kit's
+    studio_owner.json (the file STUDIO_LOCK_OWNER_FILE names), so the kit, its admin board and Studio Lock 4 share one
+    switch. The kit's file is remembered in the private folder when the person runs one of their own confirmed
+    commands from a shell that has the variable, so a later command from a shell without it (break the glass,
+    restore) still reaches the kit."""
+    own = path("mode.json")
+    first = private_file("mode.json", own)
+    return [first] + [p for p in [own if own != first else None, owner_file()] if p]
 
 
 def _owner_file_ok(p):
@@ -2320,7 +2324,7 @@ def _owner_file_ok(p):
 def owner_file():
     """The kit's owner file: STUDIO_LOCK_OWNER_FILE, else the one remembered beside the board, else the service's."""
     env = os.environ.get("STUDIO_LOCK_OWNER_FILE")
-    senv = (_read_json(path("service-env.json"), {}) or {}).get("env")
+    senv = (_read_json(service_env_file(), {}) or {}).get("env")
     got = env or (_read_json(person_path("owner-file.json"), {}) or {}).get("path") or (
         senv.get("STUDIO_LOCK_OWNER_FILE") if isinstance(senv, dict) else None)
     return got if isinstance(got, str) and _owner_file_ok(got) else None
@@ -2378,7 +2382,7 @@ def _dashboard_key_kept():
         return ""
     _DASH_KEY_SLOT[:] = [was]                           # a later restart hands over under the same name: on Windows
                                                         # the first starter restarts with this name again
-    p = path("dashboard.key.%s" % was)
+    p = private_file("dashboard.key.%s" % was, path("dashboard.key.%s" % was))
     d = _read_json(p) or {}
     key = str(d.get("key") or "") if isinstance(d, dict) else ""
     DASHBOARD_HANDOVER["person"] = d.get("person") if isinstance(d, dict) else None   # checked by its signature
@@ -5630,7 +5634,7 @@ def dashboard_settings_check(d):
 
 def dashboard_settings():
     """Kept per computer, in a private file in Studio Lock's home (never synced anywhere)."""
-    return dashboard_settings_check(_read_json(path("dashboard-settings.json"), None)) or \
+    return dashboard_settings_check(_read_json(private_file("dashboard-settings.json", path("dashboard-settings.json")), None)) or \
         json.loads(json.dumps(DASH_DEFAULT))
 
 
@@ -5812,7 +5816,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
                 if got is None:
                     return self.send(400, '{"error":"views, cards, density and theme only, from the known choices"}')
                 try:
-                    write_json(path("dashboard-settings.json"), got)
+                    write_json(private_file("dashboard-settings.json", path("dashboard-settings.json")), got)
                 except OSError as e:
                     return self.send(507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)}))
                 return self.send(200, json.dumps(got))
@@ -5903,7 +5907,7 @@ def dashboard(cfg_path, port, open_browser):
                 server.shutdown()
                 server.server_close()
                 slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
-                keep = path("dashboard.key.%s" % slot)          # in a private file, never the environment
+                keep = private_file("dashboard.key.%s" % slot, path("dashboard.key.%s" % slot))   # never the environment
                 now_ = int(time.time())
                 write_json(keep, dict({"key": token}, **({"person": {"sig": dashboard_person_sig(token, now_),
                                                                      "time": now_}} if person["on"] else {})))
@@ -6097,17 +6101,19 @@ SCRIPT_FILE = os.path.abspath(__file__)
 # Studio Lock starts itself again (a ticket's runner, the memory guard's helper, a restart on a changed file, the
 # service, the Windows side from WSL) through this one line rather than by path: Python then reuses this file's
 # compiled copy instead of compiling all of it again, about 110 ms and 30 MB less per process. The compiled copy is
-# kept in Studio Lock's own home (pycache), never beside the file: the file often sits in someone's project folder,
-# and Studio Lock leaves nothing in it. The
-# current folder is dropped from sys.path before anything is imported and the file's own folder goes first, so the
+# kept in Studio Lock's private folder (pycache; none until that folder exists), never beside the file (it often sits
+# in someone's project folder, and Studio Lock leaves nothing in it) and never in the shared folder agents may write
+# (the service and hooks load it, outside every sandbox). The current folder is dropped from sys.path before anything is imported and the file's own folder goes first, so the
 # module name can only be this file; if it resolves to anything else (or the file isn't named like a module), the
 # file runs by path as before. The interpreter's own flags (-X utf8) are kept for a later restart.
 SELF_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.')]; "
              "import os, runpy, importlib.util; p = os.path.abspath(sys.argv[1]); d, f = os.path.split(p); "
              "h = os.path.abspath(os.path.expanduser(os.environ.get('STUDIO_LOCK_HOME') or '~/.studio-lock')); "
-             "[os.makedirs(x, 0o700, exist_ok=True) for x in (h, os.path.join(h, 'pycache'))] if not getattr(sys, "
-             "'pycache_prefix', None) and os.path.isdir(os.path.dirname(h)) else None; "
-             "sys.pycache_prefix = getattr(sys, 'pycache_prefix', None) or os.path.join(h, 'pycache'); "
+             "q = os.path.dirname(os.path.abspath(os.environ.get('STUDIO_LOCK_BOARD') or os.path.join(h, 'board.json'"
+             "))); r, t = os.path.split(q); q = os.path.join(r, t + '-private') if t else os.path.join(q, "
+             "'.studio-lock-private'); sys.pycache_prefix = getattr(sys, 'pycache_prefix', None) or ("
+             "os.path.join(q, 'pycache') if os.path.isdir(q) else None); "
+             "sys.dont_write_bytecode = sys.dont_write_bytecode or not sys.pycache_prefix; "
              "m = f[:-3] if f.endswith('.py') and f[:-3].isidentifier() else None; sys.path.insert(0, d); "
              "s = importlib.util.find_spec(m) if m else None; same = bool(s and s.origin and "
              "os.path.normcase(os.path.realpath(s.origin)) == os.path.normcase(os.path.realpath(p))); "
@@ -6115,6 +6121,12 @@ SELF_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.
              "sys.orig_argv = (o[:o.index('-c')] if '-c' in o else [sys.executable]) + sys.argv; "
              "runpy.run_module(m, run_name='__main__', alter_sys=True) if same else "
              "runpy.run_path(p, run_name='__main__')")
+
+
+def boot_cache_dir():
+    """Where the boot line keeps the compiled copy of this file: the private folder's pycache. Never the shared
+    folder: a compiled copy planted there would run in the service and in hooks, outside every agent's sandbox."""
+    return os.path.join(private_dir(), "pycache")
 
 
 def compile_for_boot():
@@ -6127,9 +6139,11 @@ def compile_for_boot():
         import importlib.util
         import py_compile
         if getattr(sys, "pycache_prefix", None) is None:
-            for d in (home_dir(), path("pycache")):    # in the home, this user's alone like the rest
-                os.makedirs(d, 0o700, exist_ok=True)
-            sys.pycache_prefix = path("pycache")        # the same place the boot line uses
+            os.makedirs(home_dir(), 0o700, exist_ok=True)   # this user's alone, made before anything else in it
+            if not private_ready():                     # only ever in the private folder: the service and hooks
+                return                                  # load it, outside every agent's sandbox
+            os.makedirs(boot_cache_dir(), 0o700, exist_ok=True)
+            sys.pycache_prefix = boot_cache_dir()       # the same place the boot line uses
         cfile = importlib.util.cache_from_source(SCRIPT_FILE)
         with open(SCRIPT_FILE, "rb") as f:
             want = importlib.util.source_hash(f.read())
@@ -6455,7 +6469,7 @@ def lean_start(argv):
     if not (name.endswith(".py") and name[:-3].isidentifier()):
         return
     try:
-        if sys.dont_write_bytecode and not os.path.isdir(path("pycache")):
+        if sys.dont_write_bytecode and not os.path.isdir(boot_cache_dir()):
             return                                      # no compiled copy is kept: nothing to gain
         o = list(sys.orig_argv)
         flags = o[1:len(o) - len(sys.argv)]
@@ -7502,9 +7516,116 @@ def _canon(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+# ---- the private folder: the person's own files, kept out of the folder agents may write
+# An agent in a sandbox (Codex, Claude Code) may write only the folders the sandbox allows, so setup adds Studio Lock's
+# shared folder (the board, tickets, history) to that list. The person's own files can't live there: the key that signs
+# their settings, their priorities, the lockdown, Phone link, the mode they set, the service's settings and the
+# compiled copy of this file that the service and hooks load (all read by processes outside any sandbox). They live in
+# the private folder: the board's folder with "-private" added (~/.studio-lock-private for ~/.studio-lock; the kit's
+# C:\B7Dev-private for C:\B7Dev), a sibling, never inside the shared folder, and found from the board's place, so an
+# agent can't choose a private folder of its own for the same board. Until it exists (an older Studio Lock made these
+# files), they are read where they were; the first Studio Lock process that can make it moves them in, once.
+
+PRIVATE_FILES = ("person.key", "priorities.json", "lockdown.json", "owner-file.json", "phones.json",
+                 "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json")   # they were beside the board
+PRIVATE_HOME_FILES = ("dashboard-settings.json",)                       # it was in the home
+PRIVATE_COPIED = ("mode.json",)     # copied: the shared mode.json stays, and counts only when it is stricter
+_PRIVATE_TRIED = set()
+_PRIVATE_LOCK = threading.Lock()
+_PRIVATE_DRY = []           # a dry run: the private folder isn't made, and its paths are shown as they would be
+
+
+def private_dir():
+    """The person's private folder: the board's folder with "-private" added, beside it."""
+    d = os.path.dirname(os.path.abspath(board_path()))
+    head, tail = os.path.split(d)
+    return os.path.join(head, tail + "-private") if tail else os.path.join(d, ".studio-lock-private")
+
+
+def private_ready():
+    """True when the private folder exists (made now, with the person's files moved in, if this process can)."""
+    pd = private_dir()
+    if os.path.isdir(pd):
+        return True
+    with _PRIVATE_LOCK:                                 # another thread of this process waits for the move
+        if pd not in _PRIVATE_TRIED and not _PRIVATE_DRY:
+            _PRIVATE_TRIED.add(pd)
+            try:
+                migrate_private()
+            except Exception:                           # never fatal: the files stay where they were
+                pass
+    return os.path.isdir(pd)
+
+
+def private_file(name, before):
+    """name in the private folder once it exists, else where an older Studio Lock kept it (`before`)."""
+    return os.path.join(private_dir(), name) if private_ready() or _PRIVATE_DRY else before
+
+
+def _read_plain(p, limit=None):
+    """A regular file's bytes (never through a link), or None."""
+    limit = READ_MAX_BYTES if limit is None else limit
+    try:
+        if os.path.islink(p) or not os.path.isfile(p):
+            return None
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+                return None
+            return f.read()
+    except OSError:
+        return None
+
+
+def migrate_private():
+    """Make the private folder and move the person's files in, once. The folder is built under a temporary name and
+    renamed into place in one step, so every process sees either the old places (folder missing) or the new folder
+    with every file in it. Files are copied first and removed from the old place only after the rename; a file
+    already in the new folder is never overwritten (the rename fails if another process got there first)."""
+    pd = private_dir()
+    if os.path.isdir(pd) or not os.path.isdir(os.path.dirname(pd)):
+        return False
+    bd = os.path.dirname(os.path.abspath(board_path()))
+    moves = [(os.path.join(bd, n), n) for n in PRIVATE_FILES] + [(path(n), n) for n in PRIVATE_HOME_FILES]
+    copies = [(path(n), n) for n in PRIVATE_COPIED]
+    tmp = "%s.new.%d.%s" % (pd, os.getpid(), uuid.uuid4().hex[:6])
+    os.mkdir(tmp, 0o700)
+    got = []
+    try:
+        for src, n in moves + copies:
+            data = _read_plain(src)
+            if data is None:
+                continue
+            with os.fdopen(os.open(os.path.join(tmp, n), os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                                   getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
+                f.write(data)
+            got.append((src, n))
+        os.rename(tmp, pd)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return False
+    for src, n in got:
+        if n not in PRIVATE_COPIED:
+            _remove_quiet(src)
+    if got:
+        log_event("private_folder", moved=[n for _, n in got])
+    return True
+
+
+def guard_allowed():
+    """The bookings the person said the memory guard may never pause (`guard allow`)."""
+    got = (_read_json(person_path("guard-allow.json"), {}) or {}).get("holds")
+    return set(x for x in got if isinstance(x, str)) if isinstance(got, list) else set()
+
+
 def person_path(name):
-    """The person's files sit beside the board, so pointing STUDIO_LOCK_HOME somewhere new doesn't give an agent a
-    settings file of its own for the same board."""
+    """The person's files: in the private folder (see private_dir) once it exists; before that, beside the board, as
+    an older Studio Lock kept them. Either way they follow the board, so pointing STUDIO_LOCK_HOME somewhere new
+    doesn't give an agent a settings file of its own for the same board. Other names (the guard's state, which jobs'
+    own guards write) stay beside the board, in the shared folder."""
+    if name in PRIVATE_FILES and private_ready():
+        return os.path.join(private_dir(), name)
     return os.path.join(os.path.dirname(os.path.abspath(board_path())), name)
 
 
@@ -9044,20 +9165,23 @@ def audit(action, text, done=True, **row):
     row = {k: (redact(neutral(v) if k in REASON_KEYS else v) if isinstance(v, str) else v) for k, v in row.items()
            if v is not None}
     row = dict({"time": iso(), "action": action, "done": bool(done), "what": redact(neutral(text))}, **row)
-    try:
-        p = person_path("audit.jsonl")
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        if os.path.exists(p) and os.path.getsize(p) > AUDIT_ROTATE_BYTES:
-            try:
-                with BoardLock(p + ".lock", wait=2):     # two processes never rotate it twice (losing the first)
-                    if os.path.getsize(p) > AUDIT_ROTATE_BYTES:
-                        replace_retry(p, p + ".1")
-            except (BoardError, OSError):
-                pass
-        with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
-    except OSError:
-        pass
+    own = person_path("audit.jsonl")
+    shared = os.path.join(os.path.dirname(os.path.abspath(board_path())), "audit.jsonl")
+    for p in [own] + ([shared] if shared != own else []):   # an agent in a sandbox can't write the private folder:
+        try:                                                  # its line goes beside the board, where it was before
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            if os.path.exists(p) and os.path.getsize(p) > AUDIT_ROTATE_BYTES:
+                try:
+                    with BoardLock(p + ".lock", wait=2):     # two processes never rotate it twice (losing the first)
+                        if os.path.getsize(p) > AUDIT_ROTATE_BYTES:
+                            replace_retry(p, p + ".1")
+                except (BoardError, OSError):
+                    pass
+            with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+            return
+        except OSError:
+            continue
 
 
 def audit_once(action, text, minutes=10):
@@ -9279,7 +9403,7 @@ def service_plan(env_file, py=None, script=None):
   <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions>
 </Task>
 """ % (_xml(user), _xml(user), _xml(args[0]), _xml(subprocess.list2cmdline(args[1:])))
-        f = path("service-task.xml")
+        f = private_file("service-task.xml", path("service-task.xml"))
         return {"file": f, "text": text, "encoding": "utf-16", "where": "a Scheduled Task named %r" % SERVICE_TASK,
                 "command": args[0], "arguments": subprocess.list2cmdline(args[1:]),
                 "install": [["schtasks", "/Create", "/TN", SERVICE_TASK, "/XML", f, "/F"],
@@ -9318,7 +9442,7 @@ def service_plan(env_file, py=None, script=None):
 
 
 def service_command(a):
-    env_file = path("service-env.json")
+    env_file = service_env_file()
     if a.action == "run":
         return service_run(a.env_file, a.seconds)
     plan = service_plan(env_file)
@@ -9382,9 +9506,19 @@ def service_run_commands(cmds):
     return bad
 
 
+def service_env_file():
+    """The service's settings (the STUDIO_LOCK_* variables it runs with): in the private folder, since the service
+    runs outside every agent's sandbox. An older Studio Lock kept them in the home."""
+    return private_file("service-env.json", path("service-env.json"))
+
+
 def service_install(plan, env_file):
     """Writes the service's definition and registers it with the system; the problems, if any."""
     write_json(env_file, {"env": {k: os.environ[k] for k in SERVICE_ENV if os.environ.get(k)}})
+    for old in (path("service-env.json"), path("service-task.xml")):    # an older Studio Lock's, in the shared folder
+        if os.path.normcase(os.path.abspath(old)) not in (os.path.normcase(os.path.abspath(env_file)),
+                                                          os.path.normcase(os.path.abspath(plan["file"]))):
+            _remove_quiet(old)
     os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
     with open(plan["file"], "w", encoding=plan.get("encoding", "utf-8")) as f:
         f.write(plan["text"])
@@ -11122,7 +11256,7 @@ def _guard_tick(force, startup, cfg):
     if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (
             fast and level != "normal" and not commit_only)):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
-                 if h["id"] not in paused and not h.get("guard_allow")]                  # job that grows
+                 if h["id"] not in paused and h["id"] not in guard_allowed()]            # job that grows
         if cands:
             def rank(h):
                 r = growth(h["id"])[0]
@@ -11311,13 +11445,9 @@ def guard_command(a):
             d["items"] = [i for i in d["items"] if i is not item]
             write_json(person_path("paused.json"), d)
     mark_paused([(x, None)])
-    if a.action == "allow":
-        with BoardLock():
-            b = load_board()
-            for h in b["holds"]:
-                if h.get("id") == x["hold"]:
-                    h["guard_allow"] = True
-            save_board(b)
+    if a.action == "allow":                             # the person's word: kept in the private folder, never on
+        live = {h.get("id") for h in load_board()["holds"]}     # the board, where any agent could write it
+        write_json(person_path("guard-allow.json"), {"holds": sorted((guard_allowed() & live) | {x["hold"]})})
     audit("guard", "%s %s's %r" % (a.action, x["owner"], x["job"]), by="the person", ticket=x.get("ticket"))
     print("studio_lock: done: %s %s's %r." % ({"resume": "resumed", "stop": "stopped", "allow": "resumed (never "
                                                                                               "paused again)"}[
@@ -11569,7 +11699,7 @@ def revert_check():
     """`revert-check`: exactly what to do before swapping back to Studio Lock 3 (v3 can't undo what only Studio Lock 4
     does). Exit 0 when nothing is left to do."""
     todo = []
-    plan = service_plan(path("service-env.json"))
+    plan = service_plan(service_env_file())
     if os.path.exists(plan["file"]) or IS_WIN and _win_task_exists():
         todo.append("the background service is installed: `studio_lock service uninstall` (left installed, a running "
                     "one stops by itself within seconds of the swap, and at each login it exits at once on Studio "
@@ -13258,11 +13388,31 @@ the computer stays usable. Below, `studio_lock` stands for `{how}`.
   command twice while its ticket waits or runs.
 - `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
 - `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
-  makes and how to undo it (`studio_lock setup --undo`).
+  makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
+  --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
+- Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
+  `studio_lock setup` and start a new session; never run the job some other way to get around it.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
 another agent's job or get around a busy answer: those belong to the person at this computer."""
+
+SETUP_GUIDE_V2 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
+(builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
+the computer stays usable. Below, `studio_lock` stands for `{how}`.
+
+- `studio_lock run -- <command>` runs the command when there is room, with its own output and exit code. Exit 75
+  means busy: read the reason it prints, do other work, then run the same command again later.
+- `studio_lock start -- <command>` returns at once with a ticket, and the job runs by itself when its turn comes.
+  Then `studio_lock ticket status <ticket> --wait 40` (exit 75: not finished yet, ask again). Never start the same
+  command twice while its ticket waits or runs.
+- `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
+- `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
+  makes and how to undo it (`studio_lock setup --undo`).
+
+Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
+Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
+another agent's job or get around a busy answer: those belong to the person at this computer."""   # setup's text of Dec 16 and 17, 2026 (recognized and refreshed)
 
 SETUP_GUIDE_V1 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
 (builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
@@ -13469,7 +13619,7 @@ def setup_is_template(fmt, text):
     it. Line endings don't matter."""
     if fmt not in _TEMPLATES:
         rows = []
-        for guide in (SETUP_GUIDE, SETUP_GUIDE_V1):
+        for guide in (SETUP_GUIDE, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
             g = guide.format(how=_HOW_SLOT)
             if fmt == "block":
                 t = "\n".join([SETUP_BLOCK_BEGIN] + ("## Studio Lock: this computer is shared\n\n" + g).split("\n") +
@@ -13602,6 +13752,54 @@ def _inside(p, root):
     return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
 
 
+_SANDBOX_ROOTS = []         # this run's shared folders for the agents' sandboxes (see setup_sandbox_roots)
+
+
+def setup_sandbox_roots(check=True):
+    """([the folders an agent's sandbox must be able to write for Studio Lock to book], why none, or None). They are
+    the shared folder only: Studio Lock's home and the folders of the board, the history, the config and the kit's
+    owner file (the kit's C:\\B7Dev). Refused (no folder is added, and setup says why) when one of them is the home
+    folder or a whole drive, or holds the private folder, studio_lock.py or the Python that runs it, an agent tool's
+    own settings folder, the service's definition, or a folder on PATH: a sandboxed agent could then change what runs
+    outside its sandbox (Claude Code's sandbox page warns about PATH and shell startup files)."""
+    cands = [home_dir(), os.path.dirname(os.path.abspath(board_path())),
+             os.path.dirname(os.path.abspath(history_path())), os.path.dirname(os.path.abspath(config_path()))]
+    of = owner_file()
+    if of:
+        cands.append(os.path.dirname(os.path.abspath(of)))
+    roots = []
+    for c in cands:
+        c = os.path.abspath(c)
+        if any(_inside(c, r) for r in roots):
+            continue
+        roots = [r for r in roots if not _inside(r, c)] + [c]
+    if not check:
+        return roots, None
+    home = os.path.expanduser("~")
+    guarded = [("Studio Lock's private folder", private_dir()), ("studio_lock.py", _real_script()),
+               ("the Python that runs it", _real_exe())]
+    guarded += [("an agent tool's settings", x) for x in (
+        _u(".claude"), _u(".agents"), _u(".cline"), _u("Documents", "Cline"), _codex_home(), _u(".gemini"),
+        _u(".cursor"), _copilot_home(), _u(".config", "opencode"), _u(".config", "amp"))]
+    try:
+        guarded.append(("the background service's definition", os.path.dirname(service_plan("x")["file"])))
+    except Exception:
+        pass
+    guarded += [("a folder on PATH", d) for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
+    for r in roots:
+        why = setup_path_problem(r)
+        if why:
+            return [], why
+        if _inside(home, r) or os.path.dirname(r) == r:
+            return [], ("Studio Lock's shared folder would be %s, which is your whole home folder or a drive; point "
+                        "STUDIO_LOCK_HOME (and the board and history) at a folder of their own" % r)
+        for what, g in guarded:
+            if g and _inside(g, r):
+                return [], ("%s (%s) is inside %s, the folder agents' sandboxes would be able to write; move one of "
+                            "them so that folder holds only Studio Lock's shared files" % (what, g, r))
+    return roots, None
+
+
 def setup_targets(tools, project=None, every=False):
     """([(path, format, [tools])], notes) for the chosen tools: user-level files, plus the project's own files with
     `project`. format: skill, rule, antigravity-rule (whole files of ours), block (a marked block in a shared Markdown
@@ -13633,6 +13831,7 @@ def setup_targets(tools, project=None, every=False):
         else:
             add(over if os.path.isfile(over) and os.path.getsize(over) else os.path.join(ch, "AGENTS.md"), "block",
                 ["codex"])
+        add(os.path.join(ch, "config.toml"), "codex-toml", ["codex"])
         if not every and _codex_toml_has_hooks(os.path.join(ch, "config.toml")):
             notes.append("codex: config.toml already has a [hooks] table, and Codex warns when one folder uses both "
                          "hooks.json and [hooks], so no hooks were added (the skill and AGENTS.md block still are)")
@@ -13693,6 +13892,389 @@ def _codex_toml_has_hooks(p):
             return any(re.match(r"^\s*\[\[?\s*hooks(\s*\]|\.)", line) for line in f)
     except OSError:
         return False
+
+
+# ---- Codex's config.toml as text: Studio Lock's shared folder in the sandbox's writable folders, and back out
+# Codex runs an agent's commands in a sandbox that may write only the workspace and the folders its config allows
+# (docs/SETUP.md cites the pages). Setup adds Studio Lock's shared folder there and nothing else: never sandbox_mode,
+# the approval policy, default_permissions or any other key. A small scanner finds the statements (tables, keys,
+# multi-line strings and arrays) so an edit is an insertion and an undo a cut, byte for byte.
+
+SETUP_TOML_MARK = "# %s: `studio_lock setup --undo` removes this line" % SETUP_MARK
+
+
+def _toml_eol(text, i):
+    """The index just past the end of the line at i (past its line break)."""
+    j = text.find("\n", i)
+    return len(text) if j < 0 else j + 1
+
+
+def _toml_string(text, i):
+    """(end, value) of the TOML string at i, or raises ValueError."""
+    for q in ('"""', "'''"):
+        if text.startswith(q, i):
+            j = i + 3
+            while True:
+                k = text.find(q, j)
+                if k < 0:
+                    raise ValueError("a multi-line string never ends")
+                if q == '"""':
+                    b = 0
+                    while text[k - 1 - b] == "\\" and k - 1 - b >= j:
+                        b += 1
+                    if b % 2:
+                        j = k + 1
+                        continue
+                while text.startswith(q[0], k + 3):     # up to two quotes may end the string itself
+                    k += 1
+                return k + 3, None
+    q = text[i]
+    j = i + 1
+    while j < len(text) and text[j] != q and text[j] not in "\r\n":
+        j += 2 if q == '"' and text[j] == "\\" else 1
+    if j >= len(text) or text[j] != q:
+        raise ValueError("a string never ends on its line")
+    raw = text[i:j + 1]
+    if q == "'":
+        return j + 1, raw[1:-1]
+    try:
+        return j + 1, json.loads(raw)
+    except ValueError:
+        return j + 1, None                              # an escape JSON doesn't share (\U, \e): unknown value
+
+
+def _toml_key(text, i, stop):
+    """(end, [parts]) of a dotted key at i, up to a character in stop."""
+    parts = []
+    while True:
+        while i < len(text) and text[i] in " \t":
+            i += 1
+        if i < len(text) and text[i] in "\"'":
+            i, v = _toml_string(text, i)
+            if v is None:
+                raise ValueError("a key Studio Lock can't read")
+            parts.append(v)
+        else:
+            m = re.compile(r"[A-Za-z0-9_-]+").match(text, i)
+            if not m:
+                raise ValueError("a key Studio Lock can't read")
+            parts.append(m.group(0))
+            i = m.end()
+        while i < len(text) and text[i] in " \t":
+            i += 1
+        if i < len(text) and text[i] == ".":
+            i += 1
+            continue
+        if i < len(text) and text[i] in stop:
+            return i, parts
+        raise ValueError("a key Studio Lock can't read")
+
+
+def _toml_value_end(text, i):
+    """The index just past the value at i (strings, arrays and inline tables across lines, comments inside)."""
+    depth = 0
+    while i < len(text):
+        c = text[i]
+        if c in "\"'":
+            i = _toml_string(text, i)[0]
+            continue
+        if c == "#":
+            if depth == 0:
+                return i
+            i = _toml_eol(text, i)
+            continue
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+        elif c in "\r\n" and depth == 0:
+            return i
+        i += 1
+    if depth:
+        raise ValueError("a list or table never ends")
+    return i
+
+
+def toml_statements(text):
+    """[{"kind": "table"|"array-table"|"key", "start", "end" (past its line break), "path" (the table's or the
+    key's full name), "key" (the key's own parts), "value": (start, end)}] for every statement, in order. Raises
+    ValueError for text Studio Lock can't read, so nothing ambiguous is ever rewritten."""
+    out, i, table = [], 0, []
+    if text.startswith("\ufeff"):
+        i = 1
+    while i < len(text):
+        j = i
+        while j < len(text) and text[j] in " \t":
+            j += 1
+        if j >= len(text):
+            break
+        c = text[j]
+        if c in "\r\n" or c == "#":
+            i = _toml_eol(text, j)
+            continue
+        if c == "[":
+            arr = text.startswith("[[", j)
+            k, parts = _toml_key(text, j + (2 if arr else 1), "]")
+            if arr and not text.startswith("]]", k):
+                raise ValueError("a [[table]] header Studio Lock can't read")
+            k += 2 if arr else 1
+            rest = text[k:_toml_eol(text, k)].strip()
+            if rest and not rest.startswith("#"):
+                raise ValueError("something after a [table] header")
+            table = parts
+            end = _toml_eol(text, k)
+            out.append({"kind": "array-table" if arr else "table", "start": i, "end": end, "path": tuple(parts),
+                        "key": tuple(parts), "value": None})
+            i = end
+            continue
+        k, parts = _toml_key(text, j, "=")
+        v0 = k + 1
+        while v0 < len(text) and text[v0] in " \t":
+            v0 += 1
+        v1 = _toml_value_end(text, v0)
+        while v1 > v0 and text[v1 - 1] in " \t":
+            v1 -= 1
+        rest = text[v1:_toml_eol(text, v1)].strip()
+        if rest and not rest.startswith("#"):
+            raise ValueError("something after a value")
+        end = _toml_eol(text, v1)
+        out.append({"kind": "key", "start": i, "end": end, "path": tuple(table + parts), "key": tuple(parts),
+                    "value": (v0, v1)})
+        i = end
+    return out
+
+
+def toml_array(text, a, b):
+    """{"items": [(start, end, value)], "open", "close", "trailing": (end of a final comma, or None)} for the array
+    of plain strings between a and b, or None (not an array of strings)."""
+    if text[a:a + 1] != "[" or text[b - 1:b] != "]":
+        return None
+    items, i, trailing = [], a + 1, None
+    while True:
+        while i < b - 1 and (text[i] in " \t\r\n" or text[i] == "#"):
+            i = _toml_eol(text, i) if text[i] == "#" else i + 1
+        if i >= b - 1:
+            break
+        if text[i] not in "\"'" or text.startswith('"""', i) or text.startswith("'''", i):
+            return None
+        e, v = _toml_string(text, i)
+        if v is None:
+            return None
+        items.append((i, e, v))
+        i = e
+        while i < b - 1 and (text[i] in " \t\r\n" or text[i] == "#"):
+            i = _toml_eol(text, i) if text[i] == "#" else i + 1
+        if i < b - 1 and text[i] == ",":
+            trailing = i + 1
+            i += 1
+            continue
+        trailing = None
+        if i < b - 1:
+            return None
+        break
+    if trailing is not None and not items:
+        return None
+    return {"items": items, "open": a, "close": b - 1, "trailing": trailing}
+
+
+def toml_str(p):
+    """A path as a TOML string: a literal string ('...', no escapes: Windows paths read as written) unless it holds
+    an apostrophe or a control character."""
+    if "'" not in p and not any(ord(c) < 32 or c == "\x7f" for c in p):
+        return "'%s'" % p
+    return json.dumps(p, ensure_ascii=False)
+
+
+def _same_path(a, b):
+    try:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(a))) == os.path.normcase(os.path.abspath(b))
+    except (TypeError, ValueError):
+        return False
+
+
+def codex_style(text):
+    """("classic", None), ("profile", name) or ("builtin", name): which of Codex's two sandbox settings this config
+    uses. Codex's permissions page: the older settings count whenever sandbox_mode appears in a loaded config file,
+    and profiles don't combine with them. With neither set, Codex's pages don't say which applies; the older table is
+    used (it takes effect whenever the sandbox runs in workspace-write)."""
+    sts = toml_statements(text)
+    if any(s["kind"] == "key" and s["path"][-1:] == ("sandbox_mode",) for s in sts):
+        return "classic", None
+    for s in sts:
+        if s["kind"] == "key" and s["path"] == ("default_permissions",):
+            _, v = _toml_string(text, s["value"][0]) if text[s["value"][0]:s["value"][0] + 1] in "\"'" else (0, None)
+            if not isinstance(v, str) or not v:
+                raise ValueError("default_permissions isn't a plain name")
+            return ("builtin" if v.startswith(":") else "profile"), v
+    return "classic", None
+
+
+def codex_windows_sandbox(text):
+    """The value of windows.sandbox (mxc, elevated, unelevated), or None."""
+    try:
+        for s in toml_statements(text):
+            if s["kind"] == "key" and s["path"] == ("windows", "sandbox"):
+                v = _toml_string(text, s["value"][0])[1] if text[s["value"][0]:s["value"][0] + 1] in "\"'" else None
+                return v if isinstance(v, str) else None
+    except ValueError:
+        pass
+    return None
+
+
+def _toml_nl(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _toml_append(text, lines):
+    """(offset, inserted text) that adds lines at the end of the file, after one blank line."""
+    nl = _toml_nl(text)
+    body = nl.join(lines) + nl
+    if not text:
+        return 0, body
+    return len(text), (nl if text.endswith("\n") else nl + nl) + body
+
+
+def _toml_table_name(parts):
+    return ".".join(x if re.match(r"^[A-Za-z0-9_-]+$", x) else toml_str(x) for x in parts)
+
+
+def _toml_after_header(text, head, line):
+    """(offset, inserted text) that puts line right under a [table] header."""
+    nl = _toml_nl(text)
+    if head["end"] == len(text) and not text.endswith("\n"):
+        return len(text), nl + line + nl
+    return head["end"], line + nl
+
+
+def codex_toml_add(text, roots):
+    """(new text, changes, hints, note): Studio Lock's shared folders added to the sandbox's writable folders in the
+    style this config uses, and nothing else. hints name what was added ("codex-root:PATH" for a folder put into a
+    list that was already there; lines setup writes carry SETUP_TOML_MARK), so undo cuts exactly that. note: why
+    nothing was changed, or None."""
+    text = text or ""
+    style, name = codex_style(text)
+    hints, changes = [], []
+    if style == "builtin":
+        if name == ":danger-full-access":
+            return text, [], [], None                   # every folder is writable already
+        return text, [], [], ("its default_permissions is Codex's built-in %s, which Studio Lock won't change; to "
+                              "let Codex's sandbox book jobs, use a profile of your own that extends it, with %s = "
+                              "\"write\" under its [permissions.NAME.filesystem] (see docs/SETUP.md)" % (
+                                  name, " and ".join(toml_str(r) for r in roots)))
+    table = ("permissions", name, "filesystem") if style == "profile" else ("sandbox_workspace_write",)
+    shown = _toml_table_name(table)
+    for r in roots:
+        sts = toml_statements(text)
+        heads = [s for s in sts if s["kind"] in ("table", "array-table") and s["path"][:len(table)] == table]
+        other = [s for s in sts if s["kind"] == "key" and (
+            s["path"] == table[:len(s["path"])] or (s["path"][:len(table)] == table and
+                                                   len(s["key"]) > len(s["path"]) - len(table)))]
+        if other or len(heads) > 1 or any(s["kind"] == "array-table" or s["path"] != table for s in heads):
+            return text, [], [], ("its %s is written in a form Studio Lock won't edit (a dotted key, an inline "
+                                  "table or a table that appears twice); add %s there yourself (see "
+                                  "docs/SETUP.md)" % (shown, toml_str(r)))
+        if style == "profile":
+            mine = [s for s in sts if s["kind"] == "key" and len(s["path"]) == len(table) + 1 and
+                    s["path"][:len(table)] == table]
+            if any(_same_path(s["path"][-1], r) for s in mine):
+                continue                                # listed already (write, read or deny: the person's choice)
+            line = "%s = \"write\"  %s" % (toml_str(r), SETUP_TOML_MARK)
+            if heads:
+                off, ins = _toml_after_header(text, heads[0], line)
+            else:
+                off, ins = _toml_append(text, ["[%s]  %s" % (shown, SETUP_TOML_MARK), line])
+        else:
+            wr = [s for s in sts if s["kind"] == "key" and s["path"] == table + ("writable_roots",)]
+            line = "writable_roots = [%s]  %s" % (toml_str(r), SETUP_TOML_MARK)
+            if not heads:
+                off, ins = _toml_append(text, ["[%s]  %s" % (shown, SETUP_TOML_MARK), line])
+            elif not wr:
+                off, ins = _toml_after_header(text, heads[0], line)
+            else:
+                arr = toml_array(text, *wr[0]["value"])
+                if arr is None:
+                    return text, [], [], ("its writable_roots isn't a plain list of paths, so Studio Lock won't edit "
+                                          "it; add %s yourself" % toml_str(r))
+                if any(_same_path(v, r) for _, _, v in arr["items"]):
+                    continue
+                if not arr["items"]:
+                    off, ins = arr["open"] + 1, toml_str(r)
+                elif arr["trailing"] is not None:
+                    off, ins = arr["trailing"], " %s," % toml_str(r)
+                else:
+                    off, ins = arr["items"][-1][1], ", %s" % toml_str(r)
+                hints.append("codex-root:%s" % r)
+        text = text[:off] + ins + text[off:]
+        changes.append([off, ins])
+    toml_statements(text)                               # what was written still reads
+    return text, changes, hints, None
+
+
+def _toml_cut_root(text, r):
+    """text without the folder r that setup put into an existing writable_roots list, in one of the three shapes
+    setup writes (["r"], [..., "r"] and [..., "r",]); unchanged if it isn't there in that shape."""
+    try:
+        sts = toml_statements(text)
+    except ValueError:
+        return text
+    for s in sts:
+        if s["kind"] != "key" or s["key"] != ("writable_roots",) or SETUP_TOML_MARK in text[s["start"]:s["end"]]:
+            continue
+        arr = toml_array(text, *s["value"])
+        if not arr or not arr["items"]:
+            continue
+        a, b, v = arr["items"][-1]
+        if text[a:b] != toml_str(r):
+            continue
+        if len(arr["items"]) == 1 and arr["trailing"] is None and a == arr["open"] + 1 and b == arr["close"]:
+            return text[:a] + text[b:]
+        if text[a - 2:a] == ", " and arr["trailing"] is None:
+            return text[:a - 2] + text[b:]
+        if text[a - 1:a] == " " and arr["trailing"] == b + 1:
+            return text[:a - 1] + text[b + 1:]
+    return text
+
+
+def codex_toml_remove(text, hints=(), before=None):
+    """(text without what setup added, exact): Studio Lock's marked lines (a marked [table] header only while every
+    key under it is setup's, with the blank line setup put before it), and each folder the hints say setup put into a
+    writable_roots list that was already there. exact: the result has the hash from before setup; a final line break
+    setup added is taken back only then."""
+    out = text
+    for h in reversed(list(hints or ())):               # the last one added is the last in its list
+        if isinstance(h, str) and h.startswith("codex-root:"):
+            out = _toml_cut_root(out, h[len("codex-root:"):])
+    try:
+        sts = toml_statements(out)
+    except ValueError:
+        sts = []
+    cuts = []
+    for i, s in enumerate(sts):
+        if SETUP_TOML_MARK not in out[s["start"]:s["end"]]:
+            continue
+        if s["kind"] == "table":
+            under = []
+            for t in sts[i + 1:]:
+                if t["kind"] != "key":
+                    break
+                under.append(t)
+            if any(SETUP_TOML_MARK not in out[t["start"]:t["end"]] for t in under):
+                continue                                # someone's own keys came to live under it: it stays
+            a = s["start"]
+            for nl in ("\r\n", "\n"):
+                if out[:a].endswith(nl + nl):
+                    a -= len(nl)
+                    break
+            cuts.append((a, s["end"]))
+        else:
+            cuts.append((s["start"], s["end"]))
+    for a, b in sorted(cuts, reverse=True):
+        out = out[:a] + out[b:]
+    options = [out] + ([out[:-2] if out.endswith("\r\n") else out[:-1]] if out.endswith("\n") else [])
+    for o in options:
+        if before is not None and _sha(o.encode("utf-8")) == before:
+            return o, True
+    return out, False
 
 
 # ---- JSON as text: a small parser that keeps where everything is, so an edit is an insertion and an undo a cut
@@ -14017,8 +14599,83 @@ def setup_json_remove(text, created=(), tidy=True):
                 _jtext_value(text, root) == {"version": 1}:
             cut = _jcut_item(text, root, 0)
         if cut is None:
+            cut = _sandbox_cut(text, root, created, tidy, emptied)
+        if cut is None:
             return text
         text = cut
+
+
+SETUP_SANDBOX_KEYS = ("sandbox", "sandbox.filesystem", "sandbox.filesystem.allowWrite")
+
+
+def _sandbox_cut(text, root, created, tidy, emptied):
+    """One cut of Claude Code's sandbox.filesystem.allowWrite: a folder the hints say setup added ("allowWrite:PATH"),
+    or a key emptied by that cut (with tidy, as for the hooks). None when there is nothing to cut."""
+    roots = [k[len("allowWrite:"):] for k in created if isinstance(k, str) and k.startswith("allowWrite:")]
+    sb = _jget(root, "sandbox")
+    fs = _jget(sb, "filesystem") if sb is not None and sb.kind == "obj" else None
+    aw = _jget(fs, "allowWrite") if fs is not None and fs.kind == "obj" else None
+
+    def goes(key):
+        return key in emptied and tidy and (tidy != "created" or key in created)
+    if aw is not None and aw.kind == "arr":
+        for i, (_, item) in enumerate(aw.items):
+            if item.kind == "str" and _jtext_value(text, item) in roots:
+                if len(aw.items) == 1:
+                    emptied.add("sandbox.filesystem.allowWrite")
+                return _jcut_item(text, aw, i)
+        if not aw.items and goes("sandbox.filesystem.allowWrite"):
+            if fs.keys == ["allowWrite"]:
+                emptied.add("sandbox.filesystem")
+            return _jcut_item(text, fs, fs.index["allowWrite"])
+    if fs is not None and not fs.items and goes("sandbox.filesystem"):
+        if sb.keys == ["filesystem"]:
+            emptied.add("sandbox")
+        return _jcut_item(text, sb, sb.index["filesystem"])
+    if sb is not None and sb.kind == "obj" and not sb.items and goes("sandbox"):
+        return _jcut_item(text, root, root.index["sandbox"])
+    return None
+
+
+def setup_sandbox_json_add(text, roots):
+    """(new text, changes, hints): Studio Lock's shared folders added to Claude Code's sandbox.filesystem.allowWrite
+    in settings.json (the documented key: docs/SETUP.md), as insertions; nothing else changes. hints: the keys made,
+    and "allowWrite:PATH" for each folder added, so undo cuts exactly those. A folder already listed stays as is."""
+    spans, created = [], []
+
+    def put(node, value, key=None):
+        nonlocal text
+        off, ins = _jinsert(text, node, value, key)
+        text = text[:off] + ins + text[off:]
+        spans.append([off, ins])
+    for r in roots:
+        root = setup_jparse(text)
+        sb = _jget(root, "sandbox")
+        if sb is None:
+            put(root, {"filesystem": {"allowWrite": [r]}}, "sandbox")
+            created += list(SETUP_SANDBOX_KEYS) + ["allowWrite:" + r]
+            continue
+        if sb.kind != "obj":
+            raise ValueError("its \"sandbox\" isn't an object")
+        fs = _jget(sb, "filesystem")
+        if fs is None:
+            put(sb, {"allowWrite": [r]}, "filesystem")
+            created += list(SETUP_SANDBOX_KEYS[1:]) + ["allowWrite:" + r]
+            continue
+        if fs.kind != "obj":
+            raise ValueError("its sandbox.filesystem isn't an object")
+        aw = _jget(fs, "allowWrite")
+        if aw is None:
+            put(fs, [r], "allowWrite")
+            created += [SETUP_SANDBOX_KEYS[2], "allowWrite:" + r]
+            continue
+        if aw.kind != "arr":
+            raise ValueError("its sandbox.filesystem.allowWrite isn't a list")
+        if any(_same_path(v, r) for v in _jtext_value(text, aw) if isinstance(v, str)):
+            continue
+        put(aw, r)
+        created.append("allowWrite:" + r)
+    return text, spans, created
 
 
 # ---- Markdown blocks
@@ -14169,6 +14826,37 @@ def setup_new_text(p, fmt, old):
     "refreshed": what was brought up to date, or None}. Studio Lock's own text from an older build, or with another
     studio_lock.py path, is replaced where it stands."""
     r = {"new": None, "created": [], "note": None, "refreshed": None, "spans": [], "eol": "", "lead": ""}
+    if fmt == "codex-toml":
+        if not _SANDBOX_ROOTS:
+            return r
+        try:
+            new, spans, hints, note = codex_toml_add(old or "", _SANDBOX_ROOTS)
+        except ValueError as e:
+            r["note"] = ("Studio Lock won't rewrite it (%s); to let Codex's sandbox book jobs, add %s to its "
+                         "writable folders yourself (docs/SETUP.md)" % (str(e)[:100], ", ".join(_SANDBOX_ROOTS)))
+            return r
+        if note:
+            r["note"] = note
+        elif spans:
+            r.update(new=new, spans=spans, created=hints)
+        return r
+    if fmt == "claude-hooks" and _SANDBOX_ROOTS and not IS_WIN:
+        r = setup_new_text(p, "claude-hooks-only", old)
+        if r["note"]:
+            return r
+        base = r["new"] if r["new"] is not None else (old if old and old.strip("\ufeff \t\r\n") else "{}\n")
+        try:
+            new, spans, hints = setup_sandbox_json_add(base, _SANDBOX_ROOTS)
+        except ValueError as e:
+            r["note"] = ("its sandbox settings can't be read (%s), so Studio Lock's folder wasn't added to "
+                         "sandbox.filesystem.allowWrite; add %s there yourself" % (str(e)[:100],
+                                                                                 ", ".join(_SANDBOX_ROOTS)))
+            return r
+        if spans:
+            r.update(new=new, spans=r["spans"] + spans, created=list(r["created"]) + hints)
+        return r
+    if fmt == "claude-hooks-only":
+        fmt = "claude-hooks"
     if fmt in SETUP_WHOLE:
         want = setup_whole_text(fmt)
         if old is None:
@@ -14299,6 +14987,47 @@ def _setup_key(p):
 
 # ---- the commands
 
+def setup_sandbox_prepare(chosen, dry_run):
+    """Readies this run's shared folders for the agents' sandboxes (_SANDBOX_ROOTS): the private folder is made first
+    (the person's files move out of the shared folder before any sandbox may write it) and every shared folder exists
+    (Claude Code's sandbox needs a folder to exist before it is listed, on Linux and WSL2). Returns notes."""
+    _SANDBOX_ROOTS[:] = []
+    if not {"codex", "claude"} & set(chosen):
+        return []
+    roots, why = setup_sandbox_roots()
+    if why:
+        return ["no folder was added to the agents' sandboxes: %s" % why]
+    if not dry_run:
+        try:
+            for r in roots:
+                os.makedirs(r, exist_ok=True)
+        except OSError as e:
+            return ["no folder was added to the agents' sandboxes: %s can't be made (%s)" % (r, e)]
+        if not private_ready():
+            return ["no folder was added to the agents' sandboxes: Studio Lock's private folder (%s) couldn't be "
+                    "made, and the person's own files must leave the shared folder first" % private_dir()]
+    _SANDBOX_ROOTS[:] = roots
+    notes = []
+    if _inside(_real_script(), os.getcwd()) and os.path.normcase(os.path.realpath(os.getcwd())) != \
+            os.path.normcase(os.path.realpath(os.path.expanduser("~"))):
+        notes.append("studio_lock.py is inside the folder this command runs in (%s), which an agent working there may "
+                     "change from inside its sandbox, while hooks and the service run it outside; copy it to a folder "
+                     "of its own (such as ~/studio-lock) and run setup from that copy" % os.getcwd())
+    if "codex" in chosen and IS_WIN:
+        try:
+            with open(os.path.join(_codex_home(), "config.toml"), encoding="utf-8") as f:
+                mode = codex_windows_sandbox(f.read())
+        except (OSError, UnicodeDecodeError):
+            mode = None
+        if mode == "elevated":
+            notes.append("codex: its Windows sandbox is \"elevated\", which runs commands as a separate, lower-"
+                         "privilege Windows user. Codex's pages don't say whether that user may write the folders "
+                         "in writable_roots or which home folder it sees, so Studio Lock inside Codex may not reach "
+                         "this board (not verified). If `studio_lock status` inside Codex shows none of the jobs "
+                         "other agents run, use Codex's default Windows sandbox (MXC) or the unelevated one")
+    return notes
+
+
 def setup_tools_from(names):
     out = []
     for n in names or []:
@@ -14338,6 +15067,16 @@ def _made_dirs(p):
 
 
 def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None, service=True):
+    """`setup`: see docs/SETUP.md. A dry run writes nothing anywhere (not even the private folder)."""
+    _PRIVATE_DRY[:] = [True] if dry_run else []
+    try:
+        return _setup_command(tools, project, dry_run, yes, undo, out, service)
+    finally:
+        _PRIVATE_DRY[:] = []
+        _SANDBOX_ROOTS[:] = []
+
+
+def _setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None, service=True):
     out = out or sys.stdout
     try:
         chosen = setup_tools_from(tools)
@@ -14363,6 +15102,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     except (ValueError, OSError) as e:
         print("studio_lock setup: %s" % e, file=out)
         return 2
+    notes += setup_sandbox_prepare(chosen, dry_run)
     changes, share = [], []
     for p, fmt, who in targets:
         try:
@@ -14462,9 +15202,15 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         (" --project %s" % project) if project else ""), file=out)
     if any(p == os.path.join(_codex_home(), "hooks.json") for p in done):
         print("Codex runs a new hook only once you review it: type /hooks in Codex.", file=out)
-    print("An MCP server is optional (the skill and instructions cover these tools). If a tool needs one, add a "
-          "stdio server named studio-lock in its own MCP settings: command %s, arguments %s mcp." % (
-              _real_exe(), _real_script()), file=out)
+    if _SANDBOX_ROOTS:
+        print("Agents' sandboxes (Codex, Claude Code) may now write Studio Lock's shared folder%s: %s. The person's "
+              "own files are in %s, which no sandbox may write." % (
+                  "" if len(_SANDBOX_ROOTS) == 1 else "s", ", ".join(_SANDBOX_ROOTS), private_dir()), file=out)
+    print("Check it from a new agent session: studio_lock --version, then studio_lock status, then studio_lock run -- "
+          "%s -c \"print('ok')\" (each should work inside the agent's sandbox)." % (
+              "python" if IS_WIN else "python3"), file=out)
+    print("No MCP server is needed: agents run jobs from their own shell, inside their sandbox. (A local MCP server "
+          "runs outside an agent's sandbox, so setup never adds one.)", file=out)
     return 0
 
 
@@ -14514,10 +15260,10 @@ def setup_service_state(plan):
 
 def setup_service(dry_run=False):
     """Installs (or brings up to date) the background service as part of setup: (state, message)."""
-    why = service_check(path("service-env.json"))
+    why = service_check(service_env_file())
     if why:
         return "refused", "Background service: %s." % why
-    plan = service_plan(path("service-env.json"))
+    plan = service_plan(service_env_file())
     state = setup_service_state(plan)
     if state == "installed":
         return state, "Background service: already installed, runs %s %s at login." % (_real_exe(), _real_script())
@@ -14528,7 +15274,7 @@ def setup_service(dry_run=False):
         return state, "Background service: would be %s (%s), running %s %s at login." % (
             "installed" if state == "missing" else "brought up to date", plan["where"], _real_exe(), _real_script())
     made = _made_dirs(plan["file"])
-    bad = service_install(plan, path("service-env.json"))
+    bad = service_install(plan, service_env_file())
     try:
         with setup_manifest_lock():
             m = setup_manifest()
@@ -14548,7 +15294,7 @@ def setup_service(dry_run=False):
 
 def setup_service_undo(dry_run=False):
     """Removes the background service if its definition is exactly Studio Lock's: a message, or None."""
-    plan = service_plan(path("service-env.json"))
+    plan = service_plan(service_env_file())
     state = setup_service_state(plan)
     if state == "missing":
         return None
@@ -14576,6 +15322,16 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
     (with the line break after it and the blank line setup put before it), a whole file that is exactly a template
     (then the text left is ""). exact: the result has the hash from before setup. why kept: a reason to leave the file
     alone (an edited block, a block without its end, JSON that can't be read), else None."""
+    hinted = created
+    created = list(created or ()) + _sandbox_undo_hints(fmt)
+    if fmt == "codex-toml":
+        try:
+            out, exact = codex_toml_remove(text, created, before)
+        except ValueError:
+            out, exact = text, False
+        if out != text and not out.strip("\ufeff \t\r\n") and before == _sha(b""):
+            return "", True, None
+        return out, exact, None
     if fmt in SETUP_WHOLE:
         if setup_is_template(fmt, text):
             return "", before is None or before == _sha(b""), None
@@ -14599,8 +15355,8 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
                 return o, True, None
         return options[0], False, None
     try:
-        options = [setup_json_remove(text, created, tidy="created"), setup_json_remove(text, tidy=False),
-                   setup_json_remove(text, tidy="events"), setup_json_remove(text)]
+        options = [setup_json_remove(text, created, tidy="created"), setup_json_remove(text, created, tidy=False),
+                   setup_json_remove(text, created, tidy="events"), setup_json_remove(text, created)]
     except ValueError as e:
         return text, False, ("Studio Lock won't rewrite it (%s); take out the hooks with %s in their command "
                              "yourself" % (e, SETUP_MARK)) if SETUP_MARK in text else None
@@ -14609,13 +15365,25 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
             return o, True, None
     if before == _sha(b"") and options[3] != text and setup_left_empty(fmt, options[3]):
         return "", True, None                           # it was an empty file
-    return (options[0] if created else options[3]), False, None
+    return (options[0] if hinted else options[3]), False, None
+
+
+def _sandbox_undo_hints(fmt):
+    """Hints naming Studio Lock's shared folders as they are now, for undo: a folder setup put into a sandbox's list
+    is taken out even when the hints of that run were lost (the folder is Studio Lock's own either way)."""
+    if fmt not in ("codex-toml", "claude-hooks"):
+        return []
+    try:
+        roots = setup_sandbox_roots(check=False)[0]
+    except Exception:
+        return []
+    return [("codex-root:" if fmt == "codex-toml" else "allowWrite:") + r for r in roots]
 
 
 def setup_left_empty(fmt, text):
     """True if nothing but blank space (Markdown), or an empty object (JSON; a Cursor file's "version": 1 aside),
     is left."""
-    if fmt == "block" or fmt in SETUP_WHOLE:
+    if fmt in ("block", "codex-toml") or fmt in SETUP_WHOLE:
         return not text.strip("\ufeff \t\r\n")
     try:
         root = setup_jparse(text)
@@ -14950,6 +15718,13 @@ def main_quiet_pipe():
         code = main()
         sys.stdout.flush()
         return code
+    except PermissionError as e:                        # an agent's sandbox keeps it out of the person's own files
+        if not (e.filename and _inside(str(e.filename), private_dir())):
+            raise
+        print("studio_lock: not changed: %s is the person's own (Studio Lock's private folder), and this command "
+              "can't write it from here (an agent's sandbox, or another user). Ask the person to run it in their own "
+              "terminal." % e.filename, file=sys.stderr)
+        return 1
     except OSError as e:                                # Windows says EINVAL where others say the pipe broke
         if not isinstance(e, BrokenPipeError) and not (e.errno in (errno.EPIPE, errno.EINVAL) and _stdout_gone()):
             raise

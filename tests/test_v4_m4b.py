@@ -20,7 +20,7 @@ os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings coun
 
 def audit_rows(home):
     try:
-        with open(os.path.join(home, "audit.jsonl"), encoding="utf-8") as f:
+        with open(os.path.join(home + "-private", "audit.jsonl"), encoding="utf-8") as f:
             return [json.loads(x) for x in f]
     except OSError:
         return []
@@ -460,7 +460,7 @@ class RevertCheck(Base):
         self.assertIn("nothing to do", out)
         sl.write_json(os.path.join(self.home, "paused.json"), {"items": [{"hold": "h9", "owner": "a", "job": "j",
                                                                           "kind": "memory", "procs": [[1, 1, None]]}]})
-        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso()})
+        sl.write_json(os.path.join(self.home + "-private", "lockdown.json"), {"since": sl.iso()})
         code, out = self.cli("revert-check", env=env)
         self.assertEqual(code, 1, out)
         self.assertIn("guard resume h9", out)

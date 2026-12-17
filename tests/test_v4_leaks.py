@@ -199,7 +199,7 @@ class LeanStart(Base):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(args.split()[1], "-c")
         self.assertEqual(sorted(os.listdir(d)), ["studio_lock.py"])         # no __pycache__ in someone's folder
-        kept = [f for _, _, fs in os.walk(os.path.join(self.home, "pycache")) for f in fs]
+        kept = [f for _, _, fs in os.walk(os.path.join(self.home + "-private", "pycache")) for f in fs]
         self.assertTrue(any(f.startswith("studio_lock.") and f.endswith(".pyc") for f in kept), kept)
 
     def test_the_first_start_after_an_update_is_lean_too(self):
@@ -220,7 +220,8 @@ class LeanStart(Base):
             os.umask(old)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(stat.S_IMODE(os.stat(home).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(home, "pycache")).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(home + "-private").st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(home + "-private", "pycache")).st_mode), 0o700)
 
     def test_an_empty_home_setting_means_the_usual_home(self):
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": ""}):

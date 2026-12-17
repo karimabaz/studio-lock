@@ -16,7 +16,7 @@ reach you privately. Every report is credited in the changelog unless you ask us
 - **It never stops a job on its own**, and it never reads or stores agent tokens, API keys or model traffic. Job names
   and commands it keeps are redacted (tokens, passwords and keys become `***`), and everything it shows on the
   dashboard or sends to a phone is redacted the same way.
-- **Your files are yours.** Its folder and files are readable by your user only (folders 0700, files 0600 on macOS
+- **Your files are yours.** Its folders and files are readable by your user only (folders 0700, files 0600 on macOS
   and Linux; your own profile folder on Windows).
 
 ## Who may do what
@@ -36,7 +36,18 @@ normal command or by accident:
 
 The limit: a program running as you that sets out to get around this (one that reads person.key, or types into a
 terminal it drives itself) could. This keeps honest agents honest and makes every change visible in the audit log
-(audit.jsonl beside the board); it is not a wall against hostile software running as you.
+(audit.jsonl in the private folder); it is not a wall against hostile software running as you.
+
+## Agents in a sandbox
+
+An agent tool's sandbox (Codex, Claude Code's optional one) is a real wall: it lets the agent's commands write only
+some folders. `studio_lock setup` adds just Studio Lock's shared folder (the board, tickets, history) to that list.
+The person's own files live in the private folder beside it (`~/.studio-lock-private`): person.key, the signed
+settings and Phone link state, the lockdown, the mode, the audit log, the service's settings and the compiled copy of
+studio_lock.py that the service and hooks run. No sandbox may write there, so a sandboxed agent can't loosen the mode,
+raise a priority, lift a lockdown or change what runs outside its sandbox by editing files. Sandboxes usually still
+let commands read files, person.key included; a program that sets out to misuse that key is the limit above. Studio
+Lock never runs an agent's command outside that agent's sandbox. Details: [docs/SETUP.md](docs/SETUP.md).
 
 ## The dashboard
 

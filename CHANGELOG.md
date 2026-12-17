@@ -11,6 +11,10 @@ shared one computer every day. The "Why" under each version is the story behind 
 
 - **Phone link (version 4):** see Studio Lock in B7 Launcher. Off by default; `studio_lock phone pair` (or "Pair a phone" on the dashboard, confirmed at your terminal) shows a QR code to scan once. Then your phone reads the report, can say "I'm using it" or "Pause new jobs", and can move a waiting job up the line, over TLS with a pre-shared key on your own network (Tailscale works away from home). No second download, no account, no relay. Needs Python 3.13 or newer; everything else still runs on 3.8. The protocol is open: PHONE-LINK.md.
 
+- **Agents in a sandbox (version 4):** `studio_lock setup` now lets Codex's sandbox and Claude Code's optional one write Studio Lock's shared folder (the board, tickets, history), so telling a sandboxed agent "use Studio Lock" is the whole install. It adds only that folder (Codex's `writable_roots` or a permission profile's filesystem table; Claude Code's `sandbox.filesystem.allowWrite`) and touches no other setting; `setup --undo` cuts exactly what it added. The person's own files (the key, priorities, lockdown, Phone link, the mode, the audit log, the service's settings) move once into a private folder beside it, `~/.studio-lock-private`, which no sandbox may write. Details: docs/SETUP.md.
+
+**Why (sandboxes):** inside a sandbox, Studio Lock couldn't write its own board, and the easy fix (letting the sandbox write the whole folder) would have let an agent rewrite the person's settings. Splitting the folder keeps both: agents book, and only the person loosens.
+
 **Why (Phone link):** a separate companion app meant a second download, a second thing to trust and a second thing to keep running. If you have both, they should just connect.
 
 **Why:** Studio Lock is growing past a personal tool. A clear owner, a license companies are comfortable with, and a clear contribution path let it stay free and open for everyone while B7 keeps it healthy for the long term.

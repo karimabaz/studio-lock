@@ -73,16 +73,19 @@ class SetupBase(unittest.TestCase):
                             ("setup_path_risk", lambda *a, **k: None),
                             ("service_run_commands", self.no_system_commands), ("_path_risk", lambda p: None),
                             ("service_query_task", self.registered_task),
-                            ("_win_task_exists", lambda: os.path.exists(sl.path("service-task.xml")))):
+                            ("_win_task_exists", lambda: os.path.exists(self.task_xml()))):
             p = mock.patch.object(sl, name, value)
             p.start()
             self.addCleanup(p.stop)
         self.assertEqual(os.path.expanduser("~"), self.home)
 
+    def task_xml(self):
+        return sl.private_file("service-task.xml", sl.path("service-task.xml"))
+
     def registered_task(self):
         """Windows: the task as the system would hold it (the XML that setup wrote, in these tests), or None."""
         try:
-            with open(sl.path("service-task.xml"), encoding="utf-16") as f:
+            with open(self.task_xml(), encoding="utf-16") as f:
                 return f.read()
         except OSError:
             return None
@@ -489,7 +492,7 @@ class SetupAndUndo(SetupBase):
 
 class Service(SetupBase):
     def plan(self):
-        return sl.service_plan(sl.path("service-env.json"))
+        return sl.service_plan(sl.service_env_file())
 
     def test_setup_installs_the_service_and_undo_removes_it(self):
         before = tree(self.home)
