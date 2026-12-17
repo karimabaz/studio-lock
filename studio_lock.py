@@ -7851,22 +7851,30 @@ def say(text, **data):
     sys.stdout.flush()
 
 
-SECRET_RES = [re.compile(x, re.I) for x in (                # every repeat is bounded: linear time on any text
+SECRET_RES = [re.compile(x[5:]) if x.startswith("(?-i)") else re.compile(x, re.I) for x in (   # every repeat is
+    #                                                     bounded: linear time on any text; (?-i): case counts
     #                                                     the one list for job names, logs, the dashboard and setup
     r"()-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----",
     r"(\"(?:[^\"\n]{0,80}(?:token|secret|passw|api[_-]?key|apikey|credential|authori[sz]ation|bearer|cookie|"
     r"private[_-]?key|access[_-]?key|session[_-]?(?:id|key|token|secret))[^\"\n]{0,80}|[^\"\n]{0,80}[_-](?:key|pass)"
-    r"|pass)\"\s*:\s*)\"(?:[^\"\\\n]|\\.){1,4000}\"",     # "OPENAI_KEY": "...", "pass": "..." (JSON)
+    r"|pass|passphrase|session|sessionid)\"\s*:\s*)\"(?:[^\"\\\n]|\\.){1,4000}\"",   # "OPENAI_KEY": "...", "pass": "..."
     r"(\"--?[\w-]{0,40}(?:token|secret|key|password|pass|auth(?!or))[\w-]{0,40}\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",
     r"(\"-[pka]\"\s*,\s*)\"(?:[^\"\\\n]|\\.)*\"",        # ["-p", "..."] in a JSON argument list
     r"((?<![\w-])(?:proxy-)?authori[sz]ation[\"']?\s*[:=]\s*[\"']?(?:(?:basic|bearer|token|digest|negotiate|"
     r"aws4-hmac-sha256)\s+)?)[^\s\"']+",
     r"(bearer\s+)[^\s\"']+", r"(://)[^/\s:@\"']{0,200}:[^/\s@\"']+(?=@)",
+    r"((?<![\w-])basic\s+)(?=[^\s\"']*[0-9+/=!@#$%^&*])[^\s\"']{8,}",   # basic dXNlcjpwdw== (never "basic usage")
+    r"(?-i)((?<![\w-])(?:[A-Z0-9]+_){0,8}[A-Z0-9]*(?:TOKEN|SECRET|PASSWORD|PASSPHRASE|PASSWD|KEY|CREDENTIALS?|PWD)"
+    r"(?:_[A-Z0-9]+){0,8}\s+)(?![-$%])[^\s\"']+",     # setx DB_PASSWORD X, set -x HF_TOKEN X: an ALL_CAPS name
+    r"(?-i)((?<![\w./-])(?:[a-z0-9]+_){1,8}[a-z0-9]*(?:token|secret|password|passphrase|passwd|key|credentials?)"
+    r"(?:_[a-z0-9]+){0,8}\s+|(?<![\w./-])(?:token|secret|password|passphrase|key|credentials?)(?:_[a-z0-9]+){1,8}"
+    r"\s+)(?![-$%])[^\s\"']+",                        # aws_secret_access_key X, hf_token X: a snake_case name
+    r"((?<!\S)-U\s+[^\s%\"']+%)[^\s\"']+", r"((?<!\S)-u\s+[^\s,:\"']+,)[^\s\"']+",   # smbclient -U u%pw; lftp -u u,pw
     r"((?<![\w-])(?:set-)?cookie\s*:\s*)[^\"'\n]+",
     r"((?<![\w-])(?:--?pass(?:phrase|word)?(?:[=:]\s*|\s+)|(?:[a-z0-9]+_){0,8}pass(?:word|phrase)?=))[^\s&\"']+",
     r"((?<![\w-])--?pw(?:[=:]\s*|\s+))[^\s&\"']+",
     r"((?<![\w-])--?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth(?!or)|credential|"
-    r"private[_-]?key|key)[\w-]{0,40}(?:[=:]\s*|\s+)[\"']?)[^\s&\"',]+",   # a flag: --token X, --access-key=X
+    r"private[_-]?key|key|otp(?![a-z]))[\w-]{0,40}(?:[=:]\s*|\s+)[\"']?)[^\s&\"',]+",   # a flag: --token X, --otp X
     r"((?:^|(?<=[\s,;{(?&\"':/]))[\w.-]{0,40}?(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|auth(?!or)|"
     r"credential|private[_-]?key|[_-]key)[\w.-]{0,40}[\"']?\s*[:=]\s*[\"']?(?:(?:basic|bearer|token|digest)\s+)?)"
     r"[^\s\"',;&]{2,}",                                    # an assignment: API_KEY=X, x-auth-token: X, _authToken=X
@@ -7886,7 +7894,8 @@ TOOL_SECRET_FLAGS = [(re.compile(t, re.I), re.compile(f)) for t, f in (   # flag
     (r"(?<![\w-])(?:curl|wget|http)(?![\w-])", r"((?<!\S)(?:-u|--user|--password)(?:\s+|=))(?=[^\s*])\S+"),
     (r"(?<![\w-])(?:docker|podman|helm)(?![\w-])", r"((?<![\w-])login\b[^&|;]*?\s-p\s*)(?=[^\s*])\S+"),
     (r"(?<![\w-])redis-cli(?![\w-])", r"((?<!\S)-a\s+)(?=[^\s*])\S+"),
-    (r"(?<![\w-])ssh-keygen(?![\w-])", r"((?<!\S)-[NP]\s+)(?=[^\s*])\S+"))]
+    (r"(?<![\w-])ssh-keygen(?![\w-])", r"((?<!\S)-[NP]\s+)(?=[^\s*])\S+"),
+    (r"(?<![\w-])gh\s+secret\s+set\b", r"((?<!\S)(?:--body|-b)(?:\s+|=))(?=[^\s*])\S+"))]
 REDACT_MAX = 2000
 JOB_MAX = 200
 
@@ -10118,11 +10127,11 @@ def win_task_query():
     a second, successful query that lists every task by name and doesn't have it; any other failure is unknown."""
     try:
         p = subprocess.run(["schtasks", "/Query", "/TN", SERVICE_TASK, "/XML"], capture_output=True, text=True,
-                           timeout=20)
+                           errors="replace", timeout=20)
         if p.returncode == 0 and (p.stdout or "").strip():
             return p.stdout
         every = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True,
-                               timeout=60)
+                               errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         return TASK_UNKNOWN
     if every.returncode != 0 or not (every.stdout or "").strip():
@@ -15129,7 +15138,9 @@ def _setup_clean_hint(v):
                               ("tools", strs, []), ("kind", lambda x: x in ("created", "edited"), None),
                               ("before_sha256", lambda x: isinstance(x, str) and _SHA_RE.match(x), None),
                               ("created_keys", strs, []), ("made_dirs", strs, []),
-                              ("when", lambda x: isinstance(x, str), None)):
+                              ("when", lambda x: isinstance(x, str), None),
+                              ("after_sha256", lambda x: isinstance(x, str) and _SHA_RE.match(x), None),
+                              ("written", lambda x: isinstance(x, str), None)):
         x = v.get(name)
         if x is None or ok(x):
             out[name] = default if x is None else x
@@ -15316,6 +15327,9 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
             except OSError as e:
                 print("Could not write %s (%s); left as it was." % (p, e), file=out)
                 continue
+            rec = m["files"][_setup_key(p)]                 # what setup wrote, and when: undo's proof for a file
+            rec["after_sha256"] = _sha(r["new"].encode("utf-8"))   # it made (see setup_written_unchanged)
+            rec["written"] = iso(datetime.datetime.fromtimestamp(time.time() + 1).astimezone())
             done.append(p)
         setup_save_manifest(m)
     finally:
@@ -15529,6 +15543,9 @@ def setup_hint(m, p, fmt, who, old_b, old, created=()):
                        "created_keys": keys + [k for k in created or () if k not in keys],
                        "made_dirs": sorted(set(prev.get("made_dirs") or []) | set(_made_dirs(p)), key=len,
                                            reverse=True)}
+    for k in ("after_sha256", "written"):               # what setup last wrote, kept until it writes again
+        if prev.get(k):
+            m["files"][key][k] = prev[k]
 
 
 def _setup_root(p, project=None):
@@ -15630,10 +15647,25 @@ def setup_undo_file(p, fmt, hint):
             return "keep", None, "it is a link now, so it was left alone"
         return "remove", None, None
     if hint.get("kind") == "created" and new == SETUP_EMPTY.get(fmt, None) and not os.path.islink(p):
-        return "remove", None, None                     # the record says setup made it, and the file itself holds
-    #                                                     nothing but Studio Lock's text in exactly the shape setup
-    #                                                     writes from nothing: a hint alone never deletes a file
+        if setup_written_unchanged(p, cur_b, hint):     # the record says setup made it, the file holds nothing but
+            return "remove", None, None                 # Studio Lock's text from nothing, and it is still exactly
+        _SETUP_KEPT_EMPTY.append(p)                     # what setup wrote, when it wrote it: else it stays, named
     return ("restore" if exact else "entries"), new.encode("utf-8"), None
+
+
+_SETUP_KEPT_EMPTY = []      # files undo leaves holding only the empty starter (not proven setup's), to name them
+
+
+def setup_written_unchanged(p, cur_b, hint):
+    """True if the record's own hash of what setup last wrote is this file's, and the file wasn't changed after the
+    record says setup wrote it (a hint alone never deletes a file)."""
+    t = parse_time(hint.get("written"))
+    try:
+        mtime = os.path.getmtime(p)
+    except OSError:
+        return False
+    return bool(hint.get("after_sha256")) and hint["after_sha256"] == _sha(cur_b) and t is not None and \
+        mtime <= t.timestamp() + 2
 
 
 def setup_forget(m, forget, kept, tools):
@@ -15659,6 +15691,7 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
         print("studio_lock setup: %s" % e, file=out)
         return 2
     sharers = dict((p, who) for p, _, who in every_rows)
+    _SETUP_KEPT_EMPTY[:] = []
     _SETUP_BAD_HINTS[:] = []
     m = setup_manifest()
     bad = setup_bad_hint_note()
@@ -15747,6 +15780,10 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
           file=out)
     for p, what in done:
         print("  %s: %s" % (_shown(p), what), file=out)
+    kept = [p for p in _SETUP_KEPT_EMPTY if p in [d for d, _ in done]]
+    if kept:
+        print("These files now hold only an empty starter and stay (Studio Lock can't prove it made them, or they "
+              "changed after it did): %s. Remove them yourself if you like." % ", ".join(kept), file=out)
     left = [d for d in left if os.path.isdir(d) and not os.listdir(d)]
     if left:
         print("These empty folders stay (Studio Lock can't prove it made them): %s. Remove them yourself if you "

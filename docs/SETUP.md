@@ -29,9 +29,12 @@ glass, Phone link pairing and dashboard integrations.
 
 **What is shown.** Every change is shown as a diff first. Anything that looks like a key is hidden as `***` in what
 is shown, by the same rules Studio Lock uses everywhere (job names, logs, the dashboard): every string under `env`,
-`headers` or `apiKeyHelper` in a JSON file, and anywhere: named keys and tokens (also `?api_key=` and `&token=` in URLs, `X-Auth:`-style headers, and the value after
-`--token`, `--api-key`, `--secret` or `--password`), `sk-`, `ghp_`, `hf_`, `npm_` and similar prefixes, Google `AIza`
-keys, JWTs, Slack webhooks and passwords in URLs. A file reached through a link is shown as `PATH (link to REAL PATH)`. Before each write,
+`headers` or `apiKeyHelper` in a JSON file, and anywhere: named keys and tokens (also `?api_key=` and `&token=` in
+URLs, `X-Auth:`-style headers, and the value after `--token`, `--api-key`, `--secret`, `--password` or `--otp`), the
+word after an ALL_CAPS or snake_case name holding TOKEN, SECRET, PASSWORD, PASSPHRASE, KEY or CREDENTIAL even
+without `=` (`setx DB_PASSWORD x`, `aws configure set aws_secret_access_key x`), `smbclient -U user%pw`,
+`lftp -u user,pw`, `basic` followed by an encoded value, `sk-`, `ghp_`, `hf_`, `npm_` and similar prefixes, Google
+`AIza` keys, JWTs, Slack webhooks and passwords in URLs. Lowercase prose stays readable ("the token limit"). A file reached through a link is shown as `PATH (link to REAL PATH)`. Before each write,
 the file is read again; if it changed after its diff was shown, it is skipped with a note, never overwritten.
 
 **What it writes.** Every edit adds Studio Lock's own text and leaves the rest of the file as it was: nothing else is
@@ -48,7 +51,9 @@ exactly a template. Nothing is ever put back from a record. Everything else in t
 formatting. If the result has the file's hash from before setup, undo says "put back exactly as it was before
 setup"; otherwise "Studio Lock's text comes out; your other changes are kept". A file is deleted only if it is
 exactly a Studio Lock template, or if the hints say setup made it and, once Studio Lock's text is cut, it holds exactly
-what setup starts a new file from (`{}` and a line break for JSON, nothing for Markdown); otherwise it stays, and with
+what setup starts a new file from (`{}` and a line break for JSON, nothing for Markdown), and the record's own hash of
+what setup last wrote is still the file's, and the file wasn't changed after the record says setup wrote it; otherwise
+it stays, and undo names it; with
 no record at all no file is ever deleted or emptied, only Studio Lock's own entries come out. A hint alone never
 removes anything. A folder named for Studio Lock (`studio-lock`) goes once empty; a `skills` or `rules` folder goes
 only if it is empty and the hints also say setup made it; any other folder stays, even one setup made (a tool's own
