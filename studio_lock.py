@@ -7787,6 +7787,8 @@ def private_dir():
 
 
 def _win_sid_text(ctypes, psid):
+    if isinstance(psid, int):
+        psid = ctypes.c_void_p(psid)                    # a whole pointer, never cut to 32 bits
     s = ctypes.c_wchar_p()
     if not ctypes.windll.advapi32.ConvertSidToStringSidW(psid, ctypes.byref(s)):
         return None
@@ -7910,8 +7912,8 @@ def private_ready():
                 _PRIVATE_TRIED.add(pd)
                 try:
                     migrate_private()
-                except Exception:                       # never fatal: the files stay where they were
-                    pass
+                except Exception as e:                  # never fatal: the files stay where they were
+                    log_event("private_folder_failed", why="%s: %s" % (type(e).__name__, e))
     if not os.path.lexists(pd):
         return False
     private_safe(pd)
@@ -7986,6 +7988,10 @@ def migrate_private():
     copies = [(path(n), n) for n in PRIVATE_COPIED]
     tmp = "%s.new.%d.%s" % (pd, os.getpid(), uuid.uuid4().hex[:6])
     make_private_folder(tmp)
+    why = private_problem(tmp)
+    if why:                                             # made, yet not private: never used
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise OSError("the new private folder isn't private: %s" % why)
     got = []
     try:
         allow = sorted(h["id"] for h in load_board()["holds"] if h.get("guard_allow") and h.get("id"))

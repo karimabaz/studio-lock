@@ -459,17 +459,23 @@ class RoundAReview(PrivateFolder):
         self.assertIn("isn't safe", err.getvalue())
 
     def test_3_the_private_folder_is_made_for_this_user_alone(self):
-        self.assertTrue(sl.private_ready())
+        ok = sl.private_ready()
+        self.assertTrue(ok, [r.get("why") for r in sl.read_history() if r.get("kind") == "private_folder_failed"])
         self.assertIsNone(sl.private_problem())
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(os.stat(self.private).st_mode), 0o700)
 
     def test_3_a_board_on_a_drive_root_keeps_its_private_folder_in_the_profile(self):
+        root = os.path.splitdrive(os.getcwd())[0] + os.sep
+        board = os.path.join(root, "B7Dev", "studio_board.json")
+        drive = (lambda p: os.path.splitdrive(p)) if os.name == "nt" else (lambda p: ("C:", p))
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_known_folder", lambda g: "/la"), \
-                mock.patch.dict(os.environ, {"STUDIO_LOCK_BOARD": "/B7Dev/studio_board.json"}), \
-                mock.patch.object(sl.os.path, "splitdrive", lambda p: ("C:", p)):
+                mock.patch.dict(os.environ, {"STUDIO_LOCK_BOARD": board}), \
+                mock.patch.object(sl.os.path, "splitdrive", drive):
             got = sl.private_dir()
         self.assertTrue(got.startswith(os.path.join("/la", "Studio Lock", "private", "B7Dev-")), got)
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_known_folder", lambda g: "/la"):
+            self.assertEqual(sl.private_dir(), self.private)              # deeper folders: the sibling, as before
 
     def test_4_the_service_takes_settings_only_from_the_private_folder(self):
         self.assertTrue(sl.private_ready())
