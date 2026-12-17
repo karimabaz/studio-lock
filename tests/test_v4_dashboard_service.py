@@ -407,7 +407,17 @@ class Launch(Base, Http):
         pages = sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"]
         self.assertEqual([x["port"] for x in pages], [p1, p2])
         self.assertEqual(sl.close_older_launches(True), [])      # what a reorder launch does first
-        self.assertTrue(wait_for(lambda: not any(sl.pid_alive(x["pid"]) for x in pages), 20))
+        self.assertTrue(wait_for(lambda: not any(alive(x["pid"]) for x in pages), 20))
+
+
+def alive(pid):
+    """Alive, after reaping it if it is this test's own ended child (an ended child stays a zombie until reaped)."""
+    if os.name != "nt":
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            pass
+    return sl.pid_alive(pid)
 
 
 _real_get = sl._local_get
