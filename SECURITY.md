@@ -38,6 +38,20 @@ The limit: a program running as you that sets out to get around this (one that r
 terminal it drives itself) could. This keeps honest agents honest and makes every change visible in the audit log
 (audit.jsonl beside the board); it is not a wall against hostile software running as you.
 
+## Dashboard integrations
+
+`integrate add` (the person only, confirmed at their own terminal) lets Studio Lock's service hand the redacted report
+to a program the person chose; Studio Lock itself still sends nothing. Only two shapes pass: an interpreter with an
+existing script file, or the person's own compiled program outside system and package-manager folders. Every other
+program is refused. The program (when the user could change it), the script, every file named on the line and the
+config files node, bun and deno read are fingerprinted and checked before and right after each start; the variables
+that make interpreters load extra code are removed. INTEGRATE.md has the details.
+
+The same limit as above applies: person.key, the list of taken-back integrations and the approved files are the
+person's own files, so a program running as the person that sets out to change them, or to swap a file between the
+check and the start, can get past this. It keeps honest agents honest; it is not a wall against hostile software
+running as you.
+
 ## The dashboard
 
 It listens only on 127.0.0.1, refuses any other host name (DNS rebinding), needs a fresh random key on every request,

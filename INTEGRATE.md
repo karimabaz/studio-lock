@@ -87,21 +87,38 @@ unredacted: other programs should never read them.)
    the person approved it; ask your agent to re-add it" in `integrate list`. So: write the script first, then ask;
    after any edit to it, ask the person to run the same `integrate add` line again. The interpreter itself is
    fingerprinted only when this user could change it (a virtual environment, a per-user Python); one in a system
-   folder (`/usr/bin`, Program Files, the Microsoft Store's) is not, so its upgrades don't stop anything.
+   folder only an administrator can change is not, so its upgrades don't stop anything: on Mac and Linux when neither
+   it nor any folder above it is the user's; on Windows only under Program Files (its WindowsApps included). Anything
+   in the Windows folder is fingerprinted (standard users can write in some of its folders), so prefer `pwsh` from
+   Program Files to the built-in `powershell.exe`, whose updates would stop the integration until it is added again.
 
-   Only that shape passes. The program is a full path. A known interpreter (python, node, deno, bun, ruby, perl,
-   php, bash, sh, zsh and the other shells, pwsh, powershell) may take only these options before the script: python
-   `-I`, `-u`, `-B`, `-O`, `-X utf8`; deno `run` and `--allow-net=HOSTS`, `--allow-read=PATHS`, `--allow-env=NAMES`;
-   bun `run`; pwsh and powershell `-NoProfile`, `-NonInteractive` and then `-File SCRIPT` (required); the others
-   none. Then comes an existing ordinary script file (never `-`, standard input, a device or an address). Any other
-   program counts as a compiled program: it must be an ordinary file, and it is always fingerprinted. Refused
-   outright, because they start or pick what runs when they run or run text given on the line: `env`, `npx`, `npm`,
-   `pnpm`, `yarn`, `uv`, `uvx`, `bunx`, `pipx`, `conda`, `poetry`, the Windows `py` launcher, `cmd`, `wsl`, `sudo`,
-   `su`, `doas`, `nice`, `ionice`, `stdbuf`, `setsid`, `flock`, `systemd-run`, `awk`, `sed` and a few more. A
-   folder as an argument is refused too (name the file).
+   Only two shapes pass, and every other program is refused, whether or not it is named anywhere (git, find, vim,
+   tar, rsync, open, forfiles, env and the like can all run commands given on their line). The answer is always to
+   put the steps in a script.
+   - **An interpreter and a script.** The interpreter is named by its full path and recognized by its family, by
+     the start of its name (so `python3.13t`, `python3.12-dbg`, `pypy3` and `perl5.38-x86_64-linux-gnu` count):
+     python and pypy, node, deno, bun, ruby, perl, php, pwsh, powershell, bash, sh, zsh and the other shells. It may
+     take only these options before the script: python `-I`, `-u`, `-B`, `-O`, `-X utf8`; deno `run` and
+     `--allow-net=HOSTS`, `--allow-read=PATHS`, `--allow-env=NAMES`; pwsh and powershell `-NoProfile`,
+     `-NonInteractive` and then `-File SCRIPT` (required); the others none. Then comes an existing ordinary script
+     file (never `-`, standard input, a device or an address). For bun and deno the script must be written as a
+     path (`./push.js`) or with its extension, and their own command names (`run`, `x`, `exec`, `eval`, `task`
+     and the rest) are refused even when a file has that name.
+   - **The person's own compiled program:** an ordinary file outside the system's folders and package managers'
+     folders (`/usr`, `/opt/homebrew`, Program Files, the Windows folder, `node_modules`, `.cargo`, `~/.local/bin`,
+     scoop, winget and the like). It is always fingerprinted.
+
+   After the program (and script) come plain arguments: never a folder, a device or a pipe.
+
+   **The folder a run works in** is the one shown in the confirmation: the folder where `integrate add` ran, or
+   `--cwd`. For node, bun and deno, the config files they read by themselves (`package.json`, `bunfig.toml`,
+   `deno.json`, `deno.jsonc`, `tsconfig.json`, `jsconfig.json`) in that folder, the script's folder, every folder above
+   them and the user's own are fingerprinted too, and one that appears later counts as a change.
 
    What the fingerprints don't cover: other files the program reads (its token file, a module it imports, a config
-   file it opens by itself), the programs it starts, and anything reached indirectly (a script that sources another).
+   file it opens by itself), the programs it starts (by name they come from PATH: use full paths in the script), and
+   anything reached indirectly (a script that sources another). Files named on the line as `--flag=FILE`, `-cFILE` or
+   `@FILE` are fingerprinted like any other.
    With `-I`, Python still runs `.pth` files in its own packages folder; if this user can write to that folder,
    `integrate add` says so (a Python in a system folder, or a virtual environment kept closed, avoids it). Keep the
    script to one file run with `-I`, keep its token file where only the person can write it, and don't name a file
@@ -121,7 +138,10 @@ unredacted: other programs should never read them.)
 
 How a run works: Studio Lock's service starts the command with no shell (the words exactly as given, so nothing in
 them is ever read by a shell), at low priority, in its folder, with the report on standard input. Its environment is
-the service's own minus every `STUDIO_*` variable. Its standard output is thrown away; the last few lines of its
+the service's own (or, for `integrate test` and `integrate run`, the caller's) minus every `STUDIO_*` variable and
+every variable that makes an interpreter or the system's loader run extra code (`NODE_OPTIONS`, `BASH_ENV`, `ENV`,
+`PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `LD_PRELOAD`,
+`LD_LIBRARY_PATH`, `DYLD_*`, `DEVELOPER_DIR`, `PSModulePath`, `BUN_*`, `DENO_*` and similar). Its standard output is thrown away; the last few lines of its
 standard error are kept (with anything that looks like a secret hidden). Two runs of the same integration never
 overlap. A run never touches a booking: jobs start and finish the same with or without integrations. The service
 supervises integrations in a thread of their own, separate from its turns and the memory guard, and replaces that
@@ -149,8 +169,10 @@ that list can't be read, nothing runs until the person adds again (which rebuild
 approved before); the service also remembers every signature it has seen taken back while it runs.
 **The honest limits:** the key and the revoked list are ordinary files of the person's, so a program running as the
 same user that sets out to read the key (or delete the revoked list) can still forge or restore an entry, as with the
-person's signed priorities. The signatures and fingerprints stop mistakes and naive instructions, not a determined
-program running as you.
+person's signed priorities. The files are checked right before each start and again right after it (a run whose
+files changed in between is ended at once), but a program running as you that swaps a file in that moment can still
+get a little of its own code run. The signatures and fingerprints stop mistakes and naive instructions, not a
+determined program running as you.
 
 ## The data
 

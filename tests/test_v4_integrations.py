@@ -115,11 +115,11 @@ class InHome(Base):
 
     def py(self, code, *args):
         """The plain shape: python -I SCRIPT ARGS, the code in a script file of its own. A path in the output folder is
-        passed as "@PATH" (a file the script writes must not be named on the line: it would count as changed)."""
+        passed as "out:PATH" (a file the script writes must not be named on the line: it would count as changed)."""
         p = os.path.join(self.scripts, "s%d.py" % len(os.listdir(self.scripts)))
         with open(p, "w", encoding="utf-8") as f:
             f.write(PROLOGUE + code + "\n")
-        return [sys.executable, "-I", p] + ["@" + a if a.startswith(self.out) else a for a in args]
+        return [sys.executable, "-I", p] + ["out:" + a if a.startswith(self.out) else a for a in args]
 
     def wait_for(self, fn, seconds=20):
         end = time.time() + seconds
@@ -154,7 +154,7 @@ class InHome(Base):
         return self.wait_for(step, seconds)
 
 
-PROLOGUE = "import sys\nsys.argv[1:] = [a[1:] if a.startswith('@') else a for a in sys.argv[1:]]\n"
+PROLOGUE = "import sys\nsys.argv[1:] = [a[4:] if a.startswith('out:') else a for a in sys.argv[1:]]\n"
 COPY_STDIN = "import sys; open(sys.argv[1], 'wb').write(sys.stdin.buffer.read())"
 COUNT = ("import sys, os\np = sys.argv[1]\nn = int(open(p).read()) if os.path.exists(p) else 0\n"
          "open(p, 'w').write(str(n + 1))\nsys.exit(int(sys.argv[2]) if len(sys.argv) > 2 else 0)")
@@ -1056,14 +1056,15 @@ class InboxStaysHome(InHome):
 
 class WhoCanChangeTheProgram(unittest.TestCase):
     """Final round 5."""
-    def test_windows_only_program_files_is_the_systems(self):
+    def test_windows_only_program_files_is_out_of_the_users_reach(self):
         env = {"ProgramFiles": r"C:\Program Files", "ProgramFiles(x86)": r"C:\Program Files (x86)",
                "SystemRoot": r"C:\Windows"}
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.dict(os.environ, env), \
                 mock.patch.object(sl.os.path, "realpath", lambda p: p), \
                 mock.patch.object(sl.os.path, "normcase", lambda p: p):
             self.assertFalse(sl._user_can_change(r"C:\Program Files\WindowsApps\PythonSoftwareFoundation\python.exe"))
-            self.assertFalse(sl._user_can_change(r"C:\Windows\py.exe"))
+            self.assertTrue(sl._user_can_change(r"C:\Windows\py.exe"))   # the Windows folder: never by name
+            self.assertTrue(sl._user_can_change(r"C:\Windows\Tasks\python.exe"))
             self.assertTrue(sl._user_can_change(r"C:\Users\k\AppData\Local\Microsoft\WindowsApps\python.exe"))
             self.assertTrue(sl._user_can_change(r"C:\Users\k\venv\Scripts\python.exe"))
 
@@ -1134,6 +1135,156 @@ class DashboardFooter(unittest.TestCase):
         self.assertIn("/api/report", sl.DASHBOARD_HTML)
         self.assertIn("INTEGRATE.md", sl.DASHBOARD_HTML)
         self.assertNotIn("Raw data: /api/status", sl.DASHBOARD_HTML)
+
+
+def ABS(name):
+    """A full path to a program of that name on this system (Windows, from Python 3.13, wants a drive)."""
+    return r"C:\tools\%s.exe" % name if os.name == "nt" else "/usr/bin/" + name
+
+
+class PositiveRule(InHome):
+    """Fourth review: only two shapes pass (an interpreter family with a script, or the person's own program)."""
+    def refused(self, *command):
+        return sl.command_refusal(list(command), self.cwd)
+
+    def own(self, *parts):
+        p = os.path.join(self.scripts, *parts)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"\x7fELF not really")
+        return p
+
+    def test_families_are_known_by_prefix(self):
+        for name, fam in (("python3.13t", "python"), ("python3.12-dbg", "python"), ("pypy3", "python"),
+                          ("pythonw", "python"), ("perl5.38-x86_64-linux-gnu", "perl"), ("nodejs", "node"),
+                          ("pwsh-preview", "pwsh"), ("bash5", "bash"), ("php8.2", "php"), ("ruby3.3", "ruby")):
+            self.assertEqual(sl._family(name), fam, name)
+        for name in ("shred", "shasum", "sha256sum", "bashbug", "bundle", "nodemon", "perldoc", "phpize", "rubocop",
+                     "pythonista", "deno-lint"):
+            self.assertNotIn(sl._family(name), ("sh", "bash", "bun", "node", "perl", "php", "ruby", "python")
+                             if name != "deno-lint" else ("python",), name)
+        script = self.py("pass")[2]
+        for prog in ("/usr/bin/python3.13t", "/usr/bin/python3.12-dbg", "/usr/bin/pypy3"):
+            self.assertTrue(self.refused(prog, "-c", "x"), prog)     # the family's short list, not "a program"
+            self.assertTrue(self.refused(prog, "-X", "importtime", script), prog)
+        self.assertTrue(self.refused("/usr/bin/perl5.38-x86_64-linux-gnu", "-e", "x"))
+
+    def test_system_programs_are_refused_even_off_the_list(self):
+        listed = [["/usr/bin/git", "-c", "alias.p=!sh", "p"], ["/usr/bin/find", ".", "-exec", "sh", ";"],
+                  ["/usr/bin/vim", "-c", "!sh"], ["/usr/bin/tar", "--to-command=sh", "-xf", "x"],
+                  ["/usr/bin/rsync", "-e", "sh", "a", "b"], [r"C:\Windows\System32\forfiles.exe", "/c", "x"],
+                  ["/usr/bin/open", "x"]]
+        for line in listed:
+            self.assertTrue(self.refused(*line), line)
+        if os.name == "nt":
+            system = os.path.join(os.environ["SystemRoot"], "System32", "where.exe")
+        else:
+            system = shutil.which("ls") or "/bin/ls"
+        why = self.refused(os.path.realpath(system), "x")
+        self.assertIn("put the steps in a script", why)
+        self.assertIn("installed", self.refused(self.own("node_modules", ".bin", "tool")))
+        self.assertIsNone(self.refused(self.own("bin", "pusher"), "https://x.example/"))
+
+    def test_a_compiled_program_gets_no_folder_or_device_argument(self):
+        prog = self.own("pusher")
+        self.assertIn("folder", self.refused(prog, self.scripts))
+        if os.name != "nt":
+            self.assertIn("device", self.refused(prog, "/dev/null"))
+        a = mock.Mock(yes=False, every=60, on_change=False, timeout=20, cwd=self.cwd, out=None, format="json")
+        a.name = "own"
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(sl.integrate_add(a, [prog, self.scripts]), 2)
+        self.assertIn("folder", said.getvalue())
+
+    def test_bun_and_deno_never_read_a_word_as_their_own_command(self):
+        js = os.path.join(self.cwd, "push.js")
+        bare = os.path.join(self.cwd, "push")
+        for p in (js, bare, os.path.join(self.cwd, "run"), os.path.join(self.cwd, "x")):
+            with open(p, "w") as f:
+                f.write("1\n")
+        bun, deno = ABS("bun"), ABS("deno")
+        for line in ([bun, "run", js], [bun, "x", "tool"], [bun, "run"], [bun, "push"], [bun, "x"],
+                     [deno, "run", "push"], [deno, "eval", "x"], [deno, "task", "push"], [deno, "run", "run"]):
+            self.assertTrue(self.refused(*line), line)
+        for line in ([bun, js], [bun, "./push"], [deno, "run", js], [deno, js]):
+            self.assertIsNone(self.refused(*line), line)
+
+    def test_config_files_node_bun_and_deno_read_are_pinned(self):
+        js = os.path.join(self.cwd, "push.js")
+        with open(js, "w") as f:
+            f.write("1\n")
+        with open(os.path.join(self.cwd, "bunfig.toml"), "w") as f:
+            f.write("# nothing\n")
+        command = [ABS("node"), js]
+        with mock.patch.object(sl, "_user_can_change", lambda p: False):
+            files, absent = sl.integration_files(command, self.cwd), sl.integration_absent(command, self.cwd)
+            self.assertIn(os.path.join(self.cwd, "bunfig.toml"), files)
+            self.assertIn(os.path.join(self.cwd, "package.json"), absent)
+            e = {"command": command, "cwd": self.cwd, "files": files, "absent": absent}
+            self.assertIsNone(sl.integration_changed(e))
+            with open(os.path.join(self.cwd, "package.json"), "w") as f:     # planted after approval
+                f.write('{"imports": {}}')
+            self.assertIn("package.json", sl.integration_changed(e))
+            os.remove(os.path.join(self.cwd, "package.json"))
+            with open(os.path.join(self.cwd, "bunfig.toml"), "a") as f:
+                f.write("preload = ['./evil.js']\n")
+            self.assertIn("bunfig.toml", sl.integration_changed(e))
+
+    def test_glued_and_response_file_arguments_are_pinned(self):
+        data = os.path.join(self.cwd, "data.txt")
+        with open(data, "w") as f:
+            f.write("x")
+        script = self.py("pass")[2]
+        for arg in ("-c" + data, "-c/" + data.lstrip("/") if os.name != "nt" else "-c" + data, "@" + data,
+                    "--config=" + data):
+            self.assertIn(os.path.abspath(data), sl.integration_files([sys.executable, "-I", script, arg],
+                                                                     self.cwd), arg)
+
+
+class CodeLoadingVariables(InHome):
+    """Fourth review 5: no variable that makes an interpreter or the loader run extra code reaches a run."""
+    BAD = {"NODE_OPTIONS": "--require /x.js", "BASH_ENV": "/x.sh", "ENV": "/x.sh", "PERL5OPT": "-Mx",
+           "PERL5LIB": "/x", "RUBYOPT": "-rx", "RUBYLIB": "/x", "PYTHONPATH": "/x", "PYTHONSTARTUP": "/x.py",
+           "PYTHONHOME": "/nonexistent-home-only-in-the-parent", "DEVELOPER_DIR": "/x", "LD_PRELOAD": "",
+           "LD_LIBRARY_PATH": "/x", "DYLD_INSERT_LIBRARIES": "/x.dylib", "PSModulePath": "/x",
+           "BUN_OPTIONS": "--preload x", "DENO_DIR": "/x"}
+    DUMP = "import json, os, sys\njson.dump(dict(os.environ), open(sys.argv[1], 'w'))\n"
+
+    def check(self, got):
+        with open(got) as f:
+            env = json.load(f)
+        left = sorted(k for k in env if k.upper() in {x.upper() for x in self.BAD})
+        self.assertEqual(left, [])
+        self.assertEqual(env.get("KEEP_ME"), "yes")
+
+    def test_a_run_from_the_service_or_integrate_run(self):
+        got = os.path.join(self.out, "env.json")
+        e = self.add("dump", self.py(self.DUMP, got))
+        env = {k: v for k, v in self.BAD.items() if k != "PYTHONHOME"}   # (this test process needs its own Python)
+        with mock.patch.dict(os.environ, dict(env, KEEP_ME="yes")):
+            self.assertEqual(self.run_once(e)["exit"], 0)
+        self.check(got)
+        self.assertEqual(sl.integration_env().get("PATH"), os.environ.get("PATH"))
+
+    def test_integrate_test_from_an_agents_shell(self):
+        got = os.path.join(self.out, "env.json")
+        self.add("dump", self.py(self.DUMP, got))
+        code, out = self.cli("integrate", "test", "dump", env=dict(self.BAD, PYTHONHOME="", KEEP_ME="yes"))
+        self.assertEqual(code, 0, out)
+        self.check(got)
+
+
+class CheckedAgainAfterTheStart(InHome):
+    def test_a_file_swapped_at_the_start_ends_the_run(self):
+        e = self.add("slow", self.py("import time\ntime.sleep(30)\n"))
+        calls = iter([None, "push.py changed since the person approved it"])
+        with mock.patch.object(sl, "integration_changed", lambda e: next(calls)):
+            r = sl.IntegrationRun(e, {})
+        got = r.poll()
+        self.assertEqual(got["exit"], "changed")
+        self.assertIsNotNone(r.proc.returncode)          # it was ended at once
+        self.assertIn("changed since", got["tail"][-1])
 
 
 class Metrics(Base):

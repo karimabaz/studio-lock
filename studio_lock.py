@@ -9731,29 +9731,50 @@ def _scriptish(x):
     return x.lower().endswith(SCRIPT_EXTS)
 
 
-# What the person approves is the documented shape: PROGRAM [ITS OPTIONS] SCRIPT ARGS. PROGRAM is the full path of an
-# interpreter or a compiled program. A known interpreter may take only the few options below (nothing that runs code
-# given on the line, reads a script from standard input or loads anything first), then an existing ordinary script
-# file. Anything else is a compiled program: an ordinary file, always fingerprinted. Programs that pick what runs when
-# they run, or run text given on the line, are refused.
+# What the person approves is one of two shapes, and nothing else:
+#   (a) INTERPRETER [ITS FEW OPTIONS] SCRIPT ARGS: a recognized interpreter family (python, pypy, perl, ruby, php,
+#       node, deno, bun, pwsh, powershell and the shells), named by prefix, so python3.13t, python3.12-dbg, pypy3 and
+#       perl5.38-x86_64-linux-gnu all count. It may take only the options listed for its family, then an existing
+#       ordinary script file, then plain arguments for the script.
+#   (b) the person's own compiled program: an ordinary file outside the system's and package managers' folders,
+#       always fingerprinted, then plain arguments.
+# Every other program (git, find, vim, tar, rsync, open, forfiles, env, a launcher) is refused, whether or not it is on
+# the list below: many can run commands given on their line. The answer is always: put the steps in a script.
 LAUNCHERS = {"env", "npx", "npm", "pnpm", "pnpx", "yarn", "uvx", "uv", "bunx", "pipx", "py", "pyw", "conda", "mamba",
              "micromamba", "poetry", "pipenv", "pdm", "hatch", "sudo", "doas", "su", "runas", "nohup", "xargs", "time",
              "nice", "ionice", "timeout", "stdbuf", "setsid", "flock", "chroot", "systemd-run", "start", "busybox",
              "wsl", "cmd", "command", "exec", "awk", "gawk", "mawk", "nawk", "sed", "osascript", "mshta", "rundll32",
              "regsvr32", "wmic", "msiexec", "cscript", "wscript", "tclsh", "wish", "lua", "luajit", "rscript", "java",
-             "jshell", "dotnet", "go", "cargo", "make", "docker", "podman", "ssh", "screen", "tmux"}
-INTERPRETERS = {   # family: (allowed options before the script, case-blind?)
-    "python": ({"-I", "-u", "-B", "-O"}, False), "node": (set(), False), "bun": ({"run"}, False),
-    "deno": ({"run", "--quiet", "--no-prompt"}, False), "ruby": (set(), False), "perl": (set(), False),
-    "php": (set(), False), "bash": (set(), False), "sh": (set(), False), "zsh": (set(), False),
-    "dash": (set(), False), "ksh": (set(), False), "fish": (set(), False), "csh": (set(), False),
-    "tcsh": (set(), False), "pwsh": ({"-noprofile", "-noninteractive", "-file"}, True),
-    "powershell": ({"-noprofile", "-noninteractive", "-file"}, True)}
+             "jshell", "dotnet", "go", "cargo", "make", "docker", "podman", "ssh", "screen", "tmux", "git", "find",
+             "vim", "vi", "nvim", "emacs", "tar", "rsync", "forfiles", "open", "xdg-open", "explorer"}
+FAMILIES = {   # prefix: (family, allowed options before the script, case-blind?)
+    "python": ("python", {"-I", "-u", "-B", "-O"}, False), "pypy": ("python", {"-I", "-u", "-B", "-O"}, False),
+    "nodejs": ("node", set(), False), "node": ("node", set(), False), "bun": ("bun", set(), False),
+    "deno": ("deno", {"run", "--quiet", "--no-prompt"}, False), "ruby": ("ruby", set(), False),
+    "perl": ("perl", set(), False), "php": ("php", set(), False), "bash": ("bash", set(), False),
+    "zsh": ("zsh", set(), False), "dash": ("dash", set(), False), "ksh": ("ksh", set(), False),
+    "mksh": ("ksh", set(), False), "fish": ("fish", set(), False), "tcsh": ("tcsh", set(), False),
+    "csh": ("csh", set(), False), "sh": ("sh", set(), False),
+    "pwsh": ("pwsh", {"-noprofile", "-noninteractive", "-file"}, True),
+    "powershell": ("powershell", {"-noprofile", "-noninteractive", "-file"}, True)}
+FAMILY_REST = re.compile(r"^w?[\d.]*[a-z]?(?:[-_][\w.-]*)?$")     # 3.13t, 3.12-dbg, 5.38-x86_64-linux-gnu, w
 DENO_ALLOW = ("--allow-net=", "--allow-read=", "--allow-env=")    # deno's permissions, each to named things only
+JS_BUILTINS = {"run", "exec", "x", "eval", "task", "test", "repl", "install", "i", "add", "remove", "rm", "update",
+               "upgrade", "link", "unlink", "build", "init", "create", "pm", "outdated", "publish", "patch", "audit",
+               "info", "why", "compile", "bundle", "cache", "check", "doc", "fmt", "lint", "serve", "vendor",
+               "jupyter", "clean", "coverage", "bench", "completions", "lsp", "types", "uninstall", "help"}
+JS_CONFIG = ("package.json", "bunfig.toml", ".bunfig.toml", "deno.json", "deno.jsonc", "tsconfig.json",
+             "jsconfig.json")      # files node, bun and deno read by themselves from the folders around a run
+PACKAGE_PARTS = {"node_modules", ".npm", ".npm-global", ".cargo", ".rustup", ".bun", ".deno", ".nvm", ".pyenv",
+                 ".rbenv", ".rvm", ".volta", ".pipx", ".gem", ".nix-profile", "site-packages", "dist-packages",
+                 ".conda", "anaconda3", "miniconda3", "miniforge3", ".asdf", ".sdkman", "scoop", "chocolatey",
+                 "winget", ".dotnet", "homebrew", "linuxbrew", "pnpm", ".yarn"}
+SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libexec", "/opt/homebrew", "/opt/local",
+               "/home/linuxbrew", "/nix", "/snap", "/System", "/Library", "/Applications", "/etc")
 
 
 def _prog_kind(p):
-    """python3.12.exe -> python3: the program's name, lowercase, without its extension and minor version."""
+    """python3.12.exe -> python3.12: the program's name, lowercase, without its extension."""
     n = re.split(r"[\\/]", p)[-1].lower()               # either kind of slash, whatever system this is
     for ext in (".exe", ".com", ".cmd", ".bat"):
         if n.endswith(ext):
@@ -9761,88 +9782,138 @@ def _prog_kind(p):
     return n
 
 
+def _family_of(kind):
+    """(family, allowed options, case-blind) for an interpreter's name, by prefix, or None."""
+    for prefix in sorted(FAMILIES, key=len, reverse=True):
+        if kind.startswith(prefix) and FAMILY_REST.match(kind[len(prefix):]):
+            return FAMILIES[prefix]
+    return None
+
+
 def _family(kind):
-    """The interpreter family a program name belongs to (python3.12, pythonw -> python; nodejs -> node), or None."""
-    base = re.sub(r"[\d.]+$", "", kind)
-    if base in ("python", "pythonw"):
-        return "python"
-    if base == "nodejs":
-        return "node"
-    return base if base in INTERPRETERS else None
+    got = _family_of(kind)
+    return got[0] if got else None
+
+
+def _arg_paths(x, cwd):
+    """Every path an argument could name: itself, the value of --flag=VALUE, a short option glued to a path (-cPATH,
+    -c/path) and a response file (@FILE)."""
+    out = [x]
+    if x.startswith("-") and "=" in x:
+        out.append(x.split("=", 1)[1])
+    if x.startswith("-") and not x.startswith("--") and len(x) > 2:
+        out.append(x[2:])
+    if x.startswith("@") and len(x) > 1:
+        out.append(x[1:])
+    return [os.path.abspath(y if os.path.isabs(y) else os.path.join(cwd, y)) for y in out if y]
 
 
 def _arg_path(x, cwd):
-    """The path an argument names: itself, or the value of --flag=VALUE."""
-    if x.startswith("-") and "=" in x:
-        x = x.split("=", 1)[1]
-    return (x if os.path.isabs(x) else os.path.join(cwd, x)) if x else None
+    got = _arg_paths(x, cwd)
+    return got[-1] if len(got) > 1 else (got[0] if got else None)
 
 
 def _arg_file(x, cwd):
-    p = _arg_path(x, cwd)
-    return os.path.abspath(p) if p and os.path.isfile(p) else None
+    return next((p for p in _arg_paths(x, cwd) if os.path.isfile(p)), None)
 
 
 def _arg_dir(x, cwd):
-    p = _arg_path(x, cwd)
-    return os.path.abspath(p) if p and os.path.isdir(p) else None
+    return next((p for p in _arg_paths(x, cwd) if os.path.isdir(p)), None)
 
 
-def _script_problem(x, cwd):
+def _arg_odd(x, cwd):
+    """A path the argument names that is there but neither an ordinary file nor a folder (a device, a pipe)."""
+    return next((p for p in _arg_paths(x, cwd) if os.path.lexists(p) and not os.path.isfile(p)
+                 and not os.path.isdir(p)), None)
+
+
+def _script_problem(x, cwd, fam=None):
     if x in ("-", "--") or x.startswith(("/dev/", "/proc/", "\\\\.\\", "//./")) or "://" in x or \
             re.sub(r"[:.].*$", "", x.lower()) in ("con", "nul", "prn", "aux", "conin$", "conout$"):
         return "%s isn't a script file (standard input, a device or an address)" % _shown(x)
-    p = _arg_path(x, cwd)
-    if not p or not _regular(p):
+    if fam in ("bun", "deno"):
+        if x.lower() in JS_BUILTINS or not (re.search(r"[\\/]", x) or _scriptish(x)):
+            return ("%s would be read as one of %s's own commands or a package name; name the script by a path "
+                    "(./push.js) or with its extension" % (_shown(x), fam))
+    p = os.path.abspath(x if os.path.isabs(x) else os.path.join(cwd, x))
+    if not _regular(p):
         return "%s isn't an existing ordinary script file; write the script first, then add it" % _shown(x)
     return None
 
 
+def _win_roots(*names):
+    return [os.path.normcase(os.environ[k]).rstrip("\\") for k in names if os.environ.get(k)]
+
+
+def _installed(prog):
+    """Was this program installed by the system or a package manager (rather than built by the person)?"""
+    rp = os.path.realpath(prog)
+    parts = {x.lower() for x in re.split(r"[\\/]", rp) if x}
+    if parts & PACKAGE_PARTS or re.search(r"[\\/]\.local[\\/]bin[\\/]|[\\/]go[\\/]bin[\\/]", rp):
+        return True
+    if IS_WIN:
+        low = os.path.normcase(rp)
+        roots = _win_roots("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot", "ProgramData")
+        return any(low.startswith(r + "\\") for r in roots) or "\\appdata\\local\\microsoft\\windowsapps\\" in low \
+            or "\\appdata\\roaming\\npm\\" in low
+    if any(rp == d or rp.startswith(d + "/") for d in SYSTEM_DIRS):
+        return True
+    return _system_owned(prog)
+
+
 def command_refusal(command, cwd):
-    """Why this command line can't be approved as it is (what really runs would not be pinned), or None. Only the
-    documented shape passes: PROGRAM [ITS OPTIONS] SCRIPT ARGS (see the comment above LAUNCHERS)."""
+    """Why this command line can't be approved as it is (what really runs would not be pinned), or None. Only the two
+    shapes above pass."""
     prog, args = command[0], command[1:]
     kind = _prog_kind(prog)
     if not os.path.isabs(prog):
         return "name the program by its full path"
-    base = re.sub(r"[\d.]+$", "", kind)
-    if kind in LAUNCHERS or base in LAUNCHERS:
-        return ("%s starts or picks what runs when it runs, or runs text given on the line, so the person couldn't "
-                "approve what runs; name the interpreter by its full path and the script file, like: "
-                "/full/path/to/python3 -I /full/path/to/script.py" % kind)
-    fam = _family(kind)
-    if fam is None:                                     # a compiled program: it must be an ordinary file
-        return None if _regular(prog) else "%s isn't an ordinary program file" % _shown(prog)
-    allowed, blind = INTERPRETERS[fam]
-    i = 0
-    while i < len(args) and (args[i].startswith("-") or args[i] in allowed):
-        x = args[i].lower() if blind else args[i]
-        if fam == "python" and x == "-X" and i + 1 < len(args) and args[i + 1] == "utf8":
-            i += 2
-            continue
-        if fam == "deno" and x.startswith(DENO_ALLOW) and len(x.split("=", 1)[1]) > 0:
+    script = ("put the steps in a script and run it with its interpreter, like: /full/path/to/python3 -I "
+              "/full/path/to/script.py")
+    if kind in LAUNCHERS or re.sub(r"[\d.]+$", "", kind) in LAUNCHERS:
+        return "%s starts or picks what runs, or runs commands given on its line, so it can't be approved; %s" % (
+            kind, script)
+    got = _family_of(kind)
+    if got is None:                                     # (b): the person's own compiled program
+        if not _regular(prog):
+            return "%s isn't an ordinary program file" % _shown(prog)
+        if _installed(prog):
+            return ("%s is a program installed on this computer by its system or a package manager, and many such "
+                    "programs run commands given on their line; %s" % (_shown(prog), script))
+        i = 0
+    else:                                               # (a): an interpreter, its few options, a script
+        fam, allowed, blind = got
+        i = 0
+        while i < len(args) and (args[i].startswith("-") or args[i] in allowed):
+            x = args[i].lower() if blind else args[i]
+            if fam == "python" and x == "-X" and i + 1 < len(args) and args[i + 1] == "utf8":
+                i += 2
+                continue
+            if fam == "deno" and x.startswith(DENO_ALLOW) and len(x.split("=", 1)[1]) > 0:
+                i += 1
+                continue
+            if x not in allowed:
+                return ("%s option %s isn't allowed for an integration (allowed: %s); use the plain shape: %s "
+                        "%sSCRIPT ARGS" % (fam, _shown(args[i]), ", ".join(sorted(allowed) + (
+                            ["-X utf8"] if fam == "python" else [])) or "none", kind,
+                            "-I " if fam == "python" else "-File " if fam in ("pwsh", "powershell") else ""))
             i += 1
-            continue
-        if x not in allowed:
-            return ("%s option %s isn't allowed for an integration (allowed: %s); use the plain shape: %s %sSCRIPT "
-                    "ARGS" % (fam, _shown(args[i]), ", ".join(sorted(allowed) + (["-X utf8"] if fam == "python"
-                                                                                  else [])) or "none",
-                              kind, "-I " if fam == "python" else "-File " if fam in ("pwsh", "powershell") else ""))
+            if x == "-file":
+                break
+        if fam in ("pwsh", "powershell") and not any(a.lower() == "-file" for a in args[:i]):
+            return "%s runs text given on the line unless it is told -File SCRIPT; use: %s -NoProfile -File SCRIPT" % (
+                fam, kind)
+        if i >= len(args):
+            return "name the script file after %s's options" % fam
+        why = _script_problem(args[i], cwd, fam)
+        if why:
+            return why
         i += 1
-        if x == "-file":
-            break
-    if fam in ("pwsh", "powershell") and not any(a.lower() == "-file" for a in args[:i]):
-        return "%s runs text given on the line unless it is told -File SCRIPT; use: %s -NoProfile -File SCRIPT" % (
-            fam, kind)
-    if i >= len(args):
-        return "name the script file after %s's options" % fam
-    why = _script_problem(args[i], cwd)
-    if why:
-        return why
-    folders = [x for x in args[i + 1:] if _arg_dir(x, cwd)]
-    if folders:
-        return ("%s names a folder, and what runs from a folder isn't pinned; name the file itself" %
-                _shown(folders[0]))
+    for x in args[i:]:                                  # plain arguments: never a folder, a device or a pipe
+        if _arg_dir(x, cwd):
+            return "%s names a folder, and what runs from a folder isn't pinned; name the file itself" % _shown(x)
+        if _arg_odd(x, cwd):
+            return "%s names a device or a pipe, not an ordinary file" % _shown(x)
     return None
 
 
@@ -9863,14 +9934,14 @@ def _system_owned(q):
 
 
 def _user_can_change(p):
-    """Could this user change the program at p (the file, a link to it, or any folder above them)? Then it is
-    fingerprinted. An interpreter in a system folder only an administrator can change (/usr/bin, Program Files with
-    its WindowsApps, the Windows folder) is not: its upgrades never stop an integration. The per-user Microsoft Store
-    alias (in the user's own AppData folder) is the user's: fingerprinted."""
+    """Could this user change the interpreter at p (the file, a link to it, or any folder above them)? Then it is
+    fingerprinted. On Windows only an interpreter installed under Program Files (its WindowsApps included) counts as
+    out of the user's reach; anything else, the Windows folder included (standard users can write in some of its
+    folders) and the per-user Store alias, is fingerprinted."""
     if IS_WIN:
         low = os.path.normcase(os.path.realpath(p))
-        roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot")]
-        return not any(r and low.startswith(os.path.normcase(r).rstrip("\\") + "\\") for r in roots)
+        return not any(low.startswith(r + "\\") for r in _win_roots("ProgramFiles", "ProgramFiles(x86)",
+                                                                       "ProgramW6432"))
     return not all(_system_owned(q) for q in {os.path.abspath(p), os.path.realpath(p)})
 
 
@@ -9880,9 +9951,46 @@ def _pin_program(prog):
     return _family(_prog_kind(prog)) is None or _user_can_change(prog)
 
 
+def _script_index(command):
+    """Where the script is on an interpreter's line (after its options), or None."""
+    got = _family_of(_prog_kind(command[0]))
+    if not got:
+        return None
+    i = 1
+    while i < len(command) and (command[i].startswith("-") or command[i] in got[1]):
+        if got[0] == "python" and command[i] == "-X":
+            i += 1
+        if command[i].lower() == "-file":
+            return i + 1 if i + 1 < len(command) else None
+        i += 1
+    return i if i < len(command) else None
+
+
+def config_spots(command, cwd):
+    """The config files node, bun and deno read by themselves: in the run's folder, the script's folder, every folder
+    above them, and the user's own (bunfig). [] for other programs."""
+    if _family(_prog_kind(command[0])) not in ("node", "bun", "deno"):
+        return []
+    i = _script_index(command)
+    starts = [cwd] + ([os.path.dirname(os.path.join(cwd, command[i]))] if i else [])
+    dirs = set()
+    for d in starts:
+        d = os.path.abspath(d)
+        while True:
+            dirs.add(d)
+            up = os.path.dirname(d)
+            if up == d:
+                break
+            d = up
+    home = os.path.expanduser("~")
+    dirs |= {home, os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")}
+    return sorted({os.path.join(d, n) for d in dirs for n in JS_CONFIG})
+
+
 def integration_files(command, cwd):
-    """{path: sha256} of the program (see _pin_program) and of every argument that names an existing file (resolved
-    against cwd, --flag=FILE too): what the person approves, as it is now."""
+    """{path: sha256} of the program (see _pin_program), of every argument that names an existing file (also as
+    --flag=FILE, -cFILE or @FILE) and of the config files node, bun and deno would read: what the person approves,
+    as it is now."""
     out, prog = {}, os.path.abspath(command[0])
     if _pin_program(prog):
         out[prog] = _sha256(prog)
@@ -9890,12 +9998,21 @@ def integration_files(command, cwd):
         p = _arg_file(x, cwd)
         if p:
             out[p] = _sha256(p)
+    for p in config_spots(command, cwd):
+        if os.path.lexists(p):
+            out[p] = _sha256(p)
     return out
 
 
+def integration_absent(command, cwd):
+    """The config files node, bun and deno would read that aren't there now: one that appears later counts as a
+    change."""
+    return [p for p in config_spots(command, cwd) if not os.path.lexists(p)]
+
+
 def integration_changed(e):
-    """Why the program or a file on its command line is not what the person approved, or None. Opens nothing that
-    could make it wait (see _sha256)."""
+    """Why the program, a file on its command line or a config file it reads is not what the person approved, or
+    None. Opens nothing that could make it wait (see _sha256)."""
     if e.get("out"):
         return None
     files, cwd = e.get("files") or {}, e["cwd"]
@@ -9903,9 +10020,8 @@ def integration_changed(e):
     if prog not in files and _pin_program(prog):
         return ("%s can now be changed by this user, so it doesn't run; ask your agent to re-add it: the person "
                 "confirms the `integrate add` line again" % prog)
-    later = [p for p in (_arg_file(x, cwd) or _arg_dir(x, cwd) or (
-        os.path.abspath(_arg_path(x, cwd)) if _arg_path(x, cwd) and os.path.lexists(_arg_path(x, cwd)) else None)
-        for x in e["command"][1:]) if p and p not in files]
+    later = [p for x in e["command"][1:] for p in _arg_paths(x, cwd) if os.path.lexists(p) and p not in files]
+    later += [p for p in (e.get("absent") or []) if isinstance(p, str) and os.path.lexists(p)]
     for p in sorted(files) + later:
         try:
             same = p in files and _sha256(p) == files[p]
@@ -9940,7 +10056,8 @@ def integration_problem(name, e):
     cmd, out = e.get("command"), e.get("out")
     if bool(cmd) == bool(out):
         return "it needs a command or an output file, not both"
-    if cmd and not (isinstance(cmd, list) and all(isinstance(x, str) for x in cmd) and isinstance(e.get("files"), dict)):
+    if cmd and not (isinstance(cmd, list) and all(isinstance(x, str) for x in cmd) and isinstance(e.get("files"), dict)
+                    and isinstance(e.get("absent", []), list)):
         return "its command isn't a list of words with the approved files' fingerprints"
     if out and (not isinstance(out, str) or not os.path.isabs(out) or _in_home(out)
                 or e.get("format") not in INTEGRATION_FORMATS or not isinstance(e.get("out_folder"), str)):
@@ -10054,10 +10171,21 @@ def integration_record(name, r):
         pass
 
 
+CODE_LOADING_VARS = {"NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BASH_ENV", "ENV", "SHELLOPTS",
+                     "BASHOPTS", "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "PERL_UNICODE", "RUBYOPT", "RUBYLIB",
+                     "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONINSPECT", "PYTHONEXECUTABLE",
+                     "PYTHONSAFEPATH", "PYTHONPLATLIBDIR", "DEVELOPER_DIR", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+                     "PHPRC", "PHP_INI_SCAN_DIR", "PSMODULEPATH", "GCONV_PATH", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+                     "GIT_EXEC_PATH", "TCLLIBPATH", "LUA_PATH", "LUA_CPATH", "ZDOTDIR"}
+CODE_LOADING_PREFIXES = ("STUDIO_", "DYLD_", "BUN_", "DENO_", "NPM_CONFIG_", "YARN_", "LD_")
+
+
 def integration_env():
-    """The run's environment: the service's own, without Studio Lock's variables (STUDIO_*), so nothing of Studio
-    Lock's (its folders, a job's marker, a hand-off) reaches the program."""
-    return {k: v for k, v in os.environ.items() if not k.upper().startswith("STUDIO_")}
+    """The run's environment: the caller's (the service's, or whoever ran `integrate test` or `run`) without Studio
+    Lock's variables (STUDIO_*) and without the variables that make an interpreter or the system's loader run extra
+    code (NODE_OPTIONS, BASH_ENV, PERL5OPT, RUBYOPT, PYTHONPATH, LD_PRELOAD, DYLD_* and the like)."""
+    return {k: v for k, v in os.environ.items() if k.upper() not in CODE_LOADING_VARS
+            and not k.upper().startswith(CODE_LOADING_PREFIXES)}
 
 
 def _win_kill_job(p):
@@ -10203,6 +10331,11 @@ class IntegrationRun:
         self.reader = threading.Thread(target=self._drain, args=(self.proc.stderr, self.stop, self.err),
                                        daemon=True)
         self.reader.start()
+        why = integration_changed(e)                    # again, now that it started: a file swapped in between the
+        if why:                                         # check and the start ends the run at once
+            self.kill()
+            self.timed_out = False
+            self.result = "changed", why
 
     @staticmethod
     def _drain(stream, stop, keep):
@@ -10816,7 +10949,7 @@ def integrate_add(a, command):
                   "approves it as it is." % _shown(missing[0]))
             return 2
         try:
-            e["files"] = integration_files(e["command"], cwd)
+            e["files"], e["absent"] = integration_files(e["command"], cwd), integration_absent(e["command"], cwd)
         except OSError as x:
             print("studio_lock: can't read %s to fingerprint it (%s); give the program's own full path" % (
                 _shown(getattr(x, "filename", None) or e["command"][0]), x.strerror or x))
@@ -10861,7 +10994,8 @@ def integrate_add(a, command):
         return 1
     if command:
         try:
-            if integration_files(e["command"], cwd) != e["files"]:
+            if integration_files(e["command"], cwd) != e["files"] or \
+                    integration_absent(e["command"], cwd) != e["absent"]:
                 print("studio_lock: not added: a file changed while you were confirming. Run the line again.")
                 return 1
         except OSError:
