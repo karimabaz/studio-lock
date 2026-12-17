@@ -162,8 +162,7 @@ If any of these doesn't hold, it answers BUSY at once and says which one.
   <img src="assets/contributor-rack.svg" alt="Studio Lock contributor rack" width="880">
 </p>
 
-Every fix, bug report and idea that makes Studio Lock better earns a slot in the rack. In service so far:
-<!-- rack:names -->[ghostfix-pm](https://github.com/ghostfix-pm) · [Kyle Kane](https://x.com/kylekane)<!-- /rack:names -->.
+Every fix, bug report and idea that makes Studio Lock better earns a slot in the rack. In service so far: <!-- rack:names -->[ghostfix-pm](https://github.com/ghostfix-pm) · [Kyle Kane](https://x.com/kylekane)<!-- /rack:names -->.
 
 The next slot is open. Who's next? Open an issue with a bug or an idea, or send a fix; [CONTRIBUTING.md](CONTRIBUTING.md)
 shows how.
