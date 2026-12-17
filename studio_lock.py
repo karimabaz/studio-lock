@@ -6900,6 +6900,31 @@ public static class StudioLockLink {
 """
 
 
+def _ascii_temp():
+    """(folder, made): a temporary folder whose path PowerShell's C# compiler can use. Add-Type can't compile in a
+    TEMP whose path has letters outside plain ASCII (a Windows account named Zoë). Then: TEMP's short 8.3 name, else a
+    fresh private folder under ProgramData; `made` is the folder to remove afterwards, or None."""
+    t = os.environ.get("TEMP") or os.environ.get("TMP") or ""
+    if t and all(ord(c) < 128 for c in t):
+        return t, None
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(t, buf, 1024) and all(ord(c) < 128 for c in buf.value):
+            return buf.value, None
+    except (OSError, AttributeError, ValueError, ImportError):
+        pass
+    import tempfile
+    for base in (os.environ.get("PROGRAMDATA") or "", os.path.join(os.environ.get("SYSTEMROOT") or "", "Temp")):
+        if base and all(ord(c) < 128 for c in base) and os.path.isdir(base):
+            try:
+                d = tempfile.mkdtemp(prefix="studio-lock-", dir=base)
+                return d, d
+            except OSError:
+                continue
+    return t, None
+
+
 def _win_shortcut(action, p, target=None, args=None, style=7):
     """Windows: write or read a .lnk through the system's own shell link object (IShellLinkW, so any Unicode path
     works), from PowerShell; the paths go in its environment, never in its command line. Read gives (target,
@@ -6908,10 +6933,16 @@ def _win_shortcut(action, p, target=None, args=None, style=7):
           "Add-Type -TypeDefinition $env:SL_CS; " +
           ("[StudioLockLink]::Write($env:SL_LNK, $env:SL_TARGET, $env:SL_ARGS, $env:SL_DIR, [int]$env:SL_STYLE)"
            if action == "write" else "[Console]::Out.Write([StudioLockLink]::Read($env:SL_LNK))"))
+    tmp, made = _ascii_temp()
     env = dict(os.environ, SL_CS=WIN_LINK_CS, SL_LNK=p, SL_TARGET=target or "", SL_ARGS=args or "",
-               SL_DIR=os.path.dirname(target or "") or "", SL_STYLE=str(int(style)))
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                       capture_output=True, timeout=120, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+               SL_DIR=os.path.dirname(target or "") or "", SL_STYLE=str(int(style)), TEMP=tmp, TMP=tmp)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                            ps], capture_output=True, timeout=120, env=env,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    finally:
+        if made:
+            shutil.rmtree(made, ignore_errors=True)     # only the folder made just for this
     out = (r.stdout or b"").decode("utf-8", "replace").lstrip("\ufeff")
     if action == "write":
         if r.returncode != 0:

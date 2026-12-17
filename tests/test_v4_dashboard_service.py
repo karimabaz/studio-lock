@@ -703,6 +703,22 @@ class Shortcut(unittest.TestCase):
         self.run_system("windows", go)
 
 
+class AsciiTemp(unittest.TestCase):
+    def test_a_plain_temp_is_used_as_is(self):
+        with mock.patch.dict(os.environ, {"TEMP": "C:\\Users\\k\\Temp"}):
+            self.assertEqual(sl._ascii_temp(), ("C:\\Users\\k\\Temp", None))
+
+    def test_a_temp_with_other_letters_gets_a_plain_one(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, base, True)
+        with mock.patch.dict(os.environ, {"TEMP": os.path.join(base, "Zo\u00eb \u674e"), "PROGRAMDATA": base}):
+            got, made = sl._ascii_temp()
+        if made:                                        # (a short 8.3 name may come first on Windows)
+            self.assertTrue(made.startswith(base))
+            self.assertTrue(os.path.isdir(made))
+        self.assertTrue(all(ord(c) < 128 for c in got) or not all(ord(c) < 128 for c in base))
+
+
 class Autostart(Base):
     def setUp(self):
         super().setUp()
