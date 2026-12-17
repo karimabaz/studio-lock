@@ -138,6 +138,9 @@ class PhoneBase(Base):
     def paired(self):
         pa, h = self.on_and_listening()
         ident, key, _ = self.pair(pa)
+        # The host sees the pairing connection close a moment later (on Windows sometimes after the test's next
+        # connections open), and counts it against the per-address cap until then: wait for it to go.
+        self.until(lambda: not any(c["est"] for c in list(h.conns.values())))
         return h, ident, key
 
     def refused(self, *a, **k):
