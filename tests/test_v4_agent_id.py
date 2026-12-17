@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -366,11 +367,15 @@ class Dashboard(Rows):
         self.assertEqual((run["agent"], run["model"], run["effort"]), ("codex", self.HOSTILE, "high"))
         self.assertEqual(run["ai"], "Codex \u00b7 %s \u00b7 high" % self.HOSTILE)   # kept as text: the page escapes
         self.assertEqual(s["schema"], 1)
-        wait = [j for j in s["waiting"] if j["owner"] == "Hail Caesar"]
-        self.assertTrue(wait, s["waiting"])
+        tk = [t for t in s["tickets"] if t["owner"] == "Hail Caesar"]      # saved before its runner starts
+        self.assertEqual((tk[0]["agent"], tk[0]["ai"]), ("cursor", "Cursor"))
+        wait, deadline = [], time.time() + 60                           # its runner puts it in line (slower on
+        while not wait and time.time() < deadline:                      # Windows): wait for that, not a guess
+            wait = [j for j in self.report()["waiting"] if j["owner"] == "Hail Caesar"]
+            if not wait:
+                time.sleep(1)
+        self.assertTrue(wait, "the ticket never got in line")
         self.assertEqual((wait[0]["agent"], wait[0]["ai"]), ("cursor", "Cursor"))
-        tk = [t for t in s["tickets"] if t["owner"] == "Hail Caesar"]
-        self.assertEqual(tk[0]["ai"], "Cursor")
         self.assertNotIn("\u2013", json.dumps(s, ensure_ascii=False))
         self.assertNotIn("\u2014", json.dumps(s, ensure_ascii=False))
 
