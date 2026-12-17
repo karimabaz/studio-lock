@@ -6,6 +6,7 @@ import argparse
 import datetime
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -692,6 +693,108 @@ class FollowUps(Base):
             self.assertIsNone(sl.agent_of(owner), owner)
         self.assertEqual(sl.owner_agent("codex-2@app"), "codex")
         self.assertEqual(sl.owner_agent("claude@app"), "claude")
+
+
+
+class FinalCheck(Base):
+    """The final check of 88e9164: each finding failing first."""
+
+    def why(self, **env):
+        with mock.patch.dict(os.environ, clean(**env), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: None):
+            return sl.agent_here()[1]
+
+    def test_c1_a_variable_value_shows_only_when_harmless(self):
+        import secrets
+        for v in ("hunter2pass", "k" + secrets.token_urlsafe(6), "019a7c"):
+            w = self.why(AGENT=v)
+            self.assertNotIn(v, w)
+            self.assertIn("the variable AGENT is set here (value hidden)", w)
+        self.assertIn("(AGENT=1)", self.why(AGENT="1"))
+        self.assertIn("(AGENT=true)", self.why(AGENT="true"))
+        self.assertIn("(AGENT=goose)", self.why(AGENT="goose"))
+        self.assertIn("(AI_AGENT=claude-code_2.1.3_agent)", self.why(AI_AGENT="claude-code_2.1.3_agent"))
+        self.assertIn("CODEX_SANDBOX is set here (value hidden)", self.why(CODEX_SANDBOX="seatbelt"))
+        self.assertIn("(OPENCLAW_SHELL=", self.why(OPENCLAW_SHELL="2"))
+
+    def test_c2_the_wsl_side_sends_the_agent_as_one_set(self):
+        head = ["run", "--owner", "o", "--job", "j", "--minutes", "5", "--agent", "claude", "--agent-src",
+                "agent:env,model:env"]
+        with mock.patch.dict(os.environ, clean(CODEX_THREAD_ID="019a", STUDIO_LOCK_NO_AGENT_VERSION="1",
+                                                STUDIO_LOCK_HOME=self.home), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None):
+            got = sl._wsl_head(head, ["true"])
+        self.assertEqual(sl.option(got, "--agent"), "codex")
+        self.assertEqual(sl.option(got, "--agent-src"), "agent:env")
+        self.assertEqual(sl.option(got, "--agent-reported"), "claude")
+        self.assertEqual(got.count("--agent-src"), 1)
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", STUDIO_LOCK_HOME=self.home),
+                             clear=True), mock.patch.object(sl, "parent_agent", lambda: None):
+            got = sl._wsl_head(["run", "--owner", "o", "--agent-src", "agent:env"], ["true"])
+        self.assertIsNone(sl.option(got, "--agent-src"))                     # the caller's own is never sent
+        a = argparse.Namespace(report_agent="codex", report_model=None, report_effort=None, report_version=None,
+                               report_src="agent:env", report_reported="claude")
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", STUDIO_LOCK_FROM_WSL="1"),
+                             clear=True), mock.patch.object(sl, "parent_agent", lambda: None):
+            i = sl.agent_info("o", own=True, a=a)
+        self.assertEqual((i["agent"], i["agent_src"]["agent"], i["agent_reported"]), ("codex", "env", "claude"))
+
+    def stand_in(self):
+        p = subprocess.Popen([sys.executable, "-c", sl.WSL_STAND_IN], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p, int(p.stdout.readline())
+
+    def test_c3_only_a_real_stand_in_makes_a_stand_in_booking(self):
+        code, out = self.cli("claim", "--owner", "o", "--job", "j", "--minutes", "5", "--pid", str(os.getpid()),
+                             "--agent", "codex", "--agent-src", "agent:env", env={"STUDIO_LOCK_FROM_WSL": "1"})
+        self.assertEqual(code, 0, out)
+        h = self.read_board()["holds"][0]
+        self.assertFalse(h.get("stand_in"))                                  # an agent's own process: not WSL's
+        self.assertNotEqual(h["agent_info"]["agent_src"]["agent"], "env")   # the forwarded source isn't taken
+        self.cli("release", "--owner", "o")
+        p, pid = self.stand_in()
+        code, out = self.cli("claim", "--owner", "w", "--job", "j", "--minutes", "5", "--pid", str(pid),
+                             env={"STUDIO_LOCK_FROM_WSL": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIs(self.read_board()["holds"][0].get("stand_in"), True)
+
+    def test_c3_break_the_glass_ends_stand_in_bookings_too(self):
+        p, pid = self.stand_in()
+        fake = os.getpid()                                                   # marked, but not a stand-in
+        self.board(holds=[self.hold(4, id="w1", owner="wsl-agent", job="tests in wsl", via="run", stand_in=True,
+                                    pid=pid),
+                          self.hold(4, id="w2", owner="faker", job="mine", via="run", stand_in=True, pid=fake)])
+        self.in_home()
+        from io import StringIO
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
+                mock.patch("sys.stdout", new_callable=StringIO) as out:
+            sl.break_glass()
+        self.addCleanup(lambda: os.path.exists(sl.person_path("lockdown.json")) and
+                        os.remove(sl.person_path("lockdown.json")))
+        self.assertEqual(self.read_board()["holds"], [])                    # no booking outlives the glass
+        self.assertIsNotNone(p.wait(20))                                     # the stand-in is stopped
+        self.assertIn("tests in wsl", out.getvalue())
+
+    def test_c4_the_refusal_says_only_the_person_once(self):
+        self.assertEqual(self.cli("mode", "paused")[0], 0)                   # tightening needs no check
+        code, out = self.cli("mode", "normal", env={"CLAUDECODE": "1"})
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out.count("Only the person at this computer"), 1, out)
+
+    def test_c5_old_version_output_files_are_swept(self):
+        self.in_home()
+        old, new = (os.path.join(self.home, "agent_version.%s.out" % x) for x in ("old1", "new1"))
+        for f in (old, new):
+            open(f, "w").close()
+        when = time.time() - 2 * 86400
+        os.utime(old, (when, when))
+        os.environ.pop("STUDIO_LOCK_NO_AGENT_VERSION", None)
+        with mock.patch.object(sl, "agent_exe", lambda prog, parents=None: "/x/claude"), \
+                mock.patch.object(sl, "_run_version", lambda argv, f: "1.2.3"):
+            self.assertEqual(sl.agent_version("claude"), ("1.2.3", "self"))
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(new))
 
 
 if __name__ == "__main__":

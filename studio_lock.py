@@ -3411,6 +3411,22 @@ def _run_version(argv, f):
     return f.read(4000).decode("utf-8", "replace")
 
 
+def sweep_version_files(days=1):
+    """Remove --version output files older than a day that a failed removal left behind (Windows can refuse while
+    a process still holds one). Only Studio Lock's own names in its own home."""
+    try:
+        for n in os.listdir(home_dir()):
+            p = os.path.join(home_dir(), n)
+            if n.startswith("agent_version.") and n.endswith(".out") and not os.path.islink(p) and \
+                    time.time() - os.path.getmtime(p) > days * 86400:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def agent_version(agent):
     """The agent tool's own version: from its environment when it sets one (CODEX_VERSION; Claude Code's AI_AGENT
     form claude-code_VERSION_agent), else its own `--version`, at most once a day per tool: the try is written down
@@ -3440,6 +3456,7 @@ def agent_version(agent):
         except OSError:
             return None, None
         found, prog_path = None, agent_exe(prog)
+        sweep_version_files()
         if prog_path:
             import tempfile
             out = None
@@ -3510,6 +3527,10 @@ def agent_info(owner, own=False, a=None):
                          ("model", rep["model"]), ("effort", rep["effort"])):
                 if v:
                     out[k], src[k] = v, fwd.get(k, "reported")
+            other = agent_name(getattr(a, "report_reported", None)) or agent_value(
+                getattr(a, "report_reported", None), lower=True)
+            if other and other != out.get("agent"):
+                out["agent_reported"] = other
             if src:
                 out["agent_src"] = src
             return out
@@ -6837,6 +6858,16 @@ def _stand_in(py, stdin, awake=False):
     return p, int(line)
 
 
+def is_stand_in(pid):
+    """Whether process pid is a Studio Lock stand-in (the Windows process a WSL job's booking is held by): its
+    command line runs one of the two stand-in scripts."""
+    try:
+        text = full_command(int(pid)) or ""
+    except (TypeError, ValueError):
+        return False
+    return "print(os.getpid(), flush=True)" in text and "sys.stdin.read()" in text and len(text) < 600
+
+
 def _wsl_claim(py, script, argv):
     """`claim --pid P`: the stand-in lives while WSL process P does, so the booking ends with it."""
     watch = subprocess.Popen(["sh", "-c", 'while kill -0 "$0" 2>/dev/null; do sleep 2; done', option(argv, "--pid")],
@@ -6856,6 +6887,50 @@ def _wsl_claim(py, script, argv):
     return None if code in WSL_NOT_FOUND else code
 
 
+AGENT_SET_FLAGS = ("--agent", "--agent-version", "--agent-src", "--agent-reported")
+
+
+def without_option(argv, name):
+    """argv without --name and its value (every time it appears before any "--")."""
+    end = argv.index("--") if "--" in argv else len(argv)
+    out, skip = [], False
+    for i, x in enumerate(argv[:end]):
+        if skip:
+            skip = False
+        elif x == name:
+            skip = True
+        elif not x.startswith(name + "="):
+            out.append(x)
+    return out + argv[end:]
+
+
+def _wsl_head(head, command, a=None):
+    """The options a `run` sends to the Windows side, worked out here (WSL): zero flags, and the agent as one set
+    from this side's own detection (--agent, --agent-version, --agent-src, --agent-reported), never the caller's
+    --agent-src; a name the caller gave that differs goes as --agent-reported."""
+    if a is None:
+        mins = option(head, "--minutes")
+        a = argparse.Namespace(owner=option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER"),
+                               job=option(head, "--job"), minutes=float(mins) if mins else None,
+                               task_type=option(head, "--type"))
+    cmd_key = zero_flags(a, command)
+    who = agent_info(a.owner, own=True, a=argparse.Namespace(**{"report_" + k: option(head, "--" + k) for k in
+                                                               ("agent", "model", "effort")}))
+    for name in AGENT_SET_FLAGS:
+        head = without_option(head, name)
+    for name, value in (("--agent", who.get("agent")), ("--agent-version", who.get("agent_version")),
+                        ("--agent-src", agent_src_text(who)), ("--agent-reported", who.get("agent_reported"))):
+        if value:
+            head = with_option(head, name, value)
+    for name, value in (("--owner", a.owner), ("--job", a.job), ("--minutes", "%g" % a.minutes if a.minutes else
+                                                                  None),
+                        ("--type", a.task_type), ("--cmd-key", cmd_key), ("--model", who.get("model")),
+                        ("--effort", who.get("effort"))):
+        if value and option(head, name) is None:
+            head = with_option(head, name, value)
+    return head
+
+
 def _wsl_run(py, script, argv, i, ticket=False):
     """`run`: booked on the Windows board (held by the stand-in), run and measured here, released there."""
     end = argv.index("--")
@@ -6865,15 +6940,7 @@ def _wsl_run(py, script, argv, i, ticket=False):
         a = argparse.Namespace(owner=option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER"),
                                job=option(head, "--job"), minutes=float(mins) if mins else None,
                                task_type=option(head, "--type"))
-        cmd_key = zero_flags(a, command)
-        who = agent_info(a.owner, own=True, a=argparse.Namespace(**{"report_" + k: option(head, "--" + k) for k in
-                                                                   ("agent", "model", "effort")}))
-        for name, value in (("--owner", a.owner), ("--job", a.job), ("--minutes", "%g" % a.minutes),
-                            ("--type", a.task_type), ("--cmd-key", cmd_key), ("--agent", who.get("agent")),
-                            ("--model", who.get("model")), ("--effort", who.get("effort")),
-                            ("--agent-version", who.get("agent_version")), ("--agent-src", agent_src_text(who))):
-            if value and option(head, name) is None:
-                head = with_option(head, name, value)
+        head = _wsl_head(head, command, a)
     except Exception as e:
         log_event("wsl_forward_failed", why="zero flags: %s: %s" % (type(e).__name__, e))
     owner = option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER") or ""
@@ -8242,7 +8309,10 @@ def agent_here():
     k = next((k for k in keys if env.get(k)), None)
     if k:
         name = env_agent() or dict(AGENT_ENV).get(k) or agent_name(env.get(k)) or "an agent"
-        return name, "the variable %s is set here (%s=%s)" % (k, k, agent_value(env[k]) or "***")
+        v = str(env[k]).strip()
+        shown = len(v) <= 40 and (v.lower() in ("1", "true", "yes") or v.isdigit() or bool(agent_name(v)) or
+                                  bool(AI_AGENT_FORM.match(v.lower())))   # never a value that could be a secret
+        return name, "the variable %s is set here (%s)" % (k, "%s=%s" % (k, v) if shown else "value hidden")
     name = parent_agent_cached() or parent_any_agent()
     if name:
         return name, ("an agent program (%s) is among this command's parent processes; an editor's built-in "
@@ -9196,7 +9266,7 @@ def _ticket_wsl(t, plan, command):
     for flag, v in (("--cpu", t.get("cpu")), ("--mem", t.get("mem")), ("--priority", t.get("level")),
                     ("--ready-by", t.get("ready_by")), ("--agent", who.get("agent")), ("--model", who.get("model")),
                     ("--effort", who.get("effort")), ("--agent-version", who.get("agent_version")),
-                    ("--agent-src", agent_src_text(who))):
+                    ("--agent-src", agent_src_text(who)), ("--agent-reported", who.get("agent_reported"))):
         if v is not None:
             argv += [flag, str(v)]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
@@ -10036,8 +10106,9 @@ def service_command(a):
     ok, why = person_confirms("%s the Studio Lock background service (%s)" % (a.action, plan["where"]),
                               does="installs or removes the service")
     if not ok:
-        print("studio_lock: not done: %s. Only the person at this computer installs or removes the service: run "
-              "`studio_lock service %s` in your own terminal." % (why, a.action))
+        print("studio_lock: not done: %s.%s" % (why, "" if "Only the person" in why else (
+            " Only the person at this computer installs or removes the service: run `studio_lock service %s` in your "
+            "own terminal." % a.action)))
         return 1
     if a.action == "install":
         write_json(env_file, {"env": {k: os.environ[k] for k in SERVICE_ENV if os.environ.get(k)}})
@@ -12217,14 +12288,23 @@ def break_glass():
             b = load_board()
             keep = []
             for h in b["holds"]:                        # unreadable processes: the bookings stay, to be redone
-                (released if t and _glass_ours(h, host) else keep).append(h)
+                (released if t and _glass_ours(h, host) or h.get("stand_in") else keep).append(h)
             cleared, b["holds"], b["queue"] = len(b["queue"]), keep, []
             save_board(b)
     except BoardError:
         board_ok, keep = False, [h for h in b["holds"] if not (t and _glass_ours(h, host))]
         released = [h for h in b["holds"] if t and _glass_ours(h, host)]
     live = [tk for tk in all_tickets(live_only=True) if tk.get("host") in (None, host)]
-    tree, whose = _glass_targets(released or mine if t else [], live, t) if t else ({}, {})
+    tree, whose = _glass_targets([h for h in released or mine if not h.get("stand_in")] if t else [], live, t) \
+        if t else ({}, {})
+    stands = {}                                         # a WSL job's Windows stand-in: its booking ends with it
+    for h in wsl:
+        try:
+            pid = int(h.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        if t and pid in t and pid != os.getpid() and is_stand_in(pid):
+            stands[pid] = (pid_start(pid), _sig(t[pid][3]))
     if t:
         items = paused_items()
         for x in items:                                 # a paused job is resumed first, so it can end cleanly
@@ -12239,6 +12319,7 @@ def break_glass():
             tk.update(state="stopped", ended=iso(), why="stopped by the person (break the glass)")
             save_ticket(tk)
     signaled = set(_stop_tree(tree))                    # politely, then for good after a few seconds
+    _stop_tree(stands)
     if t:
         time.sleep(1.5)                                 # a job that was starting just now: one more look
         t2 = proc_table()
@@ -12270,7 +12351,8 @@ def break_glass():
     log_event("break_glass", stopped=len(stopped), signaled=len(signaled), released=len(released), cleared=cleared)
     if wsl:
         print("studio_lock: running inside WSL, not stopped (Studio Lock can't reach into WSL; nothing new starts "
-              "there either): %s." % ", ".join("%s's %r" % (h.get("owner"), h.get("job")) for h in wsl[:8]))
+              "there either), though their bookings ended: %s." % ", ".join("%s's %r" % (h.get("owner"), h.get("job"))
+                                                                          for h in wsl[:8]))
     for p, e in failed:
         print("studio_lock: the switch in %s couldn't be written (%s); Studio Lock 4 is still locked down, but "
               "whatever reads only that file doesn't see the pause." % (p, e))
@@ -14050,6 +14132,7 @@ def main(argv=None):
                        "words (default: $STUDIO_LOCK_EFFORT)")
         p.add_argument("--agent-version", dest="report_version", help=argparse.SUPPRESS)   # WSL forwarding: the
         p.add_argument("--agent-src", dest="report_src", help=argparse.SUPPRESS)           # values' own sources
+        p.add_argument("--agent-reported", dest="report_reported", help=argparse.SUPPRESS)
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
     c.add_argument("--pid", type=int, required=True, help="the job's process id")
@@ -14304,9 +14387,9 @@ def main(argv=None):
             return 0 if room and s["mode"]["mode"] == "normal" else 1
         if a.cmd == "claim":
             via = "run" if os.environ.pop("STUDIO_LOCK_VIA", "") == "run" else "claim"   # a run from WSL
-            from_wsl = os.environ.pop("STUDIO_LOCK_FROM_WSL", "")
-            FORWARDED["wsl"] = bool(from_wsl)            # its agent fields keep the sources they had there
-            extra = dict(job_extra(a), stand_in=True if from_wsl else None)
+            from_wsl = os.environ.pop("STUDIO_LOCK_FROM_WSL", "") and is_stand_in(a.pid)   # anyone can set the
+            FORWARDED["wsl"] = bool(from_wsl)            # variable; only Studio Lock's stand-in makes it WSL's: then
+            extra = dict(job_extra(a), stand_in=True if from_wsl else None)   # its agent keeps its sources
             h = claim(cfg, a.owner, a.job, a.minutes, a.pid, a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait,
                       via=via, cmd_key=a.cmd_key, extra=extra)
             if not h:
@@ -14347,7 +14430,8 @@ def main(argv=None):
                 ok, why = person_confirms("mode becomes %s%s (agents may start more)" % (
                     a.mode, " for %g hours" % a.hours if a.hours and a.mode != "normal" else ""), does="loosens the mode")
                 if not ok:                              # tightening needs no check: anyone may ask for less
-                    print("studio_lock: not changed: %s. Only the person at this computer loosens the mode." % why)
+                    print("studio_lock: not changed: %s.%s" % (why, "" if "Only the person" in why else
+                                                               " Only the person at this computer loosens the mode."))
                     return 1
             o = set_mode(a.mode, a.hours)
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
