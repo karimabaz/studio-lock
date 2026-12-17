@@ -67,7 +67,7 @@ class AgentStateBase(SetupBase):
     def settings(self, tool):
         p = {"claude": self.h(".claude", "settings.json"), "codex": self.h(".codex", "hooks.json"),
              "cursor": self.h(".cursor", "hooks.json")}[tool]
-        with open(p, encoding="utf-8") as f:
+        with open(p, encoding="utf-8-sig") as f:              # a byte order mark is kept by setup
             return json.load(f)
 
     def state_command(self, tool, event):
@@ -410,6 +410,24 @@ class OptInAndUndo(AgentStateBase):
         self.assertNotIn("studio-lock:setup", json.dumps(left))
         self.assertEqual(left["hooks"], {"Stop": [{"hooks": [{"type": "command", "command": "echo another program"}]}]})
         self.assertEqual(left["theme"], "dark")
+
+    def test_undo_keeps_the_persons_line_endings_and_bytes(self):
+        for tool, p, text in (("claude", self.h(".claude", "settings.json"),
+                               '{\r\n\t"model": "x",\r\n\t"hooks": {"Stop": [{"hooks": [{"type": "command", '
+                               '"command": "echo mine"}]}]}\r\n}\r\n'),
+                              ("codex", self.h(".codex", "hooks.json"), '{"hooks": {}}'),
+                              ("cursor", self.h(".cursor", "hooks.json"),
+                               '\ufeff{\r\n  "version": 1,\r\n  "hooks": {"stop": [{"command": "echo mine"}]}\r\n}')):
+            self.write(p, text)
+        before = tree(self.home)
+        self.install()
+        for name in ("claude", "codex", "cursor"):
+            for event, items in self.settings(name)["hooks"].items():
+                for m, c, t in entries(self.settings(name), event):
+                    self.assertFalse(any(ord(ch) < 32 or ord(ch) == 127 for ch in c), (name, event))
+        self.assertIn("\r\n", self.read(self.h(".claude", "settings.json")))
+        self.assertEqual(self.run_setup(undo=True, yes=True)[0], 0)
+        self.assertEqual(tree(self.home), before)
 
     def test_setup_again_adds_nothing_twice(self):
         self.install()
