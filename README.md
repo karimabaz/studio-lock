@@ -1,15 +1,51 @@
-<p align="center"><img src="assets/logo.svg" width="96" alt="Studio Lock logo: a padlock whose body shows three colored bars, one per agent's share"></p>
+<p align="center"><img src="assets/logo.svg" width="96" alt="Studio Lock logo: three colored lanes, one per job's share, moving toward a gate"></p>
 
 <h1 align="center">Studio Lock</h1>
-<p align="center"><sub>by B7</sub></p>
+<p align="center"><sub>by B7 Collective</sub></p>
 
 <p align="center"><b>Run several AI agents on one computer without them slowing it to a crawl or tripping over each other.</b><br>
-Free and open source. One Python file. No installs, no accounts, no cloud.<br>
-Tested on Windows. macOS and Linux are next.</p>
+Free and open source. One Python file. No installs, no accounts, no cloud.</p>
 
-<p align="center"><img src="assets/before-after.svg" alt="Before: four agents' jobs run one at a time and finish after 105 minutes while most of the computer sits idle. After: the same jobs share the computer side by side and finish after 40 minutes, with 4 cores always kept free for the person using it." width="100%"></p>
+<p align="center">
+  <a href="#version-4-is-in-testing"><b>Version 4 is in testing</b></a> &nbsp;·&nbsp;
+  <a href="#studio-lock-3-use-this-today"><b>Use Studio Lock 3 today</b></a> &nbsp;·&nbsp;
+  <a href="https://b7collective.com/studio-lock"><b>Hear when version 4 is out</b></a>
+</p>
 
-## Why I built it
+## Version 4 is in testing
+
+<p align="center"><img src="assets/v4-coming.svg" alt="Studio Lock version 4: three AI agents share one computer's memory, a fourth job fits into the free space, and a share is kept free for you" width="100%"></p>
+
+Version 4 is running on my studio PC right now, with five AI agents building different apps side by side. It isn't
+released yet, so please use [Studio Lock 3](#studio-lock-3-use-this-today) for now. The `claude/v4` branch changes every
+day while it's being tested, so please don't run it for real work.
+
+| What version 4 adds | Status |
+|---|---|
+| It learns how much memory, processor, graphics memory and disk each job really uses, on your machine | In testing |
+| Small jobs fill the gaps a bigger job is waiting for, without ever delaying it | In testing |
+| A memory guard: when memory runs short it pauses the growing job and resumes it later, and never stops your work | In testing |
+| A live page on your own computer showing which AI is running what, and why anything waited | In testing |
+| Windows, macOS on Apple silicon and Linux, including shared-memory machines like AMD Strix Halo and NVIDIA Spark | In testing |
+| One-step setup for the agent tools you use, with a clean undo | In testing |
+| The AI Intake Form: every AI says what it needs before it starts, and Studio Lock checks those answers against what really happens | Coming in version 4 |
+| Check on it from your phone, privately and encrypted | Coming in version 4 |
+
+Still true in version 4: no AI inside, nothing sent anywhere, one Python file, free and open source.
+
+**Measured so far, on my own studio PC:** tuning Studio Lock 3 cut the time my agents spent waiting from 1.32 minutes to
+0.35 minutes for every minute of work (about 270 jobs across five projects, December 14 to 16, 2026). Version 4 also
+passed a stress test of about 460 jobs from up to 48 agents, with about 560 crashes forced on purpose, without losing a
+single booking, and every change is tested on Windows, macOS and six Linux distributions.
+
+Want to know when it ships? Join the list at **[b7collective.com/studio-lock](https://b7collective.com/studio-lock)**.
+
+## Studio Lock 3: use this today
+
+Studio Lock 3 is the current release, and everything below sets it up. Tested on Windows; macOS and Linux are next.
+When version 4 ships, this page will show how to move over.
+
+### Why I built it
 
 I run several AI coding agents at the same time on one computer, each on its own project. They share the same
 processor, memory, graphics card and a test phone plugged in over USB. Without rules, two heavy jobs start at once and
