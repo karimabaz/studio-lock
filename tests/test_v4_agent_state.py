@@ -690,5 +690,14 @@ class LowerFindings(AgentStateBase):
             self.assertFalse(any(unicodedata.category(c) in ("Cc", "Cf") for c in o), o)
 
 
+class ServiceWhereThereIsNone(AgentStateBase):
+    def test_setup_leaves_the_service_out_where_this_system_has_none(self):
+        with mock.patch.object(sl, "service_unavailable", lambda: "this runs inside a container"):
+            code, out = self.run_setup(tools=["amp"], yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Background service: left out, this runs inside a container", out)
+        self.assertEqual(getattr(self, "system_commands", []), [])
+
+
 if __name__ == "__main__":
     unittest.main()
