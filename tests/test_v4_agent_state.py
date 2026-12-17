@@ -19,6 +19,8 @@ sys.path.insert(0, HERE)
 from test_v4_m3 import SCRIPT, sl  # noqa: E402
 from test_v4_m5_setup import SetupBase, tree  # noqa: E402
 
+REAL_AGENT_PROGRAMS = sl.agent_programs                 # SetupBase stands in for it; the version tests use it
+
 CANARIES = {
     "prompt": "PROMPT-CANARY-please-refactor-the-billing-module",
     "session_id": "SESSION-CANARY-0b6f1c",
@@ -488,6 +490,7 @@ class ClaudeVersions(AgentStateBase):
     def test_the_version_comes_from_claude_version(self):
         sl._CLAUDE_VERSION.clear()
         self.version.stop()
+        exe_name = "claude.cmd" if os.name == "nt" else "claude"
 
         def folder(name, files):
             d = os.path.join(self.root, name)
@@ -499,34 +502,61 @@ class ClaudeVersions(AgentStateBase):
             return d
         npm = folder("npm", ["claude", "claude.cmd", "claude.ps1"])       # one npm install: one program
         older = folder("older", ["claude", "claude.cmd"])
+        planted = folder("project", [exe_name])                          # the current folder: never used
         said = {}
 
         def version_of(prog):
             return said.get(os.path.basename(os.path.dirname(prog)))
+        old = os.getcwd()
+        os.chdir(planted)
         try:
-            with mock.patch.object(sl, "_which", lambda n: shutil.which("claude", path=npm)), \
-                    mock.patch.object(sl, "_claude_version_of", version_of):
-                with mock.patch.dict(os.environ, {"PATH": npm}):
-                    self.assertEqual(len(sl._claude_programs(shutil.which("claude", path=npm))), 1)
+            with mock.patch.object(sl, "_claude_version_of", version_of), \
+                    mock.patch.object(sl, "agent_programs", REAL_AGENT_PROGRAMS):
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([".", "relative", planted, npm])}):
+                    self.assertEqual([os.path.dirname(p) for p in sl.agent_programs("claude")], [npm])
                     said["npm"] = (2, 1, 341)
                     self.assertEqual(sl.setup_claude_version(), (2, 1, 341))
                 sl._CLAUDE_VERSION.clear()
-                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([npm, older])}):
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([npm, older, npm])}):
+                    self.assertEqual(len(sl.agent_programs("claude")), 2)       # a repeated folder counts once
                     said["older"] = (2, 1, 90)
                     self.assertEqual(sl.setup_claude_version(), (2, 1, 90))      # the lowest decides
                     sl._CLAUDE_VERSION.clear()
                     del said["older"]
                     self.assertIsNone(sl.setup_claude_version())                # one doesn't say: unknown
                     self.assertIn("didn't tell its version", sl._CLAUDE_VERSION["why"])
+                sl._CLAUDE_VERSION.clear()
+                many = [folder("m%d" % i, ["claude", "claude.cmd"]) for i in range(9)]
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(many)}):
+                    said.update(("m%d" % i, (2, 1, 341)) for i in range(9))
+                    self.assertIsNone(sl.setup_claude_version())                # more than 8: unknown
+                    self.assertIn("more than 8", sl._CLAUDE_VERSION["why"])
             sl._CLAUDE_VERSION.clear()
-            with mock.patch.object(sl.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
-                    a, 0, "2.1.341 (Claude Code)\n", "")):
-                self.assertEqual(sl._claude_version_of("/bin/claude"), (2, 1, 341))
-            self.assertIsNone(sl.setup_claude_version())        # _which finds nothing here
-            self.assertIn("isn't on PATH", sl._CLAUDE_VERSION["why"])
+            with mock.patch.dict(os.environ, {"PATH": ""}):
+                self.assertIsNone(sl.setup_claude_version())
+                self.assertIn("isn't on PATH", sl._CLAUDE_VERSION["why"])
         finally:
+            os.chdir(old)
             sl._CLAUDE_VERSION.clear()
             self.version.start()
+
+    def test_a_version_that_hangs_is_ended_with_its_children(self):        # second final check, item 6
+        script = os.path.join(self.root, "hang.py")
+        marker = os.path.join(self.root, "child-alive")
+        with open(script, "w") as f:
+            f.write("import subprocess, sys, time\n"
+                    "subprocess.Popen([sys.executable, '-c', 'import time,sys; time.sleep(4); "
+                    "open(sys.argv[1], \"w\").close()', sys.argv[1]])\n"
+                    "time.sleep(60)\n")
+        t = time.time()
+        with mock.patch.object(sl, "AGENT_VERSION_SECONDS", 1):
+            out = os.path.join(self.root, "v.txt")
+            self.assertIsNone(sl._run_version([sys.executable, script, marker], out))
+        self.assertLess(time.time() - t, 20)
+        time.sleep(5)
+        self.assertFalse(os.path.exists(marker))                        # the grandchild went with it
+        with mock.patch.object(sl, "_run_version", lambda argv, out: "claude 2.1.341 (Claude Code)"):
+            self.assertEqual(sl._claude_version_of("/x/claude"), (2, 1, 341))
 
 
 class Housekeeping(AgentStateBase):
@@ -587,6 +617,77 @@ class Housekeeping(AgentStateBase):
         self.assertIn("claude@client-a", text)
         self.assertNotIn("secret-client", text)
         self.assertNotIn("secret-client", json.dumps(sl.dashboard_why()))
+
+    def test_reasons_projects_and_totals_show_the_alias(self):          # second final check, items 1 to 3
+        os.makedirs(self.sl_home, exist_ok=True)
+        with open(os.path.join(self.sl_home, "config.json"), "w") as f:
+            json.dump({"owner_aliases": {"secret-client": "client-a", "other-client": "client-a"}}, f)
+        env = dict(os.environ, STUDIO_LOCK_TESTING="1")
+        env.pop("STUDIO_LOCK_OWNER", None)
+        work = os.path.join(self.root, "Secret-Client")
+        os.makedirs(work)
+
+        def cli(*args, stdin=None):
+            p = subprocess.run([sys.executable, SCRIPT] + list(args), capture_output=True, text=True, env=env,
+                               timeout=120, input=stdin, cwd=work)
+            return p.returncode, p.stdout + p.stderr
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(sleeper.kill)
+        code, out = cli("claim", "--owner", "claude@secret-client", "--job", "demo", "--minutes", "5", "--pid",
+                        str(sleeper.pid), "phone")
+        self.assertEqual(code, 0, out)
+        code, out = cli("start", "--owner", "codex@other", "--job", "b2", "--minutes", "1", "phone", "--",
+                        sys.executable, "-c", "print(1)")
+        tid = re.search(r"\bt[0-9a-f]{8}\b", out).group(0)
+        seen = {}
+        for _ in range(50):                                       # the runner writes its reason in a moment
+            seen["ticket status"] = cli("ticket", "status", tid)[1]
+            if "client-a" in seen["ticket status"]:
+                break
+            time.sleep(0.2)
+        seen["ticket list"] = cli("ticket", "list", "--json")[1]
+        seen["ticket log"] = cli("ticket", "log", tid)[1]
+        seen["status"] = cli("status")[1]
+        seen["report"] = cli("report")[1]
+        seen["check"] = cli("check", "--owner", "codex@other", "--job", "x", "--minutes", "1", "phone")[1]
+        mcp = "\n".join(json.dumps(m) for m in (
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "job_status", "arguments": {
+                "ticket": tid, "wait_seconds": 0}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "status", "arguments": {}}})) + "\n"
+        seen["mcp"] = cli("mcp", stdin=mcp)[1]
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "1"}):
+            seen["dashboard"] = json.dumps(sl.snapshot(sl.load_config(sl.config_path()))) + json.dumps(
+                sl.dashboard_why())
+        self.assertIn("client-a", seen["report"])
+        self.assertIn("client-a", seen["mcp"])
+        for where, text in seen.items():
+            self.assertNotIn("secret-client", text.lower(), where)
+        cli("release", "--owner", "claude@secret-client")
+        sleeper.kill()
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(other.kill)
+        cli("claim", "--owner", "claude@other-client", "--job", "demo2", "--minutes", "5", "--pid", str(other.pid))
+        cli("release", "--owner", "claude@other-client")
+        for _ in range(100):                                      # let the ticket finish
+            if cli("ticket", "status", tid)[0] != 75:
+                break
+            time.sleep(0.2)
+        month = time.strftime("%Y-%m")
+        self.assertEqual(cli("export", "--month", month)[0], 0)
+        with open(os.path.join(self.sl_home, "exports", "studio-lock-%s.json" % month)) as f:
+            doc = json.load(f)
+        self.assertNotIn("secret-client", json.dumps(doc).lower())
+        self.assertEqual([o["name"] for o in doc["owners"]].count("claude@client-a"), 1)   # added together
+        self.assertIn("client-a", [j["project"] for j in doc["jobs"]])
+        for by in ("owner", "project"):
+            code, out = cli("metrics", "--json", "--by", by)
+            self.assertNotIn("secret-client", out.lower(), by)
+            names = [r["name"] for r in json.loads(out)["rows"]]
+            self.assertEqual(len(names), len(set(names)), by)
+        code, out = cli("history")
+        self.assertNotIn("secret-client", out.lower())
+        self.assertEqual(out.count("claude@client-a"), 1)
 
     def test_only_the_newest_files_are_read_and_old_ones_are_removed_unread(self):
         now = time.time()
@@ -762,6 +863,17 @@ class PlantedFiles(AgentStateBase):                                       # revi
             self.assertEqual(sl.agents_now(), [])
         self.assertEqual(os.listdir(elsewhere), [])
         self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o755)
+
+    def test_the_hourly_sweep_never_touches_the_agents_folder(self):    # second final check, item 7
+        elsewhere = os.path.join(self.root, "elsewhere3")
+        os.makedirs(elsewhere)
+        victim = os.path.join(elsewhere, "keep.tmp.1.abcdef")
+        with open(victim, "w") as f:
+            f.write("x")
+        os.utime(victim, (time.time() - 7200, time.time() - 7200))
+        os.symlink(elsewhere, sl.agents_dir())
+        sl.sweep_tmp()
+        self.assertTrue(os.path.exists(victim))
 
     def test_the_report_skips_fifos_links_and_big_files_at_once(self):
         sl.agent_state_record("codex", "working", {"session_id": "real", "cwd": "/x/real"})

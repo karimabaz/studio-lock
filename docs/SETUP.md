@@ -207,9 +207,11 @@ Code older than the `claude` on PATH; setup can't see those versions. So setup d
 | `StopFailure` | 2.1.101 or newer (the event came in 2.1.78) | 2.1.78: "Added `StopFailure` hook event"; 2.1.101: "an unrecognized hook event name in `settings.json` no longer causes the entire file to be ignored" |
 | `Interrupt` | 2.1.335 or newer | 2.1.335: "Added an `Interrupt` hook event"; 2.1.332 notes that older versions open "a dialog at start" for an event they don't know |
 
-Setup asks every `claude` program on PATH (one per folder: the one a shell would run there, so the `claude`,
-`claude.cmd` and `claude.ps1` that one npm install puts side by side count once) and goes by the lowest version they
-say. When `claude` isn't on PATH, or any of them doesn't say its version, all three are left out (no "needs you"
+Setup asks every `claude` program on PATH (one per absolute folder, never a relative one or the current folder: the
+one a shell would run there, in PATHEXT order on Windows, so the `claude`, `claude.cmd` and `claude.ps1` that one npm
+install puts side by side count once), each within 8 seconds (a hung one is ended with its children), and goes by the
+lowest version they say. When `claude` isn't on PATH, any of them doesn't say its version, or there are more than 8,
+all three are left out (no "needs you"
 state, and an interrupted or failed turn shows working until the next event), and setup says so in one line. Running
 setup again after updating Claude Code adds them, and running it with an older Claude Code takes out what that version
 doesn't know, so the file and the note always agree. The manifest records the version and what was left out; undo
@@ -258,11 +260,16 @@ Notes on each:
   still get the skill and instructions, and their sessions simply don't appear under agents.
 
 **Folder names.** Owner labels show a folder's last name (in the report, the dashboard and on a phone). To show
-something else, add `"owner_aliases": {"secret-client": "client-a"}` to `config.json` (folder names in lowercase).
-It changes every place an owner is shown or exported (status, `agents`, `ticket list`, the report, the dashboard and
-its recent decisions, a phone, `history`, `metrics` and `export`; two folders with one alias are added together),
-never who owns a job: ownership, cancel, `release --owner` and every permission check use the real folder name. Off
-until set.
+something else, add `"owner_aliases": {"secret-client": "client-a"}` to `config.json` (folder names in lowercase). It
+changes every place an owner, a project or a job's folder is shown or exported: status, `agents`, `check`, `ticket
+list`, `ticket status` and Studio Lock's own lines in `ticket log`, the reasons a job waits (`waiting behind`, `signed
+out by`, `moved ahead of`, a pause's why), `guard show`, the report, the dashboard and its recent decisions, a phone,
+the MCP tools, `history`, `metrics` (by owner or project) and `export`. Folders that share one alias are added
+together there. It never changes who owns a job: ownership, cancel, `release --owner` and every permission check use
+the real folder name. The owners and projects in Studio Lock's own files stay real (the history, the board, fair-share
+numbers, tickets and the audit log), so an alias can be changed or removed later and the alias is put in as things are
+shown; a reason sentence kept with a ticket or a paused job may already be written with it. A job's own output in its
+ticket log is left as the job wrote it. Off until set.
 
 An MCP server is optional. Setup doesn't write MCP settings, because those files often hold other servers' tokens. If
 a tool needs one, add a stdio server named `studio-lock` that runs `<python> <path>/studio_lock.py mcp`.

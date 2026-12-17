@@ -69,7 +69,8 @@ class SetupBase(unittest.TestCase):
         self.addCleanup(patch.stop)
         for k in TOOL_VARS + ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY"]:
             os.environ.pop(k, None)                     # restored when the patch above stops
-        for name, value in (("_which", lambda n: None), ("setup_interactive", lambda: False),
+        for name, value in (("_which", lambda n: None), ("agent_programs", lambda prog: []),   # no claude here
+                            ("setup_interactive", lambda: False),
                             ("setup_path_risk", lambda *a, **k: None), ("service_unavailable", lambda: None),
                             ("service_run_commands", self.no_system_commands), ("_path_risk", lambda p: None),
                             ("service_query_task", self.registered_task),

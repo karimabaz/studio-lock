@@ -293,7 +293,7 @@ def sweep_tmp():
     except OSError:
         pass
     n = 0
-    for d in {home_dir(), os.path.dirname(os.path.abspath(board_path())), agents_dir()}:
+    for d in {home_dir(), os.path.dirname(os.path.abspath(board_path()))}:   # agents/: agents_now cleans it by handle
         try:
             names = os.listdir(d)
         except OSError:
@@ -2370,7 +2370,8 @@ def tidy(b, activity=False):
         if why:
             log_event("stale_cleared", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), why=why,
                       held_minutes=round(minutes_since(h.get("started")) or 0, 1))
-            say("cleared a booking by %s (%r) because %s. Nothing to do." % (h.get("owner"), h.get("job"), why),
+            say("cleared a booking by %s (%r) because %s. Nothing to do." % (shown_owner(h.get("owner")), h.get("job"),
+                                                                          why),
                 state="cleared")
         else:
             keep.append(h)
@@ -2562,7 +2563,7 @@ def legacy_holders(cfg, names):
         p = (cfg["resources"].get(n) or {}).get("legacy_sheet")
         who = legacy_sheet(p) if p else None
         if who:
-            return "%s is signed out by %s" % (n, who)
+            return "%s is signed out by %s" % (n, shown_owner(who))
     return None
 
 
@@ -2944,7 +2945,7 @@ def refusal(b, me, c, names, lv, untracked, mode, cfg):
         ec = {"cpu": e["cpu"], "mem_gb": e["mem_gb"], "gpu": e.get("gpu")}
         if (not fits(b, [c, ec], m) or (c["gpu"] and ec["gpu"])
                 or set(e.get("resources") or []) & set(names)):
-            return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
+            return "waiting behind %s (%r), which has waited %.0f minutes" % (shown_owner(e["owner"]), e["job"],
                                                                                 minutes_since(e["since"]))
     return None
 
@@ -2992,10 +2993,10 @@ def device_refusal(b, names, untracked, counted=None):
             continue
         h = next((h for h in b["holds"] if n in (h.get("resources") or [])), None)
         if h:
-            return "%s is signed out by %s for %r until about %s" % (n, h["owner"], h["job"], ends_at(h))
+            return "%s is signed out by %s for %r until about %s" % (n, shown_owner(h["owner"]), h["job"], ends_at(h))
         s = legacy_slip(n)
         if s:
-            return "%s is signed out by %s (Studio Lock 1 or 2) for %r" % (n, s.get("owner"), s.get("job"))
+            return "%s is signed out by %s (Studio Lock 1 or 2) for %r" % (n, shown_owner(s.get("owner")), s.get("job"))
         if untracked.get(n):
             return "%s is in use without a booking by: %s" % (n, ", ".join(untracked[n][:3]))
     return None
@@ -3060,7 +3061,7 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
         if (mem + c["mem_gb"] + float(e.get("mem_gb") or 0) > m["budget_memory_gb"] + 1e-9
                 or (c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e)))
                 or one_at_a_time(e.get("resources"), m) & set(names)):
-            return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
+            return "waiting behind %s (%r), which has waited %.0f minutes" % (shown_owner(e["owner"]), e["job"],
                                                                                 minutes_since(e["since"]))
     return None
 
@@ -5547,10 +5548,10 @@ def _metric_row(name, g, scope):
 
 
 def metrics(days=30, as_json=False, by="owner", rows=None):
-    rows = read_history(days=days) if rows is None else rows
+    rows = shown_rows(read_history(days=days) if rows is None else rows)   # aliased folders counted together
     m = metrics_compute(rows, by)
     table = [_metric_row("all", m["combined"], "combined")] + [
-        _metric_row(shown_owner(n) if by == "owner" else n, g, by)
+        _metric_row(n, g, by)
         for n, g in sorted(m["groups"].items(), key=lambda kv: -kv[1]["minutes_run"])]
     if as_json:
         print(json.dumps({"schema": METRICS_SCHEMA, "studio_lock": __version__, "days": days, "by": by,
@@ -5602,9 +5603,10 @@ def export_month(month, out=None):
     with its owner and its job name (secrets redacted). No times: nothing in it is a timeline of the person."""
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month or ""):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
-    rows = [r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)]
+    rows = shown_rows([r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)])
     m = metrics_compute(rows, "owner")
-    jobs = [{"owner": shown_owner(scrub_home(str(r.get("owner") or "?")[:60])), "project": scrub_home(r.get("project")),
+    jobs = [{"owner": shown_owner(scrub_home(str(r.get("owner") or "?")[:60])),
+             "project": shown_project(scrub_home(r.get("project"))),
              "job": scrub_home(redact(r.get("job"), names=True))[:80],
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
@@ -5624,7 +5626,7 @@ def export_month(month, out=None):
 
 def history(days):
     rows = read_history(days=days)                      # read once: the history file can be large
-    w = alias_doc(_week(days, rows))                    # owners as shown (owner_aliases)
+    w = alias_doc(_week(days, shown_rows(rows)))        # owners as shown (owner_aliases), aliased ones together
     print("Studio Lock history, last %d days (%s)" % (days, history_path()))
     print("  %-24s %5s %7s %8s %6s %6s %6s" % ("owner", "jobs", "hours", "waited", "long", "failed", "stuck"))
     for o, a in sorted(w["owners"].items(), key=lambda kv: -kv[1]["hours"]):
@@ -7345,7 +7347,9 @@ OUT = {"json": False}
 
 
 def say(text, **data):
-    """One line for the agent. Every line says what to do next. With --json: one JSON object per line."""
+    """One line for the agent. Every line says what to do next. With --json: one JSON object per line. Owners and
+    reasons show folder aliases (owner_aliases)."""
+    text, data = alias_text(text), alias_doc(data)
     if OUT["json"]:
         print(json.dumps(dict({"studio_lock": __version__, "message": text}, **data)))
     else:
@@ -7960,7 +7964,7 @@ def ranked(queue, pr, k=None, hours=None):
         if a and b and a is not b and (minutes_since(pin.get("time")) or 1e9) < PIN_HOURS * 60 and a[1] <= b[1]:
             lift = b[1] - a[1] + 0.5
             a[1] += lift
-            a[2].append(("moved ahead of %s %r by you" % (b[0].get("owner"), b[0].get("job")), lift))
+            a[2].append(("moved ahead of %s %r by you" % (shown_owner(b[0].get("owner")), b[0].get("job")), lift))
 
     mine = (pr or {}).get("data", {}).get("order") if not auto else None
     pos = {k: i for i, k in enumerate(mine.get("keys") or [])} if isinstance(mine, dict) else {}
@@ -8009,7 +8013,8 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
         if (mem + qm + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and me["gpu"] and (
                 gpu_exclusive(q) or gpu_exclusive(me)))
                 or qr & set(me["resources"])):
-            return "waiting behind %s (%r), ahead in line: %s" % (q.get("owner"), q.get("job"), explain(parts))
+            return "waiting behind %s (%r), ahead in line: %s" % (shown_owner(q.get("owner")), q.get("job"),
+                                                                 explain(parts))
     return None
 
 
@@ -8867,7 +8872,7 @@ def ticket_command(a, cfg):
         if not a.all and len(lines) > 200:
             print("(the last 200 of %d lines; --all for everything)" % len(lines))
             lines = lines[-200:]
-        print("\n".join(lines))
+        print("\n".join(alias_text(x) if "studio_lock" in x else x for x in lines))   # Studio Lock's own lines
         return 0
     t = read_ticket(a.id)
     me = getattr(a, "owner", None) or infer_owner()
@@ -9087,7 +9092,7 @@ def mcp_call(name, args):
             data = {k: s[k] for k in ("running", "waiting", "mode", "booked", "machine")}
         else:
             raise ValueError("no tool %r" % name)
-    text = buf.getvalue() + (json.dumps(data) if data is not None else "")
+    text = alias_text(buf.getvalue()) + (json.dumps(alias_doc(data)) if data is not None else "")   # as shown
     return {"content": [{"type": "text", "text": text.strip() or "done"}], "isError": bad}
 
 
@@ -10973,7 +10978,8 @@ def make_room(b, me, c, m, pr, pick):
     """Pause the jobs room_to_make picked. True when all were paused. Called with the board locked; marks the
     paused bookings on it."""
     lvl = person_level(me, pr)
-    why = "the person's %s job %s's %r needed the room" % (lvl.capitalize(), me.get("owner"), me.get("job"))
+    why = "the person's %s job %s's %r needed the room" % (lvl.capitalize(), shown_owner(me.get("owner")),
+                                                           me.get("job"))
     if observing(pr=pr):                                # written down once in a while, not on every ask
         for h in pick:
             audit_once("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why))
@@ -11561,7 +11567,7 @@ def guard_status():
 
 def guard_command(a):
     if a.action == "show":
-        g = guard_status()
+        g = alias_doc(guard_status())
         print("studio_lock: memory guard %s; memory %s%s." % (g["mode"], g["level"] or "not looked at lately",
                                                               " (%s)" % g["why"] if g["why"] else ""))
         for x in g["paused"]:
@@ -15545,43 +15551,107 @@ def agents_dir():
 _CLAUDE_VERSION = {}
 
 
-def _claude_programs(first):
-    """Every distinct `claude` program on PATH, first the one PATH picks: one per PATH folder, the one a shell would
-    run there (shutil.which in that folder, so on Windows the PATHEXT order picks one of claude, claude.cmd and
-    claude.ps1, which an npm install puts side by side)."""
-    seen = [os.path.normcase(os.path.realpath(first))]
+AGENT_VERSION_SECONDS = 8                       # one --version may take this long (the same as the agent id's)
+
+
+def agent_programs(prog):
+    """Every distinct `prog` program on PATH, in PATH order: one per absolute folder (never a relative one, and never
+    the current folder, where Windows would run a planted claude.cmd first), the one a shell would run there: on
+    Windows the first name in PATHEXT order (claude.exe, claude.cmd and claude.ps1 of one npm install count once),
+    elsewhere the bare name if it is an executable file. Duplicates by real path go."""
+    if IS_WIN:
+        exts = [e.lower() for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if e.strip()]
+    else:
+        exts = [""]
+    try:
+        here = os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError:
+        here = None
+    seen, out = set(), []
     for d in os.environ.get("PATH", "").split(os.pathsep):
         if not d or not os.path.isabs(d):
             continue
-        c = shutil.which("claude", path=d)
-        if c:
-            r = os.path.normcase(os.path.realpath(c))
-            if r not in seen:
-                seen.append(r)
-    return seen
+        try:
+            real = os.path.normcase(os.path.realpath(d))
+        except (OSError, ValueError):
+            continue
+        if real == here:
+            continue
+        for ext in exts:
+            p = os.path.join(d, prog + ext)
+            if os.path.isfile(p) and (IS_WIN or os.access(p, os.X_OK)):
+                r = os.path.normcase(os.path.realpath(p))
+                if r not in seen:
+                    seen.add(r)
+                    out.append(p)
+                break
+    return out
+
+
+def _run_version(argv, out):
+    """Run argv with its output to the file `out` (not a pipe a grandchild could hold open), at most
+    AGENT_VERSION_SECONDS; on a timeout the whole process tree is ended. The output's text, or None."""
+    with open(out, "w", encoding="utf-8") as f:
+        kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        if IS_WIN:
+            kw["creationflags"] = 0x08000000 | 0x00000200   # no window; its own process group
+        else:
+            kw["start_new_session"] = True
+        p = subprocess.Popen(argv, **kw)
+        try:
+            p.wait(timeout=AGENT_VERSION_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                if IS_WIN:
+                    subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
+                                   capture_output=True, timeout=15, creationflags=0x08000000)
+                else:
+                    import signal
+                    os.killpg(p.pid, signal.SIGKILL)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                p.kill()
+                p.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return None
+    with open(out, encoding="utf-8", errors="replace") as f:
+        return f.read(4000)
 
 
 def _claude_version_of(prog):
-    """The version one claude program says, as a tuple, or None."""
+    """The version one claude program says, as a tuple, or None (no answer within AGENT_VERSION_SECONDS: its whole
+    process tree is ended)."""
+    import tempfile
+    fd, out = tempfile.mkstemp(prefix="studio-lock-version-", suffix=".txt")
+    os.close(fd)
     try:
-        out = subprocess.run([prog, "--version"], capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=15, stdin=subprocess.DEVNULL).stdout
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", out or "")
+        text = _run_version([prog, "--version"], out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        text = None
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+    m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", text or "")
     return tuple(int(x) for x in m.groups()) if m else None
 
 
 def setup_claude_version():
     """Claude Code's version as a tuple: the lowest that the claude programs on PATH say (`claude --version`, one per
-    PATH folder), or None when claude isn't on PATH or any of them doesn't say. IDE extensions and Agent SDK programs
+    absolute PATH folder, agent_programs), or None when claude isn't on PATH, any of them doesn't say, or there are
+    more than 8. IDE extensions and Agent SDK programs
     may bundle their own, older Claude Code, which no check here can see (docs/SETUP.md). Asked once per process."""
     if "v" not in _CLAUDE_VERSION:
         v = None
         _CLAUDE_VERSION["why"] = "isn't on PATH (its version is unknown)"
-        prog = _which("claude")
-        if prog:
-            found = [_claude_version_of(p) for p in _claude_programs(prog)[:8]]
+        progs = agent_programs("claude")
+        if len(progs) > 8:
+            _CLAUDE_VERSION["why"] = "is on PATH more than 8 times (its version is unknown)"
+        elif progs:
+            found = [_claude_version_of(p) for p in progs]
             if None in found:
                 _CLAUDE_VERSION["why"] = "didn't tell its version (`claude --version`)"
             else:
@@ -15657,7 +15727,12 @@ def alias_doc(x, key=None):
     if isinstance(x, list):
         return [alias_doc(v, key) for v in x]
     if not isinstance(x, dict):
-        return shown_owner(x) if key == "owner" and isinstance(x, str) else x
+        if not isinstance(x, str):
+            return x
+        if key == "cwd":                                # a job's folder: its aliased folder names as shown
+            a = owner_aliases()
+            return re.sub(r"[^\\/]+", lambda m: a.get(m.group(0).lower(), m.group(0)), x) if a else x
+        return shown_owner(x) if key == "owner" else shown_project(x) if key == "project" else alias_text(x)
     out = {}
     for k, v in x.items():
         if k == "owners" and isinstance(v, dict):
@@ -15673,6 +15748,34 @@ def alias_doc(x, key=None):
         else:
             out[k] = alias_doc(v, k)
     return out
+
+
+def alias_text(text):
+    """A sentence to show (a reason, a ticket's why, a log line of Studio Lock's) with every agent@folder of an aliased
+    folder written agent@alias (any letter case)."""
+    a = owner_aliases()
+    if not a or not isinstance(text, str) or "@" not in text:
+        return text
+    if _ALIASES.get("rx_for") is not a:
+        _ALIASES["rx"] = re.compile(r"@(%s)(?![\w.-])" % "|".join(re.escape(k) for k in sorted(a, key=len,
+                                                                                           reverse=True)), re.I)
+        _ALIASES["rx_for"] = a
+    return _ALIASES["rx"].sub(lambda m: "@" + a[m.group(1).lower()], text)
+
+
+def shown_project(project):
+    """A project (a folder's name) as shown: its alias from "owner_aliases" when one is set (any letter case)."""
+    if not isinstance(project, str):
+        return project
+    return owner_aliases().get(project.lower(), project)
+
+
+def shown_rows(rows):
+    """History rows with owner and project as shown, so folders sharing one alias are counted together."""
+    if not owner_aliases():
+        return rows
+    return [dict(r, owner=shown_owner(r.get("owner")), project=shown_project(r.get("project")))
+            if isinstance(r, dict) else r for r in rows]
 
 
 def owner_aliases():
