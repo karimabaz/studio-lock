@@ -435,9 +435,10 @@ class Shortcut(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-sc-")
         self.addCleanup(__import__("shutil").rmtree, self.home, True)
-        self.audit = mock.patch.object(sl, "audit", lambda *a, **k: None)
-        self.audit.start()
-        self.addCleanup(self.audit.stop)
+        for name in ("audit", "agent_here"):          # (each would read this system's own process list)
+            p = mock.patch.object(sl, name, lambda *a, **k: None)
+            p.start()
+            self.addCleanup(p.stop)
 
     def system(self, name):
         if name == "windows":
@@ -589,7 +590,8 @@ class Autostart(Base):
     def live(self, **more):
         return [mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "0", "ANTHROPIC_API_KEY": "sk-x"}),
                 mock.patch.object(sl, "_throwaway_home", lambda: False), mock.patch.object(sl, "in_wsl", lambda: False),
-                mock.patch.object(sl, "service_alive", more.get("alive", lambda: None))]
+                mock.patch.object(sl, "service_alive", more.get("alive", lambda: None)),
+                mock.patch.object(sl, "agent_here", lambda: None)]
 
     def go(self, cfg=None, **more):
         ps = self.live(**more)
