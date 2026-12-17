@@ -15578,7 +15578,7 @@ def setup_claude_version():
     may bundle their own, older Claude Code, which no check here can see (docs/SETUP.md). Asked once per process."""
     if "v" not in _CLAUDE_VERSION:
         v = None
-        _CLAUDE_VERSION["why"] = "isn't on PATH, so its version is unknown"
+        _CLAUDE_VERSION["why"] = "isn't on PATH (its version is unknown)"
         prog = _which("claude")
         if prog:
             found = [_claude_version_of(p) for p in _claude_programs(prog)[:8]]

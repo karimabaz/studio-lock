@@ -189,13 +189,15 @@ class SetupAndUndo(SetupBase):
         self.assertEqual(tree(self.root), before)
 
     def test_an_agent_runs_setup_and_sees_every_change_and_how_to_undo(self):
-        env = dict(os.environ, CLAUDECODE="1")                                     # the real command, from an agent
+        env = dict(os.environ, CLAUDECODE="1", PYTHONIOENCODING="utf-8")         # the real command, from an agent
+        # (UTF-8 both ways, so a temporary folder named in any script reads back the same on Windows)
         with mock.patch.object(sl, "_path_risk", sl._real_path_risk):
             risk = sl._real_risk()
         if risk:
             self.skipTest("this machine's Python or checkout is in a shared place (%s)" % (risk,))
         p = subprocess.run([sys.executable, SCRIPT, "setup", "--tool", "claude", "--tool", "amp", "--no-service"],
-                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=120,
+                           capture_output=True, text=True, encoding="utf-8", env=env, stdin=subprocess.DEVNULL,
+                           timeout=120,
                            cwd=os.path.dirname(SCRIPT))
         out = p.stdout + p.stderr                                                # from its own folder, as documented
         self.assertEqual(p.returncode, 0, out)
@@ -207,7 +209,7 @@ class SetupAndUndo(SetupBase):
         self.assertTrue(os.path.isfile(self.h(".claude", "settings.json")))
         self.assertTrue(os.path.isfile(self.h(".config", "amp", "AGENTS.md")))
         p = subprocess.run([sys.executable, SCRIPT, "setup", "--undo", "--no-service"], capture_output=True, text=True,
-                           env=env, stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
+                           encoding="utf-8", env=env, stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("Undone: ", p.stdout)
         self.assertFalse(os.path.exists(self.h(".claude")))
