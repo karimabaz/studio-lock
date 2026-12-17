@@ -4977,13 +4977,12 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
     plan = None
     if v4:
         try:
+            info["cache_words"] = words(cmd)
             plan = cache_plan(cmd, info.get("owner"), info.get("cache_on", True))
-            info.update(cache_tools=plan["matched"], cache_redirect=plan["tools"] or None,
-                        cache_command=" ".join(words(cmd)[:2]))
-            if plan["tools"]:
-                say("cache: the sandbox can't write the usual cache of %s, so for this job it points inside the "
-                    "project (%s/cache, gitignored; it uses disk space in each project). Nothing to do." % (
-                        ", ".join(plan["tools"]), LOCAL_DIR), state="cache_redirect", tools=plan["tools"])
+            info.update(cache_tools=plan["matched"], cache_redirect=plan["tools"] or None)
+            line = cache_line(plan)
+            if line:
+                say(line, state="cache_redirect", tools=plan["tools"], moved=plan["moved"], kept=plan["kept"])
         except Exception as e:                          # a cache check never stops a job
             log_event("cache_redirect_skipped", why="%s: %s" % (type(e).__name__, e))
     streams["env"] = job_env(token, width, cache=plan and plan["vars"])
@@ -7191,33 +7190,57 @@ def explain_failure(code, tail, others, names, cfg, may_mark=True, owner=None, c
 # An agent's sandbox (Codex's, for one) may let a command write only inside its working folder, and on Windows run it
 # as a separate user. A package tool then fails on its shared cache in the person's home folder (pnpm's store, pip's
 # cache, ...), the install stops halfway, and every check after it fails on a missing module. Studio Lock fixes it
-# for the job, and says so: before a job whose command uses such a tool starts, if a sandbox is likely, it checks
-# once whether the tool's usual cache folder can be written (a uniquely named file made and removed, nothing else
-# touched); when it can't, it sets the tool's own cache-only settings for this job only, as defaults (never over a
-# value the agent, the person or the project's own config file set), pointing at <working folder>/.studio-lock/
-# cache/<tool>, a folder with its own .gitignore. Homes that also hold config or credentials (CARGO_HOME,
-# GRADLE_USER_HOME, Maven's ~/.m2) are never moved: those are explained only. It never edits a project's files,
-# never loosens a sandbox and never reruns a job; the agent decides. The tools and their settings live in the open
-# tool catalog (caches, cache_vars, cache_config, cache_fix, cache_for), so anyone can add one. Off with
+# for the job, and says so. Before a job that uses such a tool starts, if a sandbox is likely, it checks each of the
+# tool's cache folders it would really use (a uniquely named file made and removed, nothing else touched); for each
+# one that can't be written it sets the tool's own setting for that folder only, for this job only, pointing at
+# <working folder>/.studio-lock/cache/<tool>/<folder>, a folder with its own .gitignore. Never when anything already
+# chose the place: the setting itself, a variable that moves it (XDG_CACHE_HOME, PNPM_HOME, HF_HOME, GOPATH, ...),
+# or the project's or the person's own config file. A place that must not change between jobs (pnpm's store,
+# Playwright's browsers, Hugging Face's and Electron's downloads) stays where it was first moved, for every later job
+# and owner in that folder, and pnpm keeps the store node_modules was built from. Homes that also hold config or
+# credentials (CARGO_HOME, GRADLE_USER_HOME, Maven's ~/.m2) are never moved: those are explained only. It never edits
+# a project's files, never loosens a sandbox and never reruns a job; the agent decides. The project folder is written
+# only when a cache really moves; what Studio Lock learns otherwise stays in its own home. The tools and their
+# settings live in the open tool catalog (cache_groups, cache_for, cache_fix), so anyone can add one. Off with
 # "cache_redirect": false in the config or STUDIO_LOCK_CACHE_REDIRECT=0.
 # A sandbox is likely when Codex's markers are set (CODEX_SANDBOX, CODEX_SANDBOX_NETWORK_DISABLED: codex-rs/core/src/
-# spawn.rs), when this process runs as a different user from the one who owns the home folder (Codex's Windows
-# sandbox users, per openai.com/index/building-codex-windows-sandbox), or after such a failure was seen here.
+# spawn.rs), when this process runs as another account than the one whose home folder it has (Codex's Windows
+# sandbox users, per openai.com/index/building-codex-windows-sandbox), or after a block was confirmed in this folder.
 
 SANDBOX_MARKERS = ("CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED")
 LOCAL_DIR = ".studio-lock"                      # in the working folder: its own .gitignore keeps git out
-SANDBOX_STATE = "sandbox.json"                  # in LOCAL_DIR: blocked tools seen here, per owner
+SANDBOX_STATE = "sandbox.json"                  # in LOCAL_DIR: the places that stay put in this project
+SANDBOX_HOME_STATE = "sandbox-caches.json"      # in Studio Lock's home: blocks seen and failed installs, by folder
 CHAIN_HOURS = 12                                # a missing module this soon after a blocked install: the install
+BLOCKED_DAYS = 30                               # a block not seen again for this long is forgotten
+PROBE = ".studio-lock-probe-"
+PROBE_NAME = re.compile(r"^\.studio-lock-probe-[0-9a-f]{32}$")
 PNPM_COPY = ("pnpm_config_package_import_method", "npm_config_package_import_method")   # pnpm.io/settings
+PNPM_AGREE = ("pnpm in this project now uses the store inside the project; to make your own terminal, CI and IDE "
+              "agree, add storeDir: .studio-lock/cache/pnpm/store to pnpm-workspace.yaml (your choice; Studio Lock "
+              "never edits project files).")
+CACHE_LINE = ("cache: the sandbox can't write the usual cache of %s, so for this job it points inside the project "
+              "(.studio-lock/cache, kept out of git by its own .gitignore). It uses disk space in each project and "
+              "can grow large; Docker build contexts, packagers and synced folders may pick it up, so the person may "
+              "add a .studio-lock/ line to .dockerignore. Nothing to do.")
+NO_LOOSEN = "Don't loosen the sandbox or switch to full access for this."
+RERUN = ("Rerun the install once before any other check (a failed install leaves its folder incomplete). " +
+         NO_LOOSEN)
 PERM_DENIED = re.compile(r"access is denied|os error (?:1|5|13|30)\b|\beperm\b|\beacces\b|permission denied|"
                          r"operation not permitted|read-only file system|\berofs\b|winerror 5\b|errno 13\b", re.I)
 PATH_IN_TEXT = re.compile(r"(?:\\\\\?\\)?[a-z]:[\\/][^\"'\n<>|*?:]*|(?:~|/)[^\s\"'\n,;:()<>|]+", re.I)
-JS_MISSING = re.compile(r"cannot find (?:module|package) [^\n]*node_modules|err_module_not_found")
-CMD_MISSING = re.compile(r"command not found|is not recognized as an internal or external command|: not found\b|"
-                         r"command \"[\w.:-]+\" not found")
-PY_MISSING = re.compile(r"modulenotfounderror: no module named")
+JS_MISSING = re.compile(r"cannot find (?:module|package) ['\"]([^'\"\n]+)['\"]", re.I)
+CMD_MISSING = re.compile(r"(?:^|[\s:])([\w@./\\+-]+): (?:command )?not found\b|'([\w@./\\+-]+)' is not recognized as "
+                         r"an internal or external command|\bcommand \"([\w@./:+-]+)\" not found", re.I | re.M)
+PY_MISSING = re.compile(r"modulenotfounderror: no module named ['\"]?([\w.]+)", re.I)
 JS_TOOLS, PY_TOOLS = ("pnpm", "npm", "yarn", "bun"), ("pip", "uv", "poetry")
-_PROBED = {}                                    # (tool, working folder) -> could its cache be written (this process)
+INSTALL_WORDS = {"install", "i", "add", "ci", "sync", "restore", "update", "up", "upgrade", "download", "fetch",
+                 "get", "lock"}
+KNOWN_BINS = {"tsc": ("typescript",), "tsserver": ("typescript",), "ng": ("@angular/cli",), "nest": ("@nestjs/cli",),
+              "nuxi": ("nuxt",), "svelte-kit": ("@sveltejs/kit",), "cap": ("@capacitor/cli",),
+              "playwright": ("@playwright/test", "playwright"), "webpack": ("webpack", "webpack-cli")}
+_PROBED = {}                                    # (tool/folder, working folder) -> blocked (this process)
+_VERSIONS = {}
 
 
 def cache_redirect_on(cfg):
@@ -7236,42 +7259,148 @@ def _inside(p, folder):
     return p == folder or p.startswith(folder + "/")
 
 
-def _for_here(tmpl):
-    """A cache template ("win:~/AppData/...") as a folder on this system, or None when it is another system's."""
-    sysname, _, rest = tmpl.partition(":") if re.match(r"^(win|mac|linux|posix):", tmpl) else ("", "", tmpl)
+def _gkey(t, g):
+    return "%s/%s" % (t["name"], g["name"])
+
+
+def _root_store(cwd, home, win, name=".pnpm-store"):
+    """pnpm's store when the project is on another drive (Windows) or file system than the home folder: the root of
+    the project's one (pnpm.io/faq, "Does pnpm work across multiple drives or filesystems?"); else None."""
+    if win:
+        import ntpath
+        d, h = ntpath.splitdrive(cwd)[0], ntpath.splitdrive(home)[0]
+        return ntpath.join(d + "\\", name) if d and h and d.lower() != h.lower() else None
+    try:
+        dev = os.stat(cwd).st_dev
+        if dev == os.stat(home).st_dev:
+            return None
+        top = cwd
+        while os.path.dirname(top) != top and os.stat(os.path.dirname(top)).st_dev == dev:
+            top = os.path.dirname(top)
+        return os.path.join(top, name)
+    except OSError:
+        return None
+
+
+def _for_here(tmpl, cwd=None):
+    """A folder or file template ("win:~/AppData/...", "%XDG_CONFIG_HOME%/pnpm/rc", "root:.pnpm-store") as a path
+    on this system, or None when it is another system's or its variable isn't set."""
+    m = re.match(r"^(win|mac|linux|posix|root):", tmpl)
+    sysname, rest = (m.group(1), tmpl[m.end():]) if m else ("", tmpl)
     here = "win" if IS_WIN else "mac" if sys.platform == "darwin" else "linux"
+    if sysname == "root":
+        return _root_store(os.path.realpath(cwd or os.getcwd()), os.path.expanduser("~"), IS_WIN, rest)
     if sysname and sysname != here and not (sysname == "posix" and here != "win"):
         return None
+    v = re.match(r"^%([A-Za-z_][A-Za-z0-9_]*)%", rest)
+    if v:
+        base = os.environ.get(v.group(1))
+        return os.path.join(base, rest[v.end():].lstrip("/")) if base else None
+    for sub, var in (("~/AppData/Local/", "LOCALAPPDATA"), ("~/AppData/Roaming/", "APPDATA")):
+        if IS_WIN and rest.startswith(sub) and os.environ.get(var):
+            return os.path.join(os.environ[var], rest[len(sub):])
     return os.path.expanduser(rest)
 
 
-def _fragment(tmpl):
-    return _norm(re.sub(r"^(win|mac|linux|posix):", "", tmpl))[2:].strip("/")
+def _group_folders(g, cwd):
+    """The folders a cache group really is on this system: the root of the project's drive where that applies
+    (pnpm's store), else the system's own."""
+    roots = [f for f in (_for_here(x, cwd) for x in g["folders"] if x.startswith("root:")) if f]
+    return roots or [f for f in (_for_here(x, cwd) for x in g["folders"] if not x.startswith("root:")) if f]
+
+
+def _fragments(g):
+    return [_norm(re.sub(r"^(?:win|mac|linux|posix|root):", "", x)).lstrip("~").strip("/") for x in g["folders"]]
+
+
+def _win_user_sid():
+    """This process's account as a SID string (from its token), or None."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        adv, k32 = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                            ctypes.POINTER(wintypes.DWORD)]
+        adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        tok = wintypes.HANDLE()
+        if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):     # TOKEN_QUERY
+            return None
+        try:
+            n = wintypes.DWORD()
+            adv.GetTokenInformation(tok, 1, None, 0, ctypes.byref(n))                         # TokenUser
+            buf = ctypes.create_string_buffer(n.value)
+            if not n.value or not adv.GetTokenInformation(tok, 1, buf, n, ctypes.byref(n)):
+                return None
+            psid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]   # TOKEN_USER starts with the SID's pointer
+            s = wintypes.LPWSTR()
+            if not adv.ConvertSidToStringSidW(psid, ctypes.byref(s)):
+                return None
+            try:
+                return s.value
+            finally:
+                k32.LocalFree(ctypes.cast(s, ctypes.c_void_p))
+        finally:
+            k32.CloseHandle(tok)
+    except (OSError, AttributeError, ValueError, ImportError):
+        return None
+
+
+def _win_profile_path(sid):
+    """The profile folder Windows keeps for this SID (the ProfileList key), or None when it has none."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\"
+                            "ProfileList\\" + sid) as k:
+            return os.path.expandvars(winreg.QueryValueEx(k, "ProfileImagePath")[0])
+    except (OSError, ImportError, TypeError):
+        return None
 
 
 def _other_user():
-    """This process runs as another user than the one whose home folder it has (a sandbox user)."""
+    """This process runs as another account than the one whose home folder it has (a sandbox user). Windows: the
+    process token's account against the profile Windows keeps for it (so domain profiles such as name.DOMAIN and
+    renamed accounts are the same user); elsewhere the home folder's owner."""
     home = os.path.expanduser("~")
     try:
-        if IS_WIN:                                      # getlogin is the token's user; the profile is the person's
-            return os.path.basename(home.rstrip("\\/")).lower() != os.getlogin().lower()
+        if IS_WIN:
+            sid = _win_user_sid()
+            if not sid:
+                return False                            # unknown: a recorded block is the backstop
+            prof = _win_profile_path(sid)
+            return prof is None or _norm(prof).rstrip("/") != _norm(home).rstrip("/")
         return os.stat(home).st_uid != os.geteuid()
     except (OSError, AttributeError, ValueError):
         return False
 
 
+def _sweep_probes(d):
+    """Remove probe files Studio Lock left behind more than an hour ago (a crash between make and remove)."""
+    try:
+        for e in os.scandir(d):
+            if PROBE_NAME.match(e.name) and e.is_file(follow_symlinks=False) and \
+                    time.time() - e.stat(follow_symlinks=False).st_mtime > 3600:
+                os.remove(e.path)
+    except OSError:
+        pass
+
+
 def _writable(folder):
     """True or False: can this process write the folder (or make it, from the nearest folder that exists, never
     above the home folder)? None when that can't be told. A uniquely named file is made and removed; nothing else
-    is touched."""
-    home = os.path.expanduser("~")
+    is touched (old probe files of Studio Lock's own are swept)."""
+    home = os.path.realpath(os.path.expanduser("~"))
     d = folder
     while not os.path.isdir(d):
         up = os.path.dirname(d)
-        if up == d or not _inside(up, home):
+        if up == d or not _inside(os.path.realpath(up), home):
             return None
         d = up
-    probe = os.path.join(d, ".studio-lock-probe-%s" % uuid.uuid4().hex)
+    _sweep_probes(d)
+    probe = os.path.join(d, PROBE + uuid.uuid4().hex)
     try:
         fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except OSError as e:
@@ -7313,73 +7442,250 @@ def local_dir(cwd, make=True):
     return d
 
 
-def sandbox_state(cwd):
+def _project_keep(cwd):
     d = local_dir(cwd, make=False)
-    return (_read_json(os.path.join(d, SANDBOX_STATE), {}) or {}) if d else {}
+    return ((_read_json(os.path.join(d, SANDBOX_STATE), {}) or {}).get("keep") or {}) if d else {}
 
 
-def _project_sets(t, cwd):
-    """The project's own config file sets this tool's cache (so Studio Lock leaves it to the project)."""
-    for item in t.get("cache_config") or []:
-        name, _, needle = item.partition(":")
+def _save_keep(cwd, more):
+    d = local_dir(cwd)
+    if d:
+        p = os.path.join(d, SANDBOX_STATE)
+        st = _read_json(p, {}) or {}
+        st.setdefault("keep", {}).update(more)
+        write_json(p, st)
+
+
+def _fkey(cwd):
+    return _norm(os.path.realpath(cwd)).rstrip("/")
+
+
+def _fresh(t, seconds):
+    t = parse_time(t) if isinstance(t, str) else None
+    return bool(t) and (now() - t).total_seconds() <= seconds
+
+
+def _folder_state(cwd):
+    return ((_read_json(path(SANDBOX_HOME_STATE), {}) or {}).get("folders") or {}).get(_fkey(cwd)) or {}
+
+
+def _update_folder(cwd, fn):
+    """Change this folder's entry in Studio Lock's own home (never the project); entries not seen for a while go."""
+    p = path(SANDBOX_HOME_STATE)
+    st = _read_json(p, {}) or {}
+    fs = st.setdefault("folders", {})
+    f = fs.setdefault(_fkey(cwd), {})
+    fn(f)
+    f["seen"] = iso()
+    for k in [k for k, v in fs.items() if not _fresh((v or {}).get("seen"), BLOCKED_DAYS * 86400)]:
+        fs.pop(k)
+    write_json(p, st)
+
+
+def _read_small(p, limit=262144):
+    try:
+        with open_regular(p, limit) as f:
+            return f.read()
+    except (OSError, ValueError):
+        return None
+
+
+def _config_sets(entry, cwd):
+    """A "file:key" config entry is set (not in a comment): a project file, or the person's own (~/, %VAR%)."""
+    m = re.match(r"^(?:(?:win|mac|linux|posix):)?", entry)
+    where, _, key = entry.rpartition(":")
+    if not where or not key:
+        return False
+    rest = where[m.end():]
+    p = _for_here(where) if rest.startswith(("~", "%")) else os.path.join(cwd, rest)
+    text = _read_small(p) if p else None
+    if not text:
+        return False
+    if p.lower().endswith(".config"):                   # NuGet's XML
+        return bool(re.search(r"key\s*=\s*[\"']%s[\"']" % re.escape(key), re.sub(r"<!--.*?-->", "", text, flags=re.S)))
+    if key.startswith("["):
+        return any(x.strip().startswith(key) for x in text.splitlines())
+    rx = re.compile(r"^\s*[\"']?%s[\"']?\s*[:=]" % re.escape(key))
+    return any(rx.match(x) for x in text.splitlines())
+
+
+def _moved(t, g, cwd):
+    """Why this cache's place is already someone's choice (so Studio Lock leaves it), or None."""
+    for v in g["vars"]:
+        if os.environ.get(v):
+            return "%s is set" % v
+    for v in g["movers"]:
+        if os.environ.get(v):
+            return "%s is set" % v
+    home = os.path.expanduser("~")
+    for var, sub in (("LOCALAPPDATA", "AppData/Local"), ("APPDATA", "AppData/Roaming")):
+        if IS_WIN and os.environ.get(var) and any(x.startswith("win:~/" + sub) for x in g["folders"]) and \
+                _norm(os.environ[var]).rstrip("/") != _norm(os.path.join(home, sub)).rstrip("/"):
+            return "%s is moved" % var
+    for c in g["config"]:
+        if _config_sets(c, cwd):
+            return "a config file sets it (%s)" % c.rpartition(":")[2]
+    return None
+
+
+def _package_manager(cwd):
+    pj = _read_small(os.path.join(cwd, "package.json"))
+    try:
+        pm = (json.loads(pj) or {}).get("packageManager") if pj else None
+    except ValueError:
+        pm = None
+    m = re.match(r"^([\w-]+)@(\d+)", pm) if isinstance(pm, str) else None
+    return (m.group(1), int(m.group(2))) if m else (None, None)
+
+
+def _pnpm_installed_major():
+    """The major version of the pnpm on PATH (`pnpm --version`, once per program file), or None."""
+    exe_ = shutil.which("pnpm")
+    if not exe_:
+        return None
+    try:
+        key = (exe_, os.path.getmtime(exe_))
+    except OSError:
+        return None
+    if key not in _VERSIONS:
         try:
-            with open_regular(os.path.join(cwd, name), 65536) as f:
-                if needle in f.read():
-                    return True
-        except (OSError, ValueError):
-            continue
-    return False
+            out = subprocess.run([exe_, "--version"], capture_output=True, text=True, timeout=5,
+                                 stdin=subprocess.DEVNULL).stdout
+            m = re.match(r"\s*(\d+)\.", out or "")
+            _VERSIONS[key] = int(m.group(1)) if m else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            _VERSIONS[key] = None
+    return _VERSIONS[key]
+
+
+def _major(tool, cwd):
+    """The major version of pnpm or Yarn this project uses: packageManager in package.json, then what the project
+    shows (node_modules/.modules.yaml; .yarnrc.yml or yarn.lock's format), then the pnpm on PATH; else None."""
+    name, major = _package_manager(cwd)
+    if name == tool:
+        return major
+    if tool == "pnpm":
+        m = re.search(r"^packageManager:\s*pnpm@(\d+)", _read_small(os.path.join(cwd, "node_modules", ".modules.yaml"))
+                      or "", re.M)
+        return int(m.group(1)) if m else _pnpm_installed_major()
+    if tool == "yarn":
+        if os.path.isfile(os.path.join(cwd, ".yarnrc.yml")):
+            return 2
+        lock = _read_small(os.path.join(cwd, "yarn.lock"), 4096)
+        return None if lock is None else 2 if "__metadata:" in lock else 1
+    return None
+
+
+def _fits(g, major):
+    return not g["major"] or major is None or (major <= 1 if g["major"] == "1" else major >= 2)
+
+
+def _names(t, g, major):
+    """The group's settings for this version: pnpm 11 reads pnpm_config_*, pnpm 10 and older npm_config_*."""
+    if t["name"] != "pnpm" or major is None:
+        return list(g["vars"])
+    pre = "pnpm_config_" if major >= 11 else "npm_config_"
+    return [v for v in g["vars"] if v.startswith(pre)] or list(g["vars"])
+
+
+def _modules_store(cwd):
+    """The store node_modules was built from (node_modules/.modules.yaml), without pnpm's version folder, or None."""
+    m = re.search(r"^storeDir:\s*['\"]?(.+?)['\"]?\s*$", _read_small(os.path.join(cwd, "node_modules", ".modules.yaml"))
+                  or "", re.M)
+    return re.sub(r"[\\/]v\d+$", "", m.group(1)) if m else None
+
+
+def _probe(key, folders, cwd):
+    """Is any of these folders blocked for this process? (Once per folder and working folder in this process.)"""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_CACHE_BLOCKED")    # tests: "pnpm,pip/cache"
+    if fake is not None:
+        return any(x in (key, key.split("/")[0]) for x in fake.split(","))
+    k = (key, _fkey(cwd))
+    if k not in _PROBED:
+        _PROBED[k] = False in [_writable(f) for f in folders]
+    return _PROBED[k]
 
 
 def cache_plan(cmd, owner, on=True, cwd=None):
-    """What a job gets for blocked tool caches: {"matched": tools its command uses, "tools": tools pointed inside
-    the project, "vars": the defaults, "sandbox": why one was likely}. Free on a normal computer: no folder is
-    checked unless a sandbox is likely."""
-    cwd = cwd or os.getcwd()
-    first = set(words(cmd)[:3])
-    cat = tools()
-    matched = [t["name"] for t in cat if set(t.get("cache_for") or ()) & first]
-    st = ((sandbox_state(cwd).get("owners") or {}).get(owner) or {}) if os.path.isdir(
-        os.path.join(cwd, LOCAL_DIR)) else {}
-    blocked = st.get("blocked") or {}
-    plan = {"matched": matched, "tools": [], "vars": {}, "sandbox": None}
-    names = set(matched) | set(blocked)
-    pick = [t for t in cat if t["name"] in names and t.get("cache_vars")]
-    if not on or not pick:
+    """What a job gets for tool caches: {"matched": tools its command uses, "tools": tools with a cache inside the
+    project, "vars": the defaults, "moved": folders moved now, "kept": folders kept where they were moved before,
+    "sandbox": why one was likely}. Free on a normal computer: nothing is checked unless a sandbox is likely."""
+    cwd = os.path.realpath(cwd or os.getcwd())
+    w = set(words(cmd))
+    cat = [t for t in tools() if t.get("cache_groups")]
+    matched = [t["name"] for t in cat if set(t.get("cache_for") or ()) & w]
+    plan = {"matched": matched, "tools": [], "vars": {}, "moved": [], "kept": [], "sandbox": None}
+    if not on:
         return plan
-    why = "sandbox" if any(os.environ.get(k) for k in SANDBOX_MARKERS) else "another user" if _other_user() else \
-        "blocked here before" if blocked else None
-    if not why:
-        return plan
-    plan["sandbox"] = why
-    local, fake = None, pinned_reading("STUDIO_LOCK_FAKE_CACHE_BLOCKED")    # tests: "pnpm,pip"
-    for t in pick:
-        if any(os.environ.get(v) for v in t["cache_vars"]) or _project_sets(t, cwd):
-            continue                                    # the agent, the person or the project chose its cache
-        key = (t["name"], _norm(cwd))
-        if fake is not None:
-            _PROBED[key] = t["name"] in fake.split(",")
-        elif key not in _PROBED:
-            got = [_writable(f) for f in (_for_here(x) for x in t["caches"]) if f]
-            _PROBED[key] = False in got
-        if not _PROBED[key]:
-            continue
-        local = local or local_dir(cwd)
-        if not local:
-            break
-        for v in t["cache_vars"]:
-            sub = re.sub(r"^(?:pnpm|npm)_config_", "", v.lower())
-            plan["vars"][v] = os.path.join(local, "cache", t["name"], sub)
-        if t["name"] == "pnpm" and st.get("pnpm_copy"):
-            plan["vars"].update({k: "copy" for k in PNPM_COPY if not os.environ.get(k)})
-        plan["tools"].append(t["name"])
+    keep = _project_keep(cwd)
+    blocked = {k for k, v in (_folder_state(cwd).get("blocked") or {}).items() if _fresh(v, BLOCKED_DAYS * 86400)}
+    folder = lambda t, g: os.path.join(cwd, LOCAL_DIR, "cache", t["name"], g["name"])   # noqa: E731
+    todo, majors, new_keep = [], {}, {}
+
+    def use(t, g, where, how):
+        for v in _names(t, g, majors[t["name"]]):
+            plan["vars"][v] = where
+        plan[how].append(_gkey(t, g))
+    for t in cat:
+        for g in t["cache_groups"]:
+            key = _gkey(t, g)
+            if not g["vars"] or not (t["name"] in matched or (g["keep"] == "folder" and (key in keep or
+                                                                                           key in blocked))):
+                continue
+            if t["name"] not in majors:
+                majors[t["name"]] = _major(t["name"], cwd) if t["name"] in ("pnpm", "yarn") else None
+            if not _fits(g, majors[t["name"]]) or _moved(t, g, cwd):
+                continue                                # another version's, or someone already chose the place
+            built = _modules_store(cwd) if key == "pnpm/store" else None
+            if built and _inside(built, os.path.join(cwd, LOCAL_DIR)):
+                use(t, g, built, "kept")                # the very store node_modules was built from
+            elif key in keep:                           # stays where it was first moved, for every job here
+                use(t, g, os.path.join(cwd, *str((keep[key] or {}).get("path") or "").split("/"))
+                    if str((keep[key] or {}).get("path") or "").startswith(LOCAL_DIR + "/") else folder(t, g), "kept")
+            elif built and _inside(built, cwd):
+                continue                                # node_modules was built from the project's own store
+            else:
+                todo.append((t, g, [built] if built else _group_folders(g, cwd)))
+    if todo:
+        why = "sandbox" if any(os.environ.get(k) for k in SANDBOX_MARKERS) else "another user" if _other_user() \
+            else "blocked here before" if any(_gkey(t, g) in blocked for t, g, _ in todo) else None
+        plan["sandbox"] = why
+        for t, g, folders in todo if why else ():
+            if _probe(_gkey(t, g), folders, cwd):
+                use(t, g, folder(t, g), "moved")
+                if g["keep"]:
+                    new_keep[_gkey(t, g)] = {"path": "%s/cache/%s/%s" % (LOCAL_DIR, t["name"], g["name"]),
+                                             "since": iso()}
+    if "pnpm" in matched and (keep.get("pnpm/import") or {}).get("value") == "copy" and \
+            not any(os.environ.get(k) for k in PNPM_COPY):
+        plan["vars"].update({k: "copy" for k in _names({"name": "pnpm"}, {"vars": PNPM_COPY}, majors.get("pnpm"))})
     folders = [f for f in plan["vars"].values() if f != "copy"]
-    if any(not _inside(os.path.realpath(f), os.path.realpath(cwd)) for f in folders):
-        plan.update(tools=[], vars={})                  # a link inside it: nothing goes outside the working folder
+    local = _local_path(cwd) if folders else None
+    if folders and (not local or (plan["moved"] and not local_dir(cwd)) or
+                    any(not _inside(os.path.realpath(f), cwd) for f in folders)):
+        plan.update(vars={}, moved=[], kept=[])         # a link: nothing goes outside the working folder
         return plan
     for f in folders:
         os.makedirs(f, exist_ok=True)
+    if new_keep:
+        _save_keep(cwd, new_keep)
+    plan["tools"] = sorted({k.split("/")[0] for k in plan["moved"] + plan["kept"]})
     return plan
+
+
+def cache_line(plan):
+    """What the agent is told before the job starts, or None."""
+    bits = []
+    if plan.get("moved"):
+        bits.append(CACHE_LINE % ", ".join(sorted({k.split("/")[0] for k in plan["moved"]})))
+    kept = sorted({k.split("/")[0] for k in plan.get("kept") or ()} - {k.split("/")[0] for k in plan.get("moved")
+                                                                         or ()})
+    if kept:
+        bits.append("cache: %s keeps using the folder inside the project where it was first moved (%s/cache), so "
+                    "every job here uses the same one. Nothing to do." % (", ".join(kept), LOCAL_DIR))
+    if "pnpm/store" in (plan.get("moved") or []) + (plan.get("kept") or []):
+        bits.append(PNPM_AGREE)
+    return " ".join(bits) or None
 
 
 def _where(p):
@@ -7390,16 +7696,19 @@ def _where(p):
                          ("/.cache/", "~/.cache"), ("/.local/", "~/.local")):
         if mark in n + "/":
             return words_
-    return "the home folder" if re.search(r"^(?:[a-z]:)?/(?:users|home)/|^~/|^/root/", n) else \
-        "a folder outside the working folder"
+    if re.search(r"^[a-z]:/\.pnpm-store", n):
+        return "the root of another drive"
+    if _inside(p, os.path.expanduser("~")):
+        return "the home folder"
+    return "the home folder" if re.search(r"^(?:[a-z]:)?/(?:users|home)/|^~/|^/root/", n) else "another folder"
 
 
 def _sandbox_scan(text, cwd):
-    """(tool, phrase, place, copy) for a permission error on a known tool cache outside the working folder, or a
-    pnpm link from a store Studio Lock put inside it; else None."""
+    """(tool, group, phrase, place, copy) for a permission error on a known tool cache outside the working folder,
+    or a pnpm link from a store Studio Lock put inside it; else None. A path on the error's own line first."""
     lines = text.replace("\\\\", "\\").split("\n")
-    cat = [t for t in tools() if t.get("caches")]
-    for wide in (0, 3):                                 # a path on the error's own line first, then on lines near it
+    cat = [(t, g) for t in tools() for g in t.get("cache_groups") or ()]
+    for wide in (0, 3):
         for i, line in enumerate(lines):
             m = PERM_DENIED.search(line)
             got = _scan_paths(lines[max(0, i - wide):i + wide + 1], line, m, cwd, cat) if m else None
@@ -7409,104 +7718,188 @@ def _sandbox_scan(text, cwd):
 
 
 def _scan_paths(near, line, m, cwd, cat):
-    """_sandbox_scan's answer from the paths in `near` (lines around the permission error `m` on `line`)."""
     for p in PATH_IN_TEXT.findall("\n".join(near)):
         p = p.strip()
         n = _norm(p) + "/"
         if _inside(p, cwd):
             if "failed to import" in line.lower() and "/%s/cache/pnpm/" % LOCAL_DIR in n:
-                return "pnpm", m.group(0), "the project", True
+                pnpm = next(x for x in cat if _gkey(*x) == "pnpm/store")
+                return pnpm[0], pnpm[1], m.group(0), "the project", True
             continue
-        for t in cat:
-            if any("/%s/" % _fragment(x) in n for x in t["caches"]):
-                return t["name"], m.group(0), _where(p), False
+        for t, g in cat:
+            if any("/%s/" % f in n for f in _fragments(g)):
+                return t, g, m.group(0), _where(p), False
     return None
 
 
+def _ago(when):
+    s = (now() - when).total_seconds()
+    if s < 60:
+        return "just now"
+    n, unit = (int(s // 60), "minute") if s < 3600 else (int(s // 3600), "hour")
+    return "%d %s%s ago" % (n, unit, "" if n == 1 else "s")
+
+
+def _deps(cwd):
+    try:
+        pj = json.loads(_read_small(os.path.join(cwd, "package.json")) or "{}") or {}
+    except ValueError:
+        return set()
+    return {str(k).lower() for f in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+            for k in (pj.get(f) or {}) if isinstance(pj.get(f), dict)}
+
+
+def _js_provides(cmd_word, cwd):
+    """The install should have put this command in node_modules/.bin: a dependency of that name, a well-known one,
+    or a dependency whose package.json says so."""
+    deps, w = _deps(cwd), os.path.basename(cmd_word.replace("\\", "/")).lower()
+    w = re.sub(r"\.(cmd|exe|ps1)$", "", w)
+    if w in deps or any(x in deps for x in KNOWN_BINS.get(w, ())):
+        return True
+    for d in deps:
+        try:
+            b = json.loads(_read_small(os.path.join(cwd, "node_modules", d, "package.json")) or "{}").get("bin")
+        except (ValueError, AttributeError):
+            continue
+        if (isinstance(b, dict) and w in {str(k).lower() for k in b}) or (isinstance(b, str) and w == d.split("/")[-1]):
+            return True
+    return False
+
+
+def _js_module(spec, cwd):
+    """The missing module is something the install provides: a path under node_modules, or a package it lists."""
+    s = spec.replace("\\", "/")
+    if "/node_modules/" in "/" + s.lower():
+        return True
+    if s.startswith((".", "/", "file:", "node:")) or re.match(r"^[a-z]:/", s, re.I):
+        return False
+    name = "/".join(s.split("/")[:2]) if s.startswith("@") else s.split("/")[0]
+    return name.lower() in _deps(cwd)
+
+
+def _chained(text, cwd, owner, on, t_of):
+    """The missing-module hint: what the failed install should have provided, soon after it failed here."""
+    failed = ((_folder_state(cwd).get("failed") or {}).get(str(owner))) or {}
+    when, tool = parse_time(failed.get("time")) if isinstance(failed.get("time"), str) else None, failed.get("tool")
+    if not when or (now() - when).total_seconds() > CHAIN_HOURS * 3600 or tool not in t_of:
+        return None
+    ev = None
+    if tool in JS_TOOLS:
+        for m in JS_MISSING.finditer(text):
+            if _js_module(m.group(1), cwd):
+                ev = "a module the install provides was not found"
+                break
+        for m in CMD_MISSING.finditer(text) if not ev else ():
+            w = next(x for x in m.groups() if x)
+            if _js_provides(w, cwd):
+                ev = "a command the install provides was not found"
+                break
+    elif tool in PY_TOOLS and PY_MISSING.search(text) and (
+            os.environ.get("VIRTUAL_ENV") or any(os.path.isdir(os.path.join(cwd, v)) for v in (".venv", "venv"))):
+        ev = "ModuleNotFoundError"
+    if not ev:
+        return None
+    friendly = t_of[tool]["friendly"]
+    return {"why_code": "sandbox_cache_after", "tool": tool, "copy": False, "confirmed": False, "down": [],
+            "evidence": ev,
+            "why": ("something the install should have provided is missing because %s's last install here (%s) "
+                    "failed: its cache was blocked, so %s is incomplete. That install is the root cause" % (
+                        friendly, _ago(when), "node_modules" if tool in JS_TOOLS else "the environment")),
+            "next": ("Run the install once (%s) before any other check, then rerun this.%s %s" % (
+                failed.get("command") or "%s install" % tool,
+                " Studio Lock points %s's cache inside the project for it if it is still blocked." % friendly
+                if on else "", NO_LOOSEN))}
+
+
 def sandbox_explain(text, cwd, owner, redirect, on):
-    """The failure explainer's answer for a blocked tool cache, or for a missing module soon after one."""
+    """The failure explainer's answer for a blocked tool cache, a store switch, or a missing module soon after a
+    blocked install. `cwd` stays as given: it is compared with the paths in the output."""
     cwd = cwd or os.getcwd()
-    got = _sandbox_scan(text, cwd)
-    t_of = {t["name"]: t for t in tools()}
-    rule = ("Rerun the install once before any other check (a failed install leaves its folder incomplete). Don't "
-            "loosen the sandbox or switch to full access for this.")
-    if got:
-        name, phrase, place, copy = got
-        t = t_of[name]
-        local = "%s/cache/%s" % (LOCAL_DIR, name)
-        hit = {"why_code": "sandbox_cache", "tool": name, "copy": copy, "down": [],
-               "evidence": "%s writing %s's cache in %s" % (phrase, t["friendly"], place)}
-        if copy:
-            hit["why"] = ("the sandbox blocked pnpm's links from its store inside the project into node_modules")
-            hit["next"] = ("%s Studio Lock now also sets pnpm's packageImportMethod to copy for jobs here "
-                           "(slower, more disk)." % rule if on else
-                           "Set pnpm's packageImportMethod to copy for this project. " + rule)
-            return hit
-        hit["why"] = ("the sandbox this agent runs in blocked a write to %s's cache (%s), outside the working "
-                      "folder" % (t["friendly"], place))
-        auto = on and t.get("cache_vars") and _local_path(cwd)
-        if auto and name in (redirect or ()):
-            hit["next"] = ("Studio Lock already pointed %s's cache inside the project for this run, so something "
-                           "else outside the working folder is blocked: %s, or ask the person. %s" % (
-                               t["friendly"], (t.get("cache_fix") or "move it inside the project").rstrip("."), rule))
-        elif auto:
-            hit["next"] = ("Studio Lock now points %s's cache inside the project (%s, kept out of git by its own "
-                           ".gitignore; it uses disk space in each project). %s" % (t["friendly"], local, rule))
-        else:
-            hit["next"] = ("Fix it in the project: %s (keep that folder gitignored).%s %s" % (
-                (t.get("cache_fix") or "point its cache inside the project").rstrip("."),
-                "" if on or not t.get("cache_vars") else " (Studio Lock's automatic fix is off here.)", rule))
-        return hit
     low = text.lower()
-    st = (sandbox_state(cwd).get("owners") or {}).get(owner) or {}
-    failed = st.get("failed") or {}
-    when = parse_time(failed.get("time")) if failed.get("time") else None
-    if not when or (now() - when).total_seconds() > CHAIN_HOURS * 3600 or failed.get("tool") not in t_of:
-        return None
-    tool = failed["tool"]
-    js = tool in JS_TOOLS and (JS_MISSING.search(low) or (CMD_MISSING.search(low) and
-                                                         os.path.isfile(os.path.join(cwd, "package.json"))))
-    py = tool in PY_TOOLS and PY_MISSING.search(low) and (
-        os.environ.get("VIRTUAL_ENV") or ".venv" in low or any(os.path.isdir(os.path.join(cwd, v))
-                                                                for v in (".venv", "venv")))
-    if not (js or py):
-        return None
-    friendly = t_of[tool]["friendly"]                    # the kind of error, never its path (no account names)
-    return {"why_code": "sandbox_cache_after", "tool": tool, "copy": False, "down": [],
-            "evidence": "a module in node_modules not found" if js and JS_MISSING.search(low) else
-            "a command from node_modules not found" if js else "ModuleNotFoundError",
-            "why": ("a module is missing because %s's last install here (at %s) failed: the sandbox blocked its "
-                    "cache, so %s is incomplete. That install is the root cause" % (
-                        friendly, failed["time"][11:16], "node_modules" if js else "the environment")),
-            "next": ("Run the install once (%s) before any other check, then rerun this.%s Don't loosen the "
-                     "sandbox or switch to full access for this." % (
-                         failed.get("command") or "%s install" % tool,
-                         " Studio Lock points %s's cache inside the project for it." % friendly
-                         if on and t_of[tool].get("cache_vars") else ""))}
+    t_of = {t["name"]: t for t in tools()}
+    redirect = redirect or ()
+    built = _modules_store(cwd)
+    if ("err_pnpm_aborted_remove_modules_dir_no_tty" in low or "err_pnpm_unexpected_store" in low) and "pnpm" in t_of \
+            and ("pnpm/store" in _project_keep(cwd) or "pnpm" in redirect or
+                 (built and _inside(built, os.path.join(cwd, LOCAL_DIR)))):
+        return {"why_code": "sandbox_cache", "tool": "pnpm", "group": "store", "copy": False, "confirmed": False,
+                "down": [], "evidence": "pnpm's store changed",
+                "why": "node_modules was built from another pnpm store than the one inside the project that jobs here "
+                       "use (the sandbox couldn't write pnpm's usual store), and pnpm won't rebuild it without asking",
+                "next": "Run the install once with --config.confirm-modules-purge=false (pnpm then rebuilds "
+                        "node_modules from the project's store without asking), then rerun the checks. " +
+                        PNPM_AGREE + " " + NO_LOOSEN}
+    got = _sandbox_scan(text, cwd)
+    if not got:
+        return _chained(low, cwd, owner, on, t_of)
+    t, g, phrase, place, copy = got
+    hit = {"why_code": "sandbox_cache", "tool": t["name"], "group": g["name"], "copy": copy, "confirmed": False,
+           "down": [], "evidence": "%s writing %s's %s in %s" % (phrase, t["friendly"], g["name"], place)}
+    if copy:
+        hit["why"] = "the sandbox blocked pnpm's links from its store inside the project into node_modules"
+        hit["next"] = ("Studio Lock now also sets pnpm's packageImportMethod to copy for pnpm jobs here (slower, more "
+                       "disk). " + RERUN if on else "Set pnpm's packageImportMethod to copy for this project. " + RERUN)
+        return hit
+    hit["why"] = ("a sandbox or file permissions blocked a write to %s's %s (%s, outside the working folder)" % (
+        t["friendly"], "store" if g["name"] == "store" else "cache", place))
+    fix = (t.get("cache_fix") or "point its cache inside the project").rstrip(".")
+    chosen = _moved(t, g, cwd) if g["vars"] else None
+    if t["name"] in redirect:
+        hit["next"] = ("Studio Lock already pointed %s's cache inside the project for this run, so something else "
+                       "outside the working folder is blocked: %s, or ask the person. %s" % (t["friendly"], fix, RERUN))
+        return hit
+    if on and g["vars"] and not chosen and _local_path(cwd) and _fits(g, _major(t["name"], cwd) if t["name"] in (
+            "pnpm", "yarn") else None):
+        _PROBED.pop((_gkey(t, g), _fkey(cwd)), None)    # checked right now, not from an earlier answer
+        hit["confirmed"] = _probe(_gkey(t, g), _group_folders(g, cwd), cwd)
+    if hit["confirmed"]:
+        hit["next"] = ("Studio Lock now points %s's %s inside the project (%s/cache/%s/%s, kept out of git by its own "
+                       ".gitignore; it uses disk space in each project). %s%s" % (
+                           t["friendly"], "store" if g["name"] == "store" else "cache", LOCAL_DIR, t["name"],
+                           g["name"], PNPM_AGREE + " " if _gkey(t, g) == "pnpm/store" else "", RERUN))
+    elif t["name"] == "npm" and "root-owned" in low:
+        hit["next"] = ("npm's cache folder holds files owned by another account (often left by an earlier npm run "
+                       "with administrator rights). The person can give that folder back to their own account (npm's "
+                       "own message names the owner change to make); Studio Lock runs nothing for this. For this "
+                       "project only you may instead %s. %s" % (fix, RERUN))
+    elif chosen:
+        hit["next"] = ("Its place was chosen already (%s), so Studio Lock leaves it alone. To fix it for this project: "
+                       "%s (keep that folder gitignored). %s" % (chosen, fix, RERUN))
+    else:
+        hit["next"] = ("Fix it in the project: %s (keep that folder gitignored).%s %s" % (
+            fix, " (Studio Lock's automatic fix is off here.)" if not on and g["vars"] else "", RERUN))
+    return hit
 
 
-def note_sandbox(owner, code, hit, info, cwd=None):
-    """Keep what the next jobs here need: a blocked tool (so its cache is checked and moved next time) and the
-    failed install (for the missing-module hint); a later good run of that tool clears the failed install."""
+def _command_of(tool, ws):
+    t = next((x for x in tools() if x["name"] == tool), None)
+    i = next((k for k, x in enumerate(ws or ()) if t and x in t.get("cache_for", ())), None)
+    return " ".join(ws[i:i + 3]) if i is not None else None
+
+
+def note_sandbox(owner, code, hit, info, cwd=None, on=True):
+    """Keep what later jobs here need, in Studio Lock's own home: a confirmed block (so the next jobs check and move
+    that cache) and the failed install (for the missing-module hint). The project folder is written only for pnpm's
+    copy import, and only where its store was moved there already. Any good install of that tool here, by anyone,
+    clears the failed install."""
     cwd = cwd or os.getcwd()
+    ws = list(info.get("cache_words") or ())
     if hit and hit.get("why_code") == "sandbox_cache":
-        d = local_dir(cwd)
-        if not d:
-            return
-        p = os.path.join(d, SANDBOX_STATE)
-        st = _read_json(p, {}) or {}
-        o = st.setdefault("owners", {}).setdefault(str(owner), {})
-        o.setdefault("blocked", {})[hit["tool"]] = iso()
-        o["failed"] = {"tool": hit["tool"], "time": iso(), "command": info.get("cache_command")}
-        if hit.get("copy"):
-            o["pnpm_copy"] = iso()
-        write_json(p, st)
-    elif code == 0 and os.path.isdir(os.path.join(cwd, LOCAL_DIR)):
-        st = sandbox_state(cwd)
-        o = (st.get("owners") or {}).get(str(owner)) or {}
-        if (o.get("failed") or {}).get("tool") in (info.get("cache_tools") or ()):
-            o.pop("failed")
-            write_json(os.path.join(local_dir(cwd, make=False), SANDBOX_STATE), st)
+        def f(fs):
+            fs.setdefault("failed", {})[str(owner)] = {"tool": hit["tool"], "time": iso(),
+                                                       "command": _command_of(hit["tool"], ws)}
+            if hit.get("confirmed"):
+                fs.setdefault("blocked", {})["%s/%s" % (hit["tool"], hit.get("group"))] = iso()
+        _update_folder(cwd, f)
+        if hit.get("copy") and on and _local_path(cwd) and os.path.isdir(_local_path(cwd)):
+            _save_keep(cwd, {"pnpm/import": {"value": "copy", "since": iso()}})
+    elif code == 0 and INSTALL_WORDS & set(ws):
+        used = {t["name"] for t in tools() if set(t.get("cache_for") or ()) & set(ws)}
+        fs = _folder_state(cwd)
+        if any((v or {}).get("tool") in used for v in (fs.get("failed") or {}).values()):
+            _update_folder(cwd, lambda x: x.update(failed={o: v for o, v in (x.get("failed") or {}).items()
+                                                            if (v or {}).get("tool") not in used}))
+
 
 # ================================================================ Studio Lock 4: sweep (report only)
 # What is left running or left behind that nobody seems to need: agent sessions and test workers whose parent is
@@ -7903,7 +8296,7 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
             log_event("explain_skipped", why="%s: %s" % (type(e).__name__, e))
     if v4_owner(a.owner):
         try:
-            note_sandbox(a.owner, code, hit, info)
+            note_sandbox(a.owner, code, hit, info, on=info.get("cache_on", True))
         except Exception as e:
             log_event("sandbox_note_skipped", why="%s: %s" % (type(e).__name__, e))
     ld = lockdown()
@@ -9897,12 +10290,33 @@ def _win_task_exists():
 # M4a width sources. Other ports are each project's usual default, used only to name what listens.
 
 def _tool(name, friendly, cat, programs="", ports=(), ls=None, unload=None, stop=None, knobs="", models=(), rm=None,
-          cache_for="", caches=(), cache_vars="", cache_config=(), cache_fix=None):
+          cache_for="", cache_groups=(), cache_fix=None):
     return {"name": name, "friendly": friendly, "category": cat, "programs": programs.split("|") if programs else [],
             "ports": list(ports), "list": ls, "unload": unload, "stop": stop, "knobs": knobs.split(),
             "models": list(models), "remove": rm, "cache_for": cache_for.split("|") if cache_for else [],
-            "caches": list(caches), "cache_vars": cache_vars.split(), "cache_config": list(cache_config),
-            "cache_fix": cache_fix}
+            "cache_groups": [dict(g) for g in cache_groups], "cache_fix": cache_fix}
+
+
+def _cg(name, cache_vars, folders, movers="", config=(), keep="", major=""):
+    """One cache folder of a tool (see "tool caches a sandbox can't write"): `cache_vars`, the tool's own settings
+    that move only it (empty: explained only); `folders`, where the tool puts it by default ("win:", "mac:",
+    "linux:", "posix:" for one system; "root:" for the root of the project's drive when the home is on another);
+    `movers`, variables that already move it elsewhere; `config`, "file:key" lines that set it (a project file, or
+    ~/ and %VAR% for the person's own); `keep`, "tool" or "folder" when it must stay where it was first moved, for
+    later jobs that use the tool or for every job in the folder; `major`, "1" or "2+" for one major version."""
+    return {"name": name, "vars": cache_vars.split(), "folders": list(folders), "movers": movers.split(),
+            "config": list(config), "keep": keep, "major": major}
+
+
+def _pnpm_conf(yaml_key, ini_key):
+    """Where a pnpm setting can be set (pnpm.io/settings and pnpm.io/configuring: pnpm-workspace.yaml, .npmrc, the
+    global rc of pnpm 10 and config.yaml of pnpm 11 in PNPM_CONFIG_HOME, XDG_CONFIG_HOME/pnpm or the system's)."""
+    out = ["pnpm-workspace.yaml:" + yaml_key, ".npmrc:" + ini_key, "~/.npmrc:" + ini_key,
+           "%npm_config_userconfig%:" + ini_key, "%NPM_CONFIG_USERCONFIG%:" + ini_key]
+    for d in ("%PNPM_CONFIG_HOME%", "%XDG_CONFIG_HOME%/pnpm", "win:~/AppData/Local/pnpm/config",
+              "mac:~/Library/Preferences/pnpm", "linux:~/.config/pnpm"):
+        out += [d + "/rc:" + ini_key, d + "/config.yaml:" + yaml_key]
+    return tuple(out)
 
 
 TOOLS = [
@@ -9946,7 +10360,8 @@ TOOLS = [
     # Gradle: docs.gradle.org userguide/directory_layout.html (~/.gradle holds gradle.properties, init.d, caches;
     # GRADLE_USER_HOME) and command_line_interface.html (--gradle-user-home, --project-cache-dir). Explained only.
     _tool("gradle", "Gradle", "build", "gradle|gradlew", stop=["gradle", "--stop"], cache_for="gradle|gradlew",
-          caches=("~/.gradle",), cache_fix="Gradle's user home also holds gradle.properties and init scripts, so "
+          cache_groups=[_cg("home", "", ("~/.gradle",))],
+          cache_fix="Gradle's user home also holds gradle.properties and init scripts, so "
           "Studio Lock leaves it alone. For this project only, pass --gradle-user-home (or set GRADLE_USER_HOME) to a "
           "folder inside the project and copy in only the gradle.properties settings the build needs; "
           "--project-cache-dir moves the project's own .gradle folder"),
@@ -9958,16 +10373,24 @@ TOOLS = [
     # credentials.toml beside registry/ and git/) and reference/environment-variables.html (CARGO_TARGET_DIR,
     # build.target-dir). CARGO_HOME holds credentials, so it is explained only.
     _tool("cargo", "Cargo", "build", "cargo", knobs="CARGO_BUILD_JOBS", cache_for="cargo",
-          caches=("~/.cargo/registry", "~/.cargo/git"), cache_fix="Cargo keeps downloads in CARGO_HOME, which also "
+          cache_groups=[_cg("home", "", ("~/.cargo/registry", "~/.cargo/git"))],
+          cache_fix="Cargo keeps downloads in CARGO_HOME, which also "
           "holds its config and login credentials, so Studio Lock leaves it alone. For this project only, run with "
           "CARGO_HOME set to a folder inside the project (it then won't read your usual config.toml or "
           "credentials.toml); if build output is what's blocked, set CARGO_TARGET_DIR (or build.target-dir) to a "
           "folder inside the project"),
     # Go: pkg.go.dev/cmd/go (GOMODCACHE, default GOPATH/pkg/mod; GOCACHE, absolute, default go-build in the user
-    # cache folder) and go.dev/ref/mod (module cache files are read-only; go clean -modcache removes them).
-    _tool("go", "Go", "build", knobs="GOMAXPROCS", cache_for="go",
-          caches=("~/go/pkg/mod", "win:~/AppData/Local/go-build", "mac:~/Library/Caches/go-build",
-                  "linux:~/.cache/go-build"), cache_vars="GOMODCACHE GOCACHE",
+    # cache folder; GOENV, the file `go env -w` writes, default go/env in the user config folder) and go.dev/ref/mod
+    # (module cache files are read-only; go clean -modcache removes them).
+    _tool("go", "Go", "build", knobs="GOMAXPROCS", cache_for="go", cache_groups=[
+        _cg("mod", "GOMODCACHE", ("~/go/pkg/mod",), "GOPATH", ("%GOENV%:GOMODCACHE", "%GOENV%:GOPATH") + tuple(
+            d + x for d in ("%XDG_CONFIG_HOME%/go/env:", "linux:~/.config/go/env:",
+                            "mac:~/Library/Application Support/go/env:", "win:~/AppData/Roaming/go/env:")
+            for x in ("GOMODCACHE", "GOPATH"))),
+        _cg("build", "GOCACHE", ("win:~/AppData/Local/go-build", "mac:~/Library/Caches/go-build",
+                                 "linux:~/.cache/go-build"), "XDG_CACHE_HOME", ("%GOENV%:GOCACHE",) + tuple(
+            d + "GOCACHE" for d in ("%XDG_CONFIG_HOME%/go/env:", "linux:~/.config/go/env:",
+                                    "mac:~/Library/Application Support/go/env:", "win:~/AppData/Roaming/go/env:")))],
           cache_fix="set GOMODCACHE and GOCACHE (absolute paths) to folders inside the project; module cache files "
           "are read-only, so remove that folder later with `go clean -modcache`"),
     _tool("math", "rayon, OpenMP, MKL, OpenBLAS, numexpr, Accelerate", "build",
@@ -9976,86 +10399,116 @@ TOOLS = [
     # Package and download tools whose shared cache a sandbox may not write (see "tool caches a sandbox can't
     # write"). No programs: these entries never name a running process, they only carry cache knowledge. Each
     # setting was checked against the tool's own docs, Dec 2026:
-    # pnpm: pnpm.io/settings (storeDir: ~/AppData/Local/pnpm/store, ~/Library/pnpm/store, ~/.local/share/pnpm/store;
-    # cacheDir: ~/AppData/Local/pnpm-cache, ~/Library/Caches/pnpm, ~/.cache/pnpm; packageImportMethod copy),
-    # pnpm.io/configuring (pnpm 11 reads pnpm_config_* variables and no longer npm_config_*; pnpm 10 takes npm's
-    # configuration, docs.npmjs.com/cli/using-npm/config: "npm_config_" variables).
-    _tool("pnpm", "pnpm", "build", cache_for="pnpm|pnpx",
-          caches=("win:~/AppData/Local/pnpm/store", "mac:~/Library/pnpm/store", "linux:~/.local/share/pnpm/store",
-                  "win:~/AppData/Local/pnpm-cache", "mac:~/Library/Caches/pnpm", "linux:~/.cache/pnpm"),
-          cache_vars="pnpm_config_store_dir npm_config_store_dir pnpm_config_cache_dir npm_config_cache_dir",
-          cache_config=("pnpm-workspace.yaml:storeDir", "pnpm-workspace.yaml:cacheDir", ".npmrc:store-dir",
-                        ".npmrc:cache-dir"),
-          cache_fix="set pnpm's storeDir and cacheDir to folders inside the project (pnpm 11 reads "
-          "pnpm_config_store_dir and pnpm_config_cache_dir, pnpm 10 reads npm_config_store_dir and "
-          "npm_config_cache_dir; or storeDir in pnpm-workspace.yaml); if linking from that store still fails, set "
+    # pnpm: pnpm.io/settings (storeDir: $PNPM_HOME/store, $XDG_DATA_HOME/pnpm/store, ~/AppData/Local/pnpm/store,
+    # ~/Library/pnpm/store, ~/.local/share/pnpm/store, and the root of the drive when the home is on another;
+    # cacheDir: $XDG_CACHE_HOME/pnpm, ~/AppData/Local/pnpm-cache, ~/Library/Caches/pnpm, ~/.cache/pnpm;
+    # packageImportMethod copy; confirmModulesPurge) and pnpm.io/configuring (pnpm 11 reads pnpm_config_* variables
+    # and no longer npm_config_*; pnpm 10 takes npm's configuration, docs.npmjs.com/cli/using-npm/config).
+    _tool("pnpm", "pnpm", "build", cache_for="pnpm|pnpx", cache_groups=[
+        _cg("store", "pnpm_config_store_dir npm_config_store_dir",
+            ("win:~/AppData/Local/pnpm/store", "mac:~/Library/pnpm/store", "linux:~/.local/share/pnpm/store",
+             "root:.pnpm-store"), "PNPM_HOME XDG_DATA_HOME", _pnpm_conf("storeDir", "store-dir"), keep="tool"),
+        _cg("cache", "pnpm_config_cache_dir npm_config_cache_dir",
+            ("win:~/AppData/Local/pnpm-cache", "mac:~/Library/Caches/pnpm", "linux:~/.cache/pnpm"),
+            "XDG_CACHE_HOME", _pnpm_conf("cacheDir", "cache-dir"))],
+          cache_fix="set pnpm's storeDir and cacheDir to folders inside the project (storeDir in "
+          "pnpm-workspace.yaml, or pnpm_config_store_dir and pnpm_config_cache_dir for pnpm 11 and "
+          "npm_config_store_dir and npm_config_cache_dir for pnpm 10); if linking from that store still fails, set "
           "packageImportMethod to copy"),
-    # npm: docs.npmjs.com/cli/v11/using-npm/config (cache: %LocalAppData%\npm-cache, ~/.npm; npm_config_*).
-    _tool("npm", "npm", "build", cache_for="npm|npx", caches=("win:~/AppData/Local/npm-cache", "posix:~/.npm"),
-          cache_vars="npm_config_cache", cache_config=(".npmrc:cache=",),
+    # npm: docs.npmjs.com/cli/v11/using-npm/config (cache: %LocalAppData%\npm-cache, ~/.npm; npm_config_*;
+    # userconfig).
+    _tool("npm", "npm", "build", cache_for="npm|npx", cache_groups=[
+        _cg("cache", "npm_config_cache", ("win:~/AppData/Local/npm-cache", "posix:~/.npm"), "",
+            (".npmrc:cache", "~/.npmrc:cache", "%npm_config_userconfig%:cache", "%NPM_CONFIG_USERCONFIG%:cache"))],
           cache_fix="set npm's cache to a folder inside the project (npm_config_cache, or --cache)"),
-    # Yarn: yarnpkg.com/configuration/yarnrc (YARN_ + snake case; enableGlobalCache, on by default, keeps the cache
-    # in globalFolder, ~/.yarn/berry) and classic.yarnpkg.com/en/docs/cli/cache (YARN_CACHE_FOLDER). Yarn 1's
-    # default folders below are its usual ones (its docs name none).
-    _tool("yarn", "Yarn", "build", cache_for="yarn",
-          caches=("win:~/AppData/Local/Yarn/Cache", "mac:~/Library/Caches/Yarn", "linux:~/.cache/yarn",
-                  "~/.yarn/berry"), cache_vars="YARN_CACHE_FOLDER YARN_GLOBAL_FOLDER",
-          cache_config=(".yarnrc.yml:cacheFolder", ".yarnrc.yml:globalFolder", ".yarnrc.yml:enableGlobalCache",
-                        ".yarnrc:cache-folder"),
+    # Yarn: yarnpkg.com/configuration/yarnrc (Yarn 2 and later: YARN_ + snake case; enableGlobalCache, on by
+    # default, keeps the cache in globalFolder, ~/.yarn/berry) and classic.yarnpkg.com/en/docs/cli/cache (Yarn 1:
+    # YARN_CACHE_FOLDER, cache-folder). Yarn 1's default folders below are its usual ones (its docs name none).
+    _tool("yarn", "Yarn", "build", cache_for="yarn", cache_groups=[
+        _cg("cache", "YARN_CACHE_FOLDER", ("win:~/AppData/Local/Yarn/Cache", "mac:~/Library/Caches/Yarn",
+                                           "linux:~/.cache/yarn"), "XDG_CACHE_HOME",
+            (".yarnrc:cache-folder", "~/.yarnrc:cache-folder"), major="1"),
+        _cg("berry", "YARN_GLOBAL_FOLDER", ("~/.yarn/berry",), "YARN_ENABLE_GLOBAL_CACHE",
+            (".yarnrc.yml:globalFolder", ".yarnrc.yml:enableGlobalCache", "~/.yarnrc.yml:globalFolder",
+             "~/.yarnrc.yml:enableGlobalCache"), major="2+")],
           cache_fix="set YARN_CACHE_FOLDER (Yarn 1) or YARN_GLOBAL_FOLDER (Yarn 2 and later keep their cache there) "
           "to a folder inside the project"),
     # Bun: bun.com/docs/pm/global-cache (~/.bun/install/cache; BUN_INSTALL_CACHE_DIR; install.cache.dir).
-    _tool("bun", "Bun", "build", cache_for="bun|bunx", caches=("~/.bun/install/cache",),
-          cache_vars="BUN_INSTALL_CACHE_DIR", cache_config=("bunfig.toml:[install.cache]",),
+    _tool("bun", "Bun", "build", cache_for="bun|bunx", cache_groups=[
+        _cg("cache", "BUN_INSTALL_CACHE_DIR", ("~/.bun/install/cache",), "BUN_INSTALL XDG_CACHE_HOME",
+            ("bunfig.toml:[install.cache]", "~/.bunfig.toml:[install.cache]",
+             "%XDG_CONFIG_HOME%/.bunfig.toml:[install.cache]"))],
           cache_fix="set BUN_INSTALL_CACHE_DIR (or install.cache.dir in bunfig.toml) to a folder inside the project"),
-    # pip: pip.pypa.io topics/caching (%LocalAppData%\pip\Cache, ~/Library/Caches/pip, ~/.cache/pip) and cli/pip
-    # (--cache-dir, PIP_CACHE_DIR).
-    _tool("pip", "pip", "build", cache_for="pip|pip3",
-          caches=("win:~/AppData/Local/pip/Cache", "mac:~/Library/Caches/pip", "linux:~/.cache/pip"),
-          cache_vars="PIP_CACHE_DIR",
+    # pip: pip.pypa.io topics/caching (%LocalAppData%\pip\Cache, ~/Library/Caches/pip, ~/.cache/pip; XDG_CACHE_HOME),
+    # cli/pip (--cache-dir, PIP_CACHE_DIR) and topics/configuration (pip.conf and pip.ini, PIP_CONFIG_FILE).
+    _tool("pip", "pip", "build", cache_for="pip|pip3", cache_groups=[
+        _cg("cache", "PIP_CACHE_DIR", ("win:~/AppData/Local/pip/Cache", "mac:~/Library/Caches/pip",
+                                       "linux:~/.cache/pip"), "XDG_CACHE_HOME",
+            ("%PIP_CONFIG_FILE%:cache-dir", "%VIRTUAL_ENV%/pip.conf:cache-dir", "%VIRTUAL_ENV%/pip.ini:cache-dir",
+             "%XDG_CONFIG_HOME%/pip/pip.conf:cache-dir", "posix:~/.config/pip/pip.conf:cache-dir",
+             "posix:~/.pip/pip.conf:cache-dir", "mac:~/Library/Application Support/pip/pip.conf:cache-dir",
+             "win:~/AppData/Roaming/pip/pip.ini:cache-dir", "win:~/pip/pip.ini:cache-dir"))],
           cache_fix="set PIP_CACHE_DIR, or pass --cache-dir, to a folder inside the project"),
     # uv: docs.astral.sh/uv/concepts/cache (UV_CACHE_DIR, --cache-dir, tool.uv.cache-dir; %LOCALAPPDATA%\uv\cache,
-    # ~/.cache/uv on macOS and Linux).
-    _tool("uv", "uv", "build", cache_for="uv|uvx", caches=("win:~/AppData/Local/uv/cache", "posix:~/.cache/uv"),
-          cache_vars="UV_CACHE_DIR", cache_config=("uv.toml:cache-dir", "pyproject.toml:cache-dir"),
+    # $XDG_CACHE_HOME/uv or ~/.cache/uv) and concepts/configuration-files (uv.toml in the user config folder).
+    _tool("uv", "uv", "build", cache_for="uv|uvx", cache_groups=[
+        _cg("cache", "UV_CACHE_DIR", ("win:~/AppData/Local/uv/cache", "posix:~/.cache/uv"), "XDG_CACHE_HOME",
+            ("uv.toml:cache-dir", "pyproject.toml:cache-dir", "%XDG_CONFIG_HOME%/uv/uv.toml:cache-dir",
+             "posix:~/.config/uv/uv.toml:cache-dir", "win:~/AppData/Roaming/uv/uv.toml:cache-dir"))],
           cache_fix="set UV_CACHE_DIR, or pass --cache-dir, to a folder inside the project"),
-    # Poetry: python-poetry.org/docs/configuration (cache-dir, POETRY_CACHE_DIR, and its three defaults).
-    _tool("poetry", "Poetry", "build", cache_for="poetry",
-          caches=("win:~/AppData/Local/pypoetry/Cache", "mac:~/Library/Caches/pypoetry", "linux:~/.cache/pypoetry"),
-          cache_vars="POETRY_CACHE_DIR", cache_config=("poetry.toml:cache-dir",),
+    # Poetry: python-poetry.org/docs/configuration (cache-dir, POETRY_CACHE_DIR, its defaults, config.toml in the
+    # user config folder, poetry.toml in the project).
+    _tool("poetry", "Poetry", "build", cache_for="poetry", cache_groups=[
+        _cg("cache", "POETRY_CACHE_DIR", ("win:~/AppData/Local/pypoetry/Cache", "mac:~/Library/Caches/pypoetry",
+                                          "linux:~/.cache/pypoetry"), "XDG_CACHE_HOME",
+            ("poetry.toml:cache-dir", "%POETRY_CONFIG_DIR%/config.toml:cache-dir",
+             "%XDG_CONFIG_HOME%/pypoetry/config.toml:cache-dir", "linux:~/.config/pypoetry/config.toml:cache-dir",
+             "mac:~/Library/Application Support/pypoetry/config.toml:cache-dir",
+             "win:~/AppData/Roaming/pypoetry/config.toml:cache-dir"))],
           cache_fix="set POETRY_CACHE_DIR (or cache-dir in the project's poetry.toml) to a folder inside the project"),
     # Maven: maven.apache.org/guides/mini/guide-configuring-maven.html (local repository ${user.home}/.m2/repository,
     # settings.xml beside it) and reference/properties.html (maven.repo.local; -D on the command line wins).
-    _tool("maven", "Maven", "build", cache_for="mvn|mvnw", caches=("~/.m2",),
+    _tool("maven", "Maven", "build", cache_for="mvn|mvnw", cache_groups=[_cg("repository", "", ("~/.m2",))],
           cache_fix="pass -Dmaven.repo.local= with an absolute folder inside the project: only downloaded artifacts "
           "move, settings.xml stays where it is"),
     # NuGet: learn.microsoft.com nuget/consume-packages/managing-the-global-packages-and-cache-folders
-    # (NUGET_PACKAGES, NUGET_HTTP_CACHE_PATH, NUGET_PLUGINS_CACHE_PATH and their defaults). NuGet.Config is untouched.
-    _tool("nuget", "NuGet", "build", cache_for="dotnet|nuget|msbuild",
-          caches=("~/.nuget/packages", "win:~/AppData/Local/NuGet/v3-cache", "posix:~/.local/share/NuGet/v3-cache",
-                  "win:~/AppData/Local/NuGet/plugins-cache", "posix:~/.local/share/NuGet/plugins-cache"),
-          cache_vars="NUGET_PACKAGES NUGET_HTTP_CACHE_PATH NUGET_PLUGINS_CACHE_PATH",
-          cache_config=("nuget.config:globalPackagesFolder", "NuGet.Config:globalPackagesFolder"),
+    # (NUGET_PACKAGES, NUGET_HTTP_CACHE_PATH, NUGET_PLUGINS_CACHE_PATH and their defaults; globalPackagesFolder in
+    # nuget.config). NuGet.Config is never changed.
+    _tool("nuget", "NuGet", "build", cache_for="dotnet|nuget|msbuild", cache_groups=[
+        _cg("packages", "NUGET_PACKAGES", ("~/.nuget/packages",), "",
+            ("nuget.config:globalPackagesFolder", "NuGet.Config:globalPackagesFolder",
+             "win:~/AppData/Roaming/NuGet/NuGet.Config:globalPackagesFolder",
+             "posix:~/.nuget/NuGet/NuGet.Config:globalPackagesFolder")),
+        _cg("http-cache", "NUGET_HTTP_CACHE_PATH", ("win:~/AppData/Local/NuGet/v3-cache",
+                                                    "posix:~/.local/share/NuGet/v3-cache"), "XDG_DATA_HOME"),
+        _cg("plugins-cache", "NUGET_PLUGINS_CACHE_PATH", ("win:~/AppData/Local/NuGet/plugins-cache",
+                                                          "posix:~/.local/share/NuGet/plugins-cache"),
+            "XDG_DATA_HOME")],
           cache_fix="set NUGET_PACKAGES, NUGET_HTTP_CACHE_PATH and NUGET_PLUGINS_CACHE_PATH to folders inside the "
           "project"),
     # Hugging Face: huggingface.co/docs/huggingface_hub/package_reference/environment_variables (HF_HUB_CACHE,
-    # HF_XET_CACHE, HF_ASSETS_CACHE under HF_HOME, ~/.cache/huggingface; HF_HOME also keeps the token: left alone).
-    _tool("huggingface", "Hugging Face", "llm", cache_for="hf|huggingface-cli", caches=("~/.cache/huggingface",),
-          cache_vars="HF_HUB_CACHE HF_XET_CACHE HF_ASSETS_CACHE",
+    # HF_XET_CACHE, HF_ASSETS_CACHE under HF_HOME, ~/.cache/huggingface unless XDG_CACHE_HOME; HF_HOME also keeps
+    # the token: never moved). Read by any program that downloads models, so a move holds for every job in the folder.
+    _tool("huggingface", "Hugging Face", "llm", cache_for="hf|huggingface-cli", cache_groups=[
+        _cg(n, v, ("~/.cache/huggingface/" + n,), "HF_HOME XDG_CACHE_HOME HUGGINGFACE_HUB_CACHE", keep="folder")
+        for n, v in (("hub", "HF_HUB_CACHE"), ("xet", "HF_XET_CACHE"), ("assets", "HF_ASSETS_CACHE"))],
           cache_fix="set HF_HUB_CACHE (and HF_XET_CACHE, HF_ASSETS_CACHE) to folders inside the project; leave "
           "HF_HOME alone, it also holds the login token"),
-    # Playwright: playwright.dev/docs/browsers (PLAYWRIGHT_BROWSERS_PATH; ms-playwright in AppData\Local,
-    # ~/Library/Caches, ~/.cache).
-    _tool("playwright", "Playwright", "build", cache_for="playwright",
-          caches=("win:~/AppData/Local/ms-playwright", "mac:~/Library/Caches/ms-playwright",
-                  "linux:~/.cache/ms-playwright"), cache_vars="PLAYWRIGHT_BROWSERS_PATH",
+    # Playwright: playwright.dev/docs/browsers (PLAYWRIGHT_BROWSERS_PATH, for the install and for every run;
+    # ms-playwright in AppData\Local, ~/Library/Caches, ~/.cache).
+    _tool("playwright", "Playwright", "build", cache_for="playwright", cache_groups=[
+        _cg("browsers", "PLAYWRIGHT_BROWSERS_PATH", ("win:~/AppData/Local/ms-playwright",
+                                                     "mac:~/Library/Caches/ms-playwright",
+                                                     "linux:~/.cache/ms-playwright"), "XDG_CACHE_HOME",
+            keep="folder")],
           cache_fix="set PLAYWRIGHT_BROWSERS_PATH to a folder inside the project, for the install and for every "
           "test run"),
-    # Electron: electronjs.org/docs/latest/tutorial/installation, "Cache" (electron_config_cache; the folders below,
-    # and ~/.electron from older installs).
-    _tool("electron", "Electron", "build", cache_for="electron|electron-builder|electron-forge",
-          caches=("win:~/AppData/Local/electron/Cache", "mac:~/Library/Caches/electron", "linux:~/.cache/electron",
-                  "~/.electron"), cache_vars="electron_config_cache",
+    # Electron: electronjs.org/docs/latest/tutorial/installation, "Cache" (electron_config_cache; $XDG_CACHE_HOME or
+    # the folders below, and ~/.electron from older installs).
+    _tool("electron", "Electron", "build", cache_for="electron|electron-builder|electron-forge", cache_groups=[
+        _cg("cache", "electron_config_cache", ("win:~/AppData/Local/electron/Cache", "mac:~/Library/Caches/electron",
+                                               "linux:~/.cache/electron", "~/.electron"), "XDG_CACHE_HOME",
+            keep="folder")],
           cache_fix="set electron_config_cache to a folder inside the project"),
     _tool("docker", "Docker", "container", "docker|dockerd|com.docker.backend"),
     _tool("wsl", "WSL", "container", "wsl|vmmem|vmmemwsl"),
@@ -10063,15 +10516,43 @@ TOOLS = [
 TOOL_CATEGORIES = ("llm", "image", "video", "audio", "3d", "media", "engine", "build", "container")
 TYPE_OF_CATEGORY = {"llm": "ai", "image": "ai", "audio": "ai", "3d": "render", "video": "render", "media": "render"}
 KNOB_OK = re.compile(r"^[A-Z][A-Z0-9_]{0,62}(THREADS|JOBS|WORKERS|PROCS|LEVEL|COUNT|PARALLEL)$")
-CACHE_FIELDS = {                        # what catalog.json may give a tool's cache knowledge
-    # a variable that names a cache folder, never a home that also holds config or credentials (PATH, *_HOME)
-    "cache_vars": re.compile(r"^(?:GOMODCACHE|GOCACHE|[A-Za-z][A-Za-z0-9_]{0,62}_(?:CACHE|CACHE_DIR|CACHE_PATH|"
-                             r"CACHE_FOLDER|STORE_DIR|BROWSERS_PATH|PACKAGES|GLOBAL_FOLDER))$", re.I),
-    "caches": re.compile(r"^(?:(?:win|mac|linux|posix):)?(?!.*/\.\.(?:/|$))~/[^\x00\\:*?\"<>|]+$"),   # under home
-    # a file in the working folder, then the text in it that shows the project sets its own cache there
-    "cache_config": re.compile(r"^[\w.-]+:[^\x00]+$"),
-    "cache_for": re.compile(r"^[\w.+-]{1,40}$"),           # a command word that uses the tool's cache
-}
+CACHE_VAR_OK = re.compile(        # a variable that names a cache folder, never a home that also holds config (PATH,
+    r"^(?:GOMODCACHE|GOCACHE|[A-Za-z][A-Za-z0-9_]{0,62}_(?:CACHE|CACHE_DIR|CACHE_PATH|CACHE_FOLDER|STORE_DIR|"
+    r"BROWSERS_PATH|PACKAGES|GLOBAL_FOLDER))$", re.I)       # *_HOME, ...)
+ENV_NAME_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+CACHE_FOLDER_OK = re.compile(r"^(?:(?:win|mac|linux|posix):)?~/[^\x00\\:*?\"<>|]+$")
+SENSITIVE_DIRS = re.compile(r"(?:^|/)(?:\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.password-store|\.netrc|"
+                            r"\.git-credentials|\.config/(?:gh|gcloud|hub)|library/keychains|"
+                            r"appdata/(?:roaming|local)/microsoft/(?:credentials|protect|vault))(?:/|$)", re.I)
+
+
+def _cache_folder_ok(x):
+    """A catalog.json cache folder: under the home folder once links are resolved, and never a folder of secrets."""
+    if not isinstance(x, str) or not CACHE_FOLDER_OK.match(x) or "/../" in x + "/" or "\\" in x:
+        return False
+    rest = re.sub(r"^(?:win|mac|linux|posix):", "", x)
+    real = os.path.realpath(os.path.expanduser(rest))
+    return _under_home(rest) and not SENSITIVE_DIRS.search(_norm(rest[2:])) and not SENSITIVE_DIRS.search(
+        _norm(os.path.relpath(real, os.path.realpath(os.path.expanduser("~")))))
+
+
+def _cache_groups_from(v):
+    """catalog.json's cache_groups, kept only as far as they are safe: cache variables only, folders only under home
+    and never secrets, project config files only (the person's own files are read only from the built-in table)."""
+    out = []
+    for g in v if isinstance(v, list) else []:
+        if not isinstance(g, dict) or not isinstance(g.get("name"), str) or not re.match(r"^[\w.-]{1,40}$", g["name"]):
+            continue
+        out.append(_cg(g["name"], " ".join(x for x in g.get("vars") or [] if isinstance(x, str) and
+                                           CACHE_VAR_OK.match(x)),
+                       [x for x in g.get("folders") or [] if _cache_folder_ok(x)],
+                       " ".join(x for x in g.get("movers") or [] if isinstance(x, str) and ENV_NAME_OK.match(x)),
+                       [x for x in g.get("config") or [] if isinstance(x, str) and re.match(r"^[\w.-]+:[^\x00]+$", x)],
+                       g.get("keep") if g.get("keep") in ("tool", "folder") else "",
+                       g.get("major") if g.get("major") in ("1", "2+") else ""))
+    return out
+
+
 _TOOLS = {}
 CATALOG_COMMANDS = ("list", "unload", "stop", "remove")
 
@@ -10104,8 +10585,10 @@ def tools():
                     t[k] = [str(x) for x in v if KNOB_OK.match(str(x))]
                 elif k == "models":                     # only folders inside the home folder, never / or C:\\
                     t[k] = [str(x) for x in v if isinstance(x, str) and _under_home(x)]
-                elif k in CACHE_FIELDS:                 # cache settings only, cache folders only under home
-                    t[k] = [str(x) for x in v if isinstance(x, str) and CACHE_FIELDS[k].match(x)]
+                elif k == "cache_groups":               # cache settings only, cache folders only under home
+                    t[k] = _cache_groups_from(v)
+                elif k == "cache_for":
+                    t[k] = [str(x) for x in v if isinstance(x, str) and re.match(r"^[\w.+-]{1,40}$", x)]
                 elif k == "cache_fix":
                     t[k] = str(v)[:400] if v is not None else None
                 elif v is None or (isinstance(v, list) and all(isinstance(x, str) for x in v)):

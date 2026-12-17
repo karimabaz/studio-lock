@@ -13,6 +13,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_v4_m2 import Base, sl  # noqa: E402
+from test_v4_sandbox_cache_review import Case  # noqa: E402
 
 CFG = {"resources": {}}
 
@@ -60,23 +61,18 @@ WIN_OTHER = {
 }
 
 
-class Explain(Base):
-    def setUp(self):
-        super().setUp()
-        self.in_home()
-        sl._TOOLS.clear()
-        self.addCleanup(sl._TOOLS.clear)
-
+class Explain(Case):
     def explain(self, text, cwd, **kw):
         return sl.explain_failure(1, text, [], [], dict(CFG, **kw.pop("cfg", {})), cwd=cwd, **kw)
 
     def test_the_real_windows_pnpm_failure(self):
-        hit = self.explain(WIN_PNPM, WIN_CWD, owner="codex")
+        with self.blocked(""):
+            hit = self.explain(WIN_PNPM, WIN_CWD, owner="codex")
         self.assertEqual(hit["why_code"], "sandbox_cache")
-        self.assertEqual(hit["tool"], "pnpm")
+        self.assertEqual((hit["tool"], hit["group"], hit["confirmed"]), ("pnpm", "store", True))
         self.assertIn("AppData\\Local", hit["evidence"])
         self.assertIn("Access is denied", hit["evidence"])
-        self.assertIn(".studio-lock/cache/pnpm", hit["next"])
+        self.assertIn(".studio-lock/cache/pnpm/store", hit["next"])
         self.assertIn("Rerun the install once before any other check", hit["next"])
         self.assertIn("Don't loosen the sandbox or switch to full access", hit["next"])
         self.assertIn("disk space", hit["next"])
@@ -103,7 +99,8 @@ class Explain(Base):
             self.assertIn(w, pn)
         self.assertIn("npm_config_cache", self.explain(LINUX["npm"], "/w", **off)["next"])
         self.assertIn("PIP_CACHE_DIR, or pass --cache-dir", self.explain(LINUX["pip"], "/w", **off)["next"])
-        cargo = self.explain(LINUX["cargo"], "/w")["next"]           # never moved: credentials live there
+        with self.blocked(""):
+            cargo = self.explain(LINUX["cargo"], "/w")["next"]       # never moved: credentials live there
         self.assertIn("CARGO_HOME", cargo)
         self.assertIn("CARGO_TARGET_DIR", cargo)
         self.assertNotIn("Studio Lock now points", cargo)
@@ -126,18 +123,11 @@ class Explain(Base):
         self.assertEqual(hit["why_code"], "disk_full")
 
 
-class Chained(Base):
-    def setUp(self):
-        super().setUp()
-        self.in_home()
-        sl._TOOLS.clear()
-        self.addCleanup(sl._TOOLS.clear)
-        self.w = os.path.join(self.home, "proj")
-        os.makedirs(self.w)
-
-    def fail(self, owner="codex", tool_text=WIN_PNPM):
-        hit = sl.explain_failure(1, tool_text, [], [], CFG, owner=owner, cwd=WIN_CWD)
-        sl.note_sandbox(owner, 1, hit, {"cache_command": "pnpm install"}, cwd=self.w)
+class Chained(Case):
+    def fail(self, owner="codex", tool_text=WIN_PNPM, words=("pnpm", "install")):
+        with self.blocked(""):
+            hit = sl.explain_failure(1, tool_text, [], [], CFG, owner=owner, cwd=WIN_CWD)
+        sl.note_sandbox(owner, 1, hit, {"cache_words": list(words)}, cwd=self.w)
         return hit
 
     def explain(self, text, owner="codex"):
@@ -154,52 +144,47 @@ class Chained(Base):
         self.assertIsNone(self.explain(WIN_TSC, owner="someone-else"))  # only the same owner's install
         self.assertIsNone(self.explain(b"AssertionError: 2 != 3"))
 
-    def test_command_not_found_counts_only_in_a_node_project(self):
+    def test_command_not_found_counts_only_for_what_the_install_provides(self):
         self.fail()
         self.assertIsNone(self.explain(b"sh: 1: tsc: not found\n"))
-        with open(os.path.join(self.w, "package.json"), "w") as f:
-            f.write("{}")
+        self.write("package.json", "{}")
+        self.assertIsNone(self.explain(b"sh: 1: tsc: not found\n"))
+        self.write("package.json", '{"devDependencies": {"typescript": "5.7.2"}}')
         self.assertEqual(self.explain(b"sh: 1: tsc: not found\n")["why_code"], "sandbox_cache_after")
         self.assertEqual(self.explain(b"'tsc' is not recognized as an internal or external command,\r\n")[
             "why_code"], "sandbox_cache_after")
 
     def test_python_module_missing_inside_a_venv(self):
-        p = mock.patch.dict(os.environ)
-        p.start()
-        self.addCleanup(p.stop)
-        os.environ.pop("VIRTUAL_ENV", None)
-        self.fail(tool_text=LINUX["pip"])
+        self.fail(tool_text=LINUX["pip"], words=("pip", "install", "-r", "requirements.txt"))
         text = b"Traceback (most recent call last):\nModuleNotFoundError: No module named 'requests'\n"
         self.assertIsNone(self.explain(text))                          # no venv here
         os.makedirs(os.path.join(self.w, ".venv"))
         self.assertEqual(self.explain(text)["why_code"], "sandbox_cache_after")
         self.assertIsNone(self.explain(WIN_TSC))                       # a pip install doesn't explain node
 
-    def test_a_good_run_of_that_tool_clears_it_and_an_old_one_expires(self):
+    def test_a_good_install_of_that_tool_clears_it_and_an_old_one_expires(self):
         self.fail()
-        sl.note_sandbox("codex", 0, None, {"cache_tools": ["npm"]}, cwd=self.w)   # another tool: kept
+        sl.note_sandbox("codex", 0, None, {"cache_words": ["npm", "install"]}, cwd=self.w)   # another tool: kept
         self.assertIsNotNone(self.explain(WIN_TSC))
-        sl.note_sandbox("codex", 0, None, {"cache_tools": ["pnpm"]}, cwd=self.w)
+        sl.note_sandbox("codex", 0, None, {"cache_words": ["pnpm", "test"]}, cwd=self.w)     # not an install
+        self.assertIsNotNone(self.explain(WIN_TSC))
+        sl.note_sandbox("codex", 0, None, {"cache_words": ["pnpm", "install"]}, cwd=self.w)
         self.assertIsNone(self.explain(WIN_TSC))
         self.fail()
-        p = os.path.join(self.w, ".studio-lock", "sandbox.json")
-        with open(p) as f:
-            st = json.load(f)
-        st["owners"]["codex"]["failed"]["time"] = sl.iso(sl.now() - datetime.timedelta(hours=13))
+        p = sl.path(sl.SANDBOX_HOME_STATE)
+        st = sl._read_json(p, {})
+        for f in st["folders"].values():
+            f["failed"]["codex"]["time"] = sl.iso(sl.now() - datetime.timedelta(hours=13))
         sl.write_json(p, st)
         self.assertIsNone(self.explain(WIN_TSC))
-        self.assertIn("pnpm", st["owners"]["codex"]["blocked"])        # still checked on the next jobs
+        self.assertIn("pnpm/store", next(iter(st["folders"].values()))["blocked"])   # still checked next time
+        self.assertFalse(os.path.exists(os.path.join(self.w, ".studio-lock")))       # nothing in the project
 
 
-class Writable(Base):
+class Writable(Case):
     def setUp(self):
         super().setUp()
-        self.in_home()
-        self.h = os.path.join(self.home, "person")
         os.makedirs(os.path.join(self.h, "AppData", "Local"))
-        p = mock.patch.dict(os.environ, {"HOME": self.h, "USERPROFILE": self.h})
-        p.start()
-        self.addCleanup(p.stop)
 
     def test_a_probe_file_is_made_and_removed_and_nothing_else_is_touched(self):
         keep = os.path.join(self.h, "AppData", "Local", "existing.txt")
@@ -229,65 +214,42 @@ class Writable(Base):
         self.assertIsNone(sl._writable(os.path.join(self.home, "elsewhere", "cache")))
 
 
-class Redirect(Base):
-    def setUp(self):
-        super().setUp()
-        self.in_home()
-        sl._TOOLS.clear()
-        sl._PROBED.clear()
-        self.addCleanup(sl._TOOLS.clear)
-        self.addCleanup(sl._PROBED.clear)
-        self.w = os.path.join(self.home, "proj")
-        os.makedirs(self.w)
-        p = mock.patch.dict(os.environ)
-        p.start()
-        self.addCleanup(p.stop)
-        for k in list(os.environ):                                     # this computer's own settings stay out
-            if sl.CACHE_FIELDS["cache_vars"].match(k) or k in sl.SANDBOX_MARKERS + sl.PNPM_COPY + (
-                    "STUDIO_LOCK_CACHE_REDIRECT",):
-                os.environ.pop(k)
-        p = mock.patch.object(sl, "_other_user", return_value=False)
-        p.start()
-        self.addCleanup(p.stop)
-
-    def plan(self, cmd, owner="codex", on=True, blocked=False):
-        with mock.patch.object(sl, "_writable", return_value=not blocked) as w:
-            got = sl.cache_plan(cmd, owner, on, cwd=self.w)
-        return got, w
+class Redirect(Case):
+    def counted(self, blocked):
+        return mock.patch.object(sl, "_writable", return_value=not blocked)
 
     def test_no_check_at_all_on_a_normal_computer(self):
-        got, w = self.plan(["pnpm", "install"], blocked=True)
-        self.assertEqual(w.call_count, 0)
-        self.assertEqual((got["matched"], got["tools"], got["vars"]), (["pnpm"], [], {}))
+        with self.counted(True) as w:
+            got = self.plan(["pnpm", "install"])
+            self.assertEqual(w.call_count, 0)
+            self.assertEqual((got["matched"], got["tools"], got["vars"]), (["pnpm"], [], {}))
+            got = self.plan(["python", "-m", "pytest"])
+            self.assertEqual((w.call_count, got["matched"]), (0, []))
         self.assertFalse(os.path.exists(os.path.join(self.w, ".studio-lock")))
-        got, w = self.plan(["python", "-m", "pytest"], blocked=True)
-        self.assertEqual((w.call_count, got["matched"]), (0, []))
 
     def test_set_only_when_blocked_and_never_over_a_value_already_set(self):
-        with mock.patch.dict(os.environ, {"CODEX_SANDBOX": "seatbelt"}):
-            got, w = self.plan(["pnpm", "install"])
-            self.assertGreater(w.call_count, 0)
+        self.write("package.json", '{"packageManager": "pnpm@11.1.0"}')
+        local = os.path.join(self.w, ".studio-lock", "cache", "pnpm")
+        with self.sandbox():
+            with self.counted(False) as w:
+                got = self.plan(["pnpm", "install"])
+                self.assertGreater(w.call_count, 0)
             self.assertEqual(got["vars"], {})                          # writable: nothing changes
-            sl._PROBED.clear()
-            got, _ = self.plan(["pnpm.cmd", "install", "--frozen-lockfile"], blocked=True)
+            with self.counted(True):
+                got = self.plan(["pnpm.cmd", "install", "--frozen-lockfile"])
             self.assertEqual(got["tools"], ["pnpm"])
-            local = os.path.join(os.path.realpath(self.w), ".studio-lock", "cache", "pnpm")
-            self.assertEqual(got["vars"], {"pnpm_config_store_dir": os.path.join(local, "store_dir"),
-                                           "npm_config_store_dir": os.path.join(local, "store_dir"),
-                                           "pnpm_config_cache_dir": os.path.join(local, "cache_dir"),
-                                           "npm_config_cache_dir": os.path.join(local, "cache_dir")})
-            self.assertTrue(os.path.isdir(os.path.join(local, "store_dir")))
+            self.assertEqual(got["vars"], {"pnpm_config_store_dir": os.path.join(local, "store"),
+                                           "pnpm_config_cache_dir": os.path.join(local, "cache")})
+            self.assertTrue(os.path.isdir(os.path.join(local, "store")))
             env = sl.job_env(cache=dict(got["vars"], PIP_CACHE_DIR="/x"))
-            self.assertEqual(env["pnpm_config_store_dir"], os.path.join(local, "store_dir"))
+            self.assertEqual(env["pnpm_config_store_dir"], os.path.join(local, "store"))
             with mock.patch.dict(os.environ, {"PIP_CACHE_DIR": "/agents/own"}):
                 self.assertEqual(sl.job_env(cache={"PIP_CACHE_DIR": "/x"})["PIP_CACHE_DIR"], "/agents/own")
-            sl._PROBED.clear()
-            with mock.patch.dict(os.environ, {"npm_config_store_dir": "D:\\store"}):   # the agent chose one
-                self.assertEqual(self.plan(["pnpm", "install"], blocked=True)[0]["tools"], [])
-            sl._PROBED.clear()
-            with open(os.path.join(self.w, "pnpm-workspace.yaml"), "w") as f:
-                f.write("packages: []\nstoreDir: ../.pnpm-store\n")    # the project chose one
-            self.assertEqual(self.plan(["pnpm", "install"], blocked=True)[0]["tools"], [])
+            with mock.patch.dict(os.environ, {"pnpm_config_store_dir": "D:\\store"}), self.counted(True):
+                self.assertEqual(sorted(self.plan(["pnpm", "install"])["vars"]), ["pnpm_config_cache_dir"])
+            self.write("pnpm-workspace.yaml", "packages: []\nstoreDir: ../.pnpm-store\n")   # the project chose one
+            with self.counted(True):
+                self.assertNotIn("pnpm_config_store_dir", self.plan(["pnpm", "install"])["vars"])
 
     def test_the_folder_gets_its_own_gitignore_once(self):
         d = sl.local_dir(self.w)
@@ -315,14 +277,13 @@ class Redirect(Base):
         os.makedirs(out)
         d = sl.local_dir(self.w)
         os.symlink(out, os.path.join(d, "cache"))
-        with mock.patch.dict(os.environ, {"CODEX_SANDBOX": "seatbelt"}):
-            self.assertEqual(self.plan(["pnpm", "install"], blocked=True)[0]["vars"], {})
+        with self.sandbox(), self.counted(True):
+            self.assertEqual(self.plan(["pnpm", "install"])["vars"], {})
         self.assertEqual(os.listdir(out), [])
         shutil.rmtree(d)
         os.symlink(out, d)                                             # the folder itself is a link
-        sl._PROBED.clear()
-        with mock.patch.dict(os.environ, {"CODEX_SANDBOX": "seatbelt"}):
-            self.assertEqual(self.plan(["pnpm", "install"], blocked=True)[0]["tools"], [])
+        with self.sandbox(), self.counted(True):
+            self.assertEqual(self.plan(["pnpm", "install"])["tools"], [])
         self.assertEqual(os.listdir(out), [])
 
     def test_each_tools_settings_are_cache_only(self):
@@ -337,58 +298,72 @@ class Redirect(Base):
                 "playwright": ["PLAYWRIGHT_BROWSERS_PATH"], "electron": ["electron_config_cache"],
                 "cargo": [], "gradle": [], "maven": []}
         for name, vs in want.items():
-            self.assertEqual(t[name]["cache_vars"], vs, name)
-            self.assertTrue(t[name]["caches"] and t[name]["cache_fix"] and t[name]["cache_for"], name)
+            self.assertEqual([v for g in t[name]["cache_groups"] for v in g["vars"]], vs, name)
+            self.assertTrue(all(g["folders"] for g in t[name]["cache_groups"]), name)
+            self.assertTrue(t[name]["cache_fix"] and t[name]["cache_for"], name)
             for v in vs:
-                self.assertRegex(v, sl.CACHE_FIELDS["cache_vars"])
-        every = {v for x in sl.tools() for v in x["cache_vars"]}
+                self.assertRegex(v, sl.CACHE_VAR_OK)
+        every = {v for x in sl.tools() for g in x.get("cache_groups") or () for v in g["vars"]}
         for home in ("CARGO_HOME", "GRADLE_USER_HOME", "HF_HOME", "MAVEN_OPTS", "PATH", "NUGET_CONFIG"):
             self.assertNotIn(home, every)
+        keep = {sl._gkey(x, g): g["keep"] for x in sl.tools() for g in x.get("cache_groups") or () if g["keep"]}
+        self.assertEqual(keep, {"pnpm/store": "tool", "huggingface/hub": "folder", "huggingface/xet": "folder",
+                                "huggingface/assets": "folder", "playwright/browsers": "folder",
+                                "electron/cache": "folder"})
         self.assertEqual(sl.PNPM_COPY, ("pnpm_config_package_import_method", "npm_config_package_import_method"))
         for name in ("pnpm", "npm", "pip", "go"):                      # these entries never name a process
             self.assertIsNone(sl.tool_of(name + " install"), name)
 
     def test_a_catalog_file_can_add_a_tool_but_only_cache_settings(self):
         sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
-            {"name": "mytool", "cache_for": ["mytool"], "caches": ["~/.mytool/cache", "/etc", "~/../../etc",
-                                                                   "C:\\Windows"],
-             "cache_vars": ["MYTOOL_CACHE_DIR", "PATH", "NODE_OPTIONS", "CARGO_HOME", "LD_PRELOAD"],
+            {"name": "mytool", "cache_for": ["mytool", "bad word"], "cache_groups": [
+                {"name": "cache", "folders": ["~/.mytool/cache", "/etc", "~/../../etc", "C:\\Windows"],
+                 "vars": ["MYTOOL_CACHE_DIR", "PATH", "NODE_OPTIONS", "CARGO_HOME", "LD_PRELOAD"],
+                 "config": ["~/.ssh/config:Host", "mytool.toml:cache"], "keep": "everything"},
+                {"name": "../x", "vars": ["X_CACHE"]}],
              "cache_fix": "set MYTOOL_CACHE_DIR"}]})
         sl._TOOLS.clear()
         t = {x["name"]: x for x in sl.tools()}["mytool"]
-        self.assertEqual(t["caches"], ["~/.mytool/cache"])
-        self.assertEqual(t["cache_vars"], ["MYTOOL_CACHE_DIR"])
+        self.assertEqual(len(t["cache_groups"]), 1)
+        g = t["cache_groups"][0]
+        self.assertEqual((g["folders"], g["vars"], g["config"], g["keep"]),
+                         (["~/.mytool/cache"], ["MYTOOL_CACHE_DIR"], ["mytool.toml:cache"], ""))
+        self.assertEqual(t["cache_for"], ["mytool"])
         self.assertIsNone(sl.tool_of("mytool run"))
-        with mock.patch.dict(os.environ, {"CODEX_SANDBOX": "seatbelt"}):
-            self.assertEqual(self.plan(["mytool", "fetch"], blocked=True)[0]["tools"], ["mytool"])
+        with self.sandbox(), self.counted(True):
+            self.assertEqual(self.plan(["mytool", "fetch"])["tools"], ["mytool"])
 
     def test_the_off_switch(self):
         self.assertTrue(sl.cache_redirect_on({}))
         self.assertFalse(sl.cache_redirect_on({"cache_redirect": False}))
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_CACHE_REDIRECT": "0"}):
             self.assertFalse(sl.cache_redirect_on({}))
-        with mock.patch.dict(os.environ, {"CODEX_SANDBOX": "seatbelt"}):
-            got, w = self.plan(["pnpm", "install"], on=False, blocked=True)
+        with self.sandbox(), self.counted(True) as w:
+            got = self.plan(["pnpm", "install"], on=False)
         self.assertEqual((got["tools"], w.call_count), ([], 0))
+        self.assertFalse(os.path.exists(os.path.join(self.w, ".studio-lock")))
 
     def test_after_a_failure_here_the_next_jobs_are_checked_and_pnpm_may_copy(self):
-        hit = sl.explain_failure(1, WIN_PNPM, [], [], CFG, owner="codex", cwd=self.w)
-        sl.note_sandbox("codex", 1, hit, {}, cwd=self.w)
-        got, _ = self.plan(["node", "build.js"], blocked=True)        # no marker, same user: still checked
-        self.assertEqual(got["tools"], ["pnpm"])
+        self.write("package.json", '{"packageManager": "pnpm@11.1.0"}')
+        with self.counted(True):
+            hit = sl.explain_failure(1, WIN_PNPM, [], [], CFG, owner="codex", cwd=self.w)
+        sl.note_sandbox("codex", 1, hit, {"cache_words": ["pnpm", "install"]}, cwd=self.w)
+        with self.counted(True):
+            self.assertEqual(self.plan(["node", "build.js"])["vars"], {})   # not a pnpm job
+            got = self.plan(["pnpm", "install"])                      # no marker, same user: still checked
+        self.assertEqual((got["tools"], sorted(got["moved"])), (["pnpm"], ["pnpm/cache", "pnpm/store"]))
         self.assertNotIn("pnpm_config_package_import_method", got["vars"])
-        store = os.path.join(self.w, ".studio-lock", "cache", "pnpm", "store_dir", "v11", "files", "aa", "bb")
+        store = os.path.join(self.w, ".studio-lock", "cache", "pnpm", "store", "v11", "files", "aa", "bb")
         text = ('failed to import "%s" to "%s": Access is denied. (os error 5)\n' % (
             store, os.path.join(self.w, "node_modules", ".pnpm", "x"))).encode()
         hit = sl.explain_failure(1, text, [], [], CFG, owner="codex", cwd=self.w, redirect=["pnpm"])
         self.assertEqual((hit["why_code"], hit["tool"], hit["copy"]), ("sandbox_cache", "pnpm", True))
         self.assertIn("packageImportMethod to copy", hit["next"])
         sl.note_sandbox("codex", 1, hit, {}, cwd=self.w)
-        sl._PROBED.clear()
-        got, _ = self.plan(["pnpm", "install"], blocked=True)
+        got = self.plan(["pnpm", "install"], owner="other")            # every owner here, nothing probed
         self.assertEqual(got["vars"]["pnpm_config_package_import_method"], "copy")
-        self.assertEqual(got["vars"]["npm_config_package_import_method"], "copy")
-        self.assertEqual(self.plan(["pnpm", "install"], owner="other", blocked=True)[0]["tools"], [])
+        self.assertNotIn("npm_config_package_import_method", got["vars"])
+        self.assertEqual(got["kept"], ["pnpm/store"])
 
     def test_disk_report_counts_the_moved_caches(self):
         c = os.path.join(sl.local_dir(self.w), "cache", "pnpm")
@@ -412,25 +387,37 @@ class Redirect(Base):
         self.assertEqual(m["cache_redirected_jobs"], 1)
 
 
+PY = os.path.basename(sys.executable).lower().replace(".exe", "")
+
+
 class EndToEnd(Base):
     """Through `run`: the move, what the agent is told, the history field, and the explanation after a failure."""
     def setUp(self):
         super().setUp()
+        self.person = os.path.join(self.home, "person")
+        os.makedirs(self.person)
         sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
-            {"name": "mytool", "cache_for": ["python", "python3", "py", os.path.basename(sys.executable).lower()
-                                             .replace(".exe", "")],
-             "caches": ["~/.mytool"], "cache_vars": ["MYTOOL_CACHE_DIR"], "cache_fix": "set MYTOOL_CACHE_DIR"}]})
+            {"name": "mytool", "cache_for": ["python", "python3", "py", PY],
+             "cache_groups": [{"name": "cache", "vars": ["MYTOOL_CACHE_DIR"], "folders": ["~/.mytool"]}],
+             "cache_fix": "set MYTOOL_CACHE_DIR"},
+            {"name": "pnpm", "cache_for": ["pnpm", "pnpx", "python", "python3", "py", PY]}]})
+        with open(os.path.join(self.cwd, "package.json"), "w") as f:
+            f.write('{"packageManager": "pnpm@11.1.0"}')
+
+    def run_env(self, **more):
+        return self.v4(HOME=self.person, USERPROFILE=self.person, **more)
 
     def sandbox_env(self, **more):
-        return self.v4(CODEX_SANDBOX="seatbelt", STUDIO_LOCK_FAKE_CACHE_BLOCKED="mytool,pnpm", **more)
+        return self.run_env(CODEX_SANDBOX="seatbelt", STUDIO_LOCK_FAKE_CACHE_BLOCKED="mytool", **more)
 
     def test_a_blocked_cache_goes_inside_the_project_and_the_history_says_so(self):
         code, out = self.cli("run", "--json", "--owner", "codex", "--", sys.executable, "-c",
                              "import os; print('SEEN', os.environ.get('MYTOOL_CACHE_DIR'))", env=self.sandbox_env())
         self.assertEqual(code, 0, out)
-        want = os.path.join(os.path.realpath(self.cwd), ".studio-lock", "cache", "mytool", "mytool_cache_dir")
+        want = os.path.join(os.path.realpath(self.cwd), ".studio-lock", "cache", "mytool", "cache")
         self.assertIn("SEEN " + want, out)
         self.assertIn('"state": "cache_redirect"', out)
+        self.assertIn(".dockerignore", out)
         self.assertTrue(os.path.isfile(os.path.join(self.cwd, ".studio-lock", ".gitignore")))
         rows = [r for r in self.rows("released") if r.get("owner") == "codex"]
         self.assertEqual(rows[-1].get("cache_redirect"), ["mytool"])
@@ -442,19 +429,21 @@ class EndToEnd(Base):
     def test_a_failed_install_is_explained_recorded_and_fixed_next_time(self):
         script = "import sys; sys.stderr.buffer.write(%r); sys.exit(1)" % WIN_PNPM
         code, out = self.cli("run", "--owner", "codex", "--", sys.executable, "-c", script,
-                             env=self.v4())                              # no sandbox seen: nothing checked
+                             env=self.run_env(STUDIO_LOCK_FAKE_CACHE_BLOCKED="pnpm"))   # no sandbox seen yet
         self.assertEqual(code, 1, out)
-        self.assertIn("Why: the sandbox this agent runs in blocked a write to pnpm's cache", out)
-        self.assertIn("Studio Lock now points pnpm's cache inside the project", out)
+        self.assertIn("Why: a sandbox or file permissions blocked a write to pnpm's store", out)
+        self.assertIn("Studio Lock now points pnpm's store inside the project", out)
         said = [x for x in out.splitlines() if x.startswith("studio_lock:") and "Why:" in x]
         self.assertEqual(len(said), 1, out)
         self.assertNotIn("Karim", said[0])
-        self.assertIn('"Access is denied writing pnpm\'s cache in AppData\\Local"', said[0])
+        self.assertIn('"Access is denied writing pnpm\'s store in AppData\\Local"', said[0])
         self.assertEqual([r.get("why") for r in self.rows("released")][-1], "sandbox_cache")
+        self.assertFalse(os.path.exists(os.path.join(self.cwd, ".studio-lock")))   # nothing moved yet
         code, out = self.cli("run", "--owner", "codex", "--", sys.executable, "-c",
                              "import os; print('SEEN', os.environ.get('pnpm_config_store_dir'))",
-                             env=self.v4(STUDIO_LOCK_FAKE_CACHE_BLOCKED="pnpm"))
-        self.assertIn(os.path.join(".studio-lock", "cache", "pnpm", "store_dir"), out)
+                             env=self.run_env(STUDIO_LOCK_FAKE_CACHE_BLOCKED="pnpm"))
+        self.assertIn(os.path.join(".studio-lock", "cache", "pnpm", "store"), out)
+        self.assertIn("storeDir: .studio-lock/cache/pnpm/store", out)
 
 
 if __name__ == "__main__":
