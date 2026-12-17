@@ -167,6 +167,8 @@ uses about 30 MB less. Nothing to set up.
 - `resources`: things only one job can use at a time. `processes` are words in a program's name or command line, so a
   copy started without Studio Lock still counts as busy. `"gpu": true` means a job that uses it also takes the
   graphics card.
+- `"heat": false` turns off the heat and fan readings (`studio_lock heat`), which are only ever watched and written
+  down, never used to decide anything.
 
 ## How it stays safe
 
