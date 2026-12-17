@@ -29,6 +29,13 @@ def ago(minutes):
 
 
 class Base(unittest.TestCase):
+    def private(self, name):
+        """A path in this home's private folder, made as Studio Lock makes it (for this user alone) if missing."""
+        d = self.home + "-private"
+        if not os.path.isdir(d):
+            sl.make_private_folder(d)
+        return os.path.join(d, name)
+
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-m3-")
         self.addCleanup(shutil.rmtree, self.home, True)

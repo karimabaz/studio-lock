@@ -468,7 +468,8 @@ class RoundAReview(PrivateFolder):
     def test_3_a_board_on_a_drive_root_keeps_its_private_folder_in_the_profile(self):
         root = os.path.splitdrive(os.getcwd())[0] + os.sep
         board = os.path.join(root, "B7Dev", "studio_board.json")
-        drive = (lambda p: os.path.splitdrive(p)) if os.name == "nt" else (lambda p: ("C:", p))
+        real = os.path.splitdrive
+        drive = real if os.name == "nt" else (lambda p: ("C:", p))      # stands in for a drive off Windows
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_known_folder", lambda g: "/la"), \
                 mock.patch.dict(os.environ, {"STUDIO_LOCK_BOARD": board}), \
                 mock.patch.object(sl.os.path, "splitdrive", drive):

@@ -232,7 +232,7 @@ class GlassAgain(Jobs):
 
     def test_a_mode_written_by_the_glass_itself_is_never_brought_back(self):
         self.board()
-        sl.write_json(os.path.join(self.home + "-private", "lockdown.json"), {"since": sl.iso(), "mode_before": {
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso(), "mode_before": {
             "mode": "paused", "by": "break the glass", "until": None}})
         self.quiet(sl.restore)
         self.assertEqual(sl.mode_now()["mode"], "normal")
@@ -268,7 +268,7 @@ class GlassAgain(Jobs):
         self.assertIn("Stopped 1 job", out)
 
     def test_a_job_starting_as_the_glass_breaks_is_stopped(self):
-        sl.write_json(os.path.join(self.home + "-private", "lockdown.json"), {"since": sl.iso(), "by": "the person"})
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso(), "by": "the person"})
         t0 = time.time()
         from io import StringIO
         with mock.patch("sys.stdout", new_callable=StringIO) as out:

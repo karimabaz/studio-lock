@@ -139,7 +139,7 @@ class Resume(Base):
 class GlassFailOpen(Base):
     """Review 3: while the glass is broken, no fail-open branch starts a job (a broken config, Studio Lock's error)."""
     def test_a_broken_config_never_runs_a_job_in_lockdown(self):
-        sl.write_json(os.path.join(self.home + "-private", "lockdown.json"), {"since": sl.iso()})
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso()})
         with open(os.path.join(self.home, "config.json"), "w") as f:
             f.write("{not json")
         marker = os.path.join(self.home, "ran")
@@ -154,7 +154,7 @@ class GlassFailOpen(Base):
 
     def test_studio_locks_own_error_never_runs_a_job_in_lockdown(self):
         self.in_home()
-        sl.write_json(os.path.join(self.home + "-private", "lockdown.json"), {"since": sl.iso()})
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso()})
         a = mock.Mock(owner="a", job="j", minutes=1.0, task_type="other", resources=[], cpu=None, mem=None,
                       gpu=False, wait=0, ticket=False)
         with mock.patch.object(sl, "claim", side_effect=RuntimeError("boom")), \
@@ -368,7 +368,7 @@ class SelfLaunch(Base):
         return json.loads(r.stdout)
 
     def test_the_right_file_with_cached_bytecode(self):
-        os.makedirs(self.home + "-private")                  # the compiled copy is kept only in the private folder
+        self.private("x")                                    # the compiled copy is kept only in the private folder
         for n in ("runpy.py", "json.py", "importlib.py", "probe_mod.py"):     # planted in the caller's folder
             with open(os.path.join(self.cwd, n), "w") as f:
                 f.write("raise SystemExit('planted %s ran')\n" % n)

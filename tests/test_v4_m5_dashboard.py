@@ -310,7 +310,7 @@ class Reorder(Page):
 
     def test_a_forged_order_on_disk_is_ignored(self):
         a, b, c = self.line()
-        sl.write_json(os.path.join(self.home + "-private", "priorities.json"),
+        sl.write_json(self.private("priorities.json"),
                       {"data": {"mode": "my-order", "order": {"time": sl.iso(), "keys": [c, b, a]}}, "sig": "0" * 64})
         self.assertTrue(sl.load_priorities()["ignored"])
         self.assertEqual(self.line(), [a, b, c])
