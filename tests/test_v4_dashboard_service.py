@@ -475,6 +475,12 @@ class Isolation(Base):
         self.assertEqual(argv[7], os.path.realpath(SCRIPT))
         self.assertEqual(sl.split_argv(argv), (argv[0], argv[7], ["dashboard", "--serve"]))
 
+    def test_only_this_installations_python_counts(self):
+        self.assertTrue(sl.python_of_this_install(sys.executable))
+        self.assertTrue(sl.python_of_this_install(sl.windowless_python()))
+        self.assertFalse(sl.python_of_this_install(os.path.join(tempfile.gettempdir(), "python3")))
+        self.assertFalse(sl.python_of_this_install(SCRIPT))
+
     @unittest.skipIf(os.name == "nt", "file owners and modes are POSIX")
     def test_a_copy_anyone_could_change_is_never_started(self):
         with mock.patch.object(sl, "SCRIPT_FILE", "/tmp/studio_lock.py"):   # /tmp: anyone may write there

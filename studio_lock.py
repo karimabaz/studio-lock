@@ -6762,6 +6762,22 @@ def _same_file(a, b):
         return False
 
 
+def python_of_this_install(py):
+    """True if `py` is a Python program of the installation Studio Lock runs on: one of its own interpreters, or a
+    program named python inside the same installation (a macOS framework Python runs Python.app's copy)."""
+    pys = {windowless_python(), base_python(), sys.executable}
+    if any(_same_file(py, x) for x in pys) or (IS_WIN and any(_same_file(py, os.path.join(
+            os.path.dirname(x), n)) for x in pys for n in ("python.exe", "pythonw.exe"))):
+        return True
+    try:
+        real = os.path.normcase(os.path.realpath(py))
+        roots = {os.path.normcase(os.path.realpath(r)).rstrip("\\/") + os.sep for r in (sys.base_prefix, sys.prefix)}
+    except (OSError, ValueError, TypeError):
+        return False
+    return os.path.basename(real).lower().startswith("python") and any(real.startswith(r) for r in roots) and \
+        os.path.isfile(real)
+
+
 def studio_lock_process(pid, kinds=("page", "launch")):
     """True only if the process runs this very file (its script argument is own_script()) with a Python this
     installation uses, as a dashboard page (page: `dashboard --serve`; launch: `dashboard --open`) or the service."""
@@ -6770,9 +6786,7 @@ def studio_lock_process(pid, kinds=("page", "launch")):
     if not got or not me or not _same_file(got[1], me):
         return False
     py, _, rest = got
-    pys = {windowless_python(), base_python(), sys.executable}
-    if not any(_same_file(py, x) for x in pys) and not (IS_WIN and any(_same_file(py, os.path.join(
-            os.path.dirname(x), n)) for x in pys for n in ("python.exe", "pythonw.exe"))):
+    if not python_of_this_install(py):
         return False
     return ("page" in kinds and rest[:2] == ["dashboard", "--serve"]) or \
         ("launch" in kinds and rest[:2] == ["dashboard", "--open"]) or \
