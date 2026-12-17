@@ -2370,8 +2370,7 @@ def tidy(b, activity=False):
         if why:
             log_event("stale_cleared", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), why=why,
                       held_minutes=round(minutes_since(h.get("started")) or 0, 1))
-            say("cleared a booking by %s (%r) because %s. Nothing to do." % (shown_owner(h.get("owner")), h.get("job"),
-                                                                          why),
+            say("cleared a booking by %s (%r) because %s. Nothing to do." % (h.get("owner"), h.get("job"), why),
                 state="cleared")
         else:
             keep.append(h)
@@ -2563,7 +2562,7 @@ def legacy_holders(cfg, names):
         p = (cfg["resources"].get(n) or {}).get("legacy_sheet")
         who = legacy_sheet(p) if p else None
         if who:
-            return "%s is signed out by %s" % (n, shown_owner(who))
+            return "%s is signed out by %s" % (n, who)
     return None
 
 
@@ -2945,7 +2944,7 @@ def refusal(b, me, c, names, lv, untracked, mode, cfg):
         ec = {"cpu": e["cpu"], "mem_gb": e["mem_gb"], "gpu": e.get("gpu")}
         if (not fits(b, [c, ec], m) or (c["gpu"] and ec["gpu"])
                 or set(e.get("resources") or []) & set(names)):
-            return "waiting behind %s (%r), which has waited %.0f minutes" % (shown_owner(e["owner"]), e["job"],
+            return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
                                                                                 minutes_since(e["since"]))
     return None
 
@@ -2993,10 +2992,10 @@ def device_refusal(b, names, untracked, counted=None):
             continue
         h = next((h for h in b["holds"] if n in (h.get("resources") or [])), None)
         if h:
-            return "%s is signed out by %s for %r until about %s" % (n, shown_owner(h["owner"]), h["job"], ends_at(h))
+            return "%s is signed out by %s for %r until about %s" % (n, h["owner"], h["job"], ends_at(h))
         s = legacy_slip(n)
         if s:
-            return "%s is signed out by %s (Studio Lock 1 or 2) for %r" % (n, shown_owner(s.get("owner")), s.get("job"))
+            return "%s is signed out by %s (Studio Lock 1 or 2) for %r" % (n, s.get("owner"), s.get("job"))
         if untracked.get(n):
             return "%s is in use without a booking by: %s" % (n, ", ".join(untracked[n][:3]))
     return None
@@ -3061,7 +3060,7 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
         if (mem + c["mem_gb"] + float(e.get("mem_gb") or 0) > m["budget_memory_gb"] + 1e-9
                 or (c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e)))
                 or one_at_a_time(e.get("resources"), m) & set(names)):
-            return "waiting behind %s (%r), which has waited %.0f minutes" % (shown_owner(e["owner"]), e["job"],
+            return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
                                                                                 minutes_since(e["since"]))
     return None
 
@@ -5620,7 +5619,7 @@ def snapshot(cfg, offers=False):
                                                     if h.get("gpu_card") == c_["id"]), 1),
                                 whole=any(h.get("gpu_card") == c_["id"] and h.get("gpu_whole") for h in b["holds"]))
                            for c_ in gfx["cards"]])
-    return alias_doc({
+    return {
         "schema": REPORT_SCHEMA, "studio_lock": __version__, "time": iso(t), "host": socket.gethostname(),
         "graphics": gfx,
         "disk": {"free_gb": round(ds["free_gb"], 1), "total_gb": round(ds["total_gb"], 1),
@@ -5646,7 +5645,7 @@ def snapshot(cfg, offers=False):
                          **ai_fields(t_.get("agent_info"), t_.get("owner"))) for t_ in
                     (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
         "agents": _agents_safe(),
-    })
+    }
 
 
 def _agents_safe():
@@ -5658,7 +5657,7 @@ def _agents_safe():
 
 
 def status_text(cfg):
-    s = snapshot(cfg, offers=True)
+    s = alias_doc(snapshot(cfg, offers=True))           # as shown: folder aliases put in once
     m, bk = s["machine"], s["booked"]
     lines = ["Studio Lock %s on %s: shared %d cores and %.0f GB (kept free for you: %d cores, %.0f GB)" % (
         __version__, s["host"], m["budget_cores"], m["budget_memory_gb"], m["keep_cores"], m["keep_memory_gb"]),
@@ -5685,7 +5684,7 @@ def status_text(cfg):
             " %s" % j["gpu_card"] if j.get("gpu_card") else "")
     for j in s["running"]:
         lines.append("  running  %-16s %s (%s, %d core%s, %.0f GB%s)%s" % (
-            shown_owner(j["owner"]), j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"],
+            j["owner"], j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"],
             gfx(j),
             ", %.0f min past its estimate" % j["late_minutes"] if j["late_minutes"] > 30 else ""))
         if j.get("paused"):
@@ -5698,7 +5697,7 @@ def status_text(cfg):
                              "stuck-after MINUTES`.")))
     for j in s["waiting"]:
         lines.append("  waiting  #%d %-16s %s for %.0f min [%s]%s" % (
-            j["position"], shown_owner(j["owner"]), j["job"], j["minutes"], j["name"],
+            j["position"], j["owner"], j["job"], j["minutes"], j["name"],
             " (overnight lane)" if j.get("lane") == "overnight" else ""))
         lines.append("           priority %.1f: %s" % (j["score"], j["priority"]))
     if s.get("lockdown"):
@@ -5724,7 +5723,7 @@ def status_text(cfg):
     for o in s["offers"]:
         lines.append("  idea: " + o)
     try:
-        s["leaks"] = leaks()
+        s["leaks"] = alias_doc(leaks())
     except Exception as e:                              # the report is extra; status never fails for it
         log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
         s["leaks"] = []
@@ -5971,8 +5970,8 @@ def export_month(month, out=None):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
     rows = shown_rows([r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)])
     m = metrics_compute(rows, "owner")
-    jobs = [{"owner": shown_owner(scrub_home(str(r.get("owner") or "?")[:60])),
-             "project": shown_project(scrub_home(r.get("project"))),
+    jobs = [{"owner": scrub_home(str(r.get("owner") or "?")[:60]),        # rows as shown (shown_rows)
+             "project": scrub_home(r.get("project")),
              "job": scrub_home(redact(r.get("job"), names=True))[:80],
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
@@ -5998,7 +5997,7 @@ def export_month(month, out=None):
 
 def history(days, by="agent_model"):
     rows = read_history(days=days)                      # read once: the history file can be large
-    w = alias_doc(_week(days, shown_rows(rows)))        # owners as shown (owner_aliases), aliased ones together
+    w = _week(days, shown_rows(rows))                   # owners as shown (owner_aliases), aliased ones together
     print("Studio Lock history, last %d days (%s)" % (days, history_path()))
     print("  %-24s %5s %7s %8s %6s %6s %6s" % ("owner", "jobs", "hours", "waited", "long", "failed", "stuck"))
     for o, a in sorted(w["owners"].items(), key=lambda kv: -kv[1]["hours"]):
@@ -6289,12 +6288,12 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
                 return self.send(403, '{"error":"send the x-studio-token header (the key in the printed address)"}')
             if route == "/api/status":
                 try:
-                    return self.send(200, json.dumps(dict(snapshot(load_config(cfg_path)),
+                    return self.send(200, json.dumps(dict(alias_doc(snapshot(load_config(cfg_path))),
                                                           dashboard={"reorder": bool(person["on"])})))
                 except BoardError as e:
                     return self.send(503, json.dumps({"error": str(e)}))
             if route == "/api/history":
-                return self.send(200, json.dumps(week(14)))
+                return self.send(200, json.dumps(alias_doc(week(14))))
             if route == "/api/why":
                 return self.send(200, json.dumps({"decisions": dashboard_why()}))
             if route == "/api/cleanup":                 # read only: nothing here stops or deletes anything
@@ -7822,7 +7821,7 @@ def sweep(as_json=False):
                           "note": "its parent is gone; if no agent needs it, stop it yourself"})
     for x in leftovers_now():
         found.append({"kind": "leftover", "pid": x["pid"], "what": "%s (left by %s %r)" % (
-            x.get("program"), x.get("owner"), x.get("job")), "memory_gb": None,
+            x.get("program"), shown_owner(x.get("owner")), x.get("job")), "memory_gb": None,
             "note": "waiting to see if idle (idle %.0f min); Studio Lock stops it once idle long enough" %
                     float(x.get("idle_minutes") or 0)})
     locks = [board_path() + ".lock"] + [os.path.join(home_dir(), "locks", f) for f in
@@ -7852,6 +7851,7 @@ def sweep(as_json=False):
                               "memory_gb": x["memory_gb"], "note": x["note"], "class": x["class"]})
     except Exception as e:
         log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
+    found = alias_doc(found)                            # owners and notes as shown; paths and commands as they are
     if as_json:
         print(json.dumps({"studio_lock": __version__, "found": found, "stopped": []}, indent=1))
         return 0
@@ -8257,7 +8257,7 @@ def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does=
         return False, "it has to be typed in your own terminal (standard input isn't one)"
     word = secrets.choice(CONFIRM_WORDS)
     prompt = "Studio Lock: %s.\nType %s and press Enter to confirm you are the person at this computer: " % (
-        what, word)
+        alias_text(what), word)
     try:
         got = _ask_console(prompt, seconds) if IS_WIN else _ask_tty(prompt, seconds, tty, check_terminal)
     except (OSError, ImportError, ValueError):
@@ -8490,7 +8490,7 @@ def ranked(queue, pr, k=None, hours=None):
         if a and b and a is not b and (minutes_since(pin.get("time")) or 1e9) < PIN_HOURS * 60 and a[1] <= b[1]:
             lift = b[1] - a[1] + 0.5
             a[1] += lift
-            a[2].append(("moved ahead of %s %r by you" % (shown_owner(b[0].get("owner")), b[0].get("job")), lift))
+            a[2].append(("moved ahead of %s %r by you" % (b[0].get("owner"), b[0].get("job")), lift))
 
     mine = (pr or {}).get("data", {}).get("order") if not auto else None
     pos = {k: i for i, k in enumerate(mine.get("keys") or [])} if isinstance(mine, dict) else {}
@@ -8539,8 +8539,7 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
         if (mem + qm + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and me["gpu"] and (
                 gpu_exclusive(q) or gpu_exclusive(me)))
                 or qr & set(me["resources"])):
-            return "waiting behind %s (%r), ahead in line: %s" % (shown_owner(q.get("owner")), q.get("job"),
-                                                                 explain(parts))
+            return "waiting behind %s (%r), ahead in line: %s" % (q.get("owner"), q.get("job"), explain(parts))
     return None
 
 
@@ -9587,6 +9586,8 @@ def mcp_call(name, args):
             if not command:
                 raise ValueError("command is empty")
             here = os.getcwd()
+            if args.get("cwd") and not os.path.isdir(args["cwd"]):
+                raise ValueError("the folder doesn't exist (cwd)")      # never the path itself, shown back
             os.chdir(args.get("cwd") or here)
             try:
                 lvl = args.get("priority")
@@ -9628,7 +9629,7 @@ def mcp_call(name, args):
             data = {k: s[k] for k in ("running", "waiting", "mode", "booked", "machine")}
         else:
             raise ValueError("no tool %r" % name)
-    text = alias_text(buf.getvalue()) + (json.dumps(alias_doc(data)) if data is not None else "")   # as shown
+    text = buf.getvalue() + (json.dumps(alias_doc(data)) if data is not None else "")   # say() shows its own
     return {"content": [{"type": "text", "text": text.strip() or "done"}], "isError": bad}
 
 
@@ -11514,8 +11515,7 @@ def make_room(b, me, c, m, pr, pick):
     """Pause the jobs room_to_make picked. True when all were paused. Called with the board locked; marks the
     paused bookings on it."""
     lvl = person_level(me, pr)
-    why = "the person's %s job %s's %r needed the room" % (lvl.capitalize(), shown_owner(me.get("owner")),
-                                                           me.get("job"))
+    why = "the person's %s job %s's %r needed the room" % (lvl.capitalize(), me.get("owner"), me.get("job"))
     if observing(pr=pr):                                # written down once in a while, not on every ask
         for h in pick:
             audit_once("pause", "pause %s's %r: %s" % (h.get("owner"), h.get("job"), why))
@@ -11774,6 +11774,7 @@ def notify(text):
     """A desktop notification where it is cheap (macOS, Linux with notify-send). Windows: none (status says it)."""
     if pinned_reading("STUDIO_LOCK_FAKE_LIVE"):
         return
+    text = alias_text(text)                             # shown: folder aliases put in once
     try:
         if sys.platform == "darwin":
             subprocess.run(["osascript", "-e", 'display notification "%s" with title "Studio Lock"' %
@@ -12340,7 +12341,8 @@ def break_glass():
     log_event("break_glass", stopped=len(stopped), signaled=len(signaled), released=len(released), cleared=cleared)
     if wsl:
         print("studio_lock: running inside WSL, not stopped (Studio Lock can't reach into WSL; nothing new starts "
-              "there either): %s." % ", ".join("%s's %r" % (h.get("owner"), h.get("job")) for h in wsl[:8]))
+              "there either): %s." % ", ".join("%s's %r" % (shown_owner(h.get("owner")), h.get("job"))
+                                               for h in wsl[:8]))
     for p, e in failed:
         print("studio_lock: the switch in %s couldn't be written (%s); Studio Lock 4 is still locked down, but "
               "whatever reads only that file doesn't see the pause." % (p, e))
@@ -12351,8 +12353,8 @@ def break_glass():
     print("studio_lock: *crash* Glass broken. Stopped %d job%s, cleared %d waiting, and nothing new starts.%s The "
           "computer is all yours. When you're ready: `studio_lock restore`." % (
               len(stopped), "" if len(stopped) == 1 else "s", cleared,
-              " Left alone (not started by Studio Lock): %s." % ", ".join("%s's %r" % (h.get("owner"), h.get("job"))
-                                                                        for h in left[:5]) if left else ""))
+              " Left alone (not started by Studio Lock): %s." % ", ".join(
+                  "%s's %r" % (shown_owner(h.get("owner")), h.get("job")) for h in left[:5]) if left else ""))
     return 0
 
 
@@ -12405,7 +12407,7 @@ def revert_check():
                     "Lock 3)")
     for x in paused_items():
         todo.append("%s's %r is paused (%s): `studio_lock guard resume %s` (Studio Lock 3 can't resume it)" % (
-            x.get("owner"), x.get("job"), x.get("kind"), x.get("hold")))
+            shown_owner(x.get("owner")), x.get("job"), x.get("kind"), x.get("hold")))
     if lockdown():
         todo.append("the glass is broken: `studio_lock restore` (Studio Lock 3 would stay paused)")
     live = [t for t in (ticket_check(t) for t in all_tickets(live_only=True)) if t.get("state") in TICKET_LIVE]
@@ -13017,7 +13019,7 @@ def _redact_deep(x, key=None):
 
 def phone_report(cfg):
     """What a phone reads: the report, redacted, without the person's own settings offers."""
-    return _redact_deep(snapshot(cfg))
+    return _redact_deep(alias_doc(snapshot(cfg)))
 
 
 def apply_nudge(d, qa, qb, first, before):
@@ -16204,35 +16206,78 @@ def clean_label(text):
     return _AGENT_NS["clean"](text) if isinstance(text, str) else text
 
 
+# Folder aliases (config.json "owner_aliases") are a display convenience with one rule: everything Studio Lock keeps
+# or decides with uses the real owner, and the alias goes in exactly once, as a thing is shown or exported. Owner and
+# project fields go through shown_owner and shown_project; Studio Lock's own sentences (reasons, notes, prompts) go
+# through alias_text. Job names, commands, paths and a job's own output are never changed.
+ALIAS_SENTENCE_KEYS = {"why", "explanation", "priority", "message", "note", "notes", "paused_why", "timing_why",
+                       "kept", "reason", "offers", "ignored", "busy", "text"}
+QUOTED_TEXT = re.compile(r"(?<![A-Za-z0-9_])'[^'\n]*'(?![A-Za-z0-9_])|\"[^\"\n]*\"")   # a quoted job name or command
+
+
 def shown_owner(owner):
-    """An owner as shown to the person (status, agents, the dashboard, a phone): clean, and with its folder's alias
-    from config.json's "owner_aliases" when one is set. Display only: ownership, cancel and every permission check
-    use the real owner."""
+    """An owner as shown (status, agents, the report, a phone, exports): clean, and with its folder's alias when one is
+    set (agent@folder or a bare folder; the folder in any letter case). Display only: ownership, cancel and every
+    permission check use the real owner."""
     owner = clean_label(owner)
     if not isinstance(owner, str):
         return owner
-    who, at, folder = owner.partition("@")
     aliases = owner_aliases()
-    if at and folder in aliases:
-        return "%s@%s" % (who, aliases[folder])
-    if not at and who in aliases:
-        return aliases[who]
-    return owner
+    if not aliases:
+        return owner
+    who, at, folder = owner.partition("@")
+    if at:
+        new = aliases.get(folder.lower())
+        return "%s@%s" % (who, new) if new else owner
+    return aliases.get(owner.lower(), owner)
+
+
+def shown_project(project):
+    """A project (a folder's name) as shown: its alias when one is set (any letter case)."""
+    if not isinstance(project, str):
+        return project
+    return owner_aliases().get(project.lower(), project)
+
+
+def alias_text(text):
+    """One of Studio Lock's own sentences as shown: an aliased folder written as its alias where it names an owner,
+    agent@folder or the bare folder as a whole word, in any ASCII letter case. Never inside quotes (a job's name or a
+    command), never as part of a path, an address or a package name (a folder followed by / or preceded by /)."""
+    a = owner_aliases()
+    if not a or not isinstance(text, str):
+        return text
+    if _ALIASES.get("rx_for") is not a:
+        names = "|".join(re.escape(k) for k in sorted(a, key=len, reverse=True))
+        _ALIASES["rx"] = re.compile(r"(?:(?<=@)|(?<![A-Za-z0-9_.@/\\-]))(%s)(?![A-Za-z0-9_.@/\\-])" % names,
+                                    re.I | re.A)
+        _ALIASES["rx_for"] = a
+
+    def plain(part):
+        return _ALIASES["rx"].sub(lambda m: a.get(m.group(1).lower(), m.group(1)), part)
+    out, last = [], 0
+    for q in QUOTED_TEXT.finditer(text):
+        out.append(plain(text[last:q.start()]))
+        out.append(q.group(0))
+        last = q.end()
+    out.append(plain(text[last:]))
+    return "".join(out)
 
 
 def alias_doc(x, key=None):
-    """A copy of a document to show or export (the report, the dashboard's data, a phone's, metrics, an export, the
-    history and why lists) with every owner as shown_owner gives it: every "owner" value, and the keys of every
-    "owners" map (two folders shown with one alias are added together). Internal checks use the real document."""
+    """A copy of a document to show or export (the report, the dashboard's data, a phone's, the MCP tools, the why
+    list, a ticket) with the alias put in once: every "owner" value, every "project" value, the keys of every "owners"
+    map (two folders shown with one alias are added together) and Studio Lock's own sentences (ALIAS_SENTENCE_KEYS).
+    Job names, commands, paths and output are left as they are."""
     if isinstance(x, list):
         return [alias_doc(v, key) for v in x]
     if not isinstance(x, dict):
         if not isinstance(x, str):
             return x
-        if key == "cwd":                                # a job's folder: its aliased folder names as shown
-            a = owner_aliases()
-            return re.sub(r"[^\\/]+", lambda m: a.get(m.group(0).lower(), m.group(0)), x) if a else x
-        return shown_owner(x) if key == "owner" else shown_project(x) if key == "project" else alias_text(x)
+        if key == "owner":
+            return shown_owner(x)
+        if key == "project":
+            return shown_project(x)
+        return alias_text(x) if key in ALIAS_SENTENCE_KEYS else x
     out = {}
     for k, v in x.items():
         if k == "owners" and isinstance(v, dict):
@@ -16250,28 +16295,9 @@ def alias_doc(x, key=None):
     return out
 
 
-def alias_text(text):
-    """A sentence to show (a reason, a ticket's why, a log line of Studio Lock's) with every agent@folder of an aliased
-    folder written agent@alias (any letter case)."""
-    a = owner_aliases()
-    if not a or not isinstance(text, str) or "@" not in text:
-        return text
-    if _ALIASES.get("rx_for") is not a:
-        _ALIASES["rx"] = re.compile(r"@(%s)(?![\w.-])" % "|".join(re.escape(k) for k in sorted(a, key=len,
-                                                                                           reverse=True)), re.I)
-        _ALIASES["rx_for"] = a
-    return _ALIASES["rx"].sub(lambda m: "@" + a[m.group(1).lower()], text)
-
-
-def shown_project(project):
-    """A project (a folder's name) as shown: its alias from "owner_aliases" when one is set (any letter case)."""
-    if not isinstance(project, str):
-        return project
-    return owner_aliases().get(project.lower(), project)
-
-
 def shown_rows(rows):
-    """History rows with owner and project as shown, so folders sharing one alias are counted together."""
+    """History rows with owner and project as shown, so folders sharing one alias are counted together (for metrics,
+    export and history, which then show these names as they are)."""
     if not owner_aliases():
         return rows
     return [dict(r, owner=shown_owner(r.get("owner")), project=shown_project(r.get("project")))
@@ -16292,8 +16318,8 @@ def owner_aliases():
                 a = json.load(f).get("owner_aliases")
         except (OSError, ValueError, AttributeError):
             a = None
-        _ALIASES.update(key=key, map={str(k).lower(): v.strip()[:64] for k, v in a.items() if isinstance(v, str)
-                                      and v.strip()} if isinstance(a, dict) else {})
+        _ALIASES.update(key=key, map={str(k).lower(): clean_label(v).strip()[:64] for k, v in a.items()
+                                      if isinstance(v, str) and clean_label(v).strip()} if isinstance(a, dict) else {})
     return _ALIASES["map"]
 
 
@@ -16359,7 +16385,7 @@ def agents_now(t=None, tidy_files=True, limit=500):
             if drop:
                 remove(name)
                 continue
-            out.append({"agent": rec["agent"], "owner": shown_owner(rec["owner"]), "state": rec["state"],
+            out.append({"agent": rec["agent"], "owner": clean_label(rec["owner"]), "state": rec["state"],
                         "since": rec["since"]})
     finally:
         if isinstance(where, int):
@@ -16383,7 +16409,7 @@ def agents_text(agents, t=None):
 
 
 def agents_command(as_json=False):
-    a = agents_now()
+    a = alias_doc(agents_now())                         # as shown: folder aliases put in once
     if as_json:
         print(json.dumps({"schema": REPORT_SCHEMA, "agents": a}, indent=1))
     else:
@@ -16899,7 +16925,7 @@ def main(argv=None):
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
             return 0
         if a.cmd == "report":
-            print(json.dumps(snapshot(cfg), indent=1))
+            print(json.dumps(alias_doc(snapshot(cfg)), indent=1))
             return 0
         if a.cmd == "phone":
             return phone_command(a, cp)

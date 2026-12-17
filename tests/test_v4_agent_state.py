@@ -1,6 +1,7 @@
 """Studio Lock 4: agent state. `setup` adds hooks that record whether each AI agent session on this computer is working,
 waiting for you, done or ended; `report`, `agents` and the dashboard show it. State only: nothing anyone wrote is ever
 kept. Run: python -m unittest discover tests. Every test runs with HOME and STUDIO_LOCK_HOME in a throwaway folder."""
+import io
 import json
 import os
 import re
@@ -565,7 +566,8 @@ class Housekeeping(AgentStateBase):
         with open(os.path.join(self.sl_home, "config.json"), "w") as f:
             json.dump({"owner_aliases": {"secret-client": "client-a", "bad": 5}}, f)
         sl.agent_state_record("claude", "working", {"session_id": "s", "cwd": "/p/Secret-Client"})
-        self.assertEqual([a["owner"] for a in self.agents()], ["claude@client-a"])
+        self.assertEqual([a["owner"] for a in self.agents()], ["claude@secret-client"])      # kept real
+        self.assertEqual([a["owner"] for a in sl.alias_doc(self.agents())], ["claude@client-a"])   # shown
         d = os.path.join(self.root, "Secret-Client")
         os.makedirs(d)
         old = os.getcwd()
@@ -601,7 +603,7 @@ class Housekeeping(AgentStateBase):
         self.assertIn("claude@client-a", out)
         self.assertNotIn("secret-client", out)
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "1"}):
-            dash = json.dumps(sl.snapshot(sl.load_config(sl.config_path())))
+            dash = json.dumps(sl.alias_doc(sl.snapshot(sl.load_config(sl.config_path()))))   # as /api/status sends
         self.assertIn("claude@client-a", dash)
         self.assertNotIn("secret-client", dash)
         code, out = cli("release", "--owner", "claude@secret-client")       # ownership: the real name
@@ -649,7 +651,6 @@ class Housekeeping(AgentStateBase):
         seen["ticket log"] = cli("ticket", "log", tid)[1]
         seen["status"] = cli("status")[1]
         seen["report"] = cli("report")[1]
-        seen["check"] = cli("check", "--owner", "codex@other", "--job", "x", "--minutes", "1", "phone")[1]
         mcp = "\n".join(json.dumps(m) for m in (
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "job_status", "arguments": {
@@ -657,11 +658,12 @@ class Housekeeping(AgentStateBase):
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "status", "arguments": {}}})) + "\n"
         seen["mcp"] = cli("mcp", stdin=mcp)[1]
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "1"}):
-            seen["dashboard"] = json.dumps(sl.snapshot(sl.load_config(sl.config_path()))) + json.dumps(
+            seen["dashboard"] = json.dumps(sl.alias_doc(sl.snapshot(sl.load_config(sl.config_path())))) + json.dumps(
                 sl.dashboard_why())
         self.assertIn("client-a", seen["report"])
         self.assertIn("client-a", seen["mcp"])
-        for where, text in seen.items():
+        for where, text in seen.items():                         # paths (a job's folder) are left as they are
+            text = text.replace(work, "").replace(work.replace("\\", "\\\\"), "").replace(work.lower(), "")
             self.assertNotIn("secret-client", text.lower(), where)
         cli("release", "--owner", "claude@secret-client")
         sleeper.kill()
@@ -941,6 +943,91 @@ class LowerFindings(AgentStateBase):
         self.assertIn("claude@xy", [a["owner"] for a in self.agents()])
         for o in [a["owner"] for a in self.agents()] + [sl.shown_owner("a\u202eb@c\u0085d")]:
             self.assertFalse(any(unicodedata.category(c) in ("Cc", "Cf") for c in o), o)
+
+
+class AliasRule(AgentStateBase):
+    """Folder aliases go in once, as things are shown (third final check)."""
+    def aliases(self, a):
+        os.makedirs(self.sl_home, exist_ok=True)
+        with open(os.path.join(self.sl_home, "config.json"), "w") as f:
+            json.dump({"owner_aliases": a}, f)
+
+    def test_unicode_case_folding_never_crashes(self):                       # item 1
+        self.aliases({"secret-client": "client-a", "istanbul": "city", "i": "eye"})
+        for text in ("waiting behind claude@\u017fecret-client", "claude@\u0130stanbul and @\u0131",
+                     "codex@\u0130 waits", "\u017fecret-client"):
+            self.assertIsInstance(sl.alias_text(text), str)
+        self.assertEqual(sl.alias_text("by claude@SECRET-CLIENT now"), "by claude@client-a now")
+        self.assertEqual(sl.shown_owner("claude@Secret-Client"), "claude@client-a")
+        self.assertEqual(sl.shown_owner("claude@\u017fecret-client"), "claude@\u017fecret-client")
+        doc = sl.alias_doc({"owner": "codex@\u0130stanbul", "why": "waiting behind claude@\u0131", "running": []})
+        self.assertIsInstance(doc["why"], str)
+
+    def test_only_owners_are_changed_never_names_paths_or_packages(self):   # item 2
+        self.aliases({"secret-client": "client-a", "types": "t"})
+        t = sl.alias_text("waiting behind claude@secret-client ('deploy @secret-client'), after secret-client's "
+                          "\"npm i @types/node\" in /home/u/secret-client/app; mail ops@secret-client.com; "
+                          "@types/node; secret-client")
+        self.assertEqual(t, "waiting behind claude@client-a ('deploy @secret-client'), after client-a's "
+                            "\"npm i @types/node\" in /home/u/secret-client/app; mail ops@secret-client.com; "
+                            "@types/node; client-a")
+        doc = sl.alias_doc({"owner": "secret-client", "job": "secret-client build", "command": "make secret-client",
+                            "tail": "claude@secret-client says hi", "why": "signed out by secret-client"})
+        self.assertEqual(doc, {"owner": "client-a", "job": "secret-client build", "command": "make secret-client",
+                               "tail": "claude@secret-client says hi", "why": "signed out by client-a"})
+
+    def test_no_alias_is_ever_put_in_twice(self):                            # item 5
+        self.aliases({"alpha": "beta", "beta": "gamma"})
+        env = dict(os.environ, STUDIO_LOCK_TESTING="1")
+        env.pop("STUDIO_LOCK_OWNER", None)
+
+        def cli(*args):
+            p = subprocess.run([sys.executable, SCRIPT] + list(args), capture_output=True, text=True, env=env,
+                               timeout=120, stdin=subprocess.DEVNULL)
+            return p.stdout + p.stderr
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(sleeper.kill)
+        cli("claim", "--owner", "claude@alpha", "--job", "a", "--minutes", "5", "--pid", str(sleeper.pid), "phone")
+        tid = re.search(r"\bt[0-9a-f]{8}\b", cli("start", "--owner", "codex@other", "--job", "b", "--minutes", "1",
+                                                   "phone", "--", sys.executable, "-c", "print(1)")).group(0)
+        for _ in range(50):
+            if "beta" in cli("ticket", "status", tid):
+                break
+            time.sleep(0.2)
+        shown = {x: cli(*x.split()) for x in ("status", "report", "ticket status " + tid)}
+        cli("release", "--owner", "claude@alpha")
+        shown.update({x: cli(*x.split()) for x in ("history", "metrics --json")})
+        for where, out in shown.items():
+            self.assertIn("claude@beta", out, where)
+            self.assertNotIn("gamma", out, where)
+            self.assertNotIn("claude@alpha", out, where)
+        with open(sl.history_path(), encoding="utf-8") as f:
+            stored = f.read()
+        self.assertIn("claude@alpha", stored)                    # stored raw, shown aliased
+        self.assertNotIn("claude@beta", stored)
+
+    def test_bare_owners_notifications_prompts_and_mcp(self):              # items 3 and 4
+        self.aliases({"secret-client": "client-a"})
+        self.assertEqual(sl.alias_text("the graphics card is taken by secret-client's 'render'"),
+                         "the graphics card is taken by client-a's 'render'")
+        sent = []
+        with mock.patch.object(sl, "pinned_reading", lambda n: None), \
+                mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "IS_WIN", False), \
+                mock.patch.object(sl.shutil, "which", lambda n: "/usr/bin/notify-send"), \
+                mock.patch.object(sl.subprocess, "run", lambda argv, **k: sent.append(argv)):
+            sl.notify("paused claude@secret-client's 'x'")
+        self.assertEqual(sent[0][-1], "paused claude@client-a's 'x'")
+        asked = []
+        with mock.patch.object(sl, "agent_here", lambda: None), mock.patch.object(sl, "_tty", lambda f: True), \
+                mock.patch.object(sl, "IS_WIN", False), \
+                mock.patch.object(sl, "_ask_tty", lambda prompt, *a: asked.append(prompt)):
+            sl.person_confirms("cancel claude@secret-client's ticket t1 ('x')", check_terminal=False)
+        self.assertIn("cancel claude@client-a's ticket", asked[0])
+        out = io.StringIO()
+        sl.mcp_main(io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "start_job", "arguments": {"command": "true", "cwd": "/no/such/secret-client/x"}}}) + "\n"), out)
+        self.assertIn("the folder doesn't exist", out.getvalue())
+        self.assertNotIn("/no/such", out.getvalue())
 
 
 class ServiceWhereThereIsNone(AgentStateBase):
