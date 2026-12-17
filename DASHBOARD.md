@@ -187,6 +187,7 @@ with the version 4 release.
 | `machine.budget_cores`, `budget_memory_gb` | What agents can book. The rest (`keep_*`) is kept free for you. |
 | `booked` | What running jobs have booked right now, and whether the graphics card is taken. |
 | `live` | What the computer is actually doing right now. `null` when it can't be measured here. |
+| `live.heat` | Version 4, watch-only: `cpu_c`, `throttle_pct`, `freq_pct`, `gpu_c`, `fan_rpm` (each left out when this computer doesn't report it), `src` (the sources that gave one) and `words` (one line for people). `null` off Windows for now. Heat never changes whether a job runs. `studio_lock heat` explains what is missing and why. |
 | `mode.mode` | `normal`, `using` (only light jobs start) or `paused` (nothing new starts). |
 | `running[]` | One entry per running job. `late_minutes` is how far past its own estimate it is. |
 | `agent`, `agent_version`, `model`, `effort`, `ai` | On every running and waiting job and live ticket: which AI tool runs it (`claude`, `codex`, `antigravity`, `cursor`, `gemini`, `copilot`, `opencode`, `amp`, `cline`, `hermes`, `openclaw`), its version, model and effort level when known (else `null`), and `ai`, one line for people ("Codex · gpt-5.1-codex · high", or "AI unknown"). `resources[].held_by.ai` too. |
