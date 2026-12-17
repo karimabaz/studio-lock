@@ -8275,8 +8275,8 @@ TICKET_PRUNE_SECONDS = 3600     # finished tickets past TICKET_KEEP_DAYS are rem
 def prune_tickets():
     stamp = path("tickets.pruned")
     try:
-        if 0 <= time.time() - os.path.getmtime(stamp) < TICKET_PRUNE_SECONDS:
-            return
+        if -2 <= time.time() - os.path.getmtime(stamp) < TICKET_PRUNE_SECONDS:   # -2: on Windows a file's time can
+            return                                      # be a moment ahead of time.time() (as for detect_due)
     except OSError:
         pass
     try:

@@ -375,6 +375,29 @@ class CoarseClock(Base):
         self.assertEqual(sl.file_sig(hp)[:2], (1797470000000000000, size))
 
 
+class FileTimesAhead(Base):
+    """On Windows a file just written can carry a time a moment ahead of time.time(): the hourly ticket pruning still
+    counts it as just done (a clock set back by more stays stale, as before)."""
+    def test_pruning_stamp_a_moment_ahead(self):
+        self.in_home()
+        os.makedirs(os.path.join(self.home, "tickets"))
+        stamp = os.path.join(self.home, "tickets.pruned")
+        open(stamp, "w").close()
+        p = sl.ticket_file("t000000e1")
+        with open(p, "w") as f:
+            json.dump({"id": "t000000e1", "state": "done"}, f)
+        old = sl.time.time() - 9 * 86400
+        os.utime(p, (old, old))
+        ahead = sl.time.time() + 0.5
+        os.utime(stamp, (ahead, ahead))
+        sl.prune_tickets()
+        self.assertTrue(os.path.exists(p))                              # pruned less than an hour ago
+        far = sl.time.time() + 3600
+        os.utime(stamp, (far, far))                                     # a clock set back an hour: prunes
+        sl.prune_tickets()
+        self.assertFalse(os.path.exists(p))
+
+
 class RefusedBodies(Base):
     """The dashboard reads a refused request's small body before it answers: on Windows a connection closed with
     unread data is reset, and the page lost the answer ("An established connection was aborted")."""
