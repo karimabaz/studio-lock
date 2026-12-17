@@ -471,7 +471,8 @@ class Shortcut(unittest.TestCase):
                 with open(f) as fh:
                     self.assertEqual(fh.read(), text)
                 self.assertIn("dashboard --open", text) if f.endswith(("studio-lock", ".desktop")) else None
-                self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), mode)
+                if os.name != "nt":                     # Windows has no such modes
+                    self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), mode)
             self.assertEqual(sl.setup_shortcut(plan=plan)[0], "installed")
             moved = self.plan(py="/opt/py/bin/python3.13", script="/home/x/My Tools/studio_lock.py")
             self.assertEqual(sl.shortcut_state(moved), "stale")      # Studio Lock's own, other paths
