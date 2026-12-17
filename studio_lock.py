@@ -2004,13 +2004,16 @@ HEAT_ZONE_HP = r"\Thermal Zone Information(*)\High Precision Temperature"   # te
 HEAT_ZONE = r"\Thermal Zone Information(*)\Temperature"                     # kelvin
 HEAT_LIMIT = r"\Processor Information(_Total)\% Performance Limit"          # 100: no limit (heat or power)
 HEAT_FREQ = r"\Processor Information(_Total)\% of Maximum Frequency"
+HEAT_PASSIVE = r"\Thermal Zone Information(*)\% Passive Limit"            # 100: the zone isn't cooling passively
 HEAT_COUNTERS = (("thermal_zone_hp", HEAT_ZONE_HP), ("thermal_zone", HEAT_ZONE), ("perf_limit", HEAT_LIMIT),
-                 ("max_frequency", HEAT_FREQ))
+                 ("max_frequency", HEAT_FREQ), ("passive_limit", HEAT_PASSIVE))
 HEAT_SOURCES = tuple(n for n, _ in HEAT_COUNTERS) + ("d3dkmt",)
 KMTQAITYPE_ADAPTERPERFDATA = 62  # d3dkmthk.h (the SDK skips 14, so counting the documented list gives 61)
-HEAT_READINGS = ("zone_c", "throttle_pct", "freq_pct", "gpu_c", "fan_rpm")
+KMTQAITYPE_ADAPTERTYPE = 15      # d3dkmthk.h, the same skipped 14 (the documented list's 14): D3DKMT_ADAPTERTYPE
+ADAPTERTYPE_BITS = {"render": 0, "software": 2, "hybrid_discrete": 4, "hybrid_integrated": 5}   # its bit fields
+HEAT_READINGS = ("zone_c", "throttle_pct", "freq_pct", "gpu_c", "fan_rpm", "chip_c")
 HEAT_PEAKS = (("zone_c", "zone_c_peak"), ("gpu_c", "gpu_temp_c_peak"), ("fan_rpm", "fan_rpm_peak"),
-              ("throttle_pct", "throttle_pct_max"))
+              ("throttle_pct", "throttle_pct_max"), ("chip_c", "chip_c_peak"))
 HEAT_FIELDS = tuple(f for _, f in HEAT_PEAKS) + ("freq_pct_min_throttled",)
 _HEAT = {}                      # the last reading: {"at", "last", "gpu"}; "slow" once a reading took too long
 _HEAT_SRC = {}                  # source: "on" (gave a reading), "off" (dropped), or how many readings gave nothing
@@ -2126,8 +2129,14 @@ def _heat_fake(text, gpu=False):
              "freq": ("freq_pct", "max_frequency", (0.0, 1000.0)), "gpu_c": ("gpu_c", "d3dkmt", HEAT_C),
              "fan": ("fan_rpm", "d3dkmt", (1, HEAT_FAN_MAX))}
     out, src = {}, []
+    parts = dict(p.partition("=")[::2] for p in text.split(","))
+    apu = parts.get("apu") == "1"                       # tests: an APU, read on every sample (the chip's own)
+    gpu = gpu or apu
     for part in text.split(","):
         k, _, v = part.partition("=")
+        if k.strip() == "zones":                        # tests: every zone by name, "name:C;name:C"
+            out["zones"] = {n: float(c) for n, _, c in (z.partition(":") for z in v.split(";") if ":" in z)}
+            continue
         if k.strip() not in names:
             continue
         key, s, (lo, hi) = names[k.strip()]
@@ -2140,6 +2149,8 @@ def _heat_fake(text, gpu=False):
         if lo <= x <= hi:
             out[key] = x
             src += [s] if s not in src else []
+    if apu and out.get("gpu_c") is not None:
+        out["chip_c"] = out["gpu_c"]
     out["src"], out["gpu_asked"] = src, bool(gpu)
     return out
 
@@ -2157,14 +2168,20 @@ def _heat_sample(gpu=False):
             for n in names:
                 _HEAT_SRC[n] = "off"                    # the counters can't be read here at all
         if vals is not None:
-            book, dirty = _heat_zone_book(), []
-            hp = _heat_zone(vals.get(HEAT_ZONE_HP), 10.0, "hp:", book, t, dirty)
-            kz = _heat_zone(vals.get(HEAT_ZONE), 1.0, "k:", book, t, dirty)
+            book, dirty, each = _heat_zone_book(), [], {}
+            hp = _heat_zone(vals.get(HEAT_ZONE_HP), 10.0, "hp:", book, t, dirty, each)
+            kz = _heat_zone(vals.get(HEAT_ZONE), 1.0, "k:", book, t, dirty, each if not hp[2] else None)
             if dirty:
                 _heat_zone_keep()
             limit, freq = _heat_total(vals.get(HEAT_LIMIT)), _heat_total(vals.get(HEAT_FREQ))
+            passive = {str(k)[:80]: round(float(v), 1) for k, v in (vals.get(HEAT_PASSIVE) or {}).items()
+                       if isinstance(v, (int, float)) and 0 <= v <= 100}
             seen = {"thermal_zone_hp": hp[2], "thermal_zone": kz[2], "perf_limit": limit is not None,
-                    "max_frequency": freq is not None}
+                    "max_frequency": freq is not None, "passive_limit": bool(passive)}
+            if each:
+                out["zones"] = dict(sorted(each.items())[:16])   # every zone by name, fixed ones too (heat --json)
+            if passive:
+                out["passive_limit"] = dict(sorted(passive.items())[:16])
             for n in names:
                 _heat_seen(n, seen[n])
             if _HEAT_SRC.get("thermal_zone_hp") == "on":
@@ -2181,6 +2198,8 @@ def _heat_sample(gpu=False):
             if freq is not None:
                 out["freq_pct"] = round(freq, 1)
                 src.append("max_frequency")
+    apu = _heat_apu() if IS_WIN and _HEAT_SRC.get("d3dkmt") != "off" else None
+    gpu = gpu or bool(apu and apu.get("always_on"))     # one adapter, never a sleeping discrete one: every sample
     if gpu:
         if _HEAT_SRC.get("d3dkmt") == "off" and t - _HEAT_GPU.get("off_at", t) >= HEAT_GPU_REFRESH:
             _HEAT_SRC["d3dkmt"] = 0                     # a long-lived process tries the card again now and then
@@ -2195,6 +2214,8 @@ def _heat_sample(gpu=False):
                 _heat_gpu_drop(t)
             if gpu_c is not None:
                 out["gpu_c"] = gpu_c
+                if apu and apu.get("apu"):              # an APU's graphics die is the processor package: the
+                    out["chip_c"] = gpu_c               # best no-admin reading of the chip itself
             if fan is not None:
                 out["fan_rpm"] = fan
             if gpu_c is not None or fan is not None:
@@ -2243,10 +2264,11 @@ def _heat_zone_keep():
         pass
 
 
-def _heat_zone(inst, per_kelvin, prefix, book, t, dirty):
+def _heat_zone(inst, per_kelvin, prefix, book, t, dirty, each=None):
     """(the hottest real zone in degrees C or None, whether a zone was left out as fixed, whether the counter gave
     anything). A zone that has moved once on this computer is real. One that hasn't moved in HEAT_FIXED_SECONDS
-    shows a fixed value; until any zone here has moved, an exact 301 K or 303 K is taken for a placeholder too."""
+    shows a fixed value; until any zone here has moved, an exact 301 K or 303 K is taken for a placeholder too.
+    `each` (a dict) receives every zone's value by name, fixed ones too, so a trip point can be told apart."""
     moved = any(isinstance(r, dict) and r.get("changed") for r in book.values())
     got, fixed, raw = [], False, False
     for name, v in (inst or {}).items():
@@ -2266,6 +2288,8 @@ def _heat_zone(inst, per_kelvin, prefix, book, t, dirty):
         c = kelvin - 273.15
         if not HEAT_C[0] <= c <= HEAT_C[1]:
             continue
+        if each is not None:
+            each[str(name)[:80]] = round(c, 1)
         since = rec.get("since") if isinstance(rec.get("since"), (int, float)) and rec["since"] <= t else t
         if not rec.get("changed") and (t - since >= HEAT_FIXED_SECONDS or
                                        (not moved and kelvin in HEAT_PLACEHOLDER_K)):
@@ -2416,6 +2440,56 @@ def _heat_gpu():
     return answered, (max(temps) if temps else None), (max(fans) if fans else None)
 
 
+def _heat_apu():
+    """Whether the graphics card may be read on every sample, and whether its temperature is the chip's, found once
+    per process (again every HEAT_GPU_REFRESH) from what D3DKMT gives without admin: each adapter's
+    D3DKMT_ADAPTERTYPE (KMTQAITYPE_ADAPTERTYPE). {"always_on": exactly one hardware render adapter and none marked a
+    hybrid discrete one (a laptop's sleeping card), so asking can wake nothing; "apu": that adapter is the
+    processor's own graphics (an AMD processor whose name carries Radeon graphics, or an Intel processor with Intel
+    graphics), whose temperature is the package's}. None when unsure: then the card is read only for a job that
+    booked it, as before."""
+    t = time.time()
+    got = _HEAT_GPU.get("apu")
+    if got is not None and 0 <= t - got.get("at", 0) < HEAT_GPU_REFRESH:
+        return got.get("v")
+    v = None
+    try:
+        a = _d3dkmt_api()
+        ctypes = a["ctypes"]
+        hardware, hybrid = 0, False
+        for h in _heat_gpu_handles(a):
+            flags = ctypes.c_uint32(0)
+            q = a["QUERYADAPTERINFO"](hAdapter=h, Type=KMTQAITYPE_ADAPTERTYPE,
+                                      pPrivateDriverData=ctypes.addressof(flags), PrivateDriverDataSize=4)
+            if a["g"].D3DKMTQueryAdapterInfo(ctypes.byref(q)) != 0:
+                raise OSError("an adapter didn't say its type")
+            v4 = adapter_type(flags.value)
+            hybrid = hybrid or v4["hybrid_discrete"]
+            hardware += 1 if v4["render"] and not v4["software"] else 0
+        v = heat_apu_verdict(hardware, hybrid, bench_processor(), bench_graphics())
+    except Exception:
+        v = None
+    _HEAT_GPU["apu"] = {"at": t, "v": v}
+    return v
+
+
+def adapter_type(value):
+    """D3DKMT_ADAPTERTYPE's bit fields (ADAPTERTYPE_BITS) from its 32-bit value."""
+    return {k: bool(value >> b & 1) for k, b in ADAPTERTYPE_BITS.items()}
+
+
+def heat_apu_verdict(hardware, hybrid, cpu_name, adapters):
+    """{"always_on", "apu"} from the count of hardware render adapters, whether any is a hybrid discrete one, the
+    processor's name and the adapters' names; None when unsure (no adapter, several, or a hybrid laptop)."""
+    if hardware != 1 or hybrid:
+        return None
+    cpu = (cpu_name or "").lower()
+    names = " ".join(adapters or []).lower()
+    apu = ("amd" in cpu and "radeon" in cpu and "amd" in names) or \
+        ("intel" in cpu and "intel" in names and not re.search(r"arc\W*(?:tm\W*)?\s*[ab]\d", names))
+    return {"always_on": True, "apu": bool(apu)}
+
+
 def live_heat(gpu=False):
     """Heat for the report's "live" (watch-only): the readings this computer gives, plus "words", one plain line;
     None off Windows. The graphics card is asked only when `gpu` (a running job booked it)."""
@@ -2460,6 +2534,116 @@ def heat_words(h):
     return ", ".join(bits)
 
 
+HEAT_REST_SECONDS = 60.0        # the resting level: one cheap sample a minute while no job runs (service, dashboard)
+HEAT_REST_HOURS = 24
+HEAT_REST_SOURCES = (("zone", "zone_c"), ("chip", "chip_c"))
+_HEAT_REST = {}
+
+
+def heat_rest_tick(cfg=None, now_=None, reading=None):
+    """The resting level, without anyone doing anything: at most once a minute, while no job on this computer runs,
+    one heat sample (heat_reading's own non-blocking, time-capped path) goes into a tiny rolling summary in Studio
+    Lock's home (heat-rest.json, about 1 KB): per source and per hour of the last 24 hours, the lowest, the median
+    and the highest; the current hour as a histogram of whole degrees. No per-minute timeline is kept. Never
+    raises; returns True when it sampled."""
+    try:
+        if not IS_WIN and pinned_reading("STUDIO_LOCK_FAKE_HEAT") is None and reading is None:
+            return False
+        if cfg is not None and not heat_enabled(cfg):
+            return False
+        t = time.time() if now_ is None else now_
+        if 0 <= t - _HEAT_REST.get("t", -1e12) < HEAT_REST_SECONDS:
+            return False                                # this process looked a moment ago: no file read at all
+        _HEAT_REST["t"] = t
+        p = path("heat-rest.json")
+        d = _read_json(p, {}) or {}
+        if d.get("host") != socket.gethostname() or not isinstance(d.get("hours"), list):
+            d = {"host": socket.gethostname(), "hours": [], "cur": None, "t": 0}
+        if 0 <= t - (_num(d.get("t")) or 0) < HEAT_REST_SECONDS - 1:
+            return False                                # another process sampled a moment ago
+        try:
+            host = socket.gethostname()
+            if any(h.get("host") in (None, host) for h in load_board()["holds"]):
+                return False                            # a job runs: not resting
+        except BoardError:
+            return False
+        h = reading if reading is not None else heat_reading(gpu=False)
+        if not h or h.get("slow"):
+            return False
+        hour = int(t // 3600)
+        cur = d.get("cur") if isinstance(d.get("cur"), dict) and d["cur"].get("hour") == hour else None
+        if cur is None:
+            if isinstance(d.get("cur"), dict):
+                done = _heat_rest_close(d["cur"])
+                if done:
+                    d["hours"].append(done)
+            cur = {"hour": hour}
+        for name, key in HEAT_REST_SOURCES:
+            v = h.get(key)
+            if v is None:
+                continue
+            c = cur.setdefault(name, {"lo": v, "hi": v, "bins": {}})
+            c["lo"], c["hi"] = min(c["lo"], v), max(c["hi"], v)
+            b = str(int(round(v)))
+            c["bins"][b] = int(c["bins"].get(b, 0)) + 1
+        d["cur"], d["t"] = cur, round(t, 1)
+        d["hours"] = [x for x in d["hours"] if isinstance(x, list) and len(x) == 1 + len(HEAT_REST_SOURCES) and
+                      isinstance(x[0], int) and hour - x[0] < HEAT_REST_HOURS][-HEAT_REST_HOURS:]
+        write_json(p, d)
+        return True
+    except Exception:
+        return False
+
+
+def _heat_rest_close(cur):
+    """An hour's histogram as [hour, zone, chip], each source [lowest, median, highest, samples] or null."""
+    out = []
+    for name, _ in HEAT_REST_SOURCES:
+        c = cur.get(name)
+        out.append([c["lo"], _heat_bins_median(c["bins"]), c["hi"], sum(c["bins"].values())]
+                   if isinstance(c, dict) and c.get("bins") else None)
+    return [cur.get("hour")] + out if any(out) and isinstance(cur.get("hour"), int) else None
+
+
+def _heat_bins_median(bins):
+    xs = sorted((int(k), int(n)) for k, n in bins.items())
+    half, run = sum(n for _, n in xs) / 2.0, 0
+    for v, n in xs:
+        run += n
+        if run >= half:
+            return float(v)
+    return None
+
+
+def heat_rest_summary(now_=None):
+    """The resting level over the last 24 hours, per source: {"zone": {"min", "median", "max", "samples"}, "chip":
+    ...}, or {} when nothing is kept. The median is the median of the hours' medians (whole degrees): close, not
+    exact, so the file stays tiny. "fixed_zone": the zone barely moves (under 1 degree) while the chip moves more
+    than 5: it looks like a fixed value or a trip point, not the chip."""
+    d = _read_json(path("heat-rest.json"), {}) or {}
+    if d.get("host") != socket.gethostname():
+        return {}
+    t = time.time() if now_ is None else now_
+    hour = int(t // 3600)
+    n = 1 + len(HEAT_REST_SOURCES)
+    rows = [x for x in d.get("hours") or [] if isinstance(x, list) and len(x) == n and isinstance(x[0], int)
+            and 0 <= hour - x[0] < HEAT_REST_HOURS]
+    cur = d.get("cur")
+    if isinstance(cur, dict) and isinstance(cur.get("hour"), int) and 0 <= hour - cur["hour"] < HEAT_REST_HOURS:
+        done = _heat_rest_close(cur)
+        if done:
+            rows.append(done)
+    out = {}
+    for i, (name, _) in enumerate(HEAT_REST_SOURCES, 1):
+        xs = [r[i] for r in rows if isinstance(r[i], list) and len(r[i]) == 4]
+        if xs:
+            out[name] = {"min": min(x[0] for x in xs), "median": quantile([x[1] for x in xs], 0.5),
+                         "max": max(x[2] for x in xs), "samples": sum(x[3] for x in xs)}
+    z, c = out.get("zone"), out.get("chip")
+    out["fixed_zone"] = bool(z and c and z["max"] - z["min"] < 1.0 and c["max"] - c["min"] > 5.0)
+    return out
+
+
 HEAT_MISSING = {
     "zone_c": "temperature: not reported by this PC (Windows shows no thermal zone here; many desktops keep it to "
               "the maker's software)",
@@ -2496,10 +2680,16 @@ def heat_command(cfg=None, as_json=False):
         missing["zone_c"] = HEAT_FIXED_WORDS
     if here and h.get("slow"):
         missing = {k: "not read: this PC answered too slowly, so Studio Lock stopped asking" for k in missing}
+    missing.pop("chip_c", None)
+    rest = heat_rest_summary()
     if as_json:
         print(json.dumps({"system": sys.platform, "watch_only": True, "readings": now_,
                           "sources": sorted(h["src"]) if here else [], "zone_fixed": bool(here and
                                                                                           h.get("zone_fixed")),
+                          "zones": (h.get("zones") or {}) if here else {},
+                          "passive_limit": (h.get("passive_limit") or {}) if here else {},
+                          "chip_source": "the integrated graphics die (an APU: the processor package)" if here and
+                          "chip_c" in now_ else None, "resting": rest,
                           "missing": missing, "note": None if here else "heat is read on Windows only for now"},
                          indent=2))
         return 0
@@ -2508,7 +2698,8 @@ def heat_command(cfg=None, as_json=False):
         return 0
     print("Heat and fan on this computer (watch-only: never changes whether a job runs, waits or pauses)")
     print("  " + heat_words(h))
-    shown = (("zone_c", "temperature", "%.1f C", "the hottest thermal zone, which may not be the processor"),
+    shown = (("chip_c", "chip temperature", "%.1f C", "the integrated graphics die, the processor package's own"),
+             ("zone_c", "temperature", "%.1f C", "the hottest thermal zone, which may not be the processor"),
              ("throttle_pct", "held back", "%.0f%%", "processor counters; by heat or power"),
              ("freq_pct", "processor speed", "%.0f%% of its maximum", "processor counters"),
              ("gpu_c", "graphics temperature", "%.1f C", "D3DKMT, as Task Manager"),
@@ -2516,6 +2707,16 @@ def heat_command(cfg=None, as_json=False):
     for k, label, fmt, where in shown:
         if k in now_:
             print("  %-22s %s (%s)" % (label + ":", fmt % now_[k], where))
+    for name, c in sorted((h.get("zones") or {}).items()):
+        print("  %-22s %.1f C%s" % ("zone %s:" % name, c, ", passive limit %.0f%%" % h["passive_limit"][name]
+                                    if name in (h.get("passive_limit") or {}) else ""))
+    if rest.get("zone") or rest.get("chip"):
+        print("  resting (no jobs, last 24 h): " + ", ".join(
+            "%s %.0f C (%.0f to %.0f)" % (n, rest[k]["median"], rest[k]["min"], rest[k]["max"])
+            for k, n in (("zone", "zone"), ("chip", "chip")) if rest.get(k)))
+        if rest.get("fixed_zone"):
+            print("  zone looks fixed or a trip point: it barely moved (under 1 C) while the chip moved more than "
+                  "5 C, so it isn't the chip's temperature")
     for k in missing:
         print("  " + missing[k])
     return 0
@@ -8001,6 +8202,8 @@ def dashboard_serve(cfg_path, port, launched=False):
     try:
         while not page.idle():
             time.sleep(1)
+            if IS_WIN and not 0 <= time.time() - _HEAT_REST.get("t", -1e12) < HEAT_REST_SECONDS:
+                heat_rest_tick(_cfg_quiet(cfg_path))      # the resting heat level (once a minute, never blocking)
             if launched:
                 continue                                # a launch's page is never restarted
             try:
@@ -8026,6 +8229,14 @@ def dashboard_serve(cfg_path, port, launched=False):
 
 
 DASH_LAST = []
+
+
+def _cfg_quiet(cfg_path):
+    """The config for a background look, or {} when it can't be read (never an exit)."""
+    try:
+        return load_config(cfg_path or config_path())
+    except SystemExit:
+        return {}
 
 
 class ServicePage:
@@ -11930,7 +12141,8 @@ def service_pass(cfg):
             ticket_note(t, got)
 
 
-SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg)), ("cleanup", lambda cfg: leftovers_now(cfg))]
+SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg)), ("cleanup", lambda cfg: leftovers_now(cfg)),
+                 ("rest_heat", lambda cfg: heat_rest_tick(cfg))]
 
 
 def service_run(env_file=None, seconds=None):
