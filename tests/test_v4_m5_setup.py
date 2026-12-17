@@ -639,10 +639,10 @@ class SetupAndUndoMore(SetupBase):
                     self.assertNotIn(bad, text)
         if os.name == "nt":
             return                                                              # a drive path is never plain here
-        with mock.patch.object(sl, "SCRIPT_FILE", "/home/me/odd/studio_lock.py"), \
-                mock.patch.object(sl, "IS_WIN", False):
+        plain = os.path.join(self.root, "odd", "studio_lock.py")
+        with mock.patch.object(sl, "SCRIPT_FILE", plain), mock.patch.object(sl, "IS_WIN", False):
             text = sl.setup_risk_advice("script", "it is in a temporary folder")
-        self.assertIn("cp /home/me/odd/studio_lock.py ~/studio-lock/", text)        # a plain path: a command
+        self.assertIn("cp %s ~/studio-lock/" % os.path.realpath(plain), text)      # a plain path: a command
 
     def test_the_service_refuses_unsafe_values(self):
         evil = os.path.join(self.root, 'sl"\nExecStartPre=/bin/touch PWNED\n#')
