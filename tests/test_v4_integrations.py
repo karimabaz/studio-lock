@@ -135,15 +135,22 @@ class WrittenInOneGo(InHome):
         with open(dest, "w") as f:
             f.write("old")
         seen = []
-        real = sl.replace_retry
+        real_rename, real_retry = os.rename, sl.replace_retry
 
-        def spy(tmp, d):
-            with open(d) as f:
-                seen.append((os.path.dirname(tmp), f.read()))          # until the rename, readers see the old file
-            real(tmp, d)
-        with mock.patch.object(sl, "replace_retry", spy):
+        def look():
+            with open(dest) as f:
+                seen.append(f.read())                    # until the rename, readers see the old file
+
+        def by_fd(a, b, **k):
+            look()
+            return real_rename(a, b, **k)
+
+        def by_name(a, b):
+            look()
+            return real_retry(a, b)
+        with mock.patch.object(sl.os, "rename", by_fd), mock.patch.object(sl, "replace_retry", by_name):
             sl.write_out(dest, "new text\n")
-        self.assertEqual(seen, [(self.out, "old")])
+        self.assertEqual(seen, ["old"])
         with open(dest) as f:
             self.assertEqual(f.read(), "new text\n")
         self.assertEqual(os.listdir(self.out), ["studio_lock.prom"])  # no temporary file left
@@ -152,7 +159,8 @@ class WrittenInOneGo(InHome):
         dest = os.path.join(self.out, "r.json")
         with open(dest, "w") as f:
             f.write("old")
-        with mock.patch.object(sl, "replace_retry", side_effect=OSError("disk full")):
+        with mock.patch.object(sl, "replace_retry", side_effect=OSError("disk full")), \
+                mock.patch.object(sl.os, "rename", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 sl.write_out(dest, "new")
         with open(dest) as f:
@@ -399,6 +407,123 @@ class NoIntegrationRunner(InHome):
         self.assertFalse(os.path.exists(os.path.join(self.home, "integrations.json")))
 
 
+class RedactBeforeCutting(InHome):
+    """Fix round: a secret is redacted before any cut (the long-string rule needs the whole token)."""
+    TOKEN = "Zq8vR2mN7xKp4LwT9bYc3HfJ6dGs1AeU5oPi"
+
+    def test_redact_and_clip(self):
+        long = "x " * 995 + "y" + self.TOKEN
+        self.assertNotIn(self.TOKEN[:12], sl.redact(long))           # cut off at 2000 characters: still hidden
+        owner = "agent-" + "a" * 24 + " " + self.TOKEN
+        self.assertNotIn(self.TOKEN[:12], sl.clip(owner, 60))
+        self.assertNotIn(self.TOKEN[:12], repr(sl._week(7, rows=[
+            {"kind": "released", "owner": owner, "held_minutes": 5}])["owners"]))
+
+    def test_an_owner_and_a_job_from_the_command_line(self):
+        owner = "agent-" + "a" * 24 + " " + self.TOKEN
+        job = "x" * 180 + " deploy " + self.TOKEN
+        code, out = self.cli("run", "--owner", owner, "--job", job, "--minutes", "1", "--", sys.executable, "-c",
+                             "pass")
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("report")
+        self.assertNotIn(self.TOKEN[:12], out)
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            jobs = [json.loads(x).get("job") for x in f if x.strip()]
+        self.assertTrue([j for j in jobs if j and "deploy" in j])
+        self.assertFalse([j for j in jobs if j and self.TOKEN[:12] in j])
+
+
+class ReportFilesFixRound(InHome):
+    def test_live_numbers_alone_are_written_at_most_once_a_minute(self):
+        self.board()
+        cpu = iter(range(1, 1000))
+        with mock.patch.object(sl, "quick_live", lambda: {"cpu": float(next(cpu)), "avail_gb": 1.0, "gpu": None}):
+            self.assertTrue(sl.refresh_report_files(self.cfg))
+            self.assertFalse(sl.refresh_report_files(self.cfg))      # only the live reading moved
+            sl._REPORT_FILES["written"] -= 61
+            self.assertTrue(sl.refresh_report_files(self.cfg))
+
+    def test_no_processor_sample_no_graphics_probe_no_reading_written(self):
+        self.board(holds=[self.hold(6, id="h1", owner="web", job="render", gpu=True)])
+        boom = mock.Mock(side_effect=AssertionError("a probe ran"))
+        with mock.patch.object(sl, "gpu_percent", boom), mock.patch.object(sl, "cpu_percent", boom), \
+                mock.patch.object(sl, "gpu_cards", boom), mock.patch.object(sl, "keep_reading", boom), \
+                mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": ""}):
+            sl.refresh_report_files(self.cfg, force=True)
+            sl.refresh_report_files(self.cfg, force=True)
+        boom.assert_not_called()
+
+    def test_windows_programs_start_without_a_window(self):
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl.subprocess, "run") as run:
+            sl.run_quiet(["typeperf"], capture_output=True)
+            sl.run_quiet(["x"], creationflags=0x4000)
+        self.assertEqual(run.call_args_list[0].kwargs["creationflags"], 0x08000000)
+        self.assertEqual(run.call_args_list[1].kwargs["creationflags"], 0x08000000 | 0x4000)
+        with open(sl.__file__, encoding="utf-8") as f:
+            self.assertEqual(f.read().count("subprocess.run("), 1)   # only inside run_quiet
+
+    def test_a_clock_set_back_never_stops_the_refresh(self):
+        sl._REPORT_FILES["t"] = time.time() + 3600
+        with mock.patch.object(sl, "refresh_report_files") as refresh:
+            sl.report_files_tick(self.cfg)
+            sl._REPORT_FILES["thread"].join(5)
+        refresh.assert_called_once()
+
+    def test_a_planted_file_at_the_temporary_name_is_left_alone(self):
+        self.board()
+        rj = sl.report_files()[0]
+        fixed = mock.Mock(hex="abcdef" + "0" * 26)
+        planted = rj + ".tmp.%d.abcdef" % os.getpid()
+        with open(planted, "w") as f:
+            f.write("not mine")
+        with mock.patch.object(sl.uuid, "uuid4", return_value=fixed):
+            with self.assertRaises(OSError):
+                sl.refresh_report_files(self.cfg, force=True)
+        self.assertEqual(read(planted), "not mine")
+
+
+class OutNeverOverStudioLocksFiles(InHome):
+    def test_its_files_outside_the_home_are_refused(self):
+        hist, cfg = os.path.join(self.out, "history.jsonl"), os.path.join(self.out, "config.json")
+        for p in (hist, cfg):
+            with open(p, "w") as f:
+                f.write("keep")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_HISTORY": hist, "STUDIO_LOCK_CONFIG": cfg}):
+            for p in (hist, cfg):
+                with self.assertRaises(OSError):
+                    sl.write_out(p, "x")
+                self.assertEqual(read(p), "keep")
+
+    @unittest.skipIf(os.name == "nt", "links")
+    def test_a_link_or_hard_link_never_leads_into_them(self):
+        hist = os.path.join(self.out, "history.jsonl")
+        with open(hist, "w") as f:
+            f.write("keep")
+        os.link(hist, os.path.join(self.out, "twin"))
+        os.symlink(self.home, os.path.join(self.out, "door"))
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_HISTORY": hist}):
+            with self.assertRaises(OSError):
+                sl.write_out(os.path.join(self.out, "twin"), "x")      # the same file by another name
+            with self.assertRaises(OSError):
+                sl.write_out(os.path.join(self.out, "door", "report.json"), "x")
+            with self.assertRaises(OSError):
+                sl.write_out(os.path.join(self.out, "door", "..", os.path.basename(self.home), "x.json"), "x")
+        self.assertEqual(read(hist), "keep")
+
+    @unittest.skipIf(os.name == "nt", "POSIX: everything inside the opened folder")
+    def test_the_write_happens_inside_the_opened_folder(self):
+        calls, real = [], os.open
+
+        def spy(p, flags, *a, **k):
+            calls.append((p, k.get("dir_fd")))
+            return real(p, flags, *a, **k)
+        with mock.patch.object(sl.os, "open", spy):
+            sl.write_out(os.path.join(self.out, "r.prom"), "x")
+        i = [c[0] for c in calls].index(os.path.realpath(self.out))
+        self.assertTrue(calls[i + 1][0].startswith("r.prom.tmp."))
+        self.assertIsNotNone(calls[i + 1][1])            # the temporary file: opened relative to that folder
+
+
 class AgentHelp(Base):
     def test_agents_are_told_how_to_integrate(self):
         code, out = self.cli("agent-help")
@@ -412,6 +537,15 @@ class AgentHelp(Base):
         for words in ("report --where", "report.json", "report.prom", "never runs it"):
             self.assertIn(words, " ".join(guide.split()))
         self.assertNotIn("integrate add", guide)
+        flat = " ".join(guide.split())
+        for words in ("readable only by the person", "Ask the person in chat before creating a scheduled task",
+                      "pythonw.exe", "/api/push/"):
+            self.assertIn(words, flat)
+        for words in ("writable only by", "permission prompt is the person's yes"):
+            self.assertNotIn(words, flat)
+        cron = [x for x in guide.splitlines() if x.strip().startswith("* * * * *")]
+        self.assertEqual(len(cron), 1)
+        self.assertIn("report.json", cron[0])                # the cron line is whole, on one line
         self.assertFalse(any(ch in guide for ch in ("\u2014", "\u2013")))
 
 

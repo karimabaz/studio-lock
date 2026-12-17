@@ -13,8 +13,10 @@ of the person's own, outside Studio Lock.
   `--out FILE` writes it to a file once, in one go (a temporary file, then a rename), never inside Studio Lock's own
   folder.
 - **The report files.** `studio_lock report --where` prints two paths in Studio Lock's own folder: `report.json` (the
-  JSON) and `report.prom` (the Prometheus text). The background service keeps them fresh: it rewrites them when the
-  report changed, at most every 10 seconds, each in one go, so a reader never sees half a file. Their place is fixed;
+  JSON) and `report.prom` (the Prometheus text). The background service keeps them fresh: it rewrites them when who
+  runs or waits, the devices, the switch or anything else in the report changed (checked every 10 seconds), and at
+  least once a minute for the live numbers (processor, memory, disk), each in one go, so a reader never sees half a
+  file. Their place is fixed;
   nobody can point them somewhere else. They are private to the user (like every file of Studio Lock's), so a reader
   has to run as the same user as the agents. The service starts at login once the person installs it
   (`studio_lock service install`, at their own terminal); without it the files are missing or old, and each says when
@@ -24,6 +26,8 @@ of the person's own, outside Studio Lock.
   need the page's key, as `x-studio-token: KEY` or `Authorization: Bearer KEY` (it is in the address the dashboard
   prints), and they refuse any `Host` but `127.0.0.1:PORT` and `localhost:PORT` and any request another website's page
   makes. **The key is new each time the dashboard starts**, so anything that stores it stops working at the next start.
+  A tool that needs it keeps it only in a file readable only by the person (`chmod 600` on Mac and Linux, an ACL for
+  the user alone on Windows), never in a shared config, a log or version control.
   The page's own routes (`/api/status`, `/api/history`, `/api/why`, `/api/cleanup`, `/api/settings`) are unredacted
   and for the page only: other programs never read them.
 
@@ -76,7 +80,8 @@ Or `command: "cat /home/me/.studio-lock/report.json"` (the path `report --where`
 
 Point their custom JSON or file widget at `report.json` when they run on this computer as the same user. Otherwise
 they can poll `/api/report` with the header `x-studio-token: KEY` while the dashboard runs, knowing the key changes at
-every start. When neither fits, push (below) into something they already read, such as Uptime Kuma's push monitor.
+every start (keep it as above: in a file readable only by the person). When neither fits, push (below) into
+something they already read, such as Uptime Kuma's push monitor (its own recipe is below).
 
 ## Push, only when a dashboard can't pull
 
@@ -85,10 +90,10 @@ with the operating system's own scheduler. Say it plainly to the person:
 
 - **This is the person's own scheduled task, outside Studio Lock.** Studio Lock never runs it, never knows about it,
   and has no command for it.
-- **The agent's own permission prompt is the person's yes.** Creating a scheduled task is a change to the person's
-  computer: ask before you do it, show the exact files and command, and stop if they say no.
+- **Ask the person in chat before creating a scheduled task**, even when your tool would approve it by itself. It is
+  a change to the person's computer: show the exact files and command, and stop if they say no.
 - Keep the script small: one file, standard library only, run with Python's `-I`; the address it posts to as an
-  argument; its token in a file beside it, writable only by the person and out of version control; exit 0 when it
+  argument; its token in a file beside it, readable only by the person and out of version control; exit 0 when it
   worked; problems on standard error.
 
 ### The worked example: a hosted dashboard
@@ -160,13 +165,62 @@ Every minute is plenty: the file changes at most every 10 seconds. Use full path
   `OnBootSec=60`, then `systemctl --user enable --now studio-lock-push.timer`.
 - **macOS, a launchd agent:** `~/Library/LaunchAgents/com.example.studio-lock-push.plist` with the same
   `ProgramArguments` and `StartInterval` 60, then `launchctl bootstrap gui/$(id -u) THAT_FILE`.
-- **Windows, Task Scheduler:** `schtasks /Create /TN "Studio Lock push" /SC MINUTE /MO 1 /TR "\"C:\Program
-  Files\Python313\python.exe\" -I C:\Users\me\dash\push_studio_lock.py https://admin.example.com/api/studio-lock
-  C:\Users\me\.studio-lock\report.json"`.
-- **cron:** `* * * * * /usr/bin/python3 -I /home/me/dash/push_studio_lock.py https://admin.example.com/api/studio-lock
-  /home/me/.studio-lock/report.json`.
+- **Windows, Task Scheduler** (`pythonw.exe`, so no window opens each minute):
+
+  ```
+  schtasks /Create /TN "Studio Lock push" /SC MINUTE /MO 1 /TR "\"C:\Program Files\Python313\pythonw.exe\" -I C:\Users\me\dash\push_studio_lock.py https://admin.example.com/api/studio-lock C:\Users\me\.studio-lock\report.json"
+  ```
+
+- **cron** (one line):
+
+  ```
+  * * * * * /usr/bin/python3 -I /home/me/dash/push_studio_lock.py https://admin.example.com/api/studio-lock /home/me/.studio-lock/report.json
+  ```
 
 To stop it, remove the scheduled task; Studio Lock is not involved either way.
+
+### Uptime Kuma's push monitor
+
+A Push monitor takes a GET to its own URL, with its token in the path: `https://kuma.example.com/api/push/TOKEN`. Keep
+the whole URL in a file beside the script, readable only by the person, and schedule the script like the one above.
+It reports "down" while the glass is broken or a job has waited over 30 minutes:
+
+```python
+#!/usr/bin/env python3
+"""Studio Lock to an Uptime Kuma push monitor: kuma_push.py REPORT_JSON (the push URL in kuma_push.url beside it).
+Run by the person's own scheduled task, with python3 -I; talks only to that URL's host, with no redirects or proxy."""
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kuma_push.url"), encoding="utf-8") as f:
+    push = f.read().strip()
+u = urllib.parse.urlsplit(push)
+if u.scheme != "https" or not u.hostname or "/api/push/" not in u.path:
+    sys.exit("kuma: the push URL must be https://HOST/api/push/TOKEN")
+with open(sys.argv[1], encoding="utf-8") as f:
+    s = json.load(f)
+longest = max([w.get("minutes") or 0 for w in s.get("waiting", [])] or [0])
+bad = s.get("lockdown") or longest > 30
+msg = "lockdown" if s.get("lockdown") else "%d running, %d waiting" % (len(s["running"]), len(s["waiting"]))
+url = "%s://%s%s?%s" % (u.scheme, u.netloc, u.path, urllib.parse.urlencode({"status": "down" if bad else "up",
+                                                                           "msg": msg}))
+opener = urllib.request.build_opener(NoRedirects, urllib.request.ProxyHandler({}))
+try:
+    with opener.open(url, timeout=15) as r:
+        sys.exit(0 if r.status == 200 and urllib.parse.urlsplit(r.geturl()).hostname == u.hostname else 1)
+except (urllib.error.URLError, OSError) as e:
+    sys.exit("kuma: %s" % getattr(e, "reason", e))
+```
 
 ## The data
 
@@ -232,8 +286,9 @@ Every metric is a gauge with a `machine` label (the report's `machine.id`). Thes
   `report.json` and `report.prom`. The rest is private and changes between versions.
 - Never open the dashboard's port to the network (no port forwarding, no `0.0.0.0`, no tunnel). For a remote
   dashboard, push.
-- Never store, print or log the dashboard's key, `person.key` or the dashboard's own token; a push script reads its
-  token from a file beside it.
+- Never print or log the dashboard's key, `person.key` or the dashboard's own token, and never put one in a shared
+  config or version control. Where a tool needs the dashboard's key or a token, keep it only in a file readable only
+  by the person (`chmod 600`, or an ACL for the user alone on Windows).
 - Never point a widget or another program at the page's own routes (`/api/status`, `/api/history`, `/api/why`,
   `/api/cleanup`, `/api/settings`: unredacted).
 - Never make Studio Lock itself call out or run anything for a dashboard. It has no such command.

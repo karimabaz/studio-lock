@@ -103,6 +103,17 @@ NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # ---------------------------------------------------------------- places and small helpers
 
+NO_WINDOW = 0x08000000      # Windows' CREATE_NO_WINDOW
+
+
+def run_quiet(*args, **kw):
+    """subprocess.run, and on Windows with no console window: the service runs under pythonw, where every console
+    program it started (typeperf, nvidia-smi, taskkill, schtasks, a tool's own unload command) would flash one."""
+    if IS_WIN:
+        kw["creationflags"] = kw.get("creationflags", 0) | NO_WINDOW
+    return subprocess.run(*args, **kw)
+
+
 def home_dir():
     return os.path.abspath(os.path.expanduser(os.environ.get("STUDIO_LOCK_HOME") or "~/.studio-lock"))
 
@@ -445,12 +456,12 @@ def list_processes():
         if IS_WIN:
             ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
                   "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name) $($_.CommandLine)\" }")
-            out = subprocess.run([exe("powershell") or "powershell", "-NoProfile", "-Command", ps],
+            out = run_quiet([exe("powershell") or "powershell", "-NoProfile", "-Command", ps],
                                  capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=20).stdout
             rows = [line.split("\t", 2) for line in out.splitlines()]
         else:
-            out = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True,
+            out = run_quiet(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=20).stdout
             rows = [line.strip().split(None, 2) for line in out.splitlines()]
     except (OSError, subprocess.TimeoutExpired):
@@ -678,7 +689,7 @@ def adb_devices():
     if not shutil.which("adb"):
         return []
     try:
-        out = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True, timeout=30).stdout
+        out = run_quiet(["adb", "devices", "-l"], capture_output=True, text=True, timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
     return parse_adb(out)
@@ -697,7 +708,7 @@ def parse_adb(out):
 def emulator_avd(serial):
     """A running Android emulator's AVD name (its stable name, unlike its port), or ""."""
     try:
-        out = subprocess.run(["adb", "-s", serial, "emu", "avd", "name"], capture_output=True, text=True,
+        out = run_quiet(["adb", "-s", serial, "emu", "avd", "name"], capture_output=True, text=True,
                              timeout=10).stdout.splitlines()
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -719,7 +730,7 @@ def simulators():
     if sys.platform != "darwin" or not shutil.which("xcrun"):
         return []
     try:
-        out = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True,
+        out = run_quiet(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True,
                              timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -730,7 +741,7 @@ def ios_devices():
     if not shutil.which("idevice_id"):
         return []
     try:
-        out = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True, timeout=30).stdout
+        out = run_quiet(["idevice_id", "-l"], capture_output=True, text=True, timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
     return [line.strip() for line in out.splitlines() if line.strip()]
@@ -1012,7 +1023,7 @@ def _hw_linux():
 
 
 def _hw_json(cmd, timeout):
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    r = run_quiet(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     return json.loads(r.stdout or "{}")
 
 
@@ -1095,7 +1106,7 @@ def _hw_mac():
         tmp = path("devicectl.json")
         try:
             os.makedirs(home_dir(), exist_ok=True)
-            subprocess.run([xcrun, "devicectl", "list", "devices", "--json-output", tmp], capture_output=True,
+            run_quiet([xcrun, "devicectl", "list", "devices", "--json-output", tmp], capture_output=True,
                            timeout=15)
             with open(tmp, encoding="utf-8") as f:
                 phones = parse_devicectl(json.load(f))
@@ -1268,7 +1279,7 @@ def _hw_windows():
         rows = _win_pnp_rows()
     except Exception as e:                                  # the slower built-in tool still works
         log_event("hardware_fallback", why="%s: %s" % (type(e).__name__, e))
-        r = subprocess.run([exe("pnputil") or "pnputil", "/enum-devices", "/connected"], capture_output=True,
+        r = run_quiet([exe("pnputil") or "pnputil", "/enum-devices", "/connected"], capture_output=True,
                            text=True, encoding="utf-8", errors="replace", timeout=20)
         rows = parse_pnputil(r.stdout)
     return classify_pnp(rows)
@@ -1603,10 +1614,10 @@ def _mem():
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"     # full paths: works even with a bare PATH
             vm_stat = shutil.which("vm_stat") or "/usr/bin/vm_stat"
             if not _MAC_MEMSIZE:                        # the size never changes while running: asked once
-                _MAC_MEMSIZE.append(int(subprocess.run([sysctl, "-n", "hw.memsize"], capture_output=True, text=True,
+                _MAC_MEMSIZE.append(int(run_quiet([sysctl, "-n", "hw.memsize"], capture_output=True, text=True,
                                                        timeout=5).stdout.strip()) / 2 ** 30)
             total = _MAC_MEMSIZE[0]
-            vm = subprocess.run([vm_stat], capture_output=True, text=True, timeout=5).stdout
+            vm = run_quiet([vm_stat], capture_output=True, text=True, timeout=5).stdout
             page = int(re.search(r"page size of (\d+)", vm).group(1))
             pages = sum(int(re.search(r"%s:\s+(\d+)" % k, vm).group(1)) for k in
                         ("Pages free", "Pages inactive", "Pages speculative"))
@@ -1637,7 +1648,7 @@ def mem_state():
                 out["pressure"] = "critical" if used > 0.95 else "warning" if used > 0.85 else "normal"
         elif sys.platform == "darwin":
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
-            level = subprocess.run([sysctl, "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True,
+            level = run_quiet([sysctl, "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True,
                                    text=True, timeout=5).stdout.strip()
             out["pressure"] = {"1": "normal", "2": "warning", "4": "critical"}.get(level)
         else:
@@ -1721,14 +1732,14 @@ def gpu_percent():
                     return round(min(100.0, sum(got.values())), 1)
             except Exception:
                 pass                                    # typeperf, as before
-            out = subprocess.run([exe("typeperf") or "typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage",
+            out = run_quiet([exe("typeperf") or "typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage",
                                   "-sc", "2"],
                                  capture_output=True, text=True, timeout=8).stdout.splitlines()
             rows = [line for line in out if line.startswith('"') and not line.startswith('"(PDH')]
             vals = [float(v.strip('"')) for v in rows[-1].split(",")[1:] if re.match(r'^"?[\d.]+"?$', v)]
             return round(min(100.0, sum(vals)), 1) if vals else 0.0
         if exe("nvidia-smi"):
-            out = subprocess.run([exe("nvidia-smi"), "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            out = run_quiet([exe("nvidia-smi"), "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
                                  capture_output=True, text=True, timeout=8).stdout.split()
             return float(out[0]) if out else None
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
@@ -1992,7 +2003,7 @@ def _mac_start(pid):
         if n == 0 and ctypes.get_errno() == 3:          # ESRCH: no such process
             return None
     try:
-        out = subprocess.run([shutil.which("ps") or "/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
+        out = run_quiet([shutil.which("ps") or "/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
                              capture_output=True, text=True, timeout=5, env=dict(os.environ, LC_ALL="C")).stdout
         t = datetime.datetime.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y")
         return int(time.mktime(t.timetuple())) * 1000000
@@ -3967,7 +3978,7 @@ def proc_table():
                 text = ("%s %s" % (exe, _win_cmdline(pid))).strip() if low in WIN_FULL_TEXT else exe
                 t[pid] = [ppid, None, _win_rss(pid) if daemon_name(text) else None, text]
         elif sys.platform == "darwin":
-            out = subprocess.run([shutil.which("ps") or "/bin/ps", "-Ao", "pid=,ppid=,pgid=,rss=,time=,args="],
+            out = run_quiet([shutil.which("ps") or "/bin/ps", "-Ao", "pid=,ppid=,pgid=,rss=,time=,args="],
                                  capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=10).stdout
             for line in out.splitlines():
@@ -4255,7 +4266,7 @@ def tcp_info(pids):
             return out
         if sys.platform == "darwin":
             lsof = shutil.which("lsof") or "/usr/sbin/lsof"
-            got = subprocess.run([lsof, "-nP", "-a", "-p", ",".join(str(p) for p in sorted(pids)), "-iTCP",
+            got = run_quiet([lsof, "-nP", "-a", "-p", ",".join(str(p) for p in sorted(pids)), "-iTCP",
                                   "-sTCP:LISTEN,ESTABLISHED", "-FpnT"], capture_output=True, text=True,
                                  timeout=10).stdout
             p = name = None
@@ -4314,7 +4325,7 @@ def conn_on_ports(ports):
         if IS_WIN:
             return any(st == 5 and port in ports for st, port, _ in _win_tcp_rows())
         if sys.platform == "darwin":
-            got = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED",
+            got = run_quiet([shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED",
                                   "-Fn"], capture_output=True, text=True, timeout=10).stdout
             return any(x[:1] == "n" and "->" in x and x[1:].split("->")[0].rsplit(":", 1)[-1] in {str(p) for p in ports}
                        for x in got.split("\n"))
@@ -4386,7 +4397,7 @@ def marked(pids, token, unread=None):
     if sys.platform == "darwin":
         for i in range(0, len(pids), 200):              # only these pids: never every process's environment
             try:
-                text = subprocess.run([shutil.which("ps") or "/bin/ps", "-E", "-ww", "-o", "pid=,command=", "-p",
+                text = run_quiet([shutil.which("ps") or "/bin/ps", "-E", "-ww", "-o", "pid=,command=", "-p",
                                        ",".join(map(str, pids[i:i + 200]))], capture_output=True, text=True,
                                       encoding="utf-8", errors="replace", timeout=10).stdout
             except (OSError, subprocess.TimeoutExpired):
@@ -4547,7 +4558,7 @@ def _stop_tree(tree):
     signaled = list(alive)
     if IS_WIN and alive:                                # politely: taskkill without /F asks each to close
         try:
-            subprocess.run([exe("taskkill") or "taskkill"] + [x for p in alive for x in ("/PID", str(p))],
+            run_quiet([exe("taskkill") or "taskkill"] + [x for p in alive for x in ("/PID", str(p))],
                            capture_output=True,
                            timeout=15)
         except (OSError, subprocess.TimeoutExpired):
@@ -5097,7 +5108,7 @@ def week(days=7):
 def _week(days, rows=None):
     owners, down = {}, 0.0
     for r in (read_history(days=days) if rows is None else rows):
-        o = owners.setdefault(str(r.get("owner") or "?")[:60], {"jobs": 0, "hours": 0.0, "waited_minutes": 0.0,
+        o = owners.setdefault(clip(r.get("owner") or "?", 60), {"jobs": 0, "hours": 0.0, "waited_minutes": 0.0,
                                                                 "ran_long": 0, "failed": 0, "stuck": 0})
         k = r.get("kind")
         if k == "released":
@@ -5117,11 +5128,12 @@ def _week(days, rows=None):
     return {"days": days, "owners": owners, "down_minutes": round(down)}
 
 
-def snapshot(cfg, offers=False):
-    """Everything the dashboard shows, as plain JSON. The schema is in DASHBOARD.md."""
+def snapshot(cfg, offers=False, quick=False):
+    """Everything the dashboard shows, as plain JSON. The schema is in DASHBOARD.md. quick (the service's report
+    files): no new processor sample and no graphics probe; readings come from counters and caches only."""
     b = board_now()
     m, (cpu, mem, gpu) = machine(cfg), booked(b)
-    lv = live(with_gpu=True)
+    lv = quick_live() if quick else live(with_gpu=True)
     t = now()
     pr = load_priorities()
     beside = pr["data"].get("stuck_beside_minutes")
@@ -5161,7 +5173,8 @@ def snapshot(cfg, offers=False):
                         "held_by": {"owner": h["owner"], "job": shown_job(h["job"]), "since": h["started"]}
                         if h else None})
     ds, ident = disk_state(), machine_identity(cfg)
-    gfx = gpu_cards() if any(h.get("gpu") for h in b["holds"]) or gpu else {"cards": [], "unified": None}
+    gfx = (_GPU.get("v") if quick else gpu_cards()) if any(h.get("gpu") for h in b["holds"]) or gpu else None
+    gfx = gfx or {"cards": [], "unified": None}
     gfx = dict(gfx, cards=[dict({k: (round(v, 1) if isinstance(v, float) else v) for k, v in c_.items()
                                  if k in ("id", "name", "total_gb", "used_gb")},
                                 booked_gb=round(sum(float(h.get("gpu_gb") or 0) for h in b["holds"]
@@ -5337,7 +5350,7 @@ def metrics_compute(rows, by="owner"):
     groups, every = {}, _metric_group()
 
     def key(r):
-        return str((r.get("project") if by == "project" and r.get("project") else r.get("owner")) or "?")[:60]
+        return clip((r.get("project") if by == "project" and r.get("project") else r.get("owner")) or "?", 60)
 
     def each(r):
         k = key(r)
@@ -5477,7 +5490,7 @@ def export_month(month, out=None):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
     rows = [r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)]
     m = metrics_compute(rows, "owner")
-    jobs = [{"owner": scrub_home(str(r.get("owner") or "?")[:60]), "project": scrub_home(r.get("project")),
+    jobs = [{"owner": scrub_home(clip(r.get("owner") or "?", 60)), "project": scrub_home(r.get("project")),
              "job": scrub_home(redact(r.get("job"), names=True))[:80],
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
@@ -6203,7 +6216,7 @@ def windows_path(p):
     if w:
         return w
     try:
-        r = subprocess.run(["wslpath", "-w", p], capture_output=True, text=True, timeout=10)
+        r = run_quiet(["wslpath", "-w", p], capture_output=True, text=True, timeout=10)
         return r.stdout.strip() or None if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -6873,7 +6886,7 @@ def _idle_seconds():
             return ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
         return None
     if sys.platform == "darwin":
-        out = subprocess.run([shutil.which("ioreg") or "/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
+        out = run_quiet([shutil.which("ioreg") or "/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
                              capture_output=True, text=True, timeout=5).stdout
         m = re.search(r'"HIDIdleTime" = (\d+)', out)
         return int(m.group(1)) / 1e9 if m else None
@@ -6881,12 +6894,12 @@ def _idle_seconds():
     if not lc:
         return None
     best = None
-    for line in subprocess.run([lc, "list-sessions", "--no-legend"], capture_output=True, text=True,
+    for line in run_quiet([lc, "list-sessions", "--no-legend"], capture_output=True, text=True,
                                timeout=5).stdout.splitlines():
         f = line.split()
         if len(f) < 2 or not f[1].isdigit() or int(f[1]) != os.getuid():
             continue
-        p = dict(x.split("=", 1) for x in subprocess.run(
+        p = dict(x.split("=", 1) for x in run_quiet(
             [lc, "show-session", f[0], "-p", "Type", "-p", "IdleHint", "-p", "IdleSinceHint"], capture_output=True,
             text=True, timeout=5).stdout.splitlines() if "=" in x)
         since = int(p.get("IdleSinceHint") or 0)
@@ -7262,12 +7275,24 @@ def _long(m, names):
     return "***"
 
 
+TAIL_RUN = re.compile(r"[\w+/=#.-]+$")
+
+
+def clip(text, most, names=False):
+    """Text cut to `most` characters for showing or storing, redacted first: a secret is never cut short of the long-
+    string rule (a 36-character token cut to 31 would look like a name)."""
+    return redact(text, names=names)[:most]
+
+
 def redact(text, names=False):
     """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
     URL, the value after a token, key or password flag, mysql's -pPASSWORD, sshpass's -p PASSWORD, well-known key
     prefixes, and any long unbroken string (with `names`, not a file or class name: see _long). Long text is cut first, so this stays
     fast."""
-    text = str(text or "")[:REDACT_MAX]
+    full = str(text or "")
+    text = full[:REDACT_MAX]
+    if len(full) > REDACT_MAX:                          # a run of token characters cut off here may be part of a secret
+        text = TAIL_RUN.sub("***", text)
     for rx in SECRET_RES[:-1]:
         text = rx.sub(lambda m: (m.group(1) or "") + "***" + ("@" if m.group(0).endswith("@") else ""), text)
     text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
@@ -7288,7 +7313,7 @@ def zero_flags(a, command):
     if not a.task_type:                                 # v3 callers who name the job keep v3's default type
         a.task_type = infer_type(command) if v4_owner(a.owner) or not (a.job or a.minutes) else "other"
     if not a.job:                                       # the fingerprint itself stays exact (it matches the kit's)
-        a.job = redact(cmd_key or " ".join(command)[:80], names=bool(cmd_key))
+        a.job = redact(cmd_key, names=True) if cmd_key else clip(" ".join(command), 80)
     if a.minutes is None:
         got = learned_v4(a.owner, a.task_type, a.job, cmd_key) if v4_owner(a.owner) else None
         if not got:
@@ -8923,7 +8948,7 @@ def mcp_call(name, args):
                                              and 0 < mins <= MAX_HOLD_MINUTES):
                     raise ValueError("minutes is a number from 1 to %d" % MAX_HOLD_MINUTES)
                 a = argparse.Namespace(origin="mcp", owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
-                                       job=(args.get("job") or "")[:JOB_MAX] or None, minutes=mins,
+                                       job=clip(args.get("job") or "", JOB_MAX, names=True) or None, minutes=mins,
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
                                        resources=res, cpu=None, mem=None, gpu=False,
                                        priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
@@ -9359,7 +9384,7 @@ def service_command(a):
     bad = []
     for c in plan[a.action]:
         try:
-            p = subprocess.run(c, capture_output=True, text=True, timeout=60)
+            p = run_quiet(c, capture_output=True, text=True, timeout=60)
             if p.returncode != 0 and c[1:2] not in (["bootout"], ["/End"]):    # not running yet is fine
                 bad.append("%s: %s" % (" ".join(c[:3]), (p.stderr or p.stdout).strip()[:200]))
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -9383,7 +9408,7 @@ def service_command(a):
 
 def _win_task_exists():
     try:
-        return subprocess.run(["schtasks", "/Query", "/TN", SERVICE_TASK], capture_output=True,
+        return run_quiet(["schtasks", "/Query", "/TN", SERVICE_TASK], capture_output=True,
                               timeout=20).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -9431,10 +9456,10 @@ def _redacted(v, key=None):
     return v
 
 
-def shared_report(cfg):
+def shared_report(cfg, quick=False):
     """The report every other program gets (`report`, the report files, /api/report, /metrics): the dashboard's JSON, with
     free text that looks like a secret (a token in a job name someone typed) replaced by ***."""
-    return _redacted(snapshot(cfg))
+    return _redacted(snapshot(cfg, quick=quick))
 
 
 METRICS = collections.OrderedDict([   # the Prometheus names: stable (renaming one is a breaking change, as in the JSON)
@@ -9578,30 +9603,90 @@ def report_as(s, fmt="json"):
     return json.dumps(s, indent=1) + "\n"
 
 
+def studio_lock_files():
+    """Studio Lock's own files that can live outside its home (STUDIO_LOCK_CONFIG, STUDIO_LOCK_HISTORY, the kit's owner
+    file), as real paths: `report --out` never writes over one."""
+    cp = config_path()
+    got = {cp, os.path.join(os.path.dirname(cp), "catalog.json"), history_path(), history_path() + ".1", board_path(),
+           board_path() + ".lock"} | set(mode_files())
+    return {os.path.normcase(os.path.realpath(p)) for p in got if p}
+
+
+def _same_file(st, p):
+    try:
+        o = os.stat(p)
+        return (o.st_dev, o.st_ino) == (st.st_dev, st.st_ino) and bool(st.st_ino)
+    except OSError:
+        return False
+
+
+DIR_FD_OK = not IS_WIN and os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd
+
+
 def write_out(dest, text):
-    """`report --out FILE`: write a report file in one go (a temporary file beside it, then a rename), so a reader never
-    sees half of it. Never inside Studio Lock's own folder. The file gets the permissions the person's own shell would
-    give it (their umask), so a collector running as another user (node_exporter) can read it when the umask allows."""
+    """`report --out FILE`: write a report file once, in one go (a temporary file beside it, then a rename), so a reader
+    never sees half of it. Never inside Studio Lock's own folder and never over one of its files. The folder is
+    resolved through links first; on Mac and Linux it is then opened once and everything happens inside that open
+    folder, so it can't be swapped for another between the check and the write (on Windows the check and the write
+    are by name, a small race the person's own programs could use). The file gets the permissions the person's own
+    shell would give it (their umask), so a collector running as another user can read it when the umask allows."""
     dest = os.path.abspath(os.path.expanduser(dest))
-    folder = os.path.dirname(dest)
+    folder, name = os.path.realpath(os.path.dirname(dest)), os.path.basename(dest)
+    dest = os.path.join(folder, name)
+    if not name or name in (".", ".."):
+        raise OSError("name a file, not a folder")
     if not os.path.isdir(folder):
         raise OSError("the folder %s doesn't exist" % folder)
-    if _in_home(dest):
-        raise OSError("%s is inside Studio Lock's own folder; write it somewhere else" % dest)
-    if os.path.lexists(dest) and not os.path.isfile(dest):
-        raise OSError("%s is there and isn't an ordinary file" % dest)
-    tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    if _in_home(dest) or os.path.normcase(os.path.realpath(dest)) in studio_lock_files():
+        raise OSError("%s is in Studio Lock's own folder, or is one of its files; write it somewhere else" % dest)
+    tmp = name + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    by_fd = DIR_FD_OK
+    dfd, created = None, False
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        if by_fd:
+            dfd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            here = os.fstat(dfd)
+            mine = {os.path.realpath(d) for d in (home_dir(), os.path.dirname(board_path()))}
+            if any(_same_file(here, d) for d in mine) or any(
+                    _same_file(here, os.path.join(d, x)) for d in mine if os.path.isdir(d)
+                    for x in os.listdir(d) if os.path.isdir(os.path.join(d, x))):
+                raise OSError("%s is in Studio Lock's own folder; write it somewhere else" % folder)
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                    raise OSError("%s is there and isn't an ordinary file" % dest)
+                if stat.S_ISREG(st.st_mode) and any(_same_file(st, f) for f in studio_lock_files()):
+                    raise OSError("%s is one of Studio Lock's own files; write it somewhere else" % dest)
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, flags, 0o600, dir_fd=dfd)
+        else:
+            if os.path.lexists(dest) and not os.path.isfile(dest):
+                raise OSError("%s is there and isn't an ordinary file" % dest)
+            fd = os.open(os.path.join(folder, tmp), flags, 0o600)
+        created = True                                  # only a file this call made is ever removed
         with os.fdopen(fd, "wb") as f:
             if not IS_WIN:
                 os.fchmod(f.fileno(), 0o666 & ~_UMASK.get("job", 0o022))
             f.write(text.encode("utf-8"))
-        replace_retry(tmp, dest)                        # a link at dest is replaced, never followed
-    except BaseException:
-        _remove_quiet(tmp)
-        raise
+        if by_fd:
+            os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)    # POSIX: replaces in one step; a link at the
+            #                                                             name is replaced, never followed
+        else:
+            replace_retry(os.path.join(folder, tmp), dest)
+        created = False
+    except FileExistsError:
+        raise OSError("something is already at %s, where the temporary file goes; it was left alone" %
+                      os.path.join(folder, tmp))
+    finally:
+        if created:
+            try:
+                os.unlink(tmp, dir_fd=dfd) if dfd is not None else os.unlink(os.path.join(folder, tmp))
+            except OSError:
+                pass
+        if dfd is not None:
+            os.close(dfd)
 
 
 REPORT_FORMATS = ("json", "prometheus", "text")
@@ -9619,12 +9704,34 @@ def _in_home(p):
 
 # The background service keeps two report files fresh in Studio Lock's own home: report.json (the same redacted JSON
 # as `report` and /api/report) and report.prom (the Prometheus text). Their place is fixed (never a path anyone
-# chooses), they are rewritten only when the report changed (its `time` aside) and at most every 10 seconds, in one
+# chooses), they are rewritten when the report changed (checked every 10 seconds; the live readings alone at most once
+# a minute, from counters and caches: no new sample, no graphics probe), in one
 # go (a temporary file, then a rename, so a link planted there is replaced, never followed), and they are private to
 # this user like every other file of Studio Lock's. Dashboards and the person's own scripts read them; Studio Lock runs
 # nothing for them.
 REPORT_FILES_SECONDS = 10
-_REPORT_FILES = {"t": 0.0, "last": None, "thread": None, "told": 0.0}
+REPORT_FILES_LIVE_SECONDS = 60     # the live numbers alone (processor, memory, disk) are written at most this often
+REPORT_FILES_STEADY = ("time", "live", "disk")     # left out when deciding whether the report changed
+_REPORT_FILES = {"t": 0.0, "last": None, "written": 0.0, "thread": None, "told": 0.0, "cpu": None}
+
+
+def quick_live():
+    """The live readings for the report files, from counters only: processor use since the last refresh (no one-second
+    sample, nothing written), memory free now, no graphics probe."""
+    a, cpu = _cpu_times(), None
+    prev, _REPORT_FILES["cpu"] = _REPORT_FILES.get("cpu"), a
+    if a and prev and a[1] > prev[1] and a[0] >= prev[0]:
+        cpu = round(max(0.0, min(100.0, 100.0 * (1 - (a[0] - prev[0]) / (a[1] - prev[1])))), 1)
+    elif a is None and sys.platform == "darwin":
+        try:
+            cpu = round(min(100.0, 100.0 * os.getloadavg()[0] / (os.cpu_count() or 1)), 1)
+        except OSError:
+            cpu = None
+    if cpu is None:
+        r = recent_reading()
+        cpu = r["cpu"] if r else None
+    avail = _mem()[1]
+    return {"cpu": cpu, "avail_gb": round(avail, 1) if avail else None, "gpu": None}
 
 
 def report_files():
@@ -9636,30 +9743,37 @@ def _write_private(dest, text):
     """Write a file of Studio Lock's own in one go: a new private temporary file beside it (never opened through a
     link), then a rename over dest, which replaces whatever is there (a link included) and never follows it."""
     tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    created = False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        created = True                                  # something planted at the temporary name is left alone
         with os.fdopen(fd, "wb") as f:
             f.write(text.encode("utf-8"))
         replace_retry(tmp, dest)
-    except BaseException:
-        _remove_quiet(tmp)
-        raise
+        created = False
+    except FileExistsError:
+        raise OSError("something is already at %s, where the temporary file goes; it was left alone" % tmp)
+    finally:
+        if created:
+            _remove_quiet(tmp)
 
 
 def refresh_report_files(cfg=None, force=False):
-    """Write report.json and report.prom when the report changed since the last write (its `time` aside). True when
-    they were written."""
-    s = shared_report(cfg or load_config(config_path()))
-    same = dict(s, time=None)
-    if not force and same == _REPORT_FILES["last"] and all(os.path.isfile(p) and not os.path.islink(p)
-                                                           for p in report_files()):
+    """Write report.json and report.prom when the report changed since the last write: who runs and waits, devices,
+    the switch and the rest (its time and the live readings aside, which are written at most once a minute). True
+    when they were written."""
+    st = _REPORT_FILES
+    s = shared_report(cfg or load_config(config_path()), quick=True)
+    same = {k: v for k, v in s.items() if k not in REPORT_FILES_STEADY}
+    if not force and same == st["last"] and abs(time.time() - st["written"]) < REPORT_FILES_LIVE_SECONDS and \
+            all(os.path.isfile(p) and not os.path.islink(p) for p in report_files()):
         return False
     os.makedirs(home_dir(), exist_ok=True)
     rj, rp = report_files()
     _write_private(rj, json.dumps(s, indent=1) + "\n")
     _write_private(rp, report_prometheus(s))
-    _REPORT_FILES["last"] = same
+    st["last"], st["written"] = same, time.time()
     return True
 
 
@@ -9669,7 +9783,7 @@ def report_files_tick(cfg=None):
     wait for it."""
     st = _REPORT_FILES
     t = st["thread"]
-    if (t is not None and t.is_alive()) or time.time() - st["t"] < REPORT_FILES_SECONDS:
+    if (t is not None and t.is_alive()) or abs(time.time() - st["t"]) < REPORT_FILES_SECONDS:
         return
     st["t"] = time.time()
 
@@ -9892,7 +10006,7 @@ def gpu_cards(fresh=False):
         if exe("nvidia-smi"):
             for fields in ("index,uuid,name,memory.total,memory.used,encoder.stats.sessionCount",
                            "index,uuid,name,memory.total,memory.used"):
-                r = subprocess.run([exe("nvidia-smi"), "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
+                r = run_quiet([exe("nvidia-smi"), "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
                                    capture_output=True, text=True, timeout=10)
                 if r.returncode == 0:
                     break
@@ -9987,7 +10101,7 @@ def gpu_procs(pids):
     try:
         uuids = {c.get("uuid"): c["id"] for c in info["cards"] if c.get("uuid")}
         if uuids:
-            r = subprocess.run([exe("nvidia-smi") or "nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
+            r = run_quiet([exe("nvidia-smi") or "nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
                                 "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
             for line in r.stdout.splitlines() if r.returncode == 0 else []:
                 x = [v.strip() for v in line.split(",")]
@@ -10564,7 +10678,7 @@ def disk_items(roots=(), unused_days=30):
         end = time.time() + SCAN_SECONDS
         try:
             git = exe("git")
-            got = subprocess.run([git, "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
+            got = run_quiet([git, "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
                                  text=True, timeout=10).stdout if git else ""
         except (OSError, subprocess.TimeoutExpired):
             got = ""
@@ -10688,7 +10802,7 @@ def make_ok():
         if sys.platform == "darwin" and p.startswith("/usr/bin/"):
             continue                                    # Apple's GNU make 3.81 (running it may offer an installer)
         try:
-            out = subprocess.run([p, "--version"], capture_output=True, text=True, timeout=10).stdout
+            out = run_quiet([p, "--version"], capture_output=True, text=True, timeout=10).stdout
         except (OSError, subprocess.TimeoutExpired):
             ok = False
             break
@@ -11027,7 +11141,7 @@ def guard_memory():
         if IS_WIN:
             ms["low"] = _win_low_memory()
         elif sys.platform == "darwin":
-            out = subprocess.run([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "vm.swapusage"],
+            out = run_quiet([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "vm.swapusage"],
                                  capture_output=True, text=True, timeout=5).stdout
             m = re.search(r"used = ([\d.]+)([MG])", out)
             ms["swap_gb"] = float(m.group(1)) / (1024 if m.group(2) == "M" else 1) if m else None
@@ -11197,10 +11311,10 @@ def notify(text):
         return
     try:
         if sys.platform == "darwin":
-            subprocess.run(["osascript", "-e", 'display notification "%s" with title "Studio Lock"' %
+            run_quiet(["osascript", "-e", 'display notification "%s" with title "Studio Lock"' %
                             text.replace('"', "'").replace("\\", "")], capture_output=True, timeout=5)
         elif not IS_WIN and shutil.which("notify-send"):
-            subprocess.run(["notify-send", "Studio Lock", text], capture_output=True, timeout=5)
+            run_quiet(["notify-send", "Studio Lock", text], capture_output=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
@@ -11232,14 +11346,14 @@ def _relief(t, b, st, obs, tnow):
         try:
             models, free0 = [None], avail_mb()[0]
             if ls and not obs:                          # observe-only runs nothing, not even the list
-                out = subprocess.run([exe(ls[0]) or ls[0]] + ls[1:], capture_output=True, text=True,
+                out = run_quiet([exe(ls[0]) or ls[0]] + ls[1:], capture_output=True, text=True,
                                      timeout=20).stdout.splitlines()[1:]
                 models = [x.split()[0] for x in out if x.split()]
             for m in models:
                 cmd = [x.replace("{model}", m) if m else x for x in stop]
                 text = "unload %s's idle model%s (%s) to free memory" % (name, " " + m if m else "s", " ".join(cmd))
                 if not obs:
-                    subprocess.run([exe(cmd[0]) or cmd[0]] + cmd[1:], capture_output=True, timeout=60)
+                    run_quiet([exe(cmd[0]) or cmd[0]] + cmd[1:], capture_output=True, timeout=60)
                 audit("relief", text, done=not obs)
                 free1 = avail_mb()[0]
                 log_event("guard_relief", tool=name, model=m, done=not obs, **(
@@ -13518,7 +13632,7 @@ def main(argv=None):
                        "configured device, desktop (mouse and keyboard), clipboard, or port-NNNN (a network port)")
         p.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"),
                        help="who is asking" + (" (default: STUDIO_LOCK_OWNER, else agent@folder)" if zero else ""))
-        p.add_argument("--job", required=not zero, type=lambda x: x[:JOB_MAX], help="a few words on what the job "
+        p.add_argument("--job", required=not zero, type=lambda x: clip(x, JOB_MAX, names=True), help="a few words on what the job "
                        "is (at most %d characters)" % JOB_MAX + (" (default: the command)" if zero else ""))
         p.add_argument("--minutes", type=float, required=not zero, help="your honest estimate" + (
             " (default: learned from past runs, else the type's usual)" if zero else ""))
@@ -13649,7 +13763,8 @@ def main(argv=None):
     rp.add_argument("--out", help="write it to this file once, in one go (a temporary file, then a rename) instead of "
                     "printing it, so a reader never sees half of it")
     rp.add_argument("--where", action="store_true", help="print where report.json and report.prom are: the background "
-                    "service keeps them fresh (at most every 10 seconds, when the report changed)")
+                    "service keeps them fresh (when the report changed, checked every 10 seconds; the live numbers "
+                    "at least once a minute)")
     sub.add_parser("integrate").add_argument("rest", nargs=argparse.REMAINDER)   # removed: says so, and where to
     #                                                                                   look instead
     ph = sub.add_parser("phone", help="Phone link: Studio Lock on your phone, on your own network (off until you "
