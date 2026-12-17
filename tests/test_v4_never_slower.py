@@ -169,8 +169,23 @@ class NeverSlower(Base):
         self.put_board([grow])
         code, out = self.claim("c", "x2", "--mem", "8", env=env)
         self.assertEqual(code, 75, out)
-        self.assertRegex(out, r"(\d+\.\d) GB is still to come from running jobs growing toward their measured peaks "
-                              r"\(most: ai's 'model', \1 GB\)")         # its peak less what it uses now (measured)
+        self.assertRegex(out, r"\d+\.\d GB is kept in hand for the running job most likely to still grow toward its "
+                              r"measured peak \(ai's 'model'\)")       # its peak less what it uses now (measured)
+
+    def test_four_running_jobs_with_unused_measured_peaks_never_add_up_to_a_wait(self):
+        """Karim's PC, Dec 17, 18:05 Eastern: four tests ran with measured peaks of 8, 8, 8 and 4 GB, each using
+        little, and 25 GB was measured free. Summing their remaining peaks said "0.0 GB free" and held a 1 GB job.
+        Only the single largest remaining peak is kept in hand, so a small job starts at once."""
+        self.in_home()
+        holds = [hold(i, 8.0 if i < 4 else 4.0, "test", "t%d" % i, cost_source="measured", mem_now_gb=0.5)
+                 for i in range(1, 5)]
+        env = self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=25.5,gpu=0")
+        self.put_board(holds)
+        code, out = self.claim("c", "small", "--mem", "1", env=env)
+        self.assertEqual(code, 0, out)
+        self.put_board(holds)
+        code, out = self.claim("c", "eight", "--mem", "8", env=env)
+        self.assertEqual(code, 0, out)                     # 25.5 - 5.6 floor - 7.5 largest still to come = 12.4 GB
 
     def test_a_fast_fall_in_free_memory_is_the_spike_margin(self):
         self.in_home()

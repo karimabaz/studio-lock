@@ -3665,7 +3665,10 @@ def memory_room(m, lv, b, beside=None, me=None):
     avail = float(lv["avail_gb"]) + reclaimable(b)
     fall = memory_fall(lv["avail_gb"])
     coming = memory_coming(b, beside, me)
-    gb = sum(x[2] for x in coming)
+    # Only the single largest is kept in hand, never the sum: running jobs reach their peaks at different moments,
+    # so summing every job's remaining peak turned unused bookings back into a booking sum (Dec 17, 2026: four 8 GB
+    # tests held back a 1 GB job with 25 GB measured free). The memory guard stays the safety net if two peak at once.
+    gb = max([x[2] for x in coming] or [0.0])
     return {"avail_gb": round(avail, 2), "floor_gb": floor, "fall_gb": fall, "coming": coming,
             "coming_gb": round(gb, 2), "room_gb": round(avail - floor - fall - gb, 2),
             "floor_why": ("10%% of %.0f GB or 4 GB, the larger" % m["memory_gb"] if m["memory_gb"] >= 4.0 / 0.6 else
@@ -3692,8 +3695,8 @@ def room_words(r, need):
             r["fall_gb"], MEM_FALL_SECONDS))
     if r["coming"]:
         o, j, gb = max(r["coming"], key=lambda x: x[2])
-        extra.append("%.1f GB is still to come from running jobs growing toward their measured peaks (most: %s's "
-                     "%r, %.1f GB)" % (r["coming_gb"], o, j, gb))
+        extra.append("%.1f GB is kept in hand for the running job most likely to still grow toward its measured "
+                     "peak (%s's %r)" % (gb, o, j))
     return "starting now would leave %.1f GB of memory free, below the %.1f GB floor (%s); %.1f GB is free now, " \
            "this job may use %.1f GB%s" % (max(0.0, left), r["floor_gb"], r["floor_why"], r["avail_gb"], need,
                                            "; " + "; ".join(extra) if extra else "")
