@@ -186,9 +186,12 @@ as non-blocking. Inside Cursor, which also runs the hooks in `~/.claude/settings
 exit 1 ("logged, and the action proceeds") and write nothing, so a Cursor session isn't counted twice. The command
 line holds no double quote, `$`, backtick, `%`, `!` or backslash, and its paths are quoted like the other hooks'.
 The hook and the report never follow a link or wait on a pipe planted in Studio Lock's home: `agents` must be a real
-folder (checked without following links; the hook writes nothing and changes no permissions otherwise), and each
-session file is opened without following links and without blocking, must be a regular file, and is read only up to
-4 KB. Anything else is skipped. A session "seen" more than 5 minutes in the future is dropped. Owner labels lose
+folder, not a link or (on Windows) a junction or other reparse point; otherwise the hook writes nothing and changes no
+permissions. On Mac and Linux the folder is opened once without following links, and every file in it is opened,
+replaced and removed through that open folder, so swapping the folder for a link after the check changes nothing.
+Each session file is opened without following links and without blocking, must be a regular file, and is read only
+up to 4 KB. Anything else is skipped. A hook's leftover temporary file over a minute old is removed by the next
+report. A session "seen" more than 5 minutes in the future is dropped. Owner labels lose
 control and format characters (Unicode Cc and Cf: line breaks, bidi overrides, zero-width marks) wherever they are
 made or shown.
 
@@ -204,12 +207,15 @@ Code older than the `claude` on PATH; setup can't see those versions. So setup d
 | `StopFailure` | 2.1.101 or newer (the event came in 2.1.78) | 2.1.78: "Added `StopFailure` hook event"; 2.1.101: "an unrecognized hook event name in `settings.json` no longer causes the entire file to be ignored" |
 | `Interrupt` | 2.1.335 or newer | 2.1.335: "Added an `Interrupt` hook event"; 2.1.332 notes that older versions open "a dialog at start" for an event they don't know |
 
-When `claude` isn't on PATH, doesn't say its version, or several different `claude` programs are on PATH, all three
-are left out (no "needs you" state, and an interrupted or failed turn shows working until the next event), and setup
-says so in one line. Running setup again after updating Claude Code adds them, and running it with an older Claude Code
-takes out what that version doesn't know, so the file and the note always agree. The manifest records the version and
-what was left out; undo doesn't depend on it. If an IDE extension or SDK program on this computer runs an older Claude
-Code, run setup with that version's `claude` first on PATH. Source: the Claude Code changelog,
+Setup asks every `claude` program on PATH (one per folder: the one a shell would run there, so the `claude`,
+`claude.cmd` and `claude.ps1` that one npm install puts side by side count once) and goes by the lowest version they
+say. When `claude` isn't on PATH, or any of them doesn't say its version, all three are left out (no "needs you"
+state, and an interrupted or failed turn shows working until the next event), and setup says so in one line. Running
+setup again after updating Claude Code adds them, and running it with an older Claude Code takes out what that version
+doesn't know, so the file and the note always agree. The manifest records the version and what was left out; undo
+doesn't depend on it. If an IDE extension or SDK program on this computer runs an older Claude Code that isn't on
+PATH, put that version's folder on PATH while running setup, so the lowest version counts. Source: the Claude Code
+changelog,
 [github.com/anthropics/claude-code/blob/main/CHANGELOG.md](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md),
 checked 2026-12-16. Codex's hooks page doesn't say what Codex does with an event it doesn't know; every Codex event
 setup writes is on that page today.
@@ -253,8 +259,10 @@ Notes on each:
 
 **Folder names.** Owner labels show a folder's last name (in the report, the dashboard and on a phone). To show
 something else, add `"owner_aliases": {"secret-client": "client-a"}` to `config.json` (folder names in lowercase).
-It changes only what is shown (status, `agents`, the report's agent list, the dashboard and a phone), never who owns
-a job: ownership, cancel and every permission check use the real folder name. Off until set.
+It changes every place an owner is shown or exported (status, `agents`, `ticket list`, the report, the dashboard and
+its recent decisions, a phone, `history`, `metrics` and `export`; two folders with one alias are added together),
+never who owns a job: ownership, cancel, `release --owner` and every permission check use the real folder name. Off
+until set.
 
 An MCP server is optional. Setup doesn't write MCP settings, because those files often hold other servers' tokens. If
 a tool needs one, add a stdio server named `studio-lock` that runs `<python> <path>/studio_lock.py mcp`.

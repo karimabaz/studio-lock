@@ -5281,7 +5281,7 @@ def snapshot(cfg, offers=False):
                                                     if h.get("gpu_card") == c_["id"]), 1),
                                 whole=any(h.get("gpu_card") == c_["id"] and h.get("gpu_whole") for h in b["holds"]))
                            for c_ in gfx["cards"]])
-    return {
+    return alias_doc({
         "schema": REPORT_SCHEMA, "studio_lock": __version__, "time": iso(t), "host": socket.gethostname(),
         "graphics": gfx,
         "disk": {"free_gb": round(ds["free_gb"], 1), "total_gb": round(ds["total_gb"], 1),
@@ -5306,7 +5306,7 @@ def snapshot(cfg, offers=False):
         "tickets": [dict({x: t_.get(x) for x in ("id", "state", "owner")}, job=shown_job(t_.get("job"))) for t_ in
                     (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
         "agents": _agents_safe(),
-    }
+    })
 
 
 def _agents_safe():
@@ -5550,7 +5550,8 @@ def metrics(days=30, as_json=False, by="owner", rows=None):
     rows = read_history(days=days) if rows is None else rows
     m = metrics_compute(rows, by)
     table = [_metric_row("all", m["combined"], "combined")] + [
-        _metric_row(n, g, by) for n, g in sorted(m["groups"].items(), key=lambda kv: -kv[1]["minutes_run"])]
+        _metric_row(shown_owner(n) if by == "owner" else n, g, by)
+        for n, g in sorted(m["groups"].items(), key=lambda kv: -kv[1]["minutes_run"])]
     if as_json:
         print(json.dumps({"schema": METRICS_SCHEMA, "studio_lock": __version__, "days": days, "by": by,
                           "rows": table}, indent=1))
@@ -5603,7 +5604,7 @@ def export_month(month, out=None):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
     rows = [r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)]
     m = metrics_compute(rows, "owner")
-    jobs = [{"owner": scrub_home(str(r.get("owner") or "?")[:60]), "project": scrub_home(r.get("project")),
+    jobs = [{"owner": shown_owner(scrub_home(str(r.get("owner") or "?")[:60])), "project": scrub_home(r.get("project")),
              "job": scrub_home(redact(r.get("job"), names=True))[:80],
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
@@ -5612,7 +5613,8 @@ def export_month(month, out=None):
             for r in rows if r.get("kind") == "released" and r.get("owner")]
     doc = {"schema": METRICS_SCHEMA, "kind": "studio-lock-export", "month": month, "studio_lock": __version__,
            "combined": _metric_row("all", m["combined"], "combined"),
-           "owners": [_metric_row(scrub_home(n), g, "owner") for n, g in sorted(m["groups"].items())], "jobs": jobs}
+           "owners": [_metric_row(scrub_home(shown_owner(n)), g, "owner") for n, g in sorted(m["groups"].items())],
+           "jobs": jobs}
     dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
     write_json(dest, doc, readable=True)
     print("studio_lock: wrote %s (%d jobs, owners and job names kept; no times, no secrets, nothing about the person)"
@@ -5622,7 +5624,7 @@ def export_month(month, out=None):
 
 def history(days):
     rows = read_history(days=days)                      # read once: the history file can be large
-    w = _week(days, rows)
+    w = alias_doc(_week(days, rows))                    # owners as shown (owner_aliases)
     print("Studio Lock history, last %d days (%s)" % (days, history_path()))
     print("  %-24s %5s %7s %8s %6s %6s %6s" % ("owner", "jobs", "hours", "waited", "long", "failed", "stuck"))
     for o, a in sorted(w["owners"].items(), key=lambda kv: -kv[1]["hours"]):
@@ -5779,7 +5781,7 @@ def dashboard_why(limit=40):
         if why:
             why = redact(neutral(str(why)), names=True)
             row["why"] = WHY_WORDS.get(why, why)
-        out.append(row)
+        out.append(alias_doc(row))
     return out[-limit:][::-1]
 
 
@@ -8832,12 +8834,13 @@ def parse_ready_by(text):
 def ticket_command(a, cfg):
     if a.action == "list":
         if getattr(a, "json", False):
-            print(json.dumps([{x: t.get(x) for x in ("id", "state", "owner", "job", "created")}
-                              for t in (ticket_check(t) for t in all_tickets()[-30:])], indent=1))
+            print(json.dumps(alias_doc([{x: t.get(x) for x in ("id", "state", "owner", "job", "created")}
+                                        for t in (ticket_check(t) for t in all_tickets()[-30:])]), indent=1))
             return 0
         for t in all_tickets()[-30:]:
             t = ticket_check(t)
-            print("%s  %-8s %-20s %-30s %s" % (t["id"], t["state"], str(t.get("owner"))[:20], str(t.get("job"))[:30],
+            print("%s  %-8s %-20s %-30s %s" % (t["id"], t["state"], str(shown_owner(t.get("owner")))[:20],
+                                               str(t.get("job"))[:30],
                                                (t.get("created") or "")[:16]))
         return 0
     if not a.id:
@@ -14115,6 +14118,12 @@ def _jinsert(text, node, value, key=None):
         return last.end, "," + sep + piece
     pretty = "\n" in text
     inner = text[node.start + 1:node.end - 1]
+    if inner:                                           # space the person left inside an empty list or object:
+        at = inner.rsplit("\n", 1)[1] if "\n" in inner else _jline_indent(text, node.start)   # kept on both
+        piece = _jrender(value, at, unit, nl, pretty)   # sides, so taking the entry out again gives it back
+        if key is not None:
+            piece = json.dumps(key, ensure_ascii=False) + ": " + piece
+        return node.start + 1, inner + piece
     base = _jline_indent(text, node.start)
     child = base + unit
     piece = _jrender(value, child, unit, nl, pretty)
@@ -14125,19 +14134,35 @@ def _jinsert(text, node, value, key=None):
     return node.start + 1, nl + child + piece + ("" if inner else nl + base)
 
 
-def _jcut_range(node, idx):
-    """(start, end) of element idx of node with the comma and space that went with it."""
+def _jcut_range(node, idx, text=None):
+    """(start, end) of element idx of node with the comma and space that went with it. With text, the last element
+    of a list or object goes so that its space comes back as _jinsert found it: the same space on both sides (the
+    person's own space, kept), setup's own layout for an empty one (all of it), or setup's layout from an older build
+    before the person's space (that prefix only)."""
     items = node.items
     if idx > 0:
         return items[idx - 1][1].end, items[idx][1].end
     if len(items) > 1:
         return items[0][0], items[1][0]
-    return node.start + 1, node.end - 1
+    if text is None:
+        return node.start + 1, node.end - 1
+    start, end = items[0][0], items[0][1].end
+    lead, tail = text[node.start + 1:start], text[end:node.end - 1]
+    if lead and lead == tail and not lead.strip():
+        return node.start + 1, end
+    nl = "\r\n" if "\r\n" in text else "\n"
+    base = _jline_indent(text, node.start)
+    child = base + _junit(text)
+    if lead == nl + child and tail == nl + base:
+        return node.start + 1, node.end - 1
+    if lead == nl + child:
+        return node.start + 1, end
+    return start, end
 
 
 def _jcut_item(text, node, idx):
     """text without element idx of node (and the comma and space that went with it)."""
-    a, b = _jcut_range(node, idx)
+    a, b = _jcut_range(node, idx, text)
     return text[:a] + text[b:]
 
 
@@ -14290,19 +14315,20 @@ def setup_json_add(text, fmt, agent_state=True):
 
 
 def setup_json_prune(text, fmt, agent_state=True, created_before=()):
-    """(new text, [events]): Studio Lock's own hook entries that this run doesn't want (agent state turned off with
-    --no-agent-state, or an event this Claude Code is too old for) cut out as text, as undo cuts them, so everyone
-    else's entries and formatting stay. An event list emptied by that goes too, but only when setup made it (in
-    created_before, from the hints); a list the person had stays. Only commands setup_hook_role recognizes count."""
+    """(new text, [events], [hint keys dropped]): Studio Lock's own hook entries that this run doesn't want (agent
+    state turned off with --no-agent-state, or an event this Claude Code is too old for) cut out as text, as undo
+    cuts them, so everyone else's entries and formatting stay. An event list emptied by that goes too, but only when
+    setup made it (in created_before, from the hints); a list the person had stays. Only commands setup_hook_role
+    recognizes count."""
     entries = _hook_entries(fmt) if agent_state else _hook_entries(fmt, False)
     wanted = set((e, r) for e, x in entries for r in _roles(x))
     created_before = set(k for k in created_before or () if isinstance(k, str))
-    emptied, removed = set(), []
+    emptied, removed, dropped = set(), [], []
     while True:
         root = setup_jparse(text)
         hooks = _jget(root, "hooks")
         if hooks is None or hooks.kind != "obj":
-            return text, removed
+            return text, removed, dropped
         cut = None
         for event, (_, lst) in zip(hooks.keys, hooks.items):
             if lst.kind != "arr":
@@ -14313,8 +14339,8 @@ def setup_json_prune(text, fmt, agent_state=True, created_before=()):
                 bad = [k for k, h in enumerate(hs) if _ours(h) and (event, setup_hook_role(h["command"])) not in wanted]
                 if not bad:
                     continue
-                if _ours(v) or len(bad) == len(hs):
-                    cut = _jcut_item(text, lst, i)
+                if _ours(v) or len(bad) == len(hs) and set(v) <= {"matcher", "hooks"}:   # a group with other
+                    cut = _jcut_item(text, lst, i)                                     # keys keeps them
                     if len(lst.items) == 1:
                         emptied.add(event)
                 else:
@@ -14323,10 +14349,11 @@ def setup_json_prune(text, fmt, agent_state=True, created_before=()):
                 break
             if cut is None and not lst.items and event in emptied and "hooks." + event in created_before:
                 cut = _jcut_item(text, hooks, hooks.index[event])
+                dropped.append("hooks." + event)
             if cut is not None:
                 break
         if cut is None:
-            return text, sorted(set(removed), key=removed.index)
+            return text, sorted(set(removed), key=removed.index), dropped
         text = cut
 
 
@@ -14348,7 +14375,7 @@ def setup_json_remove(text, created=(), tidy=True):
                     continue
                 for i, (_, item) in enumerate(lst.items):
                     v = _jtext_value(text, item)
-                    if _ours(v) or (_has_ours(v) and all(_ours(h) for h in v["hooks"])):
+                    if _all_ours(v):                    # a group with keys of its own loses only Studio Lock's handler
                         cut = _jcut_item(text, lst, i)
                         if len(lst.items) == 1:
                             emptied.add(event)          # emptied by taking Studio Lock's own out: the key goes too
@@ -14564,7 +14591,7 @@ def setup_new_text(p, fmt, old, agent_state=True, created_before=()):
         r.update(new=new, created=created)
         return r
     try:
-        pruned, gone = setup_json_prune(old, fmt, agent_state, created_before)
+        pruned, gone, dropped = setup_json_prune(old, fmt, agent_state, created_before)
         new, spans, created = setup_json_add(pruned, fmt, agent_state)
     except ValueError as e:
         r["note"] = ("Studio Lock won't rewrite it (%s). To add the hooks yourself, see docs/SETUP.md" % (
@@ -14575,7 +14602,7 @@ def setup_new_text(p, fmt, old, agent_state=True, created_before=()):
         said = (["replaced Studio Lock's older hook for %s" % ", ".join(replaced)] if replaced else []) + (
             ["took out Studio Lock's hook%s it no longer sets up for %s" % ("s" if len(gone) > 1 else "",
                                                                           ", ".join(gone))] if gone else [])
-        r.update(new=new, spans=spans, created=created, refreshed="; ".join(said) or None)
+        r.update(new=new, spans=spans, created=created, refreshed="; ".join(said) or None, dropped=dropped)
     return r
 
 
@@ -14806,7 +14833,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
                     print("Skipped %s: it changed after the diff was shown. Run setup again to see the new diff." %
                           _shown(p), file=out)
                 continue
-            setup_hint(m, p, fmt, who, old_b, old, r.get("created"))
+            setup_hint(m, p, fmt, who, old_b, old, r.get("created"), r.get("dropped"))
             setup_save_manifest(m)
             if fmt == "claude-hooks" and agent_state:   # what the agent state hooks were chosen by (a hint only)
                 v = setup_claude_version()
@@ -15005,7 +15032,7 @@ def setup_left_empty(fmt, text):
     return root.keys in ([], ["version"]) and _jtext_value(text, root) in ({}, {"version": 1})
 
 
-def setup_hint(m, p, fmt, who, old_b, old, created=()):
+def setup_hint(m, p, fmt, who, old_b, old, created=(), dropped=()):
     """Notes in the hints that these tools use p. A file setup makes, or one that held nothing but Studio Lock's
     text already (an earlier setup made it), is noted as made by setup; the first hash from before, and every JSON key
     and folder setup made, are kept."""
@@ -15013,7 +15040,8 @@ def setup_hint(m, p, fmt, who, old_b, old, created=()):
     prev = m["files"].get(key) or {}
     made = old_b is None or (old is not None and SETUP_MARK in old and          # only an earlier setup's own
                              setup_left_empty(fmt, setup_strip(fmt, old)[0]))  # file, never one that was just empty
-    keys = list(prev.get("created_keys") or [])
+    keys = [k for k in prev.get("created_keys") or [] if k not in (dropped or ())]   # a list setup took out again
+    # is no longer one setup made: a list the person adds there later is theirs
     m["files"][key] = {"path": p, "format": fmt, "tools": sorted(set(who) | set(prev.get("tools") or [])),
                        "kind": prev.get("kind") or ("created" if made else "edited"),
                        "before_sha256": prev["before_sha256"] if "before_sha256" in prev else (
@@ -15293,10 +15321,48 @@ def clean(text):
     return ''.join(c for c in text if unicodedata.category(c) not in ('Cc', 'Cf'))
 
 
-def read_small(p):
+def agents_at(home, make):
+    d = os.path.join(home, 'agents')
+    if make:
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+    try:
+        ld = os.lstat(d)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(ld.st_mode) or getattr(ld, 'st_file_attributes', 0) & 0x400:
+        return None
+    if getattr(os.path, 'isjunction', None) and os.path.isjunction(d):
+        return None
+    need = (os.open, os.rename, os.unlink, os.stat)
+    if not os.name == 'posix' or not hasattr(os, 'O_DIRECTORY') or not set(need) <= os.supports_dir_fd:
+        return d
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or not (st.st_dev, st.st_ino) == (ld.st_dev, ld.st_ino):
+        os.close(fd)
+        return None
+    if st.st_mode & 0o077:
+        os.fchmod(fd, 0o700)
+    return fd
+
+
+def at(where, name):
+    if isinstance(where, int):
+        return name, {'dir_fd': where}
+    return os.path.join(where, name), {}
+
+
+def read_small(name, where=None):
+    p, kw = (name, {}) if where is None else at(where, name)
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
     try:
-        fd = os.open(p, flags)
+        fd = os.open(p, flags, **kw)
     except OSError:
         return None
     try:
@@ -15330,21 +15396,23 @@ def record(home, agent, state, data, t=None, make_home=False):
         if not make_home:
             return None
         os.makedirs(home, exist_ok=True)
-    d = os.path.join(home, 'agents')
-    try:
-        os.mkdir(d, 0o700)
-    except FileExistsError:
-        pass
-    ld = os.lstat(d)
-    if not stat.S_ISDIR(ld.st_mode):
+    where = agents_at(home, True)
+    if where is None:
         return None
-    if os.name == 'posix' and ld.st_mode & 0o077:
-        os.chmod(d, 0o700)
+    try:
+        return write_state(home, where, agent, state, name, sid, t)
+    finally:
+        if isinstance(where, int):
+            os.close(where)
+
+
+def write_state(home, where, agent, state, name, sid, t):
     key = hashlib.sha256(('studio-lock-agent' + chr(0) + agent + chr(0) + sid).encode('utf-8', 'replace'))
-    p = os.path.join(d, key.hexdigest()[:24] + '.json')
+    fname = key.hexdigest()[:24] + '.json'
+    p = os.path.join(home, 'agents', fname)
     t = int(time.time() if t is None else t)
     since = t
-    old = read_small(p)
+    old = read_small(fname, where)
     if old is not None:
         if isinstance(old, dict) and old.get('state') == state and isinstance(old.get('since'), int):
             since = old['since']
@@ -15354,14 +15422,17 @@ def record(home, agent, state, data, t=None, make_home=False):
     proc = None if state == 'ended' else agent_pid()
     if proc:
         rec['pid'], rec['pid_start'] = proc
-    tmp = p + '.tmp.' + str(os.getpid()) + '.' + os.urandom(3).hex()
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    tname = fname + '.tmp.' + str(os.getpid()) + '.' + os.urandom(3).hex()
+    tp, kw = at(where, tname)
+    dp, _ = at(where, fname)
+    rkw = {'src_dir_fd': where, 'dst_dir_fd': where} if isinstance(where, int) else {}
+    fd = os.open(tp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, **kw)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(json.dumps(rec, separators=(',', ':')))
         for i in range(20):
             try:
-                os.replace(tmp, p)
+                os.replace(tp, dp, **rkw)
                 break
             except PermissionError:
                 if i == 19:
@@ -15369,7 +15440,7 @@ def record(home, agent, state, data, t=None, make_home=False):
                 time.sleep(0.05)
     except BaseException:
         try:
-            os.remove(tmp)
+            os.unlink(tp, **kw)
         except OSError:
             pass
         raise
@@ -15475,39 +15546,46 @@ _CLAUDE_VERSION = {}
 
 
 def _claude_programs(first):
-    """Every distinct `claude` program on PATH (first: the one PATH picks)."""
+    """Every distinct `claude` program on PATH, first the one PATH picks: one per PATH folder, the one a shell would
+    run there (shutil.which in that folder, so on Windows the PATHEXT order picks one of claude, claude.cmd and
+    claude.ps1, which an npm install puts side by side)."""
     seen = [os.path.normcase(os.path.realpath(first))]
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        for n in ("claude", "claude.exe", "claude.cmd"):
-            c = os.path.join(d, n) if d and os.path.isabs(d) else None
-            if c and os.path.isfile(c) and os.access(c, os.X_OK):
-                r = os.path.normcase(os.path.realpath(c))
-                if r not in seen:
-                    seen.append(r)
+        if not d or not os.path.isabs(d):
+            continue
+        c = shutil.which("claude", path=d)
+        if c:
+            r = os.path.normcase(os.path.realpath(c))
+            if r not in seen:
+                seen.append(r)
     return seen
 
 
+def _claude_version_of(prog):
+    """The version one claude program says, as a tuple, or None."""
+    try:
+        out = subprocess.run([prog, "--version"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=15, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", out or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
 def setup_claude_version():
-    """Claude Code's version as a tuple, from `claude --version`, or None when claude isn't on PATH, doesn't say, or
-    several different claude programs are on PATH (then which one a tool runs is unknown). IDE extensions and Agent SDK
-    programs may bundle their own, older Claude Code, which no check here can see (docs/SETUP.md). Asked once."""
+    """Claude Code's version as a tuple: the lowest that the claude programs on PATH say (`claude --version`, one per
+    PATH folder), or None when claude isn't on PATH or any of them doesn't say. IDE extensions and Agent SDK programs
+    may bundle their own, older Claude Code, which no check here can see (docs/SETUP.md). Asked once per process."""
     if "v" not in _CLAUDE_VERSION:
         v = None
-        _CLAUDE_VERSION["why"] = "didn't tell its version (`claude --version`)"
-        try:
-            prog = _which("claude")
-            if prog and len(_claude_programs(prog)) > 1:
-                _CLAUDE_VERSION["why"] = "is on PATH more than once, so which one runs is unknown"
-                prog = None
-            elif not prog:
-                _CLAUDE_VERSION["why"] = "isn't on PATH, so its version is unknown"
-            if prog:
-                out = subprocess.run([prog, "--version"], capture_output=True, text=True, encoding="utf-8",
-                                     errors="replace", timeout=15, stdin=subprocess.DEVNULL).stdout
-                m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", out or "")
-                v = tuple(int(x) for x in m.groups()) if m else None
-        except (OSError, subprocess.SubprocessError, ValueError):
-            v = None
+        _CLAUDE_VERSION["why"] = "isn't on PATH, so its version is unknown"
+        prog = _which("claude")
+        if prog:
+            found = [_claude_version_of(p) for p in _claude_programs(prog)[:8]]
+            if None in found:
+                _CLAUDE_VERSION["why"] = "didn't tell its version (`claude --version`)"
+            else:
+                v = min(found)
         _CLAUDE_VERSION["v"] = v
     return _CLAUDE_VERSION["v"]
 
@@ -15572,6 +15650,31 @@ def shown_owner(owner):
     return owner
 
 
+def alias_doc(x, key=None):
+    """A copy of a document to show or export (the report, the dashboard's data, a phone's, metrics, an export, the
+    history and why lists) with every owner as shown_owner gives it: every "owner" value, and the keys of every
+    "owners" map (two folders shown with one alias are added together). Internal checks use the real document."""
+    if isinstance(x, list):
+        return [alias_doc(v, key) for v in x]
+    if not isinstance(x, dict):
+        return shown_owner(x) if key == "owner" and isinstance(x, str) else x
+    out = {}
+    for k, v in x.items():
+        if k == "owners" and isinstance(v, dict):
+            merged = {}
+            for name, g in v.items():
+                n = shown_owner(name) if isinstance(name, str) else name
+                if n in merged and isinstance(g, dict) and isinstance(merged[n], dict):
+                    merged[n] = {f: (merged[n].get(f, 0) + g[f] if isinstance(g[f], (int, float)) and not isinstance(
+                        g[f], bool) and isinstance(merged[n].get(f, 0), (int, float)) else g[f]) for f in g}
+                else:
+                    merged[n] = alias_doc(g)
+            out[k] = merged
+        else:
+            out[k] = alias_doc(v, k)
+    return out
+
+
 def owner_aliases():
     """{folder name: what to show instead} from config.json's optional "owner_aliases" (off unless set), applied only
     where owners are shown, never to who owns a job. Read again when the file changes."""
@@ -15591,54 +15694,73 @@ def owner_aliases():
     return _ALIASES["map"]
 
 
+AGENT_TMP_RE = re.compile(r"^[0-9a-f]{24}\.json\.tmp\.\d+\.[0-9a-f]{6}$")
+
+
 def agents_now(t=None, tidy_files=True, limit=500):
     """[{agent, owner, state, since}] for the sessions active on this computer (the report's "agents"), newest first.
     Sessions with no event for AGENT_STALE_SECONDS, ended over AGENT_ENDED_SECONDS ago, or whose agent process is
     gone (where that can be checked) drop out, and their files are removed. At most `limit` of the newest files are
-    read; older ones past the stale age are removed unread."""
+    read; older ones past the stale age are removed unread, and so are a hook's leftover temporary files over a minute
+    old. The folder is opened once without following links (on Windows: not a link or junction), and every file in it
+    is used through that folder: regular files only, at most 4 KB, never a pipe."""
     t = time.time() if t is None else t
-    d = agents_dir()
-    files = []
+    ns = _AGENT_NS
+    where = ns["agents_at"](home_dir(), False)
+    if where is None:
+        return []                                       # missing, or a link, junction or file planted there
+    files, temps = [], []
     try:
-        if not stat.S_ISDIR(os.lstat(d).st_mode):
-            return []                                   # a link or anything else planted there: nothing is read
-        with os.scandir(d) as it:
+        with os.scandir(where) as it:
             for e in it:
-                if AGENT_FILE_RE.match(e.name) and e.is_file(follow_symlinks=False):    # regular files only
-                    try:
-                        files.append((e.stat(follow_symlinks=False).st_mtime, e.path))
-                    except OSError:
-                        pass
+                if not e.is_file(follow_symlinks=False):             # regular files only
+                    continue
+                try:
+                    mt = e.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                if AGENT_FILE_RE.match(e.name):
+                    files.append((mt, e.name))
+                elif AGENT_TMP_RE.match(e.name):
+                    temps.append((mt, e.name))
     except OSError:
-        return []
-    files.sort(reverse=True)
+        files = []
+
+    def remove(name):
+        if tidy_files:
+            p, kw = ns["at"](where, name)
+            try:
+                os.unlink(p, **kw)
+            except OSError:
+                pass
     out = []
-    for i, (mt, p) in enumerate(files):
-        if i >= limit:
-            if tidy_files and t - mt > AGENT_STALE_SECONDS:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-            continue
-        rec = _AGENT_NS["read_small"](p)                # no links, never a pipe, at most 4 KB
-        if rec is None:
-            continue                                    # mid-replace on Windows, gone, or not a session file
-        ok = (isinstance(rec, dict) and rec.get("state") in AGENT_STATES and rec.get("agent") in AGENT_NAMES.values()
-              and isinstance(rec.get("since"), int) and isinstance(rec.get("seen"), int)
-              and isinstance(rec.get("owner"), str))
-        drop = not ok or t - rec["seen"] > AGENT_STALE_SECONDS or rec["seen"] > t + AGENT_FUTURE_SLACK or (
-            rec["state"] == "ended" and t - rec["since"] > AGENT_ENDED_SECONDS) or (
-            rec["state"] != "ended" and _agent_pid_gone(rec))
-        if drop:
-            if tidy_files:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-            continue
-        owner = shown_owner(rec["owner"])
-        out.append({"agent": rec["agent"], "owner": owner, "state": rec["state"], "since": rec["since"]})
+    try:
+        for mt, name in temps:
+            if t - mt > 60:
+                remove(name)
+        files.sort(reverse=True)
+        for i, (mt, name) in enumerate(files):
+            if i >= limit:
+                if t - mt > AGENT_STALE_SECONDS:
+                    remove(name)
+                continue
+            rec = ns["read_small"](name, where)        # no links, never a pipe, at most 4 KB
+            if rec is None:
+                continue                                # mid-replace on Windows, gone, or not a session file
+            ok = (isinstance(rec, dict) and rec.get("state") in AGENT_STATES and
+                  rec.get("agent") in AGENT_NAMES.values() and isinstance(rec.get("since"), int) and
+                  isinstance(rec.get("seen"), int) and isinstance(rec.get("owner"), str))
+            drop = not ok or t - rec["seen"] > AGENT_STALE_SECONDS or rec["seen"] > t + AGENT_FUTURE_SLACK or (
+                rec["state"] == "ended" and t - rec["since"] > AGENT_ENDED_SECONDS) or (
+                rec["state"] != "ended" and _agent_pid_gone(rec))
+            if drop:
+                remove(name)
+                continue
+            out.append({"agent": rec["agent"], "owner": shown_owner(rec["owner"]), "state": rec["state"],
+                        "since": rec["since"]})
+    finally:
+        if isinstance(where, int):
+            os.close(where)
     out.sort(key=lambda a: (-a["since"], a["owner"]))
     return out
 
