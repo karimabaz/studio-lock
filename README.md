@@ -134,6 +134,7 @@ python studio_lock.py mode using --hours 2         only light jobs for two hours
 python studio_lock.py history                      who used what, waits, measured costs
 python studio_lock.py report                       everything as JSON
 python studio_lock.py heat                         heat and fan readings (Windows for now); watch-only
+python studio_lock.py bench                        with and without Studio Lock on this computer: a result card to share (BENCH.md)
 python studio_lock.py phone pair                   Phone link: show a code for your phone to scan (list, forget, off)
 python studio_lock.py selftest                     check every piece on this computer
 ```

@@ -13827,8 +13827,8 @@ def wait_key(q):
 
 def notify(text):
     """A desktop notification where it is cheap (macOS, Linux with notify-send). Windows: none (status says it)."""
-    if pinned_reading("STUDIO_LOCK_FAKE_LIVE"):
-        return
+    if pinned_reading("STUDIO_LOCK_FAKE_LIVE") or _BENCH.get("on"):
+        return                                          # the bench's own board: nothing to tell the person
     try:
         if sys.platform == "darwin":
             subprocess.run(["osascript", "-e", 'display notification "%s" with title "Studio Lock"' %
@@ -14066,8 +14066,8 @@ def _relief_sample(t, st, tnow):
 
 def spawn_relief():
     """Run the unload step in a detached process of its own, so no lock, booking or job waits on a model server."""
-    if pinned_reading("STUDIO_LOCK_FAKE_LIVE"):
-        return                                          # tests: never a real unload
+    if pinned_reading("STUDIO_LOCK_FAKE_LIVE") or _BENCH.get("on"):
+        return                                          # tests: never a real unload; the bench: never anyone's model
     try:
         q = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
         if IS_WIN:
@@ -17966,6 +17966,1451 @@ def hook_session_end():
             sys.stdout = real
 
 
+# ================================================================ Studio Lock 4: the bench, with and without
+# `studio_lock bench` runs one fixed, documented mock workload on this computer in two arms, alternating (ABAB):
+# "without" (every job starts the moment it arrives, its workers sized to every core, as agents and tools do with
+# nothing coordinating them) and "with" (the same jobs go through Studio Lock's own booking, line, planner and
+# right-sizing, and start below normal priority, as `run` starts a job). The "with" arm books on a board of its own
+# in a temporary folder, so a mock job never shows on, waits on or holds up the real board. Safety: the bench only
+# ever starts and stops its own mock processes (by the handles it got when it started them); it refuses to start
+# while a real job runs or waits; it looks at the real board every second and stops every mock within 2 seconds
+# when a real job asks for a turn; and a freeze guard stops every mock before memory or the commit limit runs out.
+# No admin, no port, nothing sent anywhere. Only the person starts it (a word typed at their own terminal).
+# BENCH.md has the method and its limits.
+
+BENCH_SCHEMA = 1
+BENCH_SPEC = {
+    "name": "studio-lock-bench",
+    "version": 1,
+    "seed": 7,
+    "arrival_window_seconds": 30,
+    "unit": "one SHA-256 pass over 1 MiB of memory (about 0.3 to 3 ms on one core)",
+    "kinds": {
+        "build": {"count": 2, "type": "build", "units_per_core": 50000, "memory_share": 0.04, "memory": "grows",
+                  "workers": "processes", "declares_cores": 6, "minutes": 2,
+                  "like": "a compile or export: worker processes, processor-heavy, memory that grows as it goes"},
+        "test": {"count": 2, "type": "test", "units_per_core": 16000, "bursts": 20, "burst_pause_seconds": 0.4,
+                 "memory_share": 0.05, "memory": "start", "workers": "processes", "declares_cores": 4,
+                 "minutes": 2,
+                 "like": "a test suite: 20 bursts of processor work with a pause after each, memory held from the "
+                         "start"},
+        "ai": {"count": 1, "type": "other", "units_per_core": 30000, "memory_share": 0.25, "memory": "load",
+               "load_gb_per_second": 2.0, "workers": "threads", "declares_cores": 4, "minutes": 2,
+               "like": "a local AI model: a large block of memory loaded first and held, then steady processor "
+                       "work on threads; booked as type other, because graphics load is not simulated"},
+        "short": {"count": 4, "type": "other", "units": 3000, "memory_share": 0.005, "memory": "start",
+                  "workers": "one", "declares_cores": 1, "minutes": 1,
+                  "like": "a quick lint, format or small script: one process, a second or two"},
+    },
+    "rules": [
+        "work: units_per_core times this computer's usable cores (short jobs: a fixed number of units)",
+        "memory: memory_share times this computer's total memory, written to so it is really in use",
+        "a job's work is the same in both arms; only how many workers share it changes",
+        "arrival: the jobs are shuffled and given arrival times inside the window by a random generator seeded "
+        "with the seed, so the same seed gives the identical workload",
+        "without: each job starts when it arrives, with one worker per usable core (short jobs: one), at normal "
+        "priority",
+        "with: each job asks Studio Lock for a turn when it arrives (declaring its cores and its memory plus a "
+        "quarter GB), then again every 4 seconds (the background service's turn pass); when booked it starts "
+        "below normal priority with the worker count Studio Lock's right-sizing gives (short jobs: one)",
+        "with: Studio Lock's default shares (a quarter of the cores and memory kept for the person), presence "
+        "off (so a moving mouse never changes the result), on a board of the bench's own",
+        "quick (--quick): a tenth of the work, pauses and arrival window, a quarter of the memory",
+    ],
+    "not_simulated": ["graphics card load", "disk reads and writes", "network"],
+}
+BENCH_QUICK = {"work": 0.1, "memory": 0.25}
+BENCH_TURN_SECONDS = 4.0          # the "with" arm asks again this often: the service's turn pass (service_run)
+BENCH_GUARD_SECONDS = 0.25        # the freeze guard reads memory this often
+BENCH_REAL_SECONDS = 0.5          # the real board is read this often (a real job: every mock stopped within 2 s)
+BENCH_REAL_BLIND_SECONDS = 5.0    # the real board unreadable this long: the run stops (never run blind)
+BENCH_SAMPLE_SECONDS = 2.0        # heat, processor and paging are sampled this often
+BENCH_PROBE_SECONDS = 0.1         # the responsiveness probe's timer
+BENCH_FREEZE = {"avail_share": 0.10, "avail_gb": 4.0, "commit_share": 0.80}
+BENCH_REST_SECONDS = {"normal": 20.0, "quick": 5.0}
+BENCH_COOL = {"min": {"normal": 30.0, "quick": 3.0}, "max": {"normal": 300.0, "quick": 20.0}, "near_c": 3.0,
+              "near_cpu": 10.0}
+BENCH_RUN_LIMIT = {"normal": 1800.0, "quick": 300.0}   # a run that takes longer than this is stopped
+BENCH_QUIET_SECONDS = 30.0        # --on-real-job wait: the real board must stay empty this long before going on
+BENCH_THROTTLED_PCT = 1.0         # a heat reading held back by at least this much counts as throttled
+BENCH_MAX_ROUNDS = 10
+_BENCH = {"on": False}            # while a bench runs in this process: no model unloads, no notifications
+
+BENCH_MOCK = r'''
+import hashlib, json, os, sys, threading, time
+a = json.loads(sys.argv[1])
+def gone():
+    try:
+        sys.stdin.read()
+    except Exception:
+        pass
+    os._exit(3)
+threading.Thread(target=gone, daemon=True).start()
+block = b"\x5a" * (1 << 20)
+held = []
+def take(mb, rate):
+    while mb > 0:
+        n = min(64, mb)
+        held.append(b"\x01" * (n << 20))
+        mb -= n
+        if rate:
+            time.sleep(n / rate)
+def work(units):
+    h = hashlib.sha256()
+    for _ in range(units):
+        h.update(block)
+def split(n, k):
+    return [n // k + (1 if i < n % k else 0) for i in range(k)]
+mem, units, threads = int(a["mem_mb"]), int(a["units"]), max(1, int(a.get("threads") or 1))
+if a["memory"] in ("load", "start"):
+    take(mem, a.get("rate_mb_s") or 0)
+    mem = 0
+steps = max(1, int(a.get("bursts") or (10 if mem else 1)))
+grow = split(mem, steps) if mem else [0] * steps
+for i, u in enumerate(split(units, steps)):
+    if threads > 1:
+        ts = [threading.Thread(target=work, args=(x,)) for x in split(u, threads)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+    else:
+        work(u)
+    take(grow[i], 0)
+    if a.get("pause"):
+        time.sleep(float(a["pause"]))
+sys.exit(0)
+'''
+
+BENCH_PROBE = r'''
+import os, sys, threading, time
+def gone():
+    try:
+        sys.stdin.read()
+    except Exception:
+        pass
+    os._exit(0)
+threading.Thread(target=gone, daemon=True).start()
+step = float(sys.argv[1])
+out = sys.stdout
+nxt = time.perf_counter() + step
+while True:
+    d = nxt - time.perf_counter()
+    if d > 0:
+        time.sleep(d)
+    late = time.perf_counter() - nxt
+    out.write("%.2f\n" % (late * 1000.0))
+    out.flush()
+    nxt += step
+    if nxt < time.perf_counter():
+        nxt = time.perf_counter() + step
+'''
+
+
+def bench_workload(seed=None, cores=None, memory_gb=None, quick=False, spec=None):
+    """The scaled job list: the spec's kinds sized to this computer by the stated rules, shuffled and given arrival
+    times by a generator seeded with `seed`. The same seed, cores and memory give the identical list."""
+    import random
+    spec = spec or BENCH_SPEC
+    seed = spec["seed"] if seed is None else int(seed)
+    cores = int(cores or usable_cores())
+    memory_gb = float(memory_gb or _mem()[0] or 8)
+    work, memf = (BENCH_QUICK["work"], BENCH_QUICK["memory"]) if quick else (1.0, 1.0)
+    jobs = []
+    for kind in sorted(spec["kinds"]):
+        k = spec["kinds"][kind]
+        for i in range(int(k["count"])):
+            units = int(round((k["units"] if "units" in k else k["units_per_core"] * cores) * work))
+            mem_mb = int(k["memory_share"] * memory_gb * 1024 * memf)
+            j = {"id": "%s-%d" % (kind, i + 1), "kind": kind, "type": k["type"], "units": max(1, units),
+                 "mem_mb": mem_mb, "memory": k["memory"], "workers": k["workers"],
+                 "declare_cores": int(k["declares_cores"]),
+                 "declare_mem_gb": max(0.5, math.ceil((mem_mb / 1024.0 + 0.25) * 2) / 2),
+                 "minutes": float(k["minutes"])}
+            if k.get("bursts"):
+                j.update(bursts=int(k["bursts"]), pause=round(float(k["burst_pause_seconds"]) * work, 3))
+            if k.get("load_gb_per_second"):
+                j["rate_mb_s"] = round(float(k["load_gb_per_second"]) * 1024, 1)
+            jobs.append(j)
+    rng = random.Random(seed)
+    rng.shuffle(jobs)
+    times = sorted(round(rng.uniform(0, spec["arrival_window_seconds"] * work), 1) for _ in jobs)
+    for j, t in zip(jobs, times):
+        j["at"] = round(t - times[0], 1)
+    return jobs
+
+
+def bench_unit_seconds(n=40):
+    """Seconds one work unit takes on one core here, measured now (for the plan's time estimate only)."""
+    import hashlib
+    block, h = b"\x5a" * (1 << 20), hashlib.sha256()
+    t = time.perf_counter()
+    for _ in range(n):
+        h.update(block)
+    return max(1e-5, (time.perf_counter() - t) / n)
+
+
+def bench_estimate(jobs, cores, rounds, quick, unit_s):
+    """A rough time for the whole bench in minutes: each run's processor work spread over every core plus its
+    pauses and arrivals, plus the rest reading and the cool-downs."""
+    mode = "quick" if quick else "normal"
+    work = sum(j["units"] for j in jobs) * unit_s / max(1, cores)
+    pauses = max([j.get("bursts", 0) * j.get("pause", 0) for j in jobs] or [0])
+    run = max(work * 1.3, pauses) + max(j["at"] for j in jobs)
+    total = BENCH_REST_SECONDS[mode] + rounds * 2 * (run + BENCH_COOL["min"][mode])
+    return max(1, int(math.ceil(total / 60.0)))
+
+
+def bench_memory():
+    """Memory as the system sees it: {"total_gb", "avail_gb", "commit_used_gb", "commit_limit_gb",
+    "commit_enforced"}; a value this system doesn't give is None. The commit limit counts only where the system
+    enforces it (Windows always; Linux only in strict overcommit mode, where programs fail past it)."""
+    out = {"total_gb": None, "avail_gb": None, "commit_used_gb": None, "commit_limit_gb": None,
+           "commit_enforced": False}
+    try:
+        if IS_WIN:
+            m = _win_memstatus()
+            if m:
+                out.update(total_gb=m.ullTotalPhys / 2 ** 30, avail_gb=m.ullAvailPhys / 2 ** 30)
+                if m.ullTotalPageFile:
+                    out.update(commit_limit_gb=m.ullTotalPageFile / 2 ** 30, commit_enforced=True,
+                               commit_used_gb=(m.ullTotalPageFile - m.ullAvailPageFile) / 2 ** 30)
+            return out
+        total, avail = _mem()
+        out.update(total_gb=total, avail_gb=avail)
+        if sys.platform.startswith("linux"):
+            v = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, x = line.split(":", 1)
+                    v[k] = int(x.split()[0]) / 2 ** 20
+            out.update(commit_used_gb=v.get("Committed_AS"), commit_limit_gb=v.get("CommitLimit"))
+            try:
+                with open("/proc/sys/vm/overcommit_memory") as f:
+                    out["commit_enforced"] = f.read().strip() == "2"
+            except OSError:
+                pass
+    except (OSError, ValueError, AttributeError, IndexError):
+        pass
+    return out
+
+
+def bench_paging():
+    """Paging activity where this system gives it: Linux counters since boot {"swap_in", "swap_out",
+    "major_faults"} (pages), Windows {"pages_per_s"} (\\Memory\\Pages/sec over half a second), else None."""
+    try:
+        if IS_WIN:
+            got = (pdh_values([r"\Memory\Pages/sec"], gap=0.5) or {}).get(r"\Memory\Pages/sec") or {}
+            v = next(iter(got.values()), None)
+            return {"pages_per_s": round(v, 1)} if v is not None else None
+        if sys.platform.startswith("linux"):
+            v = {}
+            with open("/proc/vmstat") as f:
+                for line in f:
+                    k, _, x = line.partition(" ")
+                    v[k] = int(x)
+            return {"swap_in": v.get("pswpin", 0), "swap_out": v.get("pswpout", 0),
+                    "major_faults": v.get("pgmajfault", 0)}
+    except (OSError, ValueError, AttributeError, ImportError):
+        pass
+    return None
+
+
+def bench_freeze_check(ms):
+    """Why the machine is about to freeze ({"why", "avail_gb", "total_gb", "commit_pct"}), or None: available
+    memory under 10% of the total or 4 GB (the larger), or the enforced commit limit past 80%."""
+    tot, av = ms.get("total_gb"), ms.get("avail_gb")
+    used, lim = ms.get("commit_used_gb"), ms.get("commit_limit_gb")
+    pct = round(100.0 * used / lim, 1) if used is not None and lim else None
+    floor = max(BENCH_FREEZE["avail_share"] * tot, BENCH_FREEZE["avail_gb"]) if tot else BENCH_FREEZE["avail_gb"]
+    why = None
+    if av is not None and av < floor:
+        why = "available memory fell to %.1f GB (the stop is %.1f GB: 10%% of %.0f GB or 4 GB, the larger)" % (
+            av, floor, tot or 0)
+    elif ms.get("commit_enforced") and pct is not None and pct > 100 * BENCH_FREEZE["commit_share"]:
+        why = "the commit limit was %.0f%% full (the stop is 80%%)" % pct
+    if not why:
+        return None
+    return {"why": why, "avail_gb": round(av, 2) if av is not None else None,
+            "total_gb": round(tot, 1) if tot else None, "commit_pct": pct}
+
+
+def bench_real_jobs(board_file, pc_sheet=None):
+    """The real jobs on the person's board: a list of (state, owner, job), [] when there are none, or None when the
+    board can't be read. Read only: never locked, tidied or written. A booking whose process is gone and a waiting
+    job not seen for QUEUE_FORGET_MINUTES don't count (as `tidy` would drop them); a booking from another computer
+    always counts. `pc_sheet`: the config's "legacy_pc_sheet" (an older Studio Lock's whole-computer sheet, which the
+    internal kit's jobs sign); whoever holds it counts as a real job too."""
+    try:
+        with open_regular(board_file) as f:
+            b = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return None
+    if not isinstance(b, dict) or not board_shape_ok(b):
+        return None
+    b = normalize_board(b)
+    out = []
+    for h in b["holds"]:
+        if not hold_stale(h):
+            out.append(("running", str(h.get("owner")), str(h.get("job"))))
+    for q in b["queue"]:
+        age = awake_minutes_since(q.get("seen") or q.get("since"), q.get("seen_clock"))
+        if age is not None and age < QUEUE_FORGET_MINUTES:
+            out.append(("waiting", str(q.get("owner")), str(q.get("job"))))
+    who = legacy_sheet(pc_sheet, mirror_ok=True) if pc_sheet else None
+    if who:
+        out.append(("running", who, "the whole computer"))
+    return out
+
+
+def _bench_priority(up):
+    """Windows: the bench's own process above normal while it runs (no admin needed), so its freeze guard and real
+    board checks are never starved by the "without" arm's mocks; back to normal after. Its mocks and the probe get
+    their own priority class when they start (normal, or below normal in the "with" arm), never this one."""
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x00008000 if up else 0x00000020)
+    except (OSError, AttributeError):
+        pass
+
+
+def _bench_lower():
+    """POSIX, in a "with" mock just before it starts: lower priority, as `run` starts a job."""
+    os.nice(5)
+
+
+def bench_os():
+    """(name, version) of the operating system, without the computer's name."""
+    import platform
+    if IS_WIN:
+        rel, ver = platform.win32_ver()[:2]
+        try:
+            build = int(ver.split(".")[2])
+        except (IndexError, ValueError):
+            build = 0
+        return ("Windows 11" if rel == "10" and build >= 22000 else "Windows %s" % rel), ver
+    if sys.platform == "darwin":
+        return "macOS", platform.mac_ver()[0]
+    name = "Linux"
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    name = line.split("=", 1)[1].strip().strip('"') or name
+    except OSError:
+        pass
+    return name, "kernel " + platform.release()
+
+
+def bench_processor():
+    """The processor's model name, or None."""
+    try:
+        if IS_WIN:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                return str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip() or None
+        if sys.platform == "darwin":
+            out = subprocess.run([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                                 capture_output=True, text=True, timeout=5).stdout.strip()
+            return out or None
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                if k.strip() in ("model name", "Model", "Hardware") and v.strip():
+                    return re.sub(r"\s+", " ", v.strip())
+    except (OSError, ValueError, ImportError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+BENCH_PCI_VENDORS = {"0x1002": "AMD", "0x10de": "NVIDIA", "0x8086": "Intel", "0x1414": "Microsoft"}
+
+
+def bench_graphics():
+    """The graphics adapters' names (Windows: as Device Manager shows them; Linux: vendor and PCI ids)."""
+    names = []
+    try:
+        if IS_WIN:
+            import winreg
+            key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as k:
+                for i in range(64):
+                    try:
+                        sub = winreg.EnumKey(k, i)
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(k, sub) as a:
+                            names.append(str(winreg.QueryValueEx(a, "DriverDesc")[0]).strip())
+                    except (OSError, ValueError, TypeError):
+                        continue
+        elif sys.platform.startswith("linux"):
+            import glob
+            for d in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+                if re.search(r"card\d+-", d):
+                    continue
+                try:
+                    with open(os.path.join(d, "vendor")) as f:
+                        vendor = f.read().strip()
+                    with open(os.path.join(d, "device")) as f:
+                        device = f.read().strip()
+                except OSError:
+                    continue
+                names.append("%s graphics (%s:%s)" % (BENCH_PCI_VENDORS.get(vendor, "PCI"), vendor[2:], device[2:]))
+    except (OSError, ImportError):
+        pass
+    seen = []
+    for n in names:
+        if n and n not in seen and "basic display" not in n.lower() and "remote display" not in n.lower():
+            seen.append(n)
+    return seen
+
+
+def bench_machine():
+    """What the result card and the share file say about this computer: never its name, a user name or a path."""
+    os_name, os_version = bench_os()
+    total = _mem()[0]
+    return {"os": os_name, "os_version": os_version, "python": "%d.%d.%d" % sys.version_info[:3],
+            "processor": bench_processor(), "cores": usable_cores(), "logical_processors": os.cpu_count(),
+            "memory_gb": round(total, 1) if total else None, "graphics": bench_graphics()}
+
+
+def _bench_stats(xs):
+    xs = [x for x in xs if x is not None]
+    if not xs:
+        return None
+    return {"min": round(min(xs), 2), "max": round(max(xs), 2), "median": round(quantile(xs, 0.5), 2),
+            "n": len(xs)}
+
+
+def _bench_max(xs):
+    xs = [x for x in xs if x is not None]
+    return max(xs) if xs else None
+
+
+class BenchAbort(Exception):
+    """The bench stops: a real job asked for a turn (or the board can't be read) and the person chose exit."""
+
+
+class Bench:
+    """One bench session: every mock process it ever starts, by its handle, and the runs. `readers` replaces the
+    readings for tests: "memory" (bench_memory), "real" (a function of nothing: bench_real_jobs of the real board),
+    "heat" (heat_reading), "cpu" (_cpu_times), "paging" (bench_paging). `mock_argv(job, spec)` replaces the mock
+    program (tests)."""
+
+    def __init__(self, jobs, real_board, quick=False, on_real="exit", readers=None, say=None, cores=None,
+                 mock_argv=None, timings=None):
+        self.jobs, self.real_board, self.quick, self.on_real = jobs, real_board, quick, on_real
+        self.mode = "quick" if quick else "normal"
+        r = readers or {}
+        self.read_memory = r.get("memory") or bench_memory
+        self.read_real = r.get("real") or (lambda: bench_real_jobs(real_board))
+        self.read_heat = r.get("heat") or (lambda: heat_reading(fresh=True, gpu=True))
+        self.read_cpu = r.get("cpu") or _cpu_times
+        self.read_paging = r.get("paging") or bench_paging
+        self.say = say or (lambda text: print("studio_lock: " + text, flush=True))
+        self.cores = int(cores or usable_cores())
+        self.mock_argv = mock_argv
+        t = dict(rest=BENCH_REST_SECONDS[self.mode], cool_min=BENCH_COOL["min"][self.mode],
+                 cool_max=BENCH_COOL["max"][self.mode], limit=BENCH_RUN_LIMIT[self.mode], turn=BENCH_TURN_SECONDS,
+                 quiet=BENCH_QUIET_SECONDS, guard=BENCH_GUARD_SECONDS, real=BENCH_REAL_SECONDS,
+                 sample=BENCH_SAMPLE_SECONDS)
+        t.update(timings or {})
+        self.t = t
+        self.procs = []                                 # every process this bench started, ever
+        self.plock = threading.Lock()
+        self.abort = None                               # why the current run stops early
+        self.run_procs = []                             # the current run's mock processes
+        self.stopped_at = None                          # monotonic time every mock of the run was stopped
+
+    # ------------------------------------------------ processes: only ever the bench's own
+    def spawn(self, argv, low=False, probe=False):
+        kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE if probe else subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL)
+        if IS_WIN:
+            kw["creationflags"] = 0x08000000 | (0x00004000 if low else 0x00000020)   # no window; below normal
+            #                                                     for "with", else normal (never the bench's own)
+        elif low:
+            kw["preexec_fn"] = _bench_lower
+        if probe:
+            kw.update(text=True, bufsize=1)
+        with self.plock:
+            if self.abort and not probe:
+                raise BenchAbort("stopping")
+            p = subprocess.Popen(argv, **kw)
+            self.procs.append(p)
+            if not probe:
+                self.run_procs.append(p)
+        return p
+
+    def stop_run(self):
+        """End every mock of the current run at once (their handles only), then wait up to 2 seconds."""
+        with self.plock:
+            ps = list(self.run_procs)
+        for p in ps:
+            if p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+        for p in ps:
+            try:
+                p.wait(2)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.stopped_at is None:
+            self.stopped_at = time.monotonic()
+
+    def end_all(self):
+        """End every process this bench ever started that still runs, and close their pipes. Called at the end,
+        also after an error or Ctrl+C."""
+        with self.plock:
+            ps = list(self.procs)
+        for p in ps:
+            if p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+        for p in ps:
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+            for s in (p.stdin, p.stdout):
+                try:
+                    if s:
+                        s.close()
+                except OSError:
+                    pass
+
+    def alive(self):
+        with self.plock:
+            return [p for p in self.procs if p.poll() is None]
+
+    def argv(self, job, spec):
+        if self.mock_argv:
+            return self.mock_argv(job, spec)
+        return [sys.executable, "-I", "-c", BENCH_MOCK, json.dumps(spec, separators=(",", ":"))]
+
+    def start_job(self, job, workers, low):
+        """Start one job's processes: (handles, workers). Processes kinds split the work and memory evenly."""
+        base = {"units": job["units"], "mem_mb": job["mem_mb"], "memory": job["memory"],
+                "rate_mb_s": job.get("rate_mb_s"), "bursts": job.get("bursts"), "pause": job.get("pause")}
+        if job["workers"] == "one":
+            workers = 1
+        workers = max(1, int(workers))
+        specs = []
+        if job["workers"] == "processes":
+            n, m = job["units"], job["mem_mb"]
+            for i in range(workers):
+                specs.append(dict(base, units=n // workers + (1 if i < n % workers else 0),
+                                  mem_mb=m // workers + (1 if i < m % workers else 0)))
+        else:
+            specs.append(dict(base, threads=workers))
+        return [self.spawn(self.argv(job, s), low=low) for s in specs], workers
+
+    # ------------------------------------------------ watching
+    def guard_loop(self, stop, rec, t0):
+        """Memory every quarter second (the freeze guard and the peaks), the real board every second."""
+        last_real, blind_since = 0.0, None
+        while not stop.wait(self.t["guard"]):
+            now = time.monotonic()
+            try:
+                ms = self.read_memory()
+            except Exception:
+                ms = {}
+            m = rec["memory"]
+            if ms.get("total_gb") and ms.get("avail_gb") is not None:
+                m["peak_used_gb"] = max(m.get("peak_used_gb") or 0.0, ms["total_gb"] - ms["avail_gb"])
+                m["min_avail_gb"] = min(m.get("min_avail_gb") or 1e9, ms["avail_gb"])
+            if ms.get("commit_used_gb") is not None:
+                m["peak_commit_gb"] = max(m.get("peak_commit_gb") or 0.0, ms["commit_used_gb"])
+                m["commit_limit_gb"] = ms.get("commit_limit_gb")
+                m["commit_enforced"] = bool(ms.get("commit_enforced"))
+            hit = bench_freeze_check(ms)
+            if hit and not self.abort:
+                hit["at_s"] = round(now - t0, 2)
+                self.abort = dict(hit, kind="froze")
+                self.stop_run()
+                return
+            if now - last_real >= self.t["real"]:
+                last_real = now
+                try:
+                    jobs = self.read_real()
+                except Exception:
+                    jobs = None
+                if jobs is None:
+                    blind_since = blind_since or now
+                    if now - blind_since >= BENCH_REAL_BLIND_SECONDS and not self.abort:
+                        self.abort = {"kind": "real", "why": "the real board couldn't be read for %d seconds" %
+                                      BENCH_REAL_BLIND_SECONDS, "at_s": round(now - t0, 2), "jobs": []}
+                        self.stop_run()
+                        return
+                else:
+                    blind_since = None
+                    if jobs and not self.abort:
+                        self.abort = {"kind": "real", "why": "a real job asked for a turn", "at_s": round(now - t0, 2),
+                                      "jobs": jobs}
+                        self.stop_run()
+                        return
+
+    def sample_loop(self, stop, rec):
+        """Heat, processor and (on Windows) the paging rate every 2 seconds."""
+        last_cpu = self.read_cpu()
+        while True:
+            try:
+                h = self.read_heat()
+            except Exception:
+                h = None
+            if h:
+                rec["heat_samples"].append({k: h[k] for k in HEAT_READINGS if h.get(k) is not None})
+            if stop.wait(self.t["sample"]):
+                break
+            c = self.read_cpu()
+            if c and last_cpu and c[1] > last_cpu[1]:
+                rec["cpu_samples"].append(round(100.0 * (1 - (c[0] - last_cpu[0]) / (c[1] - last_cpu[1])), 1))
+            last_cpu = c
+            if IS_WIN or self.read_paging is not bench_paging:
+                pg = self.read_paging()
+                if pg and "pages_per_s" in pg:
+                    rec["paging_rates"].append(pg["pages_per_s"])
+
+    def probe_start(self, rec):
+        p = self.spawn([sys.executable, "-I", "-c", BENCH_PROBE, str(BENCH_PROBE_SECONDS)], probe=True)
+
+        def read():
+            try:
+                for line in p.stdout:
+                    try:
+                        rec["probe"].append(float(line))
+                    except ValueError:
+                        pass
+            except (OSError, ValueError):
+                pass
+        th = threading.Thread(target=read, daemon=True)
+        th.start()
+        return p, th
+
+    @staticmethod
+    def probe_stop(p, th):
+        try:
+            p.kill()
+        except OSError:
+            pass
+        try:
+            p.wait(2)
+        except subprocess.TimeoutExpired:
+            pass
+        th.join(2)
+
+    # ------------------------------------------------ resting level and cool-down
+    def rest(self):
+        """The resting level before any run: heat, processor, memory and the probe, over a few quiet seconds."""
+        rec = {"probe": [], "heat_samples": [], "cpu_samples": [], "paging_rates": [], "memory": {}}
+        p, th = self.probe_start(rec)
+        stop = threading.Event()
+        s = threading.Thread(target=self.sample_loop, args=(stop, rec), daemon=True)
+        s.start()
+        try:
+            time.sleep(self.t["rest"])
+        finally:
+            stop.set()
+            s.join(10)
+            self.probe_stop(p, th)
+        ms = self.read_memory()
+        zones = [h["zone_c"] for h in rec["heat_samples"] if "zone_c" in h]
+        gpus = [h["gpu_c"] for h in rec["heat_samples"] if "gpu_c" in h]
+        out = {"seconds": self.t["rest"], "zone_c": round(sum(zones) / len(zones), 1) if zones else None,
+               "gpu_c": round(sum(gpus) / len(gpus), 1) if gpus else None,
+               "cpu_pct": round(sum(rec["cpu_samples"]) / len(rec["cpu_samples"]), 1) if rec["cpu_samples"] else None,
+               "avail_gb": round(ms["avail_gb"], 1) if ms.get("avail_gb") is not None else None,
+               "used_gb": round(ms["total_gb"] - ms["avail_gb"], 1) if ms.get("total_gb") and
+               ms.get("avail_gb") is not None else None,
+               "probe": self.probe_stats(rec["probe"]),
+               "heat_reported": [k for k in HEAT_READINGS if any(k in h for h in rec["heat_samples"])]}
+        return out
+
+    def cool(self, rest):
+        """Wait until heat and the processor are back near the resting level (at least the minimum, at most the
+        maximum wait)."""
+        t0 = time.monotonic()
+        last = (None, None)
+        prev = self.read_cpu()
+        while True:
+            time.sleep(min(2.0, self.t["cool_min"]) if self.t["cool_min"] > 0 else 0)
+            gone = time.monotonic() - t0
+            try:
+                h = self.read_heat() or {}
+            except Exception:
+                h = {}
+            c = self.read_cpu()
+            cpu = round(100.0 * (1 - (c[0] - prev[0]) / (c[1] - prev[1])), 1) if c and prev and c[1] > prev[1] \
+                else None
+            prev = c
+            zone = h.get("zone_c")
+            last = (zone, cpu)
+            near = ((zone is None or rest.get("zone_c") is None or zone <= rest["zone_c"] + BENCH_COOL["near_c"]) and
+                    (cpu is None or rest.get("cpu_pct") is None or cpu <= rest["cpu_pct"] + BENCH_COOL["near_cpu"]))
+            if gone >= self.t["cool_min"] and near:
+                return {"seconds": round(gone, 1), "reached": True, "zone_c": zone, "cpu_pct": cpu}
+            if gone >= self.t["cool_max"]:
+                return {"seconds": round(gone, 1), "reached": False, "zone_c": last[0], "cpu_pct": last[1]}
+
+    def wait_quiet(self):
+        """--on-real-job wait: until the real board has been empty for BENCH_QUIET_SECONDS."""
+        quiet_since = None
+        while True:
+            jobs = self.read_real()
+            now = time.monotonic()
+            if jobs == []:
+                quiet_since = quiet_since or now
+                if now - quiet_since >= self.t["quiet"]:
+                    return
+            else:
+                quiet_since = None
+            time.sleep(min(2.0, max(0.05, self.t["quiet"] / 4)))
+
+    # ------------------------------------------------ one run
+    @staticmethod
+    def probe_stats(xs):
+        if not xs:
+            return None
+        return {"p50_ms": round(quantile(xs, 0.5), 2), "p95_ms": round(quantile(xs, 0.95), 2),
+                "max_ms": round(max(xs), 2), "ticks": len(xs)}
+
+    def run(self, arm, rnd, book=None):
+        """One run of the workload in one arm. `book` is the "with" arm's Studio Lock (BenchBooking)."""
+        rec = {"arm": arm, "round": rnd, "started": iso(), "probe": [], "heat_samples": [], "cpu_samples": [],
+               "paging_rates": [], "memory": {}}
+        self.abort, self.run_procs, self.stopped_at = None, [], None
+        jobs = {j["id"]: {"id": j["id"], "kind": j["kind"], "arrived_s": None, "started_s": None, "ended_s": None,
+                          "workers": None, "exit_codes": None} for j in self.jobs}
+        pending = sorted(self.jobs, key=lambda j: (j["at"], j["id"]))
+        waiting, running = [], {}
+        p, th = self.probe_start(rec)
+        stop = threading.Event()
+        rec["paging_start"] = None if IS_WIN else self.read_paging()
+        t0 = time.monotonic()
+        threads = [threading.Thread(target=self.guard_loop, args=(stop, rec, t0), daemon=True),
+                   threading.Thread(target=self.sample_loop, args=(stop, rec), daemon=True)]
+        for x in threads:
+            x.start()
+        next_turn = 0.0
+
+        def ended(j, hs):
+            def wait():
+                codes = [h.wait() for h in hs]
+                jobs[j["id"]].update(ended_s=round(time.monotonic() - t0, 3), exit_codes=codes)
+            w = threading.Thread(target=wait, daemon=True)
+            w.start()
+            return w
+
+        def start(j, workers, low, hold=None):
+            jobs[j["id"]]["started_s"] = round(time.monotonic() - t0, 3)
+            hs, n = self.start_job(j, workers, low)
+            jobs[j["id"]]["workers"] = n
+            running[j["id"]] = {"job": j, "handles": hs, "hold": hold, "waiter": ended(j, hs)}
+
+        def try_turn(j):
+            hold, width = book.ask(j)
+            if hold is None:
+                return False
+            start(j, width or self.cores, True, hold)
+            return True
+
+        try:
+            while True:
+                if self.abort:
+                    break
+                now = time.monotonic() - t0
+                if now > self.t["limit"]:
+                    self.abort = {"kind": "timeout", "why": "the run passed its time limit (%d minutes)" % (
+                        self.t["limit"] // 60), "at_s": round(now, 2)}
+                    self.stop_run()
+                    break
+                while pending and pending[0]["at"] <= now and not self.abort:
+                    j = pending.pop(0)
+                    jobs[j["id"]]["arrived_s"] = round(now, 3)
+                    if arm == "without":
+                        start(j, self.cores, False)
+                    elif not try_turn(j):
+                        waiting.append(j)
+                if arm == "with" and waiting and now >= next_turn and not self.abort:
+                    for j in list(waiting):
+                        if self.abort:
+                            break
+                        if try_turn(j):
+                            waiting.remove(j)
+                    next_turn = (time.monotonic() - t0) + self.t["turn"]
+                for jid in [k for k, r in running.items() if jobs[k]["ended_s"] is not None]:
+                    r = running.pop(jid)
+                    if book and r["hold"]:
+                        book.done(r["hold"], ok=all(c == 0 for c in jobs[jid]["exit_codes"]))
+                if not pending and not waiting and not running:
+                    break
+                time.sleep(0.05)
+        except BenchAbort:
+            pass                                        # stopped while a job was starting: its started part ends below
+        finally:
+            self.stop_run()
+            for r in running.values():
+                r["waiter"].join(3)
+                if book and r["hold"]:
+                    book.done(r["hold"], ok=False)
+            stop.set()
+            for x in threads:
+                x.join(10)
+            self.probe_stop(p, th)
+            rec["paging_end"] = None if IS_WIN else self.read_paging()
+        return self.summarize_run(rec, jobs, t0)
+
+    def summarize_run(self, rec, jobs, t0):
+        ab = self.abort
+        rows = []
+        failures = 0
+        for j in sorted(jobs.values(), key=lambda x: x["id"]):
+            row = dict(j)
+            if j["arrived_s"] is not None and j["started_s"] is not None:
+                row["wait_s"] = round(j["started_s"] - j["arrived_s"], 3)
+            if j["started_s"] is not None and j["ended_s"] is not None:
+                row["run_s"] = round(j["ended_s"] - j["started_s"], 3)
+            clean = bool(j["exit_codes"]) and all(c == 0 for c in j["exit_codes"])
+            if clean:
+                row["outcome"] = "ok"
+            elif ab is not None:
+                row["outcome"] = "stopped by the bench" if j["started_s"] is not None else "not started"
+            else:
+                row["outcome"] = "failed" if j["exit_codes"] else "not started"
+            if row["outcome"] == "failed":
+                failures += 1
+            rows.append(row)
+        done = [r["ended_s"] for r in rows if r["outcome"] == "ok"]
+        finished = ab is None and len(done) == len(rows)
+        heat = rec["heat_samples"]
+        zones = [h["zone_c"] for h in heat if "zone_c" in h]
+        thr = [h["throttle_pct"] for h in heat if "throttle_pct" in h]
+        pg0, pg1 = rec.get("paging_start"), rec.get("paging_end")
+        paging = None
+        if pg0 and pg1 and "swap_in" in pg0 and "swap_in" in pg1:
+            paging = {k: max(0, pg1[k] - pg0[k]) for k in ("swap_in", "swap_out", "major_faults")}
+        elif rec["paging_rates"]:
+            paging = {"pages_per_s_avg": round(sum(rec["paging_rates"]) / len(rec["paging_rates"]), 1),
+                      "pages_per_s_max": round(max(rec["paging_rates"]), 1)}
+        m = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in rec["memory"].items()}
+        out = {"arm": rec["arm"], "round": rec["round"], "started": rec["started"],
+               "total_s": round(max(done), 2) if finished and done else None, "finished": finished,
+               "jobs": rows, "probe": self.probe_stats(rec["probe"]), "memory": m, "paging": paging,
+               "heat": {"samples": len(heat), "zone_c_max": max(zones) if zones else None,
+                        "throttled_share": round(sum(1 for x in thr if x >= BENCH_THROTTLED_PCT) / len(thr), 3)
+                        if thr else None, "throttle_pct_max": max(thr) if thr else None,
+                        "gpu_c_max": _bench_max(h.get("gpu_c") for h in heat),
+                        "fan_rpm_max": _bench_max(h.get("fan_rpm") for h in heat)},
+               "cpu_avg_pct": round(sum(rec["cpu_samples"]) / len(rec["cpu_samples"]), 1) if rec["cpu_samples"]
+               else None,
+               "failures": failures, "froze": None, "invalid": None, "timed_out": None}
+        if ab and ab.get("kind") == "froze":
+            out["froze"] = {k: ab.get(k) for k in ("why", "at_s", "avail_gb", "total_gb", "commit_pct")}
+        elif ab and ab.get("kind") == "real":
+            out["invalid"] = ab["why"]
+            out["stop_seconds"] = round(self.stopped_at - t0 - ab["at_s"], 2) if self.stopped_at else None
+        elif ab and ab.get("kind") == "timeout":
+            out["timed_out"] = ab["why"]
+        return out
+
+
+class BenchBooking:
+    """The "with" arm's Studio Lock: its own home, config, board and history in a temporary folder (made fresh for
+    each run, removed after), with Studio Lock 4's rules for every owner, presence off and the default shares. Only
+    the bench's process uses it; the person's real board is never read or written through it."""
+    KEEP = ("STUDIO_LOCK_CORES", "STUDIO_LOCK_MEMORY_GB", "STUDIO_LOCK_TESTING", "STUDIO_LOCK_FAKE_LIVE",
+            "STUDIO_LOCK_FAKE_GPU", "STUDIO_LOCK_WSL_FORWARD")
+
+    def __init__(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp(prefix="studio-lock-bench-")
+        self.saved = {k: v for k, v in os.environ.items() if k.startswith("STUDIO_LOCK")}
+        for k in list(os.environ):
+            if k.startswith("STUDIO_LOCK") and k not in self.KEEP:
+                del os.environ[k]
+        os.environ.update(STUDIO_LOCK_HOME=self.dir, STUDIO_LOCK_CONFIG=os.path.join(self.dir, "config.json"),
+                          STUDIO_LOCK_BOARD=os.path.join(self.dir, "board.json"),
+                          STUDIO_LOCK_HISTORY=os.path.join(self.dir, "history.jsonl"), STUDIO_LOCK_V4_OWNERS="*")
+        for d in (_PLAN, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
+            d.clear()
+        _BENCH["on"] = True
+        write_json(os.path.join(self.dir, "config.json"), {"auto_detect": False, "service_autostart": False,
+                                                           "resources": {}}, readable=True)
+        save_priorities({"settings": {"presence": "off"}})
+        self.cfg = load_config(config_path())
+        self.holds = {}
+
+    def ask(self, job):
+        """One try for a turn: (booking, workers) or (None, None)."""
+        owner = "bench-" + job["kind"]
+        c = job_cost(self.cfg, owner, job["type"], job["id"], [], cpu=job["declare_cores"],
+                     mem=job["declare_mem_gb"], gpu=False)
+        try:
+            ok, got = try_book(self.cfg, owner, job["id"], job["minutes"], os.getpid(), job["type"], [], c, "bench",
+                               blocked=True, extra={"project": "bench", "cwd": self.dir, "agent_info": {"agent": None}})
+        except BoardError:
+            return None, None
+        if not ok:
+            return None, None
+        w = None
+        try:
+            w = job_width(self.cfg, got)
+        except Exception:
+            w = None
+        return got, (w["n"] if w else None)
+
+    def done(self, hold, ok=True):
+        try:
+            release(hold["owner"], hold["id"], outcome="ok" if ok else "stopped", quiet=True)
+        except Exception:
+            pass
+
+    def close(self):
+        _BENCH["on"] = False
+        for k in list(os.environ):
+            if k.startswith("STUDIO_LOCK"):
+                del os.environ[k]
+        os.environ.update(self.saved)
+        for d in (_PLAN, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
+            d.clear()
+        shutil.rmtree(self.dir, ignore_errors=True)     # the bench's own temporary folder
+
+
+def bench_summary(runs):
+    """Per arm, over the valid runs: the spread (min, max, median) of each measure, failures and freeze stops; and
+    for each measure which arm did better, or "too close to call" when the spreads overlap."""
+    keys = {"total_s": lambda r: r["total_s"], "lag_p95_ms": lambda r: (r["probe"] or {}).get("p95_ms"),
+            "lag_max_ms": lambda r: (r["probe"] or {}).get("max_ms"),
+            "mem_peak_gb": lambda r: r["memory"].get("peak_used_gb"),
+            "heat_rise_c": lambda r: r.get("heat_rise_c"),
+            "throttled_share": lambda r: r["heat"].get("throttled_share"),
+            "throttle_pct_max": lambda r: r["heat"].get("throttle_pct_max"),
+            "gpu_c_max": lambda r: r["heat"].get("gpu_c_max"), "fan_rpm_max": lambda r: r["heat"].get("fan_rpm_max"),
+            "cpu_avg_pct": lambda r: r.get("cpu_avg_pct"),
+            "wait_s_avg": lambda r: (sum(j["wait_s"] for j in r["jobs"] if j.get("wait_s") is not None) /
+                                     max(1, sum(1 for j in r["jobs"] if j.get("wait_s") is not None)))
+            if r["finished"] else None}
+    out = {}
+    for arm in ("without", "with"):
+        rs = [r for r in runs if r["arm"] == arm and not r["invalid"]]
+        a = {k: _bench_stats([f(r) for r in rs]) for k, f in keys.items()}
+        a.update(runs=len(rs), finished=sum(1 for r in rs if r["finished"]),
+                 failures=sum(r["failures"] for r in rs), freeze_stops=sum(1 for r in rs if r["froze"]),
+                 timed_out=sum(1 for r in rs if r["timed_out"]))
+        out[arm] = a
+    verdicts = {}
+    for k in ("total_s", "lag_p95_ms", "lag_max_ms", "mem_peak_gb", "heat_rise_c", "throttled_share"):
+        a, b = out["without"][k], out["with"][k]
+        if not a or not b:
+            verdicts[k] = None
+        elif a["n"] < 2 or b["n"] < 2:
+            verdicts[k] = {"better": None, "text": "one run: no spread to judge"}
+        elif a["min"] <= b["max"] and b["min"] <= a["max"]:
+            verdicts[k] = {"better": None, "text": "too close to call"}
+        else:
+            better = "with" if b["median"] < a["median"] else "without"
+            verdicts[k] = {"better": better, "with_vs_without": round(b["median"] / a["median"], 3)
+                           if a["median"] else None}
+    for k in ("failures", "freeze_stops"):
+        a, b = out["without"][k], out["with"][k]
+        verdicts[k] = {"better": None if a == b else "with" if b < a else "without"}
+    out["verdicts"] = verdicts
+    out["invalid_runs"] = sum(1 for r in runs if r["invalid"])
+    return out
+
+
+# ------------------------------------------------ the result card
+
+BENCH_ROWS = (
+    ("total_s", "Time to finish all jobs", "lower is better", "s"),
+    ("lag", "Mouse stutter stand-in", "how late a 100 ms timer fired, p95 and max", "ms"),
+    ("wait_s_avg", "Average wait to start", "from a job's arrival to its start", "s"),
+    ("mem_peak_gb", "Memory in use at the peak", "the whole computer", "GB"),
+    ("heat_rise_c", "Heat rise", "hottest thermal zone above resting", "\u00b0C"),
+    ("throttled_share", "Time held back", "share of readings throttled by heat or power", "%"),
+    ("failures", "Failed jobs", "across all runs", ""),
+    ("freeze_stops", "Freeze stops", "runs stopped before memory ran out", ""),
+)
+
+
+def _bench_num(v, unit, bare=False):
+    """A number as the card shows it; `bare`: without its unit (the first of a spread's two numbers)."""
+    if v is None:
+        return None
+    if unit == "%":
+        text, u = "%d" % round(v * 100), "%"
+    elif unit == "GB":
+        text, u = ("%.1f" if v >= 10 else "%.2f") % v, " GB"
+    elif unit == "\u00b0C":
+        text, u = "%+.1f" % v, " \u00b0C"
+    elif unit == "ms":
+        text, u = ("%.0f" if v >= 100 else "%.1f") % v, " ms"
+    elif unit == "s":
+        if v >= 600:
+            text, u = "%d min %02d" % (v // 60, round(v % 60)), " s"
+        else:
+            text, u = "%.1f" % v, " s"
+    else:
+        text, u = str(v), ""
+    return text if bare else text + u
+
+
+def _bench_spread(s, unit):
+    if not s:
+        return ""
+    if s["n"] == 1:
+        return "1 run"
+    return "%d runs: %s to %s" % (s["n"], _bench_num(s["min"], unit, bare=True), _bench_num(s["max"], unit))
+
+
+def bench_verdict_text(key, v, unit, summary=None):
+    """The words of one verdict: "too close to call", or which arm did better and by how much."""
+    if v is not None and v.get("better") and key in ("heat_rise_c", "throttled_share") and summary:
+        d = abs(summary["without"][key]["median"] - summary["with"][key]["median"])
+        side = "with Studio Lock" if v["better"] == "with" else "without Studio Lock"
+        if key == "heat_rise_c":
+            return "%.1f \u00b0C cooler %s" % (d, side)
+        return "%d points less %s" % (round(d * 100), side)
+    if v is None:
+        return "not measured here" if key not in ("failures", "freeze_stops") else ""
+    if key in ("failures", "freeze_stops"):
+        return "the same" if v["better"] is None else "fewer with Studio Lock" if v["better"] == "with" else \
+            "fewer without Studio Lock"
+    if v["better"] is None:
+        return v.get("text") or "too close to call"
+    r = v.get("with_vs_without")
+    who = "Studio Lock" if v["better"] == "with" else "without Studio Lock"
+    if r is None:
+        return "better %s" % ("with Studio Lock" if v["better"] == "with" else "without Studio Lock")
+    if key == "total_s":
+        pct = abs(1 - r) * 100
+        return ("%.0f%% less time with Studio Lock" % pct) if v["better"] == "with" else (
+            "%.0f%% more time with Studio Lock" % pct)
+    if r and r < 0.5 and v["better"] == "with":
+        return ("%.0fx lower with %s" if 1 / r >= 10 else "%.1fx lower with %s") % (1 / r, who)
+    if v["better"] == "without" and r > 2:
+        return ("%.0fx lower %s" if r >= 10 else "%.1fx lower %s") % (r, who)
+    pct = abs(1 - r) * 100
+    return "%.0f%% lower %s" % (pct, "with Studio Lock" if v["better"] == "with" else who)
+
+
+def bench_card(res):
+    """The result card: one self-contained HTML page (no outside fonts, scripts or images), made to be screenshot
+    and shared. It never names the computer, the user or a folder."""
+    import html as _h
+    e = _h.escape
+    s = res["summary"]
+    W, V = s["without"], s["with"]
+    m = res["machine"]
+    gfx = ", ".join(m.get("graphics") or []) or "graphics not read"
+    machine = " \u00b7 ".join(x for x in (
+        "%s %s" % (m.get("os") or "", m.get("os_version") or ""), m.get("processor") or "processor not read",
+        "%s cores" % m.get("cores"), "%s GB memory" % ("%.0f" % m["memory_gb"] if m.get("memory_gb") else "?"),
+        gfx) if x and x.strip())
+    try:
+        day = datetime.datetime.fromisoformat(res["date"]).strftime("%B %d, %Y").replace(" 0", " ")
+    except (ValueError, TypeError, KeyError):
+        day = str(res.get("date") or "")[:10]
+    spec = res["workload"]
+    counts = {}
+    for j in spec["jobs"]:
+        counts[j["kind"]] = counts.get(j["kind"], 0) + 1
+    names = {"build": "build", "test": "test", "ai": "AI model", "short": "short"}
+    mix = ", ".join("%d %s" % (counts[k], names.get(k, k)) for k in ("build", "test", "ai", "short") if k in counts)
+    heat_seen = any(r["heat"]["samples"] and (r["heat"]["zone_c_max"] is not None or
+                                             r["heat"]["throttle_pct_max"] is not None) for r in res["runs"])
+    rows = []
+    for key, label, note, unit in BENCH_ROWS:
+        cells = []
+        for a in (W, V):
+            if key == "lag":
+                p95, mx = a["lag_p95_ms"], a["lag_max_ms"]
+                big = "%s <span class=\"sub\">p95</span>" % e(_bench_num(p95["median"], "ms")) if p95 else None
+                small = ("max %s\n%s" % (_bench_num(mx["median"], "ms"), _bench_spread(p95, "ms"))) if mx else ""
+            elif key == "failures":
+                big = e("%d job%s" % (a[key], "" if a[key] == 1 else "s"))
+                small = "in %d run%s" % (a["runs"], "" if a["runs"] == 1 else "s")
+            elif key == "freeze_stops":
+                big = e("%d of %d run%s" % (a[key], a["runs"], "" if a["runs"] == 1 else "s"))
+                small = ""
+            else:
+                st = a[key]
+                big = e(_bench_num(st["median"], unit)) if st else None
+                small = _bench_spread(st, unit) if st else ""
+                if key == "total_s" and a["runs"] and a["finished"] < a["runs"]:
+                    if not st:
+                        big = "did not finish"
+                    small = (small + " \u00b7 " if small else "") + "%d of %d runs stopped early" % (
+                        a["runs"] - a["finished"], a["runs"])
+            if big is None:
+                big = "not reported" if key in ("heat_rise_c", "throttled_share") else "not measured"
+                cls = "val none"
+            else:
+                cls = "val"
+            cells.append("<div class=\"%s\"><div class=\"big\">%s</div><div class=\"small\">%s</div></div>" % (
+                cls, big, "<br>".join(e(x) for x in small.split("\n"))))
+        vkey = "lag_p95_ms" if key == "lag" else key
+        vtext = bench_verdict_text(vkey, s["verdicts"].get(vkey), unit, s)
+        if key == "wait_s_avg":
+            vtext = "counted in the time to finish"
+        if key in ("heat_rise_c", "throttled_share") and not heat_seen:
+            vtext = "not reported on this computer"
+        vb = (s["verdicts"].get(vkey) or {}).get("better")
+        vcls = "verdict close" if vtext in ("too close to call", "one run: no spread to judge") else \
+            "verdict with" if vb == "with" else "verdict without" if vb == "without" else \
+            "verdict plain" if key == "wait_s_avg" else "verdict"
+        rows.append("<div class=\"row\"><div class=\"label\"><div class=\"name\">%s</div><div class=\"note\">%s</div>"
+                    "</div>%s<div class=\"%s\">%s</div></div>" % (e(label), e(note), "".join(cells), vcls, e(vtext)))
+    rest = res.get("rest") or {}
+    bits = []
+    if (rest.get("probe") or {}).get("p95_ms") is not None:
+        bits.append("timer lateness p95 %s" % _bench_num(rest["probe"]["p95_ms"], "ms"))
+    if rest.get("zone_c") is not None:
+        bits.append("thermal zone %.0f \u00b0C" % rest["zone_c"])
+    if rest.get("cpu_pct") is not None:
+        bits.append("processor %.0f%%" % rest["cpu_pct"])
+    if rest.get("used_gb") is not None:
+        bits.append("%.1f GB memory in use" % rest["used_gb"])
+    notes = ["<p class=\"rest\"><b>At rest before the runs:</b> %s</p>" % e(", ".join(bits))] if bits else []
+    if res.get("quick"):
+        notes.append("<p class=\"quick\">Quick trial run: a tenth of the work and a quarter of the memory. For "
+                     "trying the bench, not for comparing computers.</p>")
+    if s.get("invalid_runs"):
+        notes.append("<p class=\"note2\">%d run%s set aside: a real job asked for a turn, so the bench stopped its "
+                     "mock jobs.</p>" % (s["invalid_runs"], "" if s["invalid_runs"] == 1 else "s"))
+    if res.get("stopped"):
+        notes.append("<p class=\"note2\">The bench stopped early: %s.</p>" % e(res["stopped"]))
+    rounds = res["rounds"]
+    method = ("The same %d mock jobs (%s) on one computer, without Studio Lock and with it, alternating, %d round%s "
+              "each, seed %s. Mock jobs, not real agents; graphics load not simulated." % (
+                  len(spec["jobs"]), mix, rounds, "" if rounds == 1 else "s", spec["seed"]))
+    logo = ("<svg viewBox=\"0 0 64 64\" aria-hidden=\"true\"><rect width=\"64\" height=\"64\" rx=\"15\" "
+            "fill=\"#13232B\"/><rect x=\"10\" y=\"17\" width=\"29\" height=\"7\" rx=\"3.5\" fill=\"#F2B230\"/>"
+            "<rect x=\"10\" y=\"28.5\" width=\"19\" height=\"7\" rx=\"3.5\" fill=\"#2BB3A9\"/><rect x=\"10\" y=\"40\" "
+            "width=\"25\" height=\"7\" rx=\"3.5\" fill=\"#F07B5A\"/><rect x=\"45\" y=\"13\" width=\"7\" height=\"38\" "
+            "rx=\"3.5\" fill=\"#F4F2EF\"/></svg>")
+    css = """
+:root { --ink: #13232B; --amber: #F2B230; --teal: #2BB3A9; --coral: #F07B5A; --paper: #F4F2EF; --soft: #4F6065;
+  --line: #D8D4CE; --font: "Avenir Next", "Segoe UI Variable Display", "Segoe UI", "Helvetica Neue", system-ui,
+  sans-serif; }
+* { box-sizing: border-box; }
+html { background: var(--paper); color: var(--ink); font-family: var(--font); font-size: 16px; line-height: 1.4;
+  -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
+body { margin: 0 auto; max-width: 1200px; padding: 44px 48px 40px; }
+h1, p { margin: 0; }
+header { display: flex; align-items: center; gap: 18px; }
+header svg { width: 58px; height: 58px; flex: none; }
+header .titles { margin-right: auto; }
+h1 { font-size: 34px; font-weight: 750; letter-spacing: -.02em; line-height: 1.05; }
+.lede { color: var(--soft); font-size: 18px; margin-top: 4px; }
+.stamp { text-align: right; color: var(--soft); font-size: 15px; line-height: 1.5; }
+.stamp b { color: var(--ink); }
+.machine { margin-top: 22px; font-size: 16px; color: var(--ink); }
+.machine b, .rest b { font-weight: 700; }
+.rest { margin-top: 6px; font-size: 15px; color: var(--soft); }
+.rest b { color: var(--ink); }
+.quick { margin-top: 14px; background: #FCEFCF; border: 1px solid var(--amber); border-radius: 10px; padding: 10px 14px;
+  font-weight: 650; }
+.note2 { margin-top: 10px; color: var(--soft); }
+.grid { margin-top: 26px; background: #FFFFFF; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+.row { display: grid; grid-template-columns: 30% 23% 23% 24%; align-items: stretch; border-top: 1px solid var(--line);
+  min-height: 84px; }
+.row > div { display: flex; flex-direction: column; justify-content: center; }
+.row.head { border-top: 0; min-height: 0; background: var(--ink); color: var(--paper); }
+.row.head > div { display: block; padding: 14px 20px; font-size: 15px; font-weight: 750; letter-spacing: .04em;
+  text-transform: uppercase; }
+.dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 9px; vertical-align: -1px; }
+.label, .val, .verdict { padding: 14px 20px; }
+.name { font-size: 18px; font-weight: 700; }
+.note { color: var(--soft); font-size: 14px; }
+.big { font-size: 28px; font-weight: 750; letter-spacing: -.01em; line-height: 1.15; }
+.big .sub { font-size: 15px; font-weight: 650; color: var(--soft); letter-spacing: 0; }
+.small { color: var(--soft); font-size: 14px; margin-top: 2px; }
+.val.none .big { font-size: 18px; font-weight: 650; color: var(--soft); }
+.val + .val { border-left: 1px solid var(--line); }
+.verdict { border-left: 1px solid var(--line); font-size: 16px; font-weight: 700; }
+.verdict.with { color: #146E67; }
+.verdict.without { color: #A8432A; }
+.verdict.close { color: var(--soft); font-style: italic; }
+.verdict.plain { color: var(--soft); font-weight: 600; }
+footer { margin-top: 22px; display: flex; gap: 24px; align-items: flex-end; justify-content: space-between; }
+.method { color: var(--soft); font-size: 15px; max-width: 760px; }
+.rerun { font-size: 16px; font-weight: 700; white-space: nowrap; }
+code { font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; font-size: .95em; background: #E9E5DF;
+  border-radius: 6px; padding: 2px 7px; }
+"""
+    head = ("<div class=\"row head\"><div></div><div><span class=\"dot\" style=\"background:#F07B5A\"></span>Without "
+            "Studio Lock</div><div><span class=\"dot\" style=\"background:#2BB3A9\"></span>With Studio Lock</div>"
+            "<div>Verdict</div></div>")
+    return ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width="
+            "device-width, initial-scale=1\"><title>Studio Lock bench: with and without</title><style>%s</style>"
+            "</head><body><header>%s<div class=\"titles\"><h1>Studio Lock bench</h1><p class=\"lede\">The same work "
+            "on one computer, with and without Studio Lock</p></div><div class=\"stamp\"><b>%s</b><br>Studio Lock %s"
+            "</div></header><p class=\"machine\"><b>Machine:</b> %s</p>%s<div class=\"grid\">%s%s</div><footer><p "
+            "class=\"method\">%s</p><p class=\"rerun\">Rerun it yourself: <code>studio_lock bench</code></p></footer>"
+            "</body></html>\n" % (css, logo, e(day), e(res["studio_lock_version"]), e(machine), "".join(notes), head,
+                                  "".join(rows), e(method)))
+
+
+# ------------------------------------------------ files
+
+def bench_dir():
+    return path("bench")
+
+
+BENCH_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|~[\\/])[^\s\"'<>|]*|(?<![\w.~<>])/[^\s/\"']+(?:/[^\s\"']*)+")
+
+
+def bench_share(res):
+    """The share file's contents: the same results without anything that could identify the person: no computer
+    name, user name, folder or file path (and no project names: the bench never has any)."""
+    out = json.loads(json.dumps(res))
+    out.pop("files", None)
+    out["machine"].pop("host", None)
+    words = set()
+    try:
+        words.add(socket.gethostname())
+    except OSError:
+        pass
+    try:
+        import getpass
+        words.add(getpass.getuser())
+    except Exception:
+        pass
+    for k in ("COMPUTERNAME", "USERNAME", "USER", "LOGNAME", "USERDOMAIN"):
+        if os.environ.get(k):
+            words.add(os.environ[k])
+    words = sorted({w for w in words if w and len(w) >= 3}, key=len, reverse=True)
+
+    def clean(v):
+        if isinstance(v, dict):
+            return {k: clean(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [clean(x) for x in v]
+        if isinstance(v, str):
+            v = BENCH_PATH_RE.sub("<path>", scrub_home(v))
+            for w in words:
+                v = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(w), "<hidden>", v, flags=re.I)
+            return v
+        return v
+    out = clean(out)
+    out["shared"] = {"made": iso()[:10], "note": "made by `studio_lock bench --export`: no computer name, user name "
+                     "or path. Studio Lock never sends it anywhere; posting it is your choice."}
+    return out
+
+
+def bench_save(res, stamp=None):
+    """Save the results JSON and the card under the home's bench folder, the date and time in their names."""
+    stamp = stamp or datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
+    d = bench_dir()
+    os.makedirs(d, exist_ok=True)
+    base = os.path.join(d, "bench-%s" % stamp)
+    n = 2
+    while os.path.exists(base + ".json"):
+        base = os.path.join(d, "bench-%s-%d" % (stamp, n))
+        n += 1
+    res["files"] = {"results": base + ".json", "card": base + ".html"}
+    write_json(base + ".json", res, readable=True)
+    with open(base + ".html", "w", encoding="utf-8") as f:
+        f.write(bench_card(res))
+    return res["files"]
+
+
+def bench_export(src=None):
+    """--export: the share file of a saved result (the newest when none is named). Returns its path."""
+    d = bench_dir()
+    if not src:
+        got = sorted(x for x in (os.listdir(d) if os.path.isdir(d) else [])
+                     if re.fullmatch(r"bench-\d{4}-\d{2}-\d{2}-\d{4}(-\d+)?\.json", x))
+        if not got:
+            raise ValueError("no saved bench result yet; run `studio_lock bench` first")
+        src = os.path.join(d, max(got, key=lambda x: os.path.getmtime(os.path.join(d, x))))
+    with open_regular(src) as f:
+        res = json.load(f)
+    if not isinstance(res, dict) or res.get("tool") != "studio_lock bench":
+        raise ValueError("%s is not a Studio Lock bench result" % os.path.basename(src))
+    share = bench_share(res)
+    dest = re.sub(r"\.json$", "", src) + "-share.json"
+    write_json(dest, share, readable=True)
+    return dest
+
+
+# ------------------------------------------------ the command
+
+def bench_plan(jobs, cores, memory_gb, rounds, quick, seed):
+    unit = bench_unit_seconds()
+    est = bench_estimate(jobs, cores, rounds, quick, unit)
+    lines = ["the bench plan (nothing runs with --dry-run):",
+             "  computer: %d usable cores, %.0f GB memory" % (cores, memory_gb),
+             "  workload: %d mock job%s, seed %s%s (show them all with --show-workload)" % (
+                 len(jobs), "" if len(jobs) == 1 else "s", seed, ", quick: a tenth of the work" if quick else ""),
+             "  rounds: %d, alternating without and with Studio Lock (%s)" % (
+                 rounds, " ".join(["without with"] * rounds)),
+             "  first: a resting reading of %d seconds; between runs a cool-down back near it" % (
+                 BENCH_REST_SECONDS["quick" if quick else "normal"]),
+             "  safety: only its own mock processes; refuses while a real job runs or waits; stops every mock "
+             "within 2 seconds when a real job asks for a turn; stops every mock before available memory falls "
+             "under %.1f GB or the commit limit passes 80%%" % max(BENCH_FREEZE["avail_share"] * memory_gb,
+                                                                   BENCH_FREEZE["avail_gb"]),
+             "  about %d minute%s in all on this computer (one unit took %.2f ms just now)" % (
+                 est, "" if est == 1 else "s", unit * 1000),
+             "  results: %s" % os.path.join(bench_dir(), "bench-DATE-TIME.json and .html")]
+    return lines, est
+
+
+def bench_main(rounds=3, seed=None, quick=False, dry_run=False, show_workload=False, on_real="exit", confirm=None,
+               say=None, readers=None, cores=None, memory_gb=None, mock_argv=None, timings=None, keep=None):
+    """`studio_lock bench`. Returns an exit code (0 done; 1 refused or stopped; 75 a real job got in the way).
+    `keep` (a list) receives the results (tests)."""
+    say = say or (lambda text: print("studio_lock: " + text, flush=True))
+    if not 1 <= int(rounds) <= BENCH_MAX_ROUNDS:
+        say("--rounds takes 1 to %d." % BENCH_MAX_ROUNDS)
+        return 2
+    cores = int(cores or usable_cores())
+    memory_gb = float(memory_gb or _mem()[0] or 8)
+    seed = BENCH_SPEC["seed"] if seed is None else int(seed)
+    jobs = bench_workload(seed, cores, memory_gb, quick)
+    if show_workload:
+        print(json.dumps({"spec": BENCH_SPEC, "seed": seed, "quick": quick, "machine": {"cores": cores,
+                          "memory_gb": round(memory_gb, 1)}, "jobs": jobs}, indent=1))
+        return 0
+    lines, est = bench_plan(jobs, cores, memory_gb, rounds, quick, seed)
+    if dry_run:
+        print("\n".join(lines))
+        return 0
+    real_board = os.path.abspath(board_path())
+    try:
+        sheet = load_config(config_path()).get("legacy_pc_sheet")
+    except SystemExit:                                  # a broken config: the board alone
+        sheet = None
+    sheet = os.path.abspath(os.path.expanduser(sheet)) if isinstance(sheet, str) and sheet else None
+    real = (readers or {}).get("real") or (lambda: bench_real_jobs(real_board, sheet))
+    if lockdown():
+        say("not started: the person broke the glass, so nothing new starts until `studio_lock restore`.")
+        return 1
+    got = real()
+    if got is None:
+        say("not started: the real board can't be read, and the bench never runs without seeing it.")
+        return 1
+    if got:
+        say("not started: a real job is %s on the board (%s's %r). The bench runs only while no real job runs or "
+            "waits; try again when the agents are idle." % (got[0][0], got[0][1], got[0][2]))
+        return BUSY
+    ms = ((readers or {}).get("memory") or bench_memory)()
+    if bench_freeze_check(dict(ms, avail_gb=(ms.get("avail_gb") or 0) - 1.0)):
+        say("not started: this computer is already short of memory (%s GB free); close something and try again." %
+            ("%.1f" % ms["avail_gb"] if ms.get("avail_gb") is not None else "?"))
+        return 1
+    ok, why = (confirm or (lambda: person_confirms(
+        "RUN THE BENCH. For about %d minutes it loads this whole computer with mock jobs (processor and memory), "
+        "with and without Studio Lock, to measure the difference. It stops at once if a real job asks for a turn "
+        "or memory runs short" % est, does="starts the bench")))()
+    if not ok:
+        say("the bench didn't start: %s." % why)
+        return 1
+    print("\n".join(lines[1:]), flush=True)
+    bench = Bench(jobs, real_board, quick=quick, on_real=on_real, readers=dict(readers or {}, real=real), say=say,
+                  cores=cores, mock_argv=mock_argv, timings=timings)
+    res = {"schema": BENCH_SCHEMA, "tool": "studio_lock bench", "studio_lock_version": __version__,
+           "date": datetime.datetime.now().replace(microsecond=0).isoformat(), "quick": bool(quick),
+           "rounds": int(rounds), "machine": dict(bench_machine(), cores=cores, memory_gb=round(memory_gb, 1),
+                                                  host=socket.gethostname()),
+           "workload": {"spec": BENCH_SPEC, "seed": seed, "jobs": jobs,
+                        "total_units": sum(j["units"] for j in jobs),
+                        "total_memory_gb": round(sum(j["mem_mb"] for j in jobs) / 1024.0, 2)},
+           "method": {"order": "ABAB: without, with, per round", "turn_seconds": BENCH_TURN_SECONDS,
+                      "probe_ms": int(BENCH_PROBE_SECONDS * 1000), "freeze_stop": BENCH_FREEZE,
+                      "cool_down": {"near_c": BENCH_COOL["near_c"], "near_cpu_points": BENCH_COOL["near_cpu"],
+                                    "min_s": bench.t["cool_min"], "max_s": bench.t["cool_max"]},
+                      "throttled_at_pct": BENCH_THROTTLED_PCT, "graphics_load": "not simulated"},
+           "rest": None, "runs": [], "cool_downs": [], "stopped": None}
+    code = 0
+    _bench_priority(True)
+    try:
+        say("resting reading (%d seconds; please leave the computer be)..." % bench.t["rest"])
+        res["rest"] = bench.rest()
+        plan = [(r, arm) for r in range(1, int(rounds) + 1) for arm in ("without", "with")]
+        i = 0
+        while i < len(plan):
+            rnd, arm = plan[i]
+            got = real()
+            if got is None or got:
+                if on_real == "wait" and got is not None:
+                    say("a real job is on the board; waiting until it has been quiet for %d seconds..." %
+                        bench.t["quiet"])
+                    bench.wait_quiet()
+                    continue
+                res["stopped"] = ("a real job was on the board before a run" if got else
+                                  "the real board couldn't be read")
+                code = BUSY if got else 1
+                break
+            say("round %d of %d: %s Studio Lock..." % (rnd, rounds, arm))
+            book = BenchBooking() if arm == "with" else None
+            try:
+                r = bench.run(arm, rnd, book)
+            finally:
+                if book:
+                    book.close()
+            if res["rest"].get("zone_c") is not None and r["heat"]["zone_c_max"] is not None:
+                r["heat_rise_c"] = round(r["heat"]["zone_c_max"] - res["rest"]["zone_c"], 1)
+            res["runs"].append(r)
+            if r["invalid"]:
+                say("stopped every mock job %s seconds after a real job asked for a turn; this run is set aside." % (
+                    r.get("stop_seconds")))
+                if on_real == "wait":
+                    bench.wait_quiet()
+                    continue                            # the same run again
+                res["stopped"] = r["invalid"]
+                code = BUSY
+                break
+            say("  %s: %s%s" % (arm, "finished in %.1f s" % r["total_s"] if r["finished"] else "did not finish",
+                                "; freeze stop: %s" % r["froze"]["why"] if r["froze"] else ""))
+            i += 1
+            if i < len(plan):
+                say("cooling down...")
+                res["cool_downs"].append(bench.cool(res["rest"]))
+    except KeyboardInterrupt:
+        res["stopped"] = "stopped by the person (Ctrl+C)"
+        code = 1
+    finally:
+        bench.end_all()
+        _bench_priority(False)
+    res["summary"] = bench_summary(res["runs"])
+    res["exit_code"] = code
+    if keep is not None:
+        keep.append(res)
+    if res["runs"]:
+        files = bench_save(res)
+        say("results: %s" % files["results"])
+        say("card (open it in a browser, then screenshot it): %s" % files["card"])
+        say("to share the numbers without your computer's name, user name or folders: studio_lock bench --export")
+    return code
+
+
+def bench_command(a):
+    if a.export is not None:
+        try:
+            dest = bench_export(a.export or None)
+        except (OSError, ValueError) as e:
+            print("studio_lock: no share file made: %s." % e)
+            return 1
+        print("studio_lock: share file: %s (Studio Lock never sends it anywhere; posting it is your choice)." % dest)
+        return 0
+    return bench_main(a.rounds, a.seed, a.quick, a.dry_run, a.show_workload, a.on_real_job)
+
+
 def main_quiet_pipe():
     """main(), where a reader that leaves early (`status --json | head`) is no error and prints no traceback. (Kept
     out of the file's last lines: a restarting Studio Lock looks for its ending there.)"""
@@ -18199,6 +19644,28 @@ def main(argv=None):
     ht = sub.add_parser("heat", help="heat and fan readings this computer gives (Windows for now), and what is "
                                      "missing and why (reads only; heat never changes whether a job runs)")
     ht.add_argument("--json", action="store_true")
+    bn = sub.add_parser("bench", help="the same mock work with and without Studio Lock on this computer, and a "
+                        "result card to share (the person starts it; confirmed at your terminal)",
+                        description="Runs one fixed, documented mock workload (build-like, test-like, AI-model-like "
+                        "and short jobs) in two arms, alternating: without Studio Lock (every job starts at once, "
+                        "sized to every core) and with it (Studio Lock's own booking, line and right-sizing, on a "
+                        "board of the bench's own, never the real one). Measures total time, each job's wait and "
+                        "run, a responsiveness probe, memory, paging and heat. Refuses while a real job runs or "
+                        "waits; stops every mock within 2 seconds when one asks for a turn, and before memory runs "
+                        "out. Only its own mock processes; no admin, no port, nothing sent. Results go to the "
+                        "bench folder in Studio Lock's home. BENCH.md has the method.")
+    bn.add_argument("--rounds", type=_count(int, "--rounds", 1), default=3,
+                    help="rounds of without and with (default 3, at most %d)" % BENCH_MAX_ROUNDS)
+    bn.add_argument("--seed", type=int, help="the workload's seed (default %d)" % BENCH_SPEC["seed"])
+    bn.add_argument("--quick", action="store_true", help="a short trial: a tenth of the work, a quarter of the "
+                    "memory (the card says so)")
+    bn.add_argument("--dry-run", action="store_true", help="print the plan and run nothing")
+    bn.add_argument("--show-workload", action="store_true", help="print the workload spec and the scaled jobs as "
+                    "JSON, run nothing")
+    bn.add_argument("--on-real-job", choices=["exit", "wait"], default="exit",
+                    help="when a real job asks for a turn: stop and exit (default), or wait for quiet and redo the run")
+    bn.add_argument("--export", nargs="?", const="", metavar="RESULTS", help="write a share file of a saved result "
+                    "(default: the newest) without the computer's name, user name or paths; run nothing")
     sub.add_parser("selftest", help="check every piece on this computer")
     sub.add_parser("reset-board", help="set an unreadable board aside (kept) and start fresh")
     dn = sub.add_parser("down", help="mark a device or tool as broken")
@@ -18271,6 +19738,8 @@ def main(argv=None):
         return heat_command(heat_cfg, a.json)
     if a.cmd == "disk":
         return disk_report(a.paths, a.json, a.unused_days)
+    if a.cmd == "bench":
+        return bench_command(a)
     if a.cmd == "guard":
         return guard_command(a)
     if a.cmd in ("presence", "observe", "width"):
