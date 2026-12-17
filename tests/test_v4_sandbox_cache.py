@@ -388,6 +388,8 @@ class Redirect(Case):
 
 
 PY = os.path.basename(sys.executable).lower().replace(".exe", "")
+SHOW = ("import os, sys; sys.stdout.buffer.write(('SEEN %%s\\n' %% os.environ.get('%s')).encode('utf-8')); "
+        "sys.stdout.flush()")                                         # a path with any letters, on any console
 
 
 class EndToEnd(Base):
@@ -405,14 +407,15 @@ class EndToEnd(Base):
             f.write('{"packageManager": "pnpm@11.1.0"}')
 
     def run_env(self, **more):
-        return self.v4(HOME=self.person, USERPROFILE=self.person, **more)
+        return self.v4(HOME=self.person, USERPROFILE=self.person, LOCALAPPDATA=os.path.join(self.person, "AppData",
+                       "Local"), APPDATA=os.path.join(self.person, "AppData", "Roaming"), **more)
 
     def sandbox_env(self, **more):
         return self.run_env(CODEX_SANDBOX="seatbelt", STUDIO_LOCK_FAKE_CACHE_BLOCKED="mytool", **more)
 
     def test_a_blocked_cache_goes_inside_the_project_and_the_history_says_so(self):
         code, out = self.cli("run", "--json", "--owner", "codex", "--", sys.executable, "-c",
-                             "import os; print('SEEN', os.environ.get('MYTOOL_CACHE_DIR'))", env=self.sandbox_env())
+                             SHOW % 'MYTOOL_CACHE_DIR', env=self.sandbox_env())
         self.assertEqual(code, 0, out)
         want = os.path.join(os.path.realpath(self.cwd), ".studio-lock", "cache", "mytool", "cache")
         self.assertIn("SEEN " + want, out)
@@ -422,7 +425,7 @@ class EndToEnd(Base):
         rows = [r for r in self.rows("released") if r.get("owner") == "codex"]
         self.assertEqual(rows[-1].get("cache_redirect"), ["mytool"])
         code, out = self.cli("run", "--owner", "codex", "--", sys.executable, "-c",
-                             "import os; print('SEEN', os.environ.get('MYTOOL_CACHE_DIR'))",
+                             SHOW % 'MYTOOL_CACHE_DIR',
                              env=self.sandbox_env(STUDIO_LOCK_CACHE_REDIRECT="0"))
         self.assertIn("SEEN None", out)                               # the off switch
 
@@ -440,7 +443,7 @@ class EndToEnd(Base):
         self.assertEqual([r.get("why") for r in self.rows("released")][-1], "sandbox_cache")
         self.assertFalse(os.path.exists(os.path.join(self.cwd, ".studio-lock")))   # nothing moved yet
         code, out = self.cli("run", "--owner", "codex", "--", sys.executable, "-c",
-                             "import os; print('SEEN', os.environ.get('pnpm_config_store_dir'))",
+                             SHOW % 'pnpm_config_store_dir',
                              env=self.run_env(STUDIO_LOCK_FAKE_CACHE_BLOCKED="pnpm"))
         self.assertIn(os.path.join(".studio-lock", "cache", "pnpm", "store"), out)
         self.assertIn("storeDir: .studio-lock/cache/pnpm/store", out)

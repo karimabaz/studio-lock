@@ -184,7 +184,7 @@ class NoPromiseWithoutProof(Case):
             self.assertEqual(self.plan(["npm", "ci"], owner="me")["vars"], {})
 
     def test_a_confirmed_block_is_promised(self):
-        with self.blocked("/.npm"):
+        with self.blocked("/.npm", "/npm-cache"):                      # the folder npm uses on this system
             hit = sl.explain_failure(1, self.npm_text(), [], [], CFG, owner="me", cwd=self.w)
         self.assertIn("Studio Lock now points npm's cache inside the project", hit["next"])
 
