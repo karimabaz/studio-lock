@@ -537,7 +537,8 @@ class CatalogConfigFiles(Case):
     def test_only_plain_project_files(self):
         got = sl._cache_groups_from([{"name": "c", "config": [
             "posix:~/.ssh/config:Host", "x:../../../etc/passwd:root", "linux:../../etc/passwd:root",
-            "/etc/passwd:root", "%HOME%/x:y", "sub/dir.toml:k", "..:k", "mytool.toml:cache", "~/.npmrc:cache"]}])
+            "/etc/passwd:root", "%HOME%/x:y", "sub/dir.toml:k", "..:k", ".:k", "...:k", "mytool.toml:cache",
+            "~/.npmrc:cache"]}])
         self.assertEqual(got[0]["config"], ["mytool.toml:cache"])
         self.assertFalse(sl._config_sets("linux:../../../../../../etc/passwd:root", self.w))
 
@@ -564,6 +565,83 @@ class WordsOfTheSecondCheck(Case):
         for w in ("npm run", "ERR_PNPM_UNEXPECTED_STORE", "storeDir: .studio-lock/cache/pnpm/store"):
             self.assertIn(w, sl.AGENT_HELP)
 
+
+# ---------------------------------------------------------------- the final check of 2fb0f17
+
+class NoLinkedCacheFolder(Case):
+    """Check 1: .studio-lock or its cache folder as a link, even to a folder inside the project, is never used."""
+    @unittest.skipIf(sl.IS_WIN, "symbolic links need extra rights on Windows")
+    def test_links_inside_the_project(self):
+        self.write("package.json", '{"packageManager": "pnpm@10.0.0"}')
+        os.makedirs(os.path.join(self.w, ".studio-lock"))
+        os.makedirs(os.path.join(self.w, "src"))
+        os.symlink(os.path.join(self.w, "src"), os.path.join(self.w, ".studio-lock", "cache"))
+        with self.sandbox(), self.blocked(""):
+            self.assertEqual(self.plan(["pnpm", "install"])["vars"], {})
+        self.assertEqual(os.listdir(os.path.join(self.w, "src")), [])
+        self.write(".studio-lock/sandbox.json", json.dumps({"keep": {"pnpm/store": {
+            "path": ".studio-lock/cache/pnpm/store"}}}))
+        self.assertEqual(self.plan(["pnpm", "install"])["vars"], {})   # a kept place through the link: refused
+        self.assertIsNone(sl._kept_path(self.w, ".studio-lock/cache/pnpm/store"))
+        os.remove(os.path.join(self.w, ".studio-lock", "cache"))
+        os.makedirs(os.path.join(self.w, "real"))
+        shutil.rmtree(os.path.join(self.w, ".studio-lock"))
+        os.symlink(os.path.join(self.w, "real"), os.path.join(self.w, ".studio-lock"))   # the folder itself
+        with self.sandbox(), self.blocked(""):
+            self.assertEqual(self.plan(["pnpm", "install"])["vars"], {})
+        self.assertEqual(os.listdir(os.path.join(self.w, "real")), [])
+
+
+class ShellScriptsAndLaunchers(Case):
+    """Checks 2 and 3: quotes, a shell's own options, launcher options with values, pipx run."""
+    def test_heads(self):
+        H = sl.command_heads
+        self.assertEqual(H(["bash", "-c", "git commit -m 'fix; pnpm install'"]), ["bash", "git"])
+        self.assertEqual(H(["bash", "-c", 'echo "a && pnpm i"']), ["bash", "echo"])
+        self.assertEqual(H(["bash", "build.sh", "-c", "pnpm install"]), ["bash"])     # a script's -c, not the shell's
+        self.assertEqual(H(["bash", "-lc", "FOO=1 pnpm i; echo done"]), ["bash", "pnpm", "echo"])
+        self.assertEqual(H(["cmd", "/c", "pnpm install"]), ["cmd", "pnpm"])
+        self.assertEqual(H(["sh", "-c", "'unterminated pnpm"]), ["sh"])
+        self.assertEqual(H(['"C:\\Program Files\\nodejs\\pnpm.cmd"', "install"]), ["pnpm"])
+        self.assertEqual(H(["env", "-u", "FOO", "pnpm", "i"]), ["env", "pnpm"])
+        self.assertEqual(H(["nice", "-n", "10", "pnpm", "i"]), ["nice", "pnpm"])
+        self.assertEqual(H(["sudo", "-u", "bob", "pnpm", "i"]), ["sudo", "pnpm"])
+        self.assertEqual(H(["npx", "-y", "pnpm", "install"]), ["npx", "pnpm"])
+        self.assertEqual(H(["pipx", "run", "poetry", "install"]), ["pipx", "poetry"])
+        self.assertLess(len(H(["bash", "-c", ";".join(["pnpm i"] * 100000)])), 100)
+
+
+class YarnSwitch(Case):
+    """Check 4: YARN_ENABLE_GLOBAL_CACHE is a boolean."""
+    def test_true_one_yes_are_the_default(self):
+        self.write("package.json", '{"packageManager": "yarn@4.0.0"}')
+        for v, moves in (("true", True), ("1", True), ("yes", True), ("TRUE", True), ("false", False), ("0", False)):
+            with self.sandbox(), self.blocked(""), mock.patch.dict(os.environ, {"YARN_ENABLE_GLOBAL_CACHE": v}):
+                self.assertEqual("yarn/berry" in self.plan(["yarn", "install"])["moved"], moves, v)
+
+
+class VersionFile(Case):
+    """Check 5: the version run's output file is made safely, and a failure isn't kept when there's no home yet."""
+    def test_mkstemp_and_no_home(self):
+        import tempfile
+        exe_ = os.path.join(self.home, "pnpm")
+        with open(exe_, "w") as f:
+            f.write("x")
+        os.makedirs(sl.home_dir(), exist_ok=True)
+        real = tempfile.mkstemp
+        with mock.patch.object(sl.shutil, "which", return_value=exe_), \
+                mock.patch("tempfile.mkstemp", side_effect=real) as mk, \
+                mock.patch.object(sl, "_run_version", return_value="10.2.0\n") as rv:
+            self.assertEqual(sl._pnpm_installed_major(), 10)
+        self.assertEqual(os.path.realpath(mk.call_args[1]["dir"]), os.path.realpath(sl.home_dir()))
+        self.assertFalse(os.path.exists(rv.call_args[0][1]))           # removed after
+        gone = os.path.join(self.home, "no-home-yet")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": gone}), \
+                mock.patch.object(sl.shutil, "which", return_value=exe_):
+            sl._VERSIONS.clear()
+            self.assertIsNone(sl._pnpm_installed_major())
+            self.assertFalse(os.path.exists(os.path.join(gone, sl.TOOL_VERSIONS)))
+            self.assertEqual(sl._VERSIONS, {})                         # tried again once the home exists
 
 if __name__ == "__main__":
     unittest.main()

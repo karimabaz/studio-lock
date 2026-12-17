@@ -7807,14 +7807,49 @@ LAUNCHERS = {"npx", "corepack", "bunx", "pnpx", "pipx", "uvx", "env", "sudo", "t
 
 
 def _prog(w):
-    w = os.path.basename(str(w).replace("\\", "/").rstrip("/")).lower()
+    w = os.path.basename(str(w).strip().strip("\"'").replace("\\", "/").rstrip("/")).lower()
     return re.sub(r"\.(exe|cmd|bat|ps1|sh|js|mjs|cjs|py)$", "", w)
 
 
+LAUNCHER_VALUES = {                             # launcher options that take a value of their own
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}, "nice": {"-n", "--adjustment"},
+    "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "-D", "--chdir", "-r", "-t",
+             "-U", "--other-user"},
+    "npx": {"-p", "--package", "-c", "--call"}, "bunx": {"-p", "--package"}, "time": {"-o", "-f"},
+    "pipx": {"--python", "--spec", "--pip-args", "--index-url"}, "uvx": {"--from", "--with", "-p", "--python"},
+    "nohup": set(), "exec": {"-a"}}
+SHELL_VALUES = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+SHELL_SEPARATORS = {";", ";;", "&", "&&", "|", "||", "|&", "(", ")"}
+
+
+def _script_heads(p, script, depth):
+    """The first program of each part of a shell script, quotes respected (a quoted ; or && is not a separator); a
+    script that can't be read (an open quote) gives none."""
+    import shlex
+    out = []
+    for line in script[:8000].splitlines():
+        try:
+            lex = shlex.shlex(line, posix=p not in ("cmd", "powershell", "pwsh"), punctuation_chars=True)
+            lex.whitespace_split = True
+            tokens = list(lex)
+        except ValueError:
+            return []
+        part = []
+        for tok in tokens + [";"]:
+            if tok in SHELL_SEPARATORS or set(tok) <= set(";&|()"):
+                out += command_heads(part, depth + 1) if part else []
+                part = []
+            else:
+                part.append(tok)
+        if len(out) > 32:
+            break
+    return out
+
+
 def command_heads(cmd, depth=0):
-    """The programs a command runs: its program; the one a launcher (npx, corepack, env, ...) starts; a module run
-    with python -m; and the first program of each part of a shell's -c or /c script. Never a word inside an
-    argument such as a commit message."""
+    """The programs a command runs: its program; the one a launcher (npx, corepack, env, sudo, pipx run, ...)
+    starts, past its own options; a module run with python -m; and the first program of each part of a shell's own
+    -c or /c script. Never a word inside an argument such as a commit message."""
     args = [str(x) for x in cmd][:64]
     i = 0
     while i < len(args) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", args[i]):
@@ -7824,26 +7859,29 @@ def command_heads(cmd, depth=0):
     p, rest = _prog(args[i]), args[i + 1:]
     heads = [p]
     if p in SHELLS:
-        for j, a in enumerate(rest):
-            if re.match(r"^(?:-[a-z]*c|/c|/k|-command)$", a.lower()) and j + 1 < len(rest):
-                import shlex
-                for part in re.split(r"&&|\|\||[;|&\n]", rest[j + 1]):
-                    try:
-                        ws = shlex.split(part, posix=p not in ("cmd", "powershell", "pwsh"))
-                    except ValueError:
-                        ws = part.split()
-                    heads += command_heads(ws, depth + 1)
+        j = 0
+        while j < len(rest) and rest[j][:1] in "-+/":   # the shell's own leading options only
+            o = rest[j].lower()
+            if re.match(r"^(?:-[a-z]*c|/c|/k|-command)$", o):
+                if j + 1 < len(rest):
+                    heads += _script_heads(p, rest[j + 1], depth)
                 break
+            j += 2 if rest[j] in SHELL_VALUES else 1
     elif p in LAUNCHERS:
-        k = next((n for n, a in enumerate(rest) if not a.startswith("-") and not re.match(r"^[A-Za-z_]\w*=", a)),
-                 None)
-        if k is not None:
+        vals, k = LAUNCHER_VALUES.get(p, set()), 0
+        while k < len(rest) and (rest[k].startswith("-") or re.match(r"^[A-Za-z_]\w*=", rest[k])):
+            k += 2 if rest[k] in vals else 1
+        if p == "pipx" and k < len(rest) and rest[k] == "run":
+            k += 1
+            while k < len(rest) and rest[k].startswith("-"):
+                k += 2 if rest[k] in vals else 1
+        if k < len(rest):
             heads += command_heads(rest[k:], depth + 1)
-    elif re.match(r"^(?:python[\d.]*|py|pythonw)$", p) and "-m" in rest[:3]:
+    elif re.match(r"^(?:python[\d.]*|py|pythonw)$", p) and "-m" in rest[:4]:
         k = rest.index("-m")
         if k + 1 < len(rest):
             heads.append(rest[k + 1].split(".")[0].lower())
-    return heads
+    return heads[:64]
 
 
 def cache_redirect_on(cfg):
@@ -8134,7 +8172,9 @@ def _mover_moves(m, g, cwd):
     if not v:
         return False
     if sep == "=":
-        return v.strip().lower() != (rest or "").lower()
+        b = {"1": "true", "yes": "true", "on": "true", "0": "false", "no": "false", "off": "false"}
+        norm = lambda x: b.get(x.strip().lower(), x.strip().lower())   # noqa: E731  (a switch: 1, yes, true)
+        return norm(v) != norm(rest or "")
     v = v.split(os.pathsep)[0] if name == "GOPATH" else v           # GOPATH may be a list: the first is used
     implied = _norm(os.path.join(v, *(rest or "").split("/"))).rstrip("/")
     return implied not in {_norm(f).rstrip("/") for f in _group_folders(g, cwd)}
@@ -8181,11 +8221,18 @@ def _pnpm_installed_major():
     except OSError:
         return None
     if key not in _VERSIONS:
+        if not os.path.isdir(home_dir()):
+            return None                                 # no home yet: ask again once there is one
         known = _read_json(path(TOOL_VERSIONS), {}) or {}
         if key in known:
             _VERSIONS[key] = known[key] if isinstance(known[key], int) else None
         else:
-            out = path("pnpm_version.%d.out" % os.getpid())
+            import tempfile
+            try:
+                fd, out = tempfile.mkstemp(prefix="pnpm-version.", suffix=".out", dir=home_dir())
+                os.close(fd)                            # a new file of its own, never a link
+            except OSError:
+                return None
             try:
                 m = re.match(r"\s*(\d+)\.", _run_version([exe_, "--version"], out, seconds=5) or "")
                 _VERSIONS[key] = int(m.group(1)) if m else None
@@ -8312,9 +8359,9 @@ def cache_plan(cmd, owner, on=True, cwd=None):
         plan["vars"].update({k: "copy" for k in _names({"name": "pnpm"}, {"vars": PNPM_COPY},
                                                        version({"name": "pnpm"}))})
     folders = [f for f in plan["vars"].values() if f != "copy"]
-    base = os.path.realpath(os.path.join(cwd, LOCAL_DIR, "cache"))
-    if folders and (not _local_path(cwd) or not local_dir(cwd) or    # its .gitignore first, kept or moved
-                    not _inside(base, cwd) or any(not _inside(os.path.realpath(f), base) for f in folders)):
+    base = _cache_base(cwd)
+    if folders and (not base or not _local_path(cwd) or not local_dir(cwd) or   # its .gitignore first
+                    _cache_base(cwd) != base or any(not _inside(os.path.realpath(f), base) for f in folders)):
         plan.update(vars={}, moved=[], kept=[])         # a link: nothing goes outside the working folder
         return plan
     for f in folders:
@@ -8330,10 +8377,21 @@ def _kept_path(cwd, where):
     inside <project>/.studio-lock/cache: never a "..", never a link out."""
     if not isinstance(where, str) or not where or ".." in re.split(r"[\\/]", where):
         return None
-    base = os.path.realpath(os.path.join(cwd, LOCAL_DIR, "cache"))
+    base = _cache_base(cwd)
     p = os.path.realpath(where if os.path.isabs(where) else os.path.join(cwd, *where.split("/")))
-    inside = _inside(base, os.path.realpath(cwd)) and _inside(p, base)
-    return p if inside and _norm(p).rstrip("/") != _norm(base).rstrip("/") else None
+    return p if base and _inside(p, base) and _norm(p).rstrip("/") != _norm(base).rstrip("/") else None
+
+
+def _cache_base(cwd):
+    """<real working folder>/.studio-lock/cache, or None when .studio-lock or its cache folder is a link (even to a
+    folder inside the project: what lands there would be outside the .gitignore)."""
+    real = os.path.realpath(cwd)
+    d = os.path.join(real, LOCAL_DIR)
+    base = os.path.join(d, "cache")
+    if os.path.islink(d) or os.path.islink(base) or (os.path.exists(d) and os.path.realpath(d) != d) or \
+            (os.path.exists(base) and os.path.realpath(base) != base):
+        return None
+    return base
 
 
 def cache_line(plan):
@@ -11227,7 +11285,7 @@ def _cache_folder_ok(x):
         _norm(os.path.relpath(real, os.path.realpath(os.path.expanduser("~")))))
 
 
-CONFIG_FILE_OK = re.compile(r"^(?!\.\.)[\w.][\w.-]{0,80}$")
+CONFIG_FILE_OK = re.compile(r"^(?!\.+$)(?!\.\.)[\w.][\w.-]{0,80}$")     # not ".", "..": a file
 MOVER_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}(?::[\w.-]+(?:/[\w.-]+)*|=[\w.-]{1,40})?$")
 
 
