@@ -36,6 +36,8 @@ class Base(unittest.TestCase):
         self.pid = str(os.getpid())
 
     def cli(self, *args, env=None, script=SCRIPT):
+        if script != SCRIPT:        # Studio Lock 3.0.0, frozen, prints in the system's code page: a path in another
+            env = dict({"PYTHONIOENCODING": "utf-8"}, **(env or {}))   # script crashes it on Windows (SUPPORT.md)
         p = subprocess.run([sys.executable, script] + list(args), capture_output=True, encoding="utf-8",
                            errors="replace", env=dict(self.env, **(env or {})), timeout=120)
         return p.returncode, p.stdout + p.stderr
