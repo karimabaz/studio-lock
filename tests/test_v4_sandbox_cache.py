@@ -398,6 +398,9 @@ class EndToEnd(Base):
         super().setUp()
         self.person = os.path.join(self.home, "person")
         os.makedirs(self.person)
+        for k in list(self.env):                                      # the runner's own settings stay out
+            if k.upper().startswith(("XDG_", "PNPM_", "NPM_CONFIG", "CODEX_", "PIP_", "HF_", "GO")):
+                self.env.pop(k)
         sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
             {"name": "mytool", "cache_for": ["python", "python3", "py", PY],
              "cache_groups": [{"name": "cache", "vars": ["MYTOOL_CACHE_DIR"], "folders": ["~/.mytool"]}],

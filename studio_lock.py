@@ -7239,6 +7239,8 @@ INSTALL_WORDS = {"install", "i", "add", "ci", "sync", "restore", "update", "up",
 KNOWN_BINS = {"tsc": ("typescript",), "tsserver": ("typescript",), "ng": ("@angular/cli",), "nest": ("@nestjs/cli",),
               "nuxi": ("nuxt",), "svelte-kit": ("@sveltejs/kit",), "cap": ("@capacitor/cli",),
               "playwright": ("@playwright/test", "playwright"), "webpack": ("webpack", "webpack-cli")}
+XDG_DEFAULTS = {"XDG_CACHE_HOME": ".cache", "XDG_DATA_HOME": os.path.join(".local", "share"),
+                "XDG_CONFIG_HOME": ".config"}     # the XDG Base Directory spec's defaults
 _PROBED = {}                                    # (tool/folder, working folder) -> blocked (this process)
 _VERSIONS = {}
 
@@ -7514,10 +7516,11 @@ def _moved(t, g, cwd):
     for v in g["vars"]:
         if os.environ.get(v):
             return "%s is set" % v
-    for v in g["movers"]:
-        if os.environ.get(v):
-            return "%s is set" % v
     home = os.path.expanduser("~")
+    for v in g["movers"]:                               # set to its default (as some login shells do): no move
+        if os.environ.get(v) and not (v in XDG_DEFAULTS and _norm(os.environ[v]).rstrip("/") == _norm(
+                os.path.join(home, XDG_DEFAULTS[v])).rstrip("/")):
+            return "%s is set" % v
     for var, sub in (("LOCALAPPDATA", "AppData/Local"), ("APPDATA", "AppData/Roaming")):
         if IS_WIN and os.environ.get(var) and any(x.startswith("win:~/" + sub) for x in g["folders"]) and \
                 _norm(os.environ[var]).rstrip("/") != _norm(os.path.join(home, sub)).rstrip("/"):

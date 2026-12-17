@@ -150,6 +150,15 @@ class OthersSettingsWin(Case):
             for cmd in (["pip", "install", "x"], ["hf", "download", "m"], ["go", "build"], ["pnpm", "install"]):
                 self.assertEqual(self.plan(cmd)["vars"], {}, cmd)
 
+    def test_a_variable_set_to_its_default_moves_nothing(self):
+        """Found by the openSUSE CI job: its login shell sets XDG_DATA_HOME to the default."""
+        self.write("package.json", '{"packageManager": "pnpm@10.28.0"}')
+        env = {"CODEX_SANDBOX": "seatbelt", "XDG_DATA_HOME": os.path.join(self.h, ".local", "share") + os.sep,
+               "XDG_CACHE_HOME": os.path.join(self.h, ".cache")}
+        with mock.patch.dict(os.environ, env), self.blocked(""):
+            self.assertIn("npm_config_store_dir", self.plan(["pnpm", "install"])["vars"])
+            self.assertIn("PIP_CACHE_DIR", self.plan(["pip", "install", "x"])["vars"])
+
     def test_the_persons_own_config_wins_and_a_comment_does_not_count(self):
         self.write(os.path.join(self.h, ".npmrc"), "store-dir=/data/pnpm-store\n")
         self.write("package.json", '{"packageManager": "pnpm@10.28.0"}')
