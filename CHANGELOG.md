@@ -15,6 +15,10 @@ shared one computer every day. The "Why" under each version is the story behind 
 
 **Why (sandboxes):** inside a sandbox, Studio Lock couldn't write its own board, and the easy fix (letting the sandbox write the whole folder) would have let an agent rewrite the person's settings. Splitting the folder keeps both: agents book, and only the person loosens.
 
+- **Which agent ran it (version 4):** every claim, wait, ticket and release in the history says which AI agent ran it (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, GitHub Copilot, OpenCode, Amp, Cline, Hermes, OpenClaw), also when a launcher names the owner after the app. It comes from the markers each tool documents for the commands it runs, else from the agent program among the job's parent processes; an editor's own terminal (where the person types) names nobody. Also kept when known: the tool's version, its model and its effort level, which an agent may report with `--agent`, `--model` and `--effort` (or `STUDIO_LOCK_AGENT`, `_MODEL`, `_EFFORT`); a reported name never replaces a detected one. `metrics --by agent|model|effort|agent_model`, `history --by ...` and the monthly export compare them: waits, run times, failure rates and how far estimates were off. Nothing is read from prompts, chats, accounts, keys or another tool's settings.
+
+**Why (which agent):** the person runs several agents and wants to compare them on real numbers, not impressions.
+
 **Why (Phone link):** a separate companion app meant a second download, a second thing to trust and a second thing to keep running. If you have both, they should just connect.
 
 **Why:** Studio Lock is growing past a personal tool. A clear owner, a license companies are comfortable with, and a clear contribution path let it stay free and open for everyone while B7 keeps it healthy for the long term.

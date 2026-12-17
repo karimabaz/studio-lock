@@ -1254,6 +1254,59 @@ class ReReview(SetupBase):
         self.assertFalse(getattr(self, "system_commands", []))
 
 
+class SecondReReview(SetupBase):
+    """The second review of the setup branch: positional secrets, the empty starter file, schtasks' bytes."""
+    def test_a_secrets_after_a_secret_name_are_hidden_without_an_equals_sign(self):
+        s = "Zq8xLm2Pw7"
+        for text in ("setx OPENAI_API_KEY " + s, "set -x HF_TOKEN " + s, "set -x DB_TOKEN " + s,
+                     "aws configure set aws_secret_access_key " + s, "x secret_key " + s, "x hf_token " + s,
+                     "export SECRET " + s, "npm publish --otp " + s, "smbclient //h/s -U bob%" + s,
+                     "lftp -u bob," + s + " h", '"passphrase": "' + s + '"', '"session": "' + s + '"',
+                     "gh secret set X --body " + s):
+            self.assertNotIn(s, sl.redact(text), text)
+            self.assertNotIn(s, sl.setup_redact(text), text)
+        self.assertNotIn("Hunter2!Spring", sl.setup_redact("basic Hunter2!Spring"))
+        for plain in ("the token limit is 8k", "a secret handshake", "basic understanding", "pytest test_api_key.py -v",
+                      '"sessionTimeout": "30m"', "keep your keys safe"):
+            self.assertEqual(sl.redact(plain, names=True), plain)
+
+    def test_b_a_created_record_alone_never_deletes_the_empty_starter(self):
+        p = self.h(".claude", "settings.json")
+        self.run_setup(tools=["claude"], yes=True)                              # made from nothing
+        rec = sl.setup_manifest()["files"][sl._setup_key(p)]
+        self.assertEqual(rec.get("after_sha256"), sl._sha(sl._read_bytes(p)))
+        for change in ("hash", "time"):
+            with self.subTest(change):
+                m = sl.setup_manifest()
+                if change == "hash":
+                    m["files"][sl._setup_key(p)]["after_sha256"] = "0" * 64     # not what this file holds
+                else:
+                    m["files"][sl._setup_key(p)]["after_sha256"] = sl._sha(sl._read_bytes(p))
+                    later = time.time() + 3600
+                    os.utime(p, (later, later))                                 # changed after the record
+                sl.setup_save_manifest(m)
+                what, new_b, why = sl.setup_undo_file(p, "claude-hooks", sl.setup_manifest()["files"][
+                    sl._setup_key(p)])
+                self.assertEqual(what, "entries", why)                          # cut, and kept: never deleted
+                self.assertEqual(new_b, b"{}\n")
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertTrue(os.path.exists(p), out)
+        self.assertIn("can't prove", out)
+
+    def test_b_a_file_setup_made_and_nobody_touched_still_goes(self):
+        p = self.h(".claude", "settings.json")
+        self.run_setup(tools=["claude"], yes=True)
+        self.run_setup(undo=True, yes=True)
+        self.assertFalse(os.path.exists(p))
+
+    def test_c_schtasks_bytes_that_arent_text_never_crash(self):
+        def run(cmd, **k):
+            self.assertEqual(k.get("errors"), "replace")
+            return subprocess.CompletedProcess(cmd, 0, "<Task>\ufffd</Task>", "")
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl.subprocess, "run", run):
+            self.assertEqual(sl._real_win_task_query(), "<Task>\ufffd</Task>")
+
+
 class RepoFiles(unittest.TestCase):
     def read(self, *parts):
         with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
