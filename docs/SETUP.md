@@ -28,8 +28,8 @@ stay the person's alone and still ask for the typed word at the computer's own t
 glass, Phone link pairing and dashboard integrations.
 
 **What is shown.** Every change is shown as a diff first. Anything that looks like a key is hidden as `***` in what
-is shown: every string under `env`, `headers` or `apiKeyHelper` in a JSON file, and
-anywhere: named keys and tokens (also `?api_key=` and `&token=` in URLs, `X-Auth:`-style headers, and the value after
+is shown, by the same rules Studio Lock uses everywhere (job names, logs, the dashboard): every string under `env`,
+`headers` or `apiKeyHelper` in a JSON file, and anywhere: named keys and tokens (also `?api_key=` and `&token=` in URLs, `X-Auth:`-style headers, and the value after
 `--token`, `--api-key`, `--secret` or `--password`), `sk-`, `ghp_`, `hf_`, `npm_` and similar prefixes, Google `AIza`
 keys, JWTs, Slack webhooks and passwords in URLs. A file reached through a link is shown as `PATH (link to REAL PATH)`. Before each write,
 the file is read again; if it changed after its diff was shown, it is skipped with a note, never overwritten.
@@ -47,16 +47,22 @@ studio_lock.py path), a Markdown block whose text is exactly one of setup's temp
 exactly a template. Nothing is ever put back from a record. Everything else in the file stays, in its order and its
 formatting. If the result has the file's hash from before setup, undo says "put back exactly as it was before
 setup"; otherwise "Studio Lock's text comes out; your other changes are kept". A file is deleted only if it is
-exactly a Studio Lock template, or if nothing is left once Studio Lock's text is cut and the hints say setup made it;
-otherwise the emptied file stays. A folder goes only if the hints say setup made that very folder, it is empty, and it
-is above a file undo deleted, inside that tool's own folder; a folder of yours stays even when empty, and folders
-above a tool's own folder (such as `~/.config` or `~/Documents`) are never removed. Line breaks are taken back only
+exactly a Studio Lock template, or if the hints say setup made it and, once Studio Lock's text is cut, it holds exactly
+what setup starts a new file from (`{}` and a line break for JSON, nothing for Markdown); otherwise it stays, and with
+no record at all no file is ever deleted or emptied, only Studio Lock's own entries come out. A hint alone never
+removes anything. A folder named for Studio Lock (`studio-lock`) goes once empty; a `skills` or `rules` folder goes
+only if it is empty and the hints also say setup made it; any other folder stays, even one setup made (a tool's own
+folder such as `~/.cursor`), and undo names the empty ones it leaves. Folders above a tool's own folder (such as
+`~/.config` or `~/Documents`) are never removed. The background service's folder is treated the same way. Line breaks are taken back only
 where setup added them: a line of yours is never joined to the next, and a file that had no final line break gets
 none. JSON keys setup made (an event list, a `"hooks"` object) go once empty; one that was already there, even
 empty, stays. If someone wrote inside Studio Lock's block or edited its skill file, that file is left as it is, with
 a note. A shared skill stays while another tool still uses it. A target that can't be read (a folder where a file
 belongs, no permission) is skipped with a note, and the other files go on. Records from earlier builds (December 16,
 2026) give the same hints, so an upgraded setup still comes back exactly.
+
+**A damaged record.** Every field of every hint must have its one shape (a list of tool names, a 64-digit hash,
+...); any other is ignored, and setup and undo say that part of the record couldn't be read.
 
 **Why a planted record can't do harm.** Because undo decides from content alone, a record written by anything else
 (an agent can read and write Studio Lock's home, keys included) can at most change the wording of undo's report: it
@@ -91,7 +97,9 @@ a line break, a control or format character, a quote, `$`, a backtick, `!` or `%
 (`STUDIO_LOCK_HOME`, if set) must not be in a temporary folder, belong to another user or be changeable by anyone.
 In a systemd unit `$` is also written as `$$`. On Windows the task as the system holds it (`schtasks /Query /XML`) is
 judged by its one action (program and arguments), not the copy beside Studio Lock's files, because Task Scheduler
-rewrites the XML it stores. `setup --undo` (for all tools) removes the service only if its definition is exactly
+rewrites the XML it stores. A task counts as not registered only when a full list of tasks (`schtasks /Query /FO
+CSV`) comes back without it; a timeout or an access error leaves things as they are, with a note. On Linux without a
+service manager (a container, WSL without systemd), setup leaves the service out and says why. `setup --undo` (for all tools) removes the service only if its definition is exactly
 Studio Lock's, with the folders setup made for it. `--no-service` skips it either way. `studio_lock service install`
 may also be run by an agent, under the same checks; `service install` and `service uninstall` both refuse to replace
 or remove a definition that isn't Studio Lock's.

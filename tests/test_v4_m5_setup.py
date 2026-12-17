@@ -19,6 +19,7 @@ sys.path.insert(0, HERE)
 from test_v4_m3 import SCRIPT, sl  # noqa: E402
 sl._real_risk = sl.setup_path_risk                                              # SetupBase stubs it
 sl._real_path_risk = sl._path_risk
+sl._real_win_task_query = sl.win_task_query
 
 TOOL_VARS = [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "GEMINI_", "CURSOR_", "OPENCODE", "COPILOT_"))]
 
@@ -45,12 +46,13 @@ def tree(root):
 
 
 def tree_home(root):
-    """tree(), without ~/.config and ~/Documents when they are empty: folders above a tool's own folder, which undo
-    never removes."""
+    """tree(), without folders that hold no file at any depth: undo leaves the empty folders setup made in a tool's
+    folder (it can't prove it made them; it names them instead), and never removes folders above a tool's own."""
     out = tree(root)
-    for g in (".config" + os.sep, "Documents" + os.sep):
-        if g.replace(os.sep, "/") in out and not any(k != g.replace(os.sep, "/") and k.startswith(g) for k in out):
-            del out[g.replace(os.sep, "/")]
+    files = [k for k, v in out.items() if v is not None]
+    for k in [k for k, v in out.items() if v is None]:
+        if not any(f.startswith(k) for f in files):
+            del out[k]
     return out
 
 
@@ -63,7 +65,8 @@ class SetupBase(unittest.TestCase):
         os.makedirs(self.home)
         env = {"HOME": self.home, "USERPROFILE": self.home, "APPDATA": os.path.join(self.home, "AppData"),
                "XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
-               "STUDIO_LOCK_HOME": self.sl_home, "STUDIO_LOCK_WSL_FORWARD": "0"}
+               "STUDIO_LOCK_HOME": self.sl_home, "STUDIO_LOCK_WSL_FORWARD": "0",
+               "STUDIO_LOCK_FAKE_SERVICE_MANAGER": "systemd"}   # a test runner may have none (a container)
         patch = mock.patch.dict(os.environ, env)
         patch.start()
         self.addCleanup(patch.stop)
@@ -72,7 +75,7 @@ class SetupBase(unittest.TestCase):
         for name, value in (("_which", lambda n: None), ("setup_interactive", lambda: False),
                             ("setup_path_risk", lambda *a, **k: None),
                             ("service_run_commands", self.no_system_commands), ("_path_risk", lambda p: None),
-                            ("service_query_task", self.registered_task),
+                            ("win_task_query", self.registered_task),
                             ("_win_task_exists", lambda: os.path.exists(sl.path("service-task.xml")))):
             p = mock.patch.object(sl, name, value)
             p.start()
@@ -117,7 +120,7 @@ class SetupAndUndo(SetupBase):
         self.write(self.h(".claude", "settings.json"), settings)
         self.write(self.h(".config", "amp", "AGENTS.md"), "# Mine\r\nKeep this.")
         os.makedirs(self.h(".codex"))
-        before = tree(self.home)
+        before = tree_home(self.home)
         code, out = self.run_setup(tools=list(sl.SETUP_TOOLS), yes=True)
         self.assertEqual(code, 0, out)
         s = json.loads(self.read(self.h(".claude", "settings.json")))
@@ -138,8 +141,9 @@ class SetupAndUndo(SetupBase):
         code, out = self.run_setup(undo=True, yes=True)
         self.assertEqual(code, 0, out)
         self.assertEqual(tree_home(self.home), before)                            # every byte, file and folder
-        self.assertEqual(sorted(os.listdir(self.home)), sorted([".claude", ".config", ".codex", "Documents"]))
-        self.assertEqual(os.listdir(self.h("Documents")), [])     # made folders go, up to the tools' own
+        self.assertFalse(os.path.exists(self.h(".agents", "skills", "studio-lock")))   # Studio Lock's own folders go
+        self.assertFalse(os.path.exists(self.h(".agents", "skills")))       # a skills folder setup made goes
+        self.assertIn("These empty folders stay", out)                      # a tool's own folder stays, named
         self.assertEqual(sl.setup_manifest()["files"], {})
 
     def test_undo_after_another_tool_edited_removes_only_studio_locks_entries(self):
@@ -210,8 +214,7 @@ class SetupAndUndo(SetupBase):
                            env=env, stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("Undone: ", p.stdout)
-        self.assertFalse(os.path.exists(self.h(".claude")))
-        self.assertFalse(os.path.exists(self.h(".config", "amp")))
+        self.assertEqual(tree_home(self.home), {})                         # no file of setup's is left
 
     def test_a_person_at_a_terminal_is_asked_file_by_file(self):
         asked = []
@@ -232,10 +235,10 @@ class SetupAndUndo(SetupBase):
         self.assertIn("cursor", out)
         self.assertTrue(os.path.isfile(self.h(".cursor", "hooks.json")))
         self.assertFalse(os.path.exists(self.h(".claude")))                        # not found, not touched
-        before = tree(self.home)
+        before = tree_home(self.home)
         code, out = self.run_setup(yes=True)
         self.assertIn("Nothing to change", out)
-        self.assertEqual(tree(self.home), before)
+        self.assertEqual(tree_home(self.home), before)
 
     def test_a_shared_skill_stays_while_another_tool_uses_it(self):
         self.run_setup(tools=["codex", "cursor"], yes=True)
@@ -492,7 +495,7 @@ class Service(SetupBase):
         return sl.service_plan(sl.path("service-env.json"))
 
     def test_setup_installs_the_service_and_undo_removes_it(self):
-        before = tree(self.home)
+        before = tree_home(self.home)
         code, out = self.run_setup(tools=["amp"])
         self.assertEqual(code, 0, out)
         self.assertIn("Background service: installed, runs %s %s at login" % (sl._real_exe(), sl._real_script()),
@@ -509,7 +512,7 @@ class Service(SetupBase):
         self.assertFalse(os.path.exists(p["file"]))
         self.assertEqual(tree_home(self.home), before)
         if os.name != "nt":
-            self.assertFalse(os.path.exists(os.path.dirname(p["file"])))        # the folders made for it go too
+            self.assertFalse(os.listdir(os.path.dirname(p["file"])))           # empty; named, never removed by a record
 
     def test_a_moved_studio_lock_brings_the_service_up_to_date(self):
         with mock.patch.object(sl, "SCRIPT_FILE", os.path.join(self.root, "a", "studio_lock.py")):
@@ -542,15 +545,15 @@ class Service(SetupBase):
         with mock.patch.object(sl, "IS_WIN", True):
             p = sl.service_plan("C:/h/e.json", py="C:/Py/python.exe", script="C:/s/studio_lock.py")
             ours = p["text"]
-            with mock.patch.object(sl, "service_query_task", lambda: ours):
+            with mock.patch.object(sl, "win_task_query", lambda: ours):
                 self.assertEqual(sl.setup_service_state(p), "installed")
             moved = sl.service_plan("C:/h/e.json", py="C:/Py/python.exe", script="C:/t/studio_lock.py")
-            with mock.patch.object(sl, "service_query_task", lambda: moved["text"]):
+            with mock.patch.object(sl, "win_task_query", lambda: moved["text"]):
                 self.assertEqual(sl.setup_service_state(p), "stale")
             other = ours.replace("<Command>", "<Command>C:/evil/x.exe</Command><Command>", 1)
-            with mock.patch.object(sl, "service_query_task", lambda: other):
+            with mock.patch.object(sl, "win_task_query", lambda: other):
                 self.assertEqual(sl.setup_service_state(p), "other")
-            with mock.patch.object(sl, "service_query_task", lambda: None):
+            with mock.patch.object(sl, "win_task_query", lambda: None):
                 self.assertEqual(sl.setup_service_state(p), "missing")
 
     def test_someone_elses_service_file_is_left_alone(self):
@@ -730,7 +733,7 @@ class SetupAndUndoMore(SetupBase):
     def test_two_setups_then_undo_puts_everything_back(self):
         settings = '{"model": "x", "hooks": {"Stop": []}}'
         self.write(self.h(".claude", "settings.json"), settings)
-        before = tree(self.home)
+        before = tree_home(self.home)
         real = sl._hook_entries
         def older(fmt):
             return real(fmt)[:1]                                                # an older Studio Lock: fewer entries
@@ -741,7 +744,7 @@ class SetupAndUndoMore(SetupBase):
         self.assertEqual(sorted(s["hooks"]), ["PreToolUse", "SessionEnd", "Stop"])
         code, out = self.run_setup(undo=True, yes=True)
         self.assertEqual(code, 0, out)
-        self.assertEqual(tree(self.home), before)                               # byte for byte, made files gone
+        self.assertEqual(tree_home(self.home), before)                               # byte for byte, made files gone
         self.assertEqual(sl.setup_manifest()["files"], {})
 
     def test_upgrade_path_keeps_the_first_setups_record(self):
@@ -752,7 +755,7 @@ class SetupAndUndoMore(SetupBase):
         rec = sl.setup_manifest()["files"][sl._setup_key(self.h(".codex", "hooks.json"))]
         self.assertEqual(rec["kind"], "created")
         self.run_setup(undo=True, yes=True)
-        self.assertEqual(tree(self.home), {})
+        self.assertEqual(tree_home(self.home), {})
 
     def test_a_file_changed_between_two_setups_loses_only_our_entries(self):
         p = self.h(".claude", "settings.json")
@@ -818,7 +821,7 @@ class SetupAndUndoMore(SetupBase):
             self.write(self.h(".codex", "AGENTS.md"), "\ufeff# Notes\r\nNo final line break")
             proj = os.path.join(self.root, "proj-" + commit)
             self.write(os.path.join(proj, "AGENTS.md"), "# Project\r\n")
-            before, before_proj = tree(self.home), tree(proj)
+            before, before_proj = tree_home(self.home), tree_home(proj)
             old = self.old_build(commit)
             with mock.patch.object(old, "person_confirms", lambda what, **k: (True, None), create=True), \
                     mock.patch.object(old, "_which", lambda n: None):
@@ -837,8 +840,8 @@ class SetupAndUndoMore(SetupBase):
             self.assertEqual(len(s["hooks"]["PreToolUse"]), 1)                 # replaced, not doubled
             code, out = self.run_setup(undo=True, project=proj)
             self.assertEqual(code, 0, out)
-            self.assertEqual(tree(self.home), before, commit)                  # files and folders, every byte
-            self.assertEqual(tree(proj), before_proj, commit)
+            self.assertEqual(tree_home(self.home), before, commit)                  # files and folders, every byte
+            self.assertEqual(tree_home(proj), before_proj, commit)
 
     def test_a_moved_studio_lock_refreshes_every_file(self):
         first = os.path.join(self.root, "a", "studio_lock.py")
@@ -975,7 +978,7 @@ class SetupAndUndoMore(SetupBase):
         self.assertTrue(os.path.isfile(os.path.join(proj, ".agents", "skills", "studio-lock", "SKILL.md")))
         self.assertFalse(os.path.exists(os.path.join(proj, ".claude", "settings.json")))   # Copilot reads it too
         self.run_setup(undo=True, yes=True, project=proj)
-        self.assertEqual(tree(proj), {"AGENTS.md": b"# Project\n"})
+        self.assertEqual(tree_home(proj), {"AGENTS.md": b"# Project\n"})
 
     def test_unknown_tool_is_a_usage_error(self):
         self.assertEqual(self.run_setup(tools=["notatool"])[0], 2)
@@ -1122,6 +1125,117 @@ class Hooks(SetupBase):
                           ("cargo build --release", "build"), ("ollama run llama3", "ai"), ("echo build", None),
                           ("git commit -m 'add tests'", None), ("python studio_lock.py run -- pytest", None)):
             self.assertEqual(sl.setup_heavy(cmd), kind, cmd)
+
+
+class ReReview(SetupBase):
+    """The re-review of 81afd3a: untrusted hints, what undo may delete, exact bytes, one redaction, Windows tasks."""
+    def manifest(self, files, service=None):
+        os.makedirs(sl.setup_dir(), exist_ok=True)
+        with open(os.path.join(sl.setup_dir(), "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(dict({"version": 3, "files": files}, **({"service": service} if service else {})), f)
+
+    def test_m1_malformed_hints_never_crash_setup_or_undo(self):
+        p = self.h(".claude", "settings.json")
+        self.write(p, '{"model": "x"}\n')
+        bad = {"tools": 7, "kind": ["created"], "created_keys": "hooks", "made_dirs": {"a": 1},
+               "before_sha256": 12, "path": 3, "format": None, "when": []}
+        self.manifest({sl._setup_key(p): bad, "x": "not a record"}, service={"made_dirs": "oops"})
+        code, out = self.run_setup(tools=["claude"], yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("couldn't be read", out)
+        self.manifest({sl._setup_key(p): bad})
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.read(p)), {"model": "x"})
+
+    def test_l1_the_cursor_version_setup_added_goes_with_its_hook(self):
+        p = self.h(".cursor", "hooks.json")
+        text = '{\n  "other": true\n}\n'
+        self.write(p, text)
+        self.run_setup(tools=["cursor"], yes=True)
+        self.assertEqual(json.loads(self.read(p))["version"], 1)
+        self.write(p, self.read(p).replace('"other": true', '"other": false'))   # changed since: no exact path
+        self.run_setup(undo=True, yes=True)
+        self.assertEqual(json.loads(self.read(p)), {"other": False})
+
+    def test_l2_with_no_record_no_file_is_deleted_or_emptied(self):
+        p = self.h(".claude", "settings.json")
+        self.write(p, "{}\n")
+        self.run_setup(tools=["claude"], yes=True)
+        os.remove(os.path.join(sl.setup_dir(), "manifest.json"))
+        self.run_setup(tools=["claude"], yes=True)                              # the record is made again
+        self.run_setup(undo=True, yes=True)
+        self.assertTrue(os.path.exists(p))
+        self.assertEqual(json.loads(self.read(p)), {})
+
+    def test_l3_planted_hints_never_delete_the_persons_folder_or_file(self):
+        mine = self.h(".config", "amp", "AGENTS.md")
+        self.write(mine, "\n\n")                                               # the person's blank file
+        empty = self.h(".agents", "skills", "theirs")
+        os.makedirs(empty)
+        self.run_setup(tools=["amp"], yes=True)
+        m = sl.setup_manifest()
+        for rec in m["files"].values():
+            rec["kind"] = "created"
+            rec["made_dirs"] = [self.h(".agents", "skills"), self.h(".agents"), empty, self.h(".config", "amp")]
+        sl.setup_save_manifest(m)
+        self.run_setup(undo=True, yes=True)
+        self.assertTrue(os.path.isdir(empty))
+        self.assertTrue(os.path.isdir(self.h(".agents", "skills")))
+        self.assertEqual(self.read(mine), "\n\n")
+
+    def test_l4_space_inside_an_empty_object_comes_back(self):
+        for text in ('{ }', '{\n}\n', '{\r\n}\r\n', '{\n  "hooks": { }\n}\n'):
+            with self.subTest(text):
+                p = self.h(".claude", "settings.json")
+                self.write(p, text)
+                self.run_setup(tools=["claude"], yes=True, service=False)
+                self.run_setup(undo=True, yes=True, service=False)
+                self.assertEqual(self.read(p), text)
+
+    def test_l5_one_redaction_for_tokens_paths_and_plain_words(self):
+        for text, secret in (("GITHUB_TOKEN=ghp_abcdefghijklmnop12", "ghp_"), ('"api_key": "zzz9"', "zzz9"),
+                             ("Authorization: Bearer abc.def.ghi99", "abc.def"), ("x --token s3cr3t9", "s3cr3t9"),
+                             ("hf_abcdefghijklmnopq", "hf_abc"), ("https://u:hunter2@h/x", "hunter2")):
+            self.assertNotIn(secret, sl.setup_redact(text), text)
+            self.assertNotIn(secret, sl.redact(text), text)                    # the same rules everywhere
+        for plain in ("/home/JDOE/.config/opencode/AGENTS.md",
+                      "C:/Users/Zoë Ångström/AppData/Local/Programs/Python/Python313-arm64/python.exe",
+                      "/Users/karim.baz/studio-lock/studio_lock.py", "/home/tokenmaster/.claude/settings.json",
+                      "the token limit is 8k", "author: Karim", "OAuth flow works", "Use the auth module",
+                      '"sessionTimeout": "30m"', "password reset page", "keyboard: us", "--keep-going"):
+            self.assertEqual(sl.setup_redact(plain), plain)
+            self.assertEqual(sl.redact(plain, names=True), plain)
+
+    def test_windows_a_failed_query_is_not_a_missing_task(self):
+        def run(cmd, **k):
+            if "/TN" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 20)
+            raise OSError("access denied")
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl.subprocess, "run", run), \
+                mock.patch.object(sl, "win_task_query", sl._real_win_task_query):
+            self.assertIs(sl.win_task_query(), sl.TASK_UNKNOWN)
+            plan = sl.service_plan(sl.path("service-env.json"))
+            self.assertEqual(sl.setup_service_state(plan), "unknown")
+            state, msg = sl.setup_service()
+        self.assertEqual(state, "unknown")
+        self.assertIn("left as it is", msg)
+
+    def test_windows_only_not_found_is_missing(self):
+        def run(cmd, **k):
+            if "/TN" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "FEHLER: irgendwas")
+            return subprocess.CompletedProcess(cmd, 0, '"\\Other Task","n/a","Ready"\n', "")
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl.subprocess, "run", run):
+            self.assertIsNone(sl._real_win_task_query())                          # the full list lacks it: missing
+
+    def test_setup_leaves_the_service_out_where_there_is_no_service_manager(self):
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_SERVICE_MANAGER": "none"}), \
+                mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "linux"):
+            state, msg = sl.setup_service()
+        self.assertEqual(state, "unavailable")
+        self.assertIn("Background service: not installed", msg)
+        self.assertFalse(getattr(self, "system_commands", []))
 
 
 class RepoFiles(unittest.TestCase):

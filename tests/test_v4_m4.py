@@ -46,7 +46,8 @@ class Service(Base):
         import argparse
         ran = []
         a = argparse.Namespace(action="install", dry_run=False, env_file=None, seconds=None)
-        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": cfgdir, "CLAUDECODE": "1"}), \
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": cfgdir, "CLAUDECODE": "1",
+                                          "STUDIO_LOCK_FAKE_SERVICE_MANAGER": "systemd"}), \
                 mock.patch.object(sl, "service_run_commands", lambda cmds: ran.extend(cmds) or []), \
                 mock.patch.object(sl, "setup_path_risk", lambda *x, **k: None), \
                 mock.patch.object(sl, "_path_risk", lambda p: None), \
