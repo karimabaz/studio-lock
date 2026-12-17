@@ -120,10 +120,20 @@ class Background(Base, Http):
     def page_record(self):
         return sl._read_json(os.path.join(self.home, sl.DASH_PAGE))
 
+    def why(self):
+        """What the process check saw, for a failure's message."""
+        d = self.page_record() or {}
+        self.in_home()
+        argv = sl.process_argv(d.get("pid")) if d.get("pid") else None
+        got = sl.split_argv(argv or [])
+        return "\nrecord %r\nargv %r\nsplit %r\nown %r\npython ok %r\ntcp %r" % (
+            {k: v for k, v in d.items() if k != "key"}, argv, got, sl.own_script(),
+            got and sl.python_of_this_install(got[0]), d.get("pid") and sl.tcp_info({d["pid"]}))
+
     def test_dashboard_returns_at_once_and_a_second_call_reuses_the_page(self):
         t0 = time.time()
         code, out = self.cli("dashboard", "--port", str(self.port), timeout=60)
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 0, out + self.why())
         self.assertLess(time.time() - t0, 45)
         key = re.search(r"\?t=([\w-]+)", out).group(1)
         d = self.page_record()
