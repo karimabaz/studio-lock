@@ -190,7 +190,8 @@ class SetupAndUndo(SetupBase):
 
     def test_an_agent_runs_setup_and_sees_every_change_and_how_to_undo(self):
         env = dict(os.environ, CLAUDECODE="1")                                     # the real command, from an agent
-        risk = sl._real_risk()
+        with mock.patch.object(sl, "_path_risk", sl._real_path_risk):
+            risk = sl._real_risk()
         if risk:
             self.skipTest("this machine's Python or checkout is in a shared place (%s)" % (risk,))
         p = subprocess.run([sys.executable, SCRIPT, "setup", "--tool", "claude", "--tool", "amp", "--no-service"],
@@ -636,6 +637,8 @@ class SetupAndUndoMore(SetupBase):
                     text = sl.setup_risk_advice(what, "it is in a temporary folder")
                     self.assertNotIn("For example", text)
                     self.assertNotIn(bad, text)
+        if os.name == "nt":
+            return                                                              # a drive path is never plain here
         with mock.patch.object(sl, "SCRIPT_FILE", "/home/me/odd/studio_lock.py"), \
                 mock.patch.object(sl, "IS_WIN", False):
             text = sl.setup_risk_advice("script", "it is in a temporary folder")
