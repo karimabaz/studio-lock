@@ -1,6 +1,7 @@
 """Studio Lock 4: tool caches a sandbox can't write, the review of ba3d790 (one class per finding). Each test failed
 on ba3d790. Run: python -m unittest discover tests"""
 import datetime
+import json
 import os
 import shutil
 import sys
@@ -193,6 +194,23 @@ class NoPromiseWithoutProof(Case):
             hit = sl.explain_failure(1, b"npm ERR! code EACCES\nnpm ERR! path /opt/x/.npm/_cacache/tmp/9f\n",
                                      [], [], CFG, cwd=self.w)
         self.assertEqual(hit["why"].count("outside the working folder"), 1, hit["why"])
+
+
+class PathsWithSpaces(Case):
+    """Found by the Unicode CI job: a quoted path with spaces on macOS or Linux is read whole."""
+    def test_quoted_posix_paths_with_spaces(self):
+        w = os.path.join(self.home, "My Projects", "app 2")
+        os.makedirs(w)
+        store = os.path.join(w, ".studio-lock", "cache", "pnpm", "store", "v10", "files", "aa")
+        text = ('ERR_PNPM_LINKING_FAILED failed to import "%s" to "%s": EACCES: permission denied\n' % (
+            store, os.path.join(w, "node_modules", ".pnpm", "x"))).encode()
+        hit = sl.explain_failure(1, text, [], [], CFG, owner="codex", cwd=w, redirect=["pnpm"])
+        self.assertEqual((hit["tool"], hit["copy"]), ("pnpm", True))
+        text = b"EACCES: permission denied, mkdir '/Users/Karim Baz/Library/Caches/pip/http-v2/a'\n"
+        with self.blocked(""):
+            hit = sl.explain_failure(1, text, [], [], CFG, owner="codex", cwd=self.w)
+        self.assertEqual((hit["tool"], hit["evidence"].split(" in ")[-1]), ("pip", "~/Library/Caches"))
+        self.assertNotIn("Karim", json.dumps(hit))
 
 
 class RightNamesForTheRightJobs(Case):

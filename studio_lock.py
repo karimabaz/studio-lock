@@ -7717,8 +7717,12 @@ def _sandbox_scan(text, cwd):
     return None
 
 
+QUOTED_PATH = re.compile(r"[\"'`]((?:[a-z]:[\\/]|\\\\\?\\|~/|/)[^\"'`\n]+)[\"'`]", re.I)
+
+
 def _scan_paths(near, line, m, cwd, cat):
-    for p in PATH_IN_TEXT.findall("\n".join(near)):
+    block = "\n".join(near)                            # quoted paths whole (spaces in folder names), then bare ones
+    for p in QUOTED_PATH.findall(block) + PATH_IN_TEXT.findall(block):
         p = p.strip()
         n = _norm(p) + "/"
         if _inside(p, cwd):
