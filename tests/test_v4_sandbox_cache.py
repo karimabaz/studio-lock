@@ -67,7 +67,7 @@ class Explain(Case):
 
     def test_the_real_windows_pnpm_failure(self):
         with self.blocked(""):
-            hit = self.explain(WIN_PNPM, WIN_CWD, owner="codex")
+            hit = self.explain(WIN_PNPM, self.w, owner="codex")       # a project on the home folder's drive
         self.assertEqual(hit["why_code"], "sandbox_cache")
         self.assertEqual((hit["tool"], hit["group"], hit["confirmed"]), ("pnpm", "store", True))
         self.assertIn("AppData\\Local", hit["evidence"])
@@ -126,7 +126,7 @@ class Explain(Case):
 class Chained(Case):
     def fail(self, owner="codex", tool_text=WIN_PNPM, words=("pnpm", "install")):
         with self.blocked(""):
-            hit = sl.explain_failure(1, tool_text, [], [], CFG, owner=owner, cwd=WIN_CWD)
+            hit = sl.explain_failure(1, tool_text, [], [], CFG, owner=owner, cwd=self.w)
         sl.note_sandbox(owner, 1, hit, {"cache_words": list(words)}, cwd=self.w)
         return hit
 

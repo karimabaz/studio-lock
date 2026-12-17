@@ -180,7 +180,9 @@ class OthersSettingsWin(Case):
             self.assertIn("npm_config_store_dir", self.plan(["pnpm", "i"])["vars"])
 
     def test_pnpm_store_on_another_drive(self):
+        """There the store is at the drive's root, outside the home folder: explained, never probed."""
         self.assertEqual(sl._root_store("D:\\work\\app", "C:\\Users\\k", True), "D:\\.pnpm-store")
+        self.assertFalse(sl._probe_ok("/.pnpm-store"))
         self.assertIsNone(sl._root_store("C:\\work\\app", "C:\\Users\\k", True))
         self.assertIsNone(sl._root_store(self.w, self.h, False))         # the same file system here
 
@@ -458,7 +460,11 @@ class ToolWordsAndVersions(Case):
             with self.sandbox(), self.blocked(""):
                 self.plan(["pnpm", "install"])
             self.assertEqual(rv.call_count, 1)                            # kept in Studio Lock's home
-        with mock.patch.dict(os.environ, {"PATH": os.path.relpath(d)}), mock.patch.object(
+        try:
+            rel = os.path.relpath(d)
+        except ValueError:                                                # Windows: another drive, no relative path
+            return
+        with mock.patch.dict(os.environ, {"PATH": rel}), mock.patch.object(
                 sl, "_run_version", return_value="10.4.1\n") as rv, self.sandbox(), self.blocked(""):
             sl._VERSIONS.clear()
             os.remove(sl.path(sl.TOOL_VERSIONS))
