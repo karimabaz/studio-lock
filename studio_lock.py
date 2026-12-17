@@ -3235,23 +3235,347 @@ def project_of(cwd=None):
 
 
 def agent_of(owner, own=False):
-    """claude, codex, antigravity... from the owner's own spelling (claude@folder) or the agent's environment."""
+    """claude, codex, antigravity... from the owner's own spelling (claude@folder), else (for this process's own
+    jobs) the agent's environment, else the agent program it runs under (its parent processes). A launcher that sets
+    STUDIO_LOCK_OWNER to an app's name ("Crescent Lands") still gets the agent recorded."""
+    return (detected_agent()[0] if own else None) or owner_agent(owner)
+
+
+def owner_agent(owner):
+    """The agent in an owner's own spelling, agent@folder (claude@app, agy@app, cursor-agent@app), or None. A bare
+    name is a project or a person, never an agent (amp-site, copilot-notes). Known names first, longest first."""
     o = str(owner or "")
-    if "@" in o:
-        return o.split("@", 1)[0][:30] or None
-    low = o.lower()
-    for a in AGENT_PROGRAMS | {"claude", "codex", "gemini", "cursor", "opencode", "antigravity"}:
-        if low == a or low.startswith(a + "-"):
-            return a
-    return next((a for k, a in AGENT_ENV if os.environ.get(k)), None) if own else None
+    if "@" not in o:
+        return None
+    head = (agent_value(o.split("@", 1)[0], lower=True) or "").replace(" ", "-")
+    if not head:
+        return None
+    known = agent_name(head)
+    if known:
+        return known
+    for n in AGENT_NAMES_LONGEST:                       # codex-2@app, claude-review@app
+        if head.startswith(n + "-"):
+            return AGENT_PROGRAM_NAMES.get(n, n)
+    return head[:30]
+
+
+_DETECTED = {}
+
+
+def detected_agent():
+    """(agent, "env" or "parent") for this process, or (None, None): the documented markers first, then the agent
+    program among its parent processes. The parent processes are read once per process (the process table is not
+    cheap on Windows); the environment is read each time (it costs nothing)."""
+    name = env_agent()
+    if name:
+        return name, "env"
+    name = parent_agent_cached()
+    return (name, "parent") if name else (None, None)
+
+
+def parent_agent_cached():
+    key = (os.getpid(), parent_agent)                   # a test that swaps parent_agent gets a fresh answer
+    if key not in _DETECTED:
+        if len(_DETECTED) > 8:
+            _DETECTED.clear()
+        try:
+            _DETECTED[key] = parent_agent()
+        except Exception:
+            _DETECTED[key] = None
+    return _DETECTED[key]
 
 
 def by_whom():
     """person or agent: an agent's command runs under an agent program, a person's does not."""
     try:
-        return "agent" if parent_agent() or any(os.environ.get(k) for k, _ in AGENT_ENV) else "person"
+        return "agent" if any_agent_env() or detected_agent()[0] or parent_any_agent() else "person"
     except Exception:
         return "person"
+
+
+AGENT_FIELD_MAX = 40
+
+
+def agent_value(v, lower=False):
+    """A short field (a version, a model, an effort level) safe for the history: line breaks and tabs become spaces,
+    control and format characters (Unicode Cc and Cf) are dropped before secrets are redacted (so a hidden character
+    can't split a key and let its tail through), and it is cut to 40 characters. None when nothing is left."""
+    import unicodedata
+    if v is None or isinstance(v, (dict, list, tuple, bool)):
+        return None
+    s = "".join(" " if ch.isspace() else ch for ch in str(v)[:200])
+    s = "".join(ch for ch in s if unicodedata.category(ch) not in ("Cc", "Cf"))
+    s = " ".join(redact(s, names=True).split())[:AGENT_FIELD_MAX].strip()
+    return (s.lower() if lower else s) or None
+
+
+AI_AGENT_FORM = re.compile(r"^([a-z0-9][a-z0-9.-]*?)_(\d+\.\d+[0-9a-z.+-]*)_agent$")   # claude-code_2.1.300_agent
+
+
+def agent_name(v):
+    """One of the short names (claude, codex, antigravity, cursor, gemini, copilot, opencode, amp, cline, hermes,
+    openclaw), from a tool's own spelling of itself (also Claude Code's AI_AGENT form, claude-code_VERSION_agent);
+    None when it isn't one of them."""
+    low = (agent_value(v, lower=True) or "").replace(" ", "-")
+    m = AI_AGENT_FORM.match(low)
+    if m:
+        low = m.group(1)
+    return AGENT_ALIASES.get(low) or AGENT_PROGRAM_NAMES.get(low) or (low if low in AGENT_NAMES else None)
+
+
+AGENT_VERSION_TOOLS = {"claude": "claude"}      # `claude --version` (Claude Code CLI reference): prints, exits
+AGENT_VERSION_SECONDS = 8
+AGENT_SOURCES = ("env", "parent", "owner", "self", "reported")
+
+
+def _parent_programs(levels=8):
+    """The full paths of this process's parent programs, nearest first (best effort; [] when unknown)."""
+    out = []
+    try:
+        if sys.platform.startswith("linux"):
+            pid = os.getppid()
+            for _ in range(levels):
+                if pid <= 1:
+                    break
+                try:
+                    out.append(os.readlink("/proc/%d/exe" % pid))
+                except OSError:
+                    pass
+                with open("/proc/%d/stat" % pid, "rb") as f:
+                    pid = int(f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()[1])
+        elif IS_WIN:
+            t, pid = proc_table(), os.getppid()
+            for _ in range(levels):
+                if pid not in t or pid <= 0:
+                    break
+                words = (full_command(pid) or "").strip()
+                first = words[1:].split('"', 1)[0] if words.startswith('"') else words.split(" ", 1)[0]
+                if first:
+                    out.append(first)
+                pid = t[pid][0]
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def agent_exe(prog, parents=None):
+    """The agent program's full path, for its --version: the running agent's own program when it is among the
+    parent processes, else only absolute folders on PATH, never the current folder (Windows would run a planted
+    claude.bat from the project first). On Windows claude.exe is preferred, then claude.cmd. None when not found."""
+    exts = (".exe", ".cmd") if IS_WIN else ("",)
+    for p in (_parent_programs() if parents is None else parents):
+        base, ext = os.path.splitext(os.path.basename(p))
+        if base.lower() == prog and (ext.lower() in exts or not IS_WIN and not ext) and os.path.isabs(p) \
+                and os.path.isfile(p):
+            return p
+    try:
+        here = os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError:
+        here = None
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d and os.path.isabs(d) and os.path.normcase(os.path.realpath(d)) != here]
+    for ext in exts:                                    # every folder for .exe before any .cmd
+        for d in dirs:
+            p = os.path.join(d, prog + ext)
+            if os.path.isfile(p) and (IS_WIN or os.access(p, os.X_OK)):
+                return p
+    return None
+
+
+def _run_version(argv, out):
+    """Run argv with its output to the file `out` (not a pipe a grandchild could hold open), at most
+    AGENT_VERSION_SECONDS; on a timeout the whole process tree is ended. The output's text, or None."""
+    with open(out, "w", encoding="utf-8") as f:
+        kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        if IS_WIN:
+            kw["creationflags"] = 0x08000000 | 0x00000200   # no window; its own process group
+        else:
+            kw["start_new_session"] = True
+        p = subprocess.Popen(argv, **kw)
+        try:
+            p.wait(timeout=AGENT_VERSION_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                if IS_WIN:
+                    subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
+                                   capture_output=True, timeout=15, creationflags=0x08000000)
+                else:
+                    import signal
+                    os.killpg(p.pid, signal.SIGKILL)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                p.kill()
+                p.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return None
+    with open(out, encoding="utf-8", errors="replace") as f:
+        return f.read(4000)
+
+
+def agent_version(agent):
+    """The agent tool's own version: from its environment when it sets one (CODEX_VERSION; Claude Code's AI_AGENT
+    form claude-code_VERSION_agent), else its own `--version`, at most once a day per tool: the try is written down
+    (agent_versions.json) before it runs, so a hang or a failure is not tried again that day. Never called inside the
+    board's lock. Returns (version, source) or (None, None)."""
+    for k, a in AGENT_VERSION_ENV:
+        if a == agent and os.environ.get(k):
+            return agent_value(os.environ[k]), "env"
+    m = AI_AGENT_FORM.match((agent_value(os.environ.get("AI_AGENT"), lower=True) or "").replace(" ", "-"))
+    if m and agent_name(m.group(1)) == agent:
+        return agent_value(m.group(2)), "env"
+    prog = AGENT_VERSION_TOOLS.get(agent)
+    if not prog or os.environ.get("STUDIO_LOCK_NO_AGENT_VERSION"):
+        return None, None
+    day, dest = datetime.date.today().isoformat(), path("agent_versions.json")
+    try:
+        with open(dest, encoding="utf-8") as f:
+            seen = json.load(f)
+        if not isinstance(seen, dict) or seen.get("day") != day:
+            seen = {}
+    except (OSError, ValueError):
+        seen = {}
+    if agent not in seen:
+        seen = dict(seen, day=day, **{agent: ""})
+        try:
+            write_json(dest, seen)                      # tried today, whatever happens next
+        except OSError:
+            return None, None
+        found, prog_path = None, agent_exe(prog)
+        if prog_path:
+            out = path("agent_version.%d.out" % os.getpid())
+            try:
+                text = _run_version((list(prog_path) if isinstance(prog_path, list) else [prog_path]) +
+                                    ["--version"], out)
+                m = re.search(r"\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.]+)?", text or "")
+                found = m.group(0) if m else None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                found = None
+            finally:
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+        if found:
+            seen[agent] = found
+            try:
+                write_json(dest, seen)
+            except OSError:
+                pass
+    return (agent_value(seen[agent]), "self") if seen.get(agent) else (None, None)
+
+
+def _forwarded_src(text):
+    """{field: source} from a forwarded --agent-src (agent:env,model:reported), known fields and sources only."""
+    out = {}
+    for part in str(text or "").split(",")[:8]:
+        k, _, v = part.partition(":")
+        if k.strip() in AGENT_INFO_KEYS[:4] and v.strip() in AGENT_SOURCES:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def agent_src_text(info):
+    """An agent_info's sources as one short word list for forwarding (agent:env,model:reported)."""
+    src = (info or {}).get("agent_src") or {}
+    return ",".join("%s:%s" % (k, src[k]) for k in sorted(src) if k in AGENT_INFO_KEYS[:4] and src[k] in
+                    AGENT_SOURCES) or None
+
+
+def agent_info(owner, own=False, a=None):
+    """Which agent ran a job, and what is known of it: {"agent", "agent_version", "model", "effort", "agent_src"}.
+    Detected values come from documented environment markers (env) or the parent processes (parent) and win; then
+    the owner's own spelling (owner, agent@folder); then what the agent reported with --agent/--model/--effort or
+    STUDIO_LOCK_AGENT/_MODEL/_EFFORT (reported). A spelling or report that differs from what was detected is kept
+    beside it (agent_reported, model_reported, effort_reported). Values forwarded from the other side of WSL keep the
+    sources they had there. Nothing here reads prompts, chats, accounts, keys or another tool's settings files.
+    Never raises."""
+    try:
+        src = {}
+        rep = {k: agent_value(getattr(a, "report_" + k, None) if a is not None else None) or
+               (agent_value(os.environ.get("STUDIO_LOCK_" + k.upper())) if own else None)
+               for k in ("agent", "model", "effort")}
+        said = agent_name(rep["agent"]) or (agent_value(rep["agent"], lower=True) if rep["agent"] else None)
+        fwd = _forwarded_src(getattr(a, "report_src", None) if a is not None else None)
+        if fwd:                                         # told by Studio Lock on the WSL side: as it was there
+            out = {"agent": said}
+            for k, v in (("agent", said), ("agent_version", agent_value(getattr(a, "report_version", None))),
+                         ("model", rep["model"]), ("effort", rep["effort"])):
+                if v:
+                    out[k], src[k] = v, fwd.get(k, "reported")
+            if src:
+                out["agent_src"] = src
+            return out
+        owned = owner_agent(owner)
+        found, how = detected_agent() if own else (None, None)
+        if found:
+            out, src["agent"] = {"agent": found}, how
+            other = next((x for x in (said, owned) if x and x != found), None)
+            if other:
+                out["agent_reported"] = other
+        elif owned:
+            out, src["agent"] = {"agent": owned}, "owner"
+            if said and said != owned:
+                out["agent_reported"] = said
+        elif said:
+            out, src["agent"] = {"agent": said}, "reported"
+        else:
+            out = {"agent": None}
+        if own and out["agent"] and src.get("agent") != "reported":
+            ver, vhow = agent_version(out["agent"])
+            if ver:
+                out["agent_version"], src["agent_version"] = ver, vhow
+        if own:
+            for k, a2 in AGENT_EFFORT_ENV:
+                if a2 == out["agent"] and os.environ.get(k) and agent_value(os.environ[k]):
+                    out["effort"], src["effort"] = agent_value(os.environ[k]), "env"
+                    break
+        for k in ("model", "effort"):
+            if rep[k] and k not in out:
+                out[k], src[k] = rep[k], "reported"
+            elif rep[k] and rep[k] != out.get(k):
+                out[k + "_reported"] = rep[k]
+        if src:
+            out["agent_src"] = src
+        return out
+    except Exception:
+        return {"agent": None}
+
+
+AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "cursor": "Cursor",
+                "gemini": "Gemini CLI", "copilot": "GitHub Copilot", "opencode": "OpenCode", "amp": "Amp",
+                "cline": "Cline", "hermes": "Hermes", "openclaw": "OpenClaw", "aider": "Aider", "goose": "Goose"}
+
+
+def ai_fields(info, owner=None):
+    """What the report and the dashboard show about the AI on a job: agent, agent_version, model, effort (each
+    redacted, short, or None) and "ai", one line for people: "Codex \u00b7 gpt-5 \u00b7 high", or "AI unknown". A
+    booking from before agents were kept falls back to the owner's own spelling (claude@app), never a guess."""
+    info = info if isinstance(info, dict) else {}
+    out = {k: agent_value(info.get(k)) for k in ("agent", "agent_version", "model", "effort")}
+    if not out["agent"] and owner:
+        out["agent"] = agent_value(agent_of(owner))
+    name = AGENT_LABELS.get(out["agent"] or "", out["agent"]) or "AI unknown"
+    out["ai"] = " \u00b7 ".join(x for x in (name, out["model"], out["effort"]) if x)
+    return out
+
+
+def agent_fields(info):
+    """The history row's agent fields: agent always (None when unknown), the rest only when known."""
+    info = info if isinstance(info, dict) else {}
+    out = {"agent": agent_value(info.get("agent"), lower=True)}
+    for k in AGENT_INFO_KEYS[1:]:
+        if k == "agent_src":
+            src = info.get(k) if isinstance(info.get(k), dict) else {}
+            src = {x: v for x, v in src.items() if x in AGENT_INFO_KEYS[:4] and v in AGENT_SOURCES}
+            if src:
+                out[k] = src
+            continue
+        v = agent_value(info.get(k), lower=k in ("agent_reported",))
+        if v:
+            out[k] = v
+    return out
 
 
 def avail_mb():
@@ -3441,7 +3765,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 "project": project, "wait_id": wait_id}
         hold.update(cores, queued=queued_at(entry))     # its [name] stays the same once it runs
         hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in",
-                                                             "pausable", "runner_pid", "runner_start", "origin")})
+                                                             "pausable", "runner_pid", "runner_start", "origin",
+                                                             "agent_info")})
         if cmd_key:
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
@@ -3479,6 +3804,7 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
     gpu = gpu or "gpu" in names            # check before "gpu" is taken out of the names, or it is lost
     names = sorted(set(check_name(n) for n in names if n != "gpu"))
     c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
+    info = (extra or {}).get("agent_info") or agent_info(owner, own=True)     # which agent asks, for the history
     deadline = time.time() + min(max(wait, 0), MAX_WAIT_MINUTES) * 60
     try:                                   # a wait that restarted on a changed file keeps its first deadline
         deadline = min(deadline, float(os.environ.pop("STUDIO_LOCK_WAIT_UNTIL", "inf")))
@@ -3487,7 +3813,7 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
     while True:
         try:
             ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0,
-                               cmd_key=cmd_key, extra=extra)
+                               cmd_key=cmd_key, extra=dict(extra or {}, agent_info=info))
         except BoardError as e:
             if e.kind == "disk":
                 raise                                   # a full disk: `run` runs the job unbooked
@@ -3503,11 +3829,11 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
                       mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=got["id"],
                       expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), project=got.get("project"),
-                      agent=agent_of(owner, own=True), via=got.get("origin") or via, **dict(room, **extra))
+                      via=got.get("origin") or via, **dict(room, **dict(extra, **agent_fields(info))))
             return got
         extra = {"cmd_key": cmd_key} if cmd_key else {}
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
-                  project=project_of(), **dict(room_fields(owner, job), **extra))
+                  project=project_of(), **dict(room_fields(owner, job), **dict(extra, **agent_fields(info))))
         LAST_BUSY["why"] = got
         if lockdown():                                  # final: never waits or queues while the glass is broken
             say("BUSY, %s. Don't run it again until they do." % got, state="stopped", why=got, exit_code=BUSY)
@@ -3575,8 +3901,8 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
                    cpu=asked_cpu(h), mem_gb=h.get("mem_gb"), gpu=h.get("gpu"), job_key=job_key(h.get("job")),
                    expected_minutes=exp, held_minutes=round(held, 1) if held is not None else None,
                    off_by_minutes=round(held - exp, 1) if held is not None else None, outcome=outcome,
-                   project=h.get("project"), agent=agent_of(owner), via=h.get("origin") or h.get("via"),
-                   wait_id=h.get("wait_id"))
+                   project=h.get("project"), via=h.get("origin") or h.get("via"), wait_id=h.get("wait_id"),
+                   **agent_fields(h.get("agent_info") or agent_info(owner)))
         if exit_code is not None:
             row["exit_code"] = exit_code
         if h.get("cmd_key"):
@@ -5280,6 +5606,7 @@ def snapshot(cfg, offers=False):
         out = {"owner": h.get("owner"), "job": shown_job(h.get("job")), "type": h.get("type"),
                "resources": h.get("resources") or [], "cpu": asked_cpu(h), "memory_gb": h.get("mem_gb"),
                "gpu": bool(h.get("gpu")), "since": started, "minutes": round(age, 1)}
+        out.update(ai_fields(h.get("agent_info"), h.get("owner")))   # which AI holds it or waits (report, page)
         if not waiting:
             out["expected_minutes"] = h.get("expected_minutes")
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
@@ -5301,7 +5628,8 @@ def snapshot(cfg, offers=False):
         h = next((h for h in b["holds"] if name in (h.get("resources") or [])), None)
         devices.append({"name": name, "note": entry.get("note", ""), "gpu": bool(entry.get("gpu")),
                         "down": b["down"].get(name, {}).get("why"),
-                        "held_by": {"owner": h["owner"], "job": shown_job(h["job"]), "since": h["started"]}
+                        "held_by": {"owner": h["owner"], "job": shown_job(h["job"]), "since": h["started"],
+                                    "ai": ai_fields(h.get("agent_info"), h.get("owner"))["ai"]}
                         if h else None})
     ds, ident = disk_state(), machine_identity(cfg)
     gfx = gpu_cards() if any(h.get("gpu") for h in b["holds"]) or gpu else {"cards": [], "unified": None}
@@ -5333,7 +5661,8 @@ def snapshot(cfg, offers=False):
         "guard": guard_status(), "service": {"running": bool(service_alive())},
         "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
         "observe_until": observe_until(cfg, pr), "lockdown": lockdown(), "phone": phone_summary(),
-        "tickets": [dict({x: t_.get(x) for x in ("id", "state", "owner")}, job=shown_job(t_.get("job"))) for t_ in
+        "tickets": [dict({x: t_.get(x) for x in ("id", "state", "owner")}, job=shown_job(t_.get("job")),
+                         **ai_fields(t_.get("agent_info"), t_.get("owner"))) for t_ in
                     (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
     }
 
@@ -5462,7 +5791,20 @@ def _metric_group():
             "minutes_run": 0.0, "failed_runs": 0, "stopped_runs": 0, "busy_by_cause": {}, "guard_actions": {},
             "booked_core_minutes": 0.0, "used_core_minutes": 0.0, "booked_gb_minutes": 0.0, "peak_gb_minutes": 0.0,
             "measured_jobs": 0, "sized_by_learned_cost": 0, "sized_known": 0, "missed_jobs": 0,
-            "missed_minutes": 0.0, "_causes": {}, "_waits": {}, "_room": set()}
+            "missed_minutes": 0.0, "estimated_jobs": 0, "estimate_error_minutes": 0.0, "ran_over": 0,
+            "_causes": {}, "_waits": {}, "_room": set()}
+
+
+METRIC_GROUPINGS = ("owner", "project", "agent", "model", "effort", "agent_model")
+AGENT_GROUPINGS = ("agent", "model", "effort", "agent_model")
+
+
+def agent_group(r, by):
+    """A row's agent group: the agent, its model, its effort level, or all three ("claude / opus / high"). Rows
+    that don't say are "unknown", so the comparison still adds up to everything."""
+    if by == "agent_model":
+        return " / ".join(agent_value(r.get(k)) or "unknown" for k in ("agent", "model", "effort"))
+    return agent_value(r.get(by)) or "unknown"
 
 
 TURN_CAUSES = ("queue", "overnight")      # only a wait for a turn can be a missed chance; a shortage never is
@@ -5486,6 +5828,8 @@ def metrics_compute(rows, by="owner"):
     groups, every = {}, _metric_group()
 
     def key(r):
+        if by in AGENT_GROUPINGS:
+            return agent_group(r, by) if r.get("owner") else "?"
         return str((r.get("project") if by == "project" and r.get("project") else r.get("owner")) or "?")[:60]
 
     def each(r):
@@ -5510,9 +5854,14 @@ def metrics_compute(rows, by="owner"):
         elif kind == "released":
             cpu, mem = _num(r.get("cpu")) or 0.0, _num(r.get("mem_gb")) or 0.0
             avg, peak = _measured(r, "avg_cores"), _measured(r, "peak_mem_gb")
+            off = _num(r.get("off_by_minutes"))
             for g in each(r):
                 g["jobs"] += 1
                 g["minutes_run"] += held or 0.0
+                if off is not None:
+                    g["estimated_jobs"] += 1
+                    g["estimate_error_minutes"] += abs(off)
+                    g["ran_over"] += 1 if off > 0 else 0
                 g["failed_runs"] += 1 if r.get("outcome") == "failed" else 0
                 g["stopped_runs"] += 1 if r.get("outcome") == "stopped" else 0
                 if held and avg is not None and peak is not None:
@@ -5565,6 +5914,9 @@ def _metric_row(name, g, scope):
             "share_sized_by_learned_cost": ratio(g["sized_by_learned_cost"], g["sized_known"]),
             "longest_wait_minutes": round(g["longest_wait_minutes"], 1),
             "guard_actions": dict(sorted(g["guard_actions"].items())),
+            "failure_rate": ratio(g["failed_runs"], g["jobs"]),
+            "mean_estimate_error_minutes": ratio(g["estimate_error_minutes"], g["estimated_jobs"]),
+            "ran_over_estimate": g["ran_over"],
             "missed_opportunities": {"jobs": g["missed_jobs"], "minutes": round(g["missed_minutes"], 1),
                                      "meaning": "jobs told to wait only for a turn (the line or the overnight lane) while free memory, cores and graphics all covered what they asked for"}}
 
@@ -5591,6 +5943,9 @@ def metrics(days=30, as_json=False, by="owner", rows=None):
         print("  booked vs used (%d measured jobs): cores used %s of booked, memory peak %s of booked; sized by "
               "learned cost: %s" % (t["measured_jobs"], pct(t["cores_used_of_booked"]),
                                     pct(t["memory_used_of_booked"]), pct(t["share_sized_by_learned_cost"])))
+        if t["mean_estimate_error_minutes"] is not None:
+            print("  estimates off by %.1f min on average, %d ran over; %s of runs failed" % (
+                t["mean_estimate_error_minutes"], t["ran_over_estimate"], pct(t["failure_rate"])))
         mo = t["missed_opportunities"]
         print("  guard actions: %s; held back for a turn although there was room: %d job%s, %.0f min" % (
             ", ".join("%s %d" % kv for kv in t["guard_actions"].items()) or "none", mo["jobs"],
@@ -5631,11 +5986,18 @@ def export_month(month, out=None):
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
              "memory_gb": _num(r.get("mem_gb")), "peak_cores": _measured(r, "peak_cores"),
-             "peak_memory_gb": _measured(r, "peak_mem_gb")}
+             "peak_memory_gb": _measured(r, "peak_mem_gb"), "expected_minutes": _num(r.get("expected_minutes")),
+             "off_by_minutes": _num(r.get("off_by_minutes")),
+             **{k: agent_value(r.get(k)) for k in ("agent", "agent_version", "model", "effort")}}
             for r in rows if r.get("kind") == "released" and r.get("owner")]
     doc = {"schema": METRICS_SCHEMA, "kind": "studio-lock-export", "month": month, "studio_lock": __version__,
            "combined": _metric_row("all", m["combined"], "combined"),
            "owners": [_metric_row(scrub_home(n), g, "owner") for n, g in sorted(m["groups"].items())], "jobs": jobs}
+    for by, name in (("project", "projects"), ("agent", "agents"), ("model", "models"), ("effort", "efforts"),
+                     ("agent_model", "agent_models")):      # the same numbers per project and per agent, to compare
+        doc[name] = [_metric_row(scrub_home(n) if by == "project" else n if by == "agent_model" else
+                                 agent_value(n) or "unknown", g, by)
+                     for n, g in sorted(metrics_compute(rows, by)["groups"].items())]
     dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
     write_json(dest, doc, readable=True)
     print("studio_lock: wrote %s (%d jobs, owners and job names kept; no times, no secrets, nothing about the person)"
@@ -5643,7 +6005,7 @@ def export_month(month, out=None):
     return 0
 
 
-def history(days):
+def history(days, by="agent_model"):
     rows = read_history(days=days)                      # read once: the history file can be large
     w = _week(days, rows)
     print("Studio Lock history, last %d days (%s)" % (days, history_path()))
@@ -5665,6 +6027,15 @@ def history(days):
         print("  %-8s %3d jobs %6.1f hours%s" % (t, n, held / 60, "" if not cores else
                                                  ", cores up to %.1f, memory up to %.1f GB" % (max(cores),
                                                                                               max(mem or [0]))))
+    groups = metrics_compute(rows, by)["groups"]
+    if any(k != "unknown" and not k.startswith("unknown / unknown / unknown") for k in groups):
+        title = {"agent_model": "agent / model / effort"}.get(by, by)
+        print("  %-36s %5s %7s %8s %7s %9s" % (title[:36], "jobs", "hours", "waited", "failed", "est. off"))
+        for k, g in sorted(groups.items(), key=lambda kv: -kv[1]["minutes_run"]):
+            print("  %-36s %5d %7.1f %7.0fm %6s %8s" % (
+                k[:36], g["jobs"], g["minutes_run"] / 60, g["minutes_waited"],
+                "%d%%" % round(100.0 * g["failed_runs"] / g["jobs"]) if g["jobs"] else "n/a",
+                "%.1fm" % (g["estimate_error_minutes"] / g["estimated_jobs"]) if g["estimated_jobs"] else "n/a"))
     print("  something was down for %d minutes" % w["down_minutes"])
     return 0
 
@@ -5797,6 +6168,8 @@ def dashboard_why(limit=40):
                 continue
             last[key] = why
         row = {k: r.get(k) for k in WHY_FIELDS if r.get(k) is not None}
+        if r.get("owner"):
+            row["ai"] = ai_fields(r, r.get("owner"))["ai"]
         if "job" in row:
             row["job"] = shown_job(row["job"])
         if why:
@@ -6506,8 +6879,12 @@ def _wsl_run(py, script, argv, i, ticket=False):
                                job=option(head, "--job"), minutes=float(mins) if mins else None,
                                task_type=option(head, "--type"))
         cmd_key = zero_flags(a, command)
+        who = agent_info(a.owner, own=True, a=argparse.Namespace(**{"report_" + k: option(head, "--" + k) for k in
+                                                                   ("agent", "model", "effort")}))
         for name, value in (("--owner", a.owner), ("--job", a.job), ("--minutes", "%g" % a.minutes),
-                            ("--type", a.task_type), ("--cmd-key", cmd_key)):
+                            ("--type", a.task_type), ("--cmd-key", cmd_key), ("--agent", who.get("agent")),
+                            ("--model", who.get("model")), ("--effort", who.get("effort")),
+                            ("--agent-version", who.get("agent_version")), ("--agent-src", agent_src_text(who))):
             if value and option(head, name) is None:
                 head = with_option(head, name, value)
     except Exception as e:
@@ -6761,12 +7138,71 @@ AI_TOOLS = {"ollama", "comfy", "comfyui", "lms", "llama-server", "llama-cli"}
 RENDER_TOOLS = {"blender", "ffmpeg"}
 DAEMON_TOOLS = {"gradle", "gradlew", "kotlinc", "adb", "ollama", "docker", "docker-compose", "podman", "emulator",
                 "dotnet", "msbuild", "sccache"}
-AGENT_ENV = (("CLAUDECODE", "claude"), ("CLAUDE_CODE_ENTRYPOINT", "claude"), ("CODEX_SANDBOX", "codex"),
-             ("GEMINI_CLI", "gemini"), ("CURSOR_AGENT", "cursor"), ("OPENCODE", "opencode"))
+# Which agent ran a command, from what the agent tools themselves set in the shell commands they run. Only markers a
+# tool's docs or its own source show, each with its source; first match wins, so a tool's own marker comes before
+# the cross-tool ones (OpenCode and Hermes keep an AI_AGENT that an outer agent set).
+AGENT_ENV = (
+    ("CLAUDE_CODE_CHILD_SESSION", "claude"),   # code.claude.com/docs/en/env-vars: Bash/PowerShell tool commands, hooks
+    ("CLAUDECODE", "claude"),                  # same page: subprocesses Claude Code spawns (its IDE extensions also
+                                               # set it in their integrated terminals; see AGENT_WEAK_ENV)
+    ("CLAUDE_CODE_ENTRYPOINT", "claude"),      # set by Claude Code for its own process tree (kept from v4.0)
+    ("CODEX_THREAD_ID", "codex"),              # openai/codex codex-rs/core/src/exec_env.rs create_env: every shell tool
+                                               # command, on every OS and in the CLI, IDE extension and app alike
+    ("CODEX_SANDBOX", "codex"),                # codex-rs/core/src/sandboxing/mod.rs: "seatbelt", macOS only
+    ("CODEX_CI", "codex"),                     # codex-rs/core/src/unified_exec/process_manager.rs UNIFIED_EXEC_ENV
+    ("GEMINI_CLI", "gemini"),                  # google-gemini/gemini-cli docs/tools/shell.md: run_shell_command
+    ("ANTIGRAVITY_AGENT", "antigravity"),      # not in Antigravity's docs; reported by unjs/std-env#223 and
+                                               # herdrdev/herdr-app#490 as set by the agent runtime
+    ("CURSOR_AGENT", "cursor"),                # Cursor docs, agent/tools/terminal: detect the agent in shell config
+    ("OPENCODE", "opencode"),                  # anomalyco/opencode packages/core/src/tool/plugin/shell.ts
+    ("CLINE_ACTIVE", "cline"),                 # cline apps/vscode/src/hosts/vscode/terminal/VscodeTerminalRegistry.ts
+    ("HERMES_AGENT", "hermes"),                # NousResearch/hermes-agent hermes_cli/main.py _advertise_agent_env
+    ("OPENCLAW_SHELL", "openclaw"),            # openclaw src/agents/bash-tools.exec-runtime.ts ("exec"); not
+                                               # OPENCLAW_TERMINAL, which is the person's terminal in its gateway
+    ("COPILOT_AGENT", "copilot"),              # VS Code agent terminal (microsoft/vscode#340244, kept for back compat)
+    ("COPILOT_CLI", "copilot"),                # GitHub Copilot CLI (unjs/std-env src/agents.ts, verified there)
+    ("GOOSE_TERMINAL", "goose"),               # block/goose crates/goose/src/agents/platform_extensions/developer/
+                                               # shell.rs AGENT_ENVIRONMENT (also AGENT=goose)
+)
+# Set in a person's terminal too, so it names an agent only together with a stronger sign (another Claude Code
+# marker, or Claude Code among the parent processes). It still counts as "an agent" for the person's own checks.
+AGENT_WEAK_ENV = {"CLAUDECODE"}
+AGENT_STRONG_CLAUDE = ("CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID")   # same env-vars page
+# The cross-tool marker: its value names the tool (VS Code: github_copilot_vscode_agent, microsoft/vscode#326069;
+# OpenCode: opencode; Hermes: hermes-agent). AGENT is read only when its value is a known name (OpenCode sets
+# AGENT=1, which names nobody). VSCODE_AGENT (VS Code 1.121 release notes) says an agent ran it, but not which.
+AGENT_NAMED_ENV = ("AI_AGENT", "AGENT")
+AGENT_ANY_ENV = ("VSCODE_AGENT",)
+AGENT_VERSION_ENV = (("CODEX_VERSION", "codex"),)   # codex-rs/core/src/exec_env.rs inject_session_env
+AGENT_EFFORT_ENV = (("CLAUDE_EFFORT", "claude"),)   # code.claude.com/docs/en/env-vars: Bash tool and hooks
+AGENT_NAMES = ("claude", "codex", "antigravity", "cursor", "gemini", "copilot", "opencode", "amp", "cline", "hermes",
+               "openclaw", "goose")
+AGENT_ALIASES = {"claude-code": "claude", "claudecode": "claude", "anthropic-claude-code": "claude",
+                 "openai-codex": "codex", "codex-cli": "codex", "google-antigravity": "antigravity", "agy": "antigravity",
+                 "cursor-agent": "cursor", "cursor-cli": "cursor", "gemini-cli": "gemini",
+                 "github-copilot": "copilot", "github-copilot-cli": "copilot", "copilot-cli": "copilot",
+                 "github_copilot_vscode_agent": "copilot", "github_copilot_cloud_agent": "copilot",
+                 "opencode-ai": "opencode", "amp-cli": "amp", "ampcode": "amp", "sourcegraph-amp": "amp",
+                 "hermes-agent": "hermes", "nous-hermes": "hermes"}
+AGENT_NAMES_LONGEST = tuple(sorted(set(AGENT_NAMES) | {"cursor-agent", "agy", "aider", "goose"},
+                                   key=lambda n: (-len(n), n)))
+AGENT_INFO_KEYS = ("agent", "agent_version", "model", "effort", "agent_src", "agent_reported", "model_reported",
+                   "effort_reported")
 AGENT_PROGRAMS = {"claude", "codex", "gemini", "cursor-agent", "aider", "goose", "opencode", "openclaw",
-                  "antigravity"}
+                  "antigravity", "agy", "codex-command-runner", "copilot", "amp"}
+# agy: the Antigravity CLI and, in new versions, its agent backend (antigravity.google/docs/cli/reference;
+# Henrik-3/AntigravityQuota#33). codex-command-runner: the Windows sandbox that runs Codex's commands
+# (codex-rs/windows-sandbox-rs/Cargo.toml). copilot: the Copilot CLI's command (docs.github.com, Copilot CLI).
+# amp: the Amp CLI's command (@sourcegraph/amp on npm, bin amp).
+AGENT_PROGRAM_NAMES = {"cursor-agent": "cursor", "agy": "antigravity", "codex-command-runner": "codex"}
 AGENT_SCRIPTS = (("claude-code", "claude"), ("@anthropic-ai/claude", "claude"), ("@openai/codex", "codex"),
-                 ("gemini-cli", "gemini"), ("cursor-agent", "cursor"), ("opencode-ai", "opencode"))
+                 ("gemini-cli", "gemini"), ("cursor-agent", "cursor"), ("opencode-ai", "opencode"),
+                 ("@github/copilot", "copilot"), ("@ampcode/cli", "amp"), ("@sourcegraph/amp", "amp"))
+# An editor whose integrated terminal is the person's: under it, only its agent's own process (Antigravity's
+# language server, which runs the agent's commands: discuss.ai.google.dev "Terminals popping up after update",
+# Henrik-3/AntigravityQuota#33) names the agent. The editor alone names nobody.
+AGENT_HOST_APPS = {"antigravity"}
+AGENT_HOST_SERVER = re.compile(r"^language_server(_[a-z0-9_]+)?$")
 
 
 def cmd_fingerprint(cmd):
@@ -6821,41 +7257,118 @@ def uses_daemon(cmd):
     return bool(set(words(cmd)) & DAEMON_TOOLS)
 
 
-def agent_in(text):
+def program_of(text):
+    """The program a process runs, lowercase, without its folder or .exe/.cmd/.js."""
     low = (text or "").lower()
     first = re.split(r"[\\/]", low.split()[0])[-1] if low.split() else ""
-    first = re.sub(r"\.(exe|cmd|js)$", "", first)
+    return re.sub(r"\.(exe|cmd|js)$", "", first)
+
+
+def agent_in(text):
+    """The agent a process is (by its program or the script it runs), or None. Broad on purpose: Studio Lock never
+    counts an agent's process as a job's leftover. Which agent ran a command is chain_agent's question."""
+    first = program_of(text)
     if first in AGENT_PROGRAMS:
-        return "cursor" if first == "cursor-agent" else first
+        return AGENT_PROGRAM_NAMES.get(first, first)
+    low = (text or "").lower()
     return next((name for mark, name in AGENT_SCRIPTS if mark in low), None)
 
 
-def parent_agent(levels=8):
-    """The agent this command runs under, from its parent processes, or None."""
+def chain_agent(chain):
+    """The agent that ran a command, from its parent processes' texts (nearest first), or None. An editor whose
+    integrated terminal is the person's (Antigravity) names its agent only when its agent's own server is between
+    it and the command; Antigravity's language server also names it by its own command line (--app_data_dir)."""
+    server = False
+    for text in chain:
+        a = agent_in(text)
+        if program_of(text) in AGENT_HOST_APPS:
+            if server:
+                return a
+            continue                                    # the person's terminal in the editor: look further up
+        if a:
+            return a
+        if AGENT_HOST_SERVER.match(program_of(text)):
+            if "antigravity" in (text or "").lower():
+                return "antigravity"
+            server = True
+    return None
+
+
+_PROC_DIRECT = sys.platform.startswith("linux")       # Linux reads /proc one parent at a time; tests turn it off
+
+
+def parent_chain(levels=8):
+    """The parent processes' names and command lines, nearest first (at most `levels`)."""
+    out = []
     try:
-        if sys.platform.startswith("linux"):
+        if _PROC_DIRECT:
             pid = os.getppid()
             for _ in range(levels):
+                if pid <= 1:
+                    break
                 with open("/proc/%d/cmdline" % pid, "rb") as f:
-                    hit = agent_in(f.read().replace(b"\0", b" ").decode("utf-8", "replace"))
-                if hit:
-                    return hit
+                    out.append(f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip())
                 with open("/proc/%d/stat" % pid, "rb") as f:
                     pid = int(f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()[1])
-                if pid <= 1:
-                    return None
-            return None
+            return out
         t, pid = proc_table(), os.getppid()
         for _ in range(levels):
-            if pid not in t:
-                return None
-            hit = agent_in(t[pid][3])
-            if hit:
-                return hit
+            if pid not in t or pid <= 0:
+                break
+            out.append(t[pid][3])
             pid = t[pid][0]
     except (OSError, ValueError, IndexError):
         pass
-    return None
+    return out
+
+
+def parent_agent(levels=8):
+    """The agent this command runs under, from its parent processes, or None. For labeling only: an editor's own
+    terminal names nobody here (see parent_any_agent for the person's own checks)."""
+    try:
+        return chain_agent(parent_chain(levels))
+    except Exception:
+        return None
+
+
+def parent_any_agent(levels=8):
+    """For the person-only checks, which fail closed: the first parent process that is any agent's program, an
+    agent's editor included (so its integrated terminal counts as the agent's), or None. Read once per process."""
+    key = ("any", os.getpid(), parent_chain)
+    if key not in _DETECTED:
+        try:
+            _DETECTED[key] = next((a for a in (agent_in(x) for x in parent_chain(levels)) if a), None)
+        except Exception:
+            _DETECTED[key] = None
+    return _DETECTED[key]
+
+
+def env_agent(env=None):
+    """The agent named by the documented markers in an environment, or None. When markers of two agents are there
+    (one agent started inside another), the nearest agent among the parent processes decides."""
+    env = os.environ if env is None else env
+    found = []
+    for k, a in AGENT_ENV:
+        if env.get(k) and k not in AGENT_WEAK_ENV and a not in found:
+            found.append(a)
+    for k in AGENT_NAMED_ENV:
+        a = agent_name(env.get(k)) if env.get(k) else None
+        if a and a not in found:
+            found.append(a)
+    if not found and any(env.get(k) for k in AGENT_WEAK_ENV) and any(env.get(k) for k in AGENT_STRONG_CLAUDE):
+        found.append("claude")
+    if len(found) > 1:
+        near = parent_agent_cached()
+        if near in found:
+            return near
+    return found[0] if found else None
+
+
+def any_agent_env(env=None):
+    """Whether an agent's marker is set at all (also one that names no agent): for the person's own checks."""
+    env = os.environ if env is None else env
+    return bool(any(env.get(k) for k, _ in AGENT_ENV) or any(env.get(k) for k in AGENT_ANY_ENV) or
+                any(env.get(k) for k in AGENT_NAMED_ENV) or env_agent(env))
 
 
 def infer_owner(env=None):
@@ -6866,7 +7379,7 @@ def infer_owner(env=None):
         folder = os.path.basename(os.getcwd().rstrip("/\\")).lower() or "home"
     except OSError:
         folder = "home"
-    agent = next((a for k, a in AGENT_ENV if env.get(k)), None) or parent_agent()
+    agent = env_agent(env) or parent_agent_cached()
     return "%s@%s" % (agent, folder) if agent else folder
 
 
@@ -7462,7 +7975,7 @@ def job_extra(a):
     night = getattr(a, "overnight", False)
     return {"level": getattr(a, "priority", None), "ready_by": getattr(a, "ready_by", None),
             "lane": "overnight" if night else None, "pausable": True if night or getattr(a, "pausable", False)
-            else None}
+            else None, "agent_info": agent_info(a.owner, own=True, a=a)}
 
 
 def run_command(cfg, a, command):
@@ -7738,8 +8251,10 @@ def save_priorities(data):
 
 
 def agent_here():
-    """The agent this command runs inside (from its environment or its parent processes), or None."""
-    return next((a for k, a in AGENT_ENV if os.environ.get(k)), None) or parent_agent()
+    """The agent this command runs inside (from its environment or its parent processes), or None. A marker that
+    names no agent (or a person's terminal an agent's editor marks) still counts: the person's checks fail closed."""
+    weak = next((a for k, a in AGENT_ENV if k in AGENT_WEAK_ENV and os.environ.get(k)), None)
+    return detected_agent()[0] or weak or parent_any_agent() or ("an agent" if any_agent_env() else None)
 
 
 def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does="changes priorities"):
@@ -7748,7 +8263,8 @@ def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does=
     agent = agent_here()
     if agent:
         return False, ("this runs inside an agent (%s), and only the person at this computer %s. Run it in your own "
-                       "terminal" % (agent, does))
+                       "terminal, outside any agent or its editor (an editor's built-in terminal counts as the "
+                       "agent's)" % (agent, does))
     if check_terminal and not (_tty(sys.stdin) and (not IS_WIN or _win_console_in())):
         return False, "it has to be typed in your own terminal (standard input isn't one)"
     word = secrets.choice(CONFIRM_WORDS)
@@ -8381,7 +8897,7 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
          "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
          "command": redact(" ".join(str(x) for x in command))[:300], "command_hash": command_hash(command, cwd),
          "cwd": cwd, "level": getattr(a, "priority", None), "project": project_of(cwd),
-         "origin": getattr(a, "origin", None),
+         "origin": getattr(a, "origin", None), "agent_info": agent_info(a.owner, own=True, a=a),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "created": iso(), "host": socket.gethostname(), "v": __version__}
@@ -8397,8 +8913,9 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
     save_ticket(t)
     prune_tickets()
     log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"],
-              project=t.get("project"), wait_id=t["id"], agent=agent_of(a.owner), via=t.get("origin") or "ticket",
-              **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {}))
+              project=t.get("project"), wait_id=t["id"], via=t.get("origin") or "ticket",
+              **dict(agent_fields(t["agent_info"]),
+                     **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {})))
     try:
         spawn_runner(t, command)
     except OSError as e:
@@ -8546,7 +9063,8 @@ def run_ticket(tid, command):
     log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
               mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=h["id"], expected_minutes=a.minutes,
               waited_minutes=round(minutes_since(t.get("since") or t["created"]) or 0, 1), ticket=tid,
-              project=t.get("project"), agent=agent_of(a.owner), via=t.get("origin") or "ticket",
+              project=t.get("project"), via=t.get("origin") or "ticket",
+              **agent_fields(t.get("agent_info") or agent_info(a.owner)),
               **dict(room, **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {})))
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
@@ -8604,7 +9122,7 @@ def ticket_book(t, cfg, c):
     extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
              "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
              "pausable": t.get("pausable") or None, "cwd": t.get("cwd"), "project": t.get("project"),
-             "origin": t.get("origin")}
+             "origin": t.get("origin"), "agent_info": t.get("agent_info")}
     try:
         return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
@@ -8678,8 +9196,11 @@ def _ticket_wsl(t, plan, command):
     """In WSL: one try through the Windows side (one board); the job runs here if its turn has come."""
     argv = ["run", "--owner", t["owner"], "--job", t["job"], "--minutes", "%g" % float(t["minutes"]),
             "--type", t["type"]] + list(t["resources"])
+    who = t.get("agent_info") or {}                     # the Windows side can't see this side's agent: it is told
     for flag, v in (("--cpu", t.get("cpu")), ("--mem", t.get("mem")), ("--priority", t.get("level")),
-                    ("--ready-by", t.get("ready_by"))):
+                    ("--ready-by", t.get("ready_by")), ("--agent", who.get("agent")), ("--model", who.get("model")),
+                    ("--effort", who.get("effort")), ("--agent-version", who.get("agent_version")),
+                    ("--agent-src", agent_src_text(who))):
         if v is not None:
             argv += [flag, str(v)]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
@@ -9036,7 +9557,10 @@ MCP_TOOLS = [
          "resources": {"type": "array", "items": {"type": "string"},
                        "description": "things only one job can use: a phone, desktop, clipboard, port-3000"},
          "priority": {"type": "string", "enum": list(AGENT_LEVELS)}, "overnight": {"type": "boolean"},
-         "ready_by": {"type": "string", "description": "HH:MM"}}}},
+         "ready_by": {"type": "string", "description": "HH:MM"},
+         "agent": {"type": "string", "description": "the agent tool you are (claude, codex, antigravity...)"},
+         "model": {"type": "string", "description": "the model you run on, if you know it"},
+         "effort": {"type": "string", "description": "your effort or reasoning level, in your tool's words"}}}},
     {"name": "job_status", "description": "A ticket's state; waits up to wait_seconds (at most 40) for it to finish. "
      "When finished it includes the exit code and the last lines of output.",
      "inputSchema": {"type": "object", "required": ["ticket"], "properties": {
@@ -9056,7 +9580,7 @@ def mcp_call(name, args):
     cfg = load_config(config_path())
     with contextlib.redirect_stdout(buf):
         if name == "start_job":
-            for k in ("owner", "job", "type", "cwd", "ready_by", "priority"):
+            for k in ("owner", "job", "type", "cwd", "ready_by", "priority", "agent", "model", "effort"):
                 if args.get(k) is not None and not isinstance(args[k], str):
                     raise ValueError("%s is text" % k)
             res = args.get("resources") or []
@@ -9087,7 +9611,9 @@ def mcp_call(name, args):
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
                                        resources=res, cpu=None, mem=None, gpu=False,
                                        priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
-                                       ready_by=parse_ready_by(args.get("ready_by")))
+                                       ready_by=parse_ready_by(args.get("ready_by")),
+                                       report_agent=args.get("agent"), report_model=args.get("model"),
+                                       report_effort=args.get("effort"))
                 cmd_key = zero_flags(a, command)
                 encoder_auto(a, command)
                 t = start_ticket(cfg, a, command, cmd_key)
@@ -13549,7 +14075,9 @@ Every line it prints says what to do next.
 Before the -- you may name things only one job can use at a time: a configured phone, desktop (mouse and keyboard),
 clipboard, or port-3000 (a network port). You may mark your own job --priority low, --overnight (it runs when the
 person is away) or --ready-by 17:00. High and Urgent priorities are set only by the person. Add --json for one JSON
-object per Studio Lock line."""
+object per Studio Lock line.
+When you know them, say which tool, model and effort level you are, so the person can compare agents on real
+numbers: --agent codex --model gpt-5 --effort high (or STUDIO_LOCK_AGENT, STUDIO_LOCK_MODEL, STUDIO_LOCK_EFFORT)."""
 
 
 # ---------------------------------------------------------------- commands
@@ -13643,6 +14171,14 @@ def main(argv=None):
                        "the time nears")
         p.add_argument("--pausable", action="store_true", help="may be paused (never stopped) while the person's "
                        "High or Urgent work needs the room; it resumes by itself (overnight jobs are pausable)")
+        p.add_argument("--agent", dest="report_agent", metavar="TOOL", help="the agent tool you are (claude, codex, "
+                       "antigravity...), for the person's comparisons (default: $STUDIO_LOCK_AGENT, else detected)")
+        p.add_argument("--model", dest="report_model", help="the model you run on, if you know it (default: "
+                       "$STUDIO_LOCK_MODEL)")
+        p.add_argument("--effort", dest="report_effort", help="your effort or reasoning level, in your tool's own "
+                       "words (default: $STUDIO_LOCK_EFFORT)")
+        p.add_argument("--agent-version", dest="report_version", help=argparse.SUPPRESS)   # WSL forwarding: the
+        p.add_argument("--agent-src", dest="report_src", help=argparse.SUPPRESS)           # values' own sources
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
     c.add_argument("--pid", type=int, required=True, help="the job's process id")
@@ -13764,12 +14300,15 @@ def main(argv=None):
                     "(repeatable), when the ones found don't reach your phone")
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
     hi.add_argument("--days", type=_count(int, "--days", 1), default=14)
+    hi.add_argument("--by", choices=AGENT_GROUPINGS, default="agent_model",
+                    help="compare agents by tool, model, effort level, or all three (the default)")
     mt = sub.add_parser("metrics", help="fixed numbers from the history: jobs, waits, failures, busy causes, "
                                         "booked vs used, guard actions")
     mt.add_argument("--days", type=_count(int, "--days", 1), default=30)
     mt.add_argument("--json", action="store_true", help="one JSON document; every row carries \"schema\": 1")
-    mt.add_argument("--by", choices=("project", "owner"), default="owner",
-                    help="one row per owner (the project an agent works on) next to the combined row")
+    mt.add_argument("--by", choices=METRIC_GROUPINGS, default="owner",
+                    help="one row per owner (the project an agent works on) next to the combined row; or per project, "
+                    "agent tool, model, effort level, or agent_model (all three) to compare agents")
     ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, no times, no secrets)")
     ex.add_argument("--month", required=True, help="YYYY-MM")
     ex.add_argument("--out", help="where to write it (default: ~/.studio-lock/exports/)")
@@ -13948,7 +14487,7 @@ def main(argv=None):
         if a.cmd == "compare":
             return compare(cfg, a.history, a.sample, a.json)
         if a.cmd == "history":
-            return history(a.days)
+            return history(a.days, a.by)
         if a.cmd == "metrics":
             return metrics(a.days, a.json, a.by)
         if a.cmd == "export":
@@ -14142,6 +14681,7 @@ nav .gear { margin-left: auto; }
 .tag::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--c); }
 .who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-weight: 750; }
 .who em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
+.who em.ai { background: none; padding: 2px 0; font-weight: 600; }
 .what { margin: 4px 0 8px; overflow-wrap: anywhere; }
 .meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--soft); font-size: 13px; }
 .time { height: 5px; border-radius: 5px; background: var(--rail); margin-top: 10px; overflow: hidden; }
@@ -14361,7 +14901,8 @@ function rail(node, total, keep, parts, liveUsed, unit) {
 }
 
 function needs(j) { return j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "") + (j.resources && j.resources.length ? ", " + j.resources.join(", ") : ""); }
-function who(j) { const w = el("div", "who", j.owner); w.append(el("em", null, TYPES[j.type] || "Other")); return w; }
+function who(j) { const w = el("div", "who", j.owner); w.append(el("em", null, TYPES[j.type] || "Other"), el("em", "ai", j.ai || "AI unknown")); return w; }
+const whoAi = (r) => r.owner + " (" + (r.ai || "AI unknown") + ")";
 function whyText(j) { return j.why ? cap(j.why) + "." : "No reason written down yet: it was refused before this version kept one."; }
 
 function tag(j, waiting) {
@@ -14402,7 +14943,7 @@ function renderNow(s) {
   list($("running"), s.running, (j) => tag(j, false), "Nothing is running.");
   list($("waiting"), s.waiting, (j) => tag(j, true), "No one is waiting.");
   list($("devices"), s.resources, (d) => {
-    const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", d.held_by.owner] : ["free", "Free"];
+    const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", whoAi(d.held_by)] : ["free", "Free"];
     li.append(el("span", "n", d.name), el("span", "s " + st[0], st[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
   }, "No devices or tools yet. Run: " + CMD + " detect --write");
@@ -14539,26 +15080,26 @@ function renderWhyNow(s) {
   if (s.mode && s.mode.mode === "paused") out.push(row("New jobs are paused", "Running jobs finish; nothing new starts."));
   if (s.guard && (s.guard.level === "tight" || s.guard.level === "critical")) out.push(row("Memory is " + s.guard.level, cap(s.guard.why) + ". New jobs wait; running ones go on.", "", "bad"));
   for (const j of s.running) {
-    if (j.paused) out.push(row(j.owner + "'s \"" + j.job + "\" is paused, not stopped", cap(j.paused_why) + ". It resumes by itself."));
-    if (j.likely_stuck) out.push(row(j.owner + "'s \"" + j.job + "\" looks stuck", "Almost no processor for " + j.likely_stuck.idle_minutes + " min, often an agent waiting on a question. Studio Lock never stops it."));
+    if (j.paused) out.push(row(whoAi(j) + "'s \"" + j.job + "\" is paused, not stopped", cap(j.paused_why) + ". It resumes by itself."));
+    if (j.likely_stuck) out.push(row(whoAi(j) + "'s \"" + j.job + "\" looks stuck", "Almost no processor for " + j.likely_stuck.idle_minutes + " min, often an agent waiting on a question. Studio Lock never stops it."));
   }
-  for (const j of s.waiting) out.push(row(j.owner + "'s \"" + j.job + "\" waits (#" + j.position + ")", whyText(j), "for " + mins(j.minutes)));
+  for (const j of s.waiting) out.push(row(whoAi(j) + "'s \"" + j.job + "\" waits (#" + j.position + ")", whyText(j), "for " + mins(j.minutes)));
   list($("why-now"), out, (x) => x, "Nothing is held back. Jobs start as soon as they ask.");
 }
 const PAST = {
-  busy: (r) => [r.owner + "'s \"" + r.job + "\" had to wait", r.why],
-  claimed: (r) => [r.owner + "'s \"" + r.job + "\" started", r.waited_minutes ? "after waiting " + mins(r.waited_minutes) : ""],
-  released: (r) => r.why === "break_glass" ? [r.owner + "'s \"" + r.job + "\" was stopped", "the glass was broken"] : [r.owner + "'s \"" + r.job + "\" " + (r.outcome === "failed" ? "failed" : r.outcome === "stopped" ? "was stopped" : "finished"), [r.held_minutes != null ? "ran " + mins(r.held_minutes) : "", r.outcome === "failed" ? r.why : ""].filter(Boolean).join("; ")],
-  guard_pause: (r) => [r.owner + "'s \"" + r.job + "\" was paused, not stopped", r.why],
-  priority_pause: (r) => [r.owner + "'s \"" + r.job + "\" was paused so a more urgent job could start", r.why],
+  busy: (r) => [whoAi(r) + "'s \"" + r.job + "\" had to wait", r.why],
+  claimed: (r) => [whoAi(r) + "'s \"" + r.job + "\" started", r.waited_minutes ? "after waiting " + mins(r.waited_minutes) : ""],
+  released: (r) => r.why === "break_glass" ? [whoAi(r) + "'s \"" + r.job + "\" was stopped", "the glass was broken"] : [whoAi(r) + "'s \"" + r.job + "\" " + (r.outcome === "failed" ? "failed" : r.outcome === "stopped" ? "was stopped" : "finished"), [r.held_minutes != null ? "ran " + mins(r.held_minutes) : "", r.outcome === "failed" ? r.why : ""].filter(Boolean).join("; ")],
+  guard_pause: (r) => [whoAi(r) + "'s \"" + r.job + "\" was paused, not stopped", r.why],
+  priority_pause: (r) => [whoAi(r) + "'s \"" + r.job + "\" was paused so a more urgent job could start", r.why],
   cleanup: (r) => ["Studio Lock stopped " + (r.program || "a program") + " that " + (r.owner || "a job") + "'s job left behind", r.why],
   mode: (r) => ["The mode became " + ({ normal: "Share it", using: "I'm using it", paused: "Pause new jobs" }[r.mode] || r.mode), r.by ? "by " + r.by : ""],
   break_glass: (r) => ["The glass was broken", (r.stopped || 0) + " jobs stopped"],
   restore: () => ["Restored: agents may book jobs again", ""],
-  reorder: (r) => [r.owner + "'s \"" + r.job + "\" was " + (r.why || "moved by you"), "on the dashboard"],
+  reorder: (r) => [whoAi(r) + "'s \"" + r.job + "\" was " + (r.why || "moved by you"), "on the dashboard"],
   down: (r) => [r.resource + " was marked down", r.why],
   up: (r) => [r.resource + " is working again", ""],
-  ticket_canceled: (r) => [r.owner + "'s \"" + r.job + "\" was canceled", ""],
+  ticket_canceled: (r) => [whoAi(r) + "'s \"" + r.job + "\" was canceled", ""],
 };
 async function loadWhy() {
   try {
