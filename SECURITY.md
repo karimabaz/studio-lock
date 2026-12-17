@@ -40,14 +40,32 @@ terminal it drives itself) could. This keeps honest agents honest and makes ever
 
 ## Agents in a sandbox
 
-An agent tool's sandbox (Codex, Claude Code's optional one) is a real wall: it lets the agent's commands write only
-some folders. `studio_lock setup` adds just Studio Lock's shared folder (the board, tickets, history) to that list.
-The person's own files live in the private folder beside it (`~/.studio-lock-private`): person.key, the signed
-settings and Phone link state, the lockdown, the mode, the audit log, the service's settings and the compiled copy of
-studio_lock.py that the service and hooks run. No sandbox may write there, so a sandboxed agent can't loosen the mode,
-raise a priority, lift a lockdown or change what runs outside its sandbox by editing files. Sandboxes usually still
-let commands read files, person.key included; a program that sets out to misuse that key is the limit above. Studio
-Lock never runs an agent's command outside that agent's sandbox. Details: [docs/SETUP.md](docs/SETUP.md).
+An agent tool's sandbox (Codex's, Claude Code's optional Bash sandbox) limits where the agent's shell commands may
+write. It is not a security boundary: Claude Code's own sandboxing page says so ("Bash sandboxing isn't a security
+boundary"), and its file tools (Read, Edit, Write), its hooks, its MCP servers and any command it retries outside the
+sandbox all run with your full access. So Studio Lock treats a sandbox as a guard against mistakes, as SECURITY.md
+treats everything else, and adds what it can:
+
+- `studio_lock setup` adds only Studio Lock's shared folder (the board, tickets, history) to the sandboxes' writable
+  folders. The person's own files live in a private folder beside it (`~/.studio-lock-private`; on Windows, in your
+  own profile when the board sits directly on a drive): person.key, the signed settings and Phone link state, the
+  lockdown, the mode, the audit log, the person's config and catalog, the service's settings and the compiled copy of
+  studio_lock.py that the service runs. It is made for you alone (0700; on Windows a protected access list for you,
+  SYSTEM and Administrators), and Studio Lock refuses to use it if it is a link, someone else's, or writable by others.
+- For Claude Code, setup also adds a `permissions.deny` rule (`Edit(//<private folder>/**)`, which covers Edit, Write
+  and NotebookEdit) and `sandbox.filesystem.denyWrite` for the private folder.
+- What agents may write can only make things stricter: the shared mode.json and the shared config.json count only
+  where they ask for less (a smaller budget, a larger share for you, a sheet that must be free); a catalog.json in the
+  shared folder isn't read; the service takes its settings only from the private folder and keeps its guard's pace in
+  its own memory.
+- Setup adds nothing to a sandbox while an older Studio Lock 4 build could still run (it read the person's files from
+  the shared folder), or while studio_lock.py or its Python sits in a git work tree or an agent's workspace.
+
+Sandboxes usually still let commands read files, person.key included; a program that sets out to misuse that key is
+the limit above. Studio Lock never runs an agent's command outside that agent's own shell. One exception to be plain
+about: under WSL, Studio Lock's booking command may hand itself to the Windows side through WSL interop (so WSL and
+Windows agents share one board); that Windows process books and releases only, and the job itself still runs in the
+agent's own WSL shell (turn it off with `STUDIO_LOCK_WSL_FORWARD=0`). Details: [docs/SETUP.md](docs/SETUP.md).
 
 ## The dashboard
 

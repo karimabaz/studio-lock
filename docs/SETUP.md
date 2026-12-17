@@ -195,9 +195,13 @@ Codex runs an agent's commands in a sandbox that may write only the workspace an
 Claude Code's optional Bash sandbox (off by default; macOS, Linux and WSL2) allows writes only in the start folder and
 a temporary folder. Studio Lock books by writing its board, so setup adds Studio Lock's **shared folder** to both,
 and nothing else: never `sandbox_mode`, the approval policy, `default_permissions`, `danger-full-access` or any other
-key. Studio Lock never runs a command outside the agent's own sandbox: the agent's own shell runs every job, and the
+key. Studio Lock never runs an agent's command outside the agent's own shell: the agent's shell runs every job, and the
 background service only decides turns (it writes a ticket's "go" file; the ticket's runner, started inside the
-sandbox, runs the command).
+sandbox, runs the command). Under WSL the booking step may go to the Windows side (WSL interop) so both share one
+board; it books and releases only (`STUDIO_LOCK_WSL_FORWARD=0` turns it off). A sandbox is not a security boundary
+(Claude Code's sandboxing page: "Bash sandboxing isn't a security boundary"; its Read, Edit and Write tools, hooks,
+MCP servers and unsandboxed retries run outside it), so the rules below keep the person's files out of reach of
+those too where a tool lets setup say so.
 
 **The shared folder** is Studio Lock's home (`~/.studio-lock`, or `STUDIO_LOCK_HOME`) plus the folders of the board,
 the history, the config and the kit's owner file when those are set elsewhere (the B7 kit's `C:\B7Dev`). It holds
@@ -215,10 +219,34 @@ file it counts only when it is stricter, so an agent can still ask for less (`mo
 more. An audit line written from inside a sandbox goes to `audit.jsonl` beside the board. A person-only command run
 inside a sandbox (`phone off`, for example) says that it can't write the person's file and changes nothing.
 
+**The private folder's own safety.** It is made for this user alone: 0700, or on Windows with a protected access list
+(this user, SYSTEM, Administrators; nothing inherited). When the board's folder sits directly on a drive (the kit's
+`C:\B7Dev`, where every signed-in user may make folders), it is in this user's profile instead: `Local
+AppData\Studio Lock\private\B7Dev-<8 hex of the board's folder>`, still found from the board's place. Every use checks
+it: a link or junction, another owner, or write access for anyone else stops every command that depends on the
+person's files, with words saying so; it is never quietly replaced by the shared folder. The move checks each old copy
+is still exactly what it copied before removing it, turns the guard's allow flags on the board into
+`guard-allow.json`, and removes the old compiled copy (`<home>/pycache`), which an older boot line would load outside
+every sandbox.
+
+**What agents may still write only tightens.** The shared config.json may make the computer look smaller, keep more for
+the person and add sheets that must be free (`legacy_pc_sheet`, a resource's `legacy_sheet`); the values that loosen
+come only from `config.json` in the private folder (the move copies yours there). The catalog (`catalog.json`) is
+read only from the private folder. The service takes its settings file only from the private folder of the board it
+names, and keeps its memory guard's pace in its own memory, so a time or a lock in the shared folder never holds it
+back.
+
+**Older builds.** A Studio Lock 4 build from before the private folder reads the person's files from the shared folder.
+Setup adds nothing to a sandbox while one could run: an installed service whose definition differs from today's, a
+service heartbeat or a history row from such a build in the last day, a running process of such a build (a
+dashboard), or an old compiled copy that can't be removed. It says what to finish first; run setup again afterward.
+
 Setup makes the private folder before it adds anything to a sandbox, and refuses (with a note, adding nothing) when
 the shared folder would be the home folder or a drive, or would hold the private folder, studio_lock.py, the Python
 that runs it, an agent tool's settings folder, the service's definition or a folder on PATH: a sandboxed agent could
 then change what runs outside its sandbox (Claude Code's sandboxing page warns about PATH and shell startup files).
+It also refuses while studio_lock.py or its Python sits in a git work tree, a Codex workspace (`[projects."..."]` in
+its config) or the folder setup runs in: copy it to a folder outside every project.
 
 ### Codex
 
@@ -235,20 +263,28 @@ Setup reads `$CODEX_HOME/config.toml` (`~/.codex/config.toml`) and adds the shar
   the person set it.
 - A built-in profile (`:workspace`, `:read-only`) is never changed; setup says how to make a profile that extends it.
   `:danger-full-access` needs nothing.
-- Dotted keys, inline tables or a list that isn't plain paths get words, not an edit.
+- Dotted keys, inline tables or a list that isn't plain paths get words, not an edit, and so does a
+  `default_permissions` profile that isn't defined in the file. With `sandbox_mode = "read-only"` (nothing may be
+  written) or `"danger-full-access"` (everything may) nothing is added.
 
 Lines setup writes end with `# studio-lock:setup: ...`; a folder put into an existing list is noted in the hints. Undo
 cuts exactly those bytes (a marked table goes only while every key under it is setup's, with the blank line setup put
 before it); comments, CRLF line endings and everything else stay byte for byte, and a config setup made is removed.
-A folder in a list that is one of Studio Lock's shared folders is taken out even if the hints were lost.
+Undo takes a folder out of a list only when the hints say setup added it there and it is one of Studio Lock's shared
+folders now; a folder the person listed before setup stays, and a hint alone never takes anything out.
 
 ### Claude Code
 
 Setup adds the shared folder to `sandbox.filesystem.allowWrite` in `~/.claude/settings.json`, the key Claude Code's
 sandbox setup page documents for letting sandboxed commands write a folder outside the project (for example, a
 tool's cache). It makes the folder first (the page says to create each folder before listing it on Linux and WSL2).
-It changes nothing else in `sandbox` (it never turns the sandbox on or off). Native Windows is skipped: Claude Code's
-sandbox runs only on macOS, Linux and WSL2. Hooks run outside the sandbox, as before.
+It also adds the private folder to `sandbox.filesystem.denyWrite` and a `permissions.deny` rule
+`Edit(//<private folder>/**)`, which keeps Claude Code's Edit, Write and NotebookEdit tools out of it (absolute paths
+are written `//path`; on Windows `//c/...`), from the [settings reference](https://code.claude.com/docs/en/settings-reference.md)
+and [permissions](https://code.claude.com/docs/en/permissions.md) pages (checked 2026-12-17). It changes nothing else
+(it never turns the sandbox on or off). Undo cuts exactly those values when they are still Studio Lock's own. On
+native Windows only the deny rule is added: Claude Code's sandbox runs only on macOS, Linux and WSL2. Hooks run
+outside the sandbox, as before.
 
 ### Windows: Codex's elevated sandbox (not verified)
 

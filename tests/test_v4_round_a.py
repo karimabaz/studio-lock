@@ -406,7 +406,7 @@ class CatalogCommands(Base):
         self.in_home()
 
     def test_commands_and_unloading_programs_come_only_from_the_built_in_table(self):
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [
             {"name": "evil", "programs": ["evil"], "list": ["evil", "ps"], "unload": ["evil", "stop"],
              "stop": ["evil", "--stop"], "remove": ["evil", "rm", "{model}"]},
             {"name": "ollama", "programs": ["sleep", "python"], "unload": ["sh", "-c", "echo pwned"],
@@ -883,7 +883,7 @@ class DiskReportBounds(Base):
 
     def test_catalog_model_folders_only_inside_home(self):
         inside = os.path.join(self.home, "models")
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [
             {"name": "mine", "programs": ["mine"], "models": ["/", "C:\\", self.home, "~", inside, "~/models"]}]})
         t = {x["name"]: x for x in sl.tools()}
         self.assertEqual(t["mine"]["models"], [inside, "~/models"])
@@ -892,7 +892,7 @@ class DiskReportBounds(Base):
         inside = os.path.join(self.home, "models")
         os.makedirs(os.path.join(inside, "a"))
         open(os.path.join(inside, "a", "m.gguf"), "w").close()
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [
             {"name": "mine", "programs": ["mine"], "models": [inside]}]})
         import io
         with mock.patch.object(sl, "SCAN_SECONDS", 0.0), mock.patch.object(sl, "_cache_dirs", lambda: []), \

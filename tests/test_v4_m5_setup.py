@@ -20,6 +20,8 @@ from test_v4_m3 import SCRIPT, sl  # noqa: E402
 sl._real_risk = sl.setup_path_risk                                              # SetupBase stubs it
 sl._real_path_risk = sl._path_risk
 sl._real_win_task_query = sl.win_task_query
+sl._real_script_place = sl.setup_script_place
+sl._real_sandbox_prepare = sl.setup_sandbox_prepare
 
 TOOL_VARS = [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "GEMINI_", "CURSOR_", "OPENCODE", "COPILOT_"))]
 
@@ -73,7 +75,9 @@ class SetupBase(unittest.TestCase):
         for k in TOOL_VARS + ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY"]:
             os.environ.pop(k, None)                     # restored when the patch above stops
         for name, value in (("_which", lambda n: None), ("setup_interactive", lambda: False),
-                            ("setup_path_risk", lambda *a, **k: None),
+                            ("setup_path_risk", lambda *a, **k: None), ("setup_script_place", lambda: None),
+                            ("list_processes", lambda: []),
+                            ("setup_sandbox_prepare", self.no_sandboxes),
                             ("service_run_commands", self.no_system_commands), ("_path_risk", lambda p: None),
                             ("win_task_query", self.registered_task),
                             ("_win_task_exists", lambda: os.path.exists(self.task_xml()))):
@@ -81,6 +85,11 @@ class SetupBase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.assertEqual(os.path.expanduser("~"), self.home)
+
+    def no_sandboxes(self, chosen, dry_run):
+        """These tests are about hooks, blocks and skills: no sandbox entries (tests/test_v4_sandboxes.py has those)."""
+        sl._SANDBOX_ROOTS[:] = []
+        return []
 
     def task_xml(self):
         return sl.private_file("service-task.xml", sl.path("service-task.xml"))

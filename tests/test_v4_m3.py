@@ -486,7 +486,8 @@ class Priorities(Base):
         for answer, ok in ((None, True), ("wrong", False)):
             th = threading.Thread(target=person, args=(answer,), daemon=True)
             th.start()
-            with mock.patch.object(sl, "agent_here", lambda: None):
+            with mock.patch.object(sl, "agent_here", lambda: None), \
+                    mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": self.home}):   # its audit line: this home
                 got = sl.person_confirms("owner x becomes high", tty=name, seconds=10, check_terminal=False)
             th.join(5)
             self.assertEqual(got[0], ok, got)

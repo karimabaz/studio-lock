@@ -472,7 +472,7 @@ class Cleanup(Base):
             sl.write_json(os.path.join(man, "8b"), {"layers": [{"size": 2 ** 30}]})
             old = time.time() - 40 * 86400
             os.utime(os.path.join(man, "8b"), (old, old))
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [{"name": "ollama", "models": [models]}]})
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [{"name": "ollama", "models": [models]}]})
         sl._TOOLS.clear()
         self.addCleanup(sl._TOOLS.clear)
         with mock.patch.dict(os.environ, {"HOME": self.home}), mock.patch.object(sl, "_cache_dirs", lambda: []):
