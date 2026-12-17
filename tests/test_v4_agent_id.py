@@ -759,12 +759,19 @@ class FinalCheck(Base):
         self.assertEqual(code, 0, out)
         self.assertIs(self.read_board()["holds"][0].get("stand_in"), True)
 
-    def test_c3_break_the_glass_ends_stand_in_bookings_too(self):
-        p, pid = self.stand_in()
-        fake = os.getpid()                                                   # marked, but not a stand-in
+    def child(self, *argv):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"] + list(argv))
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def test_c3_break_the_glass_ends_stand_in_bookings_but_stops_no_process(self):
+        stand, pid = self.stand_in()
+        victim = self.child("notes: print(os.getpid(), flush=True) then sys.stdin.read()")   # merely contains it
+        time.sleep(0.3)
         self.board(holds=[self.hold(4, id="w1", owner="wsl-agent", job="tests in wsl", via="run", stand_in=True,
                                     pid=pid),
-                          self.hold(4, id="w2", owner="faker", job="mine", via="run", stand_in=True, pid=fake)])
+                          self.hold(4, id="w2", owner="planted", job="fake", via="claim", stand_in=True,
+                                    pid=victim.pid)])
         self.in_home()
         from io import StringIO
         with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
@@ -773,8 +780,21 @@ class FinalCheck(Base):
         self.addCleanup(lambda: os.path.exists(sl.person_path("lockdown.json")) and
                         os.remove(sl.person_path("lockdown.json")))
         self.assertEqual(self.read_board()["holds"], [])                    # no booking outlives the glass
-        self.assertIsNotNone(p.wait(20))                                     # the stand-in is stopped
+        time.sleep(1)
+        self.assertIsNone(stand.poll())                                      # never a process: only bookings
+        self.assertIsNone(victim.poll())
+        self.assertIn("2 WSL jobs: their bookings ended; the jobs themselves keep running in WSL until you stop "
+                      "them there", out.getvalue())
         self.assertIn("tests in wsl", out.getvalue())
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f]
+        rel = {r["hold"] for r in rows if r["kind"] == "released"}
+        self.assertEqual(rel & {"w1", "w2"}, {"w1", "w2"})
+        with open(sl.person_path("audit.jsonl"), encoding="utf-8") as f:
+            audits = [json.loads(x) for x in f]
+        wsl = [a for a in audits if a["action"] == "break-glass-wsl"]
+        self.assertEqual(sorted((a["owner"], a["job"], a["pid"]) for a in wsl),
+                         sorted([("planted", "fake", victim.pid), ("wsl-agent", "tests in wsl", pid)]))
 
     def test_c4_the_refusal_says_only_the_person_once(self):
         self.assertEqual(self.cli("mode", "paused")[0], 0)                   # tightening needs no check
@@ -795,6 +815,78 @@ class FinalCheck(Base):
             self.assertEqual(sl.agent_version("claude"), ("1.2.3", "self"))
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(new))
+
+
+
+class StandInStrict(Base):
+    """The final check of 35af0e1: each finding failing first."""
+    why, stand_in, child = FinalCheck.why, FinalCheck.stand_in, FinalCheck.child
+
+    def test_s1_a_stand_in_is_its_exact_command(self):
+        victim = self.child("notes: print(os.getpid(), flush=True) then sys.stdin.read()")
+        time.sleep(0.3)
+        self.assertFalse(sl.is_stand_in(victim.pid))
+        both = subprocess.Popen([sys.executable, "-c", sl.WSL_STAND_IN, "extra"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (both.kill(), both.wait()))
+        self.assertFalse(sl.is_stand_in(int(both.stdout.readline())))   # one word more: not it
+        p, pid = self.stand_in()
+        self.assertTrue(sl.is_stand_in(pid))
+        aw = subprocess.Popen([sys.executable, "-c", sl.WSL_STAND_IN_AWAKE], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (aw.kill(), aw.wait()))
+        self.assertTrue(sl.is_stand_in(int(aw.stdout.readline())))
+
+    def test_s1_a_trusted_stand_in_keeps_its_start_and_command(self):
+        p, pid = self.stand_in()
+        code, out = self.cli("claim", "--owner", "w", "--job", "j", "--minutes", "5", "--pid", str(pid),
+                             env={"STUDIO_LOCK_FROM_WSL": "1", "STUDIO_LOCK_VIA": "run"})
+        self.assertEqual(code, 0, out)
+        h = self.read_board()["holds"][0]
+        self.assertIs(h["stand_in"], True)
+        self.assertTrue(h.get("stand_in_sig"))
+        self.in_home()
+        self.assertTrue(sl.release_ok(h))                                   # the WSL side releases it
+        self.assertFalse(sl.release_ok(dict(h, stand_in_sig="0" * 12)))     # another command now: not trusted
+
+    def test_s2_s3_only_plain_harmless_values_show(self):
+        tag = "".join(chr(0xE0000 + ord(c)) for c in "hunter2secret")
+        for v in ("claude-sk-ant-api03-abcdef", "claude sk-ant-abc", "x_1.0hunter2secretpass_agent",
+                  "123456789012", "claude" + tag, "claude\x1b]0;pwn\x07", "claude-code_x.y_agent"):
+            w = self.why(AI_AGENT=v)
+            self.assertIn("(value hidden)", w, v)
+            self.assertNotIn("hunter2", w)
+        for v in ("Claude Code", "claude-code_2.1.3_agent", "goose", "1", "42"):
+            self.assertIn("(AI_AGENT=%s)" % v, self.why(AI_AGENT=v))
+
+    def test_s4_no_abbreviated_flags(self):
+        code, out = self.cli("status", "--js")
+        self.assertEqual(code, 2, out)
+        with mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: None), \
+                mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", STUDIO_LOCK_HOME=self.home),
+                                clear=True):
+            got = sl._wsl_head(["run", "--owner", "o", "--job", "j", "--minutes", "5", "--agent-sr",
+                                "agent_version:env", "--agent-v", "9.9", "--agent-re=x"], ["true"])
+            self.assertFalse([x for x in got if x.startswith(("--agent-s", "--agent-v", "--agent-r"))], got)
+            with mock.patch.object(sl, "zero_flags", mock.Mock(side_effect=RuntimeError("boom"))):
+                got = sl._wsl_head_safe(["run", "--owner", "o", "--agent-src", "agent:env", "--agent-version",
+                                         "1", "--agent", "codex"], ["true"])
+            self.assertEqual([x for x in got if x.startswith("--agent")], [])
+
+    def test_s6_an_unproven_stand_in_is_logged_and_its_hold_id_releases_it(self):
+        victim = self.child()
+        code, out = self.cli("claim", "--owner", "w", "--job", "j", "--minutes", "5", "--pid", str(victim.pid),
+                             env={"STUDIO_LOCK_FROM_WSL": "1", "STUDIO_LOCK_VIA": "run"})
+        self.assertEqual(code, 0, out)
+        h = self.read_board()["holds"][0]
+        self.assertFalse(h.get("stand_in"))
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            self.assertIn("wsl_stand_in_unproven", [json.loads(x)["kind"] for x in f])
+        code, out = self.cli("release", "--owner", "w")
+        self.assertEqual(len(self.read_board()["holds"]), 1, out)          # not without its hold id
+        code, out = self.cli("release", "--owner", "w", "--hold", h["id"])
+        self.assertEqual(self.read_board()["holds"], [], out)               # the hold id is the proof
 
 
 if __name__ == "__main__":
