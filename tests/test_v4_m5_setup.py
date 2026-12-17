@@ -642,6 +642,8 @@ class SetupAndUndoMore(SetupBase):
         if os.name == "nt":
             return                                                              # a drive path is never plain here
         plain = os.path.join(self.root, "odd", "studio_lock.py")
+        if not sl._shell_safe(os.path.realpath(plain)):                         # a temporary folder with spaces
+            plain = "/opt/studio-lock-test-%d/odd/studio_lock.py" % os.getpid()   # (the unicode paths CI job)
         with mock.patch.object(sl, "SCRIPT_FILE", plain), mock.patch.object(sl, "IS_WIN", False):
             text = sl.setup_risk_advice("script", "it is in a temporary folder")
         self.assertIn("cp %s ~/studio-lock/" % os.path.realpath(plain), text)      # a plain path: a command
@@ -882,7 +884,8 @@ class SetupAndUndoMore(SetupBase):
         os.symlink(os.path.realpath(sys.executable), shim)
         with mock.patch.object(sl.sys, "executable", shim):
             self.assertEqual(sl._real_exe(), shim)
-            self.assertTrue(sl.setup_hook_command("claude-pre-tool-use").startswith(shim + " "))
+            self.assertTrue(sl.setup_hook_command("claude-pre-tool-use").startswith(
+                (shim if sl._shell_safe(shim) else sl._dq(shim)) + " "))      # quoted where the path has spaces
 
     def test_format_and_separator_characters_are_refused(self):
         for ch in ("\x85", " ", " ", "‮", "​", "\x1b"):
