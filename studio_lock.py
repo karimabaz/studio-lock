@@ -5232,7 +5232,8 @@ def status_text(cfg):
             " %s" % j["gpu_card"] if j.get("gpu_card") else "")
     for j in s["running"]:
         lines.append("  running  %-16s %s (%s, %d core%s, %.0f GB%s)%s" % (
-            shown_owner(j["owner"]), j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"], gfx(j),
+            shown_owner(j["owner"]), j["job"], j["type"], j["cpu"], "" if j["cpu"] == 1 else "s", j["memory_gb"],
+            gfx(j),
             ", %.0f min past its estimate" % j["late_minutes"] if j["late_minutes"] > 30 else ""))
         if j.get("paused"):
             lines.append("           paused (not stopped): %s. It resumes by itself." % j.get("paused_why"))
@@ -5244,8 +5245,8 @@ def status_text(cfg):
                              "stuck-after MINUTES`.")))
     for j in s["waiting"]:
         lines.append("  waiting  #%d %-16s %s for %.0f min [%s]%s" % (
-            j["position"], shown_owner(j["owner"]), j["job"], j["minutes"], j["name"], " (overnight lane)" if j.get("lane") ==
-            "overnight" else ""))
+            j["position"], shown_owner(j["owner"]), j["job"], j["minutes"], j["name"],
+            " (overnight lane)" if j.get("lane") == "overnight" else ""))
         lines.append("           priority %.1f: %s" % (j["score"], j["priority"]))
     if s.get("lockdown"):
         lines.insert(2, "  LOCKED DOWN: the glass was broken at %s; nothing new starts. To end it: `studio_lock "

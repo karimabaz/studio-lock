@@ -566,8 +566,8 @@ class Housekeeping(AgentStateBase):
 
 class Reconcile(AgentStateBase):
     def test_no_agent_state_takes_existing_state_hooks_out(self):         # review B1
-        mine = ('{\r\n  "model": "x",\r\n  "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}],'
-                ' "Interrupt": []}\r\n}\r\n')
+        mine = ('{\r\n  "model": "x",\r\n  "hooks": {"Stop": [{"hooks": [{"type": "command", '
+                '"command": "echo mine"}]}], "Interrupt": []}\r\n}\r\n')
         self.write(self.h(".claude", "settings.json"), mine)
         before = tree(self.home)
         self.install()
