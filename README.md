@@ -25,8 +25,10 @@ whole story.
 
 - **More done in the same hour.** Jobs from different agents run at the same time when they fit. In the example above,
   the same four jobs finish in 40 minutes instead of 105.
-- **Your computer stays usable.** A quarter of it is never booked, jobs run at lower priority, and one click says "I'm
-  using it" (only light jobs start) or "Pause new jobs".
+- **Your computer stays usable, and never slower.** Jobs run at lower priority, so your apps get the processor first
+  the instant they need it; nothing is kept idle for you while jobs want it. A job waits only for a measured reason
+  (memory would fall below the floor, a device is signed out) and says the numbers. One click says "I'm using it"
+  (only light jobs start) or "Pause new jobs".
 - **No collisions.** A phone, a tablet, ComfyUI, Blender, a local model server: anything only one job can use at a time
   gets signed out and back in.
 - **No blind waiting.** Busy answers right away, with who has it and until about when, so the agent goes and does other
@@ -163,8 +165,9 @@ uses about 30 MB less. Nothing to set up.
 }
 ```
 
-- `machine`: how much to keep free for you. Defaults to a quarter of the cores and memory. You can also set `cores`
-  and `memory_gb` if detection gets them wrong.
+- `machine`: you can set `cores` and `memory_gb` if detection gets them wrong. `keep_cores` and `keep_memory_gb` are
+  Studio Lock 3's shares, used only by version 3 rules (the internal kit); Studio Lock 4 keeps no cores aside and keeps
+  a memory floor of 10% of the memory or 4 GB, the larger, measured live.
 - `resources`: things only one job can use at a time. `processes` are words in a program's name or command line, so a
   copy started without Studio Lock still counts as busy. `"gpu": true` means a job that uses it also takes the
   graphics card.

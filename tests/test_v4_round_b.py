@@ -578,7 +578,7 @@ class SeenSaves(Base):
         def try_once(mem=40.0):
             ok, why = sl.try_book(cfg, "a", "export", 5.0, os.getpid(), "test", [], dict(c, mem_gb=mem), "claim")
             self.assertFalse(ok)
-            self.assertIn("not enough room", why)
+            self.assertIn("waiting for memory", why)
             return os.stat(p).st_ino
         first = try_once()
         self.assertEqual(try_once(), first)                     # only "seen" would change: not saved

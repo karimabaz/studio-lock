@@ -227,8 +227,8 @@ class SoftProcessorHardMemory(Base):
         self.assertEqual((h["cpu"], h["soft_cpu"]), (0, 4))             # 0 on the board, the ask kept for reports
         code, out = self.claim("v4-heavy", "build", "--type", "build", "--mem", "8",
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=95,avail=40,gpu=0"))
-        self.assertEqual(code, 75)
-        self.assertIn("busy right now", out)                            # a busy processor still says wait
+        self.assertEqual(code, 0, out)          # never slower (Dec 17): away, a busy processor is no reason to wait;
+        self.assertNotIn("busy right now", out)  # jobs run below normal priority (test_v4_never_slower)
 
     def test_soft_cores_never_starve_v3_agents(self):
         for i in range(3):                                              # 18 soft cores asked of a 12-core budget
@@ -241,12 +241,15 @@ class SoftProcessorHardMemory(Base):
 
     def test_memory_is_hard(self):
         self.assertEqual(self.claim("a", "export", "--cpu", "1", "--mem", "30", env=self.v4())[0], 0)
-        code, out = self.claim("b", "big", "--cpu", "1", "--mem", "20", env=self.v4())
+        code, out = self.claim("b", "big", "--cpu", "1", "--mem", "20",   # the 30 GB job now uses what it booked:
+                               env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=5,avail=10"))   # 10 GB measured free
         self.assertEqual(code, 75)
-        self.assertIn("not enough room in the shared memory: this job needs 20.0 GB", out)
+        self.assertIn("waiting for memory: starting now would leave 0.0 GB of memory free, below the 6.4 GB floor", out)
+        os.remove(os.path.join(self.home, "guard.json"))                # (no recent fall: test_v4_never_slower)
         code, out = self.claim("c", "mid", "--cpu", "1", "--mem", "17", env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=5,avail=20"))
-        self.assertEqual(code, 75)                                      # it fits the budget, not what is free now
-        self.assertIn("too little free memory right now: 20.0 GB free, this job needs 17.0 GB and 4.0 GB stays", out)
+        self.assertEqual(code, 75)                                      # what is free now, never the bookings
+        self.assertIn("would leave 3.0 GB of memory free, below the 6.4 GB floor (10% of 64 GB or 4 GB, the larger); "
+                      "20.0 GB is free now, this job may use 17.0 GB", out)
         code, out = self.claim("c", "mid", "--cpu", "1", "--mem", "2",
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=5,avail=30,pressure=critical"))
         self.assertIn("critical memory pressure", out)
@@ -259,21 +262,21 @@ class SoftProcessorHardMemory(Base):
         self.assertIn("commit limit", out)
         self.assertEqual(self.claim("c", "mid", "--cpu", "1", "--mem", "2", env=self.v4())[0], 0)
 
-    def test_the_kept_share_is_left_free(self):
-        self.in_home()
-        m = {"memory_gb": 64.0, "keep_memory_gb": 16.0}
-        b = {"holds": [{"mem_gb": 10}]}
-        self.assertEqual(sl.free_after_floor(m, {"avail_gb": 50}, b), 12.0)   # the person uses 4 of their 16 GB
-        self.assertEqual(sl.free_after_floor(m, {"avail_gb": 20}, b), 4.0)    # they use more: never below 4 GB
-        self.assertEqual(sl.free_after_floor({"memory_gb": 8.0, "keep_memory_gb": 4.0}, {"avail_gb": 1}, {"holds": []}),
-                         1.5)
+    def test_the_floor_is_left_free(self):
+        self.in_home()                          # never slower (Dec 17): one floor, present or away, no kept share
+        self.assertEqual(sl.memory_floor(64.0), 6.4)                    # 10% of the memory
+        self.assertEqual(sl.memory_floor(16.0), 4.0)                    # or 4 GB, the larger
+        self.assertEqual(sl.memory_floor(5.0), 3.0)                     # 60% on a very small computer
+        m = {"memory_gb": 64.0, "floor_gb": 6.4}
+        r = sl.memory_room(m, {"avail_gb": 50.0}, {"holds": [{"mem_gb": 10}]})
+        self.assertEqual((r["room_gb"], r["coming_gb"]), (43.6, 0.0))   # a booking is not a measured use
 
 
 class FairTurns(Base):
     def test_two_long_waiters_never_yield_to_each_other(self):
         import datetime
         t = lambda mins: sl.iso(sl.now() - datetime.timedelta(minutes=mins))
-        for env in ({}, self.v4()):
+        for env in ({"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=24"}, self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=24")):
             b = {"version": 3, "down": {}, "holds": [
                 {"id": "r1", "owner": "running", "job": "x", "type": "build", "resources": [], "cpu": 0, "mem_gb": 30,
                  "gpu": False, "started": t(1), "expected_minutes": 60, "pid": os.getpid(),
@@ -356,18 +359,22 @@ class SmallMachine(Base):
         self.assertEqual(sl.machine(cfg)["keep_memory_gb"], 1.0)        # outside the gate: as configured (v3)
         self.assertEqual(sl.type_default("test", m)[1], 3.0)            # 6 GB on 16 GB and up, 3 GB here
         self.assertEqual(sl.type_default("build", m)[1], 4.0)
-        self.assertEqual(self.claim("a", "unit tests", "--type", "test", env=self.v4())[0], 0)
-        code, out = self.claim("b", "unit tests", "--type", "test", env=self.v4())
+        self.assertEqual(self.claim("a", "unit tests", "--type", "test",          # 7.5 GB free: 4.5 GB left
+                                    env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=7.5"))[0], 0)
+        os.remove(os.path.join(self.home, "guard.json"))                # (no recent fall: test_v4_never_slower)
+        code, out = self.claim("b", "unit tests", "--type", "test",               # a took its 3 GB: 4.5 measured
+                               env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=4.5"))
         self.assertEqual(code, 75)
-        self.assertIn("shared memory", out)
+        self.assertIn("would leave 1.5 GB of memory free, below the 4.0 GB floor", out)
 
     def test_learned_peaks_let_two_run(self):
         write_rows(os.path.join(self.home, "history.jsonl"), released("a", "unit tests", 1.0) +
                    released("b", "unit tests", 1.0))
-        self.assertEqual(self.claim("a", "unit tests", "--type", "test", env=self.v4())[0], 0)
-        self.assertEqual(self.claim("b", "unit tests", "--type", "test", env=self.v4())[0], 0)
-        self.assertEqual([h["mem_gb"] for h in self.board()["holds"]], [1.5, 1.5])
-        self.assertEqual(self.claim("c", "other job", "--type", "test", env=self.v4())[0], 75)
+        free = self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=7.5")         # measured free: 7.5 GB, floor 4 GB
+        self.assertEqual(self.claim("a", "unit tests", "--type", "test", env=free)[0], 0)
+        self.assertEqual(self.claim("b", "unit tests", "--type", "test", env=free)[0], 0)   # a's measured peak
+        self.assertEqual([h["mem_gb"] for h in self.board()["holds"]], [1.5, 1.5])         # still to come counts
+        self.assertEqual(self.claim("c", "other job", "--type", "test", env=free)[0], 75)   # the 3 GB default
 
 
 class Learning(Base):
@@ -486,7 +493,8 @@ class Measuring(Base):
 
     def test_memory_reading(self):
         ms = sl.mem_state()
-        self.assertEqual(sorted(ms), ["avail_gb", "commit_free_gb", "pressure", "total_gb"])
+        self.assertLessEqual({"avail_gb", "commit_free_gb", "pressure", "total_gb"}, set(ms))   # + pressure_num
+        self.assertLessEqual(set(ms), {"avail_gb", "commit_free_gb", "pressure", "total_gb", "pressure_num"})
         self.assertIn(ms["pressure"], (None, "normal", "warning", "critical"))
         if ms["total_gb"]:
             self.assertGreater(ms["total_gb"], 0)

@@ -269,7 +269,7 @@ class Workload(BenchBase):
             self.assertEqual({j["outcome"] for j in r["jobs"]}, {"ok"})
             self.assertTrue(r["probe"]["ticks"] >= 1)
         w = [r for r in res["runs"] if r["arm"] == "with"][0]
-        self.assertEqual({j["id"]: j["workers"] for j in w["jobs"]}["build-1"], 12)  # 16 cores, 4 kept, alone
+        self.assertEqual({j["id"]: j["workers"] for j in w["jobs"]}["build-1"], 16)  # every core, none kept alone
 
 
 class Card(BenchBase):

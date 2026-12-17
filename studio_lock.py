@@ -53,7 +53,8 @@ MAX_WAIT_MINUTES = 60         # --wait never waits longer than this in one call
 MAX_HOLD_MINUTES = 240        # a job books at most this long; split longer jobs
 WAIT_STEP_SECONDS = 60
 BUSY_CPU = 85                 # percent: no new job above this (light jobs aside)
-PRESENT_BUSY_CPU = 70         # the same while the person is at the computer (Studio Lock 4)
+PRESENT_BUSY_CPU = 95         # Studio Lock 4: only while the person is at the computer, and only when the processor
+PRESENT_BUSY_SECONDS = 10     # stayed above it this long: a new heavy start would make the computer unresponsive
 LIGHT = (2, 4)                # a light job: at most 2 cores and 4 GB, no graphics
 FAIR_AFTER_MINUTES = 30       # a job that has waited this long keeps its place
 QUEUE_FORGET_MINUTES = 75     # a waiting job that hasn't asked again for this long has left the queue
@@ -315,7 +316,7 @@ def sweep_tmp():
 
 
 PRESENCE_CLAUSE = re.compile(r" \(you are at the computer, so more is kept for you\)|; you are at the computer, so new "
-                             r"jobs wait above \d+%")
+                             r"jobs wait(?: above \d+%)?")
 PRESENCE_WORDS = ("you are at the computer", "you are away", "keyboard or mouse", "camera or microphone",
                   "full-screen app")
 
@@ -1749,6 +1750,7 @@ def mem_state():
                 out["commit_free_gb"] = m.ullAvailPageFile / 2 ** 30
                 used = 1 - m.ullAvailPageFile / m.ullTotalPageFile
                 out["pressure"] = "critical" if used > 0.95 else "warning" if used > 0.85 else "normal"
+                out["pressure_num"] = "the commit limit is %.0f%% full" % (100 * used)
         elif sys.platform == "darwin":
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
             level = subprocess.run([sysctl, "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True,
@@ -1759,6 +1761,7 @@ def mem_state():
                 psi = {line.split()[0]: float(line.split()[1].split("=")[1]) for line in f if line.strip()}
             out["pressure"] = ("critical" if psi.get("full", 0) >= 10 else "warning" if psi.get("some", 0) >= 20
                                else "normal")
+            out["pressure_num"] = "programs stalled on memory %.0f%% of the last 10 s" % psi.get("full", 0)
     except (OSError, ValueError, IndexError, AttributeError, subprocess.TimeoutExpired):
         pass
     return out
@@ -1873,6 +1876,32 @@ READING_SECONDS = 3.0           # a processor and disk sample (one second each) 
 _READING = {}
 
 
+CPU_HIST_SECONDS = 60.0         # processor samples kept beside the last one (readings.json), for "sustained" checks
+CPU_HIST_MAX = 40
+
+
+def cpu_sustained(above, seconds, cpu_now=None):
+    """(True, lowest reading, seconds covered) when every processor sample of the last `seconds` (and the reading
+    just taken, `cpu_now`) was above `above` percent and the samples cover at least `seconds`; else (False, None,
+    seconds covered). Samples come from any Studio Lock process on this computer (readings.json)."""
+    r = _READING if _READING.get("hist") is not None else (_read_json(path("readings.json")) or {})
+    if r.get("host") not in (None, socket.gethostname()):
+        return False, None, 0.0
+    tnow = time.time()
+    xs = [x for x in (r.get("hist") or []) if isinstance(x, list) and len(x) == 2 and _num(x[0]) is not None
+          and _num(x[1]) is not None and 0 <= tnow - x[0] <= CPU_HIST_SECONDS]
+    if cpu_now is not None:
+        xs.append([tnow, cpu_now])
+    if not xs:
+        return False, None, 0.0
+    first = max([x[0] for x in xs if tnow - x[0] >= seconds] or [min(x[0] for x in xs)])
+    window = [x[1] for x in xs if x[0] >= first]
+    covered = round(tnow - first, 1)
+    if covered >= seconds and window and min(window) > above:
+        return True, min(window), covered
+    return False, None, covered
+
+
 def recent_reading():
     """The processor and disk sample taken in the last 3 seconds (by this process, or by another one: readings.json),
     or None; "disk" is None in a sample that didn't read the disk. Only those two are ever reused: memory is always
@@ -1892,7 +1921,14 @@ def recent_reading():
 def keep_reading(cpu, disk, avail):
     """Keep a fresh processor sample (and the disk's, or None) for recent_reading, with the memory read at its
     end."""
-    r = {"t": time.time(), "host": socket.gethostname(), "cpu": cpu, "disk": disk, "avail_gb": avail}
+    tnow = time.time()
+    old = _READING if _READING.get("hist") is not None else (_read_json(path("readings.json")) or {})
+    hist = [x for x in (old.get("hist") or []) if isinstance(x, list) and len(x) == 2 and _num(x[0]) is not None
+            and _num(x[1]) is not None and 0 <= tnow - x[0] <= CPU_HIST_SECONDS] if old.get("host") in (
+        None, socket.gethostname()) else []
+    if cpu is not None:
+        hist = (hist + [[round(tnow, 2), cpu]])[-CPU_HIST_MAX:]
+    r = {"t": tnow, "host": socket.gethostname(), "cpu": cpu, "disk": disk, "avail_gb": avail, "hist": hist}
     _READING.clear()
     _READING.update(r)
     try:
@@ -1920,7 +1956,8 @@ def live_v4(with_gpu=False, with_cpu=True):
             a["avail_gb"] = max(a["avail_gb"], r["avail_gb"])
         return {"cpu": r["cpu"], "avail_gb": round(a["avail_gb"], 1) if a["avail_gb"] is not None else None,
                 "gpu": gpu_percent() if with_gpu else None, "pressure": a["pressure"],
-                "commit_free_gb": a["commit_free_gb"], "disk": dict(r.get("disk") or {})}
+                "pressure_num": a.get("pressure_num"), "commit_free_gb": a["commit_free_gb"],
+                "disk": dict(r.get("disk") or {})}
     disk = {}
     th = threading.Thread(target=lambda: disk.update(disk_busy())) if with_cpu else None
     if th:
@@ -1935,7 +1972,7 @@ def live_v4(with_gpu=False, with_cpu=True):
             keep_reading(cpu, disk, b["avail_gb"])
     return {"cpu": cpu, "avail_gb": round(a["avail_gb"], 1) if a["avail_gb"] is not None else None,
             "gpu": gpu_percent() if with_gpu else None, "pressure": a["pressure"],
-            "commit_free_gb": a["commit_free_gb"], "disk": dict(disk)}
+            "pressure_num": a.get("pressure_num"), "commit_free_gb": a["commit_free_gb"], "disk": dict(disk)}
 
 
 # ================================================================ Studio Lock 4: heat and fan, watch-only
@@ -2552,21 +2589,32 @@ def _machine_id_new(p):
         _remove_quiet(tmp)
 
 
+def memory_floor(mem):
+    """Studio Lock 4's memory floor: what must stay free after a job starts, present or away, because memory can't be
+    taken back quickly. 10% of the memory or 4 GB, the larger (60% of the memory on computers under about 7 GB). A
+    config's keep_memory_gb (a share kept aside, Studio Lock 3's idea) is not a floor: it held jobs back while the
+    memory was really free (Karim's PC, Dec 17, 2026: 21 GB measured free, told "1.1 GB of 32 GB is free")."""
+    return round(max(0.10 * mem, min(4.0, 0.6 * mem)), 2)
+
+
 def machine(cfg, v4=False, present=False):
-    """The computer's size and the shares. `present` (the person is at the computer): their share grows, so fewer
-    new jobs start; running jobs are never touched."""
+    """The computer's size and the shares. Studio Lock 4 (`v4`) keeps no cores and no share of memory aside: the
+    person is protected by priority (jobs run below normal) and by the memory floor (memory_floor), present or away,
+    so the processor is never left idle while jobs want it. `present` (the person is at the computer) only adds the
+    "would make it unresponsive" processor check for new heavy starts (busy_cpu); running jobs are never touched."""
     m = cfg.get("machine") or {}
     cores = int(os.environ.get("STUDIO_LOCK_CORES") or m.get("cores") or usable_cores())
     mem = float(os.environ.get("STUDIO_LOCK_MEMORY_GB") or m.get("memory_gb") or _mem()[0] or 8)
+    if v4:
+        floor = memory_floor(mem)
+        return {"cores": cores, "memory_gb": round(mem, 1), "keep_cores": 0, "keep_memory_gb": floor,
+                "budget_cores": cores, "budget_memory_gb": max(1.0, round(mem - floor, 1)), "floor_gb": floor,
+                "busy_cpu": PRESENT_BUSY_CPU if present else None, "present": bool(present)}
     keep_c = int(m.get("keep_cores", max(1, round(cores * 0.25))))
     keep_m = float(m.get("keep_memory_gb", max(4.0, round(mem * 0.25))))
-    if v4:              # the person's share never drops below 4 GB (half the memory on machines under 8 GB)
-        keep_m = max(keep_m, min(4.0, mem / 2))
-    if v4 and present:
-        keep_c, keep_m = max(keep_c, cores // 2), max(keep_m, min(mem / 2, keep_m * 1.5))
     return {"cores": cores, "memory_gb": round(mem, 1), "keep_cores": keep_c, "keep_memory_gb": keep_m,
             "budget_cores": max(1, cores - keep_c), "budget_memory_gb": max(1.0, round(mem - keep_m, 1)),
-            "busy_cpu": PRESENT_BUSY_CPU if v4 and present else BUSY_CPU, "present": bool(v4 and present)}
+            "busy_cpu": BUSY_CPU, "present": False}
 
 
 # ---------------------------------------------------------------- processes
@@ -3571,15 +3619,94 @@ def device_refusal(b, names, untracked, counted=None):
 # budget, and in the memory free right now with the person's room kept. Cores are not a gate: a job starts when the
 # processor isn't busy and runs at low priority; its booked cores are kept for fairness and reporting.
 
-def free_after_floor(m, lv, b):
-    """How much memory must still be free after a job starts. The person's kept share already holds what they use,
-    so only the part of it they aren't using yet must stay free, and never less than 10% of memory (between 1.5 and
-    4 GB): below that the desktop starts to stall."""
-    using = m["memory_gb"] - lv["avail_gb"] - sum(float(h.get("mem_gb") or 0) for h in b["holds"])
-    return max(1.5, min(4.0, 0.1 * m["memory_gb"]), m["keep_memory_gb"] - max(0.0, using))
+MEM_FALL_SECONDS = 20.0         # the spike margin: how far free memory fell over this long (the guard's readings)
+COMING_FRESH_MINUTES = 2.0      # a measured-peak job with no reading of its own yet counts its whole peak this long
+
+
+def memory_fall(avail_now):
+    """The spike margin: how far free memory fell over the last MEM_FALL_SECONDS (from the memory guard's own
+    readings, guard.json), in GB; memory that is being taken right now is likely to go on being taken. 0.0 when it
+    rose or there are no readings."""
+    st = _read_json(person_path("guard.json"), {}) or {}
+    tnow = time.time()
+    xs = [x[1] for x in (st.get("avail") or []) if isinstance(x, list) and len(x) == 2 and _num(x[0]) is not None
+          and _num(x[1]) is not None and 0 <= tnow - x[0] <= MEM_FALL_SECONDS]
+    if not xs or avail_now is None:
+        return 0.0
+    return round(max(0.0, max(xs) - avail_now), 2)
+
+
+def memory_coming(b, beside=None, me=None):
+    """Memory still to come from running jobs on this computer whose peak was MEASURED in earlier runs (never a
+    default or an agent's guess, never a sum of bookings): their measured peak minus what their processes use now
+    (note_activity's reading). A job with no reading of its own yet counts its whole measured peak for its first
+    COMING_FRESH_MINUTES. [(owner, job, GB)]."""
+    host, out = socket.gethostname(), []
+    for h in b["holds"]:
+        if h.get("host") not in (None, host) or h.get("cost_source") != "measured":
+            continue
+        peak = counted_mem(h, beside, me)
+        if h.get("mem_now_gb") is not None:
+            gb = peak - float(h["mem_now_gb"])
+        else:
+            gb = peak if (minutes_since(h.get("started")) or 0.0) < COMING_FRESH_MINUTES else 0.0
+        if gb > 0.05:
+            out.append((h.get("owner"), h.get("job"), round(gb, 2)))
+    return out
+
+
+def memory_room(m, lv, b, beside=None, me=None):
+    """Studio Lock 4's memory room, from live readings only: what is free now (plus what jobs paused for urgent work
+    may give up), less the floor, the spike margin and what measured jobs are still to take. None when free memory
+    can't be read (then memory is not a reason to wait: the memory guard still watches)."""
+    if lv.get("avail_gb") is None:
+        return None
+    floor = m.get("floor_gb") or memory_floor(m["memory_gb"])
+    avail = float(lv["avail_gb"]) + reclaimable(b)
+    fall = memory_fall(lv["avail_gb"])
+    coming = memory_coming(b, beside, me)
+    gb = sum(x[2] for x in coming)
+    return {"avail_gb": round(avail, 2), "floor_gb": floor, "fall_gb": fall, "coming": coming,
+            "coming_gb": round(gb, 2), "room_gb": round(avail - floor - fall - gb, 2),
+            "floor_why": ("10%% of %.0f GB or 4 GB, the larger" % m["memory_gb"] if m["memory_gb"] >= 4.0 / 0.6 else
+             "60%% of %.1f GB" % m["memory_gb"])}
+
+
+def live_memory_m(m, lv, b, me=None):
+    """The machine numbers with the memory budget made live for the planner and the line: what the bookings on the
+    board count for, plus the measured room (memory_room), so "it fits next to the others" always means "it fits in
+    the memory measured free now". Unchanged when free memory can't be read."""
+    r = memory_room(m, lv, b, m.get("beside"), me)
+    if r is None:
+        return dict(m, room=None)
+    held = sum(counted_mem(h, m.get("beside"), me) for h in b["holds"])
+    return dict(m, budget_memory_gb=round(held + max(0.0, r["room_gb"]), 2), room=r)
+
+
+def room_words(r, need):
+    """The measured numbers behind a memory wait, as words."""
+    left = r["avail_gb"] - r["fall_gb"] - r["coming_gb"] - need
+    extra = []
+    if r["fall_gb"] > 0:
+        extra.append("free memory fell %.1f GB in the last %d s, so as much again is kept in hand" % (
+            r["fall_gb"], MEM_FALL_SECONDS))
+    if r["coming"]:
+        o, j, gb = max(r["coming"], key=lambda x: x[2])
+        extra.append("%.1f GB is still to come from running jobs growing toward their measured peaks (most: %s's "
+                     "%r, %.1f GB)" % (r["coming_gb"], o, j, gb))
+    return "starting now would leave %.1f GB of memory free, below the %.1f GB floor (%s); %.1f GB is free now, " \
+           "this job may use %.1f GB%s" % (max(0.0, left), r["floor_gb"], r["floor_why"], r["avail_gb"], need,
+                                           "; " + "; ".join(extra) if extra else "")
 
 
 def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
+    """Why a gated owner's job waits, or None (it starts now). Never slower (Karim, Dec 17, 2026: "Under no
+    circumstance should Studio Lock be slowing things down"): a job waits only for the person's own switch (paused,
+    using, break the glass), a device or graphics card that is signed out, or a MEASURED reason that starting it now
+    would hurt: memory or the commit limit would fall below the floor, the memory guard sees pressure, the drive
+    would fill, or (only while the person is at the computer) the processor or disk has been saturated for a while.
+    Never because of the sum of bookings and never to keep cores aside: jobs run below normal priority, so the
+    person's apps get the processor first. Every reason names its measured number."""
     why = lockdown_refusal()
     if why:
         return why
@@ -3593,39 +3720,39 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
     why = device_refusal(b, names, untracked, {"encoders": m.get("encoders")})
     if why:
         return why
-    gpu, mem = booked(b)[2], sum(counted_mem(h, beside, me) for h in b["holds"])
-    if mem + c["mem_gb"] > m["budget_memory_gb"] + 1e-9:
-        return ("not enough room in the shared memory: this job needs %.1f GB (%s); %.1f GB of %.0f GB is free%s" %
-                (c["mem_gb"], c.get("basis") or c["source"], max(0.0, m["budget_memory_gb"] - mem),
-                 m["budget_memory_gb"], " (you are at the computer, so more is kept for you)" if m.get("present")
-                 else ""))
     why = graphics_fit(b, c, lv)[0]
     if why:
         return why
     if lv.get("pressure") == "critical":
-        return "the computer is short of memory right now (the system reports critical memory pressure)"
-    if lv.get("commit_free_gb") is not None and lv["commit_free_gb"] - c["mem_gb"] < 1:
-        return "the system's memory limit (commit limit) is nearly reached (%.1f GB left)" % lv["commit_free_gb"]
-    if lv.get("avail_gb") is not None:
-        lv = dict(lv, avail_gb=lv["avail_gb"] + reclaimable(b))   # what jobs paused for urgent work may give up
-        floor = free_after_floor(m, lv, b)
-        if lv["avail_gb"] - c["mem_gb"] < floor:
-            return ("too little free memory right now: %.1f GB free, this job needs %.1f GB and %.1f GB stays free "
-                    "for you" % (lv["avail_gb"], c["mem_gb"], floor))
-    if not is_light(c) and disk_busy_refusal(lv.get("disk") or {}):
-        return disk_busy_refusal(lv["disk"])
-    if not is_light(c) and lv.get("cpu") is not None and lv["cpu"] > m.get("busy_cpu", BUSY_CPU):
-        return "the computer is busy right now (processor at %.0f%%%s)" % (
-            lv["cpu"], "; you are at the computer, so new jobs wait above %d%%" % m["busy_cpu"] if m.get("present")
-            else "")
+        return "the computer is short of memory right now (the system reports critical memory pressure%s)" % (
+            ": %s" % lv["pressure_num"] if lv.get("pressure_num") else "")
+    floor = m.get("floor_gb") or memory_floor(m["memory_gb"])
+    if lv.get("commit_free_gb") is not None and lv["commit_free_gb"] - c["mem_gb"] < floor:
+        return ("waiting for memory: starting now would leave %.1f GB of the commit limit free, below the %.1f GB "
+                "floor; %.1f GB of it is free now, this job may use %.1f GB" % (
+                    max(0.0, lv["commit_free_gb"] - c["mem_gb"]), floor, lv["commit_free_gb"], c["mem_gb"]))
+    r = memory_room(m, lv, b, beside, me)
+    if r is not None and c["mem_gb"] > r["room_gb"] + 1e-9:
+        return "waiting for memory: " + room_words(r, c["mem_gb"])
+    if not is_light(c) and m.get("present") and m.get("busy_cpu"):
+        d = disk_busy_refusal(lv.get("disk") or {})     # only while the person is there: it would stall their apps
+        if d:
+            return d + "; you are at the computer, so new jobs wait"
+        if lv.get("cpu") is not None and lv["cpu"] > m["busy_cpu"]:
+            hot, low, secs = cpu_sustained(m["busy_cpu"], PRESENT_BUSY_SECONDS)
+            if hot:
+                return "the computer is busy right now (processor at %.0f%% or more for %.0f s; you are at the " \
+                       "computer, so new jobs wait above %d%%)" % (low, secs, m["busy_cpu"])
     elders = elders_before(b, me)
     if elders and not is_light(c):
         e = elders[0]
-        if (mem + c["mem_gb"] + float(e.get("mem_gb") or 0) > m["budget_memory_gb"] + 1e-9
-                or (c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e)))
-                or one_at_a_time(e.get("resources"), m) & set(names)):
-            return "waiting behind %s (%r), which has waited %.0f minutes" % (e["owner"], e["job"],
-                                                                                minutes_since(e["since"]))
+        both = c["mem_gb"] + float(e.get("mem_gb") or 0)
+        if (r is not None and both > r["room_gb"] + 1e-9) or \
+                (c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e))) or \
+                one_at_a_time(e.get("resources"), m) & set(names):
+            return "waiting behind %s (%r), which has waited %.0f minutes%s" % (
+                e["owner"], e["job"], minutes_since(e["since"]),
+                "; " + room_words(r, both) if r is not None and both > r["room_gb"] + 1e-9 else "")
     return None
 
 
@@ -4197,9 +4324,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     slow = not is_light(c) or c["gpu"] or night
     if v4 and c["gpu"] and not c.get("gpu_gb") and not c.get("gpu_multi") and gpu_cards()["unified"]:
         c = dict(c, gpu_shared=True)                    # unified memory: the memory rules cover graphics
-    if v4:                                              # memory is always read: it is the hard limit
+    if v4:                                              # memory is always read (below): it is the hard limit
         guard_tick()
-        lv = live_v4(with_gpu=c["gpu"], with_cpu=slow)
     else:
         lv = live(with_gpu=c["gpu"]) if slow else {"cpu": None, "avail_gb": None, "gpu": None}
     with BoardLock():
@@ -4219,7 +4345,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     k = planner_knowledge() if v4 else None
     pr = load_priorities() if v4 else None
     hours = week_hours() if v4 and b["queue"] else {}
-    pres = presence(b) if v4 or night or any(q.get("lane") == "overnight" for q in b["queue"]) else None
+    lane = night or any(q.get("lane") == "overnight" for q in b["queue"])
+    pres = presence(b) if v4 or lane else None
+    if v4:      # the processor and the disk are read only where they can decide: the person at the computer (would a
+        #         start make it unresponsive?) or the overnight lane. Away, a start never waits a second to sample.
+        lv = live_v4(with_gpu=c["gpu"], with_cpu=slow and (lane or (pres or {}).get("state") == "active"))
     with BoardLock():
         b = load_board()
         tidy(b, activity=True)
@@ -4252,16 +4382,19 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"]) or disk_refusal(cfg, b, c, where)
             budget0 = m["budget_cores"]
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
+            m = live_memory_m(m, lv, b, me)             # and memory as the live room, never a sum of bookings
         else:
             why, m = refusal(b, me, c, names, lv, untracked, mode, cfg), machine(cfg)
             budget0 = m["budget_cores"]
         why = held or why
         wait_id = wait_id_for(owner, job, first, extra.get("ticket"))
+        m0 = m
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
         def arbiter(bb):
             # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
             # planner (its weights carry the levels), in My order the person's line.
+            m = live_memory_m(m0, lv, bb, me) if v4 else m0
             if k is not None and pr["data"].get("mode", "auto") == "auto":
                 w = planner_refusal(bb, me, task_type, c, names, minutes, blocked, k, m,
                                     weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
@@ -4271,8 +4404,13 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             if u and observing(cfg, pr):                # observe-only: written down (once in a while), not held
                 audit_once("hold", "would hold %s's %r: %s" % (owner, job, u))
                 u = None
-            return w or u
-        if v4 and why and why.startswith("not enough room in the shared memory") and not held:
+            w = w or u
+            if w and v4 and m.get("room") is not None:  # the measured number behind the order
+                w += "; measured: %.1f GB of memory free above the %.1f GB floor" % (
+                    max(0.0, m["room"]["room_gb"]), m["room"]["floor_gb"])
+            return w
+        if v4 and why and why.startswith("waiting for memory: starting now would leave") and \
+                "of memory free" in why and not held:
             pick = room_to_make(b, entry, c, m, pr)     # pause only if the job would then really start
             if pick:
                 ids, b2 = {h["id"] for h in pick}, json.loads(json.dumps(b))
@@ -6624,7 +6762,8 @@ def shown_job(job):
     return redact(job, names=True) if isinstance(job, str) else job
 
 
-WHY_WORDS = {"presence": "it waits while you are at the computer, so more is kept for you"}   # a code the logs keep
+# a code the logs keep, in words
+WHY_WORDS = {"presence": "it waits while you are at the computer and the processor or disk has been saturated"}
 DASH_VIEWS = ("now", "queue", "why", "cleanup")
 DASH_CARDS = ("bench", "running", "waiting", "devices", "week")
 DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system"}
@@ -9347,6 +9486,8 @@ def presence(b):
     desktop, input may be the agent's own, so it reads unknown. `presence off` turns it off. A change is never written
     to the audit log or the history (that would be a timeline of the person): presence.json keeps only the current
     value."""
+    if _BENCH.get("on") and _BENCH.get("presence") in ("active", "away"):    # the bench's own board: simulated
+        return {"state": _BENCH["presence"], "idle_seconds": None, "why": "simulated by the bench"}
     h = next((h for h in b["holds"] if "desktop" in (h.get("resources") or [])), None)
     if h:
         return {"state": "unknown", "idle_seconds": None,
@@ -13294,11 +13435,13 @@ def disk_items(roots=(), unused_days=30):
 
 # ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
 # Most tools start one worker per processor thread, so five agents' jobs each try to take the whole computer. A gated
-# owner's job gets a width that fits its share: the shared cores divided by the jobs running (the person's share kept
-# out), through settings these tools already read by themselves. Only defaults: a variable the caller set is left
+# owner's job gets a width that fits its share: all the cores divided by the jobs running on this computer when it
+# starts (none kept aside: jobs run below normal priority, so the person's apps still come first; a job narrowed by a
+# crowd gets the full width again the next time it starts, since tools read these settings at start), through
+# settings these tools already read by themselves. Only defaults: a variable the caller set is left
 # alone, the command line is never touched, every setting is shown in the job's own output, and `width off` turns it
 # all off. The make jobserver is one pool for the whole computer: a named pipe (fifo) in Studio Lock's folder on
-# Linux and macOS, a named semaphore on Windows, holding one token per shared core but one (each client has one
+# Linux and macOS, a named semaphore on Windows, holding one token per core but one (each client has one
 # implicit slot, per the GNU make manual). GNU make 4.4+, Ninja 1.13+, Cargo, rustc and GCC's link-time step join it.
 # GNU make 4.2 and 4.3 stop with an error on a fifo jobserver, so none is offered while one of those is on PATH. The
 # pool is refilled whenever no job holds it (a pipe keeps nothing once nobody has it open; a Windows semaphore ends
@@ -13453,19 +13596,20 @@ def job_width(cfg, h, command=None):
     if setting("width", pr) != "on":
         return None
     m = machine(cfg, v4=True)
-    try:
-        n = max(1, sum(1 for x in load_board()["holds"] if not x.get("paused")))
+    try:                                                # this computer's running jobs (another's use its cores)
+        host = socket.gethostname()
+        n = max(1, sum(1 for x in load_board()["holds"] if not x.get("paused") and x.get("host") in (None, host)))
     except BoardError:
         n = 1
-    width = max(1, m["budget_cores"] // n)
-    w = {"n": width, "of": m["budget_cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,
+    width = max(1, m["cores"] // n)                     # every core, spread over the jobs running now: none idle,
+    w = {"n": width, "of": m["cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,  # none kept
          "vars": {k: str(width) for k in width_vars()}}
     if h.get("gpu_pin"):                                # several cards: the job sees the one it booked
         w["vars"]["CUDA_VISIBLE_DEVICES"] = h["gpu_pin"]
     if "CARGO_BUILD_JOBS" in w["vars"] and cargo_sets_jobs():
         w["vars"].pop("CARGO_BUILD_JOBS")               # the project's own Cargo setting wins
     if "MAKEFLAGS" not in os.environ and jobserver_fits(command):
-        lease = None if w["observe"] else jobserver_lease(m["budget_cores"])
+        lease = None if w["observe"] else jobserver_lease(m["cores"])
         if lease:
             w["lease"], w["vars"]["MAKEFLAGS"] = lease, lease["flags"]
     return w
@@ -13481,7 +13625,7 @@ def width_text(w):
     if "MAKEFLAGS" in w["set"]:
         bits.append("MAKEFLAGS joins this computer's shared make jobserver (%d slots)" % (w["lease"]["tokens"] + 1))
     left = sorted(set(w["vars"]) - set(w["set"]))
-    return "%s %d of %d shared cores (%d job%s running): %s%s. Only defaults; your command line is untouched." % (
+    return "%s %d of %d cores (%d job%s running): %s%s. Only defaults; your command line is untouched." % (
         "would size it to" if w["observe"] else "sized to", w["n"], w["of"], w["jobs"], "" if w["jobs"] == 1 else "s",
         "; ".join(bits) or "nothing to set", "; left as you set them: %s" % ", ".join(left) if left else "")
 
@@ -13911,7 +14055,12 @@ def _guard_tick(force, startup, cfg):
     pr = load_priorities()
     mode, obs = setting("guard", pr), observing(cfg, pr)
     dt = min(10.0, max(0.0, tnow - (_num(st.get("t")) or 0.0))) if st.get("t") else 0.0
-    level, why = pressure_level(guard_memory(), st, tnow)
+    gm = guard_memory()
+    level, why = pressure_level(gm, st, tnow)
+    if _num(gm.get("avail_gb")) is not None:            # the spike margin's readings (memory_fall): 20 s, a few bytes
+        st["avail"] = [x for x in st.get("avail") or [] if isinstance(x, list) and len(x) == 2 and
+                       _num(x[0]) is not None and 0 <= tnow - x[0] <= MEM_FALL_SECONDS][-15:] + [
+            [round(tnow, 2), round(gm["avail_gb"], 3)]]
     was = st.get("level") or "normal"
     st.update(t=tnow, time=iso(), level=level, why=why, mode=mode, observe=obs)
     st["bucket"] = max(0.0, float(st.get("bucket") or 0) + (dt if level == "critical" and not

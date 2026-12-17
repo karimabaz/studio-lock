@@ -301,9 +301,10 @@ class OwnerGate(Base):
         with open(os.path.join(self.home, "board.json"), "w") as f:
             json.dump(b, f)
 
-    def mine(self, owners):
+    def mine(self, owners):     # 24 GB measured free (floor 6.4): room for one 10 GB job, not two (never slower)
         return self.cli("claim", "--owner", "me", "--job", "long export", "--minutes", "60", "--pid", self.pid,
-                        "--cpu", "6", "--mem", "10", env={"STUDIO_LOCK_V4_OWNERS": owners})
+                        "--cpu", "6", "--mem", "10", env={"STUDIO_LOCK_V4_OWNERS": owners,
+                                                          "STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=24,gpu=0"})
 
     def test_who_is_listed(self):
         saved = os.environ.get("STUDIO_LOCK_V4_OWNERS")
@@ -666,7 +667,8 @@ class SwapRehearsal(WithV3):
         return port
 
     def rehearse(self):
-        self.env.update(STUDIO_LOCK_CORES="512", STUDIO_LOCK_MEMORY_GB="4096")   # the copy's bookings never block
+        self.env.update(STUDIO_LOCK_CORES="512", STUDIO_LOCK_MEMORY_GB="4096",   # the copy's bookings never block,
+                        STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=4000,gpu=0")       # and its memory is measured free
         code, out = self.cli("status", "--json")
         self.assertIn(code, (0, 1), out)
         before = {j.get("owner") for j in json.loads(out)["running"]}

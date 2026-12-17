@@ -56,7 +56,7 @@ class Rows(Base):
                              "--pid", str(os.getpid()))
         busy = self.rows("busy")[0]
         self.assertEqual(code, 75, out)
-        self.assertEqual(busy["ask_mb"], 48 * 1024)           # the ask, as capped to what the computer can share
+        self.assertEqual(busy["ask_mb"], int(57.6 * 1024))    # the ask, capped to the memory less its floor
         self.assertEqual(busy["avail_mb"], 40 * 1024)
         self.assertEqual(busy["queue_depth"], 0)
         self.assertIn("cores_free", busy)

@@ -86,9 +86,12 @@ class Base(unittest.TestCase):
                                                                   "queue": list(queue)})
 
     def hold(self, mem, **more):
+        """A running booking. Its peak is a measured one (cost_source "measured"), and its process (this test's) uses
+        far less now, so Studio Lock 4 counts the rest of its peak as still to come: the measured stand-in for a big
+        job taking its memory (never slower, Dec 17: a booking alone is never a reason to wait)."""
         return dict({"id": "big", "owner": "other", "job": "export", "type": "build", "resources": [], "cpu": 0,
                      "mem_gb": mem, "gpu": False, "started": sl.iso(), "expected_minutes": 30, "pid": os.getpid(),
-                     "host": socket.gethostname()}, **more)
+                     "host": socket.gethostname(), "cost_source": "measured"}, **more)
 
     def ticket(self, tid):
         for attempt in range(20):                        # Windows refuses a read while the runner replaces the file
@@ -346,7 +349,7 @@ class TurnOrder(Base):
             sl.save_priorities({"owners": {"lumin": "high"}, "mode": "my-order"})
         q = {"owner": "lumin", "job": "release build", "type": "build", "resources": [], "cpu": 0, "mem_gb": 10,
              "gpu": False, "since": ago(1), "seen": sl.iso(), "expected_minutes": 20}
-        self.board(holds=[self.hold(30)], queue=[q])
+        self.board(holds=[self.hold(15)], queue=[q])
         code, out = self.cli("claim", "--owner", "other-agent", "--job", "long render", "--minutes", "60", "--pid",
                              str(os.getpid()), "--mem", "10")
         self.assertEqual(code, 75, out)                  # it fits, but a job ahead in line wouldn't fit beside it
@@ -362,7 +365,7 @@ class TurnOrder(Base):
     def test_a_job_ahead_whose_agent_left_is_not_waited_for(self):
         q = {"owner": "gone", "job": "x", "type": "build", "resources": [], "cpu": 0, "mem_gb": 10, "gpu": False,
              "since": ago(5), "seen": ago(10), "expected_minutes": 2, "waiting_on_purpose": True}
-        self.board(holds=[self.hold(30)], queue=[q])
+        self.board(holds=[self.hold(15)], queue=[q])
         code, out = self.cli("claim", "--owner", "me", "--job", "y", "--minutes", "60", "--pid", str(os.getpid()),
                              "--mem", "10")
         self.assertEqual(code, 0, out)
@@ -384,7 +387,7 @@ class TurnOrder(Base):
              "since": ago(20), "seen": sl.iso(), "expected_minutes": 10}
         b = {"owner": "b", "job": "quick", "type": "other", "resources": [], "cpu": 0, "mem_gb": 14, "gpu": False,
              "since": ago(1), "seen": sl.iso(), "expected_minutes": 1, "waiting_on_purpose": True}
-        self.board(holds=[self.hold(22)], queue=[a, b])     # each fits alone, not both
+        self.board(holds=[self.hold(12)], queue=[a, b])     # each fits alone, not both
         got = [self.cli("claim", "--owner", o, "--job", j, "--minutes", m, "--pid", str(os.getpid()), "--mem", "14",
                         "--type", t, *w)[0]
                for o, j, m, t, w in (("a", "unit tests", "10", "test", ()), ("b", "quick", "1", "other",

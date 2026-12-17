@@ -267,13 +267,15 @@ class Urgent(Jobs):
     def test_lower_priority_starts_wait_while_urgent_work_waits(self):
         vip = {"owner": "vip", "job": "release", "type": "build", "resources": [], "cpu": 0, "mem_gb": 20,
                "gpu": False, "since": ago(1), "seen": sl.iso(), "expected_minutes": 20}
-        self.board(holds=[self.hold(24)], queue=[vip])
+        self.board(holds=[self.hold(10)], queue=[vip])   # 23.6 GB measured room (Dec 17)
         c = {"cpu": 2, "mem_gb": 6, "gpu": False, "source": "given"}
         ok, why = sl.try_book(self.cfg, "b", "tests", 5, os.getpid(), "test", [], c, "claim")
         self.assertFalse(ok)
         self.assertIn("vip", why)                         # the planner (Auto) or the hold says so
         me = {"owner": "b", "job": "tests", "mem_gb": 6, "gpu": False, "resources": []}
-        why = sl.urgent_refusal(sl.load_board(), me, sl.machine(self.cfg, v4=True), sl.load_priorities())
+        b = sl.load_board()                              # the room is measured (never slower, Dec 17)
+        m = sl.live_memory_m(sl.machine(self.cfg, v4=True), sl.live_v4(), b, me)
+        why = sl.urgent_refusal(b, me, m, sl.load_priorities())
         self.assertIn("holding new starts for vip's 'release' (Urgent, set by the person)", why)
         ok, why = sl.try_book(self.cfg, "b", "lint", 5, os.getpid(), "test", [], dict(c, mem_gb=2), "claim")
         self.assertTrue(ok, why)                          # it fits beside the urgent job's room
@@ -302,9 +304,9 @@ class Width(Base):
             "import os; print('SEEN', os.environ.get('CARGO_BUILD_JOBS'), os.environ.get('OMP_NUM_THREADS'))"),
             env={"OMP_NUM_THREADS": "3", "PATH": ""})
         self.assertEqual(code, 0, out)
-        self.assertIn("Width: sized to 12 of 12 shared cores (1 job running)", out)   # 16 cores, 4 kept for you
+        self.assertIn("Width: sized to 16 of 16 cores (1 job running)", out)   # 16 cores, none kept (Dec 17)
         self.assertIn("left as you set them: OMP_NUM_THREADS", out)
-        self.assertIn("SEEN 12 3", out)
+        self.assertIn("SEEN 16 3", out)
         with open(os.path.join(self.home, "audit.jsonl")) as f:
             self.assertIn('"action": "width"', f.read())
 
@@ -388,11 +390,11 @@ class Presence(Base):
             sl.save_priorities({"settings": {"presence": "off"}})
         self.assertEqual(self.fresh()["state"], "unknown")
 
-    def test_while_you_are_here_fewer_jobs_start_and_none_is_touched(self):
+    def test_while_you_are_here_jobs_still_start_and_none_is_touched(self):
         cfg = sl.load_config(os.path.join(self.home, "config.json"))
         away, here = sl.machine(cfg, v4=True), sl.machine(cfg, v4=True, present=True)
-        self.assertLess(here["budget_memory_gb"], away["budget_memory_gb"])
-        self.assertLess(here["busy_cpu"], away["busy_cpu"])
+        self.assertEqual(here["budget_memory_gb"], away["budget_memory_gb"])   # never slower (Dec 17): the same
+        self.assertEqual((here["busy_cpu"], away["busy_cpu"]), (95, None))     # floor; only a saturated processor
         self.board()
         p = mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=60,gpu=0"})
         p.start()
@@ -401,12 +403,8 @@ class Presence(Base):
         self.signals(idle=5)
         self.fresh()
         ok, why = sl.try_book(cfg, "a", "big", 5, os.getpid(), "build", [], c, "claim")
-        self.assertFalse(ok)
-        self.assertIn("you are at the computer, so more is kept for you", why)
-        self.signals(idle=900)
-        self.fresh()
-        ok, why = sl.try_book(cfg, "a", "big", 5, os.getpid(), "build", [], c, "claim")
-        self.assertTrue(ok, why)
+        self.assertTrue(ok, why)                                      # 60 - 44 = 16 GB stays: above the floor
+        self.assertNotIn("kept for you", str(why))
         self.signals(idle=5)                                          # back at the computer: the job keeps running
         self.fresh()
         self.assertEqual(len(self.read_board()["holds"]), 1)

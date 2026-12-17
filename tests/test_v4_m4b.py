@@ -123,7 +123,7 @@ class Catalog(Base):
         self.assertEqual(sl.tool_of("mytool serve")["name"], "mytool")
         code, out = self.cli("run", "--owner", "a", "--", *self.py(
             "import os; print('SEEN', os.environ.get('MYTOOL_THREADS'))"))
-        self.assertIn("SEEN 12", out)                                  # its knob gets the job's width
+        self.assertIn("SEEN 16", out)                                  # its knob gets the job's width (all cores)
 
     def relief(self, inflight=False, obs=False, cmd="ollama serve"):
         t = {4242: [1, 4242, 3.0, cmd, 5.0]}
@@ -369,7 +369,7 @@ class WidthLeavesHowJobsRun(Base):
         code, out = self.cli("run", "--owner", "a", "--", *self.py(
             "import os; print('SEEN', os.environ.get('CARGO_BUILD_JOBS'), os.environ.get('OMP_NUM_THREADS'))"),
             env={"PATH": ""})
-        self.assertIn("SEEN None 12", out)
+        self.assertIn("SEEN None 16", out)                             # 16 cores, none kept (Dec 17)
 
 
 class ServiceRestarts(Base):
@@ -441,12 +441,12 @@ class UrgentPausesOnlyWhenItWouldStart(Jobs):
     def test_no_pause_when_something_else_still_holds_it_back(self):
         p, f, h = self.job(pausable=True, mem_gb=30)
         self.board(holds=[h])
-        self.live("cpu=97,avail=40,total=64")                         # the processor is busy too
-        c = {"cpu": 4, "mem_gb": 30, "gpu": False, "source": "given"}
+        self.live("cpu=10,avail=40,total=64,commit=10")               # the commit limit holds it too: pausing
+        c = {"cpu": 4, "mem_gb": 30, "gpu": False, "source": "given"}   # never lowers the commit charge
         with mock.patch.object(sl, "swap_ok", lambda: True):
             ok, got = sl.try_book(self.cfg, "vip", "release", 20, os.getpid(), "build", [], c, "claim")
         self.assertFalse(ok)
-        self.assertIn("not enough room", got)
+        self.assertIn("of the commit limit free", got)
         self.assertIsNone(sl.paused_item(h["id"]))                    # pausing alone wouldn't let it start
         self.assertTrue(self.moving(f))
 
@@ -603,7 +603,11 @@ class Disk(Base):
         self.assertTrue(sm.disk_shared)
 
     def test_a_very_busy_disk_holds_heavy_jobs_only(self):
-        env = {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=40,gpu=0,disk=99"}
+        env = {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=40,gpu=0,disk=99,idle=900"}
+        code, out = self.cli("run", "--owner", "a", "--type", "build", "--", *self.py("print('RAN')"), env=env)
+        self.assertEqual(code, 0, out)                                # away: a busy disk is no reason (Dec 17)
+        os.remove(os.path.join(self.home, "presence.json"))
+        env = {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=40,gpu=0,disk=99,idle=0"}   # the person is at the computer
         code, out = self.cli("run", "--owner", "a", "--type", "build", "--", *self.py("print('RAN')"), env=env)
         self.assertEqual(code, 75, out)
         self.assertIn("the disk is very busy", out)
