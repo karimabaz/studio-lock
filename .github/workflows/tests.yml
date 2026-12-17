@@ -121,5 +121,7 @@ jobs:
       - name: selftest and the service in a container, as an ordinary user
         run: |
           runuser -l tester -c "cd '$GITHUB_WORKSPACE' && python3 studio_lock.py selftest"
-          runuser -l tester -c "cd '$GITHUB_WORKSPACE' && python3 studio_lock.py service install" | tee /tmp/service.txt
+          code=0; runuser -l tester -c "cd '$GITHUB_WORKSPACE' && python3 studio_lock.py service install" > /tmp/service.txt || code=$?
+          cat /tmp/service.txt
+          test "$code" = 3   # nothing installed: never 0
           grep -q "no background service was installed: this runs inside a container" /tmp/service.txt
