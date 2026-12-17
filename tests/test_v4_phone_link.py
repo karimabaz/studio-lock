@@ -206,7 +206,8 @@ class OnlyThePersonTurnsItOn(PhoneBase):
 
     def test_the_dashboard_asks_at_its_own_terminal_and_shows_no_code_to_an_agent(self):
         port = free_port()
-        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], stdout=subprocess.PIPE,
+        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--foreground", "--port", str(port)],
+                             stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=self.cwd,
                              env=dict(self.env, CLAUDECODE="1"), encoding="utf-8", errors="replace")
         self.addCleanup(p.wait)
@@ -455,7 +456,8 @@ class DashboardPairing(PhoneBase):
         pid, fd = pty.fork()
         if pid == 0:                                    # the dashboard, in a terminal of its own
             os.chdir(self.cwd)
-            os.execve(sys.executable, [sys.executable, SCRIPT, "dashboard", "--port", str(dash)], self.env)
+            os.execve(sys.executable, [sys.executable, SCRIPT, "dashboard", "--foreground", "--port", str(dash)],
+                      self.env)
         self.addCleanup(lambda: (os.kill(pid, 9), os.waitpid(pid, 0)))
         seen, done = [b""], threading.Event()
 
@@ -481,9 +483,7 @@ class DashboardPairing(PhoneBase):
                     return m
                 time.sleep(0.05)
             self.fail("not shown in the terminal: %r (saw %r)" % (rx, seen[0][-400:]))
-        key = read_until(rb"\?t=([\w-]+)").group(1).decode()
-        first = read_until(rb"Type (\w+) and press Enter")          # the dashboard's own question (reordering)
-        os.write(fd, first.group(1) + b"\n")
+        key = read_until(rb"\?t=([\w-]+)").group(1).decode()   # (it asks nothing for itself: no reordering)
         base = "http://127.0.0.1:%d" % dash
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

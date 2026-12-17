@@ -2,16 +2,49 @@
 
 ## Open it
 
+Click **Studio Lock** in your Start menu (Windows), Applications folder (Mac) or applications menu (Linux). Setup puts
+it there when your AI agent sets up Studio Lock. No terminal, nothing to keep open.
+
+Or type:
+
 ```
 python studio_lock.py dashboard --open
 ```
 
-It opens `http://127.0.0.1:8765/` in your browser and updates every few seconds. Use `--port` for another port. Leave
-the terminal open while you want the page; Ctrl+C stops it.
+Either way Studio Lock starts a fresh page of its own in the background (no window) and opens it in your browser; the
+command returns at once. Use `--port` for another port.
+
+**Nothing to keep open.** The page's port opens when someone asks for the dashboard (you, or an agent with
+`studio_lock dashboard`), only on this computer (127.0.0.1), and closes by itself after 30 minutes unused. A tab you
+opened keeps your page open (it checks in every few seconds, and every five minutes while the tab is in the
+background); a reload counts as a new page, so after a reload your page closes 30 minutes after its last use by the
+tab you opened from Studio Lock. If it closed, the page says so: click Studio Lock again. What the page writes goes to
+`dashboard.log` in Studio Lock's home.
+
+`studio_lock dashboard` without `--open` (what agents and your own dashboards use) prints the address of a background
+page: one already open (only after checking that Studio Lock's own page process serves it), one the background service
+opens, or a new one. Such a page never lets anyone reorder the line.
+
+**The background service starts by itself.** The first time an agent books a job on a computer where the service
+isn't running, Studio Lock starts it in the background, for this login only: no login item, no scheduled task, no
+admin. `studio_lock service install` (yours, at your own terminal) still makes it start at every login. It follows your
+own `config.json` in Studio Lock's home: `"service_autostart": false` turns it off, and nothing starts when an agent
+points Studio Lock at another home, config, board or history. The service decides nothing new: it runs the same turns,
+memory guard and leftover checks every Studio Lock command already runs, on a steady clock.
+
+Every background process Studio Lock starts runs isolated: the Python installation itself (not an agent's virtual
+environment), with `-I -S` (no PYTHON* settings, no site packages, standard library only), an environment Studio
+Lock builds itself (the system's own folders, your home, Studio Lock's home, nothing of the agent's), and this file's
+own path, only when the file is yours alone (owned by you, in a folder nobody else may change). Studio Lock reuses or
+stops a page only after checking that process's exact arguments (this file, this Python, a dashboard page) and that
+the page answers with its key; it never stops the service.
+
+`--foreground` keeps the old way of serving the page: from that terminal until Ctrl+C. It never lets a page reorder
+the line (its key reaches every program that can read it); "Pair a phone" still asks you at that terminal.
 
 What you see, in four views (pick which show, their order, compact or roomy, and light, dark or the system's
 colors under **Customize**; kept on this computer only, in `dashboard-settings.json` in Studio Lock's home. Changing
-them needs a dashboard you started in your own terminal, and Now with Running and Waiting always shows):
+them needs the same proof as reordering, below, and Now with Running and Waiting always shows):
 
 - **Now:** the bench (two bars, cores and memory: each color is one agent's booked share, the striped end is the part
   kept free for you, the thin yellow line is what's actually in use), what runs, who waits, devices and tools, and
@@ -24,15 +57,29 @@ them needs a dashboard you started in your own terminal, and Now with Running an
 - **Your switch:** "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new starts; running jobs finish)
   work from the page. Going back to "Share it" is typed in your own terminal (`studio_lock mode normal`), so no page or
   agent can give agents more room. The page tells you the command.
-- **Break the glass:** the big red button shows the command to type in your own terminal
-  (`python studio_lock.py break-glass`), with a copy button, and `restore` for later. The page never does it itself:
-  a page can't prove a person pressed a button.
+- **Break the glass:** the big red button only shows the command to type in your own terminal
+  (`python studio_lock.py break-glass`), with a copy button, and `restore` for later. The command then asks you to
+  type a word back before anything changes. The page never does it itself, and a click never breaks the glass: a page
+  can't prove a person pressed a button.
 - **Reordering the line:** drag a waiting job by its handle, or use its up and down arrows (or the arrow keys on its
-  handle). This works only in a dashboard you started in your own terminal: at start it asks you to type a word
-  there, the same check as `studio_lock priority`. In Auto a move is a nudge (Studio Lock puts the job ahead and
-  learns from it, like `priority nudge`); in My order your order is the line. High and Urgent jobs, and jobs that
-  waited over 30 minutes, still go first. It changes the order only, saved in your signed priorities file.
-- **Phone link:** off, or on with how many phones are paired. "Pair a phone" asks you to type a word in the terminal
+  handle). Only you can do this, never an agent. Open **Studio Lock reorder** from your Start menu, Applications or
+  applications menu (or type `python studio_lock.py dashboard --open --reorder` in your own terminal). A console
+  window opens and serves a fresh page, which opens in your browser. On that page's Queue view, under "Let me
+  reorder", the page shows two words. The console tells you the page's address (`http://127.0.0.1:PORT/`): type the
+  words only if your browser's address bar shows exactly that address, not a look-alike such as `127.0.0.2` or
+  `localhost` or another port. Type those two words into the console and press Enter: that page may then
+  reorder the line while the console stays open (closing the console closes the page; it also closes after 30 minutes
+  unused). Only the first time the page loads does it get words: if it is loaded again before you answer (a reload,
+  another tab, or anything else asking for it), Studio Lock stops, grants nothing and says so in the console; start
+  Studio Lock reorder again. Don't reload that page. If the words don't match, Studio Lock closes the page and warns
+  you. The console refuses inside an agent and without a real terminal. In Auto a move is a nudge (Studio Lock puts
+  the job ahead and learns from it, like `priority nudge`); in My order your order is the line. High and Urgent jobs,
+  and jobs that waited over 30 minutes, still go first. It changes the order only, saved in your signed priorities
+  file. Only the reorder console can let a page reorder; no other dashboard can.
+- **Tooltips:** hover over, or move the keyboard focus to, any button, view, card heading, number or pill for a
+  short explanation. Screen readers read the same text.
+- **Phone link:** off, or on with how many phones are paired. "Pair a phone" works on a dashboard started with
+  `--foreground` (or run `studio_lock phone pair` in your own terminal): it asks you to type a word in the terminal
   where you started the dashboard; the question there names the page with the same two words the page shows (for
   example "blue owl"), so you can tell which page asked. Only then does the page show the code to scan with B7
   Launcher (once, for 10 minutes), and only to that page. When a phone pairs, the page and the terminal say "Paired:
@@ -40,26 +87,51 @@ them needs a dashboard you started in your own terminal, and Now with Running an
   A dashboard started by an agent can't pair a phone.
 
 **Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
-name, and every address needs the page's key: a fresh secret per start, in the address the dashboard prints
+name, and every address needs the page's key: a fresh secret per page, in the address the dashboard prints
 (`http://127.0.0.1:8765/?t=KEY`), sent by the page as the `x-studio-token` header on every request, plus an origin
-check on the switch. So other websites you visit can neither read it nor flip it. The same-user limit: agents run
-as you, so a program set on getting around Studio Lock (one that reads `person.key`, reads the page's key from your
-browser, or types into a terminal it drives itself) could still reorder the line or change your settings. These
-checks keep honest agents honest and make every change visible in the Why view and `audit.jsonl`; they are not a wall
-against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
+check on the switch. So other websites you visit can neither read it nor flip it. The key is kept only in
+`dashboard-page.json` in Studio Lock's home (readable by you alone), never in an environment or a command line.
+
+The key lets anyone on this computer who holds it (an agent too) look at the page and ask for less ("I'm using it",
+"Pause new jobs"). It never lets anyone reorder the line. Nothing over the web can start or answer that proof: only
+the console of your own reorder launch serves a page that can, the two words go only to that page's first load, and
+only what you type into that console counts. An agent that reads your files, or the list of running programs (the
+browser's command line), gets the page's key, not a grant; if it loads the page itself, the page stops before
+anything is granted.
+
+The same-user limit: agents run as you, so a program set on getting around Studio Lock could still reorder the line
+or change your settings. For example:
+
+- one that signs `priorities.json` with `person.key` itself;
+- an agent with browser-control tools, which can read or act in your own tab (it sees what you see);
+- an agent that leaves its own process tree and drives the reorder launch through a pseudo-terminal of its own: that
+  passes the agent check, as it does for `priority` and every other command that asks for your word;
+- a program that can type into or read your console, or read other programs' memory (on macOS, a Python without the
+  hardened runtime can be attached by a program with Developer Tools access);
+- one that stops your browser from opening Studio Lock's page and shows you its own copy of the page instead (check
+  the address the console names);
+- one that gets you to type words from somewhere else. Never type words you didn't see on the page you just opened
+  yourself; Studio Lock never shows them anywhere else, not even in its own console.
+
+Studio Lock starts background processes only from this file when it is yours alone, but that is not a barrier against
+an agent running as you, which can edit your files. These checks keep honest agents honest and make every change
+visible in the Why view and `audit.jsonl`; they are not a wall against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
-No open ports and nothing sent anywhere without your permission. Turn on Phone link to see Studio Lock in B7 Launcher:
-encrypted, on your own network, and only with phones you pair. While the dashboard runs it also answers paired phones
-(on port 47823, only from your own network's addresses); with Phone link off it opens nothing but the page itself.
+Nothing sent anywhere. The page listens only on this computer (127.0.0.1), only when someone asks for it, and closes
+after 30 minutes unused; the background service opens no port of its own. Turn on Phone
+link to see Studio Lock in B7 Launcher: encrypted, on your own network, and only with phones you pair. While the
+dashboard or the service runs it also answers paired phones (on port 47823, only from your own network's addresses);
+with Phone link off nothing listens but the page itself, and only while it is open.
 The phone protocol is in [PHONE-LINK.md](PHONE-LINK.md).
 
 ## The data
 
 Everything on the page comes from one JSON document, available three ways:
 
-- `GET http://127.0.0.1:8765/api/status` while the dashboard runs, with the header `x-studio-token: KEY` (the key in
-  the address it printed; a fresh key each start, kept when the dashboard restarts itself on a new version)
+- `GET http://127.0.0.1:8765/api/status` while the dashboard is open, with the header `x-studio-token: KEY` (the key
+  in the address `dashboard` printed; a fresh key each time the page opens, kept when it restarts itself on a new
+  version)
 - `python studio_lock.py report` (prints it once, no server needed)
 - `python studio_lock.py status --json` (the same document)
 
@@ -142,8 +214,8 @@ Show this: <what you want, for example "a bar of booked vs free cores, the runni
 How to get the data:
 - Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first.
 - On the computer that runs the agents, `python studio_lock.py report` prints it once, and
-  `python studio_lock.py dashboard` serves it at http://127.0.0.1:8765/api/status (this computer only; send the
-  header `x-studio-token` with the key from the address it prints).
+  `python studio_lock.py dashboard` opens it at http://127.0.0.1:8765/api/status for 30 minutes after the last
+  request (this computer only; send the header `x-studio-token` with the key from the address it prints).
 - If my dashboard runs on the same computer, read the URL directly every 5 to 30 seconds.
 - If it runs somewhere else, do NOT open the port to the network. Instead write a small script on this computer
   that runs `python studio_lock.py report` every minute and sends the JSON to my dashboard over HTTPS with a secret

@@ -188,7 +188,7 @@ class StudioLock(unittest.TestCase):
         out = tempfile.NamedTemporaryFile("w+", suffix=".log", dir=self.home, delete=False)
         out.close()
         with open(out.name, "w") as f:
-            p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], env=self.env,
+            p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--foreground", "--port", str(port)], env=self.env,
                                  stdout=f, stderr=subprocess.STDOUT)
         try:
             base = "http://127.0.0.1:%d" % port

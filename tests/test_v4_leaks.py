@@ -307,7 +307,7 @@ class NoOpenDoors(Base):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        p = self.spawn("dashboard", "--port", str(port), stdin=subprocess.DEVNULL)
+        p = self.spawn("dashboard", "--foreground", "--port", str(port), stdin=subprocess.DEVNULL)
         time.sleep(4)
         got = listening([p.pid])
         self.assertTrue(got, "the dashboard should be listening")
@@ -352,7 +352,8 @@ class PersonOnly(Base):
         with socket.socket() as s_:
             s_.bind(("127.0.0.1", 0))
             port = s_.getsockname()[1]
-        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], env=self.env, cwd=self.cwd,
+        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--foreground", "--port", str(port)], env=self.env,
+                             cwd=self.cwd,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)

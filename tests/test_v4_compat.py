@@ -1022,7 +1022,7 @@ class Restart(Base):
         port = free_port()
         out = logged(self.home, "dashboard")
         self.addCleanup(out.close)
-        p = subprocess.Popen([sys.executable, self.script, "dashboard", "--port", str(port)],
+        p = subprocess.Popen([sys.executable, self.script, "dashboard", "--foreground", "--port", str(port)],
                              env=self.env, stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(stop, p)
 
