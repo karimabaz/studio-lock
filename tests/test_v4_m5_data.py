@@ -122,7 +122,7 @@ class Rows(Base):
         self.assertTrue(mb is None or mb > 0)
 
     def test_agent_is_not_guessed_from_the_logging_process_for_another_owner(self):
-        with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s1"}):
             self.assertIsNone(sl.agent_of("plainowner"))
             self.assertEqual(sl.agent_of("plainowner", own=True), "claude")
             self.assertEqual(sl.agent_of("codex@app"), "codex")

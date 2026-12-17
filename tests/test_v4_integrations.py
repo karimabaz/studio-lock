@@ -775,6 +775,15 @@ class SecretsWinEverywhere(InHome):
         self.check(texts)
 
 
+class ModelNamesStayReadable(unittest.TestCase):
+    def test_a_models_own_name_keeps_its_groups_and_a_code_does_not(self):
+        for m in ("claude-opus-4-5", "gemini-2.5-pro-preview-06-05", "gpt-4o-mini-2024-07-18", "qwen3-coder-30b-a3b"):
+            self.assertEqual(sl.agent_value(m), m)
+        for code in ("nuvjkjk-fiyrbpm-mqrqhlx-pbgetex-fzaasmk", "correct-horse-battery-staple-orange"):
+            self.assertEqual(sl.agent_value(code), "***")
+        self.assertEqual(sl.redact("claude-opus-4-5-extra-words", names=True), "***")   # job names: the firm rule
+
+
 class FuzzSecretShapes(InHome):
     """Random secrets of the shapes the rules name, embedded in random paths and dotted names (a fixed seed)."""
     def secret(self, rnd):
