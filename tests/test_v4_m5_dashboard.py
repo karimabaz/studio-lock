@@ -89,7 +89,7 @@ class Views(Page):
         self.assertIn('const SETTINGS = {"views": ["now", "queue", "why", "cleanup"]', page)
         self.assertNotIn("__SETTINGS__", page)
         self.assertNotIn("__COMMAND__", page)
-        self.assertLess(len(page.encode("utf-8")), 60000)
+        self.assertLess(len(page.encode("utf-8")), 70000)    # tooltips on every control added about 4 KB
         for ch in ("\u2014", "\u2013"):
             self.assertNotIn(ch, page)
         self.assertNotRegex(page, r"https?://(?!127\.0\.0\.1|localhost|www\.w3\.org/2000/svg)")   # no network
@@ -99,7 +99,8 @@ class Views(Page):
             self.assertEqual(self.http(route, token="wrong")[0], 403)
             code, body = self.http(route)
             self.assertEqual(code, 200, body)
-        self.assertEqual(json.loads(self.http("/api/status")[1])["dashboard"], {"reorder": False})
+        self.assertEqual(json.loads(self.http("/api/status")[1])["dashboard"],
+                         {"reorder": False, "terminal": False, "proof": {"state": None, "reorder": False}})
         got = json.loads(self.http("/api/cleanup")[1])
         self.assertIsInstance(got["leaks"], list)
         self.assertIsNone(got["disk"])                                 # the disk is looked at only when asked
@@ -318,7 +319,7 @@ class Reorder(Page):
     def test_the_page_has_handles_and_buttons_for_everyone(self):
         page = self.page()
         for x in ('"grip"', "Move up", "Move down", "ArrowUp", "pointerdown", "prefers-reduced-motion",
-                  "To reorder, start the dashboard from your own terminal."):
+                  "To reorder, click Let me reorder.", "Let me reorder"):
             self.assertIn(x, page)
 
 
@@ -581,7 +582,8 @@ class PersonSession(Base):
 class Ports(Base):
     def test_only_the_dashboards_own_port_listens(self):
         port = free_port()
-        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], env=self.env, cwd=self.cwd,
+        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--foreground", "--port", str(port)], env=self.env,
+                             cwd=self.cwd,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         self.addCleanup(p.stdout.close)
         self.addCleanup(p.wait)

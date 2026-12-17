@@ -199,7 +199,8 @@ class OnlyThePersonTurnsItOn(PhoneBase):
 
     def test_the_dashboard_asks_at_its_own_terminal_and_shows_no_code_to_an_agent(self):
         port = free_port()
-        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], stdout=subprocess.PIPE,
+        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--foreground", "--port", str(port)],
+                             stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=self.cwd,
                              env=dict(self.env, CLAUDECODE="1"), encoding="utf-8", errors="replace")
         self.addCleanup(p.wait)
@@ -448,7 +449,8 @@ class DashboardPairing(PhoneBase):
         pid, fd = pty.fork()
         if pid == 0:                                    # the dashboard, in a terminal of its own
             os.chdir(self.cwd)
-            os.execve(sys.executable, [sys.executable, SCRIPT, "dashboard", "--port", str(dash)], self.env)
+            os.execve(sys.executable, [sys.executable, SCRIPT, "dashboard", "--foreground", "--port", str(dash)],
+                      self.env)
         self.addCleanup(lambda: (os.kill(pid, 9), os.waitpid(pid, 0)))
         seen, done = [b""], threading.Event()
 

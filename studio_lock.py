@@ -2382,6 +2382,10 @@ def _dashboard_key_kept():
     d = _read_json(p) or {}
     key = str(d.get("key") or "") if isinstance(d, dict) else ""
     DASHBOARD_HANDOVER["person"] = d.get("person") if isinstance(d, dict) else None   # checked by its signature
+    last = d.get("last") if isinstance(d, dict) else None
+    if isinstance(last, (int, float)) and not isinstance(last, bool) and math.isfinite(last) and \
+            0 <= time.time() - last < 24 * 3600:
+        DASH_LAST[:] = [float(last)]                    # a background page keeps its idle clock across a restart
     _remove_quiet(p)
     return key if re.match(r"^[A-Za-z0-9_-]{20,64}$", key) else ""
 
@@ -5703,10 +5707,13 @@ def dashboard_command():
     return ("%s %s" % (py, q), "") if q else ("%s %s" % (py, name), "Run it from the Studio Lock folder.")
 
 
-def dashboard_server(cfg_path, port, token, person, phone=None):
+def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, touch=None):
     """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}: True only once the person confirmed
-    at their own terminal that this run is theirs, which alone lets the page reorder the line. `phone`: the
-    dashboard's Phone link (DashPhone; the running dashboard's, for its port), or None for a page without it."""
+    at their own terminal that this run is theirs (a dashboard started with --foreground), which lets every page of it
+    reorder the line. Otherwise each page load is its own session (a secret held only in that page's memory), and a
+    session may reorder once the person typed that page's two words into a window Studio Lock opened (DashSessions).
+    `phone`: the dashboard's Phone link (DashPhone; the running dashboard's, for its port), or None for a page without
+    it. `touch`: called on every request that carries the page's key (the idle clock of a background page)."""
     import hmac
     import http.server
     import socketserver
@@ -5716,9 +5723,16 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
         "__WHERE__", json.dumps(dashboard_command()[1]))
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
     phone = phone or _DASH_PHONE.get(port)
+    sessions = sessions if sessions is not None else DashSessions()
 
     def keyed(headers):
-        return hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
+        ok = hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
+        if ok and touch:
+            touch()
+        return ok
+
+    def may_reorder(headers):
+        return bool(person["on"]) or sessions.granted(headers.get("x-studio-session"))
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 15                                    # a client that stops sending is let go
@@ -5753,16 +5767,24 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
                 if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
                     return self.send(403, "Open the address `studio_lock dashboard` printed: it includes the page's "
                                           "key.", "text/plain; charset=utf-8")
-                return self.send(200, page.replace("__SETTINGS__", json.dumps(dashboard_settings())),
-                                 "text/html; charset=utf-8")
+                if touch:
+                    touch()
+                return self.send(200, page.replace("__SETTINGS__", json.dumps(dashboard_settings())).replace(
+                    "__SESSION__", sessions.new()), "text/html; charset=utf-8")
             if not keyed(self.headers):
                 return self.send(403, '{"error":"send the x-studio-token header (the key in the printed address)"}')
+            if route == "/api/alive":                   # the page's keep-alive while its tab is in the background
+                return self.send(200, '{"ok":true}')
             if route == "/api/status":
                 try:
-                    return self.send(200, json.dumps(dict(snapshot(load_config(cfg_path)),
-                                                          dashboard={"reorder": bool(person["on"])})))
+                    sid = self.headers.get("x-studio-session")
+                    return self.send(200, json.dumps(dict(snapshot(load_config(cfg_path)), dashboard={
+                        "reorder": may_reorder(self.headers), "terminal": bool(person["on"]),
+                        "proof": sessions.view(sid)})))
                 except BoardError as e:
                     return self.send(503, json.dumps({"error": str(e)}))
+            if route == "/api/person":
+                return self.send(200, json.dumps(sessions.view(self.headers.get("x-studio-session"))))
             if route == "/api/history":
                 return self.send(200, json.dumps(week(14)))
             if route == "/api/why":
@@ -5780,11 +5802,15 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
             if not self.host_ok() or self.headers.get("origin") not in origin_ok:
                 return self.send(403, '{"error":"only this page can change the mode"}')
             if self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
-                                 "/api/phone/forget") or not keyed(self.headers):
+                                 "/api/phone/forget", "/api/person/ask") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            if self.path in ("/api/settings", "/api/order") and not person["on"]:  # the order and the page's
-                #                                                     choices: the person's (Phone link asks itself)
-                return self.send(403, '{"error":"person","how":"start the dashboard from your own terminal"}')
+            if self.path == "/api/person/ask":           # opens a window that asks for this page's two words
+                got = sessions.ask(self.headers.get("x-studio-session"))
+                return self.send(403 if got is None else 200, json.dumps(got or {"error": "reload the page"}))
+            if self.path in ("/api/settings", "/api/order") and not may_reorder(self.headers):  # the order and the
+                #                                         page's choices: the person's (Phone link asks itself)
+                return self.send(403, '{"error":"person","how":"click Let me reorder and type this page\'s two '
+                                      'words in the window Studio Lock opens"}')
             if self.headers.get("transfer-encoding"):   # one plain body with its length, nothing else
                 return self.send(400, '{"error":"send a content-length"}')
             try:
@@ -5869,6 +5895,8 @@ def dashboard_person_kept(token, given):
 
 
 def dashboard(cfg_path, port, open_browser):
+    """`dashboard --foreground`: the page in this terminal until Ctrl+C, as before version 4's background page. The
+    word typed here at the start lets every page of this run reorder the line."""
     token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
     person = {"on": dashboard_person_kept(token, DASHBOARD_HANDOVER.pop("person", None))}
     phone = _DASH_PHONE[port] = DashPhone(cfg_path).start()   # opens nothing while Phone link is off
@@ -5876,6 +5904,13 @@ def dashboard(cfg_path, port, open_browser):
     def serve():
         s = dashboard_server(cfg_path, port, token, person)
         threading.Thread(target=s.serve_forever, daemon=True).start()
+        try:                                            # so `dashboard` finds this page instead of starting one
+            me = os.getpid()
+            write_json(path(DASH_PAGE), {"pid": me, "start": pid_start(me), "host": socket.gethostname(),
+                                         "port": port, "key": token, "by": "terminal", "v": __version__,
+                                         "opened": iso()})
+        except OSError:
+            pass
         return s
     server = serve()
     url = "http://127.0.0.1:%d/?t=%s" % (port, token)
@@ -5917,7 +5952,760 @@ def dashboard(cfg_path, port, open_browser):
     finally:
         _DASH_PHONE.pop(port, None)
         phone.stop()                                    # a pairing this page opened ends with the page
+        if (_read_json(path(DASH_PAGE)) or {}).get("pid") == os.getpid():
+            _remove_quiet(path(DASH_PAGE))
     return 0
+
+
+# ---------------------------------------------------------------- the dashboard without a window to keep open
+# `dashboard` returns at once: it finds the page a background Studio Lock process already serves, or asks the running
+# service to open it, or starts a small page process of its own (no console window, output to dashboard.log), waits
+# until the page answers, prints the address and, with --open, opens the browser. The page's port opens only when
+# the person asks for the dashboard and closes by itself after DASH_IDLE_SECONDS with no request that carries its key
+# (an open tab asks every few seconds, and every few minutes while it is in the background, so an open tab keeps it).
+# The page's key is a fresh secret per page, kept only in dashboard-page.json in Studio Lock's home (this user's
+# alone: 0600, or inside the user's own profile on Windows), never in an environment or a command line.
+#
+# Reordering the line stays the person's alone, with no window to keep open. Each page load gets a session secret,
+# delivered in the page itself (no-store, never in an address, a file or the browser's history) and held only in that
+# page's memory. "Let me reorder" makes the page process open a small window of its own (a console on Windows, a
+# dialog on macOS and Linux), started from a fixed system program, whose answer comes back only through a pipe to
+# the page process; the page shows two words, and the session may reorder once those two words are typed into that
+# window. The grant lives in the page process's memory and ends with the page. An agent that reads every file of the
+# person's (the page key, person.key, the browser's history) gets a session of its own, but its words are shown only
+# to it, and the window only takes keys typed into it: reading files can't type there. As before, software that
+# types into other programs' windows, or reads other processes' memory, is beyond what any check by a program
+# running as the same user can stop (DASHBOARD.md, "the same-user limit").
+
+DASH_IDLE_SECONDS = 30 * 60
+DASH_PAGE = "dashboard-page.json"           # private: the open page's process, port and key
+DASH_WANT = "dashboard-want.json"           # the service is asked to open the page (holds no secret)
+DASH_LOG = "dashboard.log"
+DASH_LOG_MAX = 1 << 20
+DASH_ASK_SECONDS = 120
+DASH_SESSIONS_MAX = 64
+DASH_ASK_TEXT = ("Studio Lock: a dashboard page asks to reorder the line. If you clicked \"Let me reorder\" on your "
+                 "Studio Lock page just now, type the two words that page shows, then press Enter. If you didn't, "
+                 "close this window.")
+DETACHED_ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ",
+                     "TMPDIR", "TEMP", "TMP", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+                     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+                     "DBUS_SESSION_BUS_ADDRESS", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+                     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMDATA", "PROGRAMFILES",
+                     "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "USERNAME", "USERDOMAIN",
+                     "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "PYTHONUTF8",
+                     "PYTHONIOENCODING", "SSL_CERT_FILE")
+
+
+def dash_idle_seconds():
+    """DASH_IDLE_SECONDS; a test in a throwaway home may make it shorter (STUDIO_LOCK_DASH_IDLE)."""
+    v = os.environ.get("STUDIO_LOCK_DASH_IDLE")
+    if v and os.environ.get("STUDIO_LOCK_TESTING") == "1" and _throwaway_home():
+        try:
+            return max(1.0, float(v))
+        except ValueError:
+            pass
+    return DASH_IDLE_SECONDS
+
+
+def detached_env(extra=None):
+    """The environment of a background Studio Lock process (the page, the service it starts): the system's own
+    variables and Studio Lock's places, nothing else of the agent's (no tokens, no keys, no agent markers)."""
+    keep = set(DETACHED_ENV_KEEP) | set(SERVICE_ENV)
+    if os.environ.get("STUDIO_LOCK_TESTING") == "1" and _throwaway_home():
+        keep |= {k for k in os.environ if k.startswith("STUDIO_LOCK_")}    # a test's own settings, in its own home
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep or k in keep}
+    env.update(extra or {})
+    return env
+
+
+def _streams_ok(log=None):
+    """A process without a console (pythonw) has no standard output: give it the log, or nothing, so a print or a
+    flush never fails."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name, None) is None:
+            try:
+                setattr(sys, name, open(log or os.devnull, "a", encoding="utf-8", errors="replace"))
+            except OSError:
+                setattr(sys, name, open(os.devnull, "w"))
+
+
+def _local_get(port, route, token, timeout=2.0):
+    """(status, parsed JSON or None) from this computer's own page; never through a proxy."""
+    import urllib.error
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, route), headers={"x-studio-token": token})
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8") or "null")
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except (OSError, ValueError):
+        return None, None
+
+
+def dash_page_record():
+    d = _read_json(path(DASH_PAGE))
+    if not d or d.get("host") != socket.gethostname() or not isinstance(d.get("port"), int) or \
+            not re.match(r"^[A-Za-z0-9_-]{20,64}$", str(d.get("key") or "")):
+        return None
+    return d
+
+
+def dashboard_live():
+    """The open page's address (with its key), if a Studio Lock process serves it and it answers now; else None."""
+    d = dash_page_record()
+    if not d or proc_gone(d.get("pid"), d.get("start")):
+        return None
+    code, got = _local_get(d["port"], "/api/alive", d["key"])
+    if code != 200 or not isinstance(got, dict) or got.get("ok") is not True:
+        return None
+    return "http://127.0.0.1:%d/?t=%s" % (d["port"], d["key"])
+
+
+class DashSessions:
+    """One session per page load. A session's secret is in its page only; it is kept here by its hash. A session
+    may reorder once the person typed its two words into the window Studio Lock opened for it. One question at a
+    time: a second "Let me reorder" while one is open cancels both, as Pair a phone does."""
+
+    def __init__(self, asker=None):
+        self.lock = threading.Lock()
+        self.s = collections.OrderedDict()
+        self.asker = asker
+        self.gen, self.open_key, self.done_at = 0, None, 0.0
+
+    @staticmethod
+    def _key(sid):
+        import hashlib
+        if not isinstance(sid, str) or not re.match(r"^[A-Za-z0-9_-]{20,64}$", sid):
+            return None
+        return hashlib.sha256(sid.encode("ascii")).hexdigest()
+
+    def new(self):
+        sid = secrets.token_urlsafe(24)
+        with self.lock:
+            self.s[self._key(sid)] = {"grant": False, "state": None, "word": None, "why": None}
+            while len(self.s) > DASH_SESSIONS_MAX:
+                k, _ = self.s.popitem(last=False)
+                if k == self.open_key:
+                    self.gen, self.open_key = self.gen + 1, None
+        return sid
+
+    def granted(self, sid):
+        with self.lock:
+            e = self.s.get(self._key(sid))
+            return bool(e and e["grant"])
+
+    def view(self, sid):
+        with self.lock:
+            e = self.s.get(self._key(sid))
+            if not e:
+                return {"state": None, "reorder": False}
+            out = {"state": e["state"], "reorder": e["grant"], "why": e["why"]}
+            if e["state"] == "asking":
+                out["word"] = e["word"]
+            return out
+
+    def ask(self, sid):
+        """POST /api/person/ask: None for an unknown session, else the session's view."""
+        k = self._key(sid)
+        with self.lock:
+            e = self.s.get(k)
+            if not e:
+                return None
+            if e["grant"]:
+                pass
+            elif self.open_key is not None:             # two questions at once: neither goes on
+                other = self.s.get(self.open_key)
+                for x in (e, other):
+                    if x:
+                        x.update(state="canceled", word=None, why="two pages asked at once; click again")
+                self.gen, self.open_key, self.done_at = self.gen + 1, None, time.time()
+            elif time.time() - self.done_at < 3:
+                e.update(state="refused", word=None, why="wait a few seconds, then click again")
+            else:
+                a, b = secrets.choice(CONFIRM_WORDS), secrets.choice(CONFIRM_WORDS)
+                while b == a:
+                    b = secrets.choice(CONFIRM_WORDS)
+                self.gen += 1
+                self.open_key = k
+                e.update(state="asking", word="%s %s" % (a, b), why=None)
+                threading.Thread(target=self.flow, args=(k, e["word"], self.gen), daemon=True).start()
+        return self.view(sid)
+
+    def flow(self, k, word, gen):
+        import hmac
+        try:
+            got, why = (self.asker or person_window)(DASH_ASK_TEXT, DASH_ASK_SECONDS)
+        except Exception as ex:                         # never takes the page down
+            got, why = None, "%s: %s" % (type(ex).__name__, ex)
+        typed = " ".join(str(got or "").lower().split())
+        ok = got is not None and hmac.compare_digest(typed.encode("utf-8"), word.encode("utf-8"))
+        with self.lock:
+            if gen != self.gen:
+                return                                  # canceled meanwhile
+            self.open_key, self.done_at = None, time.time()
+            e = self.s.get(k)
+            if not e:
+                return
+            if ok:
+                e.update(grant=True, state="granted", word=None, why=None)
+            else:
+                e.update(state="refused", word=None, why=why if got is None else "the words didn't match")
+        if ok:
+            audit("setting", "this dashboard page may reorder the line until it closes", by="the person, in a "
+                  "window Studio Lock opened on this computer")
+
+
+def _system_program(p):
+    """p, if it is a program the system itself owns (root's, in a folder only root can change), else None. A
+    program an agent could put first in PATH never answers for the person."""
+    if IS_WIN or not p:
+        return None
+    try:
+        for x in (p, os.path.dirname(p)):
+            st = os.stat(x)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                return None
+        return p if os.access(p, os.X_OK) else None
+    except OSError:
+        return None
+
+
+TK_ASK = ("import sys, tkinter as t\nr = t.Tk(); r.title('Studio Lock'); r.attributes('-topmost', True)\n"
+          "t.Label(r, text=sys.argv[1], wraplength=420, justify='left').pack(padx=16, pady=(16, 8))\n"
+          "v = t.StringVar(); e = t.Entry(r, textvariable=v, width=30); e.pack(padx=16, pady=8); e.focus_force()\n"
+          "out = []\nr.bind('<Return>', lambda _: (out.append(v.get()), r.destroy()))\n"
+          "r.bind('<Escape>', lambda _: r.destroy())\nr.after(int(sys.argv[2]) * 1000, r.destroy)\nr.mainloop()\n"
+          "print(out[0] if out else '', flush=True)\nsys.exit(0 if out else 1)\n")
+
+
+def person_window_command(text, seconds):
+    """(argv, popen keywords) for a small window of the system's that asks the person to type, or (None, why)."""
+    if IS_WIN:
+        here = os.path.dirname(sys.executable or "")
+        py = os.path.join(here, "python.exe")
+        py = py if os.path.isfile(py) else sys.executable
+        return [py, "-c", SELF_BOOT, SCRIPT_FILE, "dashboard", "--ask-window"], {
+            "creationflags": getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)}
+    if sys.platform == "darwin":
+        osa = _system_program("/usr/bin/osascript")
+        if not osa:
+            return None, "macOS's osascript is missing"
+        return [osa, "-e", "on run argv", "-e",
+                'set r to display dialog (item 1 of argv) default answer "" with title "Studio Lock" '
+                'buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" giving up after %d' % seconds,
+                "-e", 'if gave up of r then return ""', "-e", "return text returned of r", "-e", "end run",
+                text], {}
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return None, "no desktop is open here to show a window in"
+    for d in ("/usr/bin", "/bin"):
+        z = _system_program(os.path.join(d, "zenity"))
+        if z:
+            return [z, "--entry", "--title=Studio Lock", "--text=" + text, "--timeout=%d" % seconds], {}
+        kd = _system_program(os.path.join(d, "kdialog"))
+        if kd:
+            return [kd, "--title", "Studio Lock", "--inputbox", text], {}
+    try:
+        import importlib.util
+        if importlib.util.find_spec("tkinter"):
+            return [sys.executable, "-I", "-c", TK_ASK, text, str(seconds)], {}
+    except (ImportError, ValueError):
+        pass
+    return None, "this computer has no way to show a question window (zenity, kdialog or Python's tkinter)"
+
+
+def person_window(text, seconds=DASH_ASK_SECONDS):
+    """(what the person typed, None) or (None, why): a window of its own that this process starts, whose answer comes
+    back only through a pipe to this process."""
+    argv, kw = person_window_command(text, seconds)
+    if argv is None:
+        return None, "%s; to reorder, run `%s dashboard --foreground` in your own terminal" % (
+            kw, dashboard_command()[0])
+    try:
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=seconds + 20, env=detached_env(), **kw)
+    except subprocess.TimeoutExpired:
+        return None, "no answer in the window within %d seconds" % seconds
+    except OSError as e:
+        return None, "the window couldn't open (%s)" % e
+    got = (p.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+    if p.returncode != 0 or not got or not got[0].strip():
+        return None, "the window was closed without an answer"
+    return got[0], None
+
+
+def dashboard_ask_window():
+    """Windows: the console that `person_window` opens. It asks at its own console and tells the page process only,
+    through standard output (a pipe)."""
+    _streams_ok()
+    try:
+        got = _ask_console(DASH_ASK_TEXT + "\n\nThe two words: ", DASH_ASK_SECONDS)
+    except (OSError, ImportError, ValueError):
+        got = None
+    if got:
+        sys.stdout.write(got.strip() + "\n")
+        sys.stdout.flush()
+    return 0 if got else 1
+
+
+class DashPage:
+    """One open page: its server and key, its sessions, and its idle clock. `by` is who hosts it: the service, a
+    page process (page) or a person's terminal (terminal)."""
+
+    def __init__(self, cfg_path, port, token, by, person=None, phone=None, idle=None, asker=None):
+        self.cfg_path, self.port, self.token, self.by = cfg_path, port, token, by
+        self.person = person if person is not None else {"on": False}
+        self.phone, self.idle_after = phone, idle if idle is not None else dash_idle_seconds()
+        self.sessions = DashSessions(asker)
+        self.last = time.time()
+        self.server = None
+
+    def touch(self):
+        self.last = time.time()
+
+    def idle(self):
+        return self.by != "terminal" and time.time() - self.last > self.idle_after
+
+    def open(self):
+        self.server = dashboard_server(self.cfg_path, self.port, self.token, self.person, phone=self.phone,
+                                       sessions=self.sessions, touch=self.touch)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        me = os.getpid()
+        write_json(path(DASH_PAGE), {"pid": me, "start": pid_start(me), "host": socket.gethostname(),
+                                     "port": self.port, "key": self.token, "by": self.by, "v": __version__,
+                                     "opened": iso()})
+        log_event("dashboard", action="opened", by=self.by, port=self.port)
+        return self
+
+    def close(self, why="closed"):
+        if self.server:
+            try:
+                self.server.shutdown()
+                self.server.server_close()
+            except Exception:
+                pass
+            self.server = None
+            log_event("dashboard", action=why, by=self.by, port=self.port)
+        if (_read_json(path(DASH_PAGE)) or {}).get("pid") == os.getpid():
+            _remove_quiet(path(DASH_PAGE))
+
+    def url(self):
+        return "http://127.0.0.1:%d/?t=%s" % (self.port, self.token)
+
+
+def _cap_log(p, limit=DASH_LOG_MAX):
+    try:
+        if os.path.getsize(p) > limit:
+            with open(p, "rb") as f:
+                f.seek(-limit // 2, 2)
+                tail = f.read()
+            with open(p, "wb") as f:
+                f.write(tail)
+    except OSError:
+        pass
+
+
+def _log_tail(p, lines=6):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return "".join(f.readlines()[-lines:]).strip()
+    except OSError:
+        return ""
+
+
+def windowless_python():
+    """The Python that starts with no console window: pythonw.exe on Windows when there is one."""
+    py = sys.executable
+    if IS_WIN:
+        w = os.path.join(os.path.dirname(py), "pythonw.exe")
+        py = w if os.path.exists(w) else py
+    return py
+
+
+def spawn_detached(argv, log, env):
+    """Start a Studio Lock process that outlives this one, with no window and no terminal: its output goes to `log`.
+    Returns the Popen."""
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    _cap_log(log)
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+    out = os.fdopen(fd, "ab")
+    try:
+        kw = {"stdin": subprocess.DEVNULL, "stdout": out, "stderr": subprocess.STDOUT, "env": env, "cwd": home_dir(),
+              "close_fds": True}
+        if IS_WIN:
+            flags = 0x00000008 | 0x00000200 | 0x08000000    # DETACHED_PROCESS, NEW_PROCESS_GROUP, NO_WINDOW
+            try:                                        # out of an agent's job object, if it allows it
+                return subprocess.Popen(argv, creationflags=flags | 0x01000000, **kw)
+            except OSError:
+                return subprocess.Popen(argv, creationflags=flags, **kw)
+        return subprocess.Popen(argv, start_new_session=True, **kw)
+    finally:
+        out.close()
+
+
+def dashboard_spawn(cfg_path, port):
+    env = detached_env({"STUDIO_LOCK_CONFIG": os.path.abspath(cfg_path)} if cfg_path else None)
+    return spawn_detached(self_command(["dashboard", "--serve", "--port", str(port)], [windowless_python()]),
+                          path(DASH_LOG), env)
+
+
+def dashboard_open(cfg_path, port, open_browser, wait=25.0):
+    """`dashboard`: the page's address at once, from whichever Studio Lock process serves it (started if need be).
+    Nothing to keep open."""
+    url, how = dashboard_live(), "already open"
+    if not url:
+        try:
+            with BoardLock(path("dashboard-start.lock"), wait=wait):
+                url = dashboard_live()
+                if not url and service_alive():         # the service hosts it: one process, not two
+                    write_json(path(DASH_WANT), {"time": time.time(), "port": port})
+                    end = time.time() + 6
+                    while not url and time.time() < end:
+                        time.sleep(0.2)
+                        url = dashboard_live()
+                    how = "opened by the background service"
+                if not url:
+                    _remove_quiet(path(DASH_WANT))
+                    p, how = dashboard_spawn(cfg_path, port), "opened in the background"
+                    end = time.time() + wait
+                    while not url and time.time() < end and p.poll() is None:
+                        time.sleep(0.2)
+                        url = dashboard_live()
+                    if not url:
+                        url = dashboard_live()
+        except BoardError as e:
+            print("studio_lock: the dashboard couldn't start (%s). Try again in a moment." % e)
+            return 1
+    if not url:
+        tail = _log_tail(path(DASH_LOG))
+        print("studio_lock: the dashboard didn't open%s. %s" % (
+            " (port %d may be in use: try --port)" % port if "in use" in tail or "Errno 98" in tail or
+            "10048" in tail else "", ("Its log says:\n" + tail) if tail else ""))
+        return 1
+    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it, and only with this key. It closes by "
+          "itself after %d minutes with no visit. Nothing to keep open.)" % (url, how, DASH_IDLE_SECONDS // 60))
+    sys.stdout.flush()
+    if open_browser:
+        import webbrowser
+        webbrowser.open(url)
+    return 0
+
+
+def dashboard_serve(cfg_path, port):
+    """`dashboard --serve`: the small page process `dashboard` starts when the service doesn't run. It serves the
+    page until no request has come for DASH_IDLE_SECONDS, then ends."""
+    _streams_ok(path(DASH_LOG))
+    if dashboard_live():
+        return 0                                        # another one won the race
+    token = _dashboard_key_kept() or secrets.token_urlsafe(24)
+    phone = _DASH_PHONE[port] = DashPhone(cfg_path).start()   # opens nothing while Phone link is off
+    page = DashPage(cfg_path, port, token, "page", phone=phone)
+    if DASH_LAST:
+        page.last = DASH_LAST.pop()
+    try:
+        page.open()
+    except OSError as e:
+        print("studio_lock: the dashboard couldn't listen on 127.0.0.1:%d (%s)" % (port, e), flush=True)
+        phone.stop()
+        return 1
+    print("studio_lock: the dashboard page runs (process %d, port %d)" % (os.getpid(), port), flush=True)
+    try:
+        while not page.idle():
+            time.sleep(1)
+            try:
+                changed = script_changed()
+            except Exception:
+                changed = False
+            if changed:                                 # the same page on the new code: same address and key
+                page.close("restarting")
+                slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
+                keep = path("dashboard.key.%s" % slot)
+                write_json(keep, {"key": token, "last": page.last})
+                phone.close()
+                restart(STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
+                _remove_quiet(keep)
+                page.open()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        page.close("closed after %d minutes with no visit" % (DASH_IDLE_SECONDS // 60) if page.idle() else "closed")
+        _DASH_PHONE.pop(port, None)
+        phone.stop()
+    return 0
+
+
+DASH_LAST = []
+
+
+class ServicePage:
+    """The page, hosted by the service when it runs: opened when `dashboard` asks (dashboard-want.json), closed
+    after DASH_IDLE_SECONDS with no visit. The service opens no port otherwise."""
+
+    def __init__(self, cfg_path=None):
+        self.cfg_path, self.page = cfg_path, None
+
+    def resume(self, was_pid):
+        """After the service restarted on new code: the page it had open, with the same address and key."""
+        d = dash_page_record()
+        if d and d.get("by") == "service" and str(d.get("pid")) in (str(was_pid), str(os.getpid())):
+            self.open(d["port"], d["key"])
+
+    def open(self, port, token=None):
+        try:
+            self.page = DashPage(self.cfg_path or config_path(), port, token or secrets.token_urlsafe(24),
+                                 "service", phone=DashPhone(self.cfg_path)).open()
+        except OSError as e:
+            self.page = None
+            log_event("dashboard", action="not opened", by="service", why="%s: %s" % (type(e).__name__, e))
+
+    def tick(self):
+        want = path(DASH_WANT)
+        if os.path.exists(want):
+            d = _read_json(want) or {}
+            _remove_quiet(want)
+            port = d.get("port") if isinstance(d.get("port"), int) and 1024 <= d.get("port") < 65536 else 8765
+            fresh = 0 <= time.time() - (_num(d.get("time")) or 0) < 60
+            if fresh and self.page is None:
+                self.open(port)
+            elif fresh:
+                self.page.touch()
+        if self.page is not None and self.page.idle():
+            self.close("closed after %d minutes with no visit" % (DASH_IDLE_SECONDS // 60))
+
+    def close(self, why="closed"):
+        if self.page is not None:
+            self.page.close(why)
+            self.page = None
+
+
+SERVICE_AUTOSTART_EVERY = 60
+
+
+def _throwaway_home():
+    """A home inside the system's temporary folder (a test's): nothing is started from it on its own."""
+    import tempfile
+    tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir())).rstrip(os.sep) + os.sep
+    return os.path.normcase(os.path.realpath(home_dir())).startswith(tmp)
+
+
+def service_autostart(cfg=None):
+    """The first claim or run on a computer where the service isn't running starts it in the background: for this
+    login only (no login item, no scheduled task, no admin). `service install` (the person's) stays the way to start
+    it at every login. Off with "service_autostart": false in the config. Returns the Popen, or None."""
+    try:
+        if os.environ.get("STUDIO_LOCK_TESTING") == "1" or _throwaway_home() or in_wsl() or \
+                (cfg or {}).get("service_autostart") is False or service_alive():
+            return None
+        stamp = path("service-autostart.json")
+        if 0 <= time.time() - (_num((_read_json(stamp) or {}).get("time")) or 0) < SERVICE_AUTOSTART_EVERY:
+            return None
+        write_json(stamp, {"time": time.time()})
+        argv = [windowless_python(), "-c", SERVICE_BOOT, SCRIPT_FILE, "service", "run"]
+        p = spawn_detached(argv, path("service.log"), detached_env())
+        log_event("service", action="autostarted", pid=p.pid, by=agent_here() or "a command")
+        return p
+    except Exception as e:                              # never in the way of the claim itself
+        log_event("service_error", task="autostart", why="%s: %s" % (type(e).__name__, e))
+        return None
+
+
+# ---- the "Studio Lock" shortcut: opens the dashboard like an app, no terminal
+
+SHORTCUT_NAME = "Studio Lock"
+SHORTCUT_ID = "com.b7collective.studio-lock.dashboard"
+_SC_SLOT = ("SCPYSLOT7Q", "SCSCRIPTSLOT7Q")
+
+
+def shortcut_plan(py=None, script=None, home=None):
+    """What the shortcut is on this system: {"files": [(path, text, mode)], "where", "dir", "windows": (target,
+    arguments) on Windows}. It runs `dashboard --open` with no window."""
+    script = script or SCRIPT_FILE
+    home = home or os.path.expanduser("~")
+    if IS_WIN:
+        py = py or windowless_python()
+        start = os.path.join(os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming"),
+                             "Microsoft", "Windows", "Start Menu", "Programs")
+        f = os.path.join(start, SHORTCUT_NAME + ".lnk")
+        return {"files": [(f, None, None)], "dir": start, "where": "the Start menu (%s)" % f, "home": home,
+                "windows": (py, subprocess.list2cmdline([script, "dashboard", "--open"]))}
+    py = py or sys.executable
+    q = shell_quote(py) + " " + shell_quote(script)
+    if sys.platform == "darwin":
+        app = os.path.join(home, "Applications", SHORTCUT_NAME + ".app")
+        plist = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                 "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n"
+                 "  <key>CFBundleName</key><string>%s</string>\n  <key>CFBundleIdentifier</key><string>%s</string>\n"
+                 "  <key>CFBundleExecutable</key><string>studio-lock</string>\n"
+                 "  <key>CFBundlePackageType</key><string>APPL</string>\n  <key>LSUIElement</key><true/>\n"
+                 "</dict></plist>\n" % (SHORTCUT_NAME, SHORTCUT_ID))
+        run = "#!/bin/sh\n# Studio Lock: opens the dashboard (made by studio_lock setup)\nexec %s dashboard --open " \
+              ">/dev/null 2>&1\n" % q
+        return {"files": [(os.path.join(app, "Contents", "Info.plist"), plist, 0o644),
+                          (os.path.join(app, "Contents", "MacOS", "studio-lock"), run, 0o755)],
+                "dir": os.path.join(home, "Applications"), "bundle": app, "where": "Applications (%s)" % app,
+                "home": home}
+    apps = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), "applications")
+    f = os.path.join(apps, "studio-lock.desktop")
+    exec_ = " ".join('"%s"' % a.replace("\\", "\\\\\\\\").replace('"', '\\\\"').replace("`", "\\\\`").replace(
+        "$", "\\\\$").replace("%", "%%") for a in (py, script)) + " dashboard --open"
+    text = ("[Desktop Entry]\nType=Application\nName=%s\nComment=Open the Studio Lock dashboard (made by studio_lock "
+            "setup)\nExec=%s\nTerminal=false\nCategories=Utility;\nStartupNotify=false\n" % (SHORTCUT_NAME, exec_))
+    return {"files": [(f, text, 0o644)], "dir": apps, "where": "your applications menu (%s)" % f, "home": home}
+
+
+def shell_quote(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def _win_shortcut(action, p, target=None, args=None):
+    """Windows: write or read a .lnk with the system's own WScript.Shell (through PowerShell; the paths go in its
+    environment, never in its command line). Read gives (target, arguments) or None."""
+    ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SL_LNK); " +
+          ("$s.TargetPath = $env:SL_TARGET; $s.Arguments = $env:SL_ARGS; $s.WorkingDirectory = $env:SL_DIR; "
+           "$s.Description = 'Open the Studio Lock dashboard'; $s.WindowStyle = 7; $s.Save()" if action == "write"
+           else "[Console]::Out.Write($s.TargetPath + \"`n\" + $s.Arguments)"))
+    env = dict(os.environ, SL_LNK=p, SL_TARGET=target or "", SL_ARGS=args or "",
+               SL_DIR=os.path.dirname(target or "") or "")
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                       capture_output=True, text=True, timeout=60, env=env,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if action == "write":
+        if r.returncode != 0:
+            raise OSError((r.stderr or r.stdout).strip()[:200] or "PowerShell failed")
+        return None
+    if r.returncode != 0:
+        return None
+    got = (r.stdout or "").split("\n")
+    return (got[0].strip(), "\n".join(got[1:]).strip()) if got and got[0].strip() else None
+
+
+def _slot_text(plan, i):
+    """The i-th file's text with slots where the Python and the file's path go (same system, same home)."""
+    return shortcut_plan(*_SC_SLOT, home=plan["home"])["files"][i][1]
+
+
+def _fits_slots(text, template):
+    rx = re.escape(template)
+    for slot in _SC_SLOT:
+        rx = rx.replace(re.escape(slot), "[^\n]*?")
+    return re.match("^" + rx + "$", text or "") is not None
+
+
+def shortcut_state(plan, read=None):
+    """installed (exactly this shortcut), stale (Studio Lock's own, other paths), other (something else in its
+    place), or missing. Judged from what the files hold, never from a record."""
+    if IS_WIN:
+        f = plan["files"][0][0]
+        if not os.path.lexists(f):
+            return "missing"
+        got = (read or _win_shortcut)("read", f)
+        if not got:
+            return "other"
+        if (os.path.normcase(got[0]), got[1]) == (os.path.normcase(plan["windows"][0]), plan["windows"][1]):
+            return "installed"
+        ours = re.match(r"(?i)^.*[\\/]pythonw?\.exe$", got[0]) and \
+            re.match(r'^(?:"[^"\n]*"|[^\s"]+) dashboard --open$', got[1])
+        return "stale" if ours else "other"
+    seen, exact, ours = 0, True, True
+    for i, (f, text, mode) in enumerate(plan["files"]):
+        if os.path.islink(f):
+            return "other"                              # a link is someone's own arrangement
+        try:
+            with open(f, encoding="utf-8") as fh:
+                have = fh.read()
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError):
+            return "other"
+        seen += 1
+        if have != text:
+            exact = False
+            ours = ours and _fits_slots(have, _slot_text(plan, i))
+    if not seen:
+        return "other" if plan.get("bundle") and os.path.lexists(plan["bundle"]) else "missing"
+    if not ours:
+        return "other"
+    return "installed" if exact and seen == len(plan["files"]) else "stale"
+
+
+def shortcut_write(plan, write=None):
+    """Writes the shortcut: the folders made for it (to note for undo). Windows writes the .lnk through
+    WScript.Shell."""
+    made = []
+    for f, text, mode in plan["files"]:
+        d = os.path.dirname(f)
+        while d and not os.path.isdir(d) and d not in made:
+            made.append(d)
+            d = os.path.dirname(d)
+    if IS_WIN:
+        os.makedirs(plan["dir"], exist_ok=True)
+        (write or _win_shortcut)("write", plan["files"][0][0], *plan["windows"])
+        return sorted(made, key=len, reverse=True)
+    for f, text, mode in plan["files"]:
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        tmp = f + ".studio-lock.%d" % os.getpid()
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, f)
+    return sorted(made, key=len, reverse=True)
+
+
+def setup_shortcut(dry_run=False, plan=None, win=None):
+    """The shortcut, as part of setup: (state, message, folders made). Exactly like the service: something that
+    isn't Studio Lock's in its place is left alone."""
+    plan = plan or shortcut_plan()
+    state = shortcut_state(plan, read=win)
+    if state == "installed":
+        return state, "Studio Lock shortcut: already in %s." % plan["where"], []
+    if state == "other":
+        return state, ("Studio Lock shortcut: %s holds something that isn't Studio Lock's, so it was left alone."
+                       % plan["where"]), []
+    if dry_run:
+        return state, "Studio Lock shortcut: would be %s in %s." % (
+            "added" if state == "missing" else "brought up to date", plan["where"]), []
+    try:
+        made = shortcut_write(plan, write=win)
+    except OSError as e:
+        return "failed", "Studio Lock shortcut: not added (%s); `studio_lock dashboard --open` still works." % e, []
+    audit("setup", "add the Studio Lock shortcut (%s)" % plan["where"], by=agent_here() or "a command")
+    return "done", ("Studio Lock shortcut: added in %s. Click \"Studio Lock\" to open the dashboard; no terminal "
+                    "needed." % plan["where"]), made
+
+
+def setup_shortcut_undo(dry_run=False, plan=None, made=(), win=None):
+    """Removes the shortcut only if it is exactly Studio Lock's (any Python, any file path), and the folders setup
+    made for it if they are empty: a message, or None when there is none."""
+    plan = plan or shortcut_plan()
+    state = shortcut_state(plan, read=win)
+    if state == "missing":
+        return None
+    if state == "other":
+        return "Studio Lock shortcut: %s isn't exactly Studio Lock's, so it was left alone." % plan["where"]
+    if dry_run:
+        return "Studio Lock shortcut: would be removed (%s)." % plan["where"]
+    for f, _, _ in plan["files"]:
+        _remove_quiet(f)
+    if plan.get("bundle"):                              # the app's own folders, only while empty
+        for d in (os.path.join(plan["bundle"], "Contents", "MacOS"), os.path.join(plan["bundle"], "Contents"),
+                  plan["bundle"]):
+            try:
+                os.rmdir(d)
+            except OSError:
+                break
+    home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+    for d in sorted((x for x in made or () if isinstance(x, str)), key=len, reverse=True):
+        a = os.path.normcase(os.path.abspath(d))
+        if a != home and a.startswith(home.rstrip("\\/") + os.sep) and \
+                os.path.normcase(os.path.abspath(plan["dir"])).startswith(a):
+            try:
+                os.rmdir(d)                             # only folders setup made for it, if empty
+            except OSError:
+                break
+    audit("setup_undo", "remove the Studio Lock shortcut (%s)" % plan["where"], by=agent_here() or "a command")
+    return "Studio Lock shortcut: removed."
 
 
 # ---------------------------------------------------------------- selftest, recovery, down and up
@@ -9192,7 +9980,8 @@ def service_run(env_file=None, seconds=None):
         env = (_read_json(env_file, {}) or {}).get("env")
         os.environ.update({k: str(v) for k, v in (env if isinstance(env, dict) else {}).items()
                            if k in SERVICE_ENV and isinstance(v, str)})
-    started = iso()
+    started, was = iso(), os.environ.get("STUDIO_LOCK_SERVICE_PID", "")
+    _streams_ok(path("service.log"))
     try:
         with BoardLock(path("service.lock"), wait=10):
             d = service_alive()
@@ -9207,6 +9996,8 @@ def service_run(env_file=None, seconds=None):
     log_event("service", action="started", pid=os.getpid())
     guard_tick(force=True, startup=True)                # a crash never leaves a job paused that needn't be
     phone = PhoneHost(None, "service").start()          # opens nothing while Phone link is off
+    page = ServicePage()                                # opens the dashboard's port only when it is asked for
+    page.resume(was)
     print("studio_lock: the service runs (process %d): it decides the turns of waiting tickets and watches memory. "
           "Stop it with Ctrl+C; everything keeps working without it." % os.getpid(), flush=True)
     end, last_pass, last_beat = (time.time() + seconds) if seconds else float("inf"), 0.0, time.time()
@@ -9221,11 +10012,20 @@ def service_run(env_file=None, seconds=None):
                 except Exception as e:                      # one task's trouble never stops the others
                     log_event("service_error", task=name, why="%s: %s" % (type(e).__name__, e))
                 last_pass = time.time() if name == "turns" else last_pass
+            try:
+                page.tick()
+            except Exception as e:                      # the page's trouble never stops the service
+                log_event("service_error", task="dashboard", why="%s: %s" % (type(e).__name__, e))
             if time.time() - last_beat >= SERVICE_BEAT_SECONDS:
                 _beat(started)
                 last_beat = time.time()
             if script_changed():                            # the same service, on the new code
+                if page.page is not None:               # the page's address and key carry over (see resume)
+                    page.page.server.shutdown()
+                    page.page.server.server_close()
                 restart(STUDIO_LOCK_SERVICE_PID=str(os.getpid()))
+                if page.page is not None:               # the restart failed: carry on with the loaded code
+                    page.open(page.page.port, page.page.token)
             if _restart.get("reverted"):                # swapped back to Studio Lock 3, which has no service
                 log_event("service", action="stopping", why="the file is now Studio Lock 3")
                 print("studio_lock: the file is now Studio Lock 3, which has no service: the service stops.")
@@ -9234,6 +10034,7 @@ def service_run(env_file=None, seconds=None):
     except KeyboardInterrupt:
         pass
     finally:
+        page.close()
         phone.stop()
         if (_read_json(path("service.json")) or {}).get("pid") == os.getpid():
             try:
@@ -13157,6 +13958,7 @@ def main_quiet_pipe():
 
 
 def main(argv=None):
+    _streams_ok()                                       # pythonw (the shortcut, a background process): no console
     safe_output()
     private_files()
     raw = argparse.RawDescriptionHelpFormatter
@@ -13305,6 +14107,10 @@ def main(argv=None):
     db = sub.add_parser("dashboard", help="the live page, on this computer only")
     db.add_argument("--port", type=int, default=8765)
     db.add_argument("--open", action="store_true", help="open it in the browser")
+    db.add_argument("--foreground", action="store_true", help="serve it from this terminal until Ctrl+C (the word "
+                    "typed here lets the page reorder the line)")
+    db.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+    db.add_argument("--ask-window", action="store_true", help=argparse.SUPPRESS)
     md = sub.add_parser("mode", help="the person at the computer: using, paused or normal")
     md.add_argument("mode", choices=["using", "paused", "normal"])
     md.add_argument("--hours", type=float, help="end by itself after this long")
@@ -13443,6 +14249,8 @@ def main(argv=None):
             return 127
     if a.cmd in ("claim", "release") and not a.owner:
         ap.error("--owner is required (or set STUDIO_LOCK_OWNER)")
+    if a.cmd in ("claim", "run", "start"):
+        service_autostart(cfg)                          # this login only; never in the way of the job
     try:
         if a.cmd == "status":
             text, s = status_text(cfg)
@@ -13489,7 +14297,13 @@ def main(argv=None):
             code, measured = forwarded_measurements()
             return release(a.owner, a.hold, a.all, a.outcome, exit_code=code, measured=measured)
         if a.cmd == "dashboard":
-            return dashboard(cp, a.port, a.open)
+            if a.ask_window:
+                return dashboard_ask_window()
+            if a.serve:
+                return dashboard_serve(cp, a.port)
+            if a.foreground:
+                return dashboard(cp, a.port, a.open)
+            return dashboard_open(cp, a.port, a.open)
         if a.cmd == "mode":
             if lockdown() and a.mode != "paused":
                 print("studio_lock: not changed: the glass is broken; `studio_lock restore` ends the lockdown.")
@@ -13773,6 +14587,8 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 .phone button:disabled { opacity: .5; cursor: default; }
 .phone canvas { background: #fff; border-radius: 8px; image-rendering: pixelated; }
 .phone p { margin: 0; max-width: 46ch; }
+.tip { position: fixed; z-index: 60; max-width: min(320px, calc(100vw - 24px)); background: var(--ink); color: var(--paper); padding: 8px 12px; border-radius: 10px; font-size: 13px; font-weight: 500; line-height: 1.4; pointer-events: none; box-shadow: 0 10px 24px -12px rgba(0, 0, 0, .55); }
+.sr-tip { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { *, .pulse i { animation: none !important; transition: none !important; } }
 </style>
@@ -13781,15 +14597,15 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 <header>
   <div class="brand">
     <svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile" width="64" height="64" rx="15"/><rect x="10" y="17" width="29" height="7" rx="3.5" fill="#F2B230"/><rect x="10" y="28.5" width="19" height="7" rx="3.5" fill="#2BB3A9"/><rect x="10" y="40" width="25" height="7" rx="3.5" fill="#F07B5A"/><rect x="45" y="13" width="7" height="38" rx="3.5" fill="#F4F2EF"/></svg>
-    <div><h1>Studio Lock</h1><div class="by">by B7</div><p id="host">Connecting to this computer...</p></div>
+    <div><h1>Studio Lock</h1><div class="by">by B7</div><p id="host" data-tip="This computer's name, its processor cores and its memory.">Connecting to this computer...</p></div>
   </div>
-  <span class="pulse" id="pulse"><i></i><span id="updated">Live</span></span>
+  <span class="pulse" id="pulse" data-tip="Green and pulsing: fresh data every few seconds. Red: the last update is old, or the page closed after 30 minutes without a visit."><i></i><span id="updated">Live</span></span>
   <div class="modes" role="group" aria-label="The person at this computer">
-    <button type="button" data-mode="normal" aria-pressed="true">Share it</button>
-    <button type="button" data-mode="using" aria-pressed="false">I'm using it</button>
-    <button type="button" data-mode="paused" aria-pressed="false">Pause new jobs</button>
+    <button type="button" data-mode="normal" aria-pressed="true" data-tip="Agents share this computer as usual. Switching back to this is typed in your own terminal; the page shows the command.">Share it</button>
+    <button type="button" data-mode="using" aria-pressed="false" data-tip="You are using the computer: only light jobs start. Running jobs keep going.">I'm using it</button>
+    <button type="button" data-mode="paused" aria-pressed="false" data-tip="Nothing new starts. Running jobs finish on their own.">Pause new jobs</button>
   </div>
-  <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog">Break the glass</button>
+  <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog" data-tip="Shows the command that stops every job Studio Lock started. Nothing happens from this button: you confirm by typing a word in your own terminal.">Break the glass</button>
 </header>
 
 <div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. To let agents book jobs again, type this in your own terminal:</span><div class="cmd" data-cmd="restore"></div></div>
@@ -13800,45 +14616,46 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 <section data-view="now" aria-label="Now">
   <div class="cards" id="cards">
     <section class="card bench wide" data-card="bench" aria-labelledby="h-bench">
-      <h2 id="h-bench">The bench <span id="bench-line">How this computer is shared right now.</span></h2>
-      <div class="split"><span class="gpu" id="gpu"><i></i><span>Graphics card free</span></span></div>
-      <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label=""></div><div class="val" id="cpu-val"></div></div>
-      <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label=""></div><div class="val" id="mem-val"></div></div>
+      <h2 id="h-bench" data-tip="How this computer's cores and memory are split between agents right now, with your own share kept free.">The bench <span id="bench-line">How this computer is shared right now.</span></h2>
+      <div class="split"><span class="gpu" id="gpu" data-tip="Whether a job has booked the graphics card right now."><i></i><span>Graphics card free</span></span></div>
+      <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label="" data-tip="Each color is the cores one agent booked. The striped end is kept free for you. The yellow line is how busy the processor really is."></div><div class="val" id="cpu-val" data-tip="Cores booked by running jobs, and how busy the processor is now."></div></div>
+      <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label="" data-tip="Each color is the memory one agent booked. The striped end is kept free for you. The yellow line is the memory really in use."></div><div class="val" id="mem-val" data-tip="Memory booked by running jobs, and how much is free now."></div></div>
       <div class="legend"><span><b class="k"></b>Kept free for you</span><span><b class="l"></b>Actually in use right now</span><span>Each color is one agent's booked share</span></div>
     </section>
-    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run">Running <span id="run-n"></span></h2><ul class="tags" id="running"></ul></section>
-    <section class="card" data-card="waiting" aria-labelledby="h-wait"><h2 id="h-wait">Waiting <span id="wait-n"></span></h2><ul class="tags" id="waiting"></ul></section>
-    <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
-    <section class="card" data-card="week" aria-labelledby="h-week"><h2 id="h-week">Last 7 days</h2><div class="wk" id="week"></div></section>
+    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which agent, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tags" id="running"></ul></section>
+    <section class="card" data-card="waiting" aria-labelledby="h-wait"><h2 id="h-wait" data-tip="Jobs in line: how long each has waited and why.">Waiting <span id="wait-n"></span></h2><ul class="tags" id="waiting"></ul></section>
+    <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev" data-tip="Devices and tools only one job can use at a time, and who holds each one.">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
+    <section class="card" data-card="week" aria-labelledby="h-week"><h2 id="h-week" data-tip="Hours each agent used this computer over the last 7 days, with waits and failures.">Last 7 days</h2><div class="wk" id="week"></div></section>
   </div>
 </section>
 
 <section data-view="queue" aria-labelledby="h-queue" hidden>
-  <div class="card"><h2 id="h-queue">The line <span id="queue-n"></span></h2><p class="lede">In the order they start, and why each one waits.</p><p class="note" id="queue-how"></p><ol class="line" id="queue"></ol></div>
+  <div class="card"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><p class="lede">In the order they start, and why each one waits.</p><p class="note" id="queue-how"></p><div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Opens a small Studio Lock window on this computer. Type the two words this page shows there, and this page may reorder the line until it closes.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div><ol class="line" id="queue"></ol></div>
 </section>
 
 <section data-view="why" aria-labelledby="h-why" hidden>
   <div class="cards">
-    <div class="card"><h2 id="h-why">Right now</h2><ul class="rows" id="why-now"></ul></div>
-    <div class="card"><h2>Recent decisions <span>newest first</span></h2><ul class="rows" id="why-past"><li class="empty">Loading...</li></ul></div>
+    <div class="card"><h2 id="h-why" data-tip="What is holding jobs back at this moment.">Right now</h2><ul class="rows" id="why-now"></ul></div>
+    <div class="card"><h2 data-tip="Studio Lock's latest decisions: who waited, started, finished, was paused or moved.">Recent decisions <span>newest first</span></h2><ul class="rows" id="why-past"><li class="empty">Loading...</li></ul></div>
   </div>
 </section>
 
 <section data-view="cleanup" aria-labelledby="h-clean" hidden>
   <div class="cards">
-    <div class="card"><h2 id="h-clean">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
-      <div class="split"><button type="button" class="btn" id="leaks-again">Look again</button></div><div id="leaks"></div></div>
-    <div class="card"><h2>Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
-      <div class="split"><button type="button" class="btn" id="disk-go">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></div>
-    <div class="card wide"><h2>For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></div>
+    <div class="card"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock stops nothing here.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
+      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><div id="leaks"></div></div>
+    <div class="card"><h2 data-tip="Build folders, caches and unused models you could delete yourself.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
+      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></div>
+    <div class="card wide"><h2 data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></div>
   </div>
 </section>
 </main>
 
-<section class="card phone" aria-labelledby="h-phone"><div><h2 id="h-phone">Phone link</h2><p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p></div><button type="button" id="pair">Pair a phone</button><canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p id="phone-step" aria-live="polite"></p><button type="button" id="not-mine" hidden>Not my phone? Forget it</button></section>
+<section class="card phone" aria-labelledby="h-phone"><div><h2 id="h-phone" data-tip="See Studio Lock in B7 Launcher on your phone, on your own network. Off until you pair a phone.">Phone link</h2><p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p></div><button type="button" id="pair" data-tip="Turn on Phone link and show a code to scan. You confirm by typing a word in the terminal of a dashboard started with --foreground, or run phone pair there.">Pair a phone</button><canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p id="phone-step" aria-live="polite"></p><button type="button" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></section>
 
 <footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>Raw data: /api/status (send the x-studio-token header)</span><span>Plug it into any dashboard: see DASHBOARD.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div id="tips" hidden></div>
 
 <dialog class="danger" id="glass" aria-labelledby="glass-h"><div class="in">
   <h2 id="glass-h">Break the glass</h2>
@@ -13863,8 +14680,9 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 
 <script>
 "use strict";
-const TOKEN = "__TOKEN__";
+const TOKEN = "__TOKEN__", SESSION = "__SESSION__";   /* this page's own session: in memory only */
 const VIEWS = { now: "Now", queue: "Queue", why: "Why", cleanup: "Cleanup" };
+const VIEW_TIPS = { now: "What runs and waits right now, and how the computer is shared.", queue: "The line of waiting jobs in the order they start, and why each waits. The number is how many wait.", why: "What holds jobs back now, and Studio Lock's recent decisions.", cleanup: "Programs agents left running, and disk space you could get back. Nothing is stopped or deleted here." };
 const FLOOR = ["now", "running", "waiting"];   /* what runs and who waits can never be hidden */
 const CARDS = { bench: "The bench", running: "Running", waiting: "Waiting", devices: "Devices and tools", week: "Last 7 days" };
 const PALETTE = ["--o1", "--o2", "--o3", "--o4", "--o5", "--o6", "--o7", "--o8"];
@@ -13876,7 +14694,7 @@ const mins = (m) => m == null ? "" : m < 1 ? "under a minute" : m < 90 ? Math.ro
 const gb = (n) => (n == null ? "?" : (Number.isInteger(n) ? n : n.toFixed(1)) + " GB");
 const cap = (t) => t ? String(t).charAt(0).toUpperCase() + String(t).slice(1) : "";
 const clock = (t) => { const d = new Date(t); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
-const api = (route, opts) => fetch(route, Object.assign({ cache: "no-store" }, opts || {}, { headers: Object.assign({ "x-studio-token": TOKEN }, (opts || {}).headers || {}) }));
+const api = (route, opts) => fetch(route, Object.assign({ cache: "no-store" }, opts || {}, { headers: Object.assign({ "x-studio-token": TOKEN, "x-studio-session": SESSION }, (opts || {}).headers || {}) }));
 let lastOk = 0, snap = null, view = SETTINGS.views[0];
 
 function toast(text) { const t = $("toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 3200); }
@@ -13887,12 +14705,41 @@ async function copy(text) {
 }
 function cmdBox(text, label) {
   const box = el("div", "cmd"), b = el("button", null, "Copy");
-  b.type = "button"; b.setAttribute("aria-label", "Copy " + (label || "the command"));
+  b.type = "button"; b.setAttribute("aria-label", "Copy " + (label || "the command")); b.dataset.tip = "Copy this command, to paste in your own terminal.";
   b.addEventListener("click", () => copy(text));
   box.append(el("code", null, text), b);
   return box;
 }
 for (const box of document.querySelectorAll("[data-cmd]")) box.replaceWith(cmdBox(CMD + " " + box.dataset.cmd, "the " + box.dataset.cmd + " command"), WHERE ? el("p", "note", WHERE) : "");
+
+/* tooltips: any element with data-tip. Shown on hover and on keyboard focus; screen readers read it through
+   aria-describedby. A label added later only needs a data-tip attribute. */
+const TIP = el("div", "tip"), tipIds = new Map();
+TIP.hidden = true; TIP.setAttribute("aria-hidden", "true");
+function tips() {
+  for (const x of document.querySelectorAll("[data-tip]")) {
+    const text = x.dataset.tip;
+    if (!tipIds.has(text)) { const d = el("span", "sr-tip", text); d.id = "tip-" + (tipIds.size + 1); tipIds.set(text, d.id); $("tips").append(d); }
+    if (x.getAttribute("aria-describedby") !== tipIds.get(text)) x.setAttribute("aria-describedby", tipIds.get(text));
+    if (!x.matches("button, a[href], input, select, textarea, [tabindex]")) x.tabIndex = 0;
+  }
+}
+function showTip(x) {
+  (x.closest("dialog[open]") || document.body).append(TIP);
+  TIP.textContent = x.dataset.tip; TIP.hidden = false;
+  const r = x.getBoundingClientRect(), t = TIP.getBoundingClientRect(), below = r.bottom + 8 + t.height < innerHeight;
+  TIP.style.left = Math.max(8, Math.min(innerWidth - t.width - 8, r.left + r.width / 2 - t.width / 2)) + "px";
+  TIP.style.top = (below ? r.bottom + 8 : Math.max(8, r.top - t.height - 8)) + "px";
+}
+const hideTip = () => { TIP.hidden = true; };
+document.addEventListener("pointerover", (e) => { const x = e.target.closest && e.target.closest("[data-tip]"); if (x) showTip(x); else hideTip(); });
+document.addEventListener("focusin", (e) => { const x = e.target.closest && e.target.closest("[data-tip]"); if (x) showTip(x); else hideTip(); });
+document.addEventListener("focusout", hideTip);
+document.addEventListener("scroll", hideTip, true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideTip(); });
+let tipQueued = false;
+new MutationObserver(() => { if (!tipQueued) { tipQueued = true; requestAnimationFrame(() => { tipQueued = false; tips(); }); } }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-tip"] });
+/* end tooltips */
 
 /* glass: shows the person a command for their own terminal; it calls nothing */
 $("glass-btn").addEventListener("click", () => $("glass").showModal());
@@ -13924,7 +14771,7 @@ function rail(node, total, keep, parts, liveUsed, unit) {
 }
 
 function needs(j) { return j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "") + (j.resources && j.resources.length ? ", " + j.resources.join(", ") : ""); }
-function who(j) { const w = el("div", "who", j.owner); w.append(el("em", null, TYPES[j.type] || "Other")); return w; }
+function who(j) { const w = el("div", "who", j.owner), t = el("em", null, TYPES[j.type] || "Other"); t.dataset.tip = "The kind of job. It sets the share a job books until Studio Lock has measured it."; w.append(t); return w; }
 function whyText(j) { return j.why ? cap(j.why) + "." : "No reason written down yet: it was refused before this version kept one."; }
 
 function tag(j, waiting) {
@@ -13932,7 +14779,7 @@ function tag(j, waiting) {
   li.style.setProperty("--c", colorOf(j.owner));
   li.append(who(j), el("p", "what", j.job));
   const meta = el("div", "meta");
-  meta.append(el("span", null, needs(j)));
+  const nd = el("span", null, needs(j)); nd.dataset.tip = "What this job booked: cores, memory, the graphics card and any devices."; meta.append(nd);
   if (waiting) { meta.append(el("span", "when", "waiting " + mins(j.minutes))); li.append(meta, el("p", "d", whyText(j))); return li; }
   const left = (j.expected_minutes || 0) - j.minutes;
   meta.append(el("span", "when", left >= 0 ? "about " + mins(left) + " left" : mins(-left) + " past its estimate"));
@@ -13966,7 +14813,8 @@ function renderNow(s) {
   list($("waiting"), s.waiting, (j) => tag(j, true), "No one is waiting.");
   list($("devices"), s.resources, (d) => {
     const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", d.held_by.owner] : ["free", "Free"];
-    li.append(el("span", "n", d.name), el("span", "s " + st[0], st[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
+    const pill = el("span", "s " + st[0], st[1]); pill.dataset.tip = "Free, held by the agent named here, or marked down as broken.";
+    li.append(el("span", "n", d.name), pill, el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
   }, "No devices or tools yet. Run: " + CMD + " detect --write");
   const owners = Object.entries(s.week.owners).sort((a, b2) => b2[1].hours - a[1].hours);
@@ -13996,7 +14844,8 @@ function flip(items, mutate) {   /* FLIP: first and last positions, then a glide
 const DOTS = '<svg viewBox="0 0 10 16" width="10" height="16" aria-hidden="true" fill="currentColor"><circle cx="2" cy="2" r="1.6"/><circle cx="8" cy="2" r="1.6"/><circle cx="2" cy="8" r="1.6"/><circle cx="8" cy="8" r="1.6"/><circle cx="2" cy="14" r="1.6"/><circle cx="8" cy="14" r="1.6"/></svg>';
 function qrow(key) {
   const li = el("li"), grip = el("button", "grip"), up = el("button", null, "↑"), down = el("button", null, "↓"), tools = el("div", "tools");
-  li.dataset.key = key; grip.type = up.type = down.type = "button"; grip.innerHTML = DOTS; up.title = "Move up"; down.title = "Move down";
+  li.dataset.key = key; grip.type = up.type = down.type = "button"; grip.innerHTML = DOTS;
+  grip.dataset.tip = "Drag to move this job in the line, or use the arrow keys."; up.dataset.tip = "Move up one place in the line."; down.dataset.tip = "Move down one place in the line.";
   grip.addEventListener("pointerdown", (e) => startDrag(e, li, grip));
   grip.addEventListener("pointermove", (e) => { if (drag && drag.li === li) { drag.y = e.clientY; moveDrag(); } });
   grip.addEventListener("pointerup", () => endDrag(true));
@@ -14005,7 +14854,8 @@ function qrow(key) {
   up.addEventListener("click", () => step(li, -1, up));
   down.addEventListener("click", () => step(li, 1, down));
   tools.append(up, down);
-  li.append(grip, el("div", "pos"), el("div", "qbody"), tools);
+  const pos = el("div", "pos"); pos.dataset.tip = "Its place in the line.";
+  li.append(grip, pos, el("div", "qbody"), tools);
   qrows.set(key, li);
   return li;
 }
@@ -14016,7 +14866,8 @@ function renumber() {
 function renderQueue(s) {
   const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
   $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting" : "";
-  $("queue-how").textContent = !s.waiting.length ? "" : !can ? "To reorder, start the dashboard from your own terminal." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
+  showProof(s.dashboard && s.dashboard.proof, can, s.waiting.length);
+  $("queue-how").textContent = !s.waiting.length ? "" : !can ? "To reorder, click Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
   if (drag || busy) return;
   if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting. New jobs start right away when there is room.")); return; }
   const keep = new Set(s.waiting.map((j) => j.name));
@@ -14086,9 +14937,29 @@ async function order(keys, moved, again) {
       const at = prev >= 0 ? prev + 1 : next >= 0 ? next : -1;
       if (at >= 0) { k.splice(at, 0, moved); return order(k, moved, true); }
     }
-    toast(r.ok ? got.done : got.error === "person" ? "To reorder, start the dashboard from your own terminal." : cap(got.error || "that didn't work") + ".");
+    toast(r.ok ? got.done : got.error === "person" ? "To reorder, click Let me reorder first." : cap(got.error || "that didn't work") + ".");
   } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
 }
+
+let proofTimer = null;
+function showProof(p, can, n) {   /* the person's proof for this page: the two words typed in Studio Lock's window */
+  const st = (p || {}).state;
+  $("reorder-box").hidden = !n || (can && st !== "granted");
+  $("reorder-ask").hidden = can;
+  $("reorder-ask").disabled = st === "asking";
+  const step = $("reorder-step"); step.replaceChildren();
+  if (st === "asking" && p.word) { step.append("Type ", el("strong", null, p.word), " in the Studio Lock window that just opened (it may be behind this one), then press Enter."); }
+  else step.textContent = can ? "This page may reorder the line until it closes." : st === "refused" ? "Not allowed: " + (p.why || "no answer") + "." : st === "canceled" ? "Canceled: " + (p.why || "click again") + "." : "";
+  clearTimeout(proofTimer);
+  if (st === "asking") proofTimer = setTimeout(pollProof, 1500);
+}
+async function pollProof() {
+  try { const r = await api("/api/person"); if (r.ok) { const p = await r.json(); if (p.reorder && snap) snap.dashboard.reorder = true; showProof(p, p.reorder, snap ? snap.waiting.length : 1); if (p.reorder) { renumber(); tick(); } } } catch (e) { /* the next look tries again */ }
+}
+$("reorder-ask").addEventListener("click", async () => {
+  try { const r = await api("/api/person/ask", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }); const p = await r.json(); showProof(p, !!p.reorder, snap ? snap.waiting.length : 1); }
+  catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
+});
 
 function row(text, detail, when, cls) {
   const li = el("li"); li.append(el("span", "n" + (cls ? " " + cls : ""), text), el("span", "when-t", when || ""));
@@ -14176,14 +15047,15 @@ function render(s) {
   for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
   if (view === "now") renderNow(s); else if (view === "queue") renderQueue(s); else if (view === "why") renderWhyNow(s);
 }
+let gone = false;
 async function tick() {
   try {
     const r = await api("/api/status"); if (!r.ok) throw new Error(r.status);
-    render(await r.json()); lastOk = Date.now();
-  } catch (e) { /* keep the last picture; the pulse shows it's stale */ }
+    render(await r.json()); lastOk = Date.now(); gone = false;
+  } catch (e) { gone = e instanceof TypeError; /* keep the last picture; the pulse shows it's stale */ }
   const age = (Date.now() - lastOk) / 1000;
   $("pulse").className = "pulse" + (age > 15 ? " stale" : "");
-  $("updated").textContent = lastOk ? (age > 15 ? "Last update " + Math.round(age) + " s ago" : "Live") : "Waiting for data";
+  $("updated").textContent = lastOk ? (age > 15 ? (gone ? "Closed: open Studio Lock again" : "Last update " + Math.round(age) + " s ago") : "Live") : "Waiting for data";
 }
 
 function show(v) {
@@ -14196,8 +15068,8 @@ function show(v) {
 }
 function layout() {
   const nav = $("nav"); nav.replaceChildren();
-  for (const v of SETTINGS.views) { const b = el("button", "v", VIEWS[v]); b.type = "button"; b.dataset.v = v; b.append(el("b")); b.addEventListener("click", () => show(v)); nav.append(b); }
-  const gear = el("button", "btn gear", "Customize"); gear.type = "button"; gear.setAttribute("aria-haspopup", "dialog"); gear.addEventListener("click", openPrefs); nav.append(gear);
+  for (const v of SETTINGS.views) { const b = el("button", "v", VIEWS[v]); b.type = "button"; b.dataset.v = v; b.dataset.tip = VIEW_TIPS[v]; b.append(el("b")); b.addEventListener("click", () => show(v)); nav.append(b); }
+  const gear = el("button", "btn gear", "Customize"); gear.type = "button"; gear.dataset.tip = "Pick which views and cards show, their order, the spacing and the colors."; gear.setAttribute("aria-haspopup", "dialog"); gear.addEventListener("click", openPrefs); nav.append(gear);
   const cards = $("cards");
   for (const c of cards.querySelectorAll("[data-card]")) c.hidden = !SETTINGS.cards.includes(c.dataset.card);
   for (const id of SETTINGS.cards) cards.append(cards.querySelector('[data-card="' + id + '"]'));
@@ -14217,7 +15089,7 @@ function orderList(node, names, key) {
     d.append(box, lab);
     for (const [dir, sign] of [["up", -1], ["down", 1]]) {
       const b = el("button", "mv", dir === "up" ? "↑" : "↓"); b.type = "button";
-      b.setAttribute("aria-label", "Move " + names[k] + " " + dir); b.disabled = !all[i + sign];
+      b.setAttribute("aria-label", "Move " + names[k] + " " + dir); b.dataset.tip = "Move " + names[k] + " " + dir + " in the order."; b.disabled = !all[i + sign];
       b.addEventListener("click", () => { const a = all.slice(); [a[i], a[i + sign]] = [a[i + sign], a[i]]; draft[key] = a.filter((x) => draft[key].includes(x)); orderList(node, names, key); const m = node.querySelectorAll(".mv"), j = 2 * (i + sign); (m[j + (sign < 0 ? 0 : 1)].disabled ? m[j + (sign < 0 ? 1 : 0)] : m[j + (sign < 0 ? 0 : 1)]).focus(); });
       d.append(b);
     }
@@ -14238,7 +15110,7 @@ $("prefs-form").addEventListener("submit", async (ev) => {
   if (!body.views.length) { $("prefs-err").textContent = "Keep at least one view."; return; }
   try {
     const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (r.status === 403) { $("prefs-err").textContent = "To change these, start the dashboard from your own terminal."; return; }
+    if (r.status === 403) { $("prefs-err").textContent = "To change these, click Let me reorder on the Queue view first."; return; }
     if (!r.ok) throw new Error(r.status);
     Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
@@ -14302,9 +15174,11 @@ $("not-mine").addEventListener("click", async () => {
 pollPhone();
 
 layout();
+tips();
 tick();
 let n = 0;
-setInterval(() => { if (document.hidden) return; tick(); if (view === "why" && ++n % 4 === 0) loadWhy(); }, 4000);   // a tab in the background asks nothing
+let hid = 0;
+setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); if (view === "why" && ++n % 4 === 0) loadWhy(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 </script>
 </body>
