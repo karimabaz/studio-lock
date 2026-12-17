@@ -205,14 +205,14 @@ class SetupAndUndo(SetupBase):
         self.assertEqual(tree(self.root), before)
 
     def test_an_agent_runs_setup_and_sees_every_change_and_how_to_undo(self):
-        env = dict(os.environ, CLAUDECODE="1")                                     # the real command, from an agent
+        env = dict(os.environ, CLAUDECODE="1", PYTHONIOENCODING="utf-8")          # the real command, from an agent
         with mock.patch.object(sl, "_path_risk", sl._real_path_risk):
             risk = sl._real_risk()
         if risk:
             self.skipTest("this machine's Python or checkout is in a shared place (%s)" % (risk,))
         p = subprocess.run([sys.executable, SCRIPT, "setup", "--tool", "claude", "--tool", "amp", "--no-service"],
-                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=120,
-                           cwd=os.path.dirname(SCRIPT))
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                           stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
         out = p.stdout + p.stderr                                                # from its own folder, as documented
         self.assertEqual(p.returncode, 0, out)
         self.assertIn("+++ ", out)                                                 # the full diff
@@ -223,7 +223,8 @@ class SetupAndUndo(SetupBase):
         self.assertTrue(os.path.isfile(self.h(".claude", "settings.json")))
         self.assertTrue(os.path.isfile(self.h(".config", "amp", "AGENTS.md")))
         p = subprocess.run([sys.executable, SCRIPT, "setup", "--undo", "--no-service"], capture_output=True, text=True,
-                           env=env, stdin=subprocess.DEVNULL, timeout=120, cwd=os.path.dirname(SCRIPT))
+                           encoding="utf-8", errors="replace", env=env, stdin=subprocess.DEVNULL, timeout=120,
+                           cwd=os.path.dirname(SCRIPT))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("Undone: ", p.stdout)
         self.assertEqual(tree_home(self.home), {})                         # no file of setup's is left
@@ -655,6 +656,8 @@ class SetupAndUndoMore(SetupBase):
         if os.name == "nt":
             return                                                              # a drive path is never plain here
         plain = os.path.join(self.root, "odd", "studio_lock.py")
+        if not sl.SETUP_PLAIN_PATH.match(os.path.realpath(plain)):
+            self.skipTest("this machine's temporary folder isn't a plain path (a CI run with unicode paths)")
         with mock.patch.object(sl, "SCRIPT_FILE", plain), mock.patch.object(sl, "IS_WIN", False):
             text = sl.setup_risk_advice("script", "it is in a temporary folder")
         self.assertIn("cp %s ~/studio-lock/" % os.path.realpath(plain), text)      # a plain path: a command
@@ -893,7 +896,8 @@ class SetupAndUndoMore(SetupBase):
         os.symlink(os.path.realpath(sys.executable), shim)
         with mock.patch.object(sl.sys, "executable", shim):
             self.assertEqual(sl._real_exe(), shim)
-            self.assertTrue(sl.setup_hook_command("claude-pre-tool-use").startswith(shim + " "))
+            self.assertTrue(sl.setup_hook_command("claude-pre-tool-use").startswith(
+                (shim if sl._shell_safe(shim) else sl._dq(shim)) + " "))      # quoted when the path needs it
 
     def test_format_and_separator_characters_are_refused(self):
         for ch in ("\x85", " ", " ", "‮", "​", "\x1b"):
