@@ -72,7 +72,7 @@ jobs:
           d="$RUNNER_TEMP/Zoë Ångström 李 temp"
           mkdir -p "$d"
           echo "TMPDIR=$d" >> "$GITHUB_ENV"
-      - run: python -c "import platform, sys, sysconfig, tempfile; print(sys.version, sysconfig.get_platform(), platform.machine(), tempfile.gettempdir())"
+      - run: python -X utf8 -c "import platform, sys, sysconfig, tempfile; print(sys.version, sysconfig.get_platform(), platform.machine(), tempfile.gettempdir())"
       - run: python -m unittest discover tests -v
       - name: selftest on the real machine
         run: python studio_lock.py selftest

@@ -47,33 +47,30 @@ class NvidiaSharedMemory(Base):
     def setUp(self):
         super().setUp()
         self.in_home()
-        for k in ("STUDIO_LOCK_FAKE_GPU", "STUDIO_LOCK_FAKE_GPU_PROCS"):
-            p = mock.patch.dict(os.environ)
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("STUDIO_LOCK_FAKE_GPU", "STUDIO_LOCK_FAKE_GPU_PROCS", "STUDIO_LOCK_FAKE_ARCH"):
             os.environ.pop(k, None)
-        for name, value in (("IS_WIN", False),):
-            p = mock.patch.object(sl, name, value)
-            p.start()
-            self.addCleanup(p.stop)
-        p = mock.patch.object(sl.sys, "platform", "linux")
-        p.start()
-        self.addCleanup(p.stop)
-        p = mock.patch("glob.glob", lambda pattern: [])     # no AMD cards from the machine running the tests
-        p.start()
-        self.addCleanup(p.stop)
+
+    def as_linux(self, fn, *args):
+        """Read as a Linux machine would (no AMD cards from the machine running the tests). Only the readings are
+        made under this pretense: on a real Windows the rest must stay Windows (os.kill(pid, 0) there is Ctrl+C)."""
+        with mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "linux"), \
+                mock.patch("glob.glob", lambda pattern: []):
+            return fn(*args)
 
     def smi(self, answers, arch=None):
         f = os.path.join(self.home, "nvidia-smi.json")
         with open(f, "w", encoding="utf-8") as fh:
             json.dump(answers, fh)
-        env = {"STUDIO_LOCK_FAKE_NVIDIA_SMI": f}
+        os.environ["STUDIO_LOCK_FAKE_NVIDIA_SMI"] = f
+        os.environ.pop("STUDIO_LOCK_FAKE_ARCH", None)
         if arch:
-            env["STUDIO_LOCK_FAKE_ARCH"] = arch
-        p = mock.patch.dict(os.environ, env)
-        p.start()
-        self.addCleanup(p.stop)
-        return sl.gpu_cards(fresh=True)
+            os.environ["STUDIO_LOCK_FAKE_ARCH"] = arch
+        if arch:                                            # the caller pretends to be Windows
+            return sl.gpu_cards(fresh=True)
+        return self.as_linux(sl.gpu_cards, True)            # cached a few seconds: the calls after see this reading
 
     def test_dgx_spark_is_unified_memory_not_a_machine_without_graphics(self):
         g = self.smi(DGX_SPARK)
@@ -85,7 +82,7 @@ class NvidiaSharedMemory(Base):
     def test_not_supported_reads_the_same(self):
         g = self.smi(DGX_SPARK_NOT_SUPPORTED)
         self.assertEqual((g["cards"], g["unified"], g["encoders"]), ([], True, 0))
-        self.assertIsNone(sl.gpu_percent())                             # "[N/A]" is no reading, never a crash
+        self.assertIsNone(self.as_linux(sl.gpu_percent))                # "[N/A]" is no reading, never a crash
 
     def test_rtx_spark_by_its_name_even_with_a_carve_out_size(self):
         g = self.smi(RTX_SPARK)
@@ -113,11 +110,11 @@ class NvidiaSharedMemory(Base):
 
     def test_per_process_memory_never_parses_n_a(self):
         self.smi(DGX_SPARK)
-        self.assertIsNone(sl.gpu_procs({48211, 51007}))                 # nothing to read per card: no crash
+        self.assertIsNone(self.as_linux(sl.gpu_procs, {48211, 51007}))  # nothing to read per card: no crash
         self.smi(RTX_4090)
-        got = sl.gpu_procs({4242, 7777})
+        got = self.as_linux(sl.gpu_procs, {4242, 7777})
         self.assertEqual(got, {4242: {"nv0": 9.0}})                     # "[N/A]" (Windows' WDDM) is skipped
-        self.assertEqual(sl.gpu_percent(), 37.0)                        # the busiest chip that says
+        self.assertEqual(self.as_linux(sl.gpu_percent), 37.0)           # the busiest chip that says
 
     def test_an_ordinary_card_and_a_mix(self):
         g = self.smi(RTX_4090)

@@ -64,6 +64,9 @@ folder, where Studio Lock keeps its files (`.studio-lock`), so syncing never tou
 `STUDIO_LOCK_HOME` to a folder OneDrive syncs, Studio Lock retries when a sync or a virus scan briefly holds a
 file it is replacing.
 
+On Linux and macOS, if Studio Lock's home folder has a space in its path, jobs don't share one make jobserver
+(make splits its settings at spaces); they still run, each sized on its own.
+
 Windows paths longer than 260 characters need Windows' long paths setting (an administrator turns it on once). Studio
 Lock's own files sit in short paths, so this only matters for a job's own files.
 

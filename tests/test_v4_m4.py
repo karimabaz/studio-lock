@@ -306,6 +306,8 @@ class Width(Base):
 
     @unittest.skipIf(os.name == "nt", "a fifo jobserver is for Linux and macOS")
     def test_one_make_jobserver_for_the_computer_refilled_when_idle(self):
+        if any(ch.isspace() for ch in self.home):
+            self.skipTest("MAKEFLAGS is split at spaces, so a home with spaces has no shared jobserver")
         self.in_home()
         bin_ = os.path.join(self.home, "bin")
         os.makedirs(bin_)
