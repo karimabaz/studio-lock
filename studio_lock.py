@@ -15762,9 +15762,8 @@ def setup_old_builds():
                    "it first (every copy of studio_lock.py the agents, hooks and services use must be this one)" % (
                        old[-1].get("owner") or old[-1].get("kind"), old[-1].get("time")))
     for pid, _, text in list_processes():
-        for f in re.findall(r"\S*studio[_-]lock\S*\.py", text, re.I):
-            f = f.strip("\"'")
-            if not os.path.isfile(f) or os.path.normcase(os.path.realpath(f)) == os.path.normcase(SCRIPT_FILE):
+        for f in _process_scripts(text):
+            if os.path.normcase(os.path.realpath(f)) == os.path.normcase(SCRIPT_FILE):
                 continue
             body = _read_plain(f) or b""
             if V4_MARK in body and SPLIT_MARK.encode() not in body:
@@ -15774,6 +15773,20 @@ def setup_old_builds():
         why.append("the old compiled copy %s can't be removed (an older boot line would load it outside every "
                    "sandbox); remove it" % path("pycache"))
     return why
+
+
+def _process_scripts(text):
+    """The Studio Lock files (studio_lock*.py, any folder, spaces allowed) a process's command line names."""
+    out = []
+    for m in re.finditer(r"studio[_-]lock[^\s/\\\"']*\.py", text, re.I):
+        for i in range(m.start() - 1, -1, -1):
+            if text[i] in "/\\" and (i == 0 or text[i - 1] in " \"'=:" or (i >= 2 and text[i - 1] == ":" and
+                                                                     text[i - 2].isalpha())):
+                start = i - 2 if i >= 2 and text[i - 1] == ":" else i
+                if os.path.isfile(text[start:m.end()]):
+                    out.append(text[start:m.end()])
+                    break
+    return out
 
 
 def _git_tree(p):
