@@ -8096,21 +8096,23 @@ JOB_TAG = re.compile(r" \[~[a-z]{6}\]$")                # a job's tag, always la
 _TAG_KEY = {"told": False, "id": None, "key": None}
 
 
-def _key_file_bytes(p):
-    """The bytes of a key file, stripped, and the identity of the file they came from (path, device, inode, size,
-    change and modify times)."""
-    with open(p, "rb") as f:
-        st = os.fstat(f.fileno())
-        got = f.read(4096).strip()
-    return got, (p, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
-
-
 def _key_file_id(p):
+    """The identity of the file at a path (path, device, inode, size, change and modify times), or None. Always from
+    os.stat of the path: on Windows os.fstat of an open file can fill these in differently."""
     try:
         st = os.stat(p)
     except OSError:
         return None
     return (p, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
+
+
+def _key_file_bytes(p):
+    """The bytes of a key file, stripped, and the identity of the file they came from: None when the file changed
+    while it was read (then nothing is kept in memory)."""
+    before = _key_file_id(p)
+    with open(p, "rb") as f:
+        got = f.read(4096).strip()
+    return got, (before if before is not None and _key_file_id(p) == before else None)
 
 
 def _tag_split(text):
@@ -8135,7 +8137,8 @@ def _job_tag_key():
         try:
             got, ident = _key_file_bytes(p)
             if ok.match(got):
-                _TAG_KEY.update(key=got, id=ident)
+                if ident is not None:
+                    _TAG_KEY.update(key=got, id=ident)
                 return got
             if attempt < 10:
                 time.sleep(0.02)                        # another process may be writing it right now
