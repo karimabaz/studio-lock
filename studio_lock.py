@@ -5839,7 +5839,24 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
         def log_message(self, *a):
             pass
 
+        def drain(self):
+            """A refused POST's small body is read before the answer: closing a connection with unread data resets
+            it (on Windows the page then loses the answer, "connection aborted")."""
+            if self.command != "POST" or getattr(self, "body_read", False):
+                return
+            self.body_read = True
+            try:
+                n = int(self.headers.get("content-length") or 0)
+            except ValueError:
+                return
+            if 0 < n <= 4096 and not self.headers.get("transfer-encoding"):
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+
         def send(self, code, body, kind="application/json; charset=utf-8"):
+            self.drain()
             data = body.encode("utf-8") if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("content-type", kind)
@@ -5907,6 +5924,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None):
             if not 0 < n <= (4096 if self.path == "/api/order" else 2048):
                 return self.send(413 if n > 0 else 400, '{"error":"%s"}' % ("too big" if n > 0 else "empty"))
             try:
+                self.body_read = True
                 body = json.loads(self.rfile.read(n))
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')

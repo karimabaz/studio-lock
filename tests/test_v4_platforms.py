@@ -311,6 +311,43 @@ class CoarseClock(Base):
         self.assertEqual(sl.file_sig(hp)[:2], (1797470000000000000, size))
 
 
+class RefusedBodies(Base):
+    """The dashboard reads a refused request's small body before it answers: on Windows a connection closed with
+    unread data is reset, and the page lost the answer ("An established connection was aborted")."""
+    def test_a_refusal_waits_for_the_body_it_refuses(self):
+        import socket
+        import threading
+        self.in_home()
+        with socket.socket() as t:
+            t.bind(("127.0.0.1", 0))
+            port = t.getsockname()[1]
+        server = sl.dashboard_server(sl.config_path(), port, "k" * 32, {"on": False})
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.addCleanup(c.close)
+        c.sendall(("POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nOrigin: http://127.0.0.1:%d\r\n"
+                   "x-studio-token: %s\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+                   % (port, port, "k" * 32)).encode())
+        c.settimeout(0.6)
+        try:
+            early = c.recv(100)
+        except socket.timeout:
+            early = b""
+        self.assertEqual(early, b"")                                   # no answer while the body is unread
+        c.settimeout(10)
+        c.sendall(b"{}")
+        got = b""
+        while b"refused" not in got:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            got += chunk
+        self.assertIn(b" 403 ", got.split(b"\r\n")[0])
+        self.assertIn(b"refused", got)
+
+
 SOURCE = open(SCRIPT, encoding="utf-8").read()
 
 
