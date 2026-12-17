@@ -145,11 +145,14 @@ with the version 4 release.
   "mode": {"mode": "normal", "set": null, "until": null},
   "running": [
     {"owner": "web-app", "job": "tests: full suite", "type": "test", "resources": [], "cpu": 4, "memory_gb": 6,
-     "gpu": false, "since": "2026-12-15T15:29:05-05:00", "minutes": 22.0, "expected_minutes": 40, "late_minutes": 0}
+     "gpu": false, "since": "2026-12-15T15:29:05-05:00", "minutes": 22.0, "agent": "codex", "agent_version": "0.99.0",
+     "model": "gpt-5.1-codex", "effort": "high", "ai": "Codex · gpt-5.1-codex · high", "expected_minutes": 40,
+     "late_minutes": 0}
   ],
   "waiting": [
     {"owner": "art-bot", "job": "20 card illustrations", "type": "ai", "resources": ["comfyui"], "cpu": 2,
-     "memory_gb": 24, "gpu": true, "since": "2026-12-15T15:39:05-05:00", "minutes": 12.0}
+     "memory_gb": 24, "gpu": true, "since": "2026-12-15T15:39:05-05:00", "minutes": 12.0, "agent": null,
+     "agent_version": null, "model": null, "effort": null, "ai": "AI unknown"}
   ],
   "resources": [
     {"name": "test-phone", "note": "Pixel test phone", "gpu": false, "down": null,
@@ -167,6 +170,7 @@ with the version 4 release.
 | `live` | What the computer is actually doing right now. `null` when it can't be measured here. |
 | `mode.mode` | `normal`, `using` (only light jobs start) or `paused` (nothing new starts). |
 | `running[]` | One entry per running job. `late_minutes` is how far past its own estimate it is. |
+| `agent`, `agent_version`, `model`, `effort`, `ai` | On every running and waiting job and live ticket: which AI tool runs it (`claude`, `codex`, `antigravity`, `cursor`, `gemini`, `copilot`, `opencode`, `amp`, `cline`, `hermes`, `openclaw`), its version, model and effort level when known (else `null`), and `ai`, one line for people ("Codex · gpt-5.1-codex · high", or "AI unknown"). `resources[].held_by.ai` too. |
 | `waiting[]` | One entry per job in line, in the order it starts. `minutes` is how long it has waited; `why` is why it waits, in plain words (`null` until Studio Lock 4 records one). |
 | `resources[]` | Devices and tools that only one job can use at a time. `held_by` is `null` when free. |
 | `week.owners` | Per agent, last 7 days: jobs, hours used, minutes waited, jobs that ran long, failed or got stuck. |
