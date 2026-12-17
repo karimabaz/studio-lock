@@ -358,7 +358,8 @@ class SetupSandboxes(SetupBase):
         with mock.patch.object(sl, "IS_WIN", True):
             notes = sl.setup_sandbox_prepare(["codex"], dry_run=True)
         self.assertTrue(any("elevated" in n and "not verified" in n for n in notes), notes)
-        self.assertFalse(any("elevated" in n for n in sl.setup_sandbox_prepare(["codex"], dry_run=True)))
+        with mock.patch.object(sl, "IS_WIN", False):                             # only on Windows
+            self.assertFalse(any("elevated" in n for n in sl.setup_sandbox_prepare(["codex"], dry_run=True)))
 
     def test_a_studio_lock_inside_the_folder_agents_work_in_gets_a_note(self):
         work = os.path.join(self.root, "project")
