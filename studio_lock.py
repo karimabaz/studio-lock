@@ -6858,12 +6858,14 @@ def _stand_in(py, stdin, awake=False):
     return p, int(line)
 
 
-def is_stand_in(pid):
+def is_stand_in(pid, t=None):
     """Whether process pid is a Studio Lock stand-in (the Windows process a WSL job's booking is held by): its
-    command line runs one of the two stand-in scripts."""
+    command line runs one of the two stand-in scripts. (Where full_command can't read it, as on a Mac, the process
+    table's text is the same command line.)"""
     try:
-        text = full_command(int(pid)) or ""
-    except (TypeError, ValueError):
+        pid = int(pid)
+        text = full_command(pid) or ((t if t is not None else proc_table()).get(pid) or [None] * 4)[3] or ""
+    except (TypeError, ValueError, IndexError):
         return False
     return "print(os.getpid(), flush=True)" in text and "sys.stdin.read()" in text and len(text) < 600
 
@@ -12303,7 +12305,7 @@ def break_glass():
             pid = int(h.get("pid"))
         except (TypeError, ValueError):
             continue
-        if t and pid in t and pid != os.getpid() and is_stand_in(pid):
+        if t and pid in t and pid != os.getpid() and is_stand_in(pid, t):
             stands[pid] = (pid_start(pid), _sig(t[pid][3]))
     if t:
         items = paused_items()
