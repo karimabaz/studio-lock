@@ -19644,7 +19644,10 @@ def bench_card(res):
                         big = "did not finish"
                     small = (small + " \u00b7 " if small else "") + "%d of %d runs cut short" % (
                         a["runs"] - a["finished"], a["runs"])
-            if big is None:
+            if big is None and a["runs"] and not a["finished"] and key not in ("failures", "freeze_stops"):
+                big, cls = "cut short", "val none"      # measured, but no run finished: never compared
+                small = "%d run%s stopped early" % (a["runs"], "" if a["runs"] == 1 else "s")
+            elif big is None:
                 big = "not reported" if key in ("heat_rise_c", "throttled_share") else "not measured"
                 cls = "val none"
             else:
@@ -19665,8 +19668,12 @@ def bench_card(res):
                 vtext, vb = BENCH_COARSE_TIMER, None
             close = vtext in ("too close to call", "one run: no spread to judge", BENCH_COARSE_TIMER)
             classes.append("close" if close else vb or "plain")
-            who = ("you away: " if arm == "with" else "at the desk: ") if len(sl_arms) > 1 else ""
-            lines.append("<span class=\"v %s\">%s%s</span>" % (classes[-1], e(who), e(vtext)))
+            lines.append((arm, classes[-1], vtext))
+        if len(lines) > 1 and len({(c, t) for _, c, t in lines}) == 1:
+            lines = lines[:1]                           # the same for both: said once
+        lines = ["<span class=\"v %s\">%s%s</span>" % (c, e(("you away: " if arm == "with" else "at the desk: ")
+                                                               if len(lines) > 1 else ""), e(t))
+                 for arm, c, t in lines]
         rows.append("<div class=\"row\"><div class=\"label\"><div class=\"name\">%s</div><div class=\"note\">%s</div>"
                     "</div>%s<div class=\"verdict\">%s</div></div>" % (e(label), e(note), "".join(cells),
                                                                       "".join(lines)))
@@ -20409,7 +20416,8 @@ def main(argv=None):
                         description="Runs one fixed, documented mock workload (build-like, test-like, AI-model-like "
                         "and short jobs) without Studio Lock (every job starts at once, sized to every core) and with "
                         "it (its own never-slower booking, line and right-sizing, with you simulated away and at the "
-                        "desk, on a board of the bench's own, never the real one), in mirrored order. Measures total time, each job's wait and "
+                        "desk, on a board of the bench's own, never the real one), in mirrored order. Measures total "
+                        "time, each job's wait and "
                         "run, a responsiveness probe, memory, paging and heat. Refuses while a real job runs or "
                         "waits; stops every mock within 2 seconds when one asks for a turn, and before memory runs "
                         "out. Only its own mock processes; no admin, no port, nothing sent. Results go to the "

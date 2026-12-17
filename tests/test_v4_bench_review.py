@@ -165,8 +165,7 @@ class PresenceArms(BenchBase):
         self.assertEqual([(r["arm"], r["presence"]) for r in res["runs"]],
                          [("without", None), ("with", "away"), ("with_present", "present")])
         card = sl.bench_card(res)
-        for text in ("With Studio Lock (you away)", "With Studio Lock (you at the desk)", "you away: ",
-                     "at the desk: ", "mirrored order"):
+        for text in ("With Studio Lock (you away)", "With Studio Lock (you at the desk)", "mirrored order"):
             self.assertIn(text, card)
 
     def test_the_with_arms_see_the_person_as_simulated(self):
@@ -210,14 +209,26 @@ class CardHonesty(BenchBase):
     def test_the_card_states_the_rules_python_logical_processors_and_what_was_cut_short(self):
         res = self.result({"without": [80, 82, 81], "with": [60, 62, 61]})
         card = sl.bench_card(res)
-        for text in ("Python 3.13.1", "32 logical processors", "Measured: the same work", "Without: every job starts on "
-                     "arrival using every core at normal priority", "With: Studio Lock&#x27;s real default rules",
-                     "no cores kept aside", "graphics load, disk and network not simulated", "default settings, not "
-                     "yours", "one computer", "Responsiveness stand-in (timer lateness)", "1 cool-down didn",
-                     "get back to the resting level within 300 seconds", "keyboard or mouse input", "the chip (its graphics die) above resting",
-                     "chip 60 \u00b0C", "Heat rise uses the chip temperature"):
+        for text in ("Python 3.13.1", "32 logical processors", "Measured: the same work",
+                     "Without: every job starts on arrival using every core at normal priority",
+                     "With: Studio Lock&#x27;s real default rules", "no cores kept aside",
+                     "graphics load, disk and network not simulated", "default settings, not yours", "one computer",
+                     "Responsiveness stand-in (timer lateness)", "1 cool-down didn",
+                     "get back to the resting level within 300 seconds", "keyboard or mouse input",
+                     "the chip (its graphics die) above resting", "chip 60 \u00b0C",
+                     "Heat rise uses the chip temperature"):
             self.assertIn(text, card)
         self.assertNotIn(" cores \u00b7", card)
+
+    def test_each_studio_lock_arm_gets_its_own_verdict_and_a_shared_one_is_said_once(self):
+        res = self.result({"without": [80, 82, 81], "with": [60, 62, 61], "with_present": [79, 81, 83]},
+                          arms=("without", "with", "with_present"))
+        total = sl.bench_card(res).split("Time to finish")[1].split("Responsiveness")[0]
+        self.assertIn("you away: 25% less time with Studio Lock", total)
+        self.assertIn("at the desk: too close to call", total)
+        fails = sl.bench_card(res).split("Failed jobs")[1].split("Freeze stops")[0]
+        self.assertNotIn("you away", fails)                             # "the same" for both: said once
+        self.assertEqual(fails.count("the same"), 1)
 
     def test_a_coarse_windows_timer_gets_no_verdict(self):
         card = sl.bench_card(self.result({"without": [80, 82, 81], "with": [60, 62, 61]}, python="3.10.11"))

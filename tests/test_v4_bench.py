@@ -298,7 +298,8 @@ class Card(BenchBase):
         card = sl.bench_card(self.result([80, 90, 85], [84, 95, 88]))
         for text in ("Without Studio Lock", "With Studio Lock", "too close to call", "Rerun it yourself",
                      "studio_lock bench", "AMD Ryzen AI Max+ 395", "December 17, 2026", sl.__version__,
-                     "graphics load, disk and network not simulated", "#13232B", "#F2B230", "#2BB3A9", "#F07B5A", "#F4F2EF"):
+                     "graphics load, disk and network not simulated", "#13232B", "#F2B230", "#2BB3A9", "#F07B5A",
+                     "#F4F2EF"):
             self.assertIn(text, card)
         self.assertIn("8.0x lower with Studio Lock", card)   # the lag spreads don't overlap
         for text in ("<script", "http://", "https://", "@import", "url(", sl.socket.gethostname(), "\u2014", "\u2013"):
