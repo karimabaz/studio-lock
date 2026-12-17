@@ -27,12 +27,16 @@ NEEDS_PSK = unittest.skipUnless(SUPPORTED, "Phone link needs Python 3.13 or newe
 
 
 def free_port():
-    for _ in range(50):
-        t = socket.socket()
+    """A port free for both TCP and UDP. Windows hands out ports one after another and may reserve a whole range for
+    one protocol only (Hyper-V), so both protocols take turns picking."""
+    for i in range(100):
+        first, second = (socket.SOCK_STREAM, socket.SOCK_DGRAM) if i % 2 == 0 else (socket.SOCK_DGRAM,
+                                                                                     socket.SOCK_STREAM)
+        t = socket.socket(socket.AF_INET, first)
         t.bind(("127.0.0.1", 0))
         port = t.getsockname()[1]
         t.close()
-        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u = socket.socket(socket.AF_INET, second)
         try:
             u.bind(("127.0.0.1", port))
             return port
