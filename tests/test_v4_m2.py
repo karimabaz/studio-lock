@@ -120,7 +120,10 @@ class ZeroFlags(Base):
         with mock.patch.object(sl, "parent_agent", lambda: None), \
                 mock.patch.object(sl.os, "getcwd", lambda: os.path.join("x", "Health-Trail")):
             self.assertEqual(sl.infer_owner({"STUDIO_LOCK_OWNER": "B7 BASE"}), "B7 BASE")
-            self.assertEqual(sl.infer_owner({"CLAUDECODE": "1"}), "claude@health-trail")
+            # CLAUDECODE alone is also set in a person's IDE terminal (Claude Code docs, env-vars): not an agent name
+            self.assertEqual(sl.infer_owner({"CLAUDECODE": "1"}), "health-trail")
+            self.assertEqual(sl.infer_owner({"CLAUDECODE": "1", "CLAUDE_CODE_CHILD_SESSION": "1"}),
+                             "claude@health-trail")
             self.assertEqual(sl.infer_owner({"CODEX_SANDBOX": "seatbelt"}), "codex@health-trail")
             self.assertEqual(sl.infer_owner({}), "health-trail")
             with mock.patch.object(sl, "parent_agent", lambda: "gemini"):

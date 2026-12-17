@@ -1,0 +1,345 @@
+"""Studio Lock 4: which AI agent ran each job, and what is known of it (version, model, effort), so the person can
+compare agents on real numbers. Detected from the markers each tool documents for the shell commands it runs, from
+the parent processes, or reported by the agent itself; never from prompts, accounts, keys or another tool's settings.
+Run: python -m unittest discover tests."""
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_v4_m3 import Base, sl  # noqa: E402
+
+MARKERS = ([k for k, _ in sl.AGENT_ENV] + list(sl.AGENT_NAMED_ENV) + list(sl.AGENT_ANY_ENV) +
+           list(sl.AGENT_STRONG_CLAUDE) + [k for k, _ in sl.AGENT_VERSION_ENV] + [k for k, _ in sl.AGENT_EFFORT_ENV] +
+           ["STUDIO_LOCK_AGENT", "STUDIO_LOCK_MODEL", "STUDIO_LOCK_EFFORT", "OPENCLAW_TERMINAL"])
+
+
+def clean(**extra):
+    """os.environ without any agent's marker, plus `extra`."""
+    env = {k: v for k, v in os.environ.items() if k not in MARKERS}
+    env.update(extra)
+    return env
+
+
+def table(rows, me):
+    """A fake process table: {pid: [parent, group, memory, text]} from [(pid, parent, text)], and our parent."""
+    return {pid: [ppid, None, None, text] for pid, ppid, text in rows}, me
+
+
+class Markers(unittest.TestCase):
+    def test_each_documented_marker_names_its_agent(self):
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            for k, name in sl.AGENT_ENV:
+                if k in sl.AGENT_WEAK_ENV:
+                    continue
+                self.assertEqual(sl.env_agent({k: "1"}), name, k)
+            self.assertEqual(sl.env_agent({"CODEX_SANDBOX": "seatbelt"}), "codex")
+            self.assertEqual(sl.env_agent({"CODEX_THREAD_ID": "019a"}), "codex")         # Codex on Windows too
+            self.assertEqual(sl.env_agent({"AI_AGENT": "github_copilot_vscode_agent"}), "copilot")
+            self.assertEqual(sl.env_agent({"AI_AGENT": "hermes-agent"}), "hermes")
+            self.assertEqual(sl.env_agent({"AI_AGENT": "opencode", "AGENT": "1"}), "opencode")
+            self.assertEqual(sl.env_agent({"AGENT": "amp"}), "amp")
+
+    def test_markers_that_name_nobody(self):
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            for env in ({}, {"AGENT": "1"}, {"AI_AGENT": "some-new-tool"}, {"VSCODE_AGENT": "1"},
+                        {"OPENCLAW_TERMINAL": "1"}, {"TERM_PROGRAM": "vscode"}, {"CLAUDECODE": "1"}):
+                self.assertIsNone(sl.env_agent(env), env)
+            self.assertFalse(sl.any_agent_env({}))
+            self.assertFalse(sl.any_agent_env({"TERM_PROGRAM": "vscode", "OPENCLAW_TERMINAL": "1"}))
+            for env in ({"VSCODE_AGENT": "1"}, {"CLAUDECODE": "1"}):       # an agent, but which one is not said
+                self.assertTrue(sl.any_agent_env(env), env)
+
+    def test_claudecode_alone_is_a_person_terminal_until_something_stronger_says_otherwise(self):
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            self.assertIsNone(sl.env_agent({"CLAUDECODE": "1"}))
+            for strong in sl.AGENT_STRONG_CLAUDE:
+                self.assertEqual(sl.env_agent({"CLAUDECODE": "1", strong: "x"}), "claude", strong)
+        with mock.patch.dict(os.environ, clean(CLAUDECODE="1"), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: "claude"):
+            self.assertEqual(sl.detected_agent(), ("claude", "parent"))
+        with mock.patch.dict(os.environ, clean(CLAUDECODE="1"), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None):
+            self.assertEqual(sl.by_whom(), "agent")                      # the person's own checks still fail closed
+            self.assertTrue(sl.agent_here())
+            self.assertIsNone(sl.agent_of("Crescent Lands", own=True))
+
+    def test_one_agent_inside_another_goes_by_the_nearest(self):
+        env = {"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDECODE": "1", "CODEX_THREAD_ID": "019a"}
+        with mock.patch.object(sl, "parent_agent", lambda: "codex"):
+            self.assertEqual(sl.env_agent(env), "codex")
+        with mock.patch.object(sl, "parent_agent", lambda: None):
+            self.assertEqual(sl.env_agent(env), "claude")                # no word from the parents: the first
+        with mock.patch.object(sl, "parent_agent", lambda: None):        # OpenCode inside VS Code's agent terminal
+            self.assertEqual(sl.env_agent({"OPENCODE": "1", "COPILOT_AGENT": "1",
+                                           "AI_AGENT": "github_copilot_vscode_agent"}), "opencode")
+
+
+class Parents(unittest.TestCase):
+    def chain(self, rows, me):
+        t, ppid = table(rows, me)
+        with mock.patch.object(sl, "_PROC_DIRECT", False), mock.patch.object(sl, "proc_table", lambda: t), \
+                mock.patch.object(sl.os, "getppid", lambda: ppid):
+            return sl.parent_agent()
+
+    def test_windows_agents_by_their_programs(self):
+        self.assertEqual(self.chain([(10, 9, "powershell.exe"), (9, 8, "language_server_windows_x64.exe"),
+                                     (8, 7, "Antigravity.exe"), (7, 1, "explorer.exe")], 10), "antigravity")
+        self.assertEqual(self.chain([(10, 9, "pwsh.exe"), (9, 1, "agy.exe")], 10), "antigravity")
+        self.assertEqual(self.chain([(10, 9, "cmd.exe"), (9, 8, "codex.exe"),
+                                     (8, 1, "node.exe C:\\Users\\k\\AppData\\Roaming\\npm\\node_modules\\@openai\\"
+                                            "codex\\bin\\codex.js")], 10), "codex")
+        self.assertEqual(self.chain([(10, 9, "powershell.exe"), (9, 8, "codex-command-runner.exe"),
+                                     (8, 1, "codex.exe")], 10), "codex")
+        self.assertEqual(self.chain([(10, 9, "bash.exe"), (9, 1, "claude.exe")], 10), "claude")
+
+    def test_a_person_terminal_in_an_editor_is_no_agent(self):
+        for host in ("Antigravity.exe", "Code.exe", "Cursor.exe", "Windsurf.exe", "WindowsTerminal.exe"):
+            self.assertIsNone(self.chain([(10, 9, "powershell.exe"), (9, 8, host), (8, 7, host),
+                                          (7, 1, "explorer.exe")], 10), host)
+        self.assertIsNone(self.chain([(10, 9, "-bash"), (9, 8, "/usr/libexec/gnome-terminal-server"),
+                                      (8, 1, "/usr/lib/systemd/systemd --user")], 10))
+        self.assertIsNone(self.chain([(10, 9, "powershell.exe"), (9, 8, "language_server_windows_x64.exe"),
+                                      (8, 1, "Windsurf.exe")], 10))         # another editor's language server
+        self.assertIsNone(self.chain([], 10))                               # no table: nothing guessed
+
+    def test_linux_and_mac_command_lines(self):
+        self.assertEqual(self.chain([(10, 9, "/bin/bash -c npm test"),
+                                     (9, 1, "node /usr/lib/node_modules/@openai/codex/bin/codex.js")], 10), "codex")
+        self.assertEqual(self.chain([(10, 9, "/bin/zsh -c make"),
+                                     (9, 1, "node /opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js")],
+                                    10), "gemini")
+        self.assertEqual(self.chain([(10, 1, "node /usr/local/lib/node_modules/@github/copilot/index.js")], 10),
+                         "copilot")
+        self.assertEqual(self.chain([(10, 9, "/bin/bash"), (9, 1, "/home/k/.local/bin/claude --continue")], 10),
+                         "claude")
+        self.assertEqual(self.chain([(10, 9, "/bin/bash"), (9, 1, "/usr/share/antigravity/resources/bin/"
+                                     "language_server_linux_x64 --app_data_dir antigravity")], 10), "antigravity")
+        self.assertEqual(self.chain([(10, 9, "/bin/bash"), (9, 8, "/opt/ag/language_server"),
+                                     (8, 1, "/usr/share/antigravity/antigravity --type=utility")], 10), "antigravity")
+
+    def test_the_parents_are_read_once_per_process(self):
+        calls = []
+
+        def counted():
+            calls.append(1)
+            return "antigravity"
+        with mock.patch.dict(os.environ, clean(), clear=True), mock.patch.object(sl, "parent_agent", counted):
+            for _ in range(5):
+                self.assertEqual(sl.detected_agent(), ("antigravity", "parent"))
+            self.assertEqual(sl.agent_info("Crescent Lands", own=True)["agent"], "antigravity")
+        self.assertEqual(len(calls), 1)
+
+    def test_the_kit_case_an_app_name_owner_still_gets_its_agent(self):
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1"), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: "antigravity"):
+            info = sl.agent_info("Crescent Lands", own=True)
+            self.assertEqual((info["agent"], info["agent_src"]["agent"]), ("antigravity", "parent"))
+            self.assertIsNone(sl.agent_info("Crescent Lands")["agent"])  # another process's job: nothing guessed
+        with mock.patch.dict(os.environ, clean(CODEX_THREAD_ID="019a", CODEX_VERSION="0.99.0"), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None):
+            info = sl.agent_info("Crescent Lands", own=True)
+            self.assertEqual(info, {"agent": "codex", "agent_version": "0.99.0",
+                                    "agent_src": {"agent": "env", "agent_version": "env"}})
+
+
+class Reported(unittest.TestCase):
+    def info(self, owner="Crescent Lands", env=None, parent=None, **said):
+        a = argparse.Namespace(**{"report_" + k: v for k, v in said.items()})
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", **(env or {})), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: parent):
+            return sl.agent_info(owner, own=True, a=a)
+
+    def test_an_agent_may_say_what_it_is(self):
+        i = self.info(agent="OpenAI Codex", model="gpt-5.1-codex", effort="high")
+        self.assertEqual(i, {"agent": "codex", "model": "gpt-5.1-codex", "effort": "high",
+                             "agent_src": {"agent": "reported", "model": "reported", "effort": "reported"}})
+        i = self.info(env={"STUDIO_LOCK_AGENT": "amp", "STUDIO_LOCK_MODEL": "claude-opus-4-5",
+                           "STUDIO_LOCK_EFFORT": "smart"})
+        self.assertEqual((i["agent"], i["model"], i["effort"]), ("amp", "claude-opus-4-5", "smart"))
+        self.assertEqual(self.info(agent="My Own Tool")["agent"], "my own tool")   # kept, as said, but short
+
+    def test_a_reported_name_never_overrides_a_detected_one(self):
+        i = self.info(env={"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_EFFORT": "xhigh"}, agent="codex",
+                      effort="low", model="opus")
+        self.assertEqual((i["agent"], i["agent_reported"]), ("claude", "codex"))
+        self.assertEqual((i["effort"], i["effort_reported"]), ("xhigh", "low"))
+        self.assertEqual(i["agent_src"], {"agent": "env", "effort": "env", "model": "reported"})
+        i = self.info(parent="antigravity", agent="Antigravity")
+        self.assertNotIn("agent_reported", i)
+        i = self.info(owner="gemini@app", agent="claude")
+        self.assertEqual((i["agent"], i["agent_reported"], i["agent_src"]["agent"]), ("gemini", "claude", "owner"))
+
+    def test_values_are_redacted_filtered_and_short(self):
+        i = self.info(model="opus\x07\u200b\u202e-4\n5", effort="very high " * 10,
+                      agent="sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789")
+        self.assertEqual(i["model"], "opus-4 5")
+        self.assertTrue(i["effort"].startswith("very high") and len(i["effort"]) <= sl.AGENT_FIELD_MAX, i)
+        self.assertNotIn("abcdefghij", json.dumps(i))
+        self.assertIsNone(sl.agent_value("\x00\x1b\u200b"))
+        self.assertIsNone(sl.agent_value({"model": "x"}))
+        self.assertEqual(sl.agent_value("abcd " * 100), ("abcd " * 8).strip())
+        self.assertEqual(sl.agent_value("a" * 500), "***")                 # one long unbroken word: redacted first
+
+    def test_the_version_is_asked_at_most_once_a_day(self):
+        th = TempHome()
+        home = th.__enter__()
+        self.addCleanup(th.__exit__, None, None, None)
+        runs = []
+
+        def fake_run(argv, **kw):
+            runs.append(argv)
+            self.assertEqual(argv[1:], ["--version"])
+            return subprocess.CompletedProcess(argv, 0, stdout="2.1.300 (Claude Code)\n", stderr="")
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_HOME=home), clear=True), \
+                mock.patch.object(sl.shutil, "which", lambda p: "/x/" + p), \
+                mock.patch.object(sl.subprocess, "run", fake_run):
+            for _ in range(3):
+                self.assertEqual(sl.agent_version("claude"), ("2.1.300", "self"))
+            self.assertEqual(sl.agent_version("gemini"), (None, None))      # no cheap, known --version: not asked
+            with open(os.path.join(home, "agent_versions.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["claude"], "2.1.300")
+        self.assertEqual(len(runs), 1)
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_HOME=home), clear=True), \
+                mock.patch.object(sl.shutil, "which", lambda p: None):
+            with open(os.path.join(home, "agent_versions.json"), "w", encoding="utf-8") as f:
+                json.dump({"day": "2000-01-01", "claude": "1.0.0"}, f)      # yesterday's answer is asked again
+            self.assertEqual(sl.agent_version("claude"), (None, None))
+            with open(os.path.join(home, "agent_versions.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"day": datetime.date.today().isoformat(), "claude": ""})
+
+
+class TempHome:
+    def __enter__(self):
+        import tempfile
+        self.d = tempfile.mkdtemp(prefix="studio-lock-agent-")
+        return self.d
+
+    def __exit__(self, *a):
+        import shutil
+        shutil.rmtree(self.d, True)
+
+
+class Rows(Base):
+    def setUp(self):
+        super().setUp()
+        for k in MARKERS:
+            self.env.pop(k, None)
+        self.env["STUDIO_LOCK_NO_AGENT_VERSION"] = "1"
+
+    def rows(self, kind):
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            return [r for r in (json.loads(x) for x in f) if r["kind"] == kind]
+
+    def test_claim_release_and_busy_rows_carry_the_agent(self):
+        env = {"STUDIO_LOCK_OWNER": "Crescent Lands", "CODEX_THREAD_ID": "019a", "CODEX_VERSION": "0.99.0"}
+        code, out = self.cli("claim", "--job", "build", "--minutes", "5", "--pid", str(os.getpid()),
+                             "--model", "gpt-5.1-codex", "--effort", "high", env=env)
+        self.assertEqual(code, 0, out)
+        self.cli("release", "--owner", "Crescent Lands")               # released by a person's terminal: the agent
+        c, r = self.rows("claimed")[0], self.rows("released")[0]       # comes from the booking, not from here
+        for row in (c, r):
+            self.assertEqual((row["agent"], row["agent_version"], row["model"], row["effort"]),
+                             ("codex", "0.99.0", "gpt-5.1-codex", "high"), row)
+            self.assertEqual(row["agent_src"], {"agent": "env", "agent_version": "env", "model": "reported",
+                                                "effort": "reported"})
+        self.cli("claim", "--owner", "Hail Caesar", "--job", "big", "--minutes", "5", "--mem", "60", "--pid",
+                 str(os.getpid()), env={"GEMINI_CLI": "1", "STUDIO_LOCK_MODEL": "gemini-2.5-pro"})
+        b = self.rows("busy")[-1]
+        self.assertEqual((b["agent"], b["model"]), ("gemini", "gemini-2.5-pro"))
+
+    def test_a_ticket_and_its_run_carry_the_agent(self):
+        code, out = self.cli("start", "--owner", "Crescent Lands", "--job", "t", "--minutes", "1", "--agent",
+                             "antigravity", "--model", "gemini-3-pro", "--json", "--", sys.executable, "-c", "pass",
+                             env={"ANTIGRAVITY_AGENT": "1"})
+        self.assertEqual(code, 0, out)
+        tid = json.loads(out.strip().splitlines()[-1])["ticket"]
+        self.cli("ticket", "status", tid, "--wait", "40")
+        t = self.rows("ticket")[0]
+        self.assertEqual((t["agent"], t["model"], t["agent_src"]["agent"]), ("antigravity", "gemini-3-pro", "env"))
+        for kind in ("claimed", "released"):
+            rows = self.rows(kind)
+            self.assertTrue(rows, kind)
+            self.assertEqual((rows[0]["agent"], rows[0]["model"]), ("antigravity", "gemini-3-pro"), kind)
+
+    def test_the_mcp_tool_takes_agent_model_and_effort(self):
+        props = sl.MCP_TOOLS[0]["inputSchema"]["properties"]
+        for k in ("agent", "model", "effort"):
+            self.assertEqual(props[k]["type"], "string")
+        with self.assertRaises(ValueError):
+            sl.mcp_call("start_job", {"command": ["x"], "model": 5})
+
+    def test_agent_help_asks_for_model_and_effort(self):
+        code, out = self.cli("agent-help")
+        self.assertIn("--model", out)
+        self.assertIn("STUDIO_LOCK_EFFORT", out)
+
+
+class Grouping(Base):
+    ROWS = [
+        {"kind": "claimed", "owner": "Crescent Lands", "agent": "codex", "model": "gpt-5", "effort": "high",
+         "waited_minutes": 4, "wait_id": "w1"},
+        {"kind": "released", "owner": "Crescent Lands", "agent": "codex", "model": "gpt-5", "effort": "high",
+         "held_minutes": 10, "off_by_minutes": 2, "outcome": "ok"},
+        {"kind": "released", "owner": "Crescent Lands", "agent": "codex", "model": "gpt-5", "effort": "high",
+         "held_minutes": 20, "off_by_minutes": -4, "outcome": "failed"},
+        {"kind": "claimed", "owner": "Hail Caesar", "agent": "antigravity", "model": "gemini-3-pro",
+         "waited_minutes": 0, "wait_id": "w2"},
+        {"kind": "released", "owner": "Hail Caesar", "agent": "antigravity", "model": "gemini-3-pro",
+         "held_minutes": 30, "off_by_minutes": 1, "outcome": "ok"},
+        {"kind": "busy", "owner": "Hail Caesar", "agent": "antigravity", "why": "the line: 1 job ahead",
+         "wait_id": "w2"},
+        {"kind": "released", "owner": "old row", "held_minutes": 5, "outcome": "ok"},
+    ]
+
+    def test_metrics_group_by_agent_model_and_effort(self):
+        m = sl.metrics_compute(self.ROWS, "agent")
+        self.assertEqual(sorted(m["groups"]), ["antigravity", "codex", "unknown"])
+        self.assertEqual(m["combined"]["jobs"], 4)                       # nothing falls out of the whole
+        row = sl._metric_row("codex", m["groups"]["codex"], "agent")
+        self.assertEqual((row["jobs"], row["failed_runs"], row["failure_rate"]), (2, 1, 0.5))
+        self.assertEqual((row["mean_estimate_error_minutes"], row["ran_over_estimate"]), (3.0, 1))
+        self.assertEqual(row["minutes_waited"], 4)
+        self.assertEqual(m["groups"]["antigravity"]["busy_by_cause"], {"queue": 1})
+        self.assertEqual(sorted(sl.metrics_compute(self.ROWS, "model")["groups"]),
+                         ["gemini-3-pro", "gpt-5", "unknown"])
+        self.assertIn("codex / gpt-5 / high", sl.metrics_compute(self.ROWS, "agent_model")["groups"])
+        self.assertIn("antigravity / gemini-3-pro / unknown", sl.metrics_compute(self.ROWS, "agent_model")["groups"])
+        self.assertEqual(sorted(sl.metrics_compute(self.ROWS, "owner")["groups"]),   # the old grouping is unchanged
+                         ["Crescent Lands", "Hail Caesar", "old row"])
+
+    def test_the_cli_metrics_history_and_export_compare_agents(self):
+        month = sl.now().strftime("%Y-%m")
+        with open(os.path.join(self.home, "history.jsonl"), "w", encoding="utf-8") as f:
+            for r in self.ROWS:
+                f.write(json.dumps(dict(r, time=sl.iso(), job="j")) + "\n")
+        code, out = self.cli("metrics", "--by", "agent", "--json")
+        self.assertEqual(code, 0, out)
+        names = {r["name"]: r for r in json.loads(out)["rows"]}
+        self.assertEqual(names["codex"]["failure_rate"], 0.5)
+        code, out = self.cli("history", "--days", "7")
+        self.assertEqual(code, 0, out)
+        self.assertIn("agent / model / effort", out)
+        self.assertIn("codex / gpt-5 / high", out)
+        code, out = self.cli("history", "--by", "model")
+        self.assertIn("gemini-3-pro", out)
+        dest = os.path.join(self.home, "x.json")
+        code, out = self.cli("export", "--month", month, "--out", dest)
+        self.assertEqual(code, 0, out)
+        with open(dest, encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(sorted(r["name"] for r in doc["agents"]), ["antigravity", "codex", "unknown"])
+        for k in ("models", "efforts", "agent_models", "projects", "owners"):
+            self.assertIn(k, doc)
+        job = next(j for j in doc["jobs"] if j["agent"] == "codex")
+        self.assertEqual((job["model"], job["effort"]), ("gpt-5", "high"))
+
+
+if __name__ == "__main__":
+    unittest.main()
