@@ -13,6 +13,10 @@ shared one computer every day. The "Why" under each version is the story behind 
 
 **Why (Phone link):** a separate companion app meant a second download, a second thing to trust and a second thing to keep running. If you have both, they should just connect.
 
+- **Sandboxed agents and tool caches (version 4):** when an agent's sandbox can't write a package tool's shared cache outside the project (pnpm, npm, Yarn, Bun, pip, uv, Poetry, Go, NuGet, Hugging Face, Playwright, Electron), Studio Lock points that cache inside the project for the job (`.studio-lock/cache`, kept out of git by its own `.gitignore`), using each tool's own documented setting and never over one already set. It checks only when a sandbox is likely, so a normal computer pays nothing. A failure it can't fix that way (Cargo, Gradle, Maven, whose homes also hold credentials) gets the exact project-local fix instead, and a missing module right after such an install names the install as the cause. The history keeps `why: sandbox_cache` and `cache_redirect`; `"cache_redirect": false` or `STUDIO_LOCK_CACHE_REDIRECT=0` turns the move off.
+
+**Why (tool caches):** an agent sandboxed to its project folder ran `pnpm install` through Studio Lock on Windows. Every write to pnpm's store in the person's AppData was denied, the install stopped halfway, and every check after it failed on a missing `tsc`. Nobody should have to untangle that by hand, and no agent should loosen its sandbox to get past it.
+
 **Why:** Studio Lock is growing past a personal tool. A clear owner, a license companies are comfortable with, and a clear contribution path let it stay free and open for everyone while B7 keeps it healthy for the long term.
 
 ## 3.0.0 (December 15, 2026): shares of the computer
