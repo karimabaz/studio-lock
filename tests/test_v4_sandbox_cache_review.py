@@ -157,6 +157,7 @@ class OthersSettingsWin(Case):
             for cmd in (["pip", "install", "x"], ["hf", "download", "m"], ["go", "build"], ["pnpm", "install"]):
                 self.assertEqual(self.plan(cmd)["vars"], {}, cmd)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the XDG defaults are pnpm's and pip's folders on Linux")
     def test_a_variable_set_to_its_default_moves_nothing(self):
         """Found by the openSUSE CI job: its login shell sets XDG_DATA_HOME to the default."""
         self.write("package.json", '{"packageManager": "pnpm@10.28.0"}')
@@ -367,6 +368,195 @@ class TicketPruneStamp(Base):
         with mock.patch.object(sl.os, "listdir", side_effect=OSError("listed")) as ls:
             sl.prune_tickets()
         self.assertEqual(ls.call_count, 1)
+
+
+# ---------------------------------------------------------------- the final check of 57fa937
+
+def pnpm_home_default(h):
+    """Where pnpm's installer points PNPM_HOME on this system (pnpm.io/installation)."""
+    if sl.IS_WIN:
+        return os.path.join(h, "AppData", "Local", "pnpm")
+    return os.path.join(h, "Library", "pnpm") if sys.platform == "darwin" else os.path.join(h, ".local", "share",
+                                                                                              "pnpm")
+
+
+class MoversAtTheirDefault(Case):
+    """Check 1: a variable that points where the tool would go anyway is no one's choice."""
+    def test_pnpm_home_bun_install_and_gopath_at_their_defaults(self):
+        self.write("package.json", '{"packageManager": "pnpm@10.28.0"}')
+        for var, val, cmd, key in (("PNPM_HOME", pnpm_home_default(self.h), ["pnpm", "install"], "pnpm/store"),
+                                   ("BUN_INSTALL", os.path.join(self.h, ".bun"), ["bun", "install"], "bun/cache"),
+                                   ("GOPATH", os.path.join(self.h, "go"), ["go", "build"], "go/mod")):
+            with self.sandbox(), mock.patch.dict(os.environ, {var: val}), self.blocked(""):
+                self.assertIn(key, self.plan(cmd)["moved"], var)
+            with self.sandbox(), mock.patch.dict(os.environ, {var: os.path.join(self.w, "elsewhere")}), \
+                    self.blocked(""):
+                self.assertNotIn(key, self.plan(cmd)["moved"], var)    # somewhere else: someone's choice
+
+
+class PnpmHomeEndToEnd(Base):
+    """Check 1, end to end: pnpm's installer sets PNPM_HOME, and a blocked store still moves."""
+    def test_through_run(self):
+        person = os.path.join(self.home, "person")
+        os.makedirs(person)
+        for k in list(self.env):
+            if k.upper().startswith(("XDG_", "PNPM_", "NPM_CONFIG", "CODEX_")):
+                self.env.pop(k)
+        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+            {"name": "pnpm", "cache_for": ["pnpm", "pnpx", "pnpmjob"]}]})
+        with open(os.path.join(self.cwd, "package.json"), "w") as f:
+            f.write('{"packageManager": "pnpm@10.28.0"}')
+        with open(os.path.join(self.cwd, "pnpmjob.py"), "w") as f:
+            f.write("import os, sys\nsys.stdout.buffer.write(('SEEN %s\\n' % os.environ.get('npm_config_store_dir'))"
+                    ".encode('utf-8'))\n")
+        env = self.v4(HOME=person, USERPROFILE=person, LOCALAPPDATA=os.path.join(person, "AppData", "Local"),
+                      APPDATA=os.path.join(person, "AppData", "Roaming"), CODEX_SANDBOX="seatbelt",
+                      STUDIO_LOCK_FAKE_CACHE_BLOCKED="pnpm", PNPM_HOME=pnpm_home_default(person))
+        code, out = self.cli("run", "--owner", "codex", "--", sys.executable, "-m", "pnpmjob", env=env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("SEEN " + os.path.join(os.path.realpath(self.cwd), ".studio-lock", "cache", "pnpm", "store"), out)
+
+
+class ToolWordsAndVersions(Case):
+    """Check 2: a tool counts only as the program run, and pnpm's version is asked only when it matters, once."""
+    def fake_pnpm(self):
+        d = os.path.join(self.home, "bin")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "pnpm.cmd" if sl.IS_WIN else "pnpm")
+        with open(p, "w") as f:
+            f.write("@echo 10.4.1\n" if sl.IS_WIN else "#!/bin/sh\necho 10.4.1\n")
+        os.chmod(p, 0o755)
+        return d
+
+    def test_only_the_program_run(self):
+        for cmd, want in ((["git", "commit", "-m", "bump pnpm lockfile"], []),
+                          (["echo", "pip", "install"], []),
+                          (["bash", "-lc", "cd web && pnpm i"], ["pnpm"]),
+                          (["sh", "-c", "CI=1 pnpm install --frozen-lockfile"], ["pnpm"]),
+                          (["cmd", "/c", "pnpm install"], ["pnpm"]),
+                          (["npx", "playwright", "install"], ["npm", "playwright"]),   # npx uses npm's cache
+                          (["corepack", "pnpm", "install"], ["pnpm"]),
+                          (["python", "-m", "pip", "install", "x"], ["pip"]),
+                          (["env", "CI=1", "pnpm", "i"], ["pnpm"]),
+                          (["C:\\tools\\pnpm.cmd", "install"], ["pnpm"])):
+            self.assertEqual(self.plan(cmd)["matched"], want, cmd)
+
+    def test_the_version_only_after_a_block_and_once(self):
+        self.write("package.json", "{}")
+        d = self.fake_pnpm()
+        with mock.patch.dict(os.environ, {"PATH": d}), mock.patch.object(sl, "_run_version",
+                                                                         return_value="10.4.1\n") as rv:
+            self.plan(["pnpm", "install"])                                # a normal computer
+            self.assertEqual(rv.call_count, 0)
+            with self.sandbox(), self.blocked(""):
+                got = self.plan(["pnpm", "install"])
+            self.assertEqual(rv.call_count, 1)
+            self.assertTrue(os.path.isabs(rv.call_args[0][0][0]))
+            self.assertIn("npm_config_store_dir", got["vars"])
+            self.assertNotIn("pnpm_config_store_dir", got["vars"])
+            sl._VERSIONS.clear()
+            with self.sandbox(), self.blocked(""):
+                self.plan(["pnpm", "install"])
+            self.assertEqual(rv.call_count, 1)                            # kept in Studio Lock's home
+        with mock.patch.dict(os.environ, {"PATH": os.path.relpath(d)}), mock.patch.object(
+                sl, "_run_version", return_value="10.4.1\n") as rv, self.sandbox(), self.blocked(""):
+            sl._VERSIONS.clear()
+            os.remove(sl.path(sl.TOOL_VERSIONS))
+            self.plan(["pnpm", "install"])
+            self.assertEqual(rv.call_count, 0)                            # never a relative path
+
+
+class KeptPlacesStayInside(Case):
+    """Check 3: a recorded or built place outside .studio-lock/cache is never used."""
+    def plant(self, keep):
+        os.makedirs(os.path.join(self.w, ".studio-lock"), exist_ok=True)
+        with open(os.path.join(self.w, ".studio-lock", "sandbox.json"), "w") as f:
+            json.dump({"keep": keep}, f)
+
+    def test_planted_paths(self):
+        self.write("package.json", '{"packageManager": "pnpm@10.0.0"}')
+        os.makedirs(os.path.join(self.w, "src"))
+        self.plant({"pnpm/store": {"path": ".studio-lock/../src"}, "huggingface/hub": {"path": ".studio-lock/../"}})
+        self.assertEqual(self.plan(["pnpm", "install"])["vars"], {})
+        self.assertEqual(self.plan(["make", "test"])["vars"], {})
+        self.plant({"pnpm/store": {"path": ".studio-lock/../../outside"}})
+        self.assertEqual(self.plan(["pnpm", "install"])["vars"], {})
+        self.assertFalse(os.path.exists(os.path.join(self.home, "outside")))
+        self.write("node_modules/.modules.yaml", "storeDir: %s/.studio-lock/../src/v10\n" % self.w)
+        self.plant({})
+        self.assertEqual(self.plan(["pnpm", "install"])["vars"], {})
+
+    def test_a_kept_place_gets_its_gitignore_first(self):
+        self.write("package.json", '{"packageManager": "pnpm@10.0.0"}')
+        self.plant({"pnpm/store": {"path": ".studio-lock/cache/pnpm/store"}})
+        got = self.plan(["pnpm", "install"])
+        self.assertEqual(got["kept"], ["pnpm/store"])
+        self.assertTrue(os.path.isfile(os.path.join(self.w, ".studio-lock", ".gitignore")))
+
+
+class ProbesStayHome(Case):
+    """Check 4: nothing is probed outside the home folder or in a folder of secrets."""
+    def test_outside_home_and_secrets(self):
+        out = os.path.join(self.home, "elsewhere")
+        os.makedirs(out)
+        self.assertIsNone(sl._writable(out))
+        self.assertEqual(os.listdir(out), [])
+        os.makedirs(os.path.join(self.h, ".ssh"))
+        self.assertIsNone(sl._writable(os.path.join(self.h, ".ssh", "x")))
+        self.assertEqual(os.listdir(os.path.join(self.h, ".ssh")), [])
+
+    def test_a_store_outside_home_is_explained_not_probed(self):
+        self.write("package.json", '{"packageManager": "pnpm@10.0.0"}')
+        ext = os.path.join(self.home, "ext-store")
+        os.makedirs(ext)
+        self.write("node_modules/.modules.yaml", "storeDir: %s/v10\n" % ext)
+        made, real = [], os.open
+
+        def spy(p, *a, **k):
+            if ".studio-lock-probe-" in str(p):
+                made.append(p)
+            return real(p, *a, **k)
+        with self.sandbox(), mock.patch.object(sl.os, "open", spy):
+            got = self.plan(["pnpm", "install"])
+        self.assertNotIn("pnpm/store", got["moved"])
+        self.assertEqual([x for x in made if not sl._inside(os.path.realpath(x), self.h)], [])
+        asked = []
+        with self.sandbox(), mock.patch.object(sl, "_writable", side_effect=lambda f: asked.append(f) or False):
+            self.plan(["pnpm", "install"])
+        self.assertEqual([x for x in asked if not sl._inside(os.path.realpath(x), self.h)], [])   # not even asked
+
+
+class CatalogConfigFiles(Case):
+    """Check 5: a catalog.json config entry names a file in the project, nothing else."""
+    def test_only_plain_project_files(self):
+        got = sl._cache_groups_from([{"name": "c", "config": [
+            "posix:~/.ssh/config:Host", "x:../../../etc/passwd:root", "linux:../../etc/passwd:root",
+            "/etc/passwd:root", "%HOME%/x:y", "sub/dir.toml:k", "..:k", "mytool.toml:cache", "~/.npmrc:cache"]}])
+        self.assertEqual(got[0]["config"], ["mytool.toml:cache"])
+        self.assertFalse(sl._config_sets("linux:../../../../../../etc/passwd:root", self.w))
+
+
+class NoArgumentsKept(Case):
+    """Check 6: the failed install is kept as the tool and its subcommand, never an argument."""
+    def test_tool_and_subcommand_only(self):
+        self.assertEqual(sl._command_of("pnpm", sl.words(["pnpm", "--dir", "./packages/App", "install"])),
+                         "pnpm install")
+        cmd = ["npm", "ci", "--//registry.npmjs.org/:_authToken=SECRETVALUE"]
+        self.assertEqual(sl._command_of("npm", sl.words(cmd)), "npm ci")
+        npm = ("npm ERR! code EACCES\nnpm ERR! path %s/.npm/_cacache/tmp/9f\n" % self.h).encode()
+        with self.blocked(""):
+            hit = sl.explain_failure(1, npm, [], [], CFG, owner="codex", cwd=self.w)
+        sl.note_sandbox("codex", 1, hit, {"cache_words": sl.words(cmd)}, cwd=self.w)
+        with open(sl.path(sl.SANDBOX_HOME_STATE), encoding="utf-8") as f:
+            self.assertNotIn("secret", f.read().lower())
+
+
+class WordsOfTheSecondCheck(Case):
+    """Checks 7 and 8: the start line's wording, and what agents read about pnpm run indirectly."""
+    def test_words(self):
+        self.assertIn("a sandbox or file permissions", sl.CACHE_LINE)
+        for w in ("npm run", "ERR_PNPM_UNEXPECTED_STORE", "storeDir: .studio-lock/cache/pnpm/store"):
+            self.assertIn(w, sl.AGENT_HELP)
 
 
 if __name__ == "__main__":
