@@ -75,8 +75,8 @@ class Safety(BenchBase):
             return [sys.executable, "-c", "pass"]
         code, res, _ = self.main(tiny(), mock_argv=argv)
         self.assertEqual(code, 0)
-        self.assertEqual([r["finished"] for r in res["runs"]], [True, True])
-        self.assertEqual(len(seen), 2, seen)            # both "with" jobs booked, on the bench's own board
+        self.assertEqual([r["finished"] for r in res["runs"]], [True, True, True])   # without, away, at the desk
+        self.assertEqual(len(seen), 4, seen)            # both jobs booked in both Studio Lock arms, on its own board
         for board, holds in seen:
             self.assertNotEqual(os.path.dirname(board), self.home)
             self.assertTrue(holds)
@@ -155,7 +155,7 @@ class Safety(BenchBase):
         code, res, said = self.main(tiny(1), readers=readers(real=real), mock_argv=argv, on_real="wait")
         self.assertEqual(code, 0, said)
         valid = [r for r in res["runs"] if not r["invalid"]]
-        self.assertEqual(sorted(r["arm"] for r in valid), ["with", "without"])
+        self.assertEqual(sorted(r["arm"] for r in valid), ["with", "with_present", "without"])
         self.assertEqual(sum(1 for r in res["runs"] if r["invalid"]), 1)
 
     def test_the_freeze_guard_stops_every_mock_at_the_memory_floor(self):
@@ -163,20 +163,20 @@ class Safety(BenchBase):
 
         def memory():
             reads["n"] += 1
-            return dict(ROOMY, avail_gb=40.0 if reads["n"] < 6 else 5.0)   # 64 GB: the floor is 6.4 GB
+            return dict(ROOMY, avail_gb=40.0 if reads["n"] < 6 else 5.0)   # 64 GB: the stop is 7.9 GB
         b = self.bench(tiny(2), memory=memory, mock_argv=lambda job, spec: SLEEPER)
         r = b.run("without", 1)
         self.assertEqual(b.alive(), [])
         self.assertEqual((r["froze"]["avail_gb"], r["froze"]["total_gb"]), (5.0, 64.0))
-        self.assertIn("6.4 GB", r["froze"]["why"])
+        self.assertIn("7.9 GB", r["froze"]["why"])
         self.assertFalse(r["finished"])
         self.assertIsNone(r["invalid"])                 # a freeze stop is a result, not a set-aside run
         self.assertEqual(sl.bench_summary([r])["without"]["freeze_stops"], 1)
 
     def test_the_freeze_thresholds(self):
         check = sl.bench_freeze_check
-        self.assertIsNone(check(dict(ROOMY, avail_gb=6.5)))
-        self.assertTrue(check(dict(ROOMY, avail_gb=6.3)))
+        self.assertIsNone(check(dict(ROOMY, avail_gb=8.0)))       # 64 GB: the service's tight line (6.4) + 1.5
+        self.assertTrue(check(dict(ROOMY, avail_gb=7.8)))
         self.assertTrue(check({"total_gb": 16.0, "avail_gb": 3.9}))           # 16 GB: the 4 GB floor wins
         self.assertIsNone(check({"total_gb": 16.0, "avail_gb": 4.1}))
         self.assertIn("commit", check(dict(ROOMY, commit_used_gb=65.0))["why"])   # 81% of 80 GB
@@ -269,7 +269,7 @@ class Workload(BenchBase):
             self.assertEqual({j["outcome"] for j in r["jobs"]}, {"ok"})
             self.assertTrue(r["probe"]["ticks"] >= 1)
         w = [r for r in res["runs"] if r["arm"] == "with"][0]
-        self.assertEqual({j["id"]: j["workers"] for j in w["jobs"]}["build-1"], 16)  # every core, none kept alone
+        self.assertEqual({j["id"]: j["workers"] for j in w["jobs"]}["build-1"], 2)   # every core (2), none kept
 
 
 class Card(BenchBase):
@@ -298,14 +298,14 @@ class Card(BenchBase):
         card = sl.bench_card(self.result([80, 90, 85], [84, 95, 88]))
         for text in ("Without Studio Lock", "With Studio Lock", "too close to call", "Rerun it yourself",
                      "studio_lock bench", "AMD Ryzen AI Max+ 395", "December 17, 2026", sl.__version__,
-                     "graphics load not simulated", "#13232B", "#F2B230", "#2BB3A9", "#F07B5A", "#F4F2EF"):
+                     "graphics load, disk and network not simulated", "#13232B", "#F2B230", "#2BB3A9", "#F07B5A", "#F4F2EF"):
             self.assertIn(text, card)
         self.assertIn("8.0x lower with Studio Lock", card)   # the lag spreads don't overlap
         for text in ("<script", "http://", "https://", "@import", "url(", sl.socket.gethostname(), "\u2014", "\u2013"):
             self.assertNotIn(text, card)
         apart = sl.bench_card(self.result([80, 82, 81], [60, 62, 61]))
         self.assertIn("less time with Studio Lock", apart)
-        self.assertNotIn("too close to call", apart.split("Time to finish")[1].split("Mouse")[0])
+        self.assertNotIn("too close to call", apart.split("Time to finish")[1].split("Responsiveness")[0])
 
     def test_the_export_has_no_computer_name_user_name_or_path(self):
         res = self.result([80, 90], [70, 75])
