@@ -76,11 +76,21 @@ class SetupBase(unittest.TestCase):
                             ("setup_path_risk", lambda *a, **k: None),
                             ("service_run_commands", self.no_system_commands), ("_path_risk", lambda p: None),
                             ("win_task_query", self.registered_task),
+                            ("setup_shortcut", self.fake_shortcut), ("setup_shortcut_undo", self.fake_shortcut_undo),
                             ("_win_task_exists", lambda: os.path.exists(sl.path("service-task.xml")))):
             p = mock.patch.object(sl, name, value)
             p.start()
             self.addCleanup(p.stop)
         self.assertEqual(os.path.expanduser("~"), self.home)
+
+    def fake_shortcut(self, dry_run=False, **kw):
+        """Setup's tests don't write real shortcuts (Windows would compile a link writer): calls are noted."""
+        self.shortcut_calls = getattr(self, "shortcut_calls", []) + [("add", dry_run)]
+        return "done", "Studio Lock shortcuts: (test).", [self.h("made-for-shortcuts")]
+
+    def fake_shortcut_undo(self, dry_run=False, made=(), **kw):
+        self.shortcut_calls = getattr(self, "shortcut_calls", []) + [("undo", dry_run, list(made))]
+        return "Studio Lock shortcuts: removed (test)."
 
     def registered_task(self):
         """Windows: the task as the system would hold it (the XML that setup wrote, in these tests), or None."""
@@ -1326,3 +1336,36 @@ class RepoFiles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SetupAddsTheShortcuts(SetupBase):
+    def test_setup_adds_both_shortcuts_records_their_folders_and_undo_takes_them_back(self):
+        self.write(self.h(".claude", "settings.json"), "{}\n")
+        code, text = self.run_setup(["claude"], yes=True)
+        self.assertEqual(code, 0)
+        self.assertIn("Studio Lock shortcuts: (test).", text)
+        self.assertEqual(sl.setup_manifest().get("shortcut"), {"made_dirs": [self.h("made-for-shortcuts")]})
+        code, text = self.run_setup(undo=True, yes=True)
+        self.assertEqual(code, 0)
+        self.assertIn(("undo", False, [self.h("made-for-shortcuts")]), self.shortcut_calls)
+        self.assertIn("Studio Lock shortcuts: removed (test).", text)
+
+    def test_no_service_skips_the_shortcuts_too(self):
+        self.write(self.h(".claude", "settings.json"), "{}\n")
+        code, text = self.run_setup(["claude"], yes=True, service=False)
+        self.assertEqual(code, 0)
+        self.assertIn("Studio Lock shortcuts: skipped (--no-service).", text)
+        self.assertNotIn("add", [c[0] for c in getattr(self, "shortcut_calls", [])])
+
+    def test_a_dry_run_only_says_what_it_would_add(self):
+        self.write(self.h(".claude", "settings.json"), "{}\n")
+        self.run_setup(["claude"], dry_run=True)
+        self.assertEqual(self.shortcut_calls, [("add", True)])
+        self.assertNotIn("shortcut", sl.setup_manifest())
+
+    def test_a_damaged_shortcut_record_is_ignored_and_said_so(self):
+        os.makedirs(sl.setup_dir(), exist_ok=True)
+        with open(os.path.join(sl.setup_dir(), "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": 3, "files": {}, "shortcut": {"made_dirs": "/"}}, f)
+        self.assertEqual(sl.setup_manifest()["shortcut"], {"made_dirs": []})
+        self.assertIn("the shortcuts' record", sl.setup_bad_hint_note())

@@ -16574,6 +16574,15 @@ def setup_manifest():
         out["service"] = {"made_dirs": dirs if ok else []}
     elif svc is not None:
         _SETUP_BAD_HINTS.append("the service's record")
+    sc = m.get("shortcut")                              # the folders setup made for the shortcuts, like the service's
+    if isinstance(sc, dict):
+        dirs = sc.get("made_dirs")
+        ok = isinstance(dirs, list) and all(isinstance(x, str) for x in dirs)
+        if not ok:
+            _SETUP_BAD_HINTS.append("the shortcuts' record")
+        out["shortcut"] = {"made_dirs": dirs if ok else []}
+    elif sc is not None:
+        _SETUP_BAD_HINTS.append("the shortcuts' record")
     return out
 
 
@@ -16622,6 +16631,8 @@ def setup_save_manifest(m):
     out = {"version": 3, "files": m["files"]}
     if m.get("service"):
         out["service"] = m["service"]
+    if m.get("shortcut"):
+        out["shortcut"] = m["shortcut"]
     write_json(os.path.join(setup_dir(), "manifest.json"), out, readable=True)
 
 
@@ -16740,6 +16751,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     if dry_run:
         if service:
             print(setup_service(dry_run=True)[1], file=out)
+            print(setup_shortcut(dry_run=True)[1], file=out)
         if changes:
             print("\nDry run: nothing was written. To make these changes, run the same command without --dry-run: "
                   "studio_lock setup%s%s" % ("".join(" --tool " + t for t in (tools and chosen) or []),
@@ -16794,9 +16806,11 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     audit("setup", "set up Studio Lock for %s: %d file%s changed" % (", ".join(chosen), len(done),
                                                                       "" if len(done) == 1 else "s"), files=done)
     svc = setup_service()[1] if service else "Background service: skipped (--no-service)."
+    sc = setup_shortcuts_recorded() if service else "Studio Lock shortcuts: skipped (--no-service)."
     if not changes:
         print("Nothing to change: Studio Lock is already set up for %s." % ", ".join(chosen), file=out)
         print(svc, file=out)
+        print(sc, file=out)
         return 0
     print("\nDone: %d file%s changed%s" % (len(done), "" if len(done) == 1 else "s", ":" if done else "."), file=out)
     for p in done:
@@ -16804,6 +16818,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     if done:
         print("Every new agent session will run: %s %s" % (_real_exe(), _real_script()), file=out)
     print(svc, file=out)
+    print(sc, file=out)
     print("To take it back: studio_lock setup --undo%s (it removes only Studio Lock's own text from these files)." % (
         (" --project %s" % project) if project else ""), file=out)
     if any(p == os.path.join(_codex_home(), "hooks.json") for p in done):
@@ -16922,6 +16937,22 @@ def setup_service_undo(dry_run=False):
     return "Background service: removed%s.%s" % ((" (with trouble: %s)" % "; ".join(bad)) if bad else "", (
         " Its empty folder stays (a record alone never removes a folder): %s." % ", ".join(sorted(left, key=len)))
         if left else "")
+
+
+def setup_shortcuts_recorded():
+    """Adds both shortcuts as part of setup and records the folders it made for them (undo removes those only if
+    empty): the message."""
+    state, msg, made = setup_shortcut()
+    if made:
+        try:
+            with setup_manifest_lock():
+                m = setup_manifest()
+                m["shortcut"] = {"made_dirs": sorted(set(made) | set((m.get("shortcut") or {}).get("made_dirs") or []),
+                                                     key=len, reverse=True)}
+                setup_save_manifest(m)
+        except (BoardError, OSError):
+            pass
+    return msg
 
 
 def setup_strip(fmt, text, before=None, made=False, created=()):
@@ -17179,6 +17210,10 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
     svc = setup_service_undo(dry_run) if service and not chosen else None   # the service is no single tool's
     if svc:
         print(svc, file=out)
+    sc = setup_shortcut_undo(dry_run, made=(setup_manifest().get("shortcut") or {}).get("made_dirs") or []) \
+        if service and not chosen else None             # nor are the shortcuts
+    if sc:
+        print(sc, file=out)
     if not work:
         print("Nothing to undo: no file holds Studio Lock's setup%s." % (
             " for " + ", ".join(chosen) if chosen else ""), file=out)
@@ -17484,7 +17519,7 @@ def main(argv=None):
     su.add_argument("--yes", action="store_true", help="at a terminal, change every shown file without asking file by "
                                                        "file (an agent's run never asks)")
     su.add_argument("--no-service", action="store_true", help="don't install (or, with --undo, remove) the background "
-                                                              "service")
+                    "service or the Studio Lock shortcuts")
     su.add_argument("--undo", action="store_true", help="take setup back: a file unchanged since is put back byte "
                                                         "for byte; otherwise only Studio Lock's own entries come out")
     sub.add_parser("mcp", help="a tiny MCP server on standard input and output (tools: start_job, job_status, "

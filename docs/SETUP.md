@@ -92,6 +92,12 @@ agent's instructions: the instructions then say `python3 /path/to/studio_lock.py
 from what it would write now (a hook command, the block, a skill or rules file), it replaces that text where it
 stands and says so in the diff. Text someone edited is left alone, with a note.
 
+**Shortcuts.** Setup also adds two shortcuts for this user, with no administrator: "Studio Lock" opens the dashboard
+(no window stays open), and "Studio Lock reorder" opens a small console that serves a page which may reorder the line
+once you type the two words that page shows (see DASHBOARD.md). On Windows they go in your Start menu, on macOS in
+~/Applications, on Linux in your applications menu. `--no-service` skips them as well; `setup --undo` removes each
+one only if it is still exactly Studio Lock's.
+
 **Background service.** Setup also installs Studio Lock's background service for this user (the memory guard, the
 queue runner, integrations), with the same real Python and studio_lock.py paths and the same path checks as the
 hooks: a Scheduled Task at logon on Windows, a LaunchAgent on macOS, a systemd user service on Linux. It says so in

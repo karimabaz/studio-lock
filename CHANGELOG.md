@@ -5,6 +5,7 @@ shared one computer every day. The "Why" under each version is the story behind 
 
 ## Unreleased: Studio Lock by B7
 
+- **Setup adds the shortcuts:** "Studio Lock" and "Studio Lock reorder" are added by setup (and removed by `setup --undo` when unchanged); `--no-service` skips them.
 - **License:** future versions are under the Apache License 2.0, which adds an explicit patent grant. Versions up to and including 3.0.0 (commit 107f2bb) stay under MIT. Still free and open source.
 - **Ownership:** B7 Collective LLC holds the copyright. The name and logo are B7 trademarks (see TRADEMARKS.md).
 - **Contributions:** welcome, with nothing to sign. By opening a pull request, your contribution is under Apache 2.0 and MIT (see CONTRIBUTING.md). Everyone who reports a bug or sends a fix is credited here.
