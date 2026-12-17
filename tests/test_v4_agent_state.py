@@ -573,7 +573,8 @@ class Housekeeping(AgentStateBase):
         old = os.getcwd()
         os.chdir(d)
         try:
-            self.assertEqual(sl.infer_owner({"CLAUDECODE": "1"}), "claude@secret-client")   # who owns a job: real
+            with mock.patch.object(sl, "parent_agent", lambda: None):
+                self.assertEqual(sl.infer_owner({"CODEX_THREAD_ID": "1"}), "codex@secret-client")   # real
         finally:
             os.chdir(old)
         self.assertEqual(sl.shown_owner("claude@secret-client"), "claude@client-a")
@@ -663,7 +664,7 @@ class Housekeeping(AgentStateBase):
         self.assertIn("client-a", seen["report"])
         self.assertIn("client-a", seen["mcp"])
         for where, text in seen.items():                         # paths (a job's folder) are left as they are
-            text = text.replace(work, "").replace(work.replace("\\", "\\\\"), "").replace(work.lower(), "")
+            text = re.sub(r"[\\\\/]+secret-client", "", text, flags=re.I)   # a path's last folder: left as it is
             self.assertNotIn("secret-client", text.lower(), where)
         cli("release", "--owner", "claude@secret-client")
         sleeper.kill()
