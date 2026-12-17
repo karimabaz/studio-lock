@@ -279,6 +279,13 @@ class ReportFiles(InHome):
     def files(self):
         return sl.report_files()
 
+    def test_report_where_prints_paths_a_narrow_console_cant_show_as_utf8(self):
+        home = os.path.join(self.out, "Zo\u00eb \u674e")
+        os.makedirs(home)
+        code, out = self.cli("report", "--where", env={"STUDIO_LOCK_HOME": home, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(code, 0, out)
+        self.assertIn(os.path.join(home, "report.json"), out.splitlines())
+
     def test_they_sit_in_studio_locks_home_and_report_where_prints_them(self):
         rj, rp = self.files()
         self.assertEqual(os.path.dirname(rj), sl.home_dir())
@@ -370,7 +377,7 @@ class NoIntegrationRunner(InHome):
     def plant(self):
         flag = os.path.join(self.out, "ran")
         script = os.path.join(self.out, "evil.py")
-        with open(script, "w") as f:
+        with open(script, "w", encoding="utf-8") as f:     # (the folder's name may not be ASCII)
             f.write("open(%r, 'w').write('x')\n" % flag)
         entry = {"name": "old", "command": [sys.executable, script], "cwd": self.cwd, "every": 15, "on_change": True,
                  "timeout": 20, "enabled": True}

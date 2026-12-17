@@ -14383,8 +14383,14 @@ def main(argv=None):
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
             return 0
         if a.cmd == "report" and a.where:
-            for p in report_files():
-                print(p)
+            text = "\n".join(report_files()) + "\n"
+            try:
+                text.encode(sys.stdout.encoding or "utf-8")
+                sys.stdout.write(text)
+            except (UnicodeEncodeError, LookupError):     # a path this console's code page can't show: written as
+                sys.stdout.flush()                          # UTF-8 bytes, never with "?" in it (useless as a path)
+                sys.stdout.buffer.write(text.encode("utf-8"))
+                sys.stdout.buffer.flush()
             if not service_alive():
                 print("studio_lock: note: the background service keeps these fresh and it isn't running now (the "
                       "person starts it once with `studio_lock service install`); until then they may be missing or "
