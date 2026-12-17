@@ -73,6 +73,11 @@ class Reasons(Base):
 class Fakes(Base):
     """Review 1: a pinned reading counts only when the home and the board both sit in a throwaway folder."""
     def test_a_shared_board_elsewhere_ignores_fakes(self):
+        import tempfile
+        here = os.path.realpath(os.path.dirname(os.path.abspath(SCRIPT)))
+        if any(here.startswith(os.path.realpath(r).rstrip(os.sep) + os.sep) for r in (tempfile.gettempdir(), "/dev/shm")
+               if os.path.isdir(r)):
+            self.skipTest("this checkout is in a throwaway folder, where fakes are allowed by design")
         self.in_home()
         self.assertEqual(sl.pinned_reading("STUDIO_LOCK_FAKE_LIVE"), "cpu=10,avail=40,gpu=0")   # the test's own home
         shared = os.path.join(os.path.dirname(os.path.abspath(SCRIPT)), "kit", "studio_board.json")   # never made

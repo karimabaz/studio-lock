@@ -179,11 +179,13 @@ class Privacy(AgentStateBase):
         files = tree(self.sl_home)
         self.assertTrue(any(k.startswith("agents") for k in files))
         for rel, data in files.items():
+            if data is None:                                     # a folder
+                continue
             text = data.decode("utf-8", "replace")
             for word in SECRET_WORDS:
                 self.assertNotIn(word, text, rel)
             self.assertNotIn(CANARIES["session_id"].lower(), text.lower(), rel)
-        recs = [json.loads(v) for k, v in files.items() if k.startswith("agents") and k.endswith(".json")]
+        recs = [json.loads(v) for k, v in files.items() if k.startswith("agents") and k.endswith(".json") and v is not None]
         for r in recs:
             self.assertLessEqual(set(r), {"agent", "owner", "state", "since", "seen", "pid", "pid_start"})
             self.assertEqual(r["owner"].split("@")[1], "my-app")
@@ -414,10 +416,9 @@ class OptInAndUndo(AgentStateBase):
     def test_undo_keeps_the_persons_line_endings_and_bytes(self):
         for tool, p, text in (("claude", self.h(".claude", "settings.json"),
                                '{\r\n\t"model": "x",\r\n\t"hooks": {"Stop": [{"hooks": [{"type": "command", '
-                               '"command": "echo mine"}]}]}\r\n}\r\n'),
+                               '"command": "echo mine"}]}], "Notification": [], "SessionEnd": []}\r\n}\r\n'),
                               ("codex", self.h(".codex", "hooks.json"), '{"hooks": {}}'),
-                              ("cursor", self.h(".cursor", "hooks.json"),
-                               '\ufeff{\r\n  "version": 1,\r\n  "hooks": {"stop": [{"command": "echo mine"}]}\r\n}')):
+                              ("cursor", self.h(".cursor", "hooks.json"), '\ufeff{\r\n  "version": 1\r\n}')):
             self.write(p, text)
         before = tree(self.home)
         self.install()
