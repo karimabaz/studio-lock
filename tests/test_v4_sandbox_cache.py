@@ -405,7 +405,7 @@ class EndToEnd(Base):
             {"name": "mytool", "cache_for": ["python", "python3", "py", PY],
              "cache_groups": [{"name": "cache", "vars": ["MYTOOL_CACHE_DIR"], "folders": ["~/.mytool"]}],
              "cache_fix": "set MYTOOL_CACHE_DIR"},
-            {"name": "pnpm", "cache_for": ["pnpm", "pnpx", "python", "python3", "py", PY]}]})
+            {"name": "pnpm", "cache_for": ["pnpm", "pnpx", "pnpmjob"]}]})   # "pnpmjob" in a command: a pnpm job
         with open(os.path.join(self.cwd, "package.json"), "w") as f:
             f.write('{"packageManager": "pnpm@11.1.0"}')
 
@@ -446,7 +446,7 @@ class EndToEnd(Base):
         self.assertEqual([r.get("why") for r in self.rows("released")][-1], "sandbox_cache")
         self.assertFalse(os.path.exists(os.path.join(self.cwd, ".studio-lock")))   # nothing moved yet
         code, out = self.cli("run", "--owner", "codex", "--", sys.executable, "-c",
-                             SHOW % 'pnpm_config_store_dir',
+                             SHOW % 'pnpm_config_store_dir', "pnpmjob",
                              env=self.run_env(STUDIO_LOCK_FAKE_CACHE_BLOCKED="pnpm"))
         self.assertIn(os.path.join(".studio-lock", "cache", "pnpm", "store"), out)
         self.assertIn("storeDir: .studio-lock/cache/pnpm/store", out)
