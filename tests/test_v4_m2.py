@@ -250,6 +250,10 @@ class SoftProcessorHardMemory(Base):
         code, out = self.claim("c", "mid", "--cpu", "1", "--mem", "2",
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=5,avail=30,pressure=critical"))
         self.assertIn("critical memory pressure", out)
+        try:                                    # the guard keeps holding starts for a while after a critical reading;
+            os.remove(os.path.join(self.home, "guard.json"))   # on a slow runner (x64 under emulation) it ticks
+        except OSError:                         # again before the next claim and holds that one too
+            pass
         code, out = self.claim("c", "mid", "--cpu", "1", "--mem", "2",
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=5,avail=30,commit=2"))
         self.assertIn("commit limit", out)
