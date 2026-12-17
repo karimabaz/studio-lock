@@ -9,7 +9,8 @@ Free and open source. One Python file. No installs, no accounts, no cloud.</p>
 <p align="center">
   <a href="#version-4-is-in-testing"><b>Version 4 is in testing</b></a> &nbsp;·&nbsp;
   <a href="#studio-lock-3-use-this-today"><b>Use Studio Lock 3 today</b></a> &nbsp;·&nbsp;
-  <a href="https://b7collective.com/studio-lock"><b>Hear when version 4 is out</b></a>
+  <a href="https://b7collective.com/studio-lock"><b>Hear when version 4 is out</b></a> &nbsp;·&nbsp;
+  <a href="#the-contributor-rack">Contributors</a>
 </p>
 
 ## Version 4 is in testing
@@ -155,6 +156,18 @@ A job starts when all of these hold:
 
 If any of these doesn't hold, it answers BUSY at once and says which one.
 
+## The contributor rack
+
+<p align="center">
+  <img src="assets/contributor-rack.svg" alt="Studio Lock contributor rack" width="880">
+</p>
+
+Every fix, bug report and idea that makes Studio Lock better earns a slot in the rack. In service so far:
+<!-- rack:names -->[ghostfix-pm](https://github.com/ghostfix-pm) · [Kyle Kane](https://x.com/kylekane)<!-- /rack:names -->.
+
+The next slot is open. Who's next? Open an issue with a bug or an idea, or send a fix; [CONTRIBUTING.md](CONTRIBUTING.md)
+shows how.
+
 ## Everyday commands
 
 ```
@@ -214,18 +227,6 @@ Exit codes: `0` done, `75` busy (try later), anything else is the job's own exit
 
 Busy now answers 75 at once instead of waiting (add `--wait 60` to wait), resource names are optional, and old slips are
 respected until they end. Details in the [changelog](CHANGELOG.md).
-
-## The contributor rack
-
-<p align="center">
-  <img src="assets/contributor-rack.svg" alt="Studio Lock contributor rack" width="880">
-</p>
-
-Every fix, bug report and idea that makes Studio Lock better earns a slot in the rack. In service so far:
-<!-- rack:names -->[ghostfix-pm](https://github.com/ghostfix-pm) · [Kyle Kane](https://x.com/kylekane)<!-- /rack:names -->.
-
-The next slot is open. Who's next? Open an issue with a bug or an idea, or send a fix; [CONTRIBUTING.md](CONTRIBUTING.md)
-shows how.
 
 ---
 
