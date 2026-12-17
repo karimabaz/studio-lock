@@ -312,9 +312,13 @@ class SetupSandboxes(SandboxSetupBase):
         self.assertIn('writable_roots = ["/opt/x", %s]' % sl.toml_str(self.sl_home), got)
         self.assertEqual(got.replace(", %s" % sl.toml_str(self.sl_home), ""), toml)
         s = json.loads(self.read(self.h(".claude", "settings.json")))
-        self.assertEqual(s["sandbox"], {"enabled": True, "filesystem": {"allowWrite": self.roots(),
-                                                                         "denyWrite": [sl.private_dir()]}})
-        self.assertEqual(s["permissions"], {"deny": [sl.claude_deny_rule(sl.private_dir())]})
+        deny = sl.claude_deny_folders()
+        self.assertEqual(deny[0], sl.private_dir())
+        self.assertIn(os.path.dirname(sl._real_script()), deny)                 # what hooks and the service run
+        self.assertEqual(s["sandbox"], {"enabled": True, "filesystem": {
+            "allowWrite": self.roots(), "denyWrite": deny,
+            "denyRead": [os.path.join(sl.private_dir(), "person.key")]}})
+        self.assertEqual(s["permissions"], {"deny": [sl.claude_deny_rule(d) for d in deny]})
         self.assertTrue(os.path.isdir(self.sl_home + "-private"))                 # made before any sandbox may write
         self.assertIn("Sandboxes that may now write Studio Lock's shared folder (Claude Code, Codex)", out)
         self.assertIn("studio_lock status", out)
@@ -402,8 +406,9 @@ class RoundAReview(PrivateFolder):
     def test_1_an_older_v4_build_in_the_history_keeps_sandboxes_closed(self):
         sl.log_event("claimed", owner="a")
         self.assertEqual(sl.setup_old_builds(), [])
+        before = sl.private_made_time() - sl.datetime.timedelta(hours=1)      # written by it before the switch
         with open(sl.history_path(), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"time": sl.iso(), "kind": "claimed", "v": "4.0.0.dev", "owner": "old"}) + "\n")
+            f.write(json.dumps({"time": sl.iso(before), "kind": "claimed", "v": "4.0.0.dev", "owner": "old"}) + "\n")
         self.assertTrue(any("older Studio Lock 4 build" in w for w in sl.setup_old_builds()))
 
     def test_1_a_running_older_build_keeps_sandboxes_closed(self):
@@ -519,7 +524,7 @@ class RoundAReview(PrivateFolder):
     def test_6_a_fresh_shared_time_or_a_held_lock_never_stops_the_services_guard(self):
         sl.write_json(sl.person_path("guard.json"), {"t": time.time() + 0.0, "level": "normal"})
         ran = []
-        with mock.patch.object(sl, "_guard_tick", lambda force, startup, cfg: ran.append(force) or ({}, [])), \
+        with mock.patch.object(sl, "_guard_tick", lambda force, startup, cfg, own=False: ran.append(force) or ({}, [])), \
                 mock.patch.object(sl, "mark_paused", lambda m: None):
             with sl.BoardLock(sl.person_path("guard.lock"), wait=1):
                 sl._GUARD_OWN.clear()
@@ -620,6 +625,194 @@ class RoundAReviewSetup(SandboxSetupBase):
         self.run_setup(undo=True, yes=True, service=False)
         self.assertFalse(os.path.exists(self.h(".claude", "settings.json")) and
                          "deny" in self.read(self.h(".claude", "settings.json")))
+
+
+class SecondReview(Base):
+    """The review of 2280104: writes through links in the shared folder, limits the shared config could loosen, the
+    guard's own state, which old history rows count, nothing written beside studio_lock.py, Windows access entries."""
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": self.home})
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY", "STUDIO_LOCK_OWNER_FILE"):
+            os.environ.pop(k, None)
+        self.private = self.home + "-private"
+        p = mock.patch.object(sl, "list_processes", lambda: [])
+        p.start()
+        self.addCleanup(p.stop)
+
+    @unittest.skipIf(os.name == "nt", "links")
+    def test_1_a_linked_history_or_ticket_log_is_never_written_through(self):
+        self.assertTrue(sl.private_ready())
+        target = os.path.join(self.home, "bashrc")
+        with open(target, "w") as f:
+            f.write("mine\n")
+        os.symlink(target, sl.history_path())
+        sl.log_event("claimed", owner="a", job="x$(touch PWNED)")
+        with open(target) as f:
+            self.assertEqual(f.read(), "mine\n")
+        os.unlink(sl.history_path())
+        os.link(target, sl.history_path())                      # a second name for the same file
+        sl.log_event("claimed", owner="a")
+        with open(target) as f:
+            self.assertEqual(f.read(), "mine\n")
+        os.unlink(sl.history_path())
+        outside = os.path.join(self.home, "..", "outside-tickets")
+        os.makedirs(outside)
+        self.addCleanup(shutil.rmtree, outside, True)
+        shutil.rmtree(sl.path("tickets"), True)
+        os.symlink(outside, sl.path("tickets"))
+        with self.assertRaises(OSError):
+            sl.ticket_file("t1a2b3c4d", "log")
+        for stamp in (os.path.join(self.home, "stamp"),):
+            os.symlink(target, stamp)
+            sl.write_bytes_safe(stamp, b"x")                    # a stamp replaces the link, never its target
+            self.assertFalse(os.path.islink(stamp))
+        with open(target) as f:
+            self.assertEqual(f.read(), "mine\n")
+
+    def test_1_every_write_mode_open_says_how_it_stays_off_links(self):
+        import re
+        with open(sl.__file__, encoding="utf-8") as f:
+            src = f.read().split("\n")
+        mode = re.compile(r"""O_WRONLY|O_RDWR|O_CREAT|O_APPEND|["'](?:w|a|x|wb|ab|xb|w\+|r\+|a\+|rb\+)["']""")
+        call = re.compile(r"(?<![\w.])open\(|os\.open\(|os\.fdopen\(|io\.open\(")
+        ok = ("safe-write", "safe_append_fd(", "append_fd(", "os.devnull", "/dev/tty", "CONOUT$")
+        bad = []
+        for i, line in enumerate(src):
+            m = call.search(line)
+            if line.lstrip().startswith("#") or not m:
+                continue
+            text = line[m.start():] + "\n" + "\n".join(src[i + 1:i + 3])
+            if mode.search(text[:300]) and not any(k in "\n".join(src[i:i + 3]) for k in ok):
+                bad.append("%d: %s" % (i + 1, line.strip()))
+        self.assertEqual(bad, [])
+
+    def test_2_every_limit_in_the_shared_config_only_tightens(self):
+        cfg_p = os.path.join(self.home, "config.json")
+        sl.write_json(cfg_p, {"resources": {"comfyui": {"gpu": True, "processes": ["comfy"]}}})
+        self.assertTrue(sl.private_ready())
+        sl.write_json(sl.private_config_path(), {
+            "encoders": 2, "disk_floor_gb": 20, "stuck_minutes": 30, "leftover_idle_minutes": 60,
+            "ticket_wait_seconds": 100, "resources": {"comfyui": {"gpu": True, "processes": ["comfy"]}}})
+        sl.write_json(cfg_p, {"encoders": 9, "disk_floor_gb": 1, "stuck_minutes": 5, "leftover_idle_minutes": 9999,
+                              "ticket_wait_seconds": 99999, "width": False,
+                              "resources": {"comfyui": {"gpu": False, "processes": []}}})
+        c = sl.load_config(cfg_p)
+        self.assertEqual((c["encoders"], c["disk_floor_gb"], c["stuck_minutes"], c["leftover_idle_minutes"],
+                          c["ticket_wait_seconds"]), (2, 20, 30, 60, 100))
+        self.assertIsNot(c.get("width"), False)
+        self.assertTrue(c["resources"]["comfyui"]["gpu"])
+        self.assertIn("comfy", c["resources"]["comfyui"]["processes"])
+        sl.write_json(cfg_p, {"encoders": 1, "disk_floor_gb": 50, "stuck_minutes": 90, "leftover_idle_minutes": 5,
+                              "ticket_wait_seconds": 10, "resources": {"comfyui": {}}})
+        c = sl.load_config(cfg_p)                               # asking for more care counts
+        self.assertEqual((c["encoders"], c["disk_floor_gb"], c["stuck_minutes"], c["leftover_idle_minutes"],
+                          c["ticket_wait_seconds"]), (1, 50, 90, 5, 10))
+        os.remove(sl.private_config_path())                     # no value of the person's: the defaults hold
+        sl.write_json(cfg_p, {"encoders": 99, "disk_floor_gb": 0, "stuck_minutes": 0, "leftover_idle_minutes": 1e9,
+                              "ticket_wait_seconds": 1e9})
+        c = sl.load_config(cfg_p)
+        self.assertEqual((c["stuck_minutes"], c["leftover_idle_minutes"], c["ticket_wait_seconds"]),
+                         (sl.STUCK_MINUTES, sl.LEFTOVER_IDLE_MINUTES, sl.TICKET_WAIT_SECONDS))
+        self.assertLessEqual(sl.encoder_cap(None, c.get("_shared_encoders", c.get("encoders"))),
+                             sl.encoder_cap(None, None) or 99)
+
+    def test_4_the_services_guard_keeps_its_own_state(self):
+        sl.write_json(sl.person_path("guard.json"), {"t": time.time() - 3, "bucket": 0.0, "level": "normal"})
+        sl._GUARD_OWN.clear()
+        self.addCleanup(sl._GUARD_OWN.clear)
+        sl._GUARD_OWN["st"] = {"t": time.time() - 3, "bucket": 9.0, "level": "critical"}
+        with mock.patch.object(sl, "guard_memory", lambda: None), \
+                mock.patch.object(sl, "pressure_level", lambda m, st, t: ("normal", None)):
+            st, _ = sl._guard_tick(True, False, None, own=True)
+        self.assertGreater(st["bucket"], 5.0)                   # from its memory (9 less the time), not the file (0)
+
+    def test_5_only_rows_from_before_the_private_folder_count_and_say_until_when(self):
+        self.assertTrue(sl.private_ready())
+        made = sl.private_made_time()
+        with open(sl.history_path(), "a", encoding="utf-8") as f:   # an agent's row after the switch: no
+            f.write(json.dumps({"time": sl.iso(made + sl.datetime.timedelta(seconds=5)), "kind": "claimed",
+                                "v": "4.0.0.dev", "owner": "old"}) + "\n")
+        self.assertEqual(sl.setup_old_builds(), [])
+        with open(sl.history_path(), "a", encoding="utf-8") as f:   # the old build's own row, before it
+            f.write(json.dumps({"time": sl.iso(made - sl.datetime.timedelta(hours=2)), "kind": "claimed",
+                                "v": "4.0.0.dev", "owner": "old"}) + "\n")
+        got = " ".join(sl.setup_old_builds())
+        self.assertIn("Wait until", got)
+
+    def test_6_a_hook_writes_nothing_beside_studio_lock(self):
+        d = os.path.join(self.home, "tool")
+        os.makedirs(d)
+        shutil.copy(sl.__file__, os.path.join(d, "studio_lock.py"))
+        env = dict(os.environ, STUDIO_LOCK_HOME=self.home)
+        subprocess.run([sys.executable, "-I", "-c", sl.SETUP_HOOK_CODE, os.path.join(d, "studio_lock.py"),
+                        "nosuchhook"], env=env, capture_output=True, timeout=120, input=b"{}")
+        self.assertEqual(sorted(os.listdir(d)), ["studio_lock.py"])
+
+    def test_7_windows_access_entries_of_every_allow_kind_are_read(self):
+        sid = b"\x01\x01" + b"\x00" * 10
+        w = (0x2).to_bytes(4, "little")
+        self.assertEqual(sl.win_ace_sid_offset(bytes([0, 0]) + b"\x00\x00" + w + sid), 8)
+        self.assertEqual(sl.win_ace_sid_offset(bytes([9, 0]) + b"\x00\x00" + w + sid), 8)
+        for flags, off in ((0, 12), (1, 28), (2, 28), (3, 44)):
+            for kind in (5, 11):
+                raw = bytes([kind, 0]) + b"\x00\x00" + w + flags.to_bytes(4, "little") + b"\x00" * 32 + sid
+                self.assertEqual(sl.win_ace_sid_offset(raw), off, (kind, flags))
+        self.assertIsNone(sl.win_ace_sid_offset(bytes([1, 0]) + b"\x00\x00" + w + sid))     # a deny entry
+        self.assertIsNone(sl.win_ace_sid_offset(bytes([0, 0x8]) + b"\x00\x00" + w + sid))   # inherit only
+        self.assertIsNone(sl.win_ace_sid_offset(bytes([0, 0]) + b"\x00\x00" + (0x1).to_bytes(4, "little") + sid))
+
+    def test_7_no_local_appdata_means_no_private_folder_on_the_drive(self):
+        root = os.path.splitdrive(os.getcwd())[0] + os.sep
+        board = os.path.join(root, "B7Dev", "studio_board.json")
+        drive = os.path.splitdrive if os.name == "nt" else (lambda p: ("C:", p))
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_known_folder", lambda g: None), \
+                mock.patch.dict(os.environ, {"STUDIO_LOCK_BOARD": board}), \
+                mock.patch.object(sl.os.path, "splitdrive", drive):
+            with self.assertRaises(sl.PrivateUnsafe):
+                sl.private_dir()
+
+
+class SecondReviewSetup(SandboxSetupBase):
+    def test_3_a_private_folder_where_agents_work_is_refused(self):
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.root)                                     # the private folder sits inside the current folder
+        code, out = self.run_setup(tools=["codex"], yes=True, service=False)
+        self.assertIn("no folder was added to the agents' sandboxes", out)
+        self.assertFalse(os.path.exists(self.h(".codex", "config.toml")) and
+                         self.sl_home in self.read(self.h(".codex", "config.toml")))
+
+    def test_3_claude_code_may_not_write_studio_lock_or_its_python_or_read_the_key(self):
+        self.write(self.h(".claude", "settings.json"), "{}\n")
+        code, out = self.run_setup(tools=["claude"], yes=True, service=False)
+        self.assertEqual(code, 0, out)
+        s = json.loads(self.read(self.h(".claude", "settings.json")))
+        deny = s["sandbox"]["filesystem"]["denyWrite"]
+        for d in (sl.private_dir(), os.path.dirname(sl._real_script()), os.path.dirname(sl._real_exe())):
+            self.assertIn(d, deny)
+            self.assertIn(sl.claude_deny_rule(d), s["permissions"]["deny"])
+        self.assertEqual(s["sandbox"]["filesystem"]["denyRead"], [os.path.join(sl.private_dir(), "person.key")])
+        self.assertNotIn("which no sandbox may write", out)
+        self.run_setup(undo=True, yes=True, service=False)
+        self.assertEqual(self.read(self.h(".claude", "settings.json")), "{}\n")
+
+    def test_9_a_hint_planted_in_the_shared_folder_never_removes_the_persons_rule(self):
+        rule = sl.claude_deny_rule(sl.private_dir())
+        mine = json.dumps({"permissions": {"deny": [rule]}}, indent=2) + "\n"
+        self.write(self.h(".claude", "settings.json"), mine)
+        self.run_setup(tools=["claude"], yes=True, service=False)
+        planted = os.path.join(sl.path("setup"), "manifest.json")
+        m = sl.setup_manifest()
+        for rec in m["files"].values():
+            rec["created_keys"] = list(rec.get("created_keys") or []) + ["json:permissions.deny:" + rule]
+        os.makedirs(os.path.dirname(planted), exist_ok=True)
+        with open(planted, "w", encoding="utf-8") as f:
+            json.dump(m, f)
+        self.run_setup(undo=True, yes=True, service=False)
+        self.assertIn(rule, json.loads(self.read(self.h(".claude", "settings.json")))["permissions"]["deny"])
 
 
 if __name__ == "__main__":

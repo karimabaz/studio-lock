@@ -70,9 +70,11 @@ belongs, no permission) is skipped with a note, and the other files go on. Recor
 ...); any other is ignored, and setup and undo say that part of the record couldn't be read.
 
 **Why a planted record can't do harm.** Because undo decides from content alone, a record written by anything else
-(an agent can write Studio Lock's shared folder, where the record lives) can at most change the wording of undo's report: it
-can't make undo delete a file that holds anyone's text, cut anything but Studio Lock's own entries, add anything, or
-remove a folder outside a tool's own folder.
+(an agent could write Studio Lock's shared folder, where older builds kept the record) can at most change the wording
+of undo's report: it can't make undo delete a file that holds anyone's text, cut anything but Studio Lock's own
+entries, add anything, or remove a folder outside a tool's own folder. Once the private folder exists the record is
+kept there (the move copies it in), so a hint planted in the shared folder isn't read at all: a rule the person wrote
+that matches one of Studio Lock's own stays after undo.
 
 **Which code the hooks run.** Hooks, instructions and the service name the Python and studio_lock.py that ran setup,
 and setup prints them ("Every new agent session will run: ..."). For Python that is the path it was started by,
@@ -134,9 +136,8 @@ Every hook is fail-open:
   planting a Python module.
 - If Python itself is gone, the shell answers 127 (sh, bash) or 9009 (cmd), which these tools treat as a failed hook
   that doesn't block.
-- At setup, studio_lock.py is compiled into a copy that Python checks against the file's hash each time a hook loads
-  it, so an edited file never runs stale, and a hook takes about 50 milliseconds. If that copy can't be written,
-  each run compiles the file again (slower, still within the timeouts).
+- The loader writes no compiled copy (`sys.dont_write_bytecode`), so nothing appears beside studio_lock.py; each
+  hook compiles the file (about 0.2 seconds), well within the timeouts.
 - `hook_main` waits at most 2 seconds for its input and catches every error.
 - Python's path goes without quotes only when it holds just letters, digits and `_ . / : ~ + -` (on Windows, its short
   8.3 form is tried first), and then the same line runs in sh, bash, dash, Git Bash, cmd and PowerShell. Off Windows,
@@ -212,11 +213,12 @@ those too where a tool lets setup say so.
 the history, the config and the kit's owner file when those are set elsewhere (the B7 kit's `C:\B7Dev`). It holds
 the board, tickets, history, job output, the guard's state and caches: what every agent writes anyway.
 
-**The private folder** is the board's folder with `-private` added, beside it (`~/.studio-lock-private`; the kit's
-`C:\B7Dev-private`). It holds the person's own files: `person.key`, `priorities.json`, `lockdown.json`,
-`phones.json`, the remembered kit owner file, the audit log, `mode.json`, the dashboard's settings, the service's
-settings and Windows task file, and the compiled copy of studio_lock.py that the service and hooks load (both run
-outside every sandbox). No sandbox may write it. It is found from the board's place, so an agent can't pick a private
+**The private folder** is the board's folder with `-private` added, beside it (`~/.studio-lock-private`); when the
+board's folder sits directly on a drive (the kit's `C:\B7Dev`) it is in this user's Local AppData instead (below). It
+holds the person's own files: `person.key`, `priorities.json`, `lockdown.json`, `phones.json`, the remembered kit
+owner file, the audit log, `mode.json`, the person's `config.json` and `catalog.json`, the guard's allow list, the
+dashboard's settings, the service's settings and Windows task file, setup's record (`setup/manifest.json`), and the
+compiled copy of studio_lock.py that the service loads (it runs outside every sandbox). No sandbox may write it. It is found from the board's place, so an agent can't pick a private
 folder of its own for the same board. The first Studio Lock process that can make it builds it under a temporary name,
 copies the person's files in, renames it into place in one step and then removes the old copies; until then, the
 files are read where an older Studio Lock kept them. `mode.json` in the shared folder stays, and like the kit's owner
@@ -232,19 +234,35 @@ it: a link or junction, another owner, or write access for anyone else stops eve
 person's files, with words saying so; it is never quietly replaced by the shared folder. The move checks each old copy
 is still exactly what it copied before removing it, turns the guard's allow flags on the board into
 `guard-allow.json`, and removes the old compiled copy (`<home>/pycache`), which an older boot line would load outside
-every sandbox.
+every sandbox. Setup adds no folder to a sandbox when the private folder sits inside a Codex project or the folder
+setup runs in (other than the home folder), and on Windows, when the board's folder sits on a drive and Windows
+doesn't say where Local AppData is, nothing falls back to a folder on the drive: commands that need the person's files
+say so and stop.
+
+**Nothing in the shared folder is written through a link.** An agent may turn `history.jsonl`, a ticket's log or
+`tickets/` itself into a link to a file outside (`~/.bashrc`). Whole files are written to a new temporary file and
+renamed into place (a rename replaces a link, never its target); appends open with `O_NOFOLLOW` (Windows: no reparse
+point, the same file before and after opening) onto a regular file with one name; and no folder on the way down from
+a shared root may be a link or a junction. A write that would follow one is refused (a log line is just dropped).
 
 **What agents may still write only tightens.** The shared config.json may make the computer look smaller, keep more for
-the person and add sheets that must be free (`legacy_pc_sheet`, a resource's `legacy_sheet`); the values that loosen
-come only from `config.json` in the private folder (the move copies yours there). The catalog (`catalog.json`) is
+the person and add sheets that must be free (`legacy_pc_sheet`, a resource's `legacy_sheet`), and every other limit
+moves only the stricter way from the person's value (or the default): fewer `encoders` at once, a larger
+`disk_floor_gb`, a later `stuck_minutes`, a sooner `leftover_idle_minutes`, a shorter `ticket_wait_seconds`, `width`
+on; for a device or tool it may add one, mark it as using the graphics card and add words that find its processes,
+never take a mark or a word away. The values that loosen come only from `config.json` in the private folder (the
+move copies yours there). The catalog (`catalog.json`) is
 read only from the private folder. The service takes its settings file only from the private folder of the board it
-names, and keeps its memory guard's pace in its own memory, so a time or a lock in the shared folder never holds it
-back.
+names, and keeps its memory guard's pace and state (the pressure count, job sizes, the jobs it paused) in its own
+memory, so `guard.json`, `paused.json` or a lock in the shared folder are only hints to it.
 
 **Older builds.** A Studio Lock 4 build from before the private folder reads the person's files from the shared folder.
 Setup adds nothing to a sandbox while one could run: an installed service whose definition differs from today's, a
-service heartbeat or a history row from such a build in the last day, a running process of such a build (a
-dashboard), or an old compiled copy that can't be removed. It says what to finish first; run setup again afterward.
+running process of such a build that uses this board (a dashboard, a service), a history row such a build wrote in
+the last day before the private folder was made (setup says to wait until a day after that row), or an old compiled
+copy that can't be removed. Rows written after the private folder was made don't count: an agent may write the
+history, and a build that is still running shows as a process. It says what to finish first; run setup again
+afterward.
 
 Setup makes the private folder before it adds anything to a sandbox, and refuses (with a note, adding nothing) when
 the shared folder would be the home folder or a drive, or would hold the private folder, studio_lock.py, the Python
@@ -283,9 +301,13 @@ folders now; a folder the person listed before setup stays, and a hint alone nev
 Setup adds the shared folder to `sandbox.filesystem.allowWrite` in `~/.claude/settings.json`, the key Claude Code's
 sandbox setup page documents for letting sandboxed commands write a folder outside the project (for example, a
 tool's cache). It makes the folder first (the page says to create each folder before listing it on Linux and WSL2).
-It also adds the private folder to `sandbox.filesystem.denyWrite` and a `permissions.deny` rule
-`Edit(//<private folder>/**)`, which keeps Claude Code's Edit, Write and NotebookEdit tools out of it (absolute paths
-are written `//path`; on Windows `//c/...`), from the [settings reference](https://code.claude.com/docs/en/settings-reference.md)
+It also adds the private folder and the folders holding studio_lock.py and its Python to
+`sandbox.filesystem.denyWrite` and to `permissions.deny` rules `Edit(//<folder>/**)`, which keep Claude Code's Edit,
+Write and NotebookEdit tools out of them (absolute paths are written `//path`; on Windows `//c/...`), and
+`person.key` to `sandbox.filesystem.denyRead`. Only that file is hidden from reads: Studio Lock inside the sandbox
+must still read the mode, the lockdown and the person's settings, which it then trusts without the key because no
+sandbox can write that folder (hiding the whole folder would make every sandboxed command see no lockdown and no
+mode, which loosens). The keys are from the [settings reference](https://code.claude.com/docs/en/settings-reference.md)
 and [permissions](https://code.claude.com/docs/en/permissions.md) pages (checked 2026-12-17). It changes nothing else
 (it never turns the sandbox on or off). Undo cuts exactly those values when they are still Studio Lock's own. On
 native Windows only the deny rule is added: Claude Code's sandbox runs only on macOS, Linux and WSL2. Hooks run
@@ -326,16 +348,17 @@ spelling of the same check is `version` and `--for pc status`.)
 - Off Windows, group permissions are not judged: a Python or studio_lock.py in a folder its group can change passes.
 - On Windows only the temporary folder is checked. There is no access-list check, so a folder such as one directly
   under `C:\`, which Authenticated Users can change by default, passes.
-- The compiled copy Python keeps beside studio_lock.py (`__pycache__`) isn't checked; setup writes it as one that
-  Python checks against the file's hash, so an edited studio_lock.py is never run stale, but a planted copy in a
-  folder others can write isn't caught by setup.
+- Hooks write no compiled copy beside studio_lock.py, but one already there (`__pycache__`, from an earlier build or
+  from running the file by hand) would still be loaded; setup refuses sandbox folders while studio_lock.py sits where
+  agents work, and the service loads only the compiled copy in the private folder.
 - Setup and undo run as you, with your permissions, as every agent does: they guard against mistakes and planted
   files, not against a program that already runs as you.
 - Without a sandbox, an agent runs as you and can write the private folder too (SECURITY.md). With one, an agent can
   still edit the shared files by hand (the board's queue, the history Studio Lock learns job sizes from), as before;
   what it can't do is write the person's own files.
 - Hooks and the service run studio_lock.py outside every sandbox. Keep it in a folder of its own, not in a project an
-  agent works in; setup says so when it finds itself inside the folder it runs in.
+  agent works in; setup refuses to add sandbox folders when studio_lock.py sits in a git work tree, a Codex project
+  or the folder it runs in, and adds the folders holding studio_lock.py and its Python to Claude Code's denyWrite.
 
 ## Not verified
 

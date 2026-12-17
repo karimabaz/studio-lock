@@ -831,6 +831,9 @@ class SetupAndUndoMore(SetupBase):
             shutil.rmtree(self.home)
             os.makedirs(self.home)
             shutil.rmtree(self.sl_home, True)
+            if hasattr(sl, "private_dir"):
+                shutil.rmtree(sl.private_dir(), True)           # each older build starts before the private folder
+                sl._PRIVATE_TRIED.discard(sl.private_dir())     # (and the first command makes it again)
             self.write(self.h(".claude", "settings.json"), '{\n  "model": "x"\n}\n')
             self.write(self.h(".config", "amp", "AGENTS.md"), "# Mine, no final line break")
             self.write(self.h(".codex", "AGENTS.md"), "\ufeff# Notes\r\nNo final line break")

@@ -20,8 +20,26 @@ order matters. On the studio PC (`C:\B7Dev`, v4 in `C:\B7 Collective\- Apps\Stud
 8. Only then run `studio_lock setup` for the sandboxes. If it says an older build could still run, finish that step
    and run it again.
 
+**Setup may refuse for up to a day after the swap.** If the older build wrote to the board's history in the day
+before step 4 (any booking or release does), setup names the last such row and says "Wait until" a time, a day after
+that row: an agent may still hold a copy of the older build for that long. Make sure every copy the agents, hooks and
+services use is the new one, and run setup again after that time. A refusal that names a running process or the old
+service clears as soon as that process or service stops.
+
+**Use an installed copy, not a git clone.** If studio_lock.py sits in a git work tree (a folder holding `.git`, such
+as a clone of the repo), or in a folder an agent works in (a Codex project, the current folder), setup refuses to add
+sandbox folders: an agent working there could change the file the hooks and the service run. Copy studio_lock.py to
+its own folder (the kit's `C:\B7 Collective\- Apps\Studio Lock\`) and run setup from there.
+
+**Native Windows has no Claude Code sandbox.** Claude Code's sandbox runs on macOS, Linux and WSL2 only, so on native
+Windows setup adds only the deny rules (`permissions.deny` `Edit(...)` for the private folder and Studio Lock's own
+folders); they keep Claude Code's Edit, Write and NotebookEdit tools out, but a command Claude Code runs is not held
+back by them. Codex's sandbox entries apply as written.
+
 **Rollback.** Run `studio_lock setup --undo` first (it takes the sandbox entries out while this build can still
 recognize them), then stop the service, copy the files from the private folder back to where the old build kept them
 (person.key, priorities.json, lockdown.json, phones.json, owner-file.json and audit.jsonl beside the board;
 mode.json, dashboard-settings.json and service-env.json in the home), swap the old studio_lock.py back and reinstall
-its service.
+its service. The guard's "never pause again" list is `guard-allow.json` in the private folder; older builds kept it as
+a flag on each hold, so after the swap run the old build's `studio_lock guard allow` once for each hold that file
+still lists (or the guard may pause those jobs again).
