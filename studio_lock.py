@@ -2713,14 +2713,16 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 9             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+STATS_VERSION = 10            # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
 #                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
 #                               5 to 7 meant different things on two branches (the graphics spill fold on one, the
 #                               redaction of "-" pieces and long runs on the other), so 8 covers both: the learned
 #                               memory of graphics jobs folded without spill, and one rule for pieces joined by "-"
 #                               and long runs everywhere; 9: learning keys redact more (KEY=x, a value after a
 #                               secret's name, quoted values, one 16+ piece mixing letters and digits, %XX decoded)
-#                               and names cut to JOB_MAX carry a tag
+#                               and names cut to JOB_MAX carry a tag; 10: values after " = " and " : ", keys split by
+#                               "\" in the long-string rule, %XX decoded after redaction, and the tool rules
+#                               (ConvertTo-SecureString, gh secret set, openssl, zip, 7z, kubectl --from-literal)
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
@@ -3311,21 +3313,24 @@ def by_whom():
 AGENT_FIELD_MAX = 40
 
 
-MODEL_NAME = re.compile(r"^(?:claude|gpt|o[134]|chatgpt|gemini|gemma|llama|codellama|qwen|qwq|mistral|mixtral|"
+MODEL_NAME = re.compile(r"^(?:[A-Za-z0-9][\w.-]{0,38}/)?(?:[a-z]{2,12}\.){0,2}"
+                        r"(?:claude|gpt|o[134]|chatgpt|gemini|gemma|llama|codellama|qwen|qwq|mistral|mixtral|"
                         r"codestral|devstral|magistral|deepseek|phi|grok|command|kimi|glm|sonar|nova|opus|sonnet|"
-                        r"haiku|granite|olmo|nemotron|starcoder|yi|minimax)(?=[-.:_\d]|$)[a-z0-9.:_-]{0,36}$", re.I)
-#   a model's own name (claude-opus-4-5, gemini-2.5-pro-preview-06-05): a family name, then a separator or a digit
+                        r"haiku|granite|olmo|nemotron|starcoder|yi|minimax)(?=[-.:_@\d]|$)[a-z0-9.:_@-]{0,36}$", re.I)
+#   a model's own name (claude-opus-4-5, gemini-2.5-pro-preview-06-05, Qwen/Qwen3-Coder-480B-A35B-Instruct,
+#   claude-haiku-4-5@20251001, anthropic.claude-sonnet-4-5-20250929-v1:0): a family name, then a separator or a digit
 #   right away ("yikes-horse-..." and "phial-cork-..." are not models), and groups that read like a model's
-MODEL_GROUP = re.compile(r"^(?:\d+|[A-Za-z]+|[A-Za-z][a-z]{2,}\d+[a-z]?|[A-Za-z]\d+[A-Za-z]?"
-                         r"|\d+[A-Za-z]{1,2}\d*[A-Za-z]?|[A-Z]{2,4}\d{1,2})$")
-#   12345678 (a date), opus, Maverick, qwen2, starcoder2, o1, a3b, r1, 70b, 4o, 128k, 8x7b, FP8
+MODEL_GROUP = re.compile(r"^(?:\d+|[a-z]+|[A-Z][a-z]+|[A-Z]{1,5}|[A-Za-z][a-z]{2,}\d+[a-z]?|[A-Za-z]\d+[A-Za-z]?"
+                         r"|\d+[A-Za-z]{1,2}\d*[A-Za-z]?|[A-Za-z]{2,4}\d{1,2})$")
+#   12345678 (a date), opus, Maverick, AWQ, qwen2, starcoder2, o1, a3b, r1, 70b, 4o, 128k, 8x7b, FP8, fp8; a word in
+#   mixed case (QxKzWvTrPm) is not one
 
 
 def _model_group(g):
     """One group of a model's name between "-" and "_": 12 characters or fewer, read like a model's (a word, a number,
     a size, a version) and digits-only or not generated-looking (_random_part), except the short size forms a35b and
     480b, which are hex to _random_part. "Zx81" and "Kq92" (a code in groups) read like none of them."""
-    if len(g) > 12 or not MODEL_GROUP.match(g):
+    if len(g) > 12 or not MODEL_GROUP.match(g) or (g.isdigit() and len(g) > 8):
         return False
     return g.isdigit() or not _random_part(g) or bool(re.match(r"^(?:[A-Za-z]\d+[A-Za-z]|\d+[A-Za-z])$", g))
 
@@ -7962,34 +7967,46 @@ def say(text, **data):
 
 SECRET_VALUE = r"""(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'|\*\*\*(?=[\s,;)}\]"']|$)|[^\s&]+)"""   # a quoted value whole,
 #                                                     a value already hidden (with what follows it kept), or a word
-SECRET_SEP = r"""['"]?(?:[=:]\s*|\s+)"""                     # between a name and its value ('--token' 'abc' too)
+SECRET_SEP = r"""['"]?(?:\s*[=:]\s*|\s+)"""   # between a name and its value: '--token' 'abc', API_KEY = x, a : b
 SECRET_RES = [re.compile(x, re.I) for x in (                # every repeat is bounded: linear time on any text
     r"(bearer\s+)\S+", r"(://)[^/\s:@]+:[^/\s@]+@",
     r"((?<![\w-])(?:proxy-)?authorization\s*:\s*(?:basic|token|digest|negotiate|aws4-hmac-sha256)?\s*)[^\s\"']+",
     r"((?<![\w-])(?:set-)?cookie\s*:\s*)[^\"']+",
-    r"((?<![\w-])(?:--?pass(?:phrase|word)?" + SECRET_SEP + r"|(?:[a-z0-9]+_)*pass(?:word|phrase)?=))" + SECRET_VALUE,
+    r"((?<![\w-])(?:--?pass(?:phrase|word)?" + SECRET_SEP + r"|(?:[a-z0-9]+_)*pass(?:word|phrase)?\s*=\s*))" +
+    SECRET_VALUE,
     #                                                     -pass, --passphrase X, DB_PASS=X (never python's `pass`)
     r"((?<![\w-])--?pw" + SECRET_SEP + ")" + SECRET_VALUE,
     r"((?<![\w-])--?(?:t?otp|mfa)[\w-]{0,20}" + SECRET_SEP + ")" + SECRET_VALUE,   # --otp 123456, --mfa-code X
     r"()\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",               # AWS access key ids
     r"((?<![\w-])(?:--?)?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth|credential|"
-    r"private[_-]?key)[\w-]{0,40}" + SECRET_SEP + ")" + SECRET_VALUE,
+    r"private[_-]?key)[\w-]{0,40}" + SECRET_SEP + ")"
+    r"(?!(?:set|list|ls|get|delete|remove|rm|generic|tls|docker-registry)(?:\s|$))" + SECRET_VALUE,
+    #                                                     (gh secret set NAME, kubectl get secret NAME: a command)
     r"((?<![\w-])--?[\w-]{0,40}key" + SECRET_SEP + ")" + SECRET_VALUE,   # --key, --access-key, --sse-c-key
-    r"((?<![\w-])(?:[a-z0-9]+_)*key=)" + SECRET_VALUE,  # KEY=x, ENCRYPTION_KEY=x, signing_key=x
-    r"""("[\w-]{0,40}?(?:passphrase|session|otp)[\w-]{0,40}"\s*:\s*)""" + SECRET_VALUE,   # JSON: "passphrase": "x"
+    r"((?<![\w-])[\w-]{0,40}?key\s*=\s*)" + SECRET_VALUE,   # KEY=x, ENCRYPTION_KEY = x, AccountKey=x
+    r"((?<![\w-])(?:[a-z0-9]+_)*(?:session(?:_?id)?|cookie|signature|sig)\s*=\s*)" + SECRET_VALUE,   # SESSION_ID=x
+    r"((?:https?|wss?)://)[^/\s:@]{1,200}@",            # a token alone before @ in an address
+    r"()\beyJ[\w-]{4,}\.[\w-]{4,}\.[\w-]*",             # a JWT, whatever the length of its parts
+    r"(-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----).*",     # a private key pasted in: everything after its header
+    r"""("[\w-]{0,40}?(?:passphrase|session|otp|key)[\w-]{0,40}"\s*:\s*)""" + SECRET_VALUE,   # JSON: "key": "x"
+    r"((?<![\w-])ConvertTo-SecureString\s+(?:-String\s+)?)" + SECRET_VALUE,   # PowerShell: the plain text given
+    r"(SetEnvironmentVariable\s*\(\s*['\"][^'\"\n]{0,80}(?:password|passphrase|token|secret|key|credential)"
+    r"[^'\"\n]{0,80}['\"]\s*,\s*)" + SECRET_VALUE,  # [Environment]::SetEnvironmentVariable('DB_PASSWORD','x')
+    r"((?<![\w-])--from-literal(?:=|\s+)[^=\s]{1,100}=)" + SECRET_VALUE,   # kubectl --from-literal=name=x
     r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|AKIA|ASIA)[-_][\w#-]{8,}",
-    r"()[\w+/=#.-]{32,}")]
+    r"()[\w+/\\=#.-]{32,}")]
 SECRET_NAME_ARG = re.compile(                               # a secret's name with no "=": its value is the next word
     r"((?<![\w-])(?:(?:[A-Z0-9]+_)*[A-Z0-9]*(?:TOKEN|SECRET|PASSWORD|PASSPHRASE|KEY|CREDENTIAL)S?(?:_[A-Z0-9]+)*"
     r"|(?:[a-z0-9]+_)+(?:token|secret|password|passphrase|key|credential)s?(?:_[a-z0-9]+)*"
-    r"|(?:token|secret|password|passphrase|key|credential)s?(?:_[a-z0-9]+)+)['\"]?\s+)(?=[^\s*-])" + SECRET_VALUE)
+    r"|(?:token|secret|password|passphrase|key|credential)s?(?:_[a-z0-9]+)+)['\"]?(?:\s*[=:]\s*|\s+))(?=[^\s*=:-])"
+    + SECRET_VALUE)
 
 
 def hide_values_after_secret_names(text):
     """The value right after an ALL_CAPS or snake_case name that holds TOKEN, SECRET, PASSWORD, PASSPHRASE, KEY or
-    CREDENTIAL, with no "=" between them (setx DB_PASSWORD x, set -x DB_TOKEN x, aws configure set
-    aws_secret_access_key x), becomes ***. Lowercase prose ("sort key order") is not a name and stays as it is. The one
-    home of this rule: a copy elsewhere merges into this one."""
+    CREDENTIAL, with a space, "=" or ":" between them (setx DB_PASSWORD x, set -x DB_TOKEN x, aws configure set
+    aws_secret_access_key x, $env:DB_PASSWORD = 'x'), becomes ***. Lowercase prose ("sort key order") is not a name
+    and stays as it is. The one home of this rule: a copy elsewhere merges into this one."""
     return SECRET_NAME_ARG.sub(r"\1***", text)
 
 
@@ -8002,14 +8019,20 @@ TOOL_SECRET_FLAGS = [(re.compile(t, re.I), re.compile(f)) for t, f in (   # flag
     (r"(?<![\w-])(?:docker|podman|helm)(?![\w-])", r"((?<![\w-])login\b[^&|;]*?\s-p\s*)(?=[^\s*])\S+"),
     (r"(?<![\w-])redis-cli(?![\w-])", r"((?<!\S)-a\s+)(?=[^\s*])\S+"),
     (r"(?<![\w-])ssh-keygen(?![\w-])", r"((?<!\S)-[NP]\s+)(?=[^\s*])\S+"),
-    (r"(?<![\w-])smbclient(?![\w-])", r"((?<!\S)(?:-U|--user)(?:\s+|=)[^\s%]*%)(?=[^\s*])\S+"),   # -U user%pw
-    (r"(?<![\w-])lftp(?![\w-])", r"((?<!\S)(?:-u|--user)(?:\s+|=)[^\s,]*,)(?=[^\s*])\S+"))]   # -u user,pw
+    (r"(?<![\w-])smbclient(?![\w-])", r"((?<!\S)(?:-U\s*|--user(?:\s+|=))[^\s%]*%)(?=[^\s*])\S+"),   # -U user%pw
+    (r"(?<![\w-])lftp(?![\w-])", r"((?<!\S)(?:-u|--user)(?:\s+|=)[^\s,]*,)(?=[^\s*])\S+"),   # -u user,pw
+    (r"(?<![\w-])gh(?![\w-])", r"((?<![\w-])secret\s+set\b[^&|;]*?\s(?:--body|-b)(?:\s+|=))(?=[^\s*])"
+                                r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|\S+)"),   # gh secret set NAME --body x
+    (r"(?<![\w-])openssl(?![\w-])", r"((?<!\S)-k\s+)(?=[^\s*])\S+"),                  # openssl enc -k x
+    (r"(?<![\w-])openssl(?![\w-])", r"((?<!\S)-pass(?:in|out)?\s+pass:)(?=[^\s*])\S+"),   # -pass pass:x
+    (r"(?<![\w-])(?:zip|unzip)(?![\w-])", r"((?<!\S)-P\s*)(?=[^\s*])\S+"),             # zip -P x
+    (r"(?<![\w-])(?:7z|7za|7zr|rar|unrar)(?![\w-])", r"((?<!\S)-p)(?=[^\s*])\S+"))]   # 7z a -px
 REDACT_MAX = 2000
 JOB_MAX = 200
 
 
 NAME_BREAKS = re.compile(r"[._/]")
-PATH_BREAKS = re.compile(r"[-._/]")
+PATH_BREAKS = re.compile(r"[-._/\\]")
 NAME_PART = re.compile(r"^(?:[a-z0-9#-]*|[A-Za-z][a-z0-9#]*(?:[A-Z][a-z0-9#]+)*)$")   # lowercase words, a ClassName,
 #                                                                                       or a camelCase name
 
@@ -8058,11 +8081,21 @@ def _piece(m):
 
 def _model_piece(m):
     """A piece of a model's own name (agent_value): kept when every group between "-" and "_" reads like a model's
-    (_model_group), hidden whole otherwise. The 24-character run rule is always on."""
+    (_model_group), hidden whole otherwise. The 24-character run rule is always on. 4 or more groups of digits with
+    nothing but a family name before them (gpt-1234-5678-9012-3456), 4 or more groups mixing letters and digits
+    (claude-a1b-c2d-e3f-g4h), more than one word with a number on it (phi-Abcdefgh1-Abcdefgh2), and 4 or more
+    groups with no digit at all (claude-plain-words-in-a-row) are a code, not a model's version, size and
+    date. The long-string rule does not run on a model's name: these pieces were each checked whole instead."""
     w = m.group(0)
     if "*" in w:
         return w
-    if ALNUM_RUN.search(w) or not all(_model_group(g) for g in re.split(r"[-_]", w) if g):
+    groups = [g for g in re.split(r"[-_]", w) if g]
+    digits = [g.isdigit() for g in groups]
+    mixed = sum(1 for g in groups if re.search(r"\d", g) and re.search(r"[A-Za-z]", g))
+    worded = sum(1 for g in groups if re.match(r"^[A-Za-z][a-z]{2,}\d", g))      # qwen3, starcoder2: once at most
+    if (ALNUM_RUN.search(w) or not all(_model_group(g) for g in groups) or mixed >= 4 or worded > 1
+            or (sum(digits) >= 4 and all(digits[1:])) or (len(groups) >= 4 and not any(map(re.compile(r"\d").search,
+                                                                                            groups)))):
         return "***"
     return w
 
@@ -8078,7 +8111,7 @@ def _long(m, names):
     w = m.group(0)
     if not names or "//" in w:                          # an address: its path may hold the secret
         return "***"
-    if "." in w or "/" in w:                            # a path or a dotted name: its "-" parts are checked too
+    if "." in w or "/" in w or "\\" in w:             # a path or a dotted name: its "-" parts are checked too
         parts = PATH_BREAKS.split(w)
     elif "_" in w:
         parts = NAME_BREAKS.split(w)
@@ -8089,7 +8122,7 @@ def _long(m, names):
     return "***"
 
 
-TAIL_RUN = re.compile(r"[\w+/=#.-]+$")
+TAIL_RUN = re.compile(r"[\w+/\\=#.-]+$")
 
 
 JOB_TAG = re.compile(r" \[~[a-z]{6}\]$")                # a job's tag, always last: " [~abcdef]"
@@ -8126,8 +8159,9 @@ def _job_tag_key():
     """A random key beside the board, private (0600; on Windows, the person's own profile folder), shared by every
     Studio Lock 4 that uses this board. Made in one go (a temporary file linked into place, never over one already
     there), read again briefly while another process is making it, and made again if it is damaged: read once more
-    just before it is moved aside, and moved only if it still holds the same damaged bytes (never a good key another
-    process wrote meanwhile). Kept in memory while the file stays the same file (a new one is read). None, said once
+    just before it is moved aside, and moved only if it still holds the same damaged bytes (this narrows, but can't
+    close, the moment in which another process could write a good key in its place). Kept in memory while the file
+    stays the same file (same path, device, inode, size and times; a new one is read). None, said once
     in the history, when it can't be had (then names that redaction changed carry no tag)."""
     p = person_path("job-names.key")
     if _TAG_KEY["key"] and _TAG_KEY["id"] is not None and _key_file_id(p) == _TAG_KEY["id"]:
@@ -8227,18 +8261,19 @@ def redact(text, names=False, pieces=True):
     """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
     URL, the value after a token, key or password flag or name, mysql's -pPASSWORD, sshpass's -p PASSWORD, well-known
     key prefixes, pieces that look generated, and any long unbroken string (with `names`, not a file or class name: see
-    _long). Text that holds %XX is read decoded once as well: when the decoded text has something to hide, it is what
-    comes back, redacted. Long text is cut first, so this stays fast. `pieces`: False skips the piece rule, "model"
-    reads pieces as a model's own name (agent_value)."""
+    _long). The redacted text, when it holds %XX, is read decoded once as well: when the decoded text has something
+    more to hide, it is what comes back, redacted (what was hidden before decoding stays hidden). Long text is cut
+    first, so this stays fast. `pieces`: False skips the piece rule, "model" reads pieces as a model's own name
+    (agent_value)."""
     full, tag = _tag_split(text)
     if tag:                                             # a job's tag is never taken for a secret
         return redact(full, names=names, pieces=pieces) + tag
     out = _redact_plain(full, names, pieces)
-    if "%" in full:
-        dec = _percent_decoded(full)
-        if dec != full:
+    if "%" in out:                                      # decoded after redaction: what is hidden stays hidden
+        dec = _percent_decoded(out)
+        if dec != out:
             got = _redact_plain(dec, names, pieces)
-            if got != dec:                              # an encoded secret (or one beside it): the decoded, redacted
+            if got != dec:                              # an encoded secret: the decoded text, redacted
                 return got
     return out
 
@@ -8252,7 +8287,8 @@ def _redact_plain(full, names, pieces):
     text = hide_values_after_secret_names(text)
     if pieces:                                          # pieces first: a path keeps its other parts readable
         text = PIECE.sub(_model_piece if pieces == "model" else _piece, text)
-    text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
+    if pieces != "model":                               # a model's name: each of its pieces was checked whole
+        text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
     if MYSQL_RE.search(text):
         text = MYSQL_PASSWORD_RE.sub(r"\1***", text)
     if SSHPASS_RE.search(text):

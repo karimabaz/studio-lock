@@ -936,8 +936,9 @@ class FinalCheckOfAbeee5b(InHome):
             self.assertEqual(len(calls), 1)
 
     def test_no_learned_cache_from_an_earlier_meaning_is_reused(self):
-        """STATS_VERSION 9: 5 to 7 meant different rules on two branches, 8 redacted learning keys more loosely."""
-        for v in (5, 6, 7, 8):
+        """STATS_VERSION 10: 5 to 7 meant different rules on two branches; 8 and 9 redacted learning keys more
+        loosely."""
+        for v in (5, 6, 7, 8, 9):
             hp = os.path.join(self.home, "history.jsonl")
             if os.path.exists(hp):
                 os.remove(hp)
@@ -952,6 +953,103 @@ class FinalCheckOfAbeee5b(InHome):
                            "head": "", "stats": old}, f)
             sl._STATS.clear()
             self.assertIsNone(sl.learned_v4("a", "ai", "chat", None), v)
+
+
+FAKE40 = "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY00"     # a fake key, never a real one
+
+
+class FinalCheckOfAd298cd(InHome):
+    """The final check of ad298cd: each finding with a test that fails without its fix (fake values only)."""
+    POWERSHELL = ["$env:DB_PASSWORD = 'q1w2e3r4'", '$env:GITHUB_TOKEN = "q1w2e3r4"', "$env:API_KEY = q1w2e3r4",
+                  "API_KEY = q1w2e3r4", "--token = q1w2e3r4", "password : q1w2e3r4", "KEY = q1w2e3r4",
+                  "DB_PASSWORD : q1w2e3r4", "setx DB_PASSWORD = q1w2e3r4"]
+
+    def test_1_a_space_before_equals_or_colon_never_shows_the_value(self):
+        for text in self.POWERSHELL:
+            self.assertNotIn("q1w2e3r4", sl.redact(text, names=True), text)
+            j = sl.job_name(text)
+            self.assertNotIn("q1w2e3r4", j, text)
+            self.assertEqual(sl.job_name(j), j, text)
+            if re.search(r"[A-Z]_?(?:PASSWORD|TOKEN|KEY)|^KEY", text):   # the helper alone: names, never prose
+                self.assertNotIn("q1w2e3r4", sl.hide_values_after_secret_names(text), text)
+        self.assertEqual(sl.redact("$env:DB_PASSWORD = 'q1w2e3r4'", names=True), "$env:DB_PASSWORD = ***")
+
+    def test_1_powershell_style_end_to_end_into_the_history(self):
+        for text in self.POWERSHELL[:4]:
+            code, out = self.cli("run", "--owner", "a", "--job", text, "--minutes", "1", "--", sys.executable, "-c",
+                                 "pass")
+            self.assertEqual(code, 0, out)
+            code, out = self.cli("run", "--owner", "a", "--minutes", "1", "--", sys.executable, "-c", "pass", text)
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("q1w2e3r4", out)
+        history = read(os.path.join(self.home, "history.jsonl"))
+        self.assertIn("DB_PASSWORD", history)                       # the names were stored: the values were not
+        self.assertNotIn("q1w2e3r4", history)
+
+    def test_2_decoding_never_shows_what_was_hidden_before_it(self):
+        for text in ("deploy --token%3Dabc C:\\x\\Ab3dEf7hIj%2FKl9nOp1rSt",
+                     "deploy --token%3Dabc Ab3dEf7hIj%2FKl9nOp1rSt", "x%2F--password%3Dq1w2e3r4"):
+            for out in (sl.redact(text, names=True), sl.job_name(text)):
+                self.assertNotIn("Ab3dEf7hIj", out, text)
+                self.assertNotIn("Kl9nOp1rSt", out, text)
+                self.assertNotIn("q1w2e3r4", out, text)
+        self.assertEqual(sl.redact("https%3A%2F%2Fu%3Aq1w2e3r4%40host", names=True).count("q1w2e3r4"), 0)
+
+    def test_3_a_key_split_by_backslashes_hides_and_windows_paths_stay_readable(self):
+        for size in (8, 4):
+            text = "deploy C:\\keys\\" + "\\".join(FAKE40[i:i + size] for i in range(0, 40, size))
+            out = sl.job_name(text)
+            self.assertNotIn(FAKE40[8:16], out, text)
+            self.assertNotIn(FAKE40[24:32], out, text)
+        for name in ("deploy C:\\Users\\Karim\\source\\repos\\lumin-reader\\build.ps1",
+                     "type C:\\Users\\Karim\\AppData\\Local\\B7\\job-names.key",
+                     "dotnet test C:\\B7Dev\\base\\tests\\Integration.Tests\\bin\\Release\\net8.0\\"
+                     "Integration.Tests.dll",
+                     "python C:\\B7Dev\\studio-lock\\tests\\test_v4_integrations.py",
+                     "msbuild C:\\src\\MyCompany.Product.Core\\MyCompany.Product.Core.csproj",
+                     "run \\\\server\\share\\builds\\nightly\\app-release.apk",
+                     "deploy C:\\Program Files\\Android\\Android Studio\\bin\\studio64.exe"):
+            self.assertEqual(sl.redact(name, names=True), name)
+            self.assertEqual(sl.job_name(name), name)
+
+    def test_4_a_smbclient_password_glued_to_u_hides(self):
+        for text in ("smbclient -Uuser%q1w2e3r4 //h/s", "smbclient -U user%q1w2e3r4 //h/s",
+                     "smbclient //h/s --user=user%q1w2e3r4"):
+            self.assertNotIn("q1w2e3r4", sl.job_name(text), text)
+
+    def test_5_tool_and_shell_forms_hide_their_value(self):
+        for text in ("$pw = ConvertTo-SecureString 'q1w2e3r4' -AsPlainText -Force",
+                     "[Environment]::SetEnvironmentVariable('DB_PASSWORD','q1w2e3r4')",
+                     "[Environment]::SetEnvironmentVariable('MY_TOKEN', 'q1w2e3r4', 'User')",
+                     "gh secret set FOO --body q1w2e3r4", "gh secret set FOO -b q1w2e3r4",
+                     "kubectl create secret generic x --from-literal=pw=q1w2e3r4",
+                     "openssl enc -k q1w2e3r4", "openssl enc -pass pass:q1w2e3r4", "zip -P q1w2e3r4 x.zip f",
+                     "unzip -P q1w2e3r4 x.zip", "7z a -pq1w2e3r4 x.7z", "rar a -pq1w2e3r4 x",
+                     "export SESSION_ID=q1w2e3r4", "export COOKIE=q1w2e3r4", '{"key":"q1w2e3r4"}',
+                     "az AccountKey=q1w2e3r4", "git clone https://q1w2e3r4@github.com/x/y",
+                     "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.q1w2e3r4",
+                     "-----BEGIN RSA PRIVATE KEY----- q1w2e3r4"):
+            j = sl.job_name(text)
+            self.assertNotIn("q1w2e3r4", j, text)
+            self.assertEqual(sl.job_name(j), j, text)
+        self.assertTrue(sl.job_name("gh secret set FOO --body q1w2e3r4").startswith("gh secret set FOO --body ***"))
+        self.assertTrue(sl.job_name("kubectl create secret generic x --from-literal=pw=q1w2e3r4").startswith(
+            "kubectl create secret generic x --from-literal=pw=***"))
+
+    def test_6_model_names_read_whole_and_codes_in_their_shape_hide(self):
+        for m in ("llama-4-maverick-17b-128e-instruct-fp8", "Qwen/Qwen3-Coder-480B-A35B-Instruct",
+                  "meta-llama/Llama-3.3-70B-Instruct", "claude-haiku-4-5@20251001", "gpt-4.1-nano-2025-04-14",
+                  "Qwen3-235B-A22B-Thinking-2507", "sonar-reasoning-pro", "o4-mini-deep-research",
+                  "gemma2:27b-instruct-q4_0", "claude-3-5-sonnet-20241022", "gpt-oss-120b"):
+            self.assertEqual(sl.agent_value(m), m)
+        self.assertEqual(sl.agent_value("anthropic.claude-sonnet-4-5-20250929-v1:0"),
+                         "anthropic.claude-sonnet-4-5-20250929-v1:0"[:sl.AGENT_FIELD_MAX])
+        for code in ("gpt-1234-5678-9012-3456", "claude-12345678-1234-1234-1234-1234",
+                     "gpt-QxKzWvTrPm-NbLkJhGf-DsAq",
+                     "claude-a1b-c2d-e3f-g4h-i5j-k6l", "nova-1a-2b-3c-4d-5e-6f-7a-8b-9c",
+                     "phi-Abcdefgh1-Abcdefgh2-Abcdefgh3", "claude-correct-horse-battery-staple",
+                     "qwen-123456789012-123456789012-12"):
+            self.assertEqual(sl.agent_value(code), "***", code)
 
 
 class ReportFilesSettle(InHome):
