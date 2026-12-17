@@ -1,6 +1,7 @@
 """Studio Lock 4, milestone 5b: `setup` and `setup --undo` for AI agent tools, and the hooks they add. Run: python -m
 unittest discover tests. Every test runs with HOME, USERPROFILE and APPDATA pointing at a throwaway folder, so nothing
 is written to the real home; the person's typed word is stood in for with a patch, as in the other tests."""
+import hashlib
 import io
 import json
 import os
@@ -958,15 +959,28 @@ class SetupAndUndoMore(SetupBase):
         self.assertIn(sl._setup_key(p), sl.setup_manifest()["files"])
         self.assertIn(sl.SETUP_BLOCK_BEGIN, self.read(p))
 
-    def test_hooks_load_a_hash_checked_compiled_copy(self):
+    def test_the_service_loads_a_hash_checked_compiled_copy_from_the_private_folder_only(self):
         import importlib.util
+        beside = os.path.dirname(importlib.util.cache_from_source(sl.SCRIPT_FILE))
+
+        def look():
+            if not os.path.isdir(beside):
+                return None
+            out = {}
+            for n in os.listdir(beside):
+                with open(os.path.join(beside, n), "rb") as f:
+                    out[n] = hashlib.sha256(f.read()).hexdigest()
+            return out
+        had = look()
         self.run_setup(tools=["claude"], yes=True)
-        pyc = importlib.util.cache_from_source(sl.SCRIPT_FILE)
-        if not os.access(os.path.dirname(pyc), os.W_OK):
-            self.skipTest("the folder beside studio_lock.py can't be written here")
-        with open(pyc, "rb") as f:
-            head = f.read(8)
-        self.assertEqual(int.from_bytes(head[4:8], "little"), 3)               # hash-based, checked on every load
+        self.assertEqual(look(), had)                                           # nothing written beside it
+        if hasattr(sl, "boot_cache_dir"):
+            found = [os.path.join(r, f) for r, _, fs in os.walk(sl.boot_cache_dir()) for f in fs
+                     if f.startswith("studio_lock.")]
+            self.assertTrue(found)
+            with open(found[0], "rb") as f:
+                head = f.read(8)
+            self.assertEqual(int.from_bytes(head[4:8], "little"), 3)           # hash-based, checked on every load
 
     def test_files_it_cant_read_safely_are_left_alone(self):
         jsonc = '{\n  // a comment\n  "hooks": {}\n}\n'

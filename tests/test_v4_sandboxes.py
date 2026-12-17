@@ -790,11 +790,14 @@ class SecondReviewSetup(SandboxSetupBase):
         code, out = self.run_setup(tools=["claude"], yes=True, service=False)
         self.assertEqual(code, 0, out)
         s = json.loads(self.read(self.h(".claude", "settings.json")))
-        deny = s["sandbox"]["filesystem"]["denyWrite"]
         for d in (sl.private_dir(), os.path.dirname(sl._real_script()), os.path.dirname(sl._real_exe())):
-            self.assertIn(d, deny)
             self.assertIn(sl.claude_deny_rule(d), s["permissions"]["deny"])
-        self.assertEqual(s["sandbox"]["filesystem"]["denyRead"], [os.path.join(sl.private_dir(), "person.key")])
+            if os.name != "nt":                                 # native Windows: no sandbox, the deny rules only
+                self.assertIn(d, s["sandbox"]["filesystem"]["denyWrite"])
+        if os.name != "nt":
+            self.assertEqual(s["sandbox"]["filesystem"]["denyRead"], [os.path.join(sl.private_dir(), "person.key")])
+        else:
+            self.assertNotIn("sandbox", s)
         self.assertNotIn("which no sandbox may write", out)
         self.run_setup(undo=True, yes=True, service=False)
         self.assertEqual(self.read(self.h(".claude", "settings.json")), "{}\n")
