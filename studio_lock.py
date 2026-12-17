@@ -6944,6 +6944,18 @@ FORWARDED_KEYS = frozenset((   # what run_watched measures, and nothing else, ma
     "daemon_mem_gb", "mem_emergency", "gpu_mem_gb", "gpu_spill_gb", "gpu_neighbor", "disk_gb", "paused_run",
     "peak_cores", "left_running", "gpu_avg", "gpu_max", "diag_commit_gb", "diag_daemon_growth_gb",
     "diag_working_set_gb", "diag_gpu_dedicated_gb", "diag_gpu_shared_gb"))
+FORWARDED_FLAGS = frozenset(("gpu_multi", "disk_shared"))   # passed on only as exactly true
+FORWARDED_MAX = 1e15            # a number past this is no measurement (and too big for a float to check)
+
+
+def _forwarded_ok(k, v):
+    if k in FORWARDED_FLAGS:
+        return v is True
+    if k not in FORWARDED_KEYS or isinstance(v, bool):
+        return False
+    if isinstance(v, int):
+        return abs(v) < FORWARDED_MAX
+    return isinstance(v, float) and math.isfinite(v) and abs(v) < FORWARDED_MAX
 
 
 def forwarded_measurements():
@@ -6951,11 +6963,11 @@ def forwarded_measurements():
     (None, None)."""
     try:
         d = json.loads(os.environ.pop("STUDIO_LOCK_MEASURED", "") or "{}")
-        m = {k: v for k, v in (d.get("measured") or {}).items()
-             if k in FORWARDED_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+        m = {k: v for k, v in (d.get("measured") or {}).items() if _forwarded_ok(k, v)}
         code = d.get("exit_code")
-        return (code if isinstance(code, int) else None), (m or None)
-    except (ValueError, AttributeError):
+        return (code if isinstance(code, int) and not isinstance(code, bool) and abs(code) < 2 ** 32 else None), (
+            m or None)
+    except (ValueError, AttributeError, TypeError, OverflowError):
         return None, None
 
 
@@ -7987,6 +7999,12 @@ def job_extra(a):
             else None, "agent_info": agent_info(a.owner, own=True, a=a)}
 
 
+def run_info(a, h, cmd_key):
+    """What run_watched is told about a booked job, the same for `run` and a ticket's runner."""
+    return {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu"), "gpu_card": h.get("gpu_card"),
+            "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key)}
+
+
 def run_command(cfg, a, command):
     try:
         cmd_key = zero_flags(a, command)
@@ -8046,8 +8064,7 @@ def run_command(cfg, a, command):
            h["id"], a.owner, wtext), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
         cpu=asked_cpu(h), mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"),
         width=w["set"] if w else None)
-    info = {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu"), "gpu_card": h.get("gpu_card"),
-            "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key)}
+    info = run_info(a, h, cmd_key)
     code, measured, outcome, t0 = None, None, "stopped", time.time()
     try:
         code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid, info.get("token")),
@@ -9087,11 +9104,7 @@ def run_ticket(tid, command):
                     x.update(job_pid=pid, job_pid_start=t["job_pid_start"], pid=pid, pid_start=t["job_pid_start"],
                              job_token=t["job_token"])
             save_board(b)
-    info, code, measured, outcome, t0 = {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu"),
-                                         "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job,
-                                                                          t.get("cmd_key"))}, None, \
-        None, "stopped", \
-        time.time()
+    info, code, measured, outcome, t0 = run_info(a, h, t.get("cmd_key")), None, None, "stopped", time.time()
     out = os.fdopen(append_fd(ticket_file(tid, "log")), "ab")
     try:
         code, measured = run_watched(command, v4=v4, info=info, out=out, on_start=started,
