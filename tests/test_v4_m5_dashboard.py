@@ -100,7 +100,7 @@ class Views(Page):
             code, body = self.http(route)
             self.assertEqual(code, 200, body)
         self.assertEqual(json.loads(self.http("/api/status")[1])["dashboard"],
-                         {"reorder": False, "terminal": False, "launch": False})
+                         {"reorder": False, "terminal": False})
         got = json.loads(self.http("/api/cleanup")[1])
         self.assertIsInstance(got["leaks"], list)
         self.assertIsNone(got["disk"])                                 # the disk is looked at only when asked

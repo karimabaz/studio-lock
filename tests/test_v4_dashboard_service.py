@@ -1,11 +1,12 @@
 """Studio Lock 4: the dashboard with no window to keep open. `dashboard` returns at once and the page lives in the
-service or a small background page process, reused only after checking who serves it; `dashboard --open` always
-starts a fresh page of its own and hands it a one-time launch code through a pipe; reordering needs a launch the
-person confirmed at their own terminal (`--open --reorder`), which nothing over HTTP can start; background processes
-run isolated with an environment Studio Lock builds; logs never follow links or block on pipes; sessions with a grant
-are never pushed out and new ones are limited; the two shortcuts and their undo on each system; the service starting
-on the first claim, for this login only and only on the person's own files; Break the glass never happens from the
-page; and the page's tooltips. Run: python -m unittest discover tests."""
+service or a small background page process, reused only after checking it is Studio Lock's own (its exact arguments,
+and its key); `dashboard --open` always starts a fresh page of its own; reordering needs the person's reorder launch:
+its console takes the two words the person's own page shows, and nothing in an address, a file or a pipe another
+process can open carries a grant; background processes run isolated (-I -S) with an environment Studio Lock builds;
+logs never follow links, hard links or block on pipes; sessions with a grant are never pushed out and new ones are
+limited; the two shortcuts and their undo on each system; the service starting on the first claim, for this login
+only and only on the person's own files; Break the glass never happens from the page; and the page's tooltips.
+Run: python -m unittest discover tests."""
 import json
 import os
 import re
@@ -129,7 +130,7 @@ class Background(Base, Http):
         self.assertEqual((d["key"], d["port"], d["by"]), (key, self.port, "page"))
         self.assertTrue(sl.pid_alive(d["pid"]))         # the page lives on in its own process
         code, body = self.http("/api/alive", token=key)
-        self.assertEqual((code, json.loads(body)), (200, {"ok": True, "grant": False}))
+        self.assertEqual((code, json.loads(body)), (200, {"ok": True, "pid": d["pid"], "grant": False}))
         code, out2 = self.cli("dashboard", "--port", str(self.port), timeout=60)
         self.assertEqual(code, 0, out2)
         self.assertIn("already open", out2)
@@ -146,6 +147,7 @@ class Background(Base, Http):
             with open("/proc/%d/cmdline" % d["pid"], "rb") as f:
                 cmd = f.read().split(b"\0")
             self.assertIn(b"-I", cmd)
+            self.assertIn(b"-S", cmd)
             with open("/proc/%d/environ" % d["pid"], "rb") as f:
                 env = dict(x.split(b"=", 1) for x in f.read().split(b"\0") if b"=" in x)
             for k in (b"PYTHONPATH", b"STUDIO_LOCK_CONFIG", b"DISPLAY", b"CLAUDECODE"):
@@ -180,7 +182,7 @@ class Background(Base, Http):
                  "print(json.dumps(codes))\n")
         p = subprocess.run([sys.executable, "-c", agent, os.path.join(self.home, sl.DASH_PAGE)], capture_output=True,
                            text=True, timeout=60, env=dict(self.env, CLAUDECODE="1"))
-        self.assertEqual(json.loads(p.stdout), [403, 403, 403, 403, 403, 403, 403, 409], p.stderr)
+        self.assertEqual(json.loads(p.stdout), [403] * 8, p.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.home, "priorities.json")))
 
     def test_the_page_closes_by_itself_after_no_visit(self):
@@ -217,8 +219,118 @@ class Background(Base, Http):
         self.assertIsNone(self.page_record())           # its key stays in its terminal
 
 
+DRIVER = r"""
+import json, os, re, sys, urllib.request, urllib.error
+sys.path.insert(0, sys.argv[3])
+import studio_lock as sl
+sl.agent_here = lambda: None                            # the person's own console (tests may run inside an agent)
+mode, port = sys.argv[1], int(sys.argv[2])
+o = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+opened, st = [], {}
+
+
+def page(url):
+    html = o.open(url).read().decode()
+    return re.search(r'SESSION = "([^"]*)"', html).group(1), re.search(r'CHECK = "([^"]*)"', html).group(1)
+
+
+def ask(prompt, secs):
+    st["mine"], st["agents"] = page(opened[-1]), page(opened[-1])   # the person's tab, and an agent's own load
+    st["prompt"] = prompt
+    if mode == "right":
+        return "  " + st["mine"][1].upper() + " "
+    return "zinnia zinnia" if "zinnia zinnia" not in (st["mine"][1], st["agents"][1]) else "acorn acorn"
+
+
+def post(base, key, sid, body):
+    r = urllib.request.Request(base + "/api/settings", data=json.dumps(body).encode(), method="POST", headers={
+        "x-studio-token": key, "x-studio-session": sid, "origin": base, "content-type": "application/json"})
+    try:
+        return o.open(r).status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except OSError:
+        return None
+
+
+rc = sl.dashboard_reorder_launch(sl.config_path(), port, opener=lambda u: opened.append(u) or True, ask=ask)
+url = opened[-1]
+base, key = url.split("/?t=")[0], url.split("/?t=")[1]
+out = {"rc": rc, "url": url, "prompt": st.get("prompt"), "checks": [st["mine"][1], st["agents"][1]],
+       "mine": post(base, key, st["mine"][0], {"density": "compact"}),
+       "agents": post(base, key, st["agents"][0], {"density": "roomy"}),
+       "launch": json.load(open(sl.path(sl.DASH_LAUNCH)))["pages"][-1]}
+print("RESULT " + json.dumps(out), flush=True)
+"""
+
+
+class Reorder(Base, Http):
+    """The reorder launch: the person's console takes the two words their own page shows."""
+    def setUp(self):
+        super().setUp()
+        self.env["STUDIO_LOCK_DASH_IDLE"] = "600"
+        self.in_home()
+        self.port = free_port()
+        self.addCleanup(kill_launches, self.home)
+
+    def drive(self, mode):
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        f = os.path.join(d, "driver.py")
+        with open(f, "w") as fh:
+            fh.write(DRIVER)
+        p = subprocess.run([sys.executable, f, mode, str(self.port), os.path.dirname(SCRIPT)], capture_output=True,
+                           text=True, timeout=120, env=self.env, cwd=self.cwd, stdin=subprocess.DEVNULL)
+        line = [x for x in p.stdout.splitlines() if x.startswith("RESULT ")]
+        self.assertTrue(line, p.stdout + p.stderr + sl._log_tail(sl.path(sl.DASH_LOG)))
+        return json.loads(line[0][7:]), p.stdout
+
+    def test_the_words_the_persons_page_shows_grant_that_page_only(self):
+        got, out = self.drive("right")
+        self.assertEqual(got["rc"], 0, out)
+        self.assertNotIn("#", got["url"])               # nothing but the page's key in the address
+        a, b = got["checks"]
+        self.assertRegex(a, r"^[a-z]+ [a-z]+$")
+        self.assertNotEqual(a, b)                       # each session its own code
+        self.assertEqual((got["mine"], got["agents"]), (200, 403))
+        self.assertEqual(sl.dashboard_settings()["density"], "compact")
+        self.assertIn("Only type words you see on a page you opened yourself", got["prompt"])
+
+    def test_wrong_words_close_the_page_grant_nothing_and_warn(self):
+        got, out = self.drive("wrong")
+        self.assertEqual(got["rc"], 1)
+        self.assertIn("WARNING", out)
+        self.assertIn(got["mine"], (403, None))         # refused, or the page already closed
+        self.assertIn(got["agents"], (403, None))
+        port = int(got["url"].split(":")[2].split("/")[0])
+        self.assertTrue(wait_for(lambda: socket.socket().connect_ex(("127.0.0.1", port)) != 0, 20))
+        self.assertEqual(sl.dashboard_settings()["density"], "roomy")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() != 0, "Linux, as an ordinary user")
+    def test_no_other_process_can_open_the_pages_pipes(self):
+        got, out = self.drive("right")
+        pid = got["launch"]["pid"]
+        agent = ("import os, sys\nn = 0\nfor fd in ('0', '1', '2', '3', '4', '5', '6'):\n"
+                 "    try:\n        os.close(os.open('/proc/%s/fd/%s' % (sys.argv[1], fd), os.O_RDONLY | os.O_NONBLOCK))\n"
+                 "        n += 1\n    except OSError:\n        pass\nprint(n)\n")
+        p = subprocess.run([sys.executable, "-c", agent, str(pid)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.stdout.strip(), "0", p.stderr)
+
+    def test_an_agent_cant_start_it(self):
+        code, out = self.cli("dashboard", "--open", "--reorder", "--port", str(self.port), env={"CLAUDECODE": "1"},
+                             timeout=60)
+        self.assertEqual(code, 1, out)
+        self.assertIn("not opened for reordering", out)
+        self.assertFalse(os.path.exists(sl.path(sl.DASH_LAUNCH)))
+
+    def test_without_a_real_terminal_it_refuses(self):
+        with mock.patch.object(sl, "agent_here", lambda: None), mock.patch("sys.stdout"):
+            self.assertEqual(sl.dashboard_reorder_launch(sl.config_path(), self.port), 1)
+        self.assertFalse(os.path.exists(sl.path(sl.DASH_LAUNCH)))
+
+
 class Launch(Base, Http):
-    """`dashboard --open`: a fresh page of the launch's own, a one-time code through a pipe and the fragment."""
+    """`dashboard --open`: a fresh page of the launch's own, never one a record names."""
     def setUp(self):
         super().setUp()
         self.env["STUDIO_LOCK_DASH_IDLE"] = "600"
@@ -227,68 +339,68 @@ class Launch(Base, Http):
         self.opened = []
         self.addCleanup(kill_launches, self.home)
 
-    def launch(self, reorder=False, port=None):
-        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), mock.patch("sys.stdout"):
-            code = sl.dashboard_launch(sl.config_path(), port or self.port, reorder=reorder,
+    def launch(self, port=None):
+        with mock.patch("sys.stdout"):
+            code = sl.dashboard_launch(sl.config_path(), port or self.port,
                                        opener=lambda url: self.opened.append(url) or True)
         self.assertEqual(code, 0, sl._log_tail(sl.path(sl.DASH_LOG)))
-        m = re.match(r"^http://127\.0\.0\.1:(\d+)/\?t=([\w-]+)#c=([\w-]+)$", self.opened[-1])
-        return int(m.group(1)), m.group(2), m.group(3)
+        m = re.match(r"^http://127\.0\.0\.1:(\d+)/\?t=([\w-]+)$", self.opened[-1])
+        return int(m.group(1)), m.group(2)
 
-    def test_a_launch_code_works_once_and_carries_no_grant_without_the_persons_word(self):
-        port, key, code = self.launch()
+    def test_a_plain_launch_carries_no_grant_and_isnt_offered_for_reuse(self):
+        port, key = self.launch()
         self.port = port
-        mine, other = self.session(key), self.session(key)
-        st, body = self.http("/api/launch", {"code": code}, token=key, session=mine)
-        self.assertEqual((st, json.loads(body)), (200, {"reorder": False, "launch": True}))
-        self.assertEqual(self.http("/api/launch", {"code": code}, token=key, session=other)[0], 409)
-        self.assertEqual(self.http("/api/settings", {"density": "compact"}, token=key, session=mine)[0], 403)
-        self.assertIsNone(sl.dash_page_record())        # a launch's page is never offered for reuse
+        sid = self.session(key)
+        self.assertEqual(self.http("/api/settings", {"density": "compact"}, token=key, session=sid)[0], 403)
+        self.assertIsNone(sl.dash_page_record())
         rec = sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"][-1]
-        self.assertTrue(sl.page_process_ok(rec))
-
-    def test_a_confirmed_launch_lets_that_page_reorder_and_no_other(self):
-        port, key, code = self.launch(reorder=True)
-        self.port = port
-        mine, agents = self.session(key), self.session(key)
-        self.assertEqual(json.loads(self.http("/api/alive", token=key)[1])["grant"], True)
-        st, body = self.http("/api/launch", {"code": code}, token=key, session=mine)
-        self.assertEqual(json.loads(body), {"reorder": True, "launch": True})
-        self.assertEqual(self.http("/api/settings", {"density": "compact"}, token=key, session=mine)[0], 200)
-        for sid in (agents, None, "x" * 32):
-            self.assertEqual(self.http("/api/settings", {"density": "roomy"}, token=key, session=sid)[0], 403)
-        self.assertEqual(sl.dashboard_settings()["density"], "compact")
-
-    def test_an_agent_cant_start_the_proof(self):
-        code, out = self.cli("dashboard", "--open", "--reorder", "--port", str(self.port), env={"CLAUDECODE": "1"},
-                             timeout=60)
-        self.assertEqual(code, 1, out)
-        self.assertIn("not opened for reordering", out)
-        self.assertFalse(os.path.exists(sl.path(sl.DASH_LAUNCH)))
+        self.assertTrue(sl.page_process_ok(rec, kinds=("page",)))
 
     def test_a_launch_never_follows_the_page_record(self):
         fake, hits = fake_page_server(self.port)
         self.addCleanup(fake.wait)
         self.addCleanup(fake.kill)
-        sl.write_json(sl.path(sl.DASH_PAGE), {"pid": fake.pid, "start": sl.pid_start(fake.pid),
-                                              "host": socket.gethostname(), "port": self.port, "key": TOKEN})
-        sl.write_json(sl.path(sl.DASH_LAUNCH), {"pages": [{"pid": fake.pid, "start": sl.pid_start(fake.pid),
-                                                           "host": socket.gethostname(), "port": self.port,
-                                                           "key": TOKEN}]})
-        port, key, code = self.launch()
+        for name in (sl.DASH_PAGE, sl.DASH_LAUNCH):
+            rec = {"pid": fake.pid, "start": sl.pid_start(fake.pid), "host": socket.gethostname(), "port": self.port,
+                   "key": TOKEN}
+            sl.write_json(sl.path(name), rec if name == sl.DASH_PAGE else {"pages": [rec]})
+        port, key = self.launch()
         self.assertNotEqual(port, self.port)            # its own page, elsewhere
         self.assertIsNone(fake.poll())                  # a program that isn't Studio Lock's page is never stopped
-        self.assertFalse(os.path.exists(hits))
+        self.assertFalse(os.path.exists(hits))          # nor even asked
 
-    def test_a_confirmed_launch_closes_older_launches_and_an_unconfirmed_one_spares_a_grant(self):
-        p1, k1, _ = self.launch(reorder=True, port=free_port())
-        p2, k2, _ = self.launch(port=free_port())        # an --open (an agent's, say) leaves the grant's page alone
+    def test_a_launch_never_stops_the_service_or_a_studio_lock_lookalike(self):
+        port = free_port()
+        other = os.path.join(tempfile.mkdtemp(), "studio_lock.py")   # same name, another file
+        with open(other, "w") as f:
+            f.write("import time\ntime.sleep(60)\n")
+        for argv in ([sys.executable, other, "dashboard", "--serve"], [sys.executable, SCRIPT, "service", "run",
+                                                                       "--seconds", "60"]):
+            p = subprocess.Popen(argv, env=dict(self.env, STUDIO_LOCK_HOME=tempfile.mkdtemp()), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            time.sleep(0.5)
+            rec = {"pid": p.pid, "start": sl.pid_start(p.pid), "host": socket.gethostname(), "port": port, "key": TOKEN}
+            sl.write_json(sl.path(sl.DASH_LAUNCH), {"pages": [rec]})
+            self.assertEqual(sl.close_older_launches(True), [])
+            self.assertIsNone(p.poll(), argv)
+        self.assertFalse(sl.studio_lock_process(os.getpid()))
+
+    def test_a_reorder_launch_closes_older_launches_and_a_plain_one_spares_a_grant(self):
+        p1, k1 = self.launch(port=free_port())
+        rec1 = sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"][-1]
+        with mock.patch.object(sl, "_local_get", lambda port, route, key, timeout=2.0: (
+                200, {"ok": True, "pid": rec1["pid"], "grant": True}) if port == p1 else _real_get(port, route, key)):
+            p2, k2 = self.launch(port=free_port())      # a plain launch leaves a page with a grant alone
+            self.assertTrue(sl.pid_alive(rec1["pid"]))
         pages = sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"]
         self.assertEqual([x["port"] for x in pages], [p1, p2])
-        self.assertTrue(all(sl.page_process_ok(x) for x in pages))
-        p3, k3, _ = self.launch(reorder=True, port=free_port())
+        self.assertEqual(sl.close_older_launches(True), [])      # what a reorder launch does first
         self.assertTrue(wait_for(lambda: not any(sl.pid_alive(x["pid"]) for x in pages), 20))
-        self.assertEqual([x["port"] for x in sl._read_json(sl.path(sl.DASH_LAUNCH))["pages"]], [p3])
+
+
+_real_get = sl._local_get
 
 
 class Open(Base):
@@ -359,8 +471,9 @@ class Isolation(Base):
 
     def test_isolated_python_and_this_files_own_real_path(self):
         argv = sl.background_command(["dashboard", "--serve"])
-        self.assertEqual(argv[1:4], ["-I", "-X", "utf8"])
-        self.assertEqual(argv[6], os.path.realpath(SCRIPT))
+        self.assertEqual(argv[1:5], ["-I", "-S", "-X", "utf8"])
+        self.assertEqual(argv[7], os.path.realpath(SCRIPT))
+        self.assertEqual(sl.split_argv(argv), (argv[0], argv[7], ["dashboard", "--serve"]))
 
     @unittest.skipIf(os.name == "nt", "file owners and modes are POSIX")
     def test_a_copy_anyone_could_change_is_never_started(self):
@@ -395,6 +508,15 @@ class Logs(Base):
         with open(victim) as f:
             self.assertEqual(f.read(), "keep")
 
+    def test_a_hard_link_is_refused(self):
+        victim = os.path.join(self.home, "victim")
+        with open(victim, "w") as f:
+            f.write("keep")
+        os.link(victim, sl.path(sl.DASH_LOG))
+        self.assertIsNone(sl.open_log(sl.path(sl.DASH_LOG)))
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep")
+
     def test_a_pipe_never_blocks(self):
         os.mkfifo(sl.path(sl.DASH_LOG))
         t0 = time.time()
@@ -418,44 +540,63 @@ class Sessions(Base, Http):
         self.in_home()
         self.port = free_port()
 
+    def test_one_answer_per_launch_and_anything_more_revokes_all(self):
+        s = sl.DashSessions(checks=True)
+        (a, ca), (b, cb) = s.new(), s.new()
+        self.assertTrue(ca and cb and ca != cb)
+        self.assertFalse(s.any_grant())                 # nothing to report before the answer
+        self.assertEqual(s.answer(ca), "granted")
+        self.assertTrue(s.granted(a))
+        self.assertFalse(s.granted(b))
+        self.assertEqual(s.new()[1], None)              # no new codes once answered
+        self.assertEqual(s.answer(cb), "again")
+        self.assertFalse(s.any_grant())
+
+    def test_a_mismatch_revokes_and_ends_the_codes(self):
+        s = sl.DashSessions(checks=True)
+        a, ca = s.new()
+        self.assertEqual(s.answer("not these"), "mismatch")
+        self.assertEqual(s.answer(ca), "again")
+        self.assertFalse(s.granted(a))
+
+    def test_pages_without_a_reorder_launch_have_no_codes(self):
+        self.assertEqual(sl.DashSessions().new()[1], None)
+
     def test_a_granted_session_is_never_pushed_out(self):
-        s = sl.DashSessions()
-        sid = s.new()
-        s.add_code("c" * 32, True)
-        self.assertEqual(s.claim(sid, "c" * 32)[0], 200)
+        s = sl.DashSessions(checks=True)
+        sid, c = s.new()
+        self.assertEqual(s.answer(c), "granted")
         with mock.patch.object(sl, "DASH_SESSIONS_PER_MINUTE", 10 ** 6):
             for _ in range(sl.DASH_SESSIONS_MAX * 3):
                 s.new()
         self.assertTrue(s.granted(sid))
 
-    def test_new_sessions_are_limited_per_minute(self):
+    def test_new_sessions_are_limited_per_minute_but_a_launchs_first_load_is_not(self):
         page = sl.DashPage(sl.config_path(), self.port, TOKEN, "page").open()
         self.addCleanup(page.close)
         got = [self.http("/?t=" + TOKEN, token=None, origin=False)[0] for _ in range(sl.DASH_SESSIONS_PER_MINUTE + 3)]
         self.assertEqual(got.count(200), sl.DASH_SESSIONS_PER_MINUTE)
         self.assertEqual(got[-1], 429)
+        s = sl.DashSessions(checks=True)
+        with mock.patch.object(sl, "DASH_SESSIONS_PER_MINUTE", 0):
+            self.assertIsNotNone(s.new()[0])            # the person's own first load
+            self.assertIsNone(s.new()[0])
 
-    def test_an_old_code_is_refused(self):
-        s = sl.DashSessions()
-        sid = s.new()
-        s.add_code("c" * 32, True)
-        with mock.patch.object(sl.time, "time", lambda: time.monotonic() + 10 ** 10):
-            self.assertEqual(s.claim(sid, "c" * 32)[0], 409)
-        self.assertFalse(s.granted(sid))
-
-    def test_on_a_launched_page_only_the_launch_session_keeps_it_open(self):
-        page = sl.DashPage(sl.config_path(), self.port, TOKEN, "launch", idle=1.0, launched=True).open()
+    def test_on_a_granted_reorder_page_only_the_granted_session_keeps_it_open(self):
+        page = sl.DashPage(sl.config_path(), self.port, TOKEN, "reorder", idle=1.0, record=False).open()
         self.addCleanup(page.close)
-        page.sessions.add_code("c" * 32, False)
-        mine, agents = self.session(), self.session()
-        self.assertEqual(self.http("/api/launch", {"code": "c" * 32}, session=mine)[0], 200)
+        _, html = self.http("/?t=" + TOKEN, token=None, origin=False)
+        mine, code = re.search(r'SESSION = "([^"]+)"', html).group(1), re.search(r'CHECK = "([^"]+)"', html).group(1)
+        agents = self.session()
+        self.assertEqual(page.sessions.answer(code), "granted")
+        self.assertEqual(json.loads(self.http("/api/alive")[1])["grant"], True)
         for _ in range(4):
             time.sleep(0.4)
             self.http("/api/alive", session=mine)
         self.assertFalse(page.idle())
         for _ in range(4):
             time.sleep(0.4)
-            self.http("/api/alive", session=agents)     # keyed, but not the launch's: no say
+            self.http("/api/alive", session=agents)     # keyed, but not the granted session: no say
             self.http("/api/alive")
         self.assertTrue(page.idle())
 
@@ -705,20 +846,18 @@ class Shortcut(unittest.TestCase):
 
 class AsciiTemp(unittest.TestCase):
     def test_a_plain_temp_is_used_as_is(self):
-        with mock.patch.dict(os.environ, {"TEMP": "C:\\Users\\k\\Temp"}):
-            self.assertEqual(sl._ascii_temp(), ("C:\\Users\\k\\Temp", None))
+        d = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, d)
+        if not all(ord(c) < 128 for c in d):
+            self.skipTest("this system's own temp folder isn't plain ASCII")
+        with mock.patch.dict(os.environ, {"TEMP": d}):
+            self.assertEqual(sl._ascii_temp(), d)
 
-    def test_a_temp_with_other_letters_gets_a_plain_one(self):
-        base = tempfile.mkdtemp()
-        self.addCleanup(__import__("shutil").rmtree, base, True)
-        with mock.patch.dict(os.environ, {"TEMP": os.path.join(base, "Zo\u00eb \u674e"), "PROGRAMDATA": base}):
-            got, made = sl._ascii_temp()
-        if made:                                        # (a short 8.3 name may come first on Windows)
-            self.addCleanup(__import__("shutil").rmtree, made, True)
-            self.assertTrue(os.path.isdir(made))
-            self.assertEqual(got, made)
-        if made or all(ord(c) < 128 for c in base):     # a plain folder was found: it is plain ASCII
-            self.assertTrue(all(ord(c) < 128 for c in got), got)
+    def test_never_a_shared_folder_and_none_when_nothing_plain_is_there(self):
+        with mock.patch.dict(os.environ, {"TEMP": "/nowhere/Zo\u00eb \u674e", "TMP": "", "LOCALAPPDATA": "",
+                                          "PROGRAMDATA": tempfile.gettempdir()}):
+            got = sl._ascii_temp()
+        self.assertIsNone(got)
 
 
 class Autostart(Base):
@@ -745,7 +884,7 @@ class Autostart(Base):
             self.assertIsNotNone(self.go())
         argv, env = self.spawned[0]
         self.assertEqual(argv[-2:], ["service", "run"])
-        self.assertEqual(argv[1:4], ["-I", "-X", "utf8"])
+        self.assertEqual(argv[1:5], ["-I", "-S", "-X", "utf8"])
         self.assertIn(sl.SERVICE_BOOT, argv)
         self.assertNotIn("ANTHROPIC_API_KEY", env)
         self.assertIsNone(self.go())                    # once a minute at most
