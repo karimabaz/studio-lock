@@ -2701,9 +2701,10 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 6             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+STATS_VERSION = 7             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
 #                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
-#                               5: names joined by "-" were kept; 6: only inside paths and dotted names
+#                               5: names joined by "-" were kept; 6: only inside paths and dotted names;
+#                               7: one rule for pieces joined by "-" and long runs, everywhere
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
@@ -5617,7 +5618,7 @@ def export_month(month, out=None):
     rows = [r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)]
     m = metrics_compute(rows, "owner")
     jobs = [{"owner": scrub_home(clip(r.get("owner") or "?", 60)), "project": scrub_home(r.get("project")),
-             "job": scrub_home(redact(r.get("job"), names=True))[:80],
+             "job": scrub_home(clip(r.get("job"), 80, names=True)),
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
              "memory_gb": _num(r.get("mem_gb")), "peak_cores": _measured(r, "peak_cores"),
@@ -6781,9 +6782,9 @@ def cmd_fingerprint(cmd):
         for i, x in enumerate([str(x) for x in cmd[:12]]):
             if "://" in x:                              # a URL: only its scheme and host (a webhook or signed URL
                 m = re.match(r"^([a-z][a-z0-9+.-]*://)(?:[^/@\s]*@)?([^/\s?#]*)", x, re.I)   # keeps its secret in
-                x = (m.group(1) + m.group(2)) if m else "***"                                  # the path)
-            elif i:
-                x = redact(x, names=True)               # a secret inside one word, before it is cut to its last part
+                x = redact(m.group(1) + m.group(2), names=True) if m else "***"               # the path)
+            else:                                       # redacted first, then cut and masked: the fingerprint can
+                x = redact(x, names=True)               # never keep what redaction would hide
             if i == 0 or "/" in x or "\\" in x:
                 x = os.path.basename(x.rstrip("/\\")) or x
             if i == 0:
@@ -7423,6 +7424,30 @@ def _random_part(x):
     return (len(x) >= 8 and digits >= 3) or (digits >= 2 and len(re.findall(r"[A-Z]", x)) >= 3)
 
 
+PIECE = re.compile(r"[^/\\.:=@\s]+")     # a piece of text between / \ . : = @ and spaces
+ALNUM_RUN = re.compile(r"[A-Za-z0-9]{24,}")
+
+
+def _piece(m):
+    """One piece, hidden whole when it looks like a secret, whatever surrounds it (bare, in a path, after a dot, in
+    an address without a scheme, before a file's extension): 4 or more groups joined by "-" (a passphrase, a recovery
+    code, a key in groups, a UUID); 2 or 3 groups that look generated or mix letters and digits over 16 or more
+    characters; or any letters-and-digits run of 24 or more. Readability loses to secrets here: a job's tag keeps its
+    identity."""
+    w = m.group(0)
+    if "*" in w:
+        return w
+    groups = [g for g in w.split("-") if g]
+    if len(groups) >= 4 or ALNUM_RUN.search(w):
+        return "***"
+    if len(groups) in (2, 3):
+        joined = "".join(groups)
+        if _random_part(joined) or (len(joined) >= 16 and re.search(r"[A-Za-z]", joined)
+                                    and re.search(r"\d", joined)):
+            return "***"
+    return w
+
+
 def _long(m, names):
     """The long-string rule. With `names` (fingerprints and learning keys), a file or class name such as
     test_payment_gateway_v#.py or com.b7collective.ReaderTest is kept when each of its parts between ".", "_" and "/"
@@ -7475,15 +7500,12 @@ def _job_tag_key():
             if attempt < 10:
                 time.sleep(0.02)                        # another process may be writing it right now
                 continue
-            new, made = secrets.token_hex(32).encode("ascii"), None
-            try:                                        # damaged: made again (in one go, over the damaged one)
-                made = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
-                with os.fdopen(os.open(made, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-                    f.write(new)
-                replace_retry(made, p)
-                log_event("job_key_remade", why="job-names.key was damaged")
-            except OSError:
-                _remove_quiet(made) if made else None
+            aside = p + ".damaged.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+            try:                                        # damaged: moved aside to a fresh name; the next pass makes
+                os.rename(p, aside)                     # a new one with place() (never over a key another process
+                log_event("job_key_remade", why="job-names.key was damaged")   # made meanwhile) and returns what
+            except OSError:                             # is on disk then
+                pass
             continue
         except FileNotFoundError:
             pass
@@ -7531,7 +7553,9 @@ def job_name(raw, shown=None):
         return raw                                      # already a job name: unchanged
     given = shown is not None
     shown = clip(raw if shown is None else shown, JOB_MAX, names=True)
-    if not raw or redact(raw, names=True) == raw and (given or shown == raw[:JOB_MAX]):
+    hid = (redact(raw, names=True) != raw or shown.count("*") > raw.count("*")
+           or redact(shown, names=True) != shown or (not given and shown != raw[:JOB_MAX]))
+    if not raw or not hid:
         return shown                                    # nothing was hidden: no tag
     return clip(shown + job_tag(raw), JOB_MAX, names=True) if job_tag(raw) else shown
 
@@ -7556,6 +7580,7 @@ def redact(text, names=False):
         text = TAIL_RUN.sub("***", text)
     for rx in SECRET_RES[:-1]:
         text = rx.sub(lambda m: (m.group(1) or "") + "***" + ("@" if m.group(0).endswith("@") else ""), text)
+    text = PIECE.sub(_piece, text)                    # pieces first: a path keeps its other parts readable
     text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
     if MYSQL_RE.search(text):
         text = MYSQL_PASSWORD_RE.sub(r"\1***", text)

@@ -580,6 +580,30 @@ class JobIdentity(InHome):
         self.assertTrue(sl.JOB_TAG.search(sl.job_name("/usr/bin/python3 -c pass --token A",
                                                       shown="app: python# -c pass --token ***")))
 
+    def test_run_with_no_job_keeps_paths_that_differ_in_hidden_pieces_apart(self):
+        self.board(holds=[self.hold(60, id="hog", owner="big", job="hog")])
+        for arg in ("./out/release-candidate-android-tv-build-one", "./out/release-candidate-android-tv-build-two",
+                    "/home/u/vault/nuvjkjk-fiyrbpm-mqrqhlx-pbgetex-fzaasmk",
+                    "/home/u/vault/qwhzkpe-rtbvnmx-lkjhgfd-poiuytr-mnbvcxz"):
+            code, out = self.cli("run", "--owner", "a", "--minutes", "5", "--mem", "20", "--wait", "0", "--",
+                                 sys.executable, "-c", "pass", arg)
+            self.assertEqual(code, sl.BUSY, out)
+        queue = [q for q in self.read_board()["queue"] if q.get("owner") == "a"]
+        self.assertEqual(len(queue), 4, [q["job"] for q in queue])
+        self.assertTrue(all(sl.JOB_TAG.search(q["job"]) for q in queue))
+
+    def test_the_export_keeps_the_tag(self):
+        job = sl.job_name("deploy " + "y " * 60 + "--token " + "A" * 20)
+        self.assertTrue(sl.JOB_TAG.search(job))
+        sl.log_event("released", owner="a", job=job, type="build", held_minutes=3, outcome="ok")
+        dest = os.path.join(self.out, "e.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            sl.export_month(sl.iso()[:7], dest)
+        with open(dest, encoding="utf-8") as f:
+            got = json.load(f)["jobs"][0]["job"]
+        self.assertTrue(sl.JOB_TAG.search(got), got)
+        self.assertLessEqual(len(got), 80)
+
     def test_run_with_no_job_keeps_two_commands_apart(self):
         self.board(holds=[self.hold(60, id="hog", owner="big", job="hog")])     # nothing else fits
         for token in ("AAAA1111", "BBBB2222"):
@@ -600,6 +624,9 @@ class JobIdentity(InHome):
             f.write(b"short")                                       # damaged: made again
         again = sl._job_tag_key()
         self.assertTrue(again and again != b"short" and len(again) == 64)
+        with open(p, "rb") as f:
+            self.assertEqual(f.read().strip(), again)               # what it returns is what is on disk
+        self.assertTrue([n for n in os.listdir(self.home) if n.startswith("job-names.key.damaged.")])
         blocker = os.path.join(self.out, "a-file")
         with open(blocker, "w") as f:
             f.write("x")                                            # a key "inside" a file: can't be made
@@ -679,33 +706,110 @@ class ListsRedactBeforeCutting(InHome):
                 self.assertNotIn(self.TOKEN[:10], out.getvalue())
 
 
+def wrapped(x):
+    """A must-redact string as it shows up in real commands: bare, in a path, after a dot, in an address without a
+    scheme, before an extension."""
+    if "://" in x:
+        return [x]
+    return [x, "./x/%s.txt" % x, "a.%s" % x, "host.tld/p/%s" % x, "/tmp/%s.txt" % x]
+
+
+def core(x):
+    """A fragment of the secret that must never show (its last 12 characters, or the path's last part's)."""
+    return x.rstrip("/").split("/")[-1][-12:]
+
+
 class SecretsWinEverywhere(InHome):
-    """Each must-redact string, as a job name, never shows in the report, the report files, /metrics' text, ticket
-    list or the sweep."""
-    def test_every_surface(self):
-        holds = [self.hold(2, id="h%d" % i, owner="a", job=sl.job_name("run " + x)) for i, x in enumerate(MUST_REDACT)]
+    """Each must-redact string, bare and wrapped, as a job name or in a command, never shows in job names, the
+    history, the report, the report files, /metrics, ticket list, the sweep or the export."""
+    ALL = [w for x in MUST_REDACT for w in wrapped(x)]
+
+    def check(self, texts):
+        for x in MUST_REDACT:
+            for t in texts:
+                self.assertNotIn(core(x), t, x)
+
+    def test_every_surface_in_process(self):
+        holds = [self.hold(2, id="h%d" % i, owner="a", job=sl.job_name("run " + w)) for i, w in enumerate(self.ALL)]
+        holds += [self.hold(2, id="j%d" % i, owner="a", job=sl.job_name(w)) for i, w in enumerate(self.ALL)]
         self.board(holds=holds)
-        texts = [json.dumps(sl.shared_report(self.cfg)), sl.report_prometheus(sl.shared_report(self.cfg))]
+        texts = [h["job"] for h in holds]
+        texts += [json.dumps(sl.shared_report(self.cfg)), sl.report_prometheus(sl.shared_report(self.cfg))]
         sl.refresh_report_files(self.cfg, force=True)
         texts += [read(p) for p in sl.report_files()]
-        tickets = [{"id": "t%08x" % i, "state": "waiting", "owner": "a", "job": "run " + x, "created": sl.iso()}
-                   for i, x in enumerate(MUST_REDACT)]
+        tickets = [{"id": "t%08x" % i, "state": "waiting", "owner": "a", "job": "run " + w, "created": sl.iso()}
+                   for i, w in enumerate(self.ALL)]
         with mock.patch.object(sl, "all_tickets", return_value=tickets), \
                 mock.patch.object(sl, "ticket_check", lambda x: x):
             for js in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     sl.ticket_command(mock.Mock(action="list", json=js, id=None), self.cfg)
                 texts.append(out.getvalue())
-        table = {4000 + i: (1, 0, 0.1, "node --headless " + x) for i, x in enumerate(MUST_REDACT)}
+        table = {4000 + i: (1, 0, 0.1, "node --headless " + w) for i, w in enumerate(self.ALL)}
         with mock.patch.object(sl, "proc_table", return_value=table), \
                 mock.patch.object(sl, "leftovers_now", return_value=[]), mock.patch.object(sl, "leaks", return_value=[]):
             for js in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     sl.sweep(js)
                 texts.append(out.getvalue())
-        for x in MUST_REDACT:
-            for t in texts:
-                self.assertNotIn(x[-12:], t, x)
+        texts += [sl.cmd_fingerprint([sys.executable, "-c", "pass", w]) for w in self.ALL]
+        self.check(texts)
+
+    def test_every_surface_from_the_command_line(self):
+        for i, x in enumerate(MUST_REDACT):
+            w = wrapped(x)[i % len(wrapped(x))]
+            code, out = self.cli("run", "--owner", "a", "--job", "deploy " + w, "--minutes", "1", "--", sys.executable,
+                                 "-c", "pass")
+            self.assertEqual(code, 0, out)
+            code, out = self.cli("run", "--owner", "a", "--minutes", "1", "--", sys.executable, "-c", "pass", w)
+            self.assertEqual(code, 0, out)
+        texts = [read(os.path.join(self.home, "history.jsonl"))]
+        for args in (("report",), ("report", "--format", "prometheus"), ("report", "--format", "text"),
+                     ("status", "--json")):
+            texts.append(self.cli(*args)[1])
+        month = sl.iso()[:7]
+        dest = os.path.join(self.out, "export.json")
+        code, out = self.cli("export", "--month", month, "--out", dest)
+        self.assertEqual(code, 0, out)
+        texts.append(read(dest))
+        self.check(texts)
+
+
+class FuzzSecretShapes(InHome):
+    """Random secrets of the shapes the rules name, embedded in random paths and dotted names (a fixed seed)."""
+    def secret(self, rnd):
+        lower = "abcdefghijklmnopqrstuvwxyz"
+        mixed = lower + lower.upper() + "0123456789"
+        kind = rnd.randrange(3)
+        if kind == 0:                                   # 4 to 6 groups joined by "-"
+            return "-".join("".join(rnd.choice(lower + "0123456789") for _ in range(rnd.randint(3, 8)))
+                            for _ in range(rnd.randint(4, 6)))
+        if kind == 1:                                   # 2 or 3 groups, 16+ characters, letters and digits
+            while True:
+                gs = ["".join(rnd.choice(mixed) for _ in range(rnd.randint(6, 10))) for _ in range(rnd.randint(2, 3))]
+                joined = "".join(gs)
+                if len(joined) >= 16 and re.search(r"\d", joined) and re.search(r"[A-Za-z]", joined):
+                    return "-".join(gs)
+        return "".join(rnd.choice(mixed) for _ in range(rnd.randint(24, 40)))   # one long run
+
+    def test_no_fuzzed_secret_survives(self):
+        import random
+        rnd = random.Random(20261217)
+        words = ["src", "tests", "app", "build", "com", "example", "reader", "home", "u", "vault", "tmp", "data"]
+        exts = ["txt", "json", "py", "kt", "log", ""]
+        for _ in range(3000):
+            sec = self.secret(rnd)
+            parts = [rnd.choice(words) for _ in range(rnd.randint(0, 3))] + [sec]
+            sep = rnd.choice(["/", ".", "\\", "/"])
+            text = sep.join(parts) + (("." + rnd.choice(exts)) if rnd.random() < 0.5 and exts else "")
+            text = rnd.choice(["", "./", "/", "host.tld/p/", "a.", "KEY=", "u@"]) + text
+            for out in (sl.redact(text, names=True), sl.redact(text), sl.job_name("run " + text),
+                        sl.cmd_fingerprint([sys.executable, text])):
+                self.assertNotIn(sec, out, text)
+                self.assertNotIn(re.sub(r"\d+", "#", sec), out, text)
+            j = sl.job_name("run " + text)
+            self.assertEqual(sl.job_name(j), j, text)
+            self.assertTrue(sl.JOB_TAG.search(j), (text, j))       # hidden: tagged
 
 
 class ReportFilesSettle(InHome):
