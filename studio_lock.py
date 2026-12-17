@@ -3258,6 +3258,24 @@ def agent_info(owner, own=False, a=None):
         return {"agent": None}
 
 
+AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "cursor": "Cursor",
+                "gemini": "Gemini CLI", "copilot": "GitHub Copilot", "opencode": "OpenCode", "amp": "Amp",
+                "cline": "Cline", "hermes": "Hermes", "openclaw": "OpenClaw", "aider": "Aider", "goose": "Goose"}
+
+
+def ai_fields(info, owner=None):
+    """What the report and the dashboard show about the AI on a job: agent, agent_version, model, effort (each
+    redacted, short, or None) and "ai", one line for people: "Codex \u00b7 gpt-5 \u00b7 high", or "AI unknown". A
+    booking from before agents were kept falls back to the owner's own spelling (claude@app), never a guess."""
+    info = info if isinstance(info, dict) else {}
+    out = {k: agent_value(info.get(k)) for k in ("agent", "agent_version", "model", "effort")}
+    if not out["agent"] and owner:
+        out["agent"] = agent_value(agent_of(owner))
+    name = AGENT_LABELS.get(out["agent"] or "", out["agent"]) or "AI unknown"
+    out["ai"] = " \u00b7 ".join(x for x in (name, out["model"], out["effort"]) if x)
+    return out
+
+
 def agent_fields(info):
     """The history row's agent fields: agent always (None when unknown), the rest only when known."""
     info = info if isinstance(info, dict) else {}
@@ -5284,6 +5302,7 @@ def snapshot(cfg, offers=False):
         out = {"owner": h.get("owner"), "job": shown_job(h.get("job")), "type": h.get("type"),
                "resources": h.get("resources") or [], "cpu": asked_cpu(h), "memory_gb": h.get("mem_gb"),
                "gpu": bool(h.get("gpu")), "since": started, "minutes": round(age, 1)}
+        out.update(ai_fields(h.get("agent_info"), h.get("owner")))   # which AI holds it or waits (report, page)
         if not waiting:
             out["expected_minutes"] = h.get("expected_minutes")
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
@@ -5305,7 +5324,8 @@ def snapshot(cfg, offers=False):
         h = next((h for h in b["holds"] if name in (h.get("resources") or [])), None)
         devices.append({"name": name, "note": entry.get("note", ""), "gpu": bool(entry.get("gpu")),
                         "down": b["down"].get(name, {}).get("why"),
-                        "held_by": {"owner": h["owner"], "job": shown_job(h["job"]), "since": h["started"]}
+                        "held_by": {"owner": h["owner"], "job": shown_job(h["job"]), "since": h["started"],
+                                    "ai": ai_fields(h.get("agent_info"), h.get("owner"))["ai"]}
                         if h else None})
     ds, ident = disk_state(), machine_identity(cfg)
     gfx = gpu_cards() if any(h.get("gpu") for h in b["holds"]) or gpu else {"cards": [], "unified": None}
@@ -5337,7 +5357,8 @@ def snapshot(cfg, offers=False):
         "guard": guard_status(), "service": {"running": bool(service_alive())},
         "settings": {k: setting(k, pr) for k in SETTINGS}, "observe": observing(cfg, pr),
         "observe_until": observe_until(cfg, pr), "lockdown": lockdown(), "phone": phone_summary(),
-        "tickets": [dict({x: t_.get(x) for x in ("id", "state", "owner")}, job=shown_job(t_.get("job"))) for t_ in
+        "tickets": [dict({x: t_.get(x) for x in ("id", "state", "owner")}, job=shown_job(t_.get("job")),
+                         **ai_fields(t_.get("agent_info"), t_.get("owner"))) for t_ in
                     (ticket_check(t_) for t_ in all_tickets(live_only=True)) if t_.get("state") in TICKET_LIVE],
     }
 
@@ -5836,6 +5857,8 @@ def dashboard_why(limit=40):
                 continue
             last[key] = why
         row = {k: r.get(k) for k in WHY_FIELDS if r.get(k) is not None}
+        if r.get("owner"):
+            row["ai"] = ai_fields(r, r.get("owner"))["ai"]
         if "job" in row:
             row["job"] = shown_job(row["job"])
         if why:
@@ -7875,7 +7898,8 @@ def save_priorities(data):
 def agent_here():
     """The agent this command runs inside (from its environment or its parent processes), or None. A marker that
     names no agent (or a person's terminal an agent's editor marks) still counts: the person's checks fail closed."""
-    return detected_agent()[0] or ("an agent" if any_agent_env() else None)
+    weak = next((a for k, a in AGENT_ENV if k in AGENT_WEAK_ENV and os.environ.get(k)), None)
+    return detected_agent()[0] or weak or ("an agent" if any_agent_env() else None)
 
 
 def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does="changes priorities"):
@@ -14034,6 +14058,7 @@ nav .gear { margin-left: auto; }
 .tag::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--c); }
 .who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-weight: 750; }
 .who em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
+.who em.ai { background: none; padding: 2px 0; font-weight: 600; }
 .what { margin: 4px 0 8px; overflow-wrap: anywhere; }
 .meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--soft); font-size: 13px; }
 .time { height: 5px; border-radius: 5px; background: var(--rail); margin-top: 10px; overflow: hidden; }
@@ -14253,7 +14278,8 @@ function rail(node, total, keep, parts, liveUsed, unit) {
 }
 
 function needs(j) { return j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "") + (j.resources && j.resources.length ? ", " + j.resources.join(", ") : ""); }
-function who(j) { const w = el("div", "who", j.owner); w.append(el("em", null, TYPES[j.type] || "Other")); return w; }
+function who(j) { const w = el("div", "who", j.owner); w.append(el("em", null, TYPES[j.type] || "Other"), el("em", "ai", j.ai || "AI unknown")); return w; }
+const whoAi = (r) => r.owner + " (" + (r.ai || "AI unknown") + ")";
 function whyText(j) { return j.why ? cap(j.why) + "." : "No reason written down yet: it was refused before this version kept one."; }
 
 function tag(j, waiting) {
@@ -14294,7 +14320,7 @@ function renderNow(s) {
   list($("running"), s.running, (j) => tag(j, false), "Nothing is running.");
   list($("waiting"), s.waiting, (j) => tag(j, true), "No one is waiting.");
   list($("devices"), s.resources, (d) => {
-    const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", d.held_by.owner] : ["free", "Free"];
+    const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", whoAi(d.held_by)] : ["free", "Free"];
     li.append(el("span", "n", d.name), el("span", "s " + st[0], st[1]), el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
   }, "No devices or tools yet. Run: " + CMD + " detect --write");
@@ -14431,26 +14457,26 @@ function renderWhyNow(s) {
   if (s.mode && s.mode.mode === "paused") out.push(row("New jobs are paused", "Running jobs finish; nothing new starts."));
   if (s.guard && (s.guard.level === "tight" || s.guard.level === "critical")) out.push(row("Memory is " + s.guard.level, cap(s.guard.why) + ". New jobs wait; running ones go on.", "", "bad"));
   for (const j of s.running) {
-    if (j.paused) out.push(row(j.owner + "'s \"" + j.job + "\" is paused, not stopped", cap(j.paused_why) + ". It resumes by itself."));
-    if (j.likely_stuck) out.push(row(j.owner + "'s \"" + j.job + "\" looks stuck", "Almost no processor for " + j.likely_stuck.idle_minutes + " min, often an agent waiting on a question. Studio Lock never stops it."));
+    if (j.paused) out.push(row(whoAi(j) + "'s \"" + j.job + "\" is paused, not stopped", cap(j.paused_why) + ". It resumes by itself."));
+    if (j.likely_stuck) out.push(row(whoAi(j) + "'s \"" + j.job + "\" looks stuck", "Almost no processor for " + j.likely_stuck.idle_minutes + " min, often an agent waiting on a question. Studio Lock never stops it."));
   }
-  for (const j of s.waiting) out.push(row(j.owner + "'s \"" + j.job + "\" waits (#" + j.position + ")", whyText(j), "for " + mins(j.minutes)));
+  for (const j of s.waiting) out.push(row(whoAi(j) + "'s \"" + j.job + "\" waits (#" + j.position + ")", whyText(j), "for " + mins(j.minutes)));
   list($("why-now"), out, (x) => x, "Nothing is held back. Jobs start as soon as they ask.");
 }
 const PAST = {
-  busy: (r) => [r.owner + "'s \"" + r.job + "\" had to wait", r.why],
-  claimed: (r) => [r.owner + "'s \"" + r.job + "\" started", r.waited_minutes ? "after waiting " + mins(r.waited_minutes) : ""],
-  released: (r) => r.why === "break_glass" ? [r.owner + "'s \"" + r.job + "\" was stopped", "the glass was broken"] : [r.owner + "'s \"" + r.job + "\" " + (r.outcome === "failed" ? "failed" : r.outcome === "stopped" ? "was stopped" : "finished"), [r.held_minutes != null ? "ran " + mins(r.held_minutes) : "", r.outcome === "failed" ? r.why : ""].filter(Boolean).join("; ")],
-  guard_pause: (r) => [r.owner + "'s \"" + r.job + "\" was paused, not stopped", r.why],
-  priority_pause: (r) => [r.owner + "'s \"" + r.job + "\" was paused so a more urgent job could start", r.why],
+  busy: (r) => [whoAi(r) + "'s \"" + r.job + "\" had to wait", r.why],
+  claimed: (r) => [whoAi(r) + "'s \"" + r.job + "\" started", r.waited_minutes ? "after waiting " + mins(r.waited_minutes) : ""],
+  released: (r) => r.why === "break_glass" ? [whoAi(r) + "'s \"" + r.job + "\" was stopped", "the glass was broken"] : [whoAi(r) + "'s \"" + r.job + "\" " + (r.outcome === "failed" ? "failed" : r.outcome === "stopped" ? "was stopped" : "finished"), [r.held_minutes != null ? "ran " + mins(r.held_minutes) : "", r.outcome === "failed" ? r.why : ""].filter(Boolean).join("; ")],
+  guard_pause: (r) => [whoAi(r) + "'s \"" + r.job + "\" was paused, not stopped", r.why],
+  priority_pause: (r) => [whoAi(r) + "'s \"" + r.job + "\" was paused so a more urgent job could start", r.why],
   cleanup: (r) => ["Studio Lock stopped " + (r.program || "a program") + " that " + (r.owner || "a job") + "'s job left behind", r.why],
   mode: (r) => ["The mode became " + ({ normal: "Share it", using: "I'm using it", paused: "Pause new jobs" }[r.mode] || r.mode), r.by ? "by " + r.by : ""],
   break_glass: (r) => ["The glass was broken", (r.stopped || 0) + " jobs stopped"],
   restore: () => ["Restored: agents may book jobs again", ""],
-  reorder: (r) => [r.owner + "'s \"" + r.job + "\" was " + (r.why || "moved by you"), "on the dashboard"],
+  reorder: (r) => [whoAi(r) + "'s \"" + r.job + "\" was " + (r.why || "moved by you"), "on the dashboard"],
   down: (r) => [r.resource + " was marked down", r.why],
   up: (r) => [r.resource + " is working again", ""],
-  ticket_canceled: (r) => [r.owner + "'s \"" + r.job + "\" was canceled", ""],
+  ticket_canceled: (r) => [whoAi(r) + "'s \"" + r.job + "\" was canceled", ""],
 };
 async function loadWhy() {
   try {

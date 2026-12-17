@@ -343,3 +343,66 @@ class Grouping(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Dashboard(Rows):
+    HOSTILE = "<img src=x onerror=alert(1)>"
+
+    def report(self):
+        code, out = self.cli("report")
+        self.assertEqual(code, 0, out)
+        return json.loads(out)
+
+    def test_running_waiting_and_tickets_show_which_ai(self):
+        code, out = self.cli("claim", "--owner", "Crescent Lands", "--job", "build", "--minutes", "5", "--pid",
+                             str(os.getpid()), "--model", self.HOSTILE, "--effort", "high",
+                             env={"CODEX_THREAD_ID": "019a"})
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("start", "--owner", "Hail Caesar", "--job", "huge", "--minutes", "5", "--mem", "60",
+                             "--json", "--", sys.executable, "-c", "pass", env={"CURSOR_AGENT": "1"})
+        self.assertEqual(code, 0, out)
+        s = self.report()
+        run = s["running"][0]
+        self.assertEqual((run["agent"], run["model"], run["effort"]), ("codex", self.HOSTILE, "high"))
+        self.assertEqual(run["ai"], "Codex \u00b7 %s \u00b7 high" % self.HOSTILE)   # kept as text: the page escapes
+        self.assertEqual(s["schema"], 1)
+        wait = [j for j in s["waiting"] if j["owner"] == "Hail Caesar"]
+        self.assertTrue(wait, s["waiting"])
+        self.assertEqual((wait[0]["agent"], wait[0]["ai"]), ("cursor", "Cursor"))
+        tk = [t for t in s["tickets"] if t["owner"] == "Hail Caesar"]
+        self.assertEqual(tk[0]["ai"], "Cursor")
+        self.assertNotIn("\u2013", json.dumps(s, ensure_ascii=False))
+        self.assertNotIn("\u2014", json.dumps(s, ensure_ascii=False))
+
+    def test_old_bookings_say_ai_unknown_or_the_owner_spelling(self):
+        self.assertEqual(sl.ai_fields(None, "web-app")["ai"], "AI unknown")
+        self.assertEqual(sl.ai_fields(None, "claude@app")["ai"], "Claude Code")
+        self.assertEqual(sl.ai_fields({"agent": "gemini", "model": "gemini-3-pro"})["ai"], "Gemini CLI \u00b7 gemini-3-pro")
+        self.assertEqual(sl.ai_fields({"model": "o3"}, "web-app")["ai"], "AI unknown \u00b7 o3")
+        self.assertEqual(sl.ai_fields({"agent": "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"})["ai"], "***")
+
+    def test_the_why_view_names_the_ai(self):
+        self.cli("claim", "--owner", "Crescent Lands", "--job", "build", "--minutes", "5", "--pid",
+                 str(os.getpid()), env={"GEMINI_CLI": "1"})
+        self.in_home()
+        rows = [r for r in sl.dashboard_why() if r.get("owner") == "Crescent Lands"]
+        self.assertTrue(rows)
+        self.assertEqual(rows[0]["ai"], "Gemini CLI")
+
+    def test_the_page_shows_the_ai_as_text_never_as_markup(self):
+        page = sl.DASHBOARD_HTML
+        self.assertIn('el("em", "ai", j.ai || "AI unknown")', page)     # el() sets textContent
+        self.assertIn('const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) '
+                      'e.className = cls; if (text != null) e.textContent = text; return e; };', page)
+        self.assertEqual(page.count("innerHTML"), 1)                    # only the fixed drag-handle dots
+        self.assertIn("grip.innerHTML = DOTS", page)
+        self.assertNotIn("insertAdjacentHTML", page)
+        self.assertNotIn("outerHTML", page)
+        self.assertNotIn("document.write", page)
+        import re
+        script = page[page.index("const el = "):]
+        for m in re.finditer(r"\.ai\b", script):                        # every .ai goes into a text argument
+            line = script[script.rfind("\n", 0, m.start()) + 1:script.find("\n", m.end())]
+            self.assertRegex(line, r"(el\(|whoAi|const whoAi|row\()", line)
+        self.assertNotIn("\u2013", page)
+        self.assertNotIn("\u2014", page)
