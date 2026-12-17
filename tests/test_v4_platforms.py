@@ -4,6 +4,7 @@ systems without a systemd user manager, Windows Home, Apple Silicon desktops, an
 Run: python -m unittest discover tests. Each test uses a throwaway folder; nvidia-smi's answers are pinned from what
 NVIDIA documents for these machines and from real machines' output shape."""
 import json
+import math
 import os
 import re
 import shutil
@@ -89,7 +90,7 @@ class NvidiaSharedMemory(Base):
         self.assertEqual((g["cards"], g["unified"]), ([], True))        # the carve-out is no card to book
 
     def test_windows_on_arm_has_no_separate_cards(self):
-        unknown = {GPU_Q: "0, GPU-1, NVIDIA Graphics Device, 8192, 1874, 0\n"}   # a carve-out, by its size
+        unknown = {GPU_Q: "0, GPU-1, NVIDIA Graphics Device, 16303, 1874, 0\n"}
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_encoders", lambda: 0), \
                 mock.patch.object(sl, "_win_gpu_cards", lambda: self.fail("a carve-out read as a card")):
             g = self.smi(unknown, arch="arm64")
@@ -106,6 +107,12 @@ class NvidiaSharedMemory(Base):
             self.assertEqual(([c["id"] for c in g["cards"]], g["unified"]), (["nv0"], False))
             g = self.smi({GPU_Q: "0, GPU-8, NVIDIA N1X, 32768, 410, 0\n"}, arch="arm64")
             self.assertEqual((g["cards"], g["unified"]), ([], True))    # named as the built-in chip: shared
+            for name in ("NVIDIA Graphics Device", "NVIDIA RTX Spark"):  # never a card by size alone
+                g = self.smi({GPU_Q: "0, GPU-9, %s, 32768, 410, 0\n" % name}, arch="arm64")
+                self.assertEqual((g["cards"], g["unified"]), ([], True), name)
+            for name in ("NVIDIA RTX PRO 6000 Blackwell", "NVIDIA RTX A4000", "Quadro RTX 8000"):
+                g = self.smi({GPU_Q: "0, GPU-9, %s, 16376, 410, 0\n" % name}, arch="arm64")
+                self.assertEqual(len(g["cards"]), 1, name)
 
     def test_a_card_reporting_an_error_is_not_shared_memory(self):
         """Review: "[Unknown Error]" and the like are a card that can't be read now: the one-slot rule, never the
@@ -511,17 +518,73 @@ class StrixHalo(Base):
 
     def test_built_in_names(self):
         for name in (STRIX, "AMD Radeon(TM) 8050S Graphics", "AMD Radeon 890M Graphics", "AMD Radeon(TM) 880M",
-                     "AMD Radeon 780M Graphics", "AMD Radeon(TM) 760M Graphics", "AMD Radeon(TM) Graphics"):
+                     "AMD Radeon 780M Graphics", "AMD Radeon(TM) 760M Graphics", "AMD Radeon(TM) Graphics",
+                     "AMD Radeon(TM) Vega 8 Graphics", "AMD Radeon 610M Graphics"):
             self.assertTrue(sl.AMD_APU_RX.search(name), name)
-        for name in ("AMD Radeon RX 7900 XTX", "AMD Radeon PRO W7900", "AMD Radeon RX 9070 XT", "NVIDIA RTX 4090"):
+        for name in ("AMD Radeon RX 7900 XTX", "AMD Radeon PRO W7900", "AMD Radeon RX 9070 XT", "NVIDIA RTX 4090",
+                     "AMD Radeon RX 6500M", "AMD Radeon RX Vega 56 Graphics", "AMD Radeon 610M",
+                     "Radeon RX 7600M XT Graphics"):
             self.assertFalse(sl.AMD_APU_RX.search(name), name)
 
-    def test_spill_is_learned_as_the_jobs_memory(self):
+    def test_spill_is_never_added_to_the_jobs_memory(self):
+        """Review: on Windows the job's peak is its commit, which WDDM's graphics allocations already raise: adding the
+        shared counters again would count them twice. The spill is kept for status and the history only."""
         for i in range(3):
             sl.log_event("released", owner="a", type="ai", job="chat", job_key="chat", held_minutes=2,
-                         peak_mem_gb=2.0, avg_cores=1, gpu_mem_gb=60.0, gpu_spill_gb=20.0, outcome="ok", hold="h%d" % i)
+                         peak_mem_gb=22.0, avg_cores=1, gpu_mem_gb=60.0, gpu_spill_gb=20.0, outcome="ok",
+                         hold="h%d" % i)
         got = sl.learned_v4("a", "ai", "chat", None)
-        self.assertGreaterEqual(got["mem_gb"], 22.0)                    # 2 GB of its own and 20 GB spilled
+        self.assertEqual(got["mem_gb"], math.ceil((22.0 * 1.15 + 0.25) * 2) / 2)     # the measured peak alone
+
+    def test_windows_graphics_jobs_record_their_peaks_side_by_side(self):
+        smp = sl.Sampler()
+        smp.gpu_read, smp.gpu_peak, smp.spill_read, smp.spill_peak, smp.ws_peak = True, 60.123, True, 1.5, 3.456
+        with mock.patch.object(sl, "IS_WIN", True):
+            d = sl.graphics_diag(smp, 70.0, {"gpu": True})
+            self.assertEqual(d, {"diag_commit_gb": 70.0, "diag_working_set_gb": 3.46, "diag_gpu_dedicated_gb": 60.12,
+                                 "diag_gpu_shared_gb": 1.5})
+            smp.gpu_peak, smp.spill_peak = 0.0, 0.0
+            self.assertEqual(sl.graphics_diag(smp, 4.0, {"gpu": False}), {})   # not a graphics job
+        smp.gpu_peak = 60.0
+        with mock.patch.object(sl, "IS_WIN", False):
+            self.assertEqual(sl.graphics_diag(smp, 70.0, {"gpu": True}), {})      # Windows only
+
+    def test_the_carve_out_in_commit_is_taken_out_only_when_the_person_says_so_and_the_readings_agree(self):
+        card = {"id": "win:luid_x", "name": STRIX, "total_gb": 96.0, "used_gb": 3.0, "src": "windows", "apu": True,
+                "carveout": True}
+        info = {"cards": [card], "unified": False, "encoders": 1}
+        h = {"gpu_card": "win:luid_x"}
+        m = {"diag_commit_gb": 64.0, "diag_working_set_gb": 3.0, "diag_gpu_dedicated_gb": 60.0}
+        with mock.patch.object(sl, "gpu_cards", lambda fresh=False: info):
+            self.assertEqual(sl.apu_commit_fields({}, h, m), {})                                 # default: unknown
+            self.assertEqual(sl.apu_commit_fields({"apu_commit_includes_vram": None}, h, m), {})
+            on = {"apu_commit_includes_vram": True}
+            self.assertEqual(sl.apu_commit_fields(on, h, m), {"gpu_in_commit_gb": 60.0})
+            self.assertEqual(sl.apu_commit_fields(on, h, dict(m, diag_commit_gb=40.0)), {})      # readings disagree
+            self.assertEqual(sl.apu_commit_fields(on, {"gpu_card": "nv0"}, m), {})               # not this chip
+            card["apu"] = False
+            self.assertEqual(sl.apu_commit_fields(on, h, m), {})                                 # a card of its own
+        for i in range(3):
+            sl.log_event("released", owner="a", type="ai", job="img", job_key="img", held_minutes=2, outcome="ok",
+                         peak_mem_gb=64.0, avg_cores=1, gpu_mem_gb=60.0, gpu_in_commit_gb=60.0, hold="h%d" % i)
+        self.assertEqual(sl.learned_v4("a", "ai", "img", None)["mem_gb"], math.ceil((4.0 * 1.15 + 0.25) * 2) / 2)
+
+    def test_one_counter_query_per_sample(self):
+        """Review: dedicated and shared graphics memory come from one counter query per sample."""
+        calls = []
+
+        def pdh(paths, gap=0.0):
+            calls.append(tuple(paths))
+            return {sl.GPU_DEDICATED_PROC: {"pid_4242_luid_0x0_0x1_phys_0": 2 * GIB_B},
+                    sl.GPU_SPILL_PROC: {"pid_4242_luid_0x0_0x1_phys_0": GIB_B, "pid_9_luid_0x0_0x1_phys_0": GIB_B}}
+        os.environ["STUDIO_LOCK_FAKE_GPU"] = "unified"
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "pdh_values", pdh), \
+                mock.patch.object(sl, "_win_rss", lambda pid: 0.5):
+            smp = sl.Sampler()
+            smp.n, smp.win_pids = 1, lambda: [4242]
+            smp.gpu_sample(None)
+        self.assertEqual(calls, [(sl.GPU_DEDICATED_PROC, sl.GPU_SPILL_PROC)])
+        self.assertEqual((smp.gpu_peak, smp.spill_peak, smp.ws_peak), (2.0, 1.0, 0.5))
 
     def test_the_sampler_reads_the_spill_even_with_a_small_carve_out(self):
         """S4: with Auto (everything shared, no card), the spill still counts: gpu_procs reads nothing there."""

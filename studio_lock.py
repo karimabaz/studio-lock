@@ -2739,8 +2739,12 @@ def _learn_add(st, r):
     The memory is the whole tree's peak plus the shared daemons' growth when Studio Lock 4 measured them."""
     full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
     mem = max([x for x in (_num(r.get("peak_mem_gb")), full or None) if x is not None] or [None])
-    spill = _num(r.get("gpu_spill_gb"))                 # graphics memory in the computer's memory: memory it needs
-    mem = (mem or 0.0) + spill if spill else mem
+    # gpu_spill_gb is never added: on Windows, the only place it is read, the job's peak (the job object's commit)
+    # already holds it (WDDM backs graphics allocations with committed memory). gpu_in_commit_gb is the graphics
+    # memory of a built-in chip's carve-out that the commit was seen to hold too, set only by the person's
+    # "apu_commit_includes_vram": true (see apu_commit_fields): it is taken back out.
+    vram = _num(r.get("gpu_in_commit_gb"))
+    mem = max(0.5, mem - vram) if mem is not None and vram else mem
     sample = [mem, _num(r.get("peak_cores")) or _num(r.get("avg_cores")), _num(r.get("held_minutes")),
               r.get("crowded") if isinstance(r.get("crowded"), bool) else None, _num(r.get("gpu_max")) or 0.0,
               _num(r.get("gpu_mem_gb")), None if r.get("disk_shared") else _num(r.get("disk_gb")),
@@ -4169,6 +4173,7 @@ class Sampler:
         self.gpu_every, self.gpu_job, self.gpu_neighbor = 6, False, False   # another graphics job beside it, seen
         self.gpu_on = True                              # graphics measured at all for this job (gpu_worth_sampling)
         self.spill_read, self.spill_peak = False, 0.0   # graphics memory spilled into the computer's memory
+        self.ws_peak = None                             # Windows: the job's working set at graphics samples
         self.disk0 = self.disk_min = ds["free_gb"] if ds else None          # at any sample during the run
         self.vol = ds["vol"] if ds else None
         try:
@@ -4212,10 +4217,14 @@ class Sampler:
         if not self.gpu_on or self.n % every != 1 or (not tree and not self.win_pids):
             return
         pids = set(tree or ()) | set(self.win_pids() if self.win_pids else ())
-        spill = gpu_spill(pids)                         # graphics memory kept in the computer's memory
+        counters = win_gpu_counters() if IS_WIN else None  # one query for both readings
+        spill = gpu_spill(pids, counters)               # graphics memory kept in the computer's memory
         if spill is not None:
             self.spill_read, self.spill_peak = True, max(self.spill_peak, spill)
-        got = gpu_procs(pids)
+        if IS_WIN and self.win_pids:
+            ws = sum(_win_rss(p) or 0.0 for p in pids)
+            self.ws_peak = max(self.ws_peak or 0.0, ws)
+        got = gpu_procs(pids, counters)
         if got is None:
             return
         self.gpu_read = True
@@ -5168,7 +5177,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             else:
                 m["gpu_mem_gb"] = round(sampler.gpu_peak, 2)
         if sampler.spill_read and sampler.spill_peak >= 0.05:
-            m["gpu_spill_gb"] = round(sampler.spill_peak, 2)   # learned as part of the job's memory
+            m["gpu_spill_gb"] = round(sampler.spill_peak, 2)   # shown and kept in the history, never added to memory
+        m.update(graphics_diag(sampler, m.get("peak_mem_gb"), info))
         sampler.disk_sample()                           # a job shorter than one sample is still measured
         if sampler.gpu_neighbor:
             m["gpu_neighbor"] = 1                       # even one that ended before this job did
@@ -7580,6 +7590,10 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
                "evidence": "break the glass", "next": "don't run it again until they run `studio_lock restore`",
                "down": None}
     extra = {"why": hit["why_code"]} if hit else {}
+    try:
+        extra.update(apu_commit_fields(cfg, h, measured))
+    except Exception:                                   # a reading's trouble never stops the release
+        pass
     try:                                                # a board trouble here never changes the job's exit code
         release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
     except Exception as e:
@@ -9781,8 +9795,8 @@ def nvidia_cards(text):
 _ARCH = {}
 _ARCH_NAMES = {"amd64": "x64", "x86_64": "x64", "x64": "x64", "arm64": "arm64", "aarch64": "arm64",
                "armv8l": "arm64", "i386": "x86", "i686": "x86", "x86": "x86", "win32": "x86"}
-WOA_CARD_GB = 15.5              # Windows on Arm: an NVIDIA card this big, not named as a built-in chip, is a real card
-#                                 (a 16 GB card reports about 16,376 MiB); smaller is the built-in chip's carve-out
+NV_DISCRETE_RX = re.compile(r"GeForce RTX \d{4}|RTX PRO\b|RTX A\d+|Quadro", re.I)   # Windows on Arm: only these are
+#                                 cards (an external one); never by size, as RTX Spark's carve-out is about 16 GB
 
 
 def native_arch():
@@ -9882,7 +9896,7 @@ def gpu_cards(fresh=False):
             got, small_nv, enc = nvidia_cards(out if code == 0 else "")
             cards, small = cards + got, small or small_nv
         if IS_WIN and native_arch()["machine"] == "arm64":
-            cards = [c for c in cards if c["total_gb"] >= WOA_CARD_GB]     # a real card (an external one): kept
+            cards = [c for c in cards if NV_DISCRETE_RX.search(c["name"])]  # a real card (an external one): kept
             small = small or not cards                  # else the built-in chip shares the memory (Snapdragon, RTX
         elif sys.platform.startswith("linux"):          # Spark, whose carve-out nvidia-smi gives as the size)
             import glob
@@ -9950,8 +9964,10 @@ def _win_gpu_cards():
 # of 128 on a Strix Halo set that way). The carve-out is booked like a card's memory, as it is memory only graphics
 # can use; what a job needs past it spills into the computer's memory ("Shared Usage" in Windows' counters), which is
 # counted as part of the job's memory. A small carve-out (the firmware's Auto) is no card: everything spills.
-AMD_APU_RX = re.compile(r"\bRadeon(?:\(TM\))?\s+(?:\d{3,4}[MS]\b|Graphics\b)", re.I)
+AMD_APU_RX = re.compile(r"^(?!.*\bRX\b).*\bRadeon(?:\(TM\))?\s+(?:(?:8060S|8050S|890M|880M|780M|760M)\b|"
+                        r"\d{3}M\s+Graphics\b|Vega\s+\d+\s+Graphics\b|Graphics\b)", re.I)
 GPU_SPILL_PROC = r"\GPU Process Memory(*)\Shared Usage"
+GPU_DEDICATED_PROC = r"\GPU Process Memory(*)\Dedicated Usage"
 GPU_SPILL_ADAPTER = r"\GPU Adapter Memory(*)\Shared Usage"
 
 
@@ -9967,7 +9983,16 @@ def _fake_spill():
     return out
 
 
-def gpu_spill(pids):
+def win_gpu_counters():
+    """Windows: each process's graphics memory, dedicated and shared, in one counter query: {path: {instance: bytes}}
+    ({} when the counters can't be read)."""
+    try:
+        return pdh_values([GPU_DEDICATED_PROC, GPU_SPILL_PROC]) or {}
+    except Exception:
+        return {}
+
+
+def gpu_spill(pids, counters=None):
     """GB of graphics memory these processes keep in the computer's own memory (spilled past a card's or a
     carve-out's memory, or all of it on a built-in chip with a small carve-out), or None where that can't be read
     (Windows' counters only)."""
@@ -9977,10 +10002,7 @@ def gpu_spill(pids):
             fake.get("*", 0.0) if pids else 0.0)
     if not IS_WIN:
         return None
-    try:
-        got = (pdh_values([GPU_SPILL_PROC]) or {}).get(GPU_SPILL_PROC)
-    except Exception:
-        return None
+    got = (counters if counters is not None else win_gpu_counters()).get(GPU_SPILL_PROC)
     if got is None:
         return None
     pids, total = set(pids), 0.0
@@ -10003,6 +10025,32 @@ def gpu_spill_total():
     except Exception:
         return None
     return sum(v for v in got.values() if v > 0) / 2 ** 30 if got is not None else None
+
+
+def graphics_diag(sampler, commit, info):
+    """Windows, a graphics job: its peaks side by side for the history (commit, working set, graphics memory
+    dedicated and shared, in GB), so real machines show whether a carve-out's memory also lands in the commit."""
+    if not IS_WIN or not sampler or not (info.get("gpu") or sampler.gpu_peak >= 0.1 or sampler.spill_peak >= 0.05):
+        return {}
+    d = {"diag_commit_gb": commit, "diag_working_set_gb": sampler.ws_peak,
+         "diag_gpu_dedicated_gb": sampler.gpu_peak if sampler.gpu_read else None,
+         "diag_gpu_shared_gb": sampler.spill_peak if sampler.spill_read else None}
+    return {k: round(v, 2) for k, v in d.items() if v is not None}
+
+
+def apu_commit_fields(cfg, h, measured):
+    """{"gpu_in_commit_gb": GB} to take back out of what a job learns, or {}. Only when the person set
+    "apu_commit_includes_vram": true in the config (null, the default, means not known yet), the job booked a
+    built-in chip's carve-out, and its own readings show the commit held the graphics memory too (commit at least
+    dedicated plus working set)."""
+    if cfg.get("apu_commit_includes_vram") is not True or not h.get("gpu_card"):
+        return {}
+    card = next((c for c in gpu_cards()["cards"] if c["id"] == h["gpu_card"]), None)
+    m = measured or {}
+    commit, ws, ded = (_num(m.get(k)) for k in ("diag_commit_gb", "diag_working_set_gb", "diag_gpu_dedicated_gb"))
+    if not (card and card.get("apu")) or None in (commit, ws, ded) or ded < 0.1 or commit < ded + ws:
+        return {}
+    return {"gpu_in_commit_gb": round(ded, 2)}
 
 
 def graphics_memory_text(info=None, total=None):
@@ -10036,8 +10084,9 @@ def _win_encoders():
         return 0
 
 
-def gpu_procs(pids):
-    """{pid: {card id: GB}} of graphics memory these processes use, or None when nothing can be read."""
+def gpu_procs(pids, counters=None):
+    """{pid: {card id: GB}} of graphics memory these processes use, or None when nothing can be read. `counters`:
+    win_gpu_counters() already read for this sample."""
     pids = set(pids)
     f = pinned_reading("STUDIO_LOCK_FAKE_GPU_PROCS")   # tests: "pid:card:gb;..."
     if f is not None:
@@ -10060,8 +10109,7 @@ def gpu_procs(pids):
                         out.setdefault(int(x[0]), {})[uuids.get(x[1], x[1])] = nv_number(x[2]) / 1024
             read = read or code == 0
         if IS_WIN and not out:
-            got = (pdh_values([r"\GPU Process Memory(*)\Dedicated Usage"]) or {}).get(
-                r"\GPU Process Memory(*)\Dedicated Usage")
+            got = (counters if counters is not None else win_gpu_counters()).get(GPU_DEDICATED_PROC)
             if got is not None:
                 read = True
                 luid = {c.get("luid"): c["id"] for c in info["cards"] if c.get("luid")}
