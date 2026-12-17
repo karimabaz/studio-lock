@@ -636,6 +636,41 @@ class StrixHalo(Base):
         self.assertIn("a small carve-out, such as the firmware's Auto setting, sends it all there", t)
 
 
+class ForwardedFromWsl(unittest.TestCase):
+    """What a WSL `run` sends with its release: known measurements only, never a crash."""
+    def send(self, measured, code=0):
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_MEASURED": json.dumps({"exit_code": code,
+                                                                              "measured": measured})}):
+            return sl.forwarded_measurements()
+
+    def test_a_huge_number_is_dropped_not_a_crash(self):
+        huge = 10 ** 400                                                # json carries it; math.isfinite can't
+        self.assertEqual(self.send({"peak_mem_gb": huge, "cpu_seconds": 4.5}), (0, {"cpu_seconds": 4.5}))
+        self.assertEqual(self.send({"peak_mem_gb": 2 * 10 ** 15, "avg_cores": 1e300}), (0, None))
+        self.assertEqual(self.send({"peak_mem_gb": 2.0}, code=huge), (None, {"peak_mem_gb": 2.0}))
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_MEASURED": '{"exit_code": 0, "measured": 7}'}):
+            self.assertEqual(sl.forwarded_measurements(), (None, None))
+
+    def test_shared_flags_pass_only_as_true(self):
+        """A WSL job beside another on the same disk must not learn the shared growth as its own."""
+        got = self.send({"disk_gb": 3.0, "disk_shared": True, "gpu_multi": True, "peak_mem_gb": 1.0})
+        self.assertEqual(got, (0, {"disk_gb": 3.0, "disk_shared": True, "gpu_multi": True, "peak_mem_gb": 1.0}))
+        got = self.send({"disk_shared": 1, "gpu_multi": "yes", "learn": True, "peak_mem_gb": 1.0})
+        self.assertEqual(got, (0, {"peak_mem_gb": 1.0}))
+
+
+class TicketsSayTheBookedCard(unittest.TestCase):
+    def test_run_and_tickets_tell_the_sampler_the_same(self):
+        import argparse
+        import inspect
+        a = argparse.Namespace(owner="a", job="j", task_type="ai")
+        with mock.patch.object(sl, "gpu_worth_sampling", lambda *x: True):
+            info = sl.run_info(a, {"id": "h1", "gpu": True, "gpu_card": "win:luid_x"}, None)
+        self.assertEqual(info["gpu_card"], "win:luid_x")              # diag_gpu_dedicated_gb: the booked card's
+        for fn in (sl.run_command, sl.run_ticket):
+            self.assertIn("run_info(a, h,", inspect.getsource(fn), fn.__name__)
+
+
 SOURCE = open(SCRIPT, encoding="utf-8").read()
 
 
