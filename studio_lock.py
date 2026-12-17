@@ -5732,8 +5732,9 @@ def status_text(cfg):
         lines.append("  left running: %s %s (process %s%s): %s. Nothing is stopped by Studio Lock." % (
             x["class"], x["what"], x["pid"], ", %.1f GB" % x["memory_gb"] if x["memory_gb"] else "", x["note"]))
     for a in s.get("agents") or []:
-        lines.append("  agent    %-16s %s, %s since %s" % (a["owner"], a["agent"], AGENT_LABELS[a["state"]].lower(),
-                                                       time.strftime("%H:%M", time.localtime(a["since"]))))
+        lines.append("  agent    %-16s %s, %s since %s" % (
+            a["owner"], a["agent"], AGENT_STATE_LABELS[a["state"]].lower(),
+            time.strftime("%H:%M", time.localtime(a["since"]))))
     for d in s["resources"]:
         state = "down: %s" % d["down"] if d["down"] else "signed out by %s" % d["held_by"]["owner"] if d["held_by"] \
             else "free"
@@ -15322,7 +15323,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     for p, fmt, who, old_b, old, r in changes:
         print("\n%s (for %s%s)\n%s" % (_shown(p), ", ".join(who), "; " + r["refreshed"] if r["refreshed"] else "",
                                         _diff(p, old, r["new"])), end="", file=out)
-    hooked = [x for x in chosen if x in AGENT_NAMES]
+    hooked = [x for x in chosen if x in AGENT_STATE_NAMES]
     if hooked and any(c[1].endswith("-hooks") for c in changes):
         print("\n%s: %s for %s. The hooks above marked agent-state keep only whether a session is working, waiting "
               "for you, done or ended, a hash of its id and its folder's name; to set up without them: setup "
@@ -15800,12 +15801,12 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
 # for the board), no history of sessions, and stale ones drop out. docs/SETUP.md has the events per tool and sources.
 
 AGENT_STATES = ("working", "waiting", "done", "ended")
-AGENT_LABELS = {"working": "Working", "waiting": "Needs you: question or permission", "done": "Done, ready for you",
+AGENT_STATE_LABELS = {"working": "Working", "waiting": "Needs you: question or permission", "done": "Done, ready for you",
                 "ended": "Ended"}
 AGENT_STALE_SECONDS = 6 * 3600                  # no event for this long: the session drops out
 AGENT_ENDED_SECONDS = 15 * 60                   # an ended session shows this long, then drops out
 AGENT_FUTURE_SLACK = 5 * 60                     # a session seen further in the future than this is dropped
-AGENT_NAMES = {"claude": "claude-code", "codex": "codex", "cursor": "cursor"}
+AGENT_STATE_NAMES = {"claude": "claude-code", "codex": "codex", "cursor": "cursor"}
 AGENT_FILE_RE = re.compile(r"^[0-9a-f]{24}\.json$")
 # (event, matcher or None, state, timeout seconds, the oldest Claude Code that may be given the event or None).
 # Claude Code before 2.1.101 ignores a whole settings.json that names an event it doesn't know (the person's
@@ -16350,7 +16351,7 @@ def agents_now(t=None, tidy_files=True, limit=500):
             if rec is None:
                 continue                                # mid-replace on Windows, gone, or not a session file
             ok = (isinstance(rec, dict) and rec.get("state") in AGENT_STATES and
-                  rec.get("agent") in AGENT_NAMES.values() and isinstance(rec.get("since"), int) and
+                  rec.get("agent") in AGENT_STATE_NAMES.values() and isinstance(rec.get("since"), int) and
                   isinstance(rec.get("seen"), int) and isinstance(rec.get("owner"), str))
             drop = not ok or t - rec["seen"] > AGENT_STALE_SECONDS or rec["seen"] > t + AGENT_FUTURE_SLACK or (
                 rec["state"] == "ended" and t - rec["since"] > AGENT_ENDED_SECONDS) or (
@@ -16375,7 +16376,8 @@ def agents_text(agents, t=None):
     lines = []
     for a in agents:
         m = max(0, int((t - a["since"]) // 60))
-        lines.append("  %-24s %-12s %s for %s" % (a["owner"][:24], a["agent"], AGENT_LABELS[a["state"]].lower(),
+        lines.append("  %-24s %-12s %s for %s" % (a["owner"][:24], a["agent"],
+                                                   AGENT_STATE_LABELS[a["state"]].lower(),
                                                    "%d min" % m if m < 120 else "%.1f h" % (m / 60)))
     return "\n".join(lines)
 
