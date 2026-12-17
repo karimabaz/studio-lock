@@ -6161,13 +6161,17 @@ class DashSessions:
 def _system_program(p):
     """p, if it is a program the system itself owns (root's, in a folder only root can change), else None. A
     program an agent could put first in PATH never answers for the person."""
-    if IS_WIN or not p:
+    if IS_WIN or not p or not os.path.isabs(p):
         return None
     try:
-        for x in (p, os.path.dirname(p)):
+        x = os.path.realpath(p)
+        while True:                                     # the program and every folder above it
             st = os.stat(x)
             if st.st_uid != 0 or st.st_mode & 0o022:
                 return None
+            if os.path.dirname(x) == x:
+                break
+            x = os.path.dirname(x)
         return p if os.access(p, os.X_OK) else None
     except OSError:
         return None
@@ -6695,7 +6699,7 @@ def setup_shortcut_undo(dry_run=False, plan=None, made=(), win=None):
                 os.rmdir(d)
             except OSError:
                 break
-    home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+    home = os.path.normcase(os.path.abspath(plan.get("home") or os.path.expanduser("~")))
     for d in sorted((x for x in made or () if isinstance(x, str)), key=len, reverse=True):
         a = os.path.normcase(os.path.abspath(d))
         if a != home and a.startswith(home.rstrip("\\/") + os.sep) and \
@@ -14664,7 +14668,7 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
   <div class="cmd" data-cmd="break-glass"></div>
   <p class="note">It asks you to type a word back to confirm. Later, to let agents book jobs again:</p>
   <div class="cmd" data-cmd="restore"></div>
-  <div class="actions"><button type="button" class="btn primary" id="glass-close">Close</button></div>
+  <div class="actions"><button type="button" class="btn primary" id="glass-close" data-tip="Close this without doing anything.">Close</button></div>
 </div></dialog>
 
 <dialog id="prefs" aria-labelledby="prefs-h"><form class="in" id="prefs-form" method="dialog">
@@ -14675,7 +14679,7 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
   <fieldset><legend>Colors</legend><div class="opt"><input type="radio" name="theme" id="t-system" value="system"><label for="t-system">Follow the system</label></div><div class="opt"><input type="radio" name="theme" id="t-light" value="light"><label for="t-light">Light</label></div><div class="opt"><input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark">Dark</label></div></fieldset>
   <p class="note">Kept on this computer only, in Studio Lock's own folder.</p>
   <p class="bad" id="prefs-err" role="alert"></p>
-  <div class="actions"><button type="button" class="btn" id="prefs-cancel">Cancel</button><button type="submit" class="btn primary">Save</button></div>
+  <div class="actions"><button type="button" class="btn" id="prefs-cancel" data-tip="Close without saving.">Cancel</button><button type="submit" class="btn primary" data-tip="Keep these choices for this page, on this computer only.">Save</button></div>
 </form></dialog>
 
 <script>
