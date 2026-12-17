@@ -215,6 +215,18 @@ Exit codes: `0` done, `75` busy (try later), anything else is the job's own exit
 Busy now answers 75 at once instead of waiting (add `--wait 60` to wait), resource names are optional, and old slips are
 respected until they end. Details in the [changelog](CHANGELOG.md).
 
+## The contributor rack
+
+<p align="center">
+  <img src="assets/contributor-rack.svg" alt="Studio Lock contributor rack" width="880">
+</p>
+
+Every fix, bug report and idea that makes Studio Lock better earns a slot in the rack. In service so far:
+<!-- rack:names -->[ghostfix-pm](https://github.com/ghostfix-pm) · [Kyle Kane](https://x.com/kylekane)<!-- /rack:names -->.
+
+The next slot is open. Who's next? Open an issue with a bug or an idea, or send a fix; [CONTRIBUTING.md](CONTRIBUTING.md)
+shows how.
+
 ---
 
 If Studio Lock saves you time, a star helps other people running AI agents find it, and following me on GitHub is the
