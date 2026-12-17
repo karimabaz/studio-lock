@@ -1651,26 +1651,41 @@ def _cg_dirs(base, rel):
         rel = rel.rpartition("/")[0]
 
 
+def _cg_used(d, usage_file, inactive_key):
+    """Bytes in use at this cgroup level without reclaimable file cache, or None where it can't be read."""
+    u = _cg_read(d + "/" + usage_file) or ""
+    if not u.isdigit():
+        return None
+    st = dict(x.split() for x in (_cg_read(d + "/memory.stat") or "").splitlines() if len(x.split()) == 2)
+    try:
+        return max(0, int(u) - int(st.get(inactive_key, 0)))
+    except ValueError:
+        return int(u)
+
+
 def cgroup_limits():
-    """{"memory_gb": limit or None, "used_gb": in use (without reclaimable cache) or None, "cores": limit or None}
-    of the cgroup this process runs in, on Linux; all None where there is no limit or nothing can be read."""
-    out = {"memory_gb": None, "used_gb": None, "cores": None}
+    """{"memory_gb": the smallest limit or None, "room_gb": the least room left at any level with a limit (its limit
+    less its use without reclaimable cache) or None, "cores": limit or None} of the cgroup this process runs in and
+    every cgroup above it, on Linux; all None where there is no limit or nothing can be read. Every level counts: a
+    limit on a parent (a slice, a pod) is shared by everything under it, so its own use says how much is left."""
+    out = {"memory_gb": None, "room_gb": None, "cores": None}
     if not sys.platform.startswith("linux"):
         return out
     rows = [line.split(":", 2) for line in (_cg_read("/proc/self/cgroup") or "").splitlines() if line.count(":") >= 2]
     v2 = next((r[2] for r in rows if r[0] == "0" and r[1] == ""), None)
     v1 = {c: r[2] for r in rows if r[1] for c in r[1].split(",")}
-    mem, cpu = [], []
+    mem, room, cpu = [], [], []
+
+    def level(lim, used):
+        mem.append(lim)
+        if used is not None:
+            room.append(max(0, lim - used))
     try:
         if "memory" in v1 or "cpu" in v1:
             for d in _cg_dirs("/sys/fs/cgroup/memory", v1.get("memory")) if "memory" in v1 else []:
                 lim = int(_cg_read(d + "/memory.limit_in_bytes") or CG_NO_LIMIT)
                 if lim < CG_NO_LIMIT:
-                    mem.append(lim)
-                if out["used_gb"] is None and _cg_read(d + "/memory.usage_in_bytes"):
-                    st = dict(x.split() for x in (_cg_read(d + "/memory.stat") or "").splitlines() if " " in x)
-                    out["used_gb"] = max(0, int(_cg_read(d + "/memory.usage_in_bytes")) -
-                                         int(st.get("total_inactive_file", 0))) / 2 ** 30
+                    level(lim, _cg_used(d, "memory.usage_in_bytes", "total_inactive_file"))
             for name in ("cpu,cpuacct", "cpu"):
                 for d in _cg_dirs("/sys/fs/cgroup/" + name, v1.get("cpu")) if "cpu" in v1 else []:
                     q, per = _cg_read(d + "/cpu.cfs_quota_us"), _cg_read(d + "/cpu.cfs_period_us")
@@ -1679,15 +1694,11 @@ def cgroup_limits():
                 if cpu:
                     break
         elif v2 is not None:
-            for i, d in enumerate(_cg_dirs("/sys/fs/cgroup", v2)):
-                for f in ("memory.max", "memory.high"):
-                    v = _cg_read(d + "/" + f)
-                    if v and v.isdigit():
-                        mem.append(int(v))
-                if i == 0 and (_cg_read(d + "/memory.current") or "").isdigit():
-                    st = dict(x.split() for x in (_cg_read(d + "/memory.stat") or "").splitlines() if " " in x)
-                    out["used_gb"] = max(0, int(_cg_read(d + "/memory.current")) -
-                                         int(st.get("inactive_file", 0))) / 2 ** 30
+            for d in _cg_dirs("/sys/fs/cgroup", v2):
+                lims = [int(v) for v in (_cg_read(d + "/" + f) for f in ("memory.max", "memory.high"))
+                        if v and v.isdigit()]
+                if lims:
+                    level(min(lims), _cg_used(d, "memory.current", "inactive_file"))
                 q = (_cg_read(d + "/cpu.max") or "").split()
                 if len(q) == 2 and q[0].isdigit() and q[1].isdigit() and int(q[1]) > 0:
                     cpu.append(int(q[0]) / int(q[1]))
@@ -1695,20 +1706,21 @@ def cgroup_limits():
         pass
     if mem:
         out["memory_gb"] = min(mem) / 2 ** 30
-    else:
-        out["used_gb"] = None                           # no limit: the system's own numbers say it all
+    if room:
+        out["room_gb"] = min(room) / 2 ** 30
     if cpu:
         out["cores"] = max(1, int(math.ceil(min(cpu) - 0.01)))
     return out
 
 
 def cgroup_memory(total, avail):
-    """(total GB, available GB) as the system says them, made smaller by this cgroup's memory limit if it has one."""
+    """(total GB, available GB) as the system says them, made smaller by the cgroups' memory limits if any."""
     lim = cgroup_limits()
-    if lim["memory_gb"] is None or total is None or lim["memory_gb"] >= total:
+    if lim["memory_gb"] is None or total is None or lim["memory_gb"] >= total and lim["room_gb"] is None:
         return total, avail
-    room = lim["memory_gb"] - (lim["used_gb"] or 0.0)
-    return lim["memory_gb"], max(0.0, min(avail if avail is not None else room, room))
+    size = min(total, lim["memory_gb"])
+    room = lim["room_gb"] if lim["room_gb"] is not None else size
+    return size, max(0.0, min(avail if avail is not None else room, room))
 
 
 def usable_cores():
@@ -2727,6 +2739,8 @@ def _learn_add(st, r):
     The memory is the whole tree's peak plus the shared daemons' growth when Studio Lock 4 measured them."""
     full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
     mem = max([x for x in (_num(r.get("peak_mem_gb")), full or None) if x is not None] or [None])
+    spill = _num(r.get("gpu_spill_gb"))                 # graphics memory in the computer's memory: memory it needs
+    mem = (mem or 0.0) + spill if spill else mem
     sample = [mem, _num(r.get("peak_cores")) or _num(r.get("avg_cores")), _num(r.get("held_minutes")),
               r.get("crowded") if isinstance(r.get("crowded"), bool) else None, _num(r.get("gpu_max")) or 0.0,
               _num(r.get("gpu_mem_gb")), None if r.get("disk_shared") else _num(r.get("disk_gb")),
@@ -4154,6 +4168,7 @@ class Sampler:
         self.gpu_peak, self.gpu_cards_used, self.gpu_read, self.win_pids, self.n = 0.0, set(), False, None, 0
         self.gpu_every, self.gpu_job, self.gpu_neighbor = 6, False, False   # another graphics job beside it, seen
         self.gpu_on = True                              # graphics measured at all for this job (gpu_worth_sampling)
+        self.spill_read, self.spill_peak = False, 0.0   # graphics memory spilled into the computer's memory
         self.disk0 = self.disk_min = ds["free_gb"] if ds else None          # at any sample during the run
         self.vol = ds["vol"] if ds else None
         try:
@@ -4197,6 +4212,9 @@ class Sampler:
         if not self.gpu_on or self.n % every != 1 or (not tree and not self.win_pids):
             return
         pids = set(tree or ()) | set(self.win_pids() if self.win_pids else ())
+        spill = gpu_spill(pids)                         # graphics memory kept in the computer's memory
+        if spill is not None:
+            self.spill_read, self.spill_peak = True, max(self.spill_peak, spill)
         got = gpu_procs(pids)
         if got is None:
             return
@@ -5149,6 +5167,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                 m["gpu_multi"] = True
             else:
                 m["gpu_mem_gb"] = round(sampler.gpu_peak, 2)
+        if sampler.spill_read and sampler.spill_peak >= 0.05:
+            m["gpu_spill_gb"] = round(sampler.spill_peak, 2)   # learned as part of the job's memory
         sampler.disk_sample()                           # a job shorter than one sample is still measured
         if sampler.gpu_neighbor:
             m["gpu_neighbor"] = 1                       # even one that ended before this job did
@@ -5276,7 +5296,7 @@ def snapshot(cfg, offers=False):
     ds, ident = disk_state(), machine_identity(cfg)
     gfx = gpu_cards() if any(h.get("gpu") for h in b["holds"]) or gpu else {"cards": [], "unified": None}
     gfx = dict(gfx, cards=[dict({k: (round(v, 1) if isinstance(v, float) else v) for k, v in c_.items()
-                                 if k in ("id", "name", "total_gb", "used_gb")},
+                                 if k in ("id", "name", "total_gb", "used_gb", "apu", "spill_gb")},
                                 booked_gb=round(sum(float(h.get("gpu_gb") or 0) for h in b["holds"]
                                                     if h.get("gpu_card") == c_["id"]), 1),
                                 whole=any(h.get("gpu_card") == c_["id"] and h.get("gpu_whole") for h in b["holds"]))
@@ -5324,6 +5344,12 @@ def status_text(cfg):
         lines.append("  graphics card %s (%s, %.0f GB): %s, %.1f GB in use" % (
             card["id"], card["name"], card["total_gb"], "taken whole" if card["whole"] else "%.1f GB booked" %
             card["booked_gb"], card["used_gb"]))
+        if card.get("apu"):
+            lines.append("  graphics: %s, a built-in chip with %.0f GB set aside for graphics (Windows uses the rest);"
+                         " graphics jobs book from that %.0f GB, and anything past it spills into the computer's "
+                         "memory, which the memory rules count%s" % (
+                             card["name"], card["total_gb"], card["total_gb"],
+                             " (%.1f GB spilled now)" % card["spill_gb"] if card.get("spill_gb") is not None else ""))
     if (s.get("graphics") or {}).get("unified") and any(j["gpu"] for j in s["running"]):
         lines.append("  graphics: unified memory, so graphics jobs share the chip and the memory rules cover them")
 
@@ -6067,6 +6093,7 @@ def selftest(cfg):
     check("processor load", cpu_percent)
     check("graphics load", lambda: gpu_percent() if (IS_WIN or exe("nvidia-smi")) else "not measured here")
     check("processor and Python", arch_text)
+    check("graphics memory", graphics_memory_text)
     check("this process is seen as running", lambda: pid_alive(os.getpid()) or False)
     check("process start time", lambda: pid_start(os.getpid()) if (IS_WIN or sys.platform.startswith("linux"))
           else "not available here")
@@ -9248,6 +9275,7 @@ def setting_command(name, value, until=None):
 SERVICE_LABEL = "com.b7collective.studio-lock"
 SERVICE_TASK = "Studio Lock"
 SERVICE_BEAT_SECONDS = 10
+SERVICE_UNAVAILABLE = 3         # `service install`'s exit code where this system can't keep a service (no systemd)
 SERVICE_ENV = ("STUDIO_LOCK_HOME", "STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY",
                "STUDIO_LOCK_OWNER_FILE", "STUDIO_LOCK_V4_OWNERS")
 
@@ -9450,11 +9478,11 @@ def service_command(a):
     if a.action == "run":
         return service_run(a.env_file, a.seconds)
     why = service_unavailable() if a.action == "install" and not a.dry_run else None
-    if why:
+    if why:                                             # never 0: nothing was installed, for an agent or a person
         print("studio_lock: no background service was installed: %s. Nothing is lost: tickets' runners ask for "
               "their own turns and every command works without it. To have it anyway, keep `studio_lock service "
               "run` open in a terminal%s." % (why, " on the host" if "container" in why else ""))
-        return 0
+        return SERVICE_UNAVAILABLE
     plan = service_plan(env_file)
     if a.action == "status":
         d = service_alive()
@@ -9700,6 +9728,8 @@ def _fake_gpu():
 # chip is treated as unified memory, like Apple Silicon: graphics jobs share it and the memory rules cover them.
 NV_SHARED_RX = re.compile(r"\bGB10\b|\bN1X?\b|RTX Spark|\bThor\b|\bOrin\b|\bXavier\b|\bTegra\b", re.I)
 _NV_NUMBER = re.compile(r"^\d+(?:\.\d+)?$")
+NV_NO_MEMORY = ("[n/a]", "n/a", "[not supported]", "not supported")   # what a chip with no memory of its own says;
+#                         any other text ("[Unknown Error]", "[GPU requires reset]") is a card that can't be read now
 
 
 def nvidia_smi_here():
@@ -9737,8 +9767,10 @@ def nvidia_cards(text):
         if len(x) < 5 or not x[0].isdigit():
             continue
         total, used = nv_number(x[3]), nv_number(x[4])
-        if NV_SHARED_RX.search(x[2]) or total is None:
+        if NV_SHARED_RX.search(x[2]) or total is None and x[3].lower() in NV_NO_MEMORY:
             shared = True                               # "Not Supported" or "[N/A]": no memory of its own
+        elif total is None:
+            continue                                    # an error: a card, unreadable now (the one-slot rule)
         elif total > 0:
             cards.append({"id": "nv" + x[0], "uuid": x[1], "name": x[2], "total_gb": total / 1024,
                           "used_gb": (used or 0.0) / 1024, "src": "nvidia-smi"})
@@ -9748,7 +9780,9 @@ def nvidia_cards(text):
 
 _ARCH = {}
 _ARCH_NAMES = {"amd64": "x64", "x86_64": "x64", "x64": "x64", "arm64": "arm64", "aarch64": "arm64",
-               "armv8l": "arm64", "i386": "x86", "i686": "x86", "x86": "x86"}
+               "armv8l": "arm64", "i386": "x86", "i686": "x86", "x86": "x86", "win32": "x86"}
+WOA_CARD_GB = 15.5              # Windows on Arm: an NVIDIA card this big, not named as a built-in chip, is a real card
+#                                 (a 16 GB card reports about 16,376 MiB); smaller is the built-in chip's carve-out
 
 
 def native_arch():
@@ -9848,8 +9882,9 @@ def gpu_cards(fresh=False):
             got, small_nv, enc = nvidia_cards(out if code == 0 else "")
             cards, small = cards + got, small or small_nv
         if IS_WIN and native_arch()["machine"] == "arm64":
-            cards, small = [], True                     # Windows on Arm has no separate cards: every graphics
-        elif sys.platform.startswith("linux"):          # chip there shares the memory (Snapdragon, RTX Spark)
+            cards = [c for c in cards if c["total_gb"] >= WOA_CARD_GB]     # a real card (an external one): kept
+            small = small or not cards                  # else the built-in chip shares the memory (Snapdragon, RTX
+        elif sys.platform.startswith("linux"):          # Spark, whose carve-out nvidia-smi gives as the size)
             import glob
             for d in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/mem_info_vram_total")):
                 dev = os.path.dirname(d)
@@ -9905,7 +9940,90 @@ def _win_gpu_cards():
         luid = "_".join(luids[0].split("_")[:3])
         cards.append({"id": "win:" + luid, "name": big[0][1], "total_gb": big[0][0], "used_gb": used[luids[0]] / 2 ** 30,
                       "src": "windows", "luid": luid})
+        if AMD_APU_RX.search(big[0][1]):                # a built-in chip whose memory is set aside in the firmware
+            cards[0].update(apu=True, carveout=True, spill_gb=gpu_spill_total())
     return cards, bool(sizes) and not big, _win_encoders()
+
+
+# AMD's built-in graphics (Strix Halo's Radeon 8060S and 8050S, the 890M, 880M, 780M and 760M, plain "Radeon(TM)
+# Graphics"): its memory is a part of the computer's memory set aside in the firmware (Variable Graphics Memory; 96 GB
+# of 128 on a Strix Halo set that way). The carve-out is booked like a card's memory, as it is memory only graphics
+# can use; what a job needs past it spills into the computer's memory ("Shared Usage" in Windows' counters), which is
+# counted as part of the job's memory. A small carve-out (the firmware's Auto) is no card: everything spills.
+AMD_APU_RX = re.compile(r"\bRadeon(?:\(TM\))?\s+(?:\d{3,4}[MS]\b|Graphics\b)", re.I)
+GPU_SPILL_PROC = r"\GPU Process Memory(*)\Shared Usage"
+GPU_SPILL_ADAPTER = r"\GPU Adapter Memory(*)\Shared Usage"
+
+
+def _fake_spill():
+    """Tests: STUDIO_LOCK_FAKE_GPU_SPILL "pid:gb;...;adapter:gb" ("*" for any job's processes), or None."""
+    f = pinned_reading("STUDIO_LOCK_FAKE_GPU_SPILL")
+    if f is None:
+        return None
+    out = {}
+    for x in f.split(";") if f else []:
+        k, gb = x.split(":")
+        out[k] = float(gb)
+    return out
+
+
+def gpu_spill(pids):
+    """GB of graphics memory these processes keep in the computer's own memory (spilled past a card's or a
+    carve-out's memory, or all of it on a built-in chip with a small carve-out), or None where that can't be read
+    (Windows' counters only)."""
+    fake = _fake_spill()
+    if fake is not None:
+        return sum(gb for k, gb in fake.items() if k.isdigit() and int(k) in set(pids)) + (
+            fake.get("*", 0.0) if pids else 0.0)
+    if not IS_WIN:
+        return None
+    try:
+        got = (pdh_values([GPU_SPILL_PROC]) or {}).get(GPU_SPILL_PROC)
+    except Exception:
+        return None
+    if got is None:
+        return None
+    pids, total = set(pids), 0.0
+    for k, v in got.items():
+        m = re.match(r"pid_(\d+)_", k)
+        if m and int(m.group(1)) in pids and v > 0:
+            total += v / 2 ** 30
+    return total
+
+
+def gpu_spill_total():
+    """GB of graphics memory in the computer's own memory right now, all programs together, or None."""
+    fake = _fake_spill()
+    if fake is not None:
+        return fake.get("adapter")
+    if not IS_WIN:
+        return None
+    try:
+        got = (pdh_values([GPU_SPILL_ADAPTER]) or {}).get(GPU_SPILL_ADAPTER)
+    except Exception:
+        return None
+    return sum(v for v in got.values() if v > 0) / 2 ** 30 if got is not None else None
+
+
+def graphics_memory_text(info=None, total=None):
+    """Graphics memory in plain words, for selftest: the carve-out or card, the computer's memory, the spill now."""
+    info = info or gpu_cards(fresh=True)
+    total = total if total is not None else _mem()[0]
+    spill = gpu_spill_total()
+    now = "; %.1f GB of graphics memory is in the computer's memory now" % spill if spill is not None else ""
+    apu = next((c for c in info["cards"] if c.get("apu")), None)
+    if apu:
+        return ("%s, a built-in chip with %.0f GB set aside for graphics and %.0f GB left for Windows and programs; "
+                "past the %.0f GB, graphics spills into the computer's memory, which the memory rules count%s" % (
+                    apu["name"], apu["total_gb"], total or 0, apu["total_gb"], now))
+    if info["cards"]:
+        return "; ".join("%s: %.0f GB of its own" % (c["name"], c["total_gb"]) for c in info["cards"]) + now
+    if info["unified"]:
+        small = (" (a small carve-out, such as the firmware's Auto setting, sends it all there: set a larger one "
+                 "in the firmware to book graphics memory on its own)" if IS_WIN else "")
+        return ("shared: graphics uses the computer's %.0f GB, counted by the memory rules%s%s" % (
+            total or 0, small, now))
+    return "no graphics memory readable here (graphics jobs take turns)"
 
 
 def _win_encoders():

@@ -13,14 +13,14 @@ computer, how it is tested and what is known to be different there. "CI" means t
 | Windows 11 (Home and Pro) | x64 | CI: `windows-latest` (Windows Server 2025), Python 3.8, 3.12 and 3.13; one job with spaces and letters from several languages in the temporary folder's name | CI runs Windows Server, not Home or Pro; see "Windows editions" below |
 | Windows 11 on Arm (Home and Pro), including Snapdragon X laptops | Arm64 | CI: `windows-11-arm` with native Arm64 Python 3.13, and with x64 Python 3.13 under the system's emulation | x64 Python works but is slower; `selftest` says so and suggests the Arm64 Python from python.org |
 | Windows 10 (22H2) | x64 | CI: `windows-2022` (Windows Server 2022, an older Windows build) with Python 3.11, as the closest stand-in | Microsoft ended Windows 10 support in October 2025. Studio Lock needs Windows 10 version 1709 or later (camera and microphone use is read from version 1903), so it keeps working; not run on a real Windows 10 PC |
-| RTX Spark laptops and desktops (NVIDIA N1X or N1, Windows on Arm, up to 128 GB shared memory) | Arm64 | Windows on Arm itself: CI (above). The NVIDIA chip: mocked from NVIDIA's RTX Spark porting guide | Unverified on real hardware. The graphics chip is treated as shared memory, like Apple Silicon. The chip's name in nvidia-smi is not documented; Studio Lock treats every graphics chip on Windows on Arm as shared, whatever its name |
+| RTX Spark laptops and desktops (NVIDIA N1X or N1, Windows on Arm, up to 128 GB shared memory) | Arm64 | Windows on Arm itself: CI (above). The NVIDIA chip: mocked from NVIDIA's RTX Spark porting guide | Unverified on real hardware. The graphics chip is treated as shared memory, like Apple Silicon. The chip's name in nvidia-smi is not documented; Studio Lock treats a graphics chip on Windows on Arm as shared unless nvidia-smi shows 16 GB or more of its own under a name that isn't a built-in chip's (an external card) |
 | macOS on Apple Silicon: MacBook Air and Pro, Mac mini, Mac Studio, iMac | Arm64 (M1 and later) | CI: `macos-latest` (Apple Silicon), Python 3.13 | Intel Macs are not supported. A Mac mini or Mac Studio needs nothing different from a laptop: keep-awake uses `caffeinate -i`, which works on mains power, and presence reads the keyboard and mouse idle time, which desktops report too. The camera and microphone are not read on macOS (that needs special permission) |
 | Ubuntu, Debian, Fedora, Rocky and other RHEL-family, Arch, openSUSE | x64 | CI: Ubuntu runners (Python 3.8, 3.10, 3.11, 3.13, 3.14) and five distribution containers, each with the Python it ships, run as an ordinary user | The containers have no systemd: there `service install` says so plainly and installs nothing (also checked in CI) |
 | Linux on Arm (Ubuntu, Fedora) | Arm64 | CI: `ubuntu-24.04-arm` with Python 3.12, and Fedora in a container on an Arm runner | |
 | DGX Spark (NVIDIA GB10, DGX OS) | Arm64 | DGX OS is Ubuntu 24.04 on Arm with Python 3.12: that combination runs in CI. The GB10 chip: mocked from NVIDIA's DGX Spark known issues and GB10 FAQ | Unverified on real hardware. nvidia-smi says "Not Supported" or "[N/A]" for the chip's memory; Studio Lock treats the chip as shared memory, so graphics jobs share it and the memory rules and the memory guard cover them |
-| Fedora Silverblue, Kinoite and Bazzite (immutable Fedora) | x64 | Mocked: nothing in Studio Lock writes outside your home folder, and these systems ship Python 3 and systemd | Unverified on a real install. Inside a toolbox or distrobox, see "Containers" below |
+| Fedora Silverblue, Kinoite and Bazzite (immutable Fedora) | x64 | Unverified: no test runs on them. Nothing in Studio Lock writes outside your home folder, and these systems ship Python 3 and systemd, so no difference is expected | Unverified on a real install. Inside a toolbox or distrobox, see "Containers" below |
 | WSL2 | x64, Arm64 | The forwarding to Windows is tested in CI with stand-ins; a real WSL is not | With Windows Python reachable, every command goes to the Windows side, so there is one board. Without it, Studio Lock runs inside WSL on its own; WSL without systemd has no service (said plainly) |
-| Containers: toolbox, distrobox, Docker, Podman, dev containers, agent sandboxes | any | CI: the distribution containers. Mocked: cgroup v1 and v2 limits | A memory or processor limit on the container is read, so Studio Lock sees the smaller computer. A service set up inside a container would start outside it, so it isn't installed there; run `studio_lock service install` on the host. Sharing one board across containers needs a shared home and a shared process view (toolbox and distrobox share the host's) |
+| Containers: toolbox, distrobox, Docker, Podman, dev containers, agent sandboxes | any | CI: the distribution containers. Mocked: cgroup v1 and v2 limits | A memory or processor limit on the container, or on any group above it (a slice, a pod), is read, so Studio Lock sees the smaller computer and the room left in it. See "Machine size" below. A service set up inside a container would start outside it, so it isn't installed there (`service install` says why and exits with code 3); run `studio_lock service install` on the host. Sharing one board across containers needs a shared home and a shared process view (toolbox and distrobox share the host's) |
 
 ## Graphics
 
@@ -29,14 +29,23 @@ computer, how it is tested and what is known to be different there. "CI" means t
 | NVIDIA cards (GeForce, RTX, workstation) | Each card's size and use from nvidia-smi; jobs book graphics memory per card | CI (mocked nvidia-smi output) |
 | NVIDIA chips with shared memory (GB10, N1X, N1, Jetson) | Shared memory, like Apple Silicon: never "no graphics" | Mocked; unverified on real hardware |
 | AMD cards on Linux | Each card's size and use from the amdgpu driver | Mocked |
-| AMD Strix Halo, other AMD and Intel chips with a small carve-out (under 4 GB) | Shared memory | Mocked |
-| AMD chips with a large carve-out set in the firmware (for example 64 GB on Strix Halo) | A card of that size, booked per card: the carve-out is memory only graphics can use | Mocked |
+| AMD Strix Halo (Radeon 8060S, 8050S) and other AMD built-in chips (890M, 880M, 780M, 760M, "Radeon Graphics") on Windows, with a large carve-out set in the firmware (for example 96 GB of 128) | The carve-out as a card of that size, marked as a built-in chip and booked per card: it is memory only graphics can use. Windows reports only the rest as the computer's memory, so the memory rules work from that. What a job's graphics needs past the carve-out spills into the computer's memory (Windows' "Shared Usage" counters): it is measured per job and learned as part of the job's memory need, and `status` and `selftest` show it | Mocked (a Windows test with a 96 GB carve-out, and the counters faked); unverified on real hardware |
+| The same chips with a small carve-out (under 4 GB, such as the firmware's Auto setting), and Intel built-in graphics | Shared memory: graphics uses the computer's memory. On Windows the spill (here, all of the graphics memory) is still measured per job and counted | Mocked; unverified on real hardware |
+| AMD built-in chips on Linux | A carve-out of 4 GB or more is a card from the amdgpu driver; it is not marked as built-in, and memory in the driver's shared pool (GTT) is not counted per job yet | Mocked |
 | Any card on Windows | Use from Windows' own counters; a card's size from the registry when exactly one card can be matched | CI (counters only; runners have no graphics card) |
 | Apple Silicon | Shared memory | CI |
 | Several cards of mixed makes | NVIDIA cards and, on Linux, AMD cards are each listed; on Windows, a second card of another make beside an NVIDIA card is not listed, so jobs are only placed on the NVIDIA ones | Mocked |
 
 On shared-memory machines a job's learned memory is what the system counts for its processes. Graphics memory a
 driver holds outside them is still seen by the memory guard, which watches the system's own free memory.
+
+## Machine size
+
+Studio Lock sizes the computer from the process that asks: its memory and processor limits (a container's, a slice's)
+and the processors it may use (taskset, a cpuset). Every agent on one computer normally runs with the same, so they
+agree. When agents that share one board run with different limits (one in a limited container, one on the host), each
+judges room by its own size; give them the same limits, or set the size in the config (`machine.cores`,
+`machine.memory_gb`) so all of them use one.
 
 ## Windows editions
 
@@ -80,4 +89,6 @@ Lock's own files sit in short paths, so this only matters for a job's own files.
 - Fedora Silverblue, Kinoite and Bazzite; SELinux in enforcing mode (Studio Lock reads only your own processes and
   writes only in your home folder, so no effect is expected).
 - WSL2 with and without systemd.
+- AMD Strix Halo and other AMD built-in graphics on Windows: the carve-out, the spill counters and the chip names are
+  mocked from how Windows and AMD's drivers name them; not yet run on a real one.
 - Python 3.9 on Windows and macOS (3.9 runs in CI on Rocky Linux 9).

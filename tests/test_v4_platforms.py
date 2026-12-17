@@ -89,13 +89,37 @@ class NvidiaSharedMemory(Base):
         self.assertEqual((g["cards"], g["unified"]), ([], True))        # the carve-out is no card to book
 
     def test_windows_on_arm_has_no_separate_cards(self):
-        unknown = {GPU_Q: "0, GPU-1, NVIDIA Graphics Device, 16303, 1874, 0\n"}
+        unknown = {GPU_Q: "0, GPU-1, NVIDIA Graphics Device, 8192, 1874, 0\n"}   # a carve-out, by its size
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_encoders", lambda: 0), \
                 mock.patch.object(sl, "_win_gpu_cards", lambda: self.fail("a carve-out read as a card")):
             g = self.smi(unknown, arch="arm64")
             self.assertEqual((g["cards"], g["unified"]), ([], True))
             g = self.smi(unknown, arch="arm64/x64")                     # x64 Python under emulation: the same
             self.assertEqual((g["cards"], g["unified"]), ([], True))
+
+    def test_windows_on_arm_keeps_a_real_card(self):
+        """Review: a real 16 GB or larger card, not named as a built-in chip, stays a card to book."""
+        card = {GPU_Q: "0, GPU-7, NVIDIA GeForce RTX 5080, 16376, 410, 0\n"}
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_encoders", lambda: 0), \
+                mock.patch.object(sl, "_win_gpu_cards", lambda: self.fail("the registry read beside a card")):
+            g = self.smi(card, arch="arm64")
+            self.assertEqual(([c["id"] for c in g["cards"]], g["unified"]), (["nv0"], False))
+            g = self.smi({GPU_Q: "0, GPU-8, NVIDIA N1X, 32768, 410, 0\n"}, arch="arm64")
+            self.assertEqual((g["cards"], g["unified"]), ([], True))    # named as the built-in chip: shared
+
+    def test_a_card_reporting_an_error_is_not_shared_memory(self):
+        """Review: "[Unknown Error]" and the like are a card that can't be read now: the one-slot rule, never the
+        shared-memory rules (which would let every graphics job start at once)."""
+        for err in ("[Unknown Error]", "[GPU requires reset]", "[Insufficient Permissions]"):
+            g = self.smi({GPU_Q: "0, GPU-3, NVIDIA GeForce RTX 3090, %s, %s, 0\n" % (err, err)})
+            self.assertEqual((g["cards"], g["unified"]), ([], False), err)
+            why, f = sl.graphics_fit({"holds": [{"owner": "b", "job": "train", "gpu": True, "gpu_shared": True,
+                                                 "until": sl.iso()}]},
+                                     {"gpu": True}, {})
+            self.assertIn("taken by b", why)                            # one graphics job at a time
+        for na in ("[N/A]", "N/A", "[Not Supported]"):
+            g = self.smi({GPU_Q: "0, GPU-3, NVIDIA Graphics Device, %s, %s, 0\n" % (na, na)})
+            self.assertTrue(g["unified"], na)
 
     def test_a_dgx_spark_job_books_graphics_shared(self):
         self.smi(DGX_SPARK)
@@ -147,6 +171,24 @@ class Arch(unittest.TestCase):
                 mock.patch.object(sl, "pinned_reading", lambda n: os.environ.get(n)):
             self.assertEqual(sl.arch_text(), "arm64, Python runs natively")
 
+    def test_32_bit_python_on_x64_windows_is_not_emulation(self):
+        """Review: 32-bit Python on x64 Windows says "win32"; that is x86 running on x64 as Windows always has."""
+        import ctypes
+
+        class K:
+            def __init__(self, *a, **k):
+                def wow(h, proc, nat):
+                    nat._obj.value = 0x8664
+                    return True
+                self.IsWow64Process2, self.GetCurrentProcess = wow, lambda: 0
+        sl._ARCH.clear()
+        self.addCleanup(sl._ARCH.clear)
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch("sysconfig.get_platform", lambda: "win32"), \
+                mock.patch.object(ctypes, "WinDLL", K, create=True), \
+                mock.patch.object(sl, "pinned_reading", lambda n: None):
+            a = sl.native_arch()
+        self.assertEqual(a, {"machine": "x64", "python": "x86", "emulated": False})
+
     def test_this_machine(self):
         """CI names what each runner really is (STUDIO_LOCK_EXPECT_ARCH="processor/Python"): the system is asked,
         so an x64 Python on Windows on Arm must still find the Arm processor."""
@@ -189,7 +231,7 @@ class Cgroups(unittest.TestCase):
                          d + "memory.max": str(8 * GIB), d + "memory.high": "max", d + "memory.current": str(3 * GIB),
                          d + "memory.stat": "anon %d\ninactive_file %d\n" % (2 * GIB, GIB),
                          d + "cpu.max": "200000 100000\n", "/sys/fs/cgroup/system.slice/memory.max": "max"})
-        self.assertEqual(sl.cgroup_limits(), {"memory_gb": 8.0, "used_gb": 2.0, "cores": 2})
+        self.assertEqual(sl.cgroup_limits(), {"memory_gb": 8.0, "room_gb": 6.0, "cores": 2})
         self.assertEqual(sl.cgroup_memory(64.0, 40.0), (8.0, 6.0))
         with mock.patch.object(sl.os, "cpu_count", lambda: 16), \
                 mock.patch.object(sl.os, "sched_getaffinity", lambda pid: set(range(16)), create=True):
@@ -209,11 +251,32 @@ class Cgroups(unittest.TestCase):
                          d + "memory.max": str(6 * GIB), d + "session-3.scope/memory.max": "max"})
         self.assertEqual(sl.cgroup_limits()["memory_gb"], 6.0)          # the slice above limits it
 
+    def test_a_parent_holding_the_limit_counts_everything_under_it(self):
+        """Review: the room is the parent's limit less the parent's use (its siblings' too), not less this cgroup's
+        own small use."""
+        p = "/sys/fs/cgroup/kubepods.slice/pod7/"
+        tree(self.root, {"/proc/self/cgroup": "0::/kubepods.slice/pod7/agent\n",
+                         p + "memory.max": str(8 * GIB), p + "memory.current": str(7 * GIB),
+                         p + "memory.stat": "inactive_file 0\n",
+                         p + "agent/memory.max": "max", p + "agent/memory.current": str(GIB // 2),
+                         p + "agent/memory.stat": "inactive_file 0\n"})
+        self.assertEqual(sl.cgroup_limits(), {"memory_gb": 8.0, "room_gb": 1.0, "cores": None})
+        self.assertEqual(sl.cgroup_memory(64.0, 40.0), (8.0, 1.0))
+        tree(self.root, {p + "agent/memory.max": str(4 * GIB)})        # a tighter child limit, more room left there
+        self.assertEqual(sl.cgroup_memory(64.0, 40.0), (4.0, 1.0))      # the parent still has only 1 GB left
+        v1 = "/sys/fs/cgroup/memory/docker/"
+        tree(self.root, {"/proc/self/cgroup": "12:memory:/docker/ab12\n0::/\n",
+                         v1 + "memory.limit_in_bytes": str(10 * GIB), v1 + "memory.usage_in_bytes": str(9 * GIB),
+                         v1 + "memory.stat": "total_inactive_file %d\n" % GIB,
+                         v1 + "ab12/memory.limit_in_bytes": "9223372036854771712",
+                         v1 + "ab12/memory.usage_in_bytes": str(GIB)})
+        self.assertEqual(sl.cgroup_limits()["room_gb"], 2.0)            # v1: the parent's limit and use
+
     def test_v2_without_limits_changes_nothing(self):
         tree(self.root, {"/proc/self/cgroup": "0::/user.slice\n", "/sys/fs/cgroup/user.slice/memory.max": "max",
                          "/sys/fs/cgroup/user.slice/memory.current": str(GIB),
                          "/sys/fs/cgroup/user.slice/cpu.max": "max 100000"})
-        self.assertEqual(sl.cgroup_limits(), {"memory_gb": None, "used_gb": None, "cores": None})
+        self.assertEqual(sl.cgroup_limits(), {"memory_gb": None, "room_gb": None, "cores": None})
         self.assertEqual(sl.cgroup_memory(64.0, 40.0), (64.0, 40.0))
         self.assertEqual(sl.cgroup_memory(4.0, 1.0), (4.0, 1.0))
 
@@ -224,13 +287,13 @@ class Cgroups(unittest.TestCase):
                          "/sys/fs/cgroup/memory/docker/ab12/memory.stat": "total_inactive_file %d\n" % GIB,
                          "/sys/fs/cgroup/cpu,cpuacct/docker/ab12/cpu.cfs_quota_us": "150000",
                          "/sys/fs/cgroup/cpu,cpuacct/docker/ab12/cpu.cfs_period_us": "100000"})
-        self.assertEqual(sl.cgroup_limits(), {"memory_gb": 12.0, "used_gb": 4.0, "cores": 2})
+        self.assertEqual(sl.cgroup_limits(), {"memory_gb": 12.0, "room_gb": 8.0, "cores": 2})
         tree(self.root, {"/sys/fs/cgroup/memory/docker/ab12/memory.limit_in_bytes": "9223372036854771712",
                          "/sys/fs/cgroup/cpu,cpuacct/docker/ab12/cpu.cfs_quota_us": "-1"})
-        self.assertEqual(sl.cgroup_limits(), {"memory_gb": None, "used_gb": None, "cores": None})
+        self.assertEqual(sl.cgroup_limits(), {"memory_gb": None, "room_gb": None, "cores": None})
 
     def test_nothing_readable(self):
-        self.assertEqual(sl.cgroup_limits(), {"memory_gb": None, "used_gb": None, "cores": None})
+        self.assertEqual(sl.cgroup_limits(), {"memory_gb": None, "room_gb": None, "cores": None})
         tree(self.root, {"/proc/self/cgroup": "garbage\n0::/x\n", "/sys/fs/cgroup/x/memory.max": "lots"})
         self.assertEqual(sl.cgroup_limits()["memory_gb"], None)
 
@@ -274,7 +337,8 @@ class NoServiceManager(Base):
         cfgdir = os.path.join(self.home, "xdg")
         code, out = self.cli("service", "install", env={"XDG_CONFIG_HOME": cfgdir, "container": "podman",
                                                          "STUDIO_LOCK_FAKE_SERVICE_MANAGER": "none"})
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, sl.SERVICE_UNAVAILABLE, out)            # review: never 0, nothing was installed
+        self.assertNotEqual(code, 0)
         self.assertIn("no background service was installed: this runs inside a container", out)
         self.assertIn("keep `studio_lock service run` open in a terminal on the host", out)
         self.assertNotIn("systemctl", out)
@@ -346,6 +410,132 @@ class RefusedBodies(Base):
             got += chunk
         self.assertIn(b" 403 ", got.split(b"\r\n")[0])
         self.assertIn(b"refused", got)
+
+
+GIB_B = 2 ** 30
+
+
+class FakeWinreg:
+    """Windows' registry as _win_gpu_cards reads it: the display adapters' class key and each adapter's values."""
+    HKEY_LOCAL_MACHINE = "HKLM"
+
+    def __init__(self, adapters):
+        self.adapters = adapters                       # [{"DriverDesc": ..., "HardwareInformation.qwMemorySize": n}]
+
+    class Key:
+        def __init__(self, v):
+            self.v = v
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def OpenKey(self, k, sub):
+        return self.Key(self.adapters if k == "HKLM" else self.adapters[int(sub)])
+
+    def EnumKey(self, k, i):
+        if i >= len(k.v):
+            raise OSError("no more")
+        return "%04d" % i
+
+    def QueryValueEx(self, k, name):
+        if name not in k.v:
+            raise OSError(name)
+        return k.v[name], 4
+
+
+STRIX = "AMD Radeon(TM) 8060S Graphics"
+LUID = "luid_0x00000000_0x0000D1F2_phys_0"
+
+
+class StrixHalo(Base):
+    """AMD's built-in graphics with a large carve-out (Strix Halo, Radeon 8060S, 96 GB of 128 set aside): the carve-
+    out is booked like a card; what spills past it into the computer's memory counts as the job's memory."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("STUDIO_LOCK_FAKE_GPU", "STUDIO_LOCK_FAKE_GPU_PROCS", "STUDIO_LOCK_FAKE_GPU_SPILL"):
+            os.environ.pop(k, None)
+
+    def win_cards(self, adapters, dedicated):
+        reg = FakeWinreg(adapters)
+        counters = {r"\GPU Adapter Memory(*)\Dedicated Usage": dedicated}
+        with mock.patch.dict(sys.modules, {"winreg": reg}), \
+                mock.patch.object(sl, "pdh_values", lambda paths, gap=0.0: {p: counters.get(p) for p in paths}), \
+                mock.patch.object(sl, "_win_encoders", lambda: 1):
+            return sl._win_gpu_cards()
+
+    def test_a_96_gb_carve_out_is_a_card_marked_built_in(self):
+        os.environ["STUDIO_LOCK_FAKE_GPU_SPILL"] = "adapter:1.5"
+        cards, small, enc = self.win_cards([{"DriverDesc": STRIX, "HardwareInformation.qwMemorySize": 96 * GIB_B}],
+                                           {LUID: 3 * GIB_B})
+        self.assertFalse(small)
+        self.assertEqual(len(cards), 1)
+        c = cards[0]
+        self.assertEqual((c["name"], c["total_gb"], c["used_gb"]), (STRIX, 96.0, 3.0))
+        self.assertEqual((c.get("apu"), c.get("carveout"), c.get("spill_gb")), (True, True, 1.5))
+        cards, small, enc = self.win_cards([{"DriverDesc": "AMD Radeon RX 7900 XTX",
+                                             "HardwareInformation.qwMemorySize": 24 * GIB_B}], {LUID: GIB_B})
+        self.assertFalse(cards[0].get("apu"))                           # a card of its own: no carve-out
+        cards, small, enc = self.win_cards([{"DriverDesc": STRIX, "HardwareInformation.qwMemorySize": GIB_B // 2}],
+                                           {LUID: GIB_B})
+        self.assertEqual((cards, small), ([], True))                    # Auto (512 MB): shared memory
+
+    def test_built_in_names(self):
+        for name in (STRIX, "AMD Radeon(TM) 8050S Graphics", "AMD Radeon 890M Graphics", "AMD Radeon(TM) 880M",
+                     "AMD Radeon 780M Graphics", "AMD Radeon(TM) 760M Graphics", "AMD Radeon(TM) Graphics"):
+            self.assertTrue(sl.AMD_APU_RX.search(name), name)
+        for name in ("AMD Radeon RX 7900 XTX", "AMD Radeon PRO W7900", "AMD Radeon RX 9070 XT", "NVIDIA RTX 4090"):
+            self.assertFalse(sl.AMD_APU_RX.search(name), name)
+
+    def test_spill_is_learned_as_the_jobs_memory(self):
+        for i in range(3):
+            sl.log_event("released", owner="a", type="ai", job="chat", job_key="chat", held_minutes=2,
+                         peak_mem_gb=2.0, avg_cores=1, gpu_mem_gb=60.0, gpu_spill_gb=20.0, outcome="ok", hold="h%d" % i)
+        got = sl.learned_v4("a", "ai", "chat", None)
+        self.assertGreaterEqual(got["mem_gb"], 22.0)                    # 2 GB of its own and 20 GB spilled
+
+    def test_the_sampler_reads_the_spill_even_with_a_small_carve_out(self):
+        """S4: with Auto (everything shared, no card), the spill still counts: gpu_procs reads nothing there."""
+        os.environ["STUDIO_LOCK_FAKE_GPU"] = "unified"
+        os.environ["STUDIO_LOCK_FAKE_GPU_SPILL"] = "4242:30.5;4243:1.5;999:8;adapter:40"
+        with mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "linux"):
+            smp = sl.Sampler()
+            smp.n = 1
+            smp.gpu_sample({4242, 4243})
+        self.assertEqual((smp.spill_read, smp.spill_peak), (True, 32.0))
+
+    def test_a_run_records_its_spill(self):
+        code, out = self.cli("run", "--owner", "a", "--job", "chat", "--gpu", "--", sys.executable, "-c",
+                             "import time; time.sleep(8)", env={"STUDIO_LOCK_FAKE_GPU": "unified",
+                                                                "STUDIO_LOCK_FAKE_GPU_SPILL": "*:3.25"})
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            rel = [json.loads(x) for x in f if '"released"' in x]
+        self.assertEqual(rel[-1].get("gpu_spill_gb"), 3.25, rel[-1])
+
+    def test_status_and_selftest_say_it_plainly(self):
+        card = {"id": "win:luid_0x00000000_0x0000D1F2", "name": STRIX, "total_gb": 96.0, "used_gb": 3.0,
+                "src": "windows", "apu": True, "carveout": True, "spill_gb": 1.5}
+        info = {"cards": [card], "unified": False, "encoders": 1}
+        self.board(holds=[self.hold(4, gpu=True, gpu_card=card["id"], gpu_gb=40.0)])
+        with mock.patch.object(sl, "gpu_cards", lambda fresh=False: info):
+            text = sl.status_text(sl.load_config(sl.config_path()))[0]
+        self.assertIn("graphics: AMD Radeon(TM) 8060S Graphics, a built-in chip with 96 GB set aside for graphics "
+                      "(Windows uses the rest); graphics jobs book from that 96 GB, and anything past it spills into "
+                      "the computer's memory, which the memory rules count (1.5 GB spilled now)", text)
+        os.environ["STUDIO_LOCK_FAKE_GPU_SPILL"] = "adapter:1.5"
+        t = sl.graphics_memory_text(info, 31.6)                         # Windows reports what the carve-out leaves
+        self.assertIn("96 GB set aside for graphics and 32 GB left for Windows and programs", t)
+        self.assertIn("1.5 GB of graphics memory is in the computer's memory now", t)
+        with mock.patch.object(sl, "IS_WIN", True):
+            t = sl.graphics_memory_text({"cards": [], "unified": True, "encoders": 1}, 127.5)
+        self.assertIn("a small carve-out, such as the firmware's Auto setting, sends it all there", t)
 
 
 SOURCE = open(SCRIPT, encoding="utf-8").read()
