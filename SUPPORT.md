@@ -64,6 +64,9 @@ folder, where Studio Lock keeps its files (`.studio-lock`), so syncing never tou
 `STUDIO_LOCK_HOME` to a folder OneDrive syncs, Studio Lock retries when a sync or a virus scan briefly holds a
 file it is replacing.
 
+Studio Lock 3.0.0, kept as the one-line revert, prints in Windows' code page: when its output goes to a pipe (an
+agent's command) and a path has letters outside that code page, it stops with an error. Studio Lock 4 never does.
+
 On Linux and macOS, if Studio Lock's home folder has a space in its path, jobs don't share one make jobserver
 (make splits its settings at spaces); they still run, each sized on its own.
 

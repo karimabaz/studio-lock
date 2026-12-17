@@ -285,6 +285,32 @@ class NoServiceManager(Base):
         self.assertIn("would write", out)                              # a dry run still shows the plan
 
 
+class CoarseClock(Base):
+    """Windows' file times tick about every 15 ms: two files written in one tick, of the same size, must still be told
+    apart (a rotated history, phones.json written twice), or what was learned is lost."""
+    def test_a_replaced_history_with_the_same_size_and_time_is_read_again(self):
+        self.in_home()
+        hp = os.path.join(self.home, "history.jsonl")
+
+        def write(job):
+            rows = [{"kind": "released", "time": "2026-12-17T01:00:00Z", "owner": "a", "type": "test", "job": job,
+                     "job_key": sl.job_key(job), "held_minutes": 4, "avg_cores": 2.0, "peak_mem_gb": 3.0,
+                     "outcome": "ok", "hold": "h%d" % i} for i in range(3)]
+            tmp = hp + ".new"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in rows))
+            os.utime(tmp, ns=(1797470000000000000, 1797470000000000000))   # the same tick for both files
+            os.replace(tmp, hp)
+        write("job xx")
+        sl._STATS.clear()
+        self.assertIsNotNone(sl.learned_cost("a", "test", "job xx"))
+        size = os.path.getsize(hp)
+        write("job yy")                                                 # same length, same time, a new file
+        self.assertEqual(os.path.getsize(hp), size)
+        self.assertIsNotNone(sl.learned_cost("a", "test", "job yy"))
+        self.assertEqual(sl.file_sig(hp)[:2], (1797470000000000000, size))
+
+
 SOURCE = open(SCRIPT, encoding="utf-8").read()
 
 

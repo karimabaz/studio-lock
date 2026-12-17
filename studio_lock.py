@@ -2804,6 +2804,14 @@ STATS_SAVE_BYTES = 64 * 1024   # the stats cache file is rewritten once this muc
 _STATS = {}                    # this process's copy: the history it was folded from, and how far
 
 
+def file_sig(p):
+    """What changes whenever a file is written: its size, time and identity. On Windows the clock behind file times
+    ticks about every 15 ms, so two writes in one tick (same size) look unchanged by size and time alone; a file
+    replaced by a new one (write_json, a rotated history) has a new identity."""
+    st = os.stat(p)
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
 def learned_stats():
     """What the history has taught so far: this process's copy while the history is unchanged, brought up to date
     in memory when it grew; else the cache file, brought up to date. The cache file is rewritten only after
@@ -2815,11 +2823,11 @@ def learned_stats():
         info = None
     m = _STATS
     if info is not None and m.get("hp") == (hp, home_dir()):
-        if m["key"] == (info.st_size, info.st_mtime):
+        if m["key"] == (info.st_size, info.st_mtime, info.st_ino):
             return m["st"]
         if m["size"] <= info.st_size and m["head_len"] and _head(hp, m["head_len"]) == m["head"]:
             end = _fold(m["st"], hp, m["size"])         # the same file, grown: fold only the new lines
-            m.update(size=end, key=(info.st_size, info.st_mtime) if end == info.st_size else None)
+            m.update(size=end, key=(info.st_size, info.st_mtime, info.st_ino) if end == info.st_size else None)
             if end - m["saved"] >= STATS_SAVE_BYTES:
                 _save_stats(m, info)
             return m["st"]
@@ -2830,7 +2838,8 @@ def learned_stats():
 def _save_stats(m, info):
     try:
         write_json(path("history.stats.json"), {"v": STATS_VERSION, "size": m["size"], "mtime": info.st_mtime if
-                                                m["size"] == info.st_size else None, "head_len": m["head_len"],
+                                                m["size"] == info.st_size else None, "ino": info.st_ino,
+                                                "head_len": m["head_len"],
                                                 "head": m["head"], "stats": m["st"]})
         m["saved"] = m["size"]
     except OSError:
@@ -2850,7 +2859,8 @@ def _stats_from_file(hp, info):
     if info is None:
         return cache.get("stats") or _stats_fresh()
     n = int(cache.get("head_len") or 0)
-    if cache.get("size") == info.st_size and cache.get("mtime") == info.st_mtime:
+    if cache.get("size") == info.st_size and cache.get("mtime") == info.st_mtime and cache.get("ino") in (
+            None, info.st_ino):                         # (a cache from before "ino": size and time, as then)
         st, start, saved = cache["stats"], info.st_size, info.st_size
     elif cache and n and _head(hp, n) == cache.get("head") and cache.get("size", 0) <= info.st_size:
         st, start, saved = cache["stats"], cache["size"], cache["size"]   # the same file, grown: the new lines
@@ -2863,7 +2873,8 @@ def _stats_from_file(hp, info):
     end = _fold(st, hp, start)
     n = min(256, end)
     m = _STATS
-    m.update(hp=(hp, home_dir()), st=st, size=end, key=(info.st_size, info.st_mtime) if end == info.st_size else None,
+    m.update(hp=(hp, home_dir()), st=st, size=end, key=(info.st_size, info.st_mtime, info.st_ino) if end ==
+             info.st_size else None,
              head_len=n, head=_head(hp, n), saved=saved)
     if end - saved >= STATS_SAVE_BYTES:
         _save_stats(m, info)
@@ -10481,7 +10492,8 @@ def disk_items(roots=(), unused_days=30):
         try:
             git = exe("git")
             got = subprocess.run([git, "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
-                                 text=True, timeout=10).stdout if git else ""
+                                 text=True, encoding="utf-8", errors="replace",     # Git prints paths in UTF-8
+                                 timeout=10).stdout or "" if git else ""
         except (OSError, subprocess.TimeoutExpired):
             got = ""
         trees = [b.splitlines() for b in got.strip().split("\n\n") if b.strip()]
@@ -12390,7 +12402,7 @@ class PhoneHost:
         """Read phones.json and person.key again when either changed (or when forced)."""
         p, kp = person_path("phones.json"), person_path("person.key")
         try:
-            sig = tuple((os.stat(x).st_mtime_ns, os.stat(x).st_size) if os.path.exists(x) else None for x in (p, kp))
+            sig = tuple(file_sig(x) if os.path.exists(x) else None for x in (p, kp))
         except OSError:
             sig = None
         if time.time() - getattr(self, "nets_at", 0) >= 60:   # Tailscale started or stopped
