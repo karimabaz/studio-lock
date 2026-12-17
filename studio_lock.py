@@ -1616,9 +1616,111 @@ def _mem():
             for line in f:
                 k, v = line.split(":", 1)
                 vals[k] = int(v.split()[0]) / 2 ** 20
-        return vals.get("MemTotal"), vals.get("MemAvailable")
+        return cgroup_memory(vals.get("MemTotal"), vals.get("MemAvailable"))
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
         return None, None
+
+
+# Linux containers and limited slices: a Docker or Podman container started with a memory or processor limit, a dev
+# container, an agent's sandbox, or a systemd slice with MemoryMax, is a smaller computer than /proc/meminfo and the
+# processor count say. The limit of the cgroup this process runs in (and of every cgroup above it) is read, cgroup v2
+# (memory.max, memory.high, cpu.max) or v1 (memory.limit_in_bytes, cpu.cfs_quota_us), and the smaller size wins.
+CG_ROOT = ""                    # a prefix for /proc/self/cgroup and /sys/fs/cgroup (tests point it at a made-up tree)
+CG_NO_LIMIT = 2 ** 60           # v1 says "no limit" with a huge number
+
+
+def _cg_read(p):
+    try:
+        with open(CG_ROOT + p, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _cg_dirs(base, rel):
+    """The cgroup's own folder and each one above it, up to the mount (inside a container the cgroup's path may not
+    exist under the mount, which is then the container's own cgroup)."""
+    rel = (rel or "/").strip("/")
+    out = []
+    while True:
+        d = base + ("/" + rel if rel else "")
+        if os.path.isdir(CG_ROOT + d):
+            out.append(d)
+        if not rel:
+            return out
+        rel = rel.rpartition("/")[0]
+
+
+def cgroup_limits():
+    """{"memory_gb": limit or None, "used_gb": in use (without reclaimable cache) or None, "cores": limit or None}
+    of the cgroup this process runs in, on Linux; all None where there is no limit or nothing can be read."""
+    out = {"memory_gb": None, "used_gb": None, "cores": None}
+    if not sys.platform.startswith("linux"):
+        return out
+    rows = [line.split(":", 2) for line in (_cg_read("/proc/self/cgroup") or "").splitlines() if line.count(":") >= 2]
+    v2 = next((r[2] for r in rows if r[0] == "0" and r[1] == ""), None)
+    v1 = {c: r[2] for r in rows if r[1] for c in r[1].split(",")}
+    mem, cpu = [], []
+    try:
+        if "memory" in v1 or "cpu" in v1:
+            for d in _cg_dirs("/sys/fs/cgroup/memory", v1.get("memory")) if "memory" in v1 else []:
+                lim = int(_cg_read(d + "/memory.limit_in_bytes") or CG_NO_LIMIT)
+                if lim < CG_NO_LIMIT:
+                    mem.append(lim)
+                if out["used_gb"] is None and _cg_read(d + "/memory.usage_in_bytes"):
+                    st = dict(x.split() for x in (_cg_read(d + "/memory.stat") or "").splitlines() if " " in x)
+                    out["used_gb"] = max(0, int(_cg_read(d + "/memory.usage_in_bytes")) -
+                                         int(st.get("total_inactive_file", 0))) / 2 ** 30
+            for name in ("cpu,cpuacct", "cpu"):
+                for d in _cg_dirs("/sys/fs/cgroup/" + name, v1.get("cpu")) if "cpu" in v1 else []:
+                    q, per = _cg_read(d + "/cpu.cfs_quota_us"), _cg_read(d + "/cpu.cfs_period_us")
+                    if q and per and int(q) > 0 and int(per) > 0:
+                        cpu.append(int(q) / int(per))
+                if cpu:
+                    break
+        elif v2 is not None:
+            for i, d in enumerate(_cg_dirs("/sys/fs/cgroup", v2)):
+                for f in ("memory.max", "memory.high"):
+                    v = _cg_read(d + "/" + f)
+                    if v and v.isdigit():
+                        mem.append(int(v))
+                if i == 0 and (_cg_read(d + "/memory.current") or "").isdigit():
+                    st = dict(x.split() for x in (_cg_read(d + "/memory.stat") or "").splitlines() if " " in x)
+                    out["used_gb"] = max(0, int(_cg_read(d + "/memory.current")) -
+                                         int(st.get("inactive_file", 0))) / 2 ** 30
+                q = (_cg_read(d + "/cpu.max") or "").split()
+                if len(q) == 2 and q[0].isdigit() and q[1].isdigit() and int(q[1]) > 0:
+                    cpu.append(int(q[0]) / int(q[1]))
+    except (ValueError, IndexError):
+        pass
+    if mem:
+        out["memory_gb"] = min(mem) / 2 ** 30
+    else:
+        out["used_gb"] = None                           # no limit: the system's own numbers say it all
+    if cpu:
+        out["cores"] = max(1, int(math.ceil(min(cpu) - 0.01)))
+    return out
+
+
+def cgroup_memory(total, avail):
+    """(total GB, available GB) as the system says them, made smaller by this cgroup's memory limit if it has one."""
+    lim = cgroup_limits()
+    if lim["memory_gb"] is None or total is None or lim["memory_gb"] >= total:
+        return total, avail
+    room = lim["memory_gb"] - (lim["used_gb"] or 0.0)
+    return lim["memory_gb"], max(0.0, min(avail if avail is not None else room, room))
+
+
+def usable_cores():
+    """The processors this process may use: the count, made smaller by its affinity (taskset, a cpuset) and its
+    cgroup's processor limit (a container's --cpus)."""
+    n = os.cpu_count() or 2
+    try:
+        n = min(n, len(os.sched_getaffinity(0)) or n)
+    except (AttributeError, OSError):
+        pass
+    lim = cgroup_limits()["cores"]
+    return max(1, min(n, lim) if lim else n)
 
 
 def mem_state():
@@ -1727,10 +1829,10 @@ def gpu_percent():
             rows = [line for line in out if line.startswith('"') and not line.startswith('"(PDH')]
             vals = [float(v.strip('"')) for v in rows[-1].split(",")[1:] if re.match(r'^"?[\d.]+"?$', v)]
             return round(min(100.0, sum(vals)), 1) if vals else 0.0
-        if exe("nvidia-smi"):
-            out = subprocess.run([exe("nvidia-smi"), "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
-                                 capture_output=True, text=True, timeout=8).stdout.split()
-            return float(out[0]) if out else None
+        if nvidia_smi_here():                           # the busiest chip; "[N/A]" is no reading
+            code, out = nvidia_smi("--query-gpu=utilization.gpu", "--format=csv,noheader,nounits")
+            got = [v for v in (nv_number(x) for x in out.splitlines()) if v is not None] if code == 0 else []
+            return max(got) if got else None
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         pass
     return None
@@ -1896,7 +1998,7 @@ def machine(cfg, v4=False, present=False):
     """The computer's size and the shares. `present` (the person is at the computer): their share grows, so fewer
     new jobs start; running jobs are never touched."""
     m = cfg.get("machine") or {}
-    cores = int(os.environ.get("STUDIO_LOCK_CORES") or m.get("cores") or os.cpu_count() or 2)
+    cores = int(os.environ.get("STUDIO_LOCK_CORES") or m.get("cores") or usable_cores())
     mem = float(os.environ.get("STUDIO_LOCK_MEMORY_GB") or m.get("memory_gb") or _mem()[0] or 8)
     keep_c = int(m.get("keep_cores", max(1, round(cores * 0.25))))
     keep_m = float(m.get("keep_memory_gb", max(4.0, round(mem * 0.25))))
@@ -5935,6 +6037,7 @@ def selftest(cfg):
     check("free memory", lambda: _mem()[1])
     check("processor load", cpu_percent)
     check("graphics load", lambda: gpu_percent() if (IS_WIN or exe("nvidia-smi")) else "not measured here")
+    check("processor and Python", arch_text)
     check("this process is seen as running", lambda: pid_alive(os.getpid()) or False)
     check("process start time", lambda: pid_start(os.getpid()) if (IS_WIN or sys.platform.startswith("linux"))
           else "not available here")
@@ -9317,6 +9420,12 @@ def service_command(a):
     env_file = path("service-env.json")
     if a.action == "run":
         return service_run(a.env_file, a.seconds)
+    why = service_unavailable() if a.action == "install" and not a.dry_run else None
+    if why:
+        print("studio_lock: no background service was installed: %s. Nothing is lost: tickets' runners ask for "
+              "their own turns and every command works without it. To have it anyway, keep `studio_lock service "
+              "run` open in a terminal%s." % (why, " on the host" if "container" in why else ""))
+        return 0
     plan = service_plan(env_file)
     if a.action == "status":
         d = service_alive()
@@ -9554,6 +9663,143 @@ def _fake_gpu():
     return {"cards": cards, "unified": False, "encoders": len(cards)}
 
 
+# NVIDIA chips that share the computer's memory instead of having their own: DGX Spark's GB10 (Arm Linux), RTX Spark's
+# N1X and N1 (Windows on Arm), and the Jetson parts. On them nvidia-smi says "Not Supported" or "[N/A]" for the memory
+# size and use (NVIDIA's DGX Spark known issues and GB10 FAQ: "only reports memory utilization when there is a
+# dedicated GPU VRAM"), or, on Windows, gives the size of a small carve-out of the shared memory (the RTX Spark
+# porting guide: NVML "reports dedicated memory only. On UMA, that value is the dedicated carveout"). Either way the
+# chip is treated as unified memory, like Apple Silicon: graphics jobs share it and the memory rules cover them.
+NV_SHARED_RX = re.compile(r"\bGB10\b|\bN1X?\b|RTX Spark|\bThor\b|\bOrin\b|\bXavier\b|\bTegra\b", re.I)
+_NV_NUMBER = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+def nvidia_smi_here():
+    return bool(pinned_reading("STUDIO_LOCK_FAKE_NVIDIA_SMI") or exe("nvidia-smi"))
+
+
+def nvidia_smi(*args):
+    """(exit code, output) of nvidia-smi with these arguments. Tests pin its answers with STUDIO_LOCK_FAKE_NVIDIA_SMI:
+    a JSON file of {"the first argument": "what nvidia-smi prints"}, copied from real machines; an argument with no
+    answer there fails, as nvidia-smi does for a field the driver doesn't know."""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_NVIDIA_SMI")
+    if fake:
+        with open(fake, encoding="utf-8") as f:
+            answers = json.load(f)
+        got = answers.get(args[0]) if args else None
+        return (0, got) if isinstance(got, str) else (2, "")
+    r = subprocess.run([exe("nvidia-smi") or "nvidia-smi"] + list(args), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=10)
+    return r.returncode, r.stdout or ""
+
+
+def nv_number(v):
+    """A number nvidia-smi printed, or None for "[N/A]", "[Not Supported]", "N/A" and the like."""
+    v = (v or "").strip()
+    return float(v) if _NV_NUMBER.match(v) else None
+
+
+def nvidia_cards(text):
+    """(cards, a chip with shared memory was seen, encode engines) from nvidia-smi's
+    "index,uuid,name,memory.total,memory.used[,encoder.stats.sessionCount]" lines. A chip that shares the computer's
+    memory is never a card to book: its memory is the computer's memory."""
+    cards, shared, enc = [], False, 0
+    for line in (text or "").splitlines():
+        x = [v.strip() for v in line.split(",")]
+        if len(x) < 5 or not x[0].isdigit():
+            continue
+        total, used = nv_number(x[3]), nv_number(x[4])
+        if NV_SHARED_RX.search(x[2]) or total is None:
+            shared = True                               # "Not Supported" or "[N/A]": no memory of its own
+        elif total > 0:
+            cards.append({"id": "nv" + x[0], "uuid": x[1], "name": x[2], "total_gb": total / 1024,
+                          "used_gb": (used or 0.0) / 1024, "src": "nvidia-smi"})
+        enc += 1 if len(x) > 5 and nv_number(x[5]) is not None else 0
+    return cards, shared, enc
+
+
+_ARCH = {}
+_ARCH_NAMES = {"amd64": "x64", "x86_64": "x64", "x64": "x64", "arm64": "arm64", "aarch64": "arm64",
+               "armv8l": "arm64", "i386": "x86", "i686": "x86", "x86": "x86"}
+
+
+def native_arch():
+    """{"machine": the processor's own architecture, "python": this Python's, "emulated": bool}, as "x64", "arm64"
+    or the system's own name. An x64 Python on Windows on Arm (run by the system's emulation) or under Rosetta on an
+    Apple Silicon Mac sees an x64 processor; the system is asked which one it really is. Asked once per process."""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_ARCH")      # tests: "arm64" or "arm64/x64" (processor/Python)
+    if fake:
+        m, _, py = fake.partition("/")
+        return {"machine": m, "python": py or m, "emulated": bool(py) and py != m}
+    if _ARCH:
+        return dict(_ARCH)
+    import platform
+    import sysconfig
+    own = sysconfig.get_platform().rsplit("-", 1)[-1] if IS_WIN else platform.machine()
+    py = _ARCH_NAMES.get(own.lower(), own.lower() or "unknown")
+    machine = py
+    try:
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            f = getattr(k, "IsWow64Process2", None)     # Windows 10 1709 and later
+            if f is not None:
+                f.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT)]
+                f.restype = wintypes.BOOL
+                k.GetCurrentProcess.restype = wintypes.HANDLE
+                proc, nat = wintypes.USHORT(0), wintypes.USHORT(0)
+                if f(k.GetCurrentProcess(), ctypes.byref(proc), ctypes.byref(nat)):
+                    machine = {0xAA64: "arm64", 0x8664: "x64", 0x014C: "x86"}.get(nat.value, machine)
+        elif sys.platform == "darwin" and py == "x64":
+            r = subprocess.run([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "sysctl.proc_translated"],
+                               capture_output=True, text=True, timeout=5)
+            machine = "arm64" if r.stdout.strip() == "1" else machine       # Rosetta
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        pass
+    _ARCH.update(machine=machine, python=py, emulated=machine != py and not (machine, py) == ("x64", "x86"))
+    return dict(_ARCH)
+
+
+PLATFORM_ROOT = ""              # a prefix for /run, /.dockerenv and /proc/version (tests point it at a made-up tree)
+
+
+def service_unavailable():
+    """Why this Linux system can't keep Studio Lock's background service the usual way (a systemd user service), or
+    None. A container (toolbox, distrobox, Docker, Podman), WSL without systemd and a distribution without systemd
+    have none; there the service is simply left out, plainly, and everything still works without it."""
+    if IS_WIN or sys.platform == "darwin" or not sys.platform.startswith("linux"):
+        return None
+    r, fake = PLATFORM_ROOT, pinned_reading("STUDIO_LOCK_FAKE_SERVICE_MANAGER")   # tests: "systemd" or "none"
+    systemd = fake == "systemd" or not fake and os.path.isdir(r + "/run/systemd/system") and bool(
+        shutil.which("systemctl"))
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % uid
+    manager = fake == "systemd" or any(os.path.exists(r + d + "/systemd/private") for d in (runtime,
+                                                                                         "/run/user/%d" % uid))
+    if systemd and manager:
+        return None
+    if os.path.exists(r + "/run/.containerenv") or os.path.exists(r + "/.dockerenv") or os.environ.get("container"):
+        where = ("this runs inside a container (toolbox, distrobox, Docker or Podman), which has no service manager "
+                 "of its own, and a service set up from here would start outside it with this container's paths")
+    elif in_wsl(r + "/proc/version"):
+        where = ("this WSL distribution runs without systemd (turn it on with systemd=true under [boot] in "
+                 "/etc/wsl.conf, then `wsl --shutdown`)")
+    elif systemd:
+        where = "systemd's user manager isn't running for this login (no user session from logind)"
+    else:
+        where = "this system doesn't run systemd"
+    return where
+
+
+def arch_text():
+    """The processor and Python, for selftest: what runs natively and what is emulated, with advice when slow."""
+    a = native_arch()
+    if not a["emulated"]:
+        return "%s, Python runs natively" % a["machine"]
+    return ("%s processor, Python is %s under emulation: it works, but the native %s Python from python.org is "
+            "faster" % (a["machine"], a["python"], a["machine"]))
+
+
 def gpu_cards(fresh=False):
     """{"cards": [{"id", "name", "total_gb", "used_gb", "src", "uuid"?}], "unified": bool, "encoders": count}: the
     dedicated graphics cards whose size and use can be read (cached a few seconds)."""
@@ -9564,21 +9810,17 @@ def gpu_cards(fresh=False):
         return _GPU["v"]
     cards, small, enc = [], False, 0
     try:
-        if exe("nvidia-smi"):
+        if nvidia_smi_here():
             for fields in ("index,uuid,name,memory.total,memory.used,encoder.stats.sessionCount",
                            "index,uuid,name,memory.total,memory.used"):
-                r = subprocess.run([exe("nvidia-smi"), "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
-                                   capture_output=True, text=True, timeout=10)
-                if r.returncode == 0:
+                code, out = nvidia_smi("--query-gpu=" + fields, "--format=csv,noheader,nounits")
+                if code == 0:
                     break
-            for line in r.stdout.splitlines() if r.returncode == 0 else []:
-                x = [v.strip() for v in line.split(",")]
-                if len(x) >= 5 and x[3].replace(".", "").isdigit():
-                    cards.append({"id": "nv" + x[0], "uuid": x[1], "name": x[2], "total_gb": float(x[3]) / 1024,
-                                  "used_gb": float(x[4]) / 1024 if x[4].replace(".", "").isdigit() else 0.0,
-                                  "src": "nvidia-smi"})
-                    enc += 1 if len(x) > 5 and x[5].isdigit() else 0
-        if sys.platform.startswith("linux"):
+            got, small_nv, enc = nvidia_cards(out if code == 0 else "")
+            cards, small = cards + got, small or small_nv
+        if IS_WIN and native_arch()["machine"] == "arm64":
+            cards, small = [], True                     # Windows on Arm has no separate cards: every graphics
+        elif sys.platform.startswith("linux"):          # chip there shares the memory (Snapdragon, RTX Spark)
             import glob
             for d in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/mem_info_vram_total")):
                 dev = os.path.dirname(d)
@@ -9592,8 +9834,8 @@ def gpu_cards(fresh=False):
                 cards.append({"id": os.path.basename(os.path.dirname(dev)), "name": "AMD graphics (%s)" %
                               os.path.basename(os.path.dirname(dev)), "total_gb": total, "used_gb": used,
                               "src": "amdgpu", "pdev": os.path.basename(os.path.realpath(dev))})
-        elif IS_WIN and not cards:
-            cards, small, enc = _win_gpu_cards()
+        elif IS_WIN and not cards and not small:        # (an NVIDIA chip with shared memory: its carve-out is
+            cards, small, enc = _win_gpu_cards()        # no card to book either)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     unified = not cards and (sys.platform == "darwin" or small)
@@ -9662,15 +9904,14 @@ def gpu_procs(pids):
     try:
         uuids = {c.get("uuid"): c["id"] for c in info["cards"] if c.get("uuid")}
         if uuids:
-            r = subprocess.run([exe("nvidia-smi") or "nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
-                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
-            for line in r.stdout.splitlines() if r.returncode == 0 else []:
+            code, text = nvidia_smi("--query-compute-apps=pid,gpu_uuid,used_memory", "--format=csv,noheader,nounits")
+            for line in text.splitlines() if code == 0 else []:
                 x = [v.strip() for v in line.split(",")]
-                if len(x) == 3 and x[0].isdigit() and x[2].isdigit():
+                if len(x) == 3 and x[0].isdigit() and nv_number(x[2]) is not None:     # never "[N/A]"
                     read = True
                     if int(x[0]) in pids:
-                        out.setdefault(int(x[0]), {})[uuids.get(x[1], x[1])] = float(x[2]) / 1024
-            read = read or r.returncode == 0
+                        out.setdefault(int(x[0]), {})[uuids.get(x[1], x[1])] = nv_number(x[2]) / 1024
+            read = read or code == 0
         if IS_WIN and not out:
             got = (pdh_values([r"\GPU Process Memory(*)\Dedicated Usage"]) or {}).get(
                 r"\GPU Process Memory(*)\Dedicated Usage")

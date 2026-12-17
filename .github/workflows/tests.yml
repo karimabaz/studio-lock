@@ -6,6 +6,10 @@ permissions:
   contents: read
 jobs:
   test:
+    # Every system and processor people use (SUPPORT.md): Windows on x64 and on Arm (native Arm64 Python, and x64
+    # Python under the system's emulation), Apple Silicon, Linux on x64 and on Arm (DGX OS is Ubuntu 24.04 on Arm,
+    # with Python 3.12), an older Windows build, Python 3.8 to 3.14, and temporary folders whose names have spaces and
+    # letters from several languages. `expect` is what the runner really is (processor/Python), checked by the tests.
     strategy:
       fail-fast: false
       matrix:
@@ -21,7 +25,31 @@ jobs:
             python: "3.10"
           - os: ubuntu-latest
             python: "3.14"
+          - os: ubuntu-22.04
+            python: "3.8"
+          - os: ubuntu-latest
+            python: "3.11"
+            unicode: true
+          - os: ubuntu-24.04-arm
+            python: "3.12"
+            expect: arm64
+          - os: windows-11-arm
+            python: "3.13"
+            arch: arm64
+            expect: arm64
+          - os: windows-11-arm
+            python: "3.13"
+            arch: x64
+            expect: arm64/x64
+          - os: windows-2022
+            python: "3.11"
+          - os: windows-latest
+            python: "3.12"
+            unicode: true
+    name: ${{ matrix.os }} python ${{ matrix.python }}${{ matrix.arch && format(' {0}', matrix.arch) || '' }}${{ matrix.unicode && ' unicode paths' || '' }}
     runs-on: ${{ matrix.os }}
+    env:
+      STUDIO_LOCK_EXPECT_ARCH: ${{ matrix.expect }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,11 +57,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.arch }}
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64   # Studio Lock 4 supports Apple Silicon Macs only
+      - if: matrix.unicode && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "Zoë Ångström 李 temp"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          "TEMP=$d" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$d" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - if: matrix.unicode && runner.os == 'Linux'
+        run: |
+          d="$RUNNER_TEMP/Zoë Ångström 李 temp"
+          mkdir -p "$d"
+          echo "TMPDIR=$d" >> "$GITHUB_ENV"
+      - run: python -c "import platform, sys, sysconfig, tempfile; print(sys.version, sysconfig.get_platform(), platform.machine(), tempfile.gettempdir())"
       - run: python -m unittest discover tests -v
+      - name: selftest on the real machine
+        run: python studio_lock.py selftest
   linux-distros:
     # Every major Linux family, each with the Python it ships, run as an ordinary user (never root), as a person would.
+    # These containers have no systemd, as in toolbox, distrobox and Docker: `service install` must say so plainly.
     strategy:
       fail-fast: false
       matrix:
@@ -44,6 +89,10 @@ jobs:
           - name: fedora
             image: quay.io/fedora/fedora:latest
             setup: dnf -y -q install python3 git procps-ng util-linux shadow-utils
+          - name: fedora-arm64
+            image: quay.io/fedora/fedora:latest
+            setup: dnf -y -q install python3 git procps-ng util-linux shadow-utils
+            runner: ubuntu-24.04-arm
           - name: rhel-family
             image: quay.io/rockylinux/rockylinux:9
             setup: dnf -y -q install python3 git procps-ng util-linux shadow-utils
@@ -54,7 +103,7 @@ jobs:
             image: registry.opensuse.org/opensuse/tumbleweed:latest
             setup: zypper -n -q in python3 git procps util-linux shadow
     name: linux (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
     container: ${{ matrix.image }}
     steps:
       - run: ${{ matrix.setup }}
@@ -64,7 +113,13 @@ jobs:
       - name: tests, as an ordinary user
         run: |
           python3 --version
+          uname -m
           useradd -m tester
           chown -R tester "$GITHUB_WORKSPACE"
           # a login shell: the user's own HOME, PATH and umask, as a person's terminal would have them
           runuser -l tester -c "cd '$GITHUB_WORKSPACE' && git config --global --add safe.directory '$GITHUB_WORKSPACE' && python3 -m unittest discover tests -v"
+      - name: selftest and the service in a container, as an ordinary user
+        run: |
+          runuser -l tester -c "cd '$GITHUB_WORKSPACE' && python3 studio_lock.py selftest"
+          runuser -l tester -c "cd '$GITHUB_WORKSPACE' && python3 studio_lock.py service install" | tee /tmp/service.txt
+          grep -q "no background service was installed: this runs inside a container" /tmp/service.txt

@@ -37,7 +37,8 @@ class Service(Base):
 
     def test_only_the_person_installs_it(self):
         cfgdir = os.path.join(self.home, "xdg")
-        code, out = self.cli("service", "install", env={"XDG_CONFIG_HOME": cfgdir})
+        code, out = self.cli("service", "install", env={"XDG_CONFIG_HOME": cfgdir,
+                                                         "STUDIO_LOCK_FAKE_SERVICE_MANAGER": "systemd"})
         self.assertEqual(code, 1, out)
         self.assertIn("Only the person at this computer installs or removes the service", out)
         self.assertFalse(os.path.exists(cfgdir))
