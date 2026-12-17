@@ -2558,7 +2558,8 @@ def mark_sleep(row, slept):
 # ---------------------------------------------------------------- what a job costs
 
 def job_key(job):
-    return re.sub(r"\s+", " ", re.sub(r"[0-9a-f]{7,40}|\d+(\.\d+)*", "#", str(job).lower())).strip()[:80]
+    body, tag = _tag_split(job)                         # the tag survives the cut: it is the job's identity
+    return re.sub(r"\s+", " ", re.sub(r"[0-9a-f]{7,40}|\d+(\.\d+)*", "#", body.lower())).strip()[:80] + tag
 
 
 def learned_cost(owner, task_type, job):
@@ -2598,9 +2599,9 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 5             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+STATS_VERSION = 6             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
 #                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
-#                               5: names joined by "-" are kept too
+#                               5: names joined by "-" were kept; 6: only inside paths and dotted names
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
@@ -5178,10 +5179,10 @@ def snapshot(cfg, offers=False, quick=False):
     if any(h.get("gpu") for h in b["holds"]) or gpu:
         if not quick:
             gfx = gpu_cards()
-        elif _GPU.get("v") is not None and abs(time.time() - float(_GPU.get("t") or 0)) < 60:
-            gfx = _GPU["v"]                             # a reading from the last minute
-        else:
-            gfx, stale = None, True                     # none recent: no cards rather than wrong numbers
+        elif _GPU.get("v") is not None and abs(time.time() - float(_GPU.get("t") or 0)) < 75:
+            gfx = _GPU["v"]                             # a reading from the last minute (the service reads one)
+        else:                                           # none recent: no cards rather than wrong numbers, but
+            gfx, stale = {"cards": [], "unified": (_GPU.get("v") or {}).get("unified")}, True   # what kind it is
     else:
         gfx = None
     gfx = gfx or {"cards": [], "unified": None}
@@ -7270,79 +7271,144 @@ REDACT_MAX = 2000
 JOB_MAX = 200
 
 
-NAME_BREAKS = re.compile(r"[-._/]")
+NAME_BREAKS = re.compile(r"[._/]")
+PATH_BREAKS = re.compile(r"[-._/]")
 NAME_PART = re.compile(r"^(?:[a-z0-9#-]*|[A-Za-z][a-z0-9#]*(?:[A-Z][a-z0-9#]+)*)$")   # lowercase words, a ClassName,
 #                                                                                       or a camelCase name
 
 
 def _random_part(x):
-    """A part of a name that looks generated rather than written: hex with digits and letters (a hash, a UUID
-    piece), or 8 or more characters mixing letters with 3 or more digits."""
-    if len(x) < 8 or not re.search(r"\d", x) or not re.search(r"[A-Za-z]", x):
+    """A part of a name that looks generated rather than written: 6 or more digits alone, hex of 4 or more mixing
+    digits and letters (a hash, a UUID piece), 8 or more characters with 3 or more digits, or one with 2 or more
+    digits and 3 or more capitals (a mixed-case key)."""
+    digits, letters = len(re.findall(r"\d", x)), len(re.findall(r"[A-Za-z]", x))
+    if digits >= 6 and not letters:
+        return True
+    if not digits or not letters:
         return False
-    return bool(re.match(r"^[0-9a-fA-F]+$", x)) or len(re.findall(r"\d", x)) >= 3
+    if len(x) >= 4 and re.match(r"^[0-9a-fA-F]+$", x):
+        return True
+    return (len(x) >= 8 and digits >= 3) or (digits >= 2 and len(re.findall(r"[A-Z]", x)) >= 3)
 
 
 def _long(m, names):
     """The long-string rule. With `names` (fingerprints and learning keys), a file or class name such as
-    test_payment_gateway_v#.py, com.b7collective.ReaderTest or release-2026-12-17-android-tv-build is kept when each
-    of its parts between "-", ".", "_" and "/" is shorter than the rule's 32 characters, reads like a name (lowercase
-    words, or a ClassName) and doesn't look generated (_random_part: a hash, a UUID piece), so different test files
-    and build names don't all become ***. A key broken up by "/" or "." (wJalrXUtnFEMI/K7MDENG/bPxRfiCY...)
+    test_payment_gateway_v#.py or com.b7collective.ReaderTest is kept when each of its parts between ".", "_" and "/"
+    (and "-", in a path or dotted name) is shorter than the rule's 32 characters, reads like a name (lowercase words,
+    or a ClassName) and doesn't look generated (_random_part: a hash, a UUID piece, a mixed-case key), so different
+    test files don't all become ***. Secrets win over readability: a run joined only by "-" (a passphrase, a recovery
+    code, a key in groups) and anything with "//" (an address) stay ***; a job's tag (job_name) keeps its identity. A key broken up by "/" or "." (wJalrXUtnFEMI/K7MDENG/bPxRfiCY...)
     mixes cases and digits inside its parts: still ***."""
     w = m.group(0)
-    if names and NAME_BREAKS.search(w) and all(len(x) < 32 and NAME_PART.match(x) and not _random_part(x)
-                                                for x in NAME_BREAKS.split(w)):
-        return w                                        # a slug, a test class, a path: readable; a key or hash: ***
+    if not names or "//" in w:                          # an address: its path may hold the secret
+        return "***"
+    if "." in w or "/" in w:                            # a path or a dotted name: its "-" parts are checked too
+        parts = PATH_BREAKS.split(w)
+    elif "_" in w:
+        parts = NAME_BREAKS.split(w)
+    else:
+        return "***"                                    # a dash-only run (a passphrase, a recovery code): ***
+    if all(len(x) < 32 and NAME_PART.match(x) and not _random_part(x) for x in parts):
+        return w                                        # a test file, a class, a path: readable; a key or hash: ***
     return "***"
 
 
 TAIL_RUN = re.compile(r"[\w+/=#.-]+$")
 
 
+JOB_TAG = re.compile(r" \[~[a-z]{6}\]$")                # a job's tag, always last: " [~abcdef]"
+_TAG_KEY = {"told": False}
+
+
+def _tag_split(text):
+    """(the text before a job's tag, the tag with its space) or (text, "")."""
+    text = str(text or "")
+    m = JOB_TAG.search(text)
+    return (text[:m.start()], m.group(0)) if m else (text, "")
+
+
 def _job_tag_key():
-    """A random key beside the board (made once, private), shared by every Studio Lock 4 that uses this board."""
+    """A random key beside the board, private (0600; on Windows, the person's own profile folder), shared by every
+    Studio Lock 4 that uses this board. Made in one go (a temporary file linked into place, never over one already
+    there), read again briefly while another process is making it, and made again if it is damaged. None, said once
+    in the history, when it can't be had (then names that redaction changed carry no tag)."""
     p = person_path("job-names.key")
-    for _ in range(2):
+    ok = re.compile(rb"^[0-9a-f]{64}$")
+    for attempt in range(40):
         try:
             with open(p, "rb") as f:
                 got = f.read().strip()
-            if len(got) >= 32:
+            if ok.match(got):
                 return got
-        except OSError:
+            if attempt < 10:
+                time.sleep(0.02)                        # another process may be writing it right now
+                continue
+            new, made = secrets.token_hex(32).encode("ascii"), None
+            try:                                        # damaged: made again (in one go, over the damaged one)
+                made = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+                with os.fdopen(os.open(made, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                    f.write(new)
+                replace_retry(made, p)
+                log_event("job_key_remade", why="job-names.key was damaged")
+            except OSError:
+                _remove_quiet(made) if made else None
+            continue
+        except FileNotFoundError:
             pass
+        except OSError:
+            break
+        tmp = None
         try:
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
+            tmp = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
                 f.write(secrets.token_hex(32).encode("ascii"))
-        except OSError:
+            place(tmp, p)                               # never over a key another process just made
+        except FileExistsError:
             pass
+        except OSError:
+            break
+        finally:
+            if tmp:
+                _remove_quiet(tmp)
+    if not _TAG_KEY["told"]:
+        _TAG_KEY["told"] = True
+        log_event("job_key_missing", why="job-names.key can't be made or read; job names carry no tag")
     return None
 
 
-def job_name(raw):
-    """A job name as Studio Lock stores and shows it: redacted, then cut to JOB_MAX. When redaction changed it, a
-    short tag made from the raw text with a private key (letters only, never the text itself) is added, so two
-    different jobs whose names redact alike ("--token A" and "--token B") stay two jobs in the line, the history and
-    what Studio Lock learns."""
-    raw = str(raw or "")
-    shown = clip(raw, JOB_MAX, names=True)
-    if not raw or shown == raw[:JOB_MAX]:
-        return shown
+def job_tag(raw):
+    """The tag for a job's raw text: " [~abcdef]", made with the private key (letters only, never the text)."""
     key = _job_tag_key()
     if not key:
-        return shown
+        return ""
     import hmac
-    d = hmac.new(key, raw.encode("utf-8", "replace"), "sha256").digest()
-    tag = "~" + "".join("abcdefghijklmnopqrstuvwxyz"[b % 26] for b in d[:6])
-    return shown[:JOB_MAX - len(tag) - 1] + " " + tag
+    d = hmac.new(key, str(raw).encode("utf-8", "replace"), "sha256").digest()
+    return " [~" + "".join("abcdefghijklmnopqrstuvwxyz"[b % 26] for b in d[:6]) + "]"
+
+
+def job_name(raw, shown=None):
+    """A job name as Studio Lock stores and shows it: redacted, then cut to JOB_MAX. When redaction changed the raw
+    text, a tag made from it with a private key is added at the end (" [~abcdef]", letters only, never the text), so
+    two different jobs whose names redact alike ("--token A" and "--token B") stay two jobs in the line, the history
+    and what Studio Lock learns. `shown`: the name to show when it isn't the raw text itself (run's default, the
+    command's fingerprint). A name that already is one (a ticket's, handed on) comes back unchanged."""
+    raw = str(raw or "")
+    body, tag = _tag_split(raw)
+    if tag and shown is None and clip(body, JOB_MAX, names=True) == body:
+        return raw                                      # already a job name: unchanged
+    given = shown is not None
+    shown = clip(raw if shown is None else shown, JOB_MAX, names=True)
+    if not raw or redact(raw, names=True) == raw and (given or shown == raw[:JOB_MAX]):
+        return shown                                    # nothing was hidden: no tag
+    return clip(shown + job_tag(raw), JOB_MAX, names=True) if job_tag(raw) else shown
 
 
 def clip(text, most, names=False):
     """Text cut to `most` characters for showing or storing, redacted first: a secret is never cut short of the long-
-    string rule (a 36-character token cut to 31 would look like a name)."""
-    return redact(text, names=names)[:most]
+    string rule (a 36-character token cut to 31 would look like a name). A job's tag survives the cut."""
+    body, tag = _tag_split(redact(text, names=names))
+    return body[:max(0, most - len(tag))] + tag if tag else body[:most]
 
 
 def redact(text, names=False):
@@ -7350,7 +7416,9 @@ def redact(text, names=False):
     URL, the value after a token, key or password flag, mysql's -pPASSWORD, sshpass's -p PASSWORD, well-known key
     prefixes, and any long unbroken string (with `names`, not a file or class name: see _long). Long text is cut first, so this stays
     fast."""
-    full = str(text or "")
+    full, tag = _tag_split(text)
+    if tag:                                             # a job's tag is never taken for a secret
+        return redact(full, names=names) + tag
     text = full[:REDACT_MAX]
     if len(full) > REDACT_MAX:                          # a run of token characters cut off here may be part of a secret
         text = TAIL_RUN.sub("***", text)
@@ -7374,7 +7442,8 @@ def zero_flags(a, command):
     if not a.task_type:                                 # v3 callers who name the job keep v3's default type
         a.task_type = infer_type(command) if v4_owner(a.owner) or not (a.job or a.minutes) else "other"
     if not a.job:                                       # the fingerprint itself stays exact (it matches the kit's)
-        a.job = redact(cmd_key, names=True) if cmd_key else clip(" ".join(command), 80)
+        raw = " ".join(str(x) for x in command)     # the tag comes from the command itself, not its fingerprint
+        a.job = job_name(raw, shown=cmd_key if cmd_key else clip(raw, 80))
     if a.minutes is None:
         got = learned_v4(a.owner, a.task_type, a.job, cmd_key) if v4_owner(a.owner) else None
         if not got:
@@ -9775,7 +9844,8 @@ def _in_home(p):
 REPORT_FILES_SECONDS = 10
 REPORT_FILES_LIVE_SECONDS = 60     # the live numbers alone (processor, memory, disk) are written at most this often
 REPORT_FILES_STEADY = ("time", "live", "disk")     # left out when deciding whether the report changed
-JOB_CLOCK = ("minutes", "late_minutes", "likely_stuck")    # and these of each running or waiting job
+JOB_CLOCK = ("minutes", "late_minutes", "likely_stuck", "score", "priority", "parts")   # and these of each job
+GPU_EVERY_SECONDS = 60      # while a job has the graphics card, the service reads the cards this often
 _REPORT_FILES = {"t": 0.0, "last": None, "written": 0.0, "thread": None, "told": 0.0, "cpu": None}
 
 
@@ -9832,6 +9902,8 @@ def refresh_report_files(cfg=None, force=False):
     same = {k: v for k, v in s.items() if k not in REPORT_FILES_STEADY}
     for k in ("running", "waiting"):                    # how long each has run or waited moves every minute
         same[k] = [{x: y for x, y in j.items() if x not in JOB_CLOCK} for j in same.get(k) or []]
+    g = same.get("graphics") or {}
+    same["graphics"] = dict(g, cards=[{x: y for x, y in c.items() if x != "used_gb"} for c in g.get("cards") or []])
     if not force and same == st["last"] and abs(time.time() - st["written"]) < REPORT_FILES_LIVE_SECONDS and \
             all(os.path.isfile(p) and not os.path.islink(p) for p in report_files()):
         return False
@@ -9841,6 +9913,15 @@ def refresh_report_files(cfg=None, force=False):
     _write_private(rp, report_prometheus(s))
     st["last"], st["written"] = same, time.time()
     return True
+
+
+def graphics_for_report_files():
+    """While a job has the graphics card, read the cards at most once a minute, so the report files show them."""
+    if abs(time.time() - float(_GPU.get("t") or 0)) < GPU_EVERY_SECONDS:
+        return
+    b = _read_json(board_path(), {}) or {}
+    if any(isinstance(h, dict) and h.get("gpu") for h in b.get("holds") or []):
+        gpu_cards(fresh=True)
 
 
 def report_files_tick(cfg=None):
@@ -9855,6 +9936,7 @@ def report_files_tick(cfg=None):
 
     def work():
         try:
+            graphics_for_report_files()
             refresh_report_files(cfg)
         except Exception as e:                          # never the service's trouble; said once an hour
             if abs(time.time() - st["told"]) > 3600:

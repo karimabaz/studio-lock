@@ -17,7 +17,9 @@ reach you privately. Every report is credited in the changelog unless you ask us
   and commands it keeps are redacted (tokens, passwords and keys become `***`), and everything it shows on the
   dashboard or sends to a phone is redacted the same way.
 - **Your files are yours.** Its folder and files are readable by your user only (folders 0700, files 0600 on macOS
-  and Linux; your own profile folder on Windows).
+  and Linux; your own profile folder on Windows). That includes job-names.key, the random key that tags a job name whose secret
+  was hidden (so two such jobs stay apart): on Windows it is protected like person.key, by your profile folder's own
+  permissions, with no extra access list.
 
 ## Who may do what
 

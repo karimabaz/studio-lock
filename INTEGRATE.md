@@ -15,10 +15,11 @@ of the person's own, outside Studio Lock.
 - **The report files.** `studio_lock report --where` prints two paths in Studio Lock's own folder: `report.json` (the
   JSON) and `report.prom` (the Prometheus text). The background service keeps them fresh: it rewrites them when who
   runs or waits, the devices, the switch or anything else in the report changed (checked every 10 seconds), and at
-  least once a minute for the numbers that move on their own (processor, memory, disk, and how long each job has run
-  or waited), each in one go, so a reader never sees half a file. They are built from readings Studio Lock already
-  has, never a new probe: the graphics cards appear only from a reading of the last minute, else `graphics` says
-  `"graphics_stale": true` and lists none. Their place is fixed;
+  least once a minute for the numbers that move on their own (processor, memory, disk, the graphics cards' use, and
+  each job's minutes and place score), each in one go, so a reader never sees half a file. They are built from
+  readings Studio Lock already has; while a job has the graphics card, the service reads the cards once a minute. If
+  it has no recent reading, `graphics` lists no cards and says `"graphics_stale": true` (and still says whether the
+  memory is shared, `unified`). Their place is fixed;
   nobody can point them somewhere else. They are private to the user (like every file of Studio Lock's), so a reader
   has to run as the same user as the agents. The service starts at login once the person installs it
   (`studio_lock service install`, at their own terminal); without it the files are missing or old, and each says when
@@ -225,6 +226,12 @@ except (urllib.error.URLError, OSError) as e:
 ```
 
 ## The data
+
+**Job names.** Anything in a job name that looks like a secret shows as `***`, and secrets win over readability: a
+run joined only by `-` (a passphrase, a recovery code, a key in groups) is hidden even when it might be a build name;
+file paths and dotted names (`tests/test_checkout.py`, `com.example.ReaderTest`) stay readable. When hiding changed a
+name, a short tag follows it, like `deploy --token *** [~kgkqez]`: made from the real name with a private key, it
+tells two jobs apart without showing anything. Treat it as part of the name.
 
 ### JSON (`report`, `report.json`, `/api/report`)
 

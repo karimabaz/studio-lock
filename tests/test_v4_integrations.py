@@ -527,6 +527,12 @@ class OutNeverOverStudioLocksFiles(InHome):
         self.assertIsNotNone(calls[i + 1][1])            # the temporary file: opened relative to that folder
 
 
+MUST_REDACT = ["correct-horse-battery-staple-orange-violet-moon", "7c5nf8-iff6po-x48z4b-dfu2oj-n9dvr8-1286mu",
+               "nuvjkjk-fiyrbpm-mqrqhlx-pbgetex-fzaasmk", "y9AouCb-EZduP1f-ms9rpzd-kjTomz9-ubBq18b",
+               "41927768-a72d-4daf-af99-922540509058", "tskey-auth-kAbC123DEF4CNTRL-qwertyuiopASDFGHJKL1234567890",
+               "wss://relay.example.com/socket/q8ZtR3vXw9LmN2pKa7", "wss://relay.example.com/live/9f8e7d6c5b4a39281706"]
+
+
 class JobIdentity(InHome):
     """Last round: a job's shown name is redacted, but two different jobs never collapse into one."""
     def test_names_that_redact_alike_stay_two_jobs(self):
@@ -538,14 +544,64 @@ class JobIdentity(InHome):
         self.assertEqual(sl.job_name("plain tests"), "plain tests")       # nothing redacted: nothing added
         self.assertNotEqual(sl.learn_keys("o", "build", a, None), sl.learn_keys("o", "build", b, None))
 
-    def test_long_names_stay_readable_and_hashes_do_not(self):
-        for name in ("release-2026-12-17-android-tv-build-candidate-one", "com.b7collective.reader.ReaderTestSuite",
-                     "tests/test_payment_gateway_v2_flow_end_to_end.py"):
+    def test_paths_and_dotted_names_stay_readable_and_secrets_do_not(self):
+        for name in ("com.b7collective.reader.ReaderTestSuite", "tests/test_payment_gateway_v2_flow_end_to_end.py",
+                     "src/main/java/com/b7collective/reader/reader-activity.kt"):
             self.assertEqual(sl.redact(name, names=True), name)
             self.assertEqual(sl.job_name(name), name)
-        for secret in ("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3", "123e4567-e89b-12d3-a456-426614174000",
-                       "Zq8vR2mN-7xKp4LwT9-bYc3HfJ6dGs1AeU5oPi"):
-            self.assertEqual(sl.redact(secret, names=True), "***", secret)
+        for secret in MUST_REDACT + ["a94a8fe5ccb19ba61c4c0873d391e987982fbbd3"]:
+            self.assertNotIn(secret[-12:], sl.redact(secret, names=True), secret)
+            self.assertNotIn(secret[-12:], sl.job_name("run " + secret), secret)
+
+    def test_the_tag_survives_redaction_cuts_and_learning_keys(self):
+        raw = "SECRETabcdefghijklmnopqrstuvwxyz1234567 rotate token"
+        a = sl.job_name(raw)
+        self.assertTrue(sl.JOB_TAG.search(a), a)
+        self.assertEqual(sl.redact(a, names=True), a)               # a flag word before it never eats the tag
+        self.assertEqual(sl.shown_job(a), a)
+        self.assertEqual(sl.job_name(a), a)                         # idempotent: a ticket's name handed on
+        for x in ("deploy --token AAAA1111", "x" * 300 + " --token Q", "plain tests", raw):
+            self.assertEqual(sl.job_name(sl.job_name(x)), sl.job_name(x), x)
+            self.assertEqual(sl.shown_job(sl.job_name(x)), sl.job_name(x), x)
+        long_a, long_b = sl.job_name("y " * 60 + "--token AAAA"), sl.job_name("y " * 60 + "--token BBBB")
+        self.assertNotEqual(sl.job_key(long_a), sl.job_key(long_b))       # the tag survives job_key's cut to 80
+        self.assertNotEqual(sl.fingerprint("o", "build", long_a), sl.fingerprint("o", "build", long_b))
+        self.assertTrue(sl.JOB_TAG.search(sl.clip(long_a, 30, names=True)))
+
+    def test_a_default_name_with_nothing_hidden_gets_no_tag(self):
+        self.assertEqual(sl.job_name("/usr/bin/python3 -c pass", shown="app: python# -c pass"), "app: python# -c pass")
+        self.assertTrue(sl.JOB_TAG.search(sl.job_name("/usr/bin/python3 -c pass --token A",
+                                                      shown="app: python# -c pass --token ***")))
+
+    def test_run_with_no_job_keeps_two_commands_apart(self):
+        self.board(holds=[self.hold(60, id="hog", owner="big", job="hog")])     # nothing else fits
+        for token in ("AAAA1111", "BBBB2222"):
+            code, out = self.cli("run", "--owner", "a", "--minutes", "5", "--mem", "20", "--wait", "0", "--",
+                                 sys.executable, "-c", "pass", "--token", token)
+            self.assertEqual(code, sl.BUSY, out)
+        queue = [q for q in self.read_board()["queue"] if q.get("owner") == "a"]
+        self.assertEqual(len(queue), 2, queue)
+        self.assertFalse([q for q in queue if "AAAA1111" in q["job"] or "BBBB2222" in q["job"]])
+
+    def test_the_key_is_made_once_and_mended(self):
+        p = os.path.join(self.home, "job-names.key")
+        first = sl._job_tag_key()
+        self.assertEqual(sl._job_tag_key(), first)
+        if os.name != "nt":
+            self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+        with open(p, "wb") as f:
+            f.write(b"short")                                       # damaged: made again
+        again = sl._job_tag_key()
+        self.assertTrue(again and again != b"short" and len(again) == 64)
+        blocker = os.path.join(self.out, "a-file")
+        with open(blocker, "w") as f:
+            f.write("x")                                            # a key "inside" a file: can't be made
+        with mock.patch.object(sl, "person_path", lambda n: os.path.join(blocker, n)), \
+                mock.patch.object(sl, "log_event") as logged:
+            sl._TAG_KEY["told"] = False
+            self.assertIsNone(sl._job_tag_key())
+            self.assertIsNone(sl._job_tag_key())
+        self.assertEqual(len([c for c in logged.call_args_list if c.args[0] == "job_key_missing"]), 1)
 
     def test_two_waiting_jobs_whose_names_redact_alike_keep_two_places_in_line(self):
         self.board(holds=[self.hold(60, id="hog", owner="big", job="hog")])     # nothing else fits
@@ -614,6 +670,80 @@ class ListsRedactBeforeCutting(InHome):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     sl.sweep(js)
                 self.assertNotIn(self.TOKEN[:10], out.getvalue())
+
+
+class SecretsWinEverywhere(InHome):
+    """Each must-redact string, as a job name, never shows in the report, the report files, /metrics' text, ticket
+    list or the sweep."""
+    def test_every_surface(self):
+        holds = [self.hold(2, id="h%d" % i, owner="a", job=sl.job_name("run " + x)) for i, x in enumerate(MUST_REDACT)]
+        self.board(holds=holds)
+        texts = [json.dumps(sl.shared_report(self.cfg)), sl.report_prometheus(sl.shared_report(self.cfg))]
+        sl.refresh_report_files(self.cfg, force=True)
+        texts += [read(p) for p in sl.report_files()]
+        tickets = [{"id": "t%08x" % i, "state": "waiting", "owner": "a", "job": "run " + x, "created": sl.iso()}
+                   for i, x in enumerate(MUST_REDACT)]
+        with mock.patch.object(sl, "all_tickets", return_value=tickets), \
+                mock.patch.object(sl, "ticket_check", lambda x: x):
+            for js in (False, True):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    sl.ticket_command(mock.Mock(action="list", json=js, id=None), self.cfg)
+                texts.append(out.getvalue())
+        table = {4000 + i: (1, 0, 0.1, "node --headless " + x) for i, x in enumerate(MUST_REDACT)}
+        with mock.patch.object(sl, "proc_table", return_value=table), \
+                mock.patch.object(sl, "leftovers_now", return_value=[]), mock.patch.object(sl, "leaks", return_value=[]):
+            for js in (False, True):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    sl.sweep(js)
+                texts.append(out.getvalue())
+        for x in MUST_REDACT:
+            for t in texts:
+                self.assertNotIn(x[-12:], t, x)
+
+
+class ReportFilesSettle(InHome):
+    def test_a_waiting_jobs_score_and_the_cards_use_alone_never_rewrite_them(self):
+        q = {"owner": "art", "job": "render", "type": "ai", "resources": [], "cpu": 0, "mem_gb": 2, "gpu": False,
+             "since": sl.iso(), "seen": sl.iso(), "expected_minutes": 20}
+        self.board(holds=[self.hold(60, id="hog", owner="big", job="hog")], queue=[q])
+        self.assertTrue(sl.refresh_report_files(self.cfg))
+        real = sl.shared_report
+
+        def moved(cfg, quick=False):
+            s = real(cfg, quick=quick)
+            for w in s["waiting"]:
+                w.update(score=w.get("score", 0) + 7.5, priority="waited longer", parts=[{"why": "x", "points": 9}])
+            s["graphics"] = dict(s["graphics"], cards=[{"id": "nv0", "used_gb": 9.9}])
+            return s
+        sl._REPORT_FILES["last"]["graphics"] = {"cards": [{"id": "nv0"}], "unified": None}
+        with mock.patch.object(sl, "shared_report", moved):
+            self.assertFalse(sl.refresh_report_files(self.cfg))
+
+    def test_the_service_reads_the_cards_once_a_minute_while_a_job_has_the_card(self):
+        self.board(holds=[self.hold(6, id="h1", owner="web", job="render", gpu=True)])
+        card = {"cards": [{"id": "nv0", "name": "card", "total_gb": 24.0, "used_gb": 3.0}], "unified": False}
+
+        def read_cards(fresh=False):
+            sl._GPU.update(t=time.time(), v=card)
+            return card
+        with mock.patch.dict(sl._GPU, {"t": 0.0, "v": None}), \
+                mock.patch.object(sl, "gpu_cards", side_effect=read_cards) as cards:
+            sl.graphics_for_report_files()
+            sl.graphics_for_report_files()
+            self.assertEqual(cards.call_count, 1)
+            g = sl.shared_report(self.cfg, quick=True)["graphics"]
+            self.assertEqual([c["id"] for c in g["cards"]], ["nv0"])
+            self.assertIs(g["unified"], False)
+        self.board()
+        with mock.patch.dict(sl._GPU, {"t": 0.0, "v": None}), mock.patch.object(sl, "gpu_cards") as cards:
+            sl.graphics_for_report_files()
+        cards.assert_not_called()                                   # no job has the card: no probe
+
+    def test_a_stale_reading_keeps_unified(self):
+        self.board(holds=[self.hold(6, id="h1", owner="web", job="render", gpu=True)])
+        with mock.patch.dict(sl._GPU, {"t": time.time() - 900, "v": {"cards": [], "unified": True}}):
+            g = sl.shared_report(self.cfg, quick=True)["graphics"]
+        self.assertEqual((g["cards"], g["unified"], g.get("graphics_stale")), ([], True, True))
 
 
 class AgentHelp(Base):
