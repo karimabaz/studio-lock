@@ -76,7 +76,7 @@ class Page(Base):
 class Views(Page):
     def test_every_view_renders_with_its_brand_and_both_color_schemes(self):
         page = self.page()
-        for view in ("now", "queue", "why", "cleanup"):
+        for view in ("overview", "insights", "recommendations", "history"):    # the four tabs (Dec 17)
             self.assertIn('data-view="%s"' % view, page)
         self.assertIn("<title>Studio Lock by B7</title>", page)
         self.assertIn('class="tile"', page)
@@ -86,10 +86,10 @@ class Views(Page):
         self.assertIn("prefers-color-scheme: dark", page)            # dark mode follows the system
         self.assertIn(':root[data-theme="dark"]', page)
         self.assertIn("The bench", page)
-        self.assertIn('const SETTINGS = {"views": ["now", "queue", "why", "cleanup"]', page)
+        self.assertIn('const SETTINGS = {"views": ["overview", "insights", "recommendations", "history"]', page)
         self.assertNotIn("__SETTINGS__", page)
         self.assertNotIn("__COMMAND__", page)
-        self.assertLess(len(page.encode("utf-8")), 70000)    # tooltips on every control added about 4 KB
+        self.assertLess(len(page.encode("utf-8")), 140000)   # four tabs and the phone page (Dec 18): about 130 KB
         for ch in ("\u2014", "\u2013"):
             self.assertNotIn(ch, page)
         self.assertNotRegex(page, r"https?://(?!127\.0\.0\.1|localhost|www\.w3\.org/2000/svg)")   # no network
@@ -135,19 +135,19 @@ class Views(Page):
 
 class Settings(Page):
     def test_only_the_persons_own_run_changes_them(self):
-        good = {"views": ["now"], "cards": ["running", "waiting"], "density": "compact", "theme": "dark"}
+        good = {"views": ["overview"], "cards": ["running", "line"], "density": "compact", "theme": "dark"}
         code, body = self.http("/api/settings", good)
         self.assertEqual((code, json.loads(body)["error"]), (403, "person"))
         self.assertFalse(os.path.exists(os.path.join(self.home + "-private", "dashboard-settings.json")))
 
     def test_now_running_and_waiting_can_never_be_hidden(self):
         self.person["on"] = True
-        for bad in ({"views": ["queue", "why"]}, {"cards": ["bench", "waiting"]}, {"cards": ["running"]}):
+        for bad in ({"views": ["insights", "history"]}, {"cards": ["bench", "line"]}, {"cards": ["running"]}):
             self.assertEqual(self.http("/api/settings", bad)[0], 400, bad)
-        self.assertEqual(sl.dashboard_settings_check({"views": ["now"], "cards": ["waiting", "running"]})["cards"],
-                         ["waiting", "running"])
+        self.assertEqual(sl.dashboard_settings_check({"views": ["overview"], "cards": ["line", "running"]})["cards"],
+                         ["line", "running"])
         page = self.page()
-        self.assertIn('const FLOOR = ["now", "running", "waiting"]', page)
+        self.assertIn('const FLOOR = ["overview", "running", "line"]', page)
 
     def test_an_empty_or_chunked_body_is_refused(self):
         self.person["on"] = True
@@ -168,7 +168,7 @@ class Settings(Page):
 
     def test_choices_are_checked_and_kept_private(self):
         self.person["on"] = True
-        good = {"views": ["queue", "now"], "cards": ["waiting", "bench", "running"], "density": "compact",
+        good = {"views": ["history", "overview"], "cards": ["line", "bench", "running"], "density": "compact",
                 "theme": "dark"}
         code, body = self.http("/api/settings", good)
         self.assertEqual(code, 200, body)
@@ -178,8 +178,9 @@ class Settings(Page):
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
         self.assertEqual(json.loads(self.http("/api/settings")[1]), good)
-        self.assertIn('const SETTINGS = {"views": ["queue", "now"]', self.page())
-        for bad in ({"views": ["now", "secret"]}, {"views": []}, {"views": ["now", "now"]}, {"theme": "neon"},
+        self.assertIn('const SETTINGS = {"views": ["history", "overview"]', self.page())
+        for bad in ({"views": ["overview", "secret"]}, {"views": []}, {"views": ["overview", "overview"]},
+                    {"theme": "neon"},
                     {"density": 3}, {"views": "now"}, {"extra": 1}, ["now"], {"cards": ["bench"] * 9}):
             self.assertEqual(self.http("/api/settings", bad)[0], 400, bad)
         self.assertEqual(self.http("/api/settings", raw=b"{" + b" " * 3000 + b"}")[0], 413)

@@ -236,6 +236,87 @@ class Words(unittest.TestCase):
             self.sl.KIT_ADDED.clear()
 
 
+class IntakeStudy(unittest.TestCase):
+    """Karim's measurement study: the kit build starts with the Intake's routing off until 2027-01-01 (local date),
+    then goes back to Studio Lock 4's default (on) by itself. The person's own choice wins over the date."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="studio-lock-kit-")
+        cls.file = os.path.join(cls.dir, "studio_lock.py")
+        with open(cls.file, "w", encoding="utf-8", newline="") as f:
+            f.write(kit_text("*"))
+        cls.sl = load("studio_lock_kit_intake", cls.file)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, True)
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="studio-lock-kit-home-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(shutil.rmtree, self.home + "-private", True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("STUDIO_LOCK")}
+        env.update(STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_TESTING="1")
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.sl.make_private_folder(self.home + "-private")             # (made first: nothing of the shared moves in)
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            json.dump({"auto_detect": False}, f)
+        self.sl._INTAKE_CFG.clear()
+        self.sl._KIT_PRIVATE_INTAKE.clear()
+
+    def on_day(self, day):
+        sl = self.sl
+        t = sl.datetime.datetime(day.year, day.month, day.day, 12, 0).astimezone()
+        return mock.patch.object(sl, "now", lambda: t)
+
+    def private_config(self, data):
+        with open(os.path.join(self.home + "-private", "config.json"), "w") as f:
+            json.dump(data, f)
+
+    def test_off_before_the_date_and_on_from_it_by_itself(self):
+        sl, date = self.sl, self.sl.datetime.date
+        with self.on_day(date(2026, 12, 18)):
+            self.assertFalse(sl.intake_routing_on())
+            self.assertFalse(sl.intake_routing_on({}))
+        with self.on_day(date(2026, 12, 31)):
+            self.assertFalse(sl.intake_routing_on({}))
+        with self.on_day(date(2027, 1, 1)):
+            self.assertTrue(sl.intake_routing_on())
+            self.assertTrue(sl.intake_routing_on({}))
+        with self.on_day(date(2027, 3, 1)):
+            self.assertTrue(sl.intake_routing_on({}))
+
+    def test_the_shared_config_never_turns_it_on_during_the_study(self):
+        sl = self.sl
+        with open(os.path.join(self.home, "config.json"), "w") as f:      # agents can write the shared config
+            json.dump({"auto_detect": False, "intake_routing": True}, f)
+        with self.on_day(sl.datetime.date(2026, 12, 20)):
+            self.assertFalse(sl.intake_routing_on())
+
+    def test_the_persons_choice_wins_over_the_date(self):
+        sl, date = self.sl, self.sl.datetime.date
+        self.private_config({"intake_routing": True})                  # their private config: on, during the study
+        with self.on_day(date(2026, 12, 20)):
+            self.assertTrue(sl.intake_routing_on())
+            self.assertTrue(sl.intake_routing_on({}))
+        self.private_config({"intake_routing": False})                 # off, after the study
+        sl._KIT_PRIVATE_INTAKE.clear()
+        with self.on_day(date(2027, 2, 1)):
+            self.assertFalse(sl.intake_routing_on({}))
+        self.private_config({})
+        with mock.patch.object(sl, "parent_agent", lambda: None):    # their signed `intake-routing on`
+            sl.save_priorities({"settings": {"intake_routing": "on"}})
+        with self.on_day(date(2026, 12, 20)):
+            self.assertTrue(sl.intake_routing_on({}))
+        with mock.patch.object(sl, "parent_agent", lambda: None):    # and `intake-routing off`
+            sl.save_priorities({"settings": {"intake_routing": "off"}})
+        with self.on_day(date(2027, 2, 1)):
+            self.assertFalse(sl.intake_routing_on({}))
+
+
 class KitBase(unittest.TestCase):
     """The kit edition on a kit board, through the kit's command line, as the launchers run it."""
 

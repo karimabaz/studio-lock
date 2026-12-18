@@ -16,6 +16,13 @@ the computer stays usable. Below, `studio_lock` stands for `python3 /path/to/stu
   --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
 - Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
   `studio_lock setup` and start a new session; never run the job some other way to get around it.
+- The AI Intake Form: tell Studio Lock what you know when you ask for a turn. Every field is optional, a job is
+  never refused for leaving one out, and the reply names what was missing: `--mem GB` and `--gpu-mem GB` (memory the
+  job will use), `--minutes N`, `--estimate guess|measured` (are those numbers guesses or measured?), `--model-file
+  PATH` (a local AI model the job loads, repeatable; only its size on disk is read), `--blocking none|step|project`
+  (what waits on this job: nothing, your next step, or all your work in this project; it is checked, so say project
+  only when you will start nothing else there meanwhile), `--flex WIDTH` (it may run that many cores wide to start
+  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop

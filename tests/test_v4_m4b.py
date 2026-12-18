@@ -329,6 +329,38 @@ class GuardOnlyWhenItHelps(Jobs):
         self.assertIsNone(sl.paused_item(h["id"]))
         self.assertIn("commit limit", sl.guard_hold() or "")
 
+    def test_every_commit_reason_names_its_numbers(self):
+        """Live finding, Dec 18: 125 waits said only "the commit limit is nearly full". Each names commit used, the
+        limit and the mark that triggered it."""
+        self.live("cpu=10,avail=40,total=64,pressure=warning,commit_free=5.8,commit_used=58.2,commit_limit=64")
+        ms = sl.guard_memory()
+        self.assertEqual((ms["commit_used_gb"], ms["commit_limit_gb"]), (58.2, 64.0))
+        with mock.patch.object(sl, "IS_WIN", True):
+            level, why = sl.pressure_level(ms, {}, time.time())
+            self.assertEqual(level, "tight")
+            for part in ("the commit limit is nearly full", "58.2 GB", "64.0 GB", "90.9%", "85%"):
+                self.assertIn(part, why)
+            crit = dict(ms, pressure="critical", commit_used_gb=62.0, commit_free_gb=2.0)
+            level, cwhy = sl.pressure_level(crit, {}, time.time())
+            self.assertEqual(level, "critical")
+            for part in (sl.COMMIT_WHY, "62.0 GB", "64.0 GB", "96.9%", "95%"):
+                self.assertIn(part, cwhy)
+            _, plain = sl.pressure_level({"pressure": "warning", "commit_free_gb": 6.0, "commit_limit_gb": 64.0},
+                                         {}, time.time())
+            self.assertIn("58.0 GB of a 64.0 GB commit limit used", plain)    # used from the free and the limit
+        self.assertTrue(sl.commit_why(why) and sl.commit_why(cwhy))
+        self.assertFalse(sl.commit_why(cwhy + "; only 1.0 GB of 64 GB free"))
+        p, f, h = self.job()                            # still commit only: new starts held, nothing paused
+        self.board(holds=[h])
+        self.seed(level="critical", bucket=10)
+        with mock.patch.object(sl, "pressure_level", lambda ms, st, t: ("critical", cwhy)):
+            for _ in range(3):
+                sl.guard_tick(force=True)
+        self.assertIsNone(sl.paused_item(h["id"]))
+        held = sl.guard_hold() or ""
+        for part in ("the memory guard holds new starts", "62.0 GB", "64.0 GB", "95%"):
+            self.assertIn(part, held)
+
     def test_paused_again_waits_longer_to_resume(self):
         p, f, h = self.job()
         self.board(holds=[h])

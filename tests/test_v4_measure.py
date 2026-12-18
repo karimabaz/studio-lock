@@ -343,7 +343,8 @@ class Insights(Base):
         self.assertEqual((d["schema"], d["days"], d["capacity"]["hours_sampled"]), (1, 300, 2.0))
         code, out = self.cli("insights")
         self.assertEqual(code, 0, out)
-        self.assertIn("bypass rate", out)
+        self.assertIn("heavy load outside Studio Lock's measured jobs", out)
+        self.assertNotIn("bypass", out.lower())
 
 
 class Api(Base):

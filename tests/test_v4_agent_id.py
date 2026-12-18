@@ -405,7 +405,7 @@ class Dashboard(Rows):
         script = page[page.index("const el = "):]
         for m in re.finditer(r"\.ai\b", script):                        # every .ai goes into a text argument
             line = script[script.rfind("\n", 0, m.start()) + 1:script.find("\n", m.end())]
-            self.assertRegex(line, r"(el\(|whoAi|const whoAi|row\()", line)
+            self.assertRegex(line, r"(el\(|whoAi|const whoAi|row\(|add\()", line)   # add(): a History detail, el() inside
         self.assertNotIn("\u2013", page)
         self.assertNotIn("\u2014", page)
 

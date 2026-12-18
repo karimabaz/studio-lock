@@ -8,9 +8,11 @@ reach you privately. Every report is credited in the changelog unless you ask us
 
 ## What Studio Lock promises
 
-- **No open ports and nothing sent anywhere without your permission.** Turn on Phone link to see Studio Lock in B7
-  Launcher: encrypted, on your own network, and only with phones you pair. With Phone link off, the only thing that
-  listens is the dashboard, and only while you run it, on 127.0.0.1.
+- **No open ports and nothing sent anywhere without your permission.** The dashboard listens on 127.0.0.1 only. For a
+  phone's browser ("Open on your phone"), Studio Lock opens a second listener only on this computer's own private
+  overlay network address (Tailscale), only after you paired a phone or clicked the button, and every request there
+  needs a paired phone's key. Turn on Phone link to see Studio Lock in B7 Launcher: encrypted, on your own network,
+  and only with phones you pair. With neither, the only thing that listens is the dashboard, on 127.0.0.1.
 - **No accounts, no cloud, no telemetry.** Studio Lock never starts a network connection. It has no B7 server to talk
   to and no relay.
 - **It never stops a job on its own**, and it never reads or stores agent tokens, API keys or model traffic. Job names
@@ -36,7 +38,9 @@ normal command or by accident:
   one-minute pause after a No. The page's key alone never does it. The page's Undo may put back the looser mode that
   was on before its own switch only within a minute, and only while the mode files still hold exactly what that switch
   wrote.
-- Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`) is open to anyone.
+- "Open on your phone" (a pairing code for a phone's browser) needs your Yes in that same Studio Lock box, or a page
+  you proved at the reorder console, or `studio_lock phone web` in your own terminal (refused inside an agent).
+- Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`, removing a phone) is open to anyone.
 - Your settings (priorities.json) and Phone link's state (phones.json) are signed with person.key, a random key
   readable only by your user. A file edited by hand or by an agent's file tool is ignored, and `status` or
   `phone list` says so.
@@ -85,11 +89,47 @@ the person's own scheduled task, outside Studio Lock (INTEGRATE.md).
 
 ## The dashboard
 
-It listens only on 127.0.0.1, refuses any other host name (DNS rebinding), needs a fresh random key on every request,
+It listens only on 127.0.0.1 (a paired phone's browser gets the same page on a separate listener; see above), refuses any other host name (DNS rebinding), needs a fresh random key on every request,
 checks the origin before any change, and sends a strict content security policy. By itself the page can only ask for
 less; for more room it asks you in a Studio Lock box on your own screen.
 "Pair a phone" on the page only asks: the yes is typed in the terminal where the dashboard was started, and the code
 to scan appears only after that.
+
+## A phone's browser (no app)
+
+"Open on your phone" shows the same dashboard in a phone's browser. In short:
+
+- **Only a private overlay network.** Studio Lock looks for this computer's own Tailscale address (an address in
+  `fd7a:115c:a1e0::/48`, or in `100.64.0.0/10` only when the computer shows Tailscale's interface or IPv6 address and
+  that address is the source of the route to Tailscale's own resolver, 100.100.100.100, and not also the default
+  route's source, so a carrier's or hotspot's 100.x address is never used; found from the system's own address list
+  and route lookups, with no admin rights, no `tailscale` command and no packet sent). It listens on that address
+  only (port 47824, at most 32 connections at once), never on 0.0.0.0, `::`, a home network or Wi-Fi address,
+  loopback or a public address; the code refuses any other address before binding, and refuses requests whose source
+  isn't in Tailscale's ranges, is one of this computer's own addresses (a program on this computer), or whose Host
+  isn't that address (DNS rebinding). With no such address it opens nothing,
+  and the button explains Tailscale's one-time setup instead of offering an unencrypted link. Tailscale (WireGuard)
+  encrypts the way between phone and computer; the page itself is plain HTTP inside that tunnel.
+- **Only while wanted.** The listener opens when a pairing code is open or a phone is paired, and closes when neither
+  is true. It is run by the dashboard page, the background service and `phone web`, whichever binds first.
+- **Pairing.** The code needs your yes (above): the page that asked shows two words, and the Studio Lock box on your
+  screen names the same two words, so a box another program opened doesn't match your page. The code goes only to the
+  page that asked, in that one answer, and sits after
+  the link's `#`, which a browser never sends to any server or log. It is 8 bytes of id and a 32-byte secret derived
+  from person.key, works once, expires after 5 minutes, and a newer code replaces an older one. A phone that scans a
+  used code is told so; the computer's page shows "Paired: NAME, just now" with a Remove button.
+- **Keys.** The phone's lasting key is derived from person.key (HMAC-SHA256 with its own label), so no secret is
+  stored on the computer; the phone keeps it in that browser's local storage (no cookies). phones.json lists paired
+  browsers and is signed with person.key, read on every request: a phone removed on the dashboard, with `studio_lock
+  phone forget`, or from the phone itself is refused from its next request on.
+- **Every request needs the key**, except the page file itself (the same file as in this repository, with no key, no
+  setting and no data in it) and the pairing trade (at most 20 tries a minute per listener). There is no `/metrics`,
+  `/api/report` or history export on that listener.
+- **What a phone can do:** see the dashboard, reorder the line (pairing needed your yes, so a paired phone counts as
+  you for the order), and ask for less ("I'm using it", "Pause new jobs"). It can't give agents more room, can't use
+  Undo (it would give room back), can't break the glass and can't change the computer's page settings.
+- **Away from home:** works wherever Tailscale reaches, with no port forwarding and no B7 relay. The computer has to be
+  on with the service or a dashboard page running.
 
 ## Phone link
 

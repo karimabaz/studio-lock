@@ -36,9 +36,10 @@ whole story.
 - **A live picture.** A dashboard on your own computer shows who is using what, who is waiting, and the last 7 days.
   Its data is plain JSON, so you can put it on any dashboard you already have.
 - **It learns.** It measures what each job really used and books that next time.
-- **On your phone, if you want it.** Phone link (off until you turn it on) shows Studio Lock in B7 Launcher: scan a
-  code on the dashboard once, and your phone sees what runs and waits, can say "I'm using it" or "Pause new jobs", and
-  can move a waiting job up the line. No second download, no account, no B7 server.
+- **On your phone, if you want it.** "Open on your phone" on the dashboard shows a code for your phone's camera: its
+  browser opens the same dashboard over your private Tailscale network, no app needed. Or use Phone link in B7
+  Launcher. Either way your phone sees what runs and waits, can say "I'm using it" or "Pause new jobs", and can move a
+  waiting job up the line. No account, no B7 server.
 
 <p align="center"><img src="assets/dashboard.png" alt="The Studio Lock dashboard: a bench showing each agent's share of cores and memory, running and waiting jobs, devices, and the last 7 days" width="100%"></p>
 
@@ -139,6 +140,7 @@ python studio_lock.py report                       everything as JSON (--format 
 python studio_lock.py report --where               where report.json and report.prom are, for dashboards (INTEGRATE.md)
 python studio_lock.py heat                         heat and fan readings (Windows for now); watch-only
 python studio_lock.py bench                        with and without Studio Lock on this computer: a result card to share (BENCH.md)
+python studio_lock.py phone web                    open Studio Lock in your phone's browser over Tailscale (no app)
 python studio_lock.py phone pair                   Phone link: show a code for your phone to scan (list, forget, off)
 python studio_lock.py selftest                     check every piece on this computer
 ```
@@ -185,13 +187,17 @@ uses about 30 MB less. Nothing to set up.
   else's booking. A long job keeps its booking while it runs and shows as late.
 - **Never in your way.** It never stops a running job on its own: the memory guard and your urgent work may only pause
   one (it resumes by itself), only you can stop jobs (`break-glass`), and a program a finished job left behind is
-  stopped only once it sits idle. Its dashboard is only reachable from your own computer.
-- **Private.** No open ports and nothing sent anywhere without your permission. Turn on Phone link to see Studio Lock
-  in B7 Launcher: encrypted, on your own network, and only with phones you pair. Turning it on and pairing are confirmed
-  in your own terminal, so an agent can't do either through any normal command (a program running as you that sets
-  out to get around it could; see SECURITY.md). `studio_lock phone off` closes it, `phone forget` drops a phone at
-  once. Away from home, use your own VPN such as Tailscale: there is no B7 relay. The protocol is open: see
-  [PHONE-LINK.md](PHONE-LINK.md). Security details and how to report a problem: [SECURITY.md](SECURITY.md).
+  stopped only once it sits idle. Its dashboard is only reachable from your own computer and the phones you pair.
+- **Private.** No open ports and nothing sent anywhere without your permission. The dashboard listens on 127.0.0.1.
+  For your phone's browser, Studio Lock opens a second listener only on this computer's private Tailscale address
+  (never your Wi-Fi address, never 0.0.0.0, never the internet), and only after you pair a phone or click "Open on your
+  phone"; every request there needs that phone's own key, and removing the phone refuses it at once. Without Tailscale
+  it opens nothing and explains the one-time setup instead. Phone link for B7 Launcher is off until you turn it on:
+  encrypted, on your own network, and only with phones you pair. Pairing either way is confirmed by you (a Studio Lock
+  box on your own screen, or your own terminal), so an agent can't do it through any normal command (a program running
+  as you that sets out to get around it could; see SECURITY.md). `studio_lock phone off` closes Phone link, `phone
+  forget` drops a phone at once. There is no B7 relay. The protocol is open: see [PHONE-LINK.md](PHONE-LINK.md).
+  Security details and how to report a problem: [SECURITY.md](SECURITY.md).
 - **Tested.** `python -m unittest discover tests` runs the whole suite, including eight agents booking at once.
 
 ## Limits

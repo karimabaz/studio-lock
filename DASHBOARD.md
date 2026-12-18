@@ -42,18 +42,33 @@ the page answers with its key; it never stops the service.
 `--foreground` keeps the old way of serving the page: from that terminal until Ctrl+C. It never lets a page reorder
 the line (its key reaches every program that can read it); "Pair a phone" still asks you at that terminal.
 
-What you see, in four views (pick which show, their order, compact or roomy, and light, dark or the system's
-colors under **Customize**; kept on this computer only, in `dashboard-settings.json` in Studio Lock's home. Changing
-them needs the same proof as reordering, below, and Now with Running and Waiting always shows):
+What you see, in four tabs (Karim's design, Dec 17; pick which show, their order, compact or roomy, and light, dark or
+the system's colors under **Customize**; kept on this computer only, in `dashboard-settings.json` in Studio Lock's
+home. Changing them needs the same proof as reordering, below, and Overview with Running and the line always shows.
+Choices saved before the four tabs get their new names by themselves):
 
-- **Now:** the bench (two bars, cores and memory: each color is one agent's booked share, the striped end is the part
-  kept free for you, the thin yellow line is what's actually in use), what runs, who waits, devices and tools, the
-  AI agent sessions (working, needs you, done or ended; from `setup`'s agent state hooks), and the last 7 days.
-- **Queue:** the line in the order it starts, with why each job waits, in plain words, and for how long.
-- **Why:** what holds things back right now, and Studio Lock's recent decisions (who waited, started, finished,
-  was paused or moved), newest first.
-- **Cleanup:** programs agents left running and, when you ask, space you could get back (build folders, caches,
-  unused models). Pick items to see their own commands to run yourself. The page stops and deletes nothing.
+- **Overview:** everything going on. The bench (two bars, cores and memory: each color is the share one project's
+  running jobs booked, the thin yellow line is what's actually in use, and the light striped end of the memory bar is
+  the floor no job may take, so the computer never runs out). Studio Lock keeps nothing aside for you: it runs every
+  agent job at lower priority, so your own apps come first, and the page says so. Free disk space, the graphics card
+  and the heat reading sit above the bars. Then what runs, the line in the order it starts (with why each job waits,
+  in plain words, and for how long, reorderable right there under the rules below), devices and tools, the AI agent
+  sessions (working, needs you, done or ended; from `setup`'s agent state hooks), the last 7 days, and your phone.
+- **Insights:** details from what Studio Lock measured, over 24 hours, 3 days or 7 days. From `/api/insights`, once a
+  day of measurements exists (until then the tab says so): jobs per day, busy vs idle (processor and memory, and how
+  much of what jobs booked they used), waits by cause, outside load ("heavy load outside Studio Lock's measured jobs",
+  which includes claims and the agents' own tools, so it is an upper bound), day by day, repeat work (information only:
+  the agents own their work) and the AI Intake Form (each AI's estimate accuracy, memory booked but unused, minutes
+  each project was blocked, and what the Intake's routing would have done while it is off). Heat and output (watch
+  only: which kinds of job run the chip hottest, how many runs slowed for heat or power and how far, failures when hot
+  against otherwise; every reading this PC doesn't give is shown as not reported, never as zero), booked against
+  actually used per project, programs agents left running and space you could get back (pick items to see their own
+  commands to run yourself; the page stops and deletes nothing).
+- **Recommendations:** the ranked list from `/api/insights`: each item is a change Studio Lock itself could make, with
+  what was measured and its size (the minutes of waiting it touches; they can overlap). Nothing changes from here.
+- **History:** every finished job and every decision (who waited, was paused or moved, mode switches), newest first,
+  50 to a page, filtered by project, by type (a job type, or decisions) and by the last 24 hours, 3 days or 7 days,
+  without reloading. **Export everything** saves the whole history file (older than 7 days too) to this computer.
 - **Your switch:** every switch asks first. "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new
   starts; running jobs finish) ask on the page, with Cancel as the default. Going back to "Share it" (or from "Pause
   new jobs" to "I'm using it") gives agents more room, so the page's key alone is never enough: a Studio Lock box opens
@@ -70,7 +85,7 @@ them needs the same proof as reordering, below, and Now with Running and Waiting
 - **Reordering the line:** drag a waiting job by its handle, or use its up and down arrows (or the arrow keys on its
   handle). Only you can do this, never an agent. Open **Studio Lock reorder** from your Start menu, Applications or
   applications menu (or type `python studio_lock.py dashboard --open --reorder` in your own terminal). A console
-  window opens and serves a fresh page, which opens in your browser. On that page's Queue view, under "Let me
+  window opens and serves a fresh page, which opens in your browser. On that page's line (Overview), under "Let me
   reorder", the page shows two words. The console tells you the page's address (`http://127.0.0.1:PORT/`): type the
   words only if your browser's address bar shows exactly that address, not a look-alike such as `127.0.0.2` or
   `localhost` or another port. Type those two words into the console and press Enter: that page may then
@@ -121,11 +136,13 @@ or change your settings. For example:
 
 Studio Lock starts background processes only from this file when it is yours alone, but that is not a barrier against
 an agent running as you, which can edit your files. These checks keep honest agents honest and make every change
-visible in the Why view and `audit.jsonl`; they are not a wall against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
+visible in the History tab and `audit.jsonl`; they are not a wall against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
 Nothing sent anywhere. The page listens only on this computer (127.0.0.1), only when someone asks for it, and closes
-after 30 minutes unused; the background service opens no port of its own. Turn on Phone
+after 30 minutes unused; the background service opens no port of its own, except one: once you pair a phone's browser
+("Open on your phone"), the service or the page also serves the page on this computer's private Tailscale address
+only, port 47824, to paired phones only (each request needs that phone's key; see SECURITY.md). Turn on Phone
 link to see Studio Lock in B7 Launcher: encrypted, on your own network, and only with phones you pair. While the
 dashboard or the service runs it also answers paired phones (on port 47823, only from your own network's addresses);
 with Phone link off nothing listens but the page itself, and only while it is open.
@@ -149,7 +166,7 @@ notes that looks like a secret replaced by `***`: that is the one other programs
 integration code. [INTEGRATE.md](INTEGRATE.md) has the metric names and recipes for Grafana, Home Assistant, Glance,
 Homepage, Uptime Kuma and hosted dashboards.
 
-`GET /api/insights?days=14` (the same key; other websites refused) returns the insights document that `python
+`GET /api/insights?days=14` (the same key, or on a paired phone its own key; other websites refused) returns the insights document that `python
 studio_lock.py insights --json` prints: jobs finished per day, busy and idle capacity, waits by cause, load from
 outside Studio Lock, repeat work and a ranked list of Studio Lock changes that could raise output, computed on this
 computer from the history and the machine rollup. Its fields, and every other measured field: [docs/METRICS.md](

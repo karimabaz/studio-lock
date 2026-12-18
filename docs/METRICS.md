@@ -57,6 +57,10 @@ The kinds the numbers come from:
 | `cmd_key` | text | The command's fingerprint: folder plus command, numbers and paths reduced, secrets redacted |
 | `project`, `via` | text | Project folder; how it was booked (`run`, `ticket`, `claim`, `mcp`) |
 | `agent`, `agent_version`, `model`, `effort`, `agent_src` | text | The AI tool that asked, when known, and how that was told |
+| `intake` | object | The AI Intake Form, when the job gave any of it (all optional): `mem_gb`, `gpu_mem_gb`, `minutes` (its claims), `estimate` (`guess` or `measured`), `model_gb` and `model_files` (the total size on disk and count of the model files it named; never a path), `model_missing` (named paths that didn't exist, or weren't local: a network share, a pipe, or a link to one is never looked at), `blocking` (`none`, `step`, `project`), `flex` (cores), `pausable` (`yes` or `no`) |
+| `intake_est` | object | The Intake's layered estimate, on every booking: `gb` (the blend), `minutes`, `source` (`measured`, `similar`, `given`, `default`), `layers` (each layer's GB: `exact`, `similar`, `model`, `claim`, `default`), `n` (the runs behind each), `ratio` and `minutes_ratio` (the AI's actual-to-claimed ratio in this project, when 3 or more are known), `peak_share`, `exact_minutes`, `old_gb` and `old_minutes` (what the rules before the Intake gave), `gpu_gb`, `routing` (`on` or `off`: whether the estimate sized this booking) |
+| `blocking`, `blocking_held` | text, bool | A job that said `step` or `project` waits on it; for `project`, whether the claim held (its AI asked for no other Studio Lock work in that project while it waited) |
+| `flex_width` | cores | It started narrower (`--flex`) to fit now (only while `intake_routing` is on) |
 
 ### `busy`: a job was told to wait
 
@@ -99,12 +103,18 @@ reason changes. The cause is one word, from the sentence (`busy_cause`): `device
 | `cache_redirect` | list | Tools whose caches Studio Lock pointed inside the project |
 | `learn`, `disturbed`, `mem_floor_gb` | | A run not learned from (a pause, a memory emergency, out of memory), and the memory it is known to need |
 | `measured_disturbed`, `measured_across_sleep`, `slept_minutes`, `awake_minutes` | | Measurements moved aside because the run was disturbed or the computer slept; readers use them only on purpose |
+| `intake`, `intake_est`, `flex_width` | | As in `claimed`, beside what really happened |
+| `tool` | text | The build or test tool the command ran, when one of: gradle, pytest, pnpm, jest, vitest, playwright, xcodebuild, tsc, cargo (the similar-jobs group) |
+| `peak_share` | 0 to 1 | When in the run the job's memory peaked, as a share of the run: POSIX from the job's own 5-second samples of its tree, elsewhere from the booking's highest once-a-minute reading |
 
 ### Other kinds
 
 `machine` (the computer's size, once a day: `cores`, `total_memory_mb`, `gpu_model`, `gpu_vram_mb`, `os`, `host_id`,
 a hash), `memory` (the guard's level changed: `level`, `why`), `guard_pause`, `guard_resume`, `guard_relief`
-(the memory guard acted), `priority_pause`, and notes such as `service`, `dashboard` and `*_skipped`. Rows about the
+(the memory guard acted), `priority_pause`, `intake_would` (the Intake's routing is off and would have
+decided differently: `what` is `start`, `wait`, `hold`, `flex` or `pause_other`, with `wait_id`, `why`, `blocking`;
+at most once per wait and kind in 10 minutes), `intake_did` (the same while it is on: a whole-project hold it made),
+`setting` (`name` `intake_routing`, `value`), and notes such as `service`, `dashboard` and `*_skipped`. Rows about the
 person (`mode`, presence) are never counted by any metric.
 
 ## Machine rollup (`machine-hours.jsonl`, schema 1)
@@ -172,7 +182,7 @@ counts as outside.
 ## Insights (`insights --json`, `GET /api/insights?days=N`, schema 1)
 
 Computed from the history and the rollup of the last N days (default 14, 1 to 366). `/api/insights` needs the page's
-key like every other route and refuses other websites.
+key like every other route (on a paired phone's browser, that phone's own key) and refuses other websites.
 
 | Field | Meaning |
 |---|---|
@@ -188,6 +198,14 @@ key like every other route and refuses other websites.
 | `repeat_work` | The same `cmd_key` on the same commit (first 7 characters) run more than once: `groups`, `repeat_runs`, `repeat_minutes` (every run after the first), `groups_passed_twice_or_more`, `runs_without_commit`, `top[]` (`cmd_key`, `commit`, `runs`, `passed`, `minutes`, `repeat_minutes`). Information only: the agents own their work |
 | `recommendations[]` | Studio Lock changes that could raise output, biggest first: `rank`, `id`, `minutes` (the job-waiting minutes it touches, the ranking unit), `measure` (its size from the data), `change` (what Studio Lock itself could do). Ids: `memory_waits_with_idle_processor`, `turn_waits_with_room`, `idle_hours_with_waiting_jobs` (hours under 50% busy while jobs waited), `booked_far_above_use` (runs booked at least twice the memory, or cores, they used). Only those with a size above 0 appear; they can overlap |
 | `notes[]` | What a reader needs to read the numbers fairly |
+| `intake.estimate_accuracy.by_layer` | Per estimate layer (`exact`, `similar`, `model`, `claim`, `default`, plus `blend`, the estimate itself, and `old`, what the rules before the Intake gave): `runs`, `median_error_pct` (absolute error over the measured peak) and `under_share` (runs whose estimate was below the peak) |
+| `intake.estimate_accuracy.by_agent` | Per AI: `mem_claims`, `mem_actual_to_claimed` (median measured peak over its `--mem`), `mem_claimed_under_share` (claims below the peak), `minutes_claims`, `minutes_actual_to_claimed` |
+| `intake.old_vs_new` | Runs with both estimates: `runs`, `old_unused_gb_hours` and `new_unused_gb_hours` (estimate above the peak, times hours run), `old_under_runs` and `new_under_runs` (estimate below the peak): the study's measure of the gain before `intake_routing` is on |
+| `intake.booked_unused_gb_hours` | Memory booked but not used at peak, in GB-hours (booking minus peak, times hours run): `total`, `by_agent`. With measured admission an unused booking holds others back only while a job is fresh, so this is a measure of estimate quality more than of lost room |
+| `intake.blocked_minutes.by_project` | Per project: minutes its jobs waited while their AI said `step` or `project` waits on them, and `jobs` |
+| `intake.blocking_claims.by_agent` | Per AI: `held` and `broken` "project is blocked" claims (the trust the Intake's routing uses) |
+| `intake.peak_share_median` | When in the run jobs peaked, as a share of the run (median) |
+| `intake.would`, `intake.did` | Distinct waits per `what` (`start`, `wait`, `hold`, `flex`, `pause_other`) where the Intake's routing would have decided differently while off, and where it acted while on |
 
 ## Metrics and export (schema 1)
 

@@ -507,7 +507,8 @@ class Measuring(Base):
     def test_memory_reading(self):
         ms = sl.mem_state()
         self.assertLessEqual({"avail_gb", "commit_free_gb", "pressure", "total_gb"}, set(ms))   # + pressure_num
-        self.assertLessEqual(set(ms), {"avail_gb", "commit_free_gb", "pressure", "total_gb", "pressure_num"})
+        self.assertLessEqual(set(ms), {"avail_gb", "commit_free_gb", "pressure", "total_gb", "pressure_num",
+                                       "commit_used_gb", "commit_limit_gb"})    # (the last two on Windows)
         self.assertIn(ms["pressure"], (None, "normal", "warning", "critical"))
         if ms["total_gb"]:
             self.assertGreater(ms["total_gb"], 0)

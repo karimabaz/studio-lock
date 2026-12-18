@@ -577,7 +577,9 @@ def load_config(p):
 # config), or from the default when the person set none.
 CONFIG_LIMITS = {"encoders": ("min", None), "disk_floor_gb": ("max", None), "stuck_minutes": ("max", "STUCK"),
                  "leftover_idle_minutes": ("min", "LEFTOVER"), "ticket_wait_seconds": ("min", "TICKET_WAIT"),
-                 "width": ("on", None)}
+                 "width": ("on", None), "intake_routing": ("on", None)}
+# intake_routing: only the person's private config turns the Intake's routing off (an agent that could turn it off
+# could undo a hold made for another agent's whole-project block); the shared config's value is ignored.
 # encoders and disk_floor_gb have no fixed default (the cards' engines, 5% of the drive): with no value of the
 # person's, a shared value is kept apart ("_shared_" + the name) and counts only where it is tighter (encoder_cap,
 # disk_floor).
@@ -1936,9 +1938,13 @@ def usable_cores():
     return max(1, min(n, lim) if lim else n)
 
 
+COMMIT_TIGHT_PCT = 85           # Windows: the commit limit this full is "warning" (the guard holds new starts)
+COMMIT_CRITICAL_PCT = 95        # and this full "critical"
+
+
 def mem_state():
     """Memory as the system sees it, never a sum of process sizes: {"total_gb", "avail_gb", "pressure",
-    "commit_free_gb"}. Pressure is the system's own smoothed signal (normal, warning, critical or None): Linux
+    "commit_free_gb"} (and on Windows "commit_used_gb" and "commit_limit_gb", for the guard's reasons). Pressure is the system's own smoothed signal (normal, warning, critical or None): Linux
     /proc/pressure/memory (10-second averages), the macOS memory pressure level, and on Windows how full the commit
     limit is (when it fills, programs fail to get memory however much the screen says is free)."""
     total, avail = _mem()
@@ -1948,8 +1954,11 @@ def mem_state():
             m = _win_memstatus()
             if m and m.ullTotalPageFile:
                 out["commit_free_gb"] = m.ullAvailPageFile / 2 ** 30
+                out["commit_limit_gb"] = m.ullTotalPageFile / 2 ** 30
+                out["commit_used_gb"] = (m.ullTotalPageFile - m.ullAvailPageFile) / 2 ** 30
                 used = 1 - m.ullAvailPageFile / m.ullTotalPageFile
-                out["pressure"] = "critical" if used > 0.95 else "warning" if used > 0.85 else "normal"
+                out["pressure"] = ("critical" if used > COMMIT_CRITICAL_PCT / 100 else "warning"
+                                   if used > COMMIT_TIGHT_PCT / 100 else "normal")
                 out["pressure_num"] = "the commit limit is %.0f%% full" % (100 * used)
         elif sys.platform == "darwin":
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
@@ -3996,9 +4005,13 @@ def learned_cost(owner, task_type, job):
     return cpu, float(mem), any(r[2] >= 50 for r in runs)
 
 
-def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False, cmd_key=None, command=None):
+def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False, cmd_key=None, command=None,
+             intake=None, ctx=None):
+    """`intake` (the AI Intake Form's fields, {} when none were given) adds the Intake's estimate (intake_cost): always
+    recorded, used for the booking only while intake_routing is on. None: no estimate (the bench's own jobs)."""
     if v4_owner(owner):
-        return job_cost_v4(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
+        c = job_cost_v4(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
+        return c if intake is None else intake_cost(cfg, c, owner, task_type, job, cmd_key, command, intake, ctx)
     d_cpu, d_mem, d_gpu = TYPES.get(task_type, TYPES["other"])
     learned = learned_cost(owner, task_type, job)
     src = "measured" if learned else "default"
@@ -4024,7 +4037,7 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 11            # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+STATS_VERSION = 12            # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
 #                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
 #                               5 to 7 meant different things on two branches (the graphics spill fold on one, the
 #                               redaction of "-" pieces and long runs on the other), so 8 covers both: the learned
@@ -4036,11 +4049,48 @@ STATS_VERSION = 11            # 2: adds "learn" (costs by command fingerprint); 
 #                               (ConvertTo-SecureString, gh secret set, openssl, zip, 7z, kubectl --from-literal)
 #                               11: each sample keeps the width its run had (index 9), so peaks are learned per
 #                               width; and one set of redaction rules from the merged branches (claude/v4-rc)
+#                               12: the AI Intake Form: each sample keeps when its peak came (index 10), and the
+#                               similar-jobs groups, claim ratios, trust and the model-size fit
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
 def _stats_fresh():
-    return {"costs": {}, "runs": {}, "fails": {}, "ratio": {}, "by_type": {}, "asked": {}, "learn": {}}
+    return {"costs": {}, "runs": {}, "fails": {}, "ratio": {}, "by_type": {}, "asked": {}, "learn": {},
+            "similar": {}, "claims": {}, "trust": {}, "model_fit": []}
+
+
+def _intake_add(st, r):
+    """The Intake's learning from one history row: similar jobs (project, type, tool), this computer's model-size
+    fit, each AI's actual-to-claimed ratios per project, and each AI's "project is blocked" claims that held or broke.
+    Numbers only, keyed by project, type, tool and agent names (never a path or a command)."""
+    kind, r_agent = r.get("kind"), r.get("agent") or owner_agent(r.get("owner")) or r.get("owner")
+    form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
+    if kind == "claimed" and r.get("blocking") == "project" and isinstance(r.get("blocking_held"), bool):
+        t = st.setdefault("trust", {})
+        k = claim_key(r_agent, r.get("project"), "b")
+        v = t.pop(k, [0, 0])
+        v[0 if r["blocking_held"] else 1] += 1
+        t[k] = v
+        while len(t) > STATS_KEYS:
+            t.pop(next(iter(t)))
+        return
+    if kind != "released" or r.get("learn") is False or r.get("paused_run"):
+        return
+    full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
+    mem = max([x for x in (_num(r.get("peak_mem_gb")), full or None) if x is not None] or [None])
+    held = _num(r.get("held_minutes"))
+    if mem is not None and r.get("project"):
+        _remember(st.setdefault("similar", {}), similar_key(r.get("project"), r.get("type"), r.get("tool")),
+                  [mem, held], 20)
+    if mem is not None and _num(form.get("model_gb")):
+        st["model_fit"] = (list(st.get("model_fit") or []) + [[float(form["model_gb"]), mem]])[-INTAKE_KEEP:]
+    claims = st.setdefault("claims", {})
+    if mem is not None and (_num(form.get("mem_gb")) or 0) > 0:
+        _remember(claims, claim_key(r_agent, r.get("project"), "m"), round(mem / float(form["mem_gb"]), 4),
+                  INTAKE_KEEP)
+    if held is not None and (_num(form.get("minutes")) or 0) > 0:
+        _remember(claims, claim_key(r_agent, r.get("project"), "t"), round(held / float(form["minutes"]), 4),
+                  INTAKE_KEEP)
 
 
 def _remember(d, key, value, keep):
@@ -4064,10 +4114,23 @@ def learn_keys(owner, task_type, job, cmd_key):
     return keys + ["j\n%s\n%s" % (owner, job_key(job)), "a\n%s\n%s" % (owner, task_type or "other")]
 
 
+def peak_share(row, h, held_minutes):
+    """When in the run the job's memory peaked, as a share of the run (0 to 1), or None: from the job's own sampler
+    (peak_at_s over wall_seconds), else from the booking's highest reading (note_activity, about once a minute)."""
+    at, wall = _num(row.get("peak_at_s")), _num(row.get("wall_seconds"))
+    if at is not None and wall:
+        return round(min(1.0, max(0.0, at / wall)), 3)
+    hi, st = parse_time(h.get("mem_hi_at")), parse_time(h.get("started"))
+    if hi and st and held_minutes:
+        return round(min(1.0, max(0.0, (hi - st).total_seconds() / 60 / held_minutes)), 3)
+    return None
+
+
 def _learn_add(st, r):
     """One finished run as a sample [peak memory GB, cores, minutes, crowded, graphics peak, graphics memory GB, disk
     growth GB (None when another job shared the disk meanwhile), clean timing, used several cards, the width it was
-    sized to (None when not recorded)] under each of its keys (samples
+    sized to (None when not recorded), when in the run its memory peaked as a share of the run (None: not recorded)]
+    under each of its keys (samples
     from before Studio Lock 4 M4b have only the first five).
     The memory is the whole tree's peak plus the shared daemons' growth when Studio Lock 4 measured them."""
     full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
@@ -4080,7 +4143,7 @@ def _learn_add(st, r):
               r.get("crowded") if isinstance(r.get("crowded"), bool) else None, _num(r.get("gpu_max")) or 0.0,
               _num(r.get("gpu_mem_gb")), None if r.get("disk_shared") else _num(r.get("disk_gb")),
               {"clean": True, "disturbed": False}.get(r.get("timing")), bool(r.get("gpu_multi")),
-              int(width) if width and width >= 1 else None]
+              int(width) if width and width >= 1 else None, _num(r.get("peak_share"))]
     for k in learn_keys(r.get("owner"), r.get("type"), r.get("job"), r.get("cmd_key")):
         _remember(st.setdefault("learn", {}), k, sample, LEARN_KEEP)
 
@@ -4088,6 +4151,11 @@ def _learn_add(st, r):
 def _stats_add(st, r):
     r = row_norm(r)
     kind, owner, job = r.get("kind"), r.get("owner"), r.get("job")
+    if kind in ("claimed", "released"):
+        try:
+            _intake_add(st, r)
+        except (TypeError, ValueError, AttributeError):
+            pass
     if kind == "busy":
         st["asked"].setdefault("%s\n%s" % (owner, job), r.get("time"))
         while len(st["asked"]) > STATS_KEYS:
@@ -4406,10 +4474,12 @@ def memory_coming(b, beside=None, me=None):
     (note_activity's reading). Jobs that just started (job_fresh) are memory_fresh's, not these. [(owner, job, GB)]."""
     host, out = socket.gethostname(), []
     for h in b["holds"]:
-        if h.get("host") not in (None, host) or h.get("cost_source") != "measured" or h.get("mem_now_gb") is None \
-                or job_fresh(h):
+        expect = _num(h.get("expect_peak_gb"))          # the Intake's estimate from Studio Lock's own measurements
+        if h.get("host") not in (None, host) or (h.get("cost_source") != "measured" and expect is None) or \
+                h.get("mem_now_gb") is None or job_fresh(h):    # (set only while intake_routing is on)
             continue
-        gb = counted_mem(h, beside, me) - float(h["mem_now_gb"])
+        gb = (counted_mem(h, beside, me) if h.get("cost_source") == "measured" else
+              min(counted_mem(h, beside, me), expect)) - float(h["mem_now_gb"])
         if gb > 0.05:
             out.append((h.get("owner"), h.get("job"), round(gb, 2)))
     return out
@@ -4591,16 +4661,21 @@ def planner_knowledge():
         return Knowledge()
 
 
-def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=None, me_entry=None):
+def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=None, me_entry=None, dur_of=None,
+                    study=False):
     """Why the planner lets a waiting job go first, or None (start now). `weigh(entry)` multiplies a job's weight by
-    its priority level (Studio Lock 4, milestone 3)."""
+    its priority level (Studio Lock 4, milestone 3). `dur_of(entry)`: a job's expected minutes when it knows them (the
+    Intake's), else None (the planner's own). `study`: the study's second look (what the Intake's routing would have
+    done while it is off): its own plan cache, and it writes nothing (no planner_fallback rows in the study's data)."""
     t0 = time.perf_counter()
+    cache = _PLAN_STUDY if study else _PLAN
     try:
         def entry(i, owner, job, kind, cost, res, stated, waited, on_purpose, q=None):
             fp = fingerprint(owner, kind, job)
+            dur = dur_of(q) if dur_of and q else None
             w = dict(id=i, owner=owner, job=job, type=kind, cpu=asked_cpu(cost), mem_gb=float(cost["mem_gb"]),
                      gpu=gpu_exclusive(cost), resources=list(res or []), waited=waited, blocked=on_purpose, fp=fp,
-                     dur=k.minutes(fp, owner, kind, stated)[0], fail_p=k.fail_rate(fp))
+                     dur=dur if dur else k.minutes(fp, owner, kind, stated)[0], fail_p=k.fail_rate(fp))
             w["weight"] = job_weight(w) * (weigh(q) if weigh and q else 1.0)
             return w
         mine = next((q for q in b["queue"] if same(q, me)), None)
@@ -4625,16 +4700,17 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
                                   for r in running], key=str),
                           [m.get(x) for x in ("budget_cores", "budget_memory_gb", "encoders", "beside")], board_path()],
                          default=str)
-        if _PLAN.get("key") == key and 0 <= time.time() - _PLAN["t"] < PLAN_REUSE_SECONDS:
+        if cache.get("key") == key and 0 <= time.time() - cache["t"] < PLAN_REUSE_SECONDS:
             ids = {w["id"]: w for w in waiting}
-            order, sched = [ids[i] for i in _PLAN["order"]], _PLAN["sched"]
+            order, sched = [ids[i] for i in cache["order"]], cache["sched"]
         else:
             order, sched, _ = best_order(waiting, running, m)
             took = time.perf_counter() - t0
             if took > PLANNER_BUDGET_SECONDS:
-                planner_fallback(me, "the plan took %.0f ms" % (took * 1000))
+                if not study:
+                    planner_fallback(me, "the plan took %.0f ms" % (took * 1000))
                 return None
-            _PLAN.update(key=key, t=time.time(), order=[w["id"] for w in order], sched=sched)
+            cache.update(key=key, t=time.time(), order=[w["id"] for w in order], sched=sched)
         if sched.get("me", (0.0, 0.0))[0] < 0.5:
             return None
         first = next((w for w in order if w["id"] != "me" and sched[w["id"]][0] < 0.5), None)
@@ -4646,12 +4722,14 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
         return "letting %s (%r) start first%s; yours starts in about %s (Studio Lock 4 planner)" % (
             first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
     except Exception as e:
-        planner_fallback(me, "%s: %s" % (type(e).__name__, e))
+        if not study:
+            planner_fallback(me, "%s: %s" % (type(e).__name__, e))
         return None
 
 
 PLAN_REUSE_SECONDS = 10         # the same waiting and running jobs (to the minute) reuse this process's plan this long
 _PLAN = {}
+_PLAN_STUDY = {}                # the study's second look keeps its own plan (never thrashes the real one)
 _FALLBACK = {}
 
 
@@ -5248,12 +5326,37 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             entry.update(since=iso(), queued=first)
         else:
             entry["since"] = first
+        routing, flex_set = (intake_routing_on(cfg, pr) if v4 else False), None
+        if v4:
+            if (c.get("intake_est") or {}).get("minutes") is not None:
+                entry["intake_est"] = {"minutes": c["intake_est"]["minutes"], "gb": c["intake_est"].get("gb")}
+            if q is not None and q.get("blocking_broken"):
+                entry["blocking_broken"] = q["blocking_broken"]
+            pin = pinned_size(pr, entry)
+            if pin is not None:                         # the person's size wins over every estimate
+                c = dict(c, mem_gb=pin, source="pinned", basis="the size the person pinned")
+                entry["mem_gb"] = pin
+            if intake_blocking_note(b, entry):          # this AI had other work in its "blocked" project
+                save_board(b)
         if v4:                                          # the person at the computer: a bigger share is kept for them
             m = machine(cfg, v4=True, present=(pres or {}).get("state") == "active" and mode["mode"] == "normal"
                         and not observing(cfg, pr))
             m["beside"], m["encoders"] = pr["data"].get("stuck_beside_minutes"), cfg.get("encoders")
             why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"], claim=claimed) or \
                 disk_refusal(cfg, b, c, where)
+            if why and why.startswith("waiting for memory:") and (entry.get("intake") or {}).get("flex") and \
+                    cfg.get("width") is not False and setting("width", pr) == "on":
+                fx = intake_flex(owner, task_type, job, cmd_key, entry.get("intake"), c, m)
+                c2 = dict(c, mem_gb=fx[1]) if fx else None
+                if c2 and not (refusal_v4(b, me, c2, names, lv, untracked, mode, m, m["beside"], claim=claimed) or
+                               disk_refusal(cfg, b, c2, where)):
+                    if routing:                         # narrower now rather than full width later
+                        c, why, flex_set = c2, None, fx[0]
+                        entry["mem_gb"] = c2["mem_gb"]
+                    else:
+                        intake_would("flex", dict(entry, wait_id=wait_id_for(owner, job, first, extra.get("ticket"))),
+                                     "it would start now %d cores wide, %.1f GB" % fx, q=q, stamp=entry,
+                                     width=fx[0], mem_gb=round(fx[1], 2))
             budget0 = m["budget_cores"]
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
             m = live_memory_m(m, lv, b, me)             # and memory as the live room, never a sum of bookings
@@ -5265,21 +5368,30 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         m0 = m
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
-        def arbiter(bb):
+        def arbiter(bb, routed=None, study=False):
             # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
-            # planner (its weights carry the levels), in My order the person's line.
+            # planner (its weights carry the levels), in My order the person's line. `routed`: the Intake's routing
+            # (its weights and the whole-project hold); by default as the setting says.
+            routed = routing if routed is None else routed
             m = live_memory_m(m0, lv, bb, me) if v4 else m0
             PLAN_NOTE["ahead_mem"] = None               # the memory of the job that goes first, when one does
-            if k is not None and pr["data"].get("mode", "auto") == "auto":
+            auto = pr is None or pr["data"].get("mode", "auto") == "auto"
+            if k is not None and auto:
+                st = learned_stats() if routed else None
                 w = planner_refusal(bb, me, task_type, c, names, minutes, blocked, k, m,
-                                    weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
+                                    weigh=(lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]] * intake_factor(e, st))
+                                    if routed else (lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]]), me_entry=entry,
+                                    dur_of=intake_minutes if routed else None, study=study)
             else:
                 w = rank_refusal(bb, entry, m, k, pr, pres, lv, mode, hours) if v4 else None
             u = urgent_refusal(bb, entry, m, pr) if v4 and not w else None
             if u and observing(cfg, pr):                # observe-only: written down (once in a while), not held
-                audit_once("hold", "would hold %s's %r: %s" % (owner, job, u))
+                if not study:
+                    audit_once("hold", "would hold %s's %r: %s" % (owner, job, u))
                 u = None
             w = w or u
+            if not w and v4 and routed and auto:        # the person's own order (My order) is never held
+                w = intake_hold_refusal(bb, entry, c, names, m, pr)
             ahead = PLAN_NOTE.get("ahead_mem") if w else None
             if w and v4 and m.get("room") is not None and ahead is not None and \
                     c["mem_gb"] + ahead > m["room"]["room_gb"] + 1e-9:     # only when memory is why it waits
@@ -5301,6 +5413,23 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                                      claim=claimed)
         if not why and (k is not None or v4):
             why = arbiter(b)
+            if v4 and intake_relevant(b, entry):
+                wid = wait_id_for(owner, job, first, extra.get("ticket"))
+                if routing:
+                    if why and why.startswith("holding new long starts"):
+                        intake_would("hold", dict(entry, wait_id=wid), why, kind="intake_did", q=q, stamp=entry)
+                else:                                   # the study: what the Intake's routing would have done
+                    saved = dict(PLAN_NOTE)
+                    try:
+                        alt = arbiter(b, routed=True, study=True)
+                    except Exception as e:
+                        alt = why
+                        log_event("intake_skipped", why="%s: %s" % (type(e).__name__, e))
+                    PLAN_NOTE.clear()
+                    PLAN_NOTE.update(saved)
+                    if (alt is None) != (why is None):
+                        intake_would("start" if alt is None else "hold" if alt.startswith("holding new long starts")
+                                     else "wait", dict(entry, wait_id=wid), alt or why, q=q, stamp=entry)
         try:
             LAST_ROOM.update(**{"for": (owner, job), "fields": room_snapshot(b, lv, budget0, c, wait_id)})
         except Exception:
@@ -5334,6 +5463,14 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
             hold["cost_basis"] = c["basis"]
+        for x in ("intake", "pausable_no", "blocking_broken"):
+            if entry.get(x):
+                hold[x] = entry[x]
+        for x in ("intake_est", "tool", "expect_peak_gb"):
+            if c.get(x) is not None:
+                hold[x] = c[x]
+        if flex_set:
+            hold.update(flex_width=flex_set, cost_basis="its learned peak %d cores wide (--flex)" % flex_set)
         if v4 and c["gpu"]:                             # which card, how much of it (or all of it)
             hold.update(graphics_fit(b, c, lv)[1])
         ds = disk_state(where) if v4 else None
@@ -5366,8 +5503,9 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
         sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
     gpu = gpu or "gpu" in names            # check before "gpu" is taken out of the names, or it is lost
     names = sorted(set(check_name(n) for n in names if n != "gpu"))
-    c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
     info = (extra or {}).get("agent_info") or agent_info(owner, own=True)     # which agent asks, for the history
+    c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command,
+                 intake=(extra or {}).get("intake") or {}, ctx=intake_ctx(extra, info, minutes, owner))
     deadline = time.time() + min(max(wait, 0), MAX_WAIT_MINUTES) * 60
     try:                                   # a wait that restarted on a changed file keeps its first deadline
         deadline = min(deadline, float(os.environ.pop("STUDIO_LOCK_WAIT_UNTIL", "inf")))
@@ -5390,9 +5528,11 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             if c.get("gpu_gb"):
                 room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
-                      mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=got["id"],
-                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), project=got.get("project"),
-                      via=got.get("origin") or via, **dict(room, **dict(extra, **agent_fields(info))))
+                      mem_gb=got.get("mem_gb", c["mem_gb"]), gpu=c["gpu"], cost_source=got.get("cost_source",
+                                                                                             c["source"]),
+                      hold=got["id"], expected_minutes=minutes, waited_minutes=waited_minutes(owner, job),
+                      project=got.get("project"), via=got.get("origin") or via,
+                      **dict(room, **dict(extra, **dict(agent_fields(info), **intake_log_fields(got)))))
             return got
         extra = {"cmd_key": cmd_key} if cmd_key else {}
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
@@ -5474,9 +5614,16 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
             row["exit_code"] = exit_code
         if h.get("cmd_key"):
             row["cmd_key"] = h["cmd_key"]
+        for x in ("intake", "intake_est", "tool", "flex_width"):   # the AI Intake Form and its estimate, kept beside
+            if h.get(x) is not None:                                # what really happened
+                row[x] = h[x]
         if "crowd" in h:                                # Studio Lock 4: did anything else run next to it?
             row["crowded"] = bool(h.get("crowd")) or others > 0
         row.update(measured or {})
+        share = peak_share(row, h, held)
+        if share is not None:
+            row["peak_share"] = share
+        row.pop("peak_at_s", None)
         if row.get("gpu_mem_gb") is not None:
             row["peak_gpu_mb"] = int(float(row["gpu_mem_gb"]) * 1024)
         row.update(extra or {})
@@ -6070,6 +6217,7 @@ class Sampler:
         self.gpu_card_peak = {}                         # card id: the job's own graphics memory peak there
         self.heat_peak, self.heat_src = {}, set()       # heat and fan while it ran (watch-only, never decides)
         self.heat_on = True                             # "heat": false in the config: never read
+        self.t0, self.tree_peak_at = time.time(), None  # when in the run the tree's memory peaked (the Intake)
         self.disk0 = self.disk_min = ds["free_gb"] if ds else None          # at any sample during the run
         self.vol = ds["vol"] if ds else None
         try:
@@ -6092,7 +6240,9 @@ class Sampler:
             if not IS_WIN and root:
                 tree = job_tree(t, root)
                 self.gpu_sample(tree, self.gpu_every)
-                self.tree_peak = max(self.tree_peak, sum(t[p][2] or 0.0 for p in tree if p not in self.names))
+                now_gb = sum(t[p][2] or 0.0 for p in tree if p not in self.names)
+                if now_gb > self.tree_peak:
+                    self.tree_peak, self.tree_peak_at = now_gb, time.time() - self.t0
                 for p in tree - {root} - set(self.seen):
                     self.seen[p] = (pid_start(p), _sig(t[p][3]))
                 if t and self.n % 12 == 0:              # about once a minute (on a real reading): forget the ended
@@ -7137,6 +7287,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         grew, names = sampler.growth()
         if not IS_WIN:
             m["tree_peak_gb"] = round(sampler.tree_peak, 2)
+            if sampler.tree_peak_at is not None and sampler.tree_peak > 0:
+                m["peak_at_s"] = round(sampler.tree_peak_at, 1)
         if grew:
             m["daemon_mem_gb"] = round(grew, 2)
             info["daemons"] = names
@@ -7308,7 +7460,7 @@ def snapshot(cfg, offers=False, quick=False):
         "machine": {"id": ident["id"], "name": ident["name"],
                     "cores": m["cores"], "memory_gb": m["memory_gb"], "keep_cores": m["keep_cores"],
                     "keep_memory_gb": m["keep_memory_gb"], "budget_cores": m["budget_cores"],
-                    "budget_memory_gb": m["budget_memory_gb"]},
+                    "budget_memory_gb": m["budget_memory_gb"], "floor_gb": memory_floor(m["memory_gb"])},
         "booked": {"cores": cpu, "memory_gb": round(mem, 1), "gpu": gpu},
         "live": {"cpu_percent": lv["cpu"], "free_memory_gb": lv["avail_gb"], "gpu_percent": lv["gpu"],
                  "memory_pressure": mem_state()["pressure"], "heat": live_heat(gpu=bool(gpu)) if heat_enabled(cfg) else None},
@@ -7762,10 +7914,11 @@ WHY_WORDS = {"presence": "it waits while you are at the computer and the process
              "sandbox_cache": "the agent's sandbox blocked a tool's shared cache; Studio Lock points it inside the "
                               "project for the next run",
              "sandbox_cache_after": "a module was missing because an earlier install hit a blocked cache"}
-DASH_VIEWS = ("now", "queue", "why", "cleanup")
-DASH_CARDS = ("bench", "running", "waiting", "devices", "agents", "week")
+DASH_VIEWS = ("overview", "insights", "recommendations", "history")   # the four tabs (Karim, Dec 17)
+DASH_CARDS = ("bench", "running", "line", "devices", "agents", "week", "phone")
 DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system"}
-DASH_FLOOR = {"views": ["now"], "cards": ["running", "waiting"]}
+DASH_FLOOR = {"views": ["overview"], "cards": ["running", "line"]}
+DASH_OLD_NAMES = {"now": "overview", "queue": "overview", "why": "history", "cleanup": "insights", "waiting": "line"}
 DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark")}
 WHY_KINDS = ("reorder", "busy", "claimed", "released", "guard_pause", "priority_pause", "cleanup", "mode", "break_glass",
              "restore", "down", "up", "ticket_canceled")
@@ -7849,6 +8002,14 @@ def dashboard_settings_check(d):
     out = json.loads(json.dumps(DASH_DEFAULT))
     for k, known in (("views", DASH_VIEWS), ("cards", DASH_CARDS)):
         v = d.get(k, out[k])
+        if isinstance(v, list) and all(isinstance(x, str) for x in v):     # choices saved before the four tabs:
+            was_old = any(x in DASH_OLD_NAMES for x in v)
+            if was_old:
+                v = list(dict.fromkeys(DASH_OLD_NAMES.get(x, x) for x in v))    # their new names, once each
+            if was_old and k == "cards" and "phone" not in v:
+                v.append("phone")                                         # a card that is new since then
+            if was_old and k == "views":
+                v += [x for x in known if x not in v]                     # and the tabs that are new since then
         if not isinstance(v, list) or len(v) > len(known) or len(set(map(str, v))) != len(v) or \
                 not all(isinstance(x, str) and x in known for x in v):
             return None
@@ -7891,6 +8052,195 @@ def dashboard_why(limit=40):
             row["why"] = WHY_WORDS.get(why, why)
         out.append(alias_doc(row))
     return out[-limit:][::-1]
+
+
+DASH_LOG_DAYS = (1, 3, 7)          # the History tab's windows: last 24 hours, 3 days, 7 days
+DASH_LOG_PAGE = 50                 # rows a page of the History tab shows; never the whole list at once
+DASH_HOT_C = 85.0                  # a run whose chip peaked at this or more counts as "hot" on the Insights tab
+_DASH_ROWS = {}                    # (days, file, size, mtime): (time, rows), so paging through History reads once
+
+
+def _dash_rows(days):
+    """The history of the last `days` days, reused for 15 seconds while the file is unchanged."""
+    hp = history_path()
+    try:
+        st = os.stat(hp)
+        stamp = (st.st_size, st.st_mtime)
+    except OSError:
+        stamp = None
+    key = (days, hp, stamp)
+    got = _DASH_ROWS.get(key)
+    if got and 0 <= time.time() - got[0] < 15:
+        return got[1]
+    rows = read_history(days=days)
+    _DASH_ROWS.clear()
+    _DASH_ROWS[key] = (time.time(), rows)
+    return rows
+
+
+def _heat_peak(r):
+    """A finished job's hottest chip reading, from whichever source this PC has, or None."""
+    for k in ("chip_c_peak", "zone_c_peak"):
+        v = _num(r.get(k))
+        if v is not None and HEAT_C[0] <= v <= HEAT_C[1]:
+            return v
+    return None
+
+
+def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE):
+    """The History tab: finished jobs and Studio Lock's decisions over the last 1, 3 or 7 days, newest first, one
+    page at a time (`offset`, at most DASH_LOG_PAGE rows), filtered by project and by type (a job type, or
+    "decision"). Job names are shown the way the page shows them (shown_job); nothing here changes anything."""
+    days = days if days in DASH_LOG_DAYS else 7
+    limit = max(1, min(DASH_LOG_PAGE, int(limit or DASH_LOG_PAGE)))
+    rows = _dash_rows(days)
+    waited = {r.get("hold"): _num(r.get("waited_minutes")) for r in rows if r.get("kind") == "claimed" and
+              r.get("hold")}
+    items, last, projects, kinds = [], {}, set(), set()
+    for r in rows:
+        k, owner = r.get("kind"), r.get("owner")
+        if k == "released":
+            typ = r.get("type") if r.get("type") in TYPES else "other"
+            out = {"time": r.get("time"), "kind": "job", "type": typ, "owner": owner, "job": shown_job(r.get("job")),
+                   "held_minutes": _num(r.get("held_minutes")), "outcome": r.get("outcome") or "ok",
+                   "waited_minutes": waited.get(r.get("hold")), "mem_gb": _num(r.get("mem_gb")),
+                   "peak_mem_gb": _num(r.get("peak_mem_gb")), "chip_c": _heat_peak(r),
+                   "throttle_pct": _num(r.get("throttle_pct_max")), "ai": ai_fields(r, owner)["ai"] if owner else None}
+            if r.get("outcome") not in (None, "ok") and r.get("why"):
+                out["why"] = redact(neutral(str(r["why"])), names=True)
+        elif k in WHY_KINDS and k not in ("released", "claimed"):   # a start shows as its job's wait
+            why = r.get("explanation") or r.get("why") or r.get("timing_why")
+            if k == "busy":                             # a waiting job's reason only when it changed in words
+                key_ = (owner, r.get("job"))
+                if not reason_changed(last.get(key_), why):
+                    continue
+                last[key_] = why
+            out = {x: r.get(x) for x in WHY_FIELDS if r.get(x) is not None}
+            out.update(kind="decision", event=k, type="decision")
+            if "job" in out:
+                out["job"] = shown_job(out["job"])
+            if why:
+                why = redact(neutral(str(why)), names=True)
+                out["why"] = WHY_WORDS.get(why, why)
+            if owner:
+                out["ai"] = ai_fields(r, owner)["ai"]
+        else:
+            continue
+        if owner:
+            projects.add(str(owner))
+        kinds.add(out["type"])
+        if (project and owner != project) or (kind and out["type"] != kind):
+            continue
+        items.append(out)
+    items.reverse()
+    offset = max(0, min(int(offset or 0), max(0, len(items) - 1)))
+    return alias_doc({"days": days, "total": len(items), "offset": offset, "limit": limit,
+                      "rows": items[offset:offset + limit], "projects": sorted(projects, key=str.casefold),
+                      "types": [t for t in list(TYPES) + ["decision"] if t in kinds]})
+
+
+def history_files():
+    """The whole history as it stands on disk, oldest file first: (path, size) for each file that exists."""
+    out = []
+    for p in (history_path() + ".1", history_path()):
+        try:
+            out.append((p, os.path.getsize(p)))
+        except OSError:
+            pass
+    return out
+
+
+def dashboard_details(days=7):
+    """What the Insights tab measures from the history itself, watch only: heat and output by job type (from the
+    readings each finished job kept) and booked against used by project. Every reading this PC never gave is
+    reported as missing, never as zero."""
+    rows = [r for r in _dash_rows(days) if r.get("kind") == "released"]
+    rest = {}
+    try:
+        rest = heat_rest_summary()
+    except Exception:                                   # the resting level is extra
+        rest = {}
+    rest_c = next((rest[n]["median"] for n in ("chip", "zone") if isinstance(rest.get(n), dict) and
+                   rest[n].get("median") is not None), None)
+    types, hot, cool, seen = {}, [0, 0], [0, 0], {"temp": 0, "throttle": 0, "freq": 0, "fan": 0}
+    for r in rows:
+        t = types.setdefault(r.get("type") if r.get("type") in TYPES else "other",
+                             {"runs": 0, "temp_runs": 0, "peaks": [], "throttled": 0, "throttle_runs": 0,
+                              "lowest_speed": None, "fan_peak": None, "minutes": 0.0, "throttled_minutes": 0.0})
+        t["runs"] += 1
+        held = _num(r.get("held_minutes")) or 0.0
+        t["minutes"] += held
+        c = _heat_peak(r)
+        if c is not None:
+            seen["temp"] += 1
+            t["temp_runs"] += 1
+            t["peaks"].append(c)
+            bucket = hot if c >= DASH_HOT_C else cool
+            bucket[0] += 1
+            bucket[1] += 1 if r.get("outcome") not in (None, "ok") else 0
+        th = _num(r.get("throttle_pct_max"))
+        if th is not None:
+            seen["throttle"] += 1
+            t["throttle_runs"] += 1
+            if th >= 1:
+                t["throttled"] += 1
+                t["throttled_minutes"] += held
+        fq = _num(r.get("freq_pct_min_throttled"))
+        if fq is not None:
+            seen["freq"] += 1
+            t["lowest_speed"] = fq if t["lowest_speed"] is None else min(t["lowest_speed"], fq)
+        fan = _num(r.get("fan_rpm_peak"))
+        if fan is not None and 0 < fan <= HEAT_FAN_MAX:
+            seen["fan"] += 1
+            t["fan_peak"] = fan if t["fan_peak"] is None else max(t["fan_peak"], fan)
+    by_type = []
+    for name, t in types.items():
+        pk = t.pop("peaks")
+        by_type.append(dict(t, type=name, chip_c_avg=round(sum(pk) / len(pk), 1) if pk else None,
+                            chip_c_max=round(max(pk), 1) if pk else None,
+                            above_rest_c=round(sum(pk) / len(pk) - rest_c, 1) if pk and rest_c is not None else None,
+                            minutes=round(t["minutes"], 1), throttled_minutes=round(t["throttled_minutes"], 1)))
+    by_type.sort(key=lambda x: (-(x["chip_c_avg"] or -1e9), -x["runs"]))
+    proj = {}
+    for r in rows:
+        o = r.get("owner")
+        if not o:
+            continue
+        p_ = proj.setdefault(str(o), {"runs": 0, "mem_runs": 0, "booked_gb": 0.0, "peak_gb": 0.0, "peak_max_gb": 0.0,
+                                      "over": 0, "core_runs": 0, "booked_cores": 0.0, "used_cores": 0.0, "types": {}})
+        p_["runs"] += 1
+        typ = r.get("type") if r.get("type") in TYPES else "other"
+        p_["types"][typ] = p_["types"].get(typ, 0) + 1
+        bk, pk = _num(r.get("mem_gb")), _num(r.get("peak_mem_gb"))
+        if bk and pk is not None:
+            p_["mem_runs"] += 1
+            p_["booked_gb"] += bk
+            p_["peak_gb"] += pk
+            p_["peak_max_gb"] = max(p_["peak_max_gb"], pk)
+            p_["over"] += 1 if pk > bk else 0
+        bc, uc = _num(r.get("cpu")), _num(r.get("avg_cores"))
+        if bc and uc is not None:
+            p_["core_runs"] += 1
+            p_["booked_cores"] += bc
+            p_["used_cores"] += uc
+    booked = []
+    for name, p_ in proj.items():
+        m, c = p_["mem_runs"], p_["core_runs"]
+        booked.append({"project": name, "runs": p_["runs"], "type": max(p_["types"], key=p_["types"].get),
+                       "booked_gb": round(p_["booked_gb"] / m, 1) if m else None,
+                       "peak_gb": round(p_["peak_gb"] / m, 1) if m else None,
+                       "peak_max_gb": round(p_["peak_max_gb"], 1) if m else None, "over_runs": p_["over"],
+                       "booked_cores": round(p_["booked_cores"] / c, 1) if c else None,
+                       "used_cores": round(p_["used_cores"] / c, 1) if c else None})
+    booked.sort(key=lambda x: (-x["runs"], x["project"].casefold()))
+    rate = lambda b: round(100.0 * b[1] / b[0]) if b[0] else None
+    return alias_doc({"days": days, "jobs": len(rows), "rest_c": rest_c, "hot_c": DASH_HOT_C, "readings": seen,
+                      "heat": {"by_type": by_type, "hot_runs": hot[0], "hot_failed_pct": rate(hot),
+                               "cool_runs": cool[0], "cool_failed_pct": rate(cool),
+                               "throttled_runs": sum(t["throttled"] for t in by_type),
+                               "throttled_minutes": round(sum(t["throttled_minutes"] for t in by_type), 1),
+                               "minutes": round(sum(t["minutes"] for t in by_type), 1)},
+                      "booked": booked})
 
 
 _DISK_SEEN = {}
@@ -7939,27 +8289,65 @@ def dashboard_command():
     return ("%s %s" % (py, q), "") if q else ("%s %s" % (py, name), "Run it from the Studio Lock folder.")
 
 
-def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, touch=None):
+DASH_REMOTE_MAX_CONN = 32       # the phone page's connections at once (a phone's browser opens a few)
+DASH_REMOTE_GET = ("/", "/index.html", "/api/status", "/api/history", "/api/why", "/api/log", "/api/details",
+                   "/api/insights", "/api/cleanup", "/api/settings", "/api/alive", "/api/web/me")
+DASH_REMOTE_POST = ("/api/mode", "/api/order", "/api/web/pair", "/api/web/forget")
+PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe Studio Lock page that asked shows the words \"%s\". Click "
+                      "Yes only if the page you just clicked Open on your phone on shows these same two words.\n\n"
+                      "The page then shows a code. A phone that scans it in the next 5 minutes can watch this computer "
+                      "and reorder the line, over your private Tailscale network.\n\nIf you didn't just click Open on "
+                      "your phone, or the words differ, click No.")
+
+
+def phone_web_words(v):
+    """The two words a page showed while it asked (PAIR_TAG_WORDS, as Phone link's pairing names its page), or None."""
+    w = v.split() if isinstance(v, str) else []
+    return "%s %s" % tuple(w) if len(w) == 2 and w[0] in PAIR_TAG_WORDS[0] and w[1] in PAIR_TAG_WORDS[1] else None
+
+
+def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, touch=None, remote=None,
+                     _loopback_for_tests=False):
     """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}, which lets every page of this server
     reorder the line; Studio Lock itself always passes False (a key reaches any program that can read it). Each page
     load is its own session (a secret held only in that page's memory), and a
     session may reorder only once the person typed that session's check code into the console of the reorder launch
     that started this page (DashSessions; nothing over HTTP can start or answer that proof). `phone`: the dashboard's Phone link (DashPhone; the
     running dashboard's, for its port), or None for a page without it. `touch`: called with the session on every
-    request that carries the page's key (the idle clock of a background page)."""
+    request that carries the page's key (the idle clock of a background page).
+    `remote` ({"addr": IP}): the same page for paired phones' browsers (PhoneWeb), served on that private overlay
+    network address only. There every request but the page itself and the pairing trade needs a paired phone's key
+    (x-studio-device), the page carries no key of this computer's, and a phone may reorder and ask for less only."""
     import hmac
     import http.server
     import socketserver
     import urllib.parse
-    page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__).replace(
-        "__COMMAND__", json.dumps(dashboard_command()[0]).replace("<", "\\u003c")).replace(
-        "__WHERE__", json.dumps(dashboard_command()[1]))
-    origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
-    phone = phone or _DASH_PHONE.get(port)
+    if remote is not None:
+        bind = "127.0.0.1" if _loopback_for_tests else remote["addr"]
+        if not (_loopback_for_tests or phone_web_addr_ok(bind)):
+            raise ValueError("the phone page listens only on a private overlay network address, not %s" % bind)
+        here = phone_web_hostport(remote["addr"], port)
+        hosts_ok, origin_ok = (here,), {"http://" + here}
+        phone, sessions, token = None, DashSessions(), secrets.token_urlsafe(32)   # this key is never sent anywhere
+    else:
+        bind, hosts_ok = "127.0.0.1", ("127.0.0.1:%d" % port, "localhost:%d" % port)
+        origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
+    cmd, where = ("python studio_lock.py", "") if remote else dashboard_command()   # a phone's page: no local path
+    page = DASHBOARD_HTML.replace("__TOKEN__", "" if remote else token).replace("__VERSION__", __version__).replace(
+        "__COMMAND__", json.dumps(cmd).replace("<", "\\u003c")).replace(
+        "__WHERE__", json.dumps(where)).replace("__REMOTE__", "true" if remote else "false")
+    phone = phone or (None if remote else _DASH_PHONE.get(port))
+    web = getattr(phone, "web", None)
+    pair_times = collections.deque()                    # the remote pairing trades of the last minute
     sessions = sessions if sessions is not None else DashSessions()
     undo_rec = {}                                       # this page's last switch, for its Undo (never in a file)
 
     def keyed(headers):
+        if remote is not None:                          # a paired phone's own key, checked on every request
+            ok = phone_web_device(headers.get("x-studio-device")) is not None
+            if ok and touch:
+                touch(None)
+            return ok
         auth = str(headers.get("authorization") or "")     # x-studio-token, or Authorization: Bearer KEY
         got = str(headers.get("x-studio-token") or (auth[7:].strip() if auth[:7].lower() == "bearer " else ""))
         ok = hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8"))
@@ -7968,7 +8356,14 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
         return ok
 
     def may_reorder(headers):
+        if remote is not None:                          # a paired phone was paired by the person (PhoneWeb)
+            return phone_web_device(headers.get("x-studio-device")) is not None
         return bool(person["on"]) or sessions.granted(headers.get("x-studio-session"))
+
+    def peer_ok(ip):
+        if remote is None or _loopback_for_tests and ip == "127.0.0.1":
+            return True
+        return phone_web_peer_ok(ip)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 15                                    # a client that stops sending is let go
@@ -8009,12 +8404,17 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             self.wfile.write(data)
 
         def host_ok(self):
-            return self.headers.get("host", "") in ("127.0.0.1:%d" % port, "localhost:%d" % port)
+            return self.headers.get("host", "") in hosts_ok and peer_ok(self.client_address[0])
 
         def do_GET(self):
             if not self.host_ok():  # refuses other names that point here (DNS rebinding)
                 return self.send(403, '{"error":"wrong host"}')
             route, _, query = self.path.partition("?")
+            if remote is not None and route not in DASH_REMOTE_GET:
+                return self.send(404, '{"error":"not found"}')
+            if remote is not None and route in ("/", "/index.html"):   # the page itself: no data and no key in it,
+                return self.send(200, page.replace("__SETTINGS__", json.dumps(DASH_DEFAULT)).replace(   # the same
+                    "__SESSION__", "").replace("__CHECK__", ""), "text/html; charset=utf-8")   # file as the repo's
             if route in ("/", "/index.html"):           # the key is in the address Studio Lock printed
                 got = urllib.parse.parse_qs(query).get("t", [""])[0]
                 if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
@@ -8030,6 +8430,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(200, page.replace("__SETTINGS__", json.dumps(dashboard_settings())).replace(
                     "__SESSION__", sid).replace("__CHECK__", check or ""), "text/html; charset=utf-8")
             if not keyed(self.headers):
+                if remote is not None:
+                    return self.send(403, '{"error":"not_paired"}')
                 return self.send(403, '{"error":"send the x-studio-token header, or Authorization: Bearer KEY (the '
                                       'key in the printed address)"}')
             if route in ("/metrics", "/api/report"):    # for other programs: the shared (redacted) report
@@ -8052,6 +8454,22 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(503, json.dumps({"error": str(e)}))
             if route == "/api/history":
                 return self.send(200, json.dumps(alias_doc(week(14))))
+            if route == "/api/web/me":                  # which paired phone this is (its own page asks)
+                dev = phone_web_device(self.headers.get("x-studio-device"))
+                return self.send(200, json.dumps({"device": {"id": dev["id"], "name": dev["name"],
+                                                             "paired": dev["paired"]} if dev else None}))
+            if route == "/api/log":                     # the History tab, one page at a time
+                q = urllib.parse.parse_qs(query)
+                num = lambda k, d: int(q[k][0]) if q.get(k, [""])[0].isdigit() else d
+                return self.send(200, json.dumps(dashboard_log(
+                    days=num("days", 7), project=q.get("project", [None])[0] or None,
+                    kind=q.get("type", [None])[0] or None, offset=num("offset", 0))))
+            if route == "/api/details":                 # the Insights tab's heat and booked-vs-used, watch only
+                q = urllib.parse.parse_qs(query)
+                days = int(q["days"][0]) if q.get("days", [""])[0] in ("1", "3", "7") else 7
+                return self.send(200, json.dumps(dashboard_details(days)))
+            if route == "/api/export":                  # the whole history file, to save on this computer
+                return self.export()
             if route == "/api/insights":                # the Insights and Recommendations tabs' data (read only)
                 if self.headers.get("origin") not in (None, "") and self.headers.get("origin") not in origin_ok:
                     return self.send(403, '{"error":"not from another website"}')
@@ -8066,15 +8484,95 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
             if route == "/api/settings":
                 return self.send(200, json.dumps(dashboard_settings()))
-            if route == "/api/phone" and phone is not None:
-                return self.send(200, json.dumps(phone.view(self.headers.get("x-studio-pairing"))))
+            if route == "/api/phone":
+                got = phone.view(self.headers.get("x-studio-pairing")) if phone is not None else {}
+                return self.send(200, json.dumps(dict(got, web=phone_web_view())))
             return self.send(404, '{"error":"not found"}')
+
+        def export(self):
+            """Every history file there is, oldest first, as one download. Sizes are taken first and exactly that
+            much is sent, so a line Studio Lock appends meanwhile can't break the length."""
+            files = history_files()
+            self.send_response(200)
+            self.send_header("content-type", "application/x-ndjson")
+            self.send_header("content-length", str(sum(n for _, n in files)))
+            self.send_header("content-disposition", 'attachment; filename="studio-lock-history-%s.jsonl"' %
+                             now().strftime("%Y-%m-%d"))
+            self.send_header("cache-control", "no-store")
+            self.send_header("x-content-type-options", "nosniff")
+            self.send_header("referrer-policy", "no-referrer")
+            self.end_headers()
+            for p_, n in files:
+                left = n
+                try:
+                    with open(p_, "rb") as f:
+                        while left > 0:
+                            chunk = f.read(min(1 << 16, left))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            left -= len(chunk)
+                except OSError:
+                    pass
+                if left > 0:                            # the file shrank (rotated) meanwhile: keep the length true
+                    self.wfile.write(b"\n" * left)
+
+        def remote_post(self, body):
+            """A paired phone's browser: the pairing trade, its own removal, the line, and asking for less."""
+            if self.path == "/api/web/pair":            # the only request here without a phone's key
+                t = time.monotonic()
+                while pair_times and t - pair_times[0] > 60:
+                    pair_times.popleft()
+                if len(pair_times) >= PHONE_WEB_PAIRS_PER_MINUTE:
+                    return self.send(429, '{"error":"slow_down","text":"Too many tries. Wait a minute."}')
+                pair_times.append(t)
+                if not isinstance(body, dict) or set(body) - {"code", "name"}:
+                    return self.send(400, '{"error":"bad_request"}')
+                code, got = phone_web_pair(body.get("code"), body.get("name"))
+                return self.send(code, json.dumps(got))
+            dev = phone_web_device(self.headers.get("x-studio-device"))
+            if dev is None:
+                return self.send(403, '{"error":"not_paired","text":"This phone isn\'t paired, or was removed."}')
+            if self.path == "/api/web/forget":          # a phone removes itself (asking for less)
+                phone_web_forget(dev["id"], by="that phone")
+                return self.send(200, '{"forgot":true}')
+            if self.path == "/api/order":
+                return self.reorder(body)
+            mode = body.get("mode") if isinstance(body, dict) else None
+            if mode not in ("normal", "using", "paused") or not set(body) <= {"mode", "undo"}:
+                return self.send(400, '{"error":"mode is normal, using or paused"}')
+            if "undo" in body or mode_loosens(mode):    # a phone only asks for less (as Phone link phones do)
+                return self.send(403, json.dumps({"error": "loosen", "how": "studio_lock mode %s" % mode,
+                                                  "text": "From a phone, Studio Lock only takes less. To give "
+                                                          "agents more room, use the computer."}))
+            if lockdown() and mode != "paused":
+                return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+            with mode_lock():
+                if mode_loosens(mode):                  # someone tightened more meanwhile
+                    return self.send(409, '{"error":"changed","text":"the mode changed: ask again"}')
+                before = mode_state_now()
+                set_mode(mode, by="a paired phone (%s)" % dev["name"])
+            return self.send(200, json.dumps(dict(mode_now(), undo=None, was=before["mode"])))
+
+        def reorder(self, body):
+            ok_ = isinstance(body, dict) and set(body) <= {"keys", "moved"} and "keys" in body
+            keys, moved = (body.get("keys"), body.get("moved")) if ok_ else (None, None)
+            if not isinstance(keys, list) or not 0 < len(keys) <= 200 or \
+                    not all(isinstance(k, str) and HANDLE_RE.match(k) for k in keys) or \
+                    len(set(keys)) != len(keys) or (moved is not None and moved not in keys):
+                return self.send(400, '{"error":"keys: the waiting jobs\' names, in the new order (at most 200)"}')
+            code, got = dashboard_reorder(keys, moved)
+            return self.send(code, json.dumps(got))
 
         def do_POST(self):
             if not self.host_ok() or self.headers.get("origin") not in origin_ok:
                 return self.send(403, '{"error":"only this page can change the mode"}')
-            if self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
-                                 "/api/phone/forget") or not keyed(self.headers):
+            if remote is not None:
+                if self.path not in DASH_REMOTE_POST or (self.path != "/api/web/pair" and not keyed(self.headers)):
+                    return self.send(403, '{"error":"not_paired"}')
+            elif self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
+                                   "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget") or \
+                    not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
             if self.path in ("/api/settings", "/api/order") and not may_reorder(self.headers):  # the order and the
                 #                                         page's choices: the person's (Phone link asks itself)
@@ -8093,6 +8591,16 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 body = json.loads(self.rfile.read(n))
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
+            if remote is not None:
+                return self.remote_post(body)
+            if self.path == "/api/phone/web":           # "Open on your phone": the person says yes first
+                return self.send(*self.web_pair(body))
+            if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
+                gone = body.get("device") if isinstance(body, dict) else None
+                if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
+                    return self.send(400, '{"error":"device is a paired phone\'s id"}')
+                found = phone_web_forget(gone, by="the dashboard")
+                return self.send(200 if found else 404, json.dumps({"forgot": bool(found)}))
             if self.path.startswith("/api/phone/"):
                 if phone is None:
                     return self.send(404, '{"error":"not found"}')
@@ -8113,14 +8621,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)}))
                 return self.send(200, json.dumps(got))
             if self.path == "/api/order":               # the waiting jobs' names in their new order, nothing else
-                ok_ = isinstance(body, dict) and set(body) <= {"keys", "moved"} and "keys" in body
-                keys, moved = (body.get("keys"), body.get("moved")) if ok_ else (None, None)
-                if not isinstance(keys, list) or not 0 < len(keys) <= 200 or \
-                        not all(isinstance(k, str) and HANDLE_RE.match(k) for k in keys) or \
-                        len(set(keys)) != len(keys) or (moved is not None and moved not in keys):
-                    return self.send(400, '{"error":"keys: the waiting jobs\' names, in the new order (at most 200)"}')
-                code, got = dashboard_reorder(keys, moved)
-                return self.send(code, json.dumps(got))
+                return self.reorder(body)
             mode = body.get("mode") if isinstance(body, dict) else None
             if mode not in ("normal", "using", "paused") or not set(body) <= {"mode", "undo"}:
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
@@ -8163,6 +8664,40 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return self.send(200, json.dumps(dict(mode_now(), undo=ticket, undo_seconds=MODE_UNDO_SECONDS,
                                                   was=before["mode"])))
 
+        def web_pair(self, body=None):
+            """A pairing code for a phone's browser, only on a private overlay network, and only with the person's
+            yes: a page they proved at the reorder console, or a Studio Lock box on their own screen that names the
+            two words the asking page shows (so a box another program opened doesn't match the person's page). The
+            link and its QR code go only to the page that asked, in this answer."""
+            addrs = phone_web_addresses()
+            if not addrs:
+                return 409, json.dumps({"error": "no_private_network", "text": PHONE_WEB_SETUP})
+            by = "the person, on a page they proved at the reorder console"
+            if not may_reorder(self.headers):
+                words = phone_web_words((body or {}).get("words") if isinstance(body, dict) else None)
+                if words is None:
+                    return 400, '{"error":"words","text":"the page sends the two words it shows"}'
+                if ScreenAsk.cooling():
+                    return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
+                said = ask_person_on_screen(PHONE_WEB_QUESTION % words)
+                if said == "asking":
+                    return 409, '{"error":"asking","text":"already asking on the screen"}'
+                if said is None:
+                    return 403, json.dumps({"error": "person", "how": "studio_lock phone web"})
+                if said is not True:
+                    ScreenAsk.said_no()
+                    return 403, '{"error":"no","text":"the box on the screen said no"}'
+                by = "the person, confirmed on screen"
+            wp = phone_web_open_pairing(by)
+            if wp is None:
+                return 409, json.dumps({"error": "too_many_phones", "text": PHONE_WEB_TEXT["too_many_phones"]})
+            if web is not None:
+                web.poke()
+            link = phone_web_link(addrs[0], wp["code"])
+            return 200, json.dumps({"link": link, "address": addrs[0], "seconds": PHONE_WEB_PAIR_SECONDS,
+                                    "qr": ["".join("1" if c else "0" for c in r) for r in qr_matrix(
+                                        link.encode("utf-8"))]})
+
         def undo(self, ticket, mode):
             """Puts back the mode in force just before this page's last switch. It may give agents more room
             without the box only while nothing else changed the mode since (every mode file still holds exactly what
@@ -8188,16 +8723,39 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 set_mode(before["mode"], by="dashboard, undo", until=before["until"])
             return 200, json.dumps(dict(mode_now(), undo=None))
 
+    conns = threading.BoundedSemaphore(DASH_REMOTE_MAX_CONN) if remote is not None else None
+
     class Server(http.server.ThreadingHTTPServer):
         allow_reuse_address = not IS_WIN                # Windows: no other program may bind the page's port too
+        address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+
+        def process_request(self, request, client_address):
+            if conns is not None and not conns.acquire(blocking=False):
+                self.shutdown_request(request)          # the phone page: at most DASH_REMOTE_MAX_CONN at once
+                return
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                if conns is not None:
+                    conns.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                if conns is not None:
+                    conns.release()
 
         def server_bind(self):                          # skips the name lookup that takes ~30 s on some Macs
             if IS_WIN and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            if self.address_family == socket.AF_INET6:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             socketserver.TCPServer.server_bind(self)
-            self.server_name, self.server_port = "127.0.0.1", port
+            self.server_name, self.server_port = bind, port
 
-    return Server(("127.0.0.1", port), Handler)
+    return Server((bind, port), Handler)
 
 
 DASH_HANDOVER_SECONDS = 60
@@ -8236,7 +8794,9 @@ def dashboard(cfg_path, port, open_browser):
                 keep = private_file("dashboard.key.%s" % slot, path("dashboard.key.%s" % slot))   # never the environment
                 write_json(keep, {"key": token})        # (other programs can read an environment)
                 phone.close()                           # a pairing's QR code lives only in this process
+                phone.web.stop()                        # the new code opens the phone page's listener itself
                 restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
+                phone.web = PhoneWeb(cfg_path, "dashboard").start()
                 _remove_quiet(keep)
                 server = serve()                        # the restart failed: carry on with the code already loaded
     except KeyboardInterrupt:
@@ -8749,6 +9309,8 @@ class DashPage:
         return self.ended.is_set() or bool(self.sessions.stopped) or time.time() - self.last > self.idle_after
 
     def open(self):
+        if getattr(self.phone, "web", None) is not None:
+            self.phone.web.touch = lambda _sid: self.touch()    # a paired phone looking keeps the page open too
         self.server = dashboard_server(self.cfg_path, self.port, self.token, self.person, phone=self.phone,
                                        sessions=self.sessions, touch=self.touch)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -9095,7 +9657,10 @@ def dashboard_serve(cfg_path, port, launched=False):
                 keep = private_file("dashboard.key.%s" % slot, path("dashboard.key.%s" % slot))
                 write_json(keep, {"key": token, "last": page.last})
                 phone.close()
+                phone.web.stop()                        # the new code opens the phone page's listener itself
                 restart(STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
+                phone.web = PhoneWeb(cfg_path, "dashboard").start()
+                phone.web.touch = lambda _sid: page.touch()
                 _remove_quiet(keep)
                 page.open()
     except KeyboardInterrupt:
@@ -9123,8 +9688,8 @@ class ServicePage:
     after DASH_IDLE_SECONDS unused. It never carries a grant (only a launch's page can). The service opens no port
     otherwise."""
 
-    def __init__(self, cfg_path=None):
-        self.cfg_path, self.page = cfg_path, None
+    def __init__(self, cfg_path=None, web=None):
+        self.cfg_path, self.page, self.web = cfg_path, None, web
 
     def resume(self, was_pid):
         """After the service restarted on new code: the page it had open, with the same address and key."""
@@ -9134,8 +9699,11 @@ class ServicePage:
 
     def open(self, port, token=None):
         try:
+            ph = DashPhone(self.cfg_path)
+            if self.web is not None:                    # the service's own phone listener, already running
+                ph.web = self.web
             self.page = DashPage(self.cfg_path or config_path(), port, token or secrets.token_urlsafe(24),
-                                 "service", phone=DashPhone(self.cfg_path)).open()
+                                 "service", phone=ph).open()
         except OSError as e:
             self.page = None
             log_event("dashboard", action="not opened", by="service", why="%s: %s" % (type(e).__name__, e))
@@ -10175,7 +10743,7 @@ FORWARDED_KEYS = frozenset((   # what run_watched measures, and nothing else, ma
     "daemon_mem_gb", "mem_emergency", "gpu_mem_gb", "gpu_spill_gb", "gpu_neighbor", "disk_gb", "paused_run",
     "peak_cores", "left_running", "gpu_avg", "gpu_max", "diag_commit_gb", "diag_daemon_growth_gb",
     "diag_working_set_gb", "diag_gpu_dedicated_gb", "diag_gpu_shared_gb", "zone_c_peak", "gpu_temp_c_peak",
-    "fan_rpm_peak", "throttle_pct_max", "freq_pct_min_throttled"))
+    "fan_rpm_peak", "throttle_pct_max", "freq_pct_min_throttled", "peak_at_s"))
 FORWARDED_FLAGS = frozenset(("gpu_multi", "disk_shared"))   # passed on only as exactly true
 FORWARDED_MAX = 1e15            # a number past this is no measurement (and too big for a float to check)
 
@@ -10711,6 +11279,698 @@ def job_cost_v4(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False
         out["gpu_multi"] = True
     elif g_gb and g_gb >= 0.25 and out["gpu"]:          # a learned graphics need: booked on one card, shared
         out.update(gpu_gb=g_gb, gpu_basis=g_basis)
+    return out
+
+
+# ================================================================ Studio Lock 4: the AI Intake Form (Dec 17, 2026)
+# What an AI tells Studio Lock when it asks for a turn. Every field is optional, a job is never refused for leaving one
+# out, and the reply names what was missing (intake_say). Fields (flag / MCP field): --mem GB / mem_gb, --gpu-mem GB /
+# gpu_mem_gb, --minutes N / minutes, --estimate guess|measured / estimate, --model-file PATH / model_files (repeatable:
+# Studio Lock reads only the size on disk, never the contents, and never keeps the path), --blocking
+# none|step|project / blocking, --flex WIDTH / flex, --pausable yes|no / pausable, --ready-by / ready_by, --agent,
+# --model, --effort.
+#
+# Learning (loop 1). A job's memory and minutes come from layers, most specific first, blended by how much data each
+# has (intake_estimate): (1) this exact job (learned_v4: the recency window's high percentile plus a margin; its
+# samples now also keep when in the run the peak came); (2) similar jobs: the same project, type and tool (gradle,
+# pytest, pnpm, jest, vitest, playwright, xcodebuild, tsc, cargo), or for an AI job this computer's fit memory =
+# a * model GB + b; (3) the AI's own claim times its usual actual-to-claimed ratio in this project; (4) the shipped
+# defaults (INTAKE_DEFAULTS, built by tools/build_defaults.py from aggregates only). Blend: (n * local + k * below) /
+# (n + k), where "below" is the next layer down. Layer 1 with LEARN_MIN or more runs stands on its own (learned_v4's
+# rule since Studio Lock 4), and a claim never pushes an estimate below what Studio Lock measured for that job.
+#
+# Reconciliation with what is live: since Dec 17, 2026 admission uses MEASURED free memory (memory_room), not a sum of
+# bookings. A booking now matters mainly while its job is fresh (job_fresh: counted at its booking) and as the job's
+# expected peak (memory_coming). The design's "give back the unused booking" is therefore already achieved by measured
+# admission and is not rebuilt here. The estimates feed (a) a fresh job's booking, (b) a settled job's remaining
+# expected peak (only when it comes from Studio Lock's own measurements), and (c) the order.
+#
+# Routing. The planner's weight for a job is its blocking level times the trust its AI has earned in this project (a
+# "project is blocked" claim held when that AI did no other Studio Lock work in that project while it waited), times
+# the person's priorities, over its expected minutes; waiting time keeps adding and the fair turn (FAIR_AFTER_MINUTES)
+# stays, so nothing waits forever. A whole-project blocker with good trust holds new LONG starts that would take what
+# it needs, for at most INTAKE_HOLD_MINUTES; running work is never touched. --flex runs a job narrower to fit now.
+# --pausable no makes the memory guard pick another job to pause first (it still never stops one). The person always
+# wins: My order, priorities, Urgent, and a size the person pins (`priority set size NAME GB`).
+#
+# The study rule (Karim, Dec 18, 2026): admission and scheduling must not change during his measurement study. Every
+# change in behavior above sits behind one setting, intake_routing: on by default; off with `studio_lock
+# intake-routing off` (typed back at the person's terminal) or "intake_routing": false in the person's private
+# config. While it is off, Studio Lock books exactly as before and writes down what it WOULD have done ("intake_would"
+# rows: start, wait, hold, flex, pause_other) and both estimates (old and new) on every booking, so the study can
+# measure the gain before it is switched on. The fields themselves, the measurements and the estimates are always
+# recorded.
+
+INTAKE_VERSION = 1
+INTAKE_BLOCKING = ("none", "step", "project")
+INTAKE_ESTIMATES = ("guess", "measured")
+INTAKE_TOOLS = ("gradle", "pytest", "pnpm", "jest", "vitest", "playwright", "xcodebuild", "tsc", "cargo")
+INTAKE_TOOL_ALIASES = {"gradlew": "gradle", "py.test": "pytest"}
+INTAKE_FORM = ("mem_gb", "gpu_mem_gb", "minutes", "estimate", "model_files", "blocking", "flex", "pausable",
+               "ready_by", "agent", "model", "effort")
+INTAKE_FLAG = {"mem_gb": "--mem", "gpu_mem_gb": "--gpu-mem", "minutes": "--minutes", "estimate": "--estimate",
+               "model_files": "--model-file", "blocking": "--blocking", "flex": "--flex", "pausable": "--pausable",
+               "ready_by": "--ready-by", "agent": "--agent", "model": "--model", "effort": "--effort"}
+BLOCKING_WEIGHT = {"none": 1.0, "step": 3.0, "project": 5.0}   # step: as much as an agent waiting on purpose
+TRUST_PRIOR = (3.0, 1.0)        # held, broken: an AI with no record starts at 0.75
+TRUST_GOOD = 0.7                # "good trust": what a whole-project blocker needs to hold new long starts
+INTAKE_HOLD_MINUTES = 30        # the most a whole-project blocker holds new long starts (then the fair turn takes over)
+INTAKE_LONG_MINUTES = 20        # a start this long or longer is "long"
+INTAKE_K = 2.0                  # what the layer below counts for in a blend, in runs
+CLAIM_K = {"guess": 2.0, "measured": 6.0}   # a claim's weight when it is the layer below
+RATIO_MIN = 3                   # claims with a known outcome before an AI's actual-to-claimed ratio is used
+MODEL_FIT_MIN = 3               # AI runs with a model size before this computer's own fit is used
+MODEL_FILES_MAX = 16
+MODEL_DIR_ENTRIES_MAX = 5000    # a model folder: at most this many entries are sized
+INTAKE_WOULD_MINUTES = 10       # the same "would" note for the same wait at most this often
+INTAKE_LEARN_MIN = 3            # runs of this exact job that stand on their own (learned_v4's rule)
+INTAKE_KEEP = 40                # samples kept per similar-jobs group, per claim ratio, and for the model fit
+
+# The shipped defaults (layer 4). Built by tools/build_defaults.py from history aggregates only (medians, spreads,
+# counts; no names, paths or commands), one row per "type" or "type|tool" with at least min_count runs. An empty table
+# means the type defaults (TYPES, type_default) as before. model_fit is the starting fit for AI jobs (memory GB =
+# a * model GB + b) until this computer has its own.
+INTAKE_DEFAULTS = {"version": 1, "built": None, "min_count": 5, "model_fit": {"a": 1.2, "b": 1.0}, "rows": {}}
+
+
+def pausable_flag(a):
+    """--pausable yes|no, or the flag alone (yes). A word after the flag alone that isn't yes or no was a device name
+    (`run --pausable phone -- ...`), so it goes back to the job's resources. Sets a.pausable True or False (or None:
+    not said) and a.pausable_said (the form's field, only for yes or no written out)."""
+    v = getattr(a, "pausable", None)
+    a.pausable_said = None
+    if v is None or v is False:
+        a.pausable = None
+        return
+    if v is True:
+        a.pausable = True
+        return
+    w = str(v).strip().lower()
+    if w in ("yes", "no"):
+        a.pausable, a.pausable_said = w == "yes", w
+        return
+    a.resources = list(getattr(a, "resources", None) or []) + [str(v)]
+    a.pausable = True
+
+
+MODEL_LINK_HOPS = 8
+
+
+def _is_link(st):
+    """A symbolic link, or on Windows any reparse point (a junction, a mount point, a cloud placeholder)."""
+    import stat as _st
+    return _st.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _network_path(p):
+    r"""A path that names another computer or a device rather than a local file: \\host\share, //host/share,
+    \\.\pipe\x, \\?\UNC\..., and on Windows anything but an absolute drive-letter path (C:\...) on a drive
+    that isn't a mapped network drive. Decided from the text alone (and Windows' drive type), before any stat:
+    opening such a path would itself go out over the network."""
+    if not isinstance(p, str) or not p or "\0" in p or p.startswith(("\\\\", "//", "\\/", "/\\")):
+        return True
+    if IS_WIN:
+        if not re.match(r"^[A-Za-z]:[\\/]", p):
+            return True
+        try:
+            import ctypes
+            kind = ctypes.windll.kernel32.GetDriveTypeW(p[0] + ":\\")
+        except Exception:
+            return True
+        return kind in (0, 1, 4)                        # unknown, no such drive, a network drive
+    return False
+
+
+def model_path_local(p):
+    """The model path with every link in it resolved to a local path, or None: a network or device path (see
+    _network_path), a link that leads to one, more than MODEL_LINK_HOPS links, or a path that doesn't exist. Each
+    part is looked at with lstat (never following a link), and a link's target is read (readlink, which reads the
+    link itself) and checked again before anything is opened through it."""
+    for _ in range(MODEL_LINK_HOPS + 1):
+        if _network_path(p):
+            return None
+        p = os.path.normpath(os.path.abspath(p))
+        drive, rest = os.path.splitdrive(p)
+        parts = [x for x in re.split("[%s]+" % re.escape(os.sep + (os.altsep or "")), rest) if x]
+        cur, hop = drive + os.sep, None
+        for i, part in enumerate(parts):
+            nxt = os.path.join(cur, part)
+            try:
+                st = os.lstat(nxt)
+            except (OSError, ValueError):
+                return None
+            if _is_link(st):
+                try:
+                    to = os.readlink(nxt)
+                except (OSError, ValueError):
+                    return None
+                if re.match(r"^\\\\\?\\[A-Za-z]:\\", to):         # \\?\C:\... (a junction's own form)
+                    to = to[4:]
+                hop = os.path.join(os.path.join(cur, to), *parts[i + 1:])   # (an absolute target replaces cur)
+                break               # checked again, from its text, before anything is looked at through it
+            cur = nxt
+        if hop is None:
+            return p
+        p = hop
+    return None
+
+
+def _network_path_anywhere(p):
+    """For the note only: does the path itself name a network or device path (from its text)?"""
+    return isinstance(p, str) and p.startswith(("\\\\", "//", "\\/", "/\\"))
+
+
+def model_size_gb(p):
+    """The size on disk of a model file, or of the files in a model folder (at most MODEL_DIR_ENTRIES_MAX), in GB;
+    None when the path doesn't exist or isn't local (model_path_local: never a network share, a pipe or a link out to
+    one, so reading a size never goes out over the network). Only sizes are read (lstat), never a file's contents;
+    links are never followed inside a folder."""
+    q = model_path_local(p)
+    if q is None:
+        return None
+    try:
+        st = os.lstat(q)
+    except (OSError, ValueError, TypeError):
+        return None
+    import stat as _st
+    if not _st.S_ISDIR(st.st_mode):
+        return st.st_size / 2 ** 30
+    total, n = 0, 0
+    for root, dirs, files in os.walk(q):
+        keep = []
+        for d in dirs:                                  # a junction or link to a folder is never walked into
+            try:
+                if not _is_link(os.lstat(os.path.join(root, d))):
+                    keep.append(d)
+            except OSError:
+                pass
+        dirs[:] = keep
+        for f in files:
+            n += 1
+            if n > MODEL_DIR_ENTRIES_MAX:
+                return total / 2 ** 30
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total / 2 ** 30
+
+
+def intake_from(a):
+    """The Intake Form's fields from a job's flags (the MCP tool's are mapped onto the same names): (fields, notes).
+    Only what was given is kept, as numbers and short words; model files become their total size and count (never a
+    path). A model path that doesn't exist is left out with a note."""
+    d, notes = {}, []
+    for k, attr in (("mem_gb", "mem"), ("gpu_mem_gb", "gpu_mem"), ("minutes", "minutes"), ("flex", "flex")):
+        v = _num(getattr(a, attr, None))
+        if v is not None and math.isfinite(v) and v >= 0:
+            d[k] = int(v) if k == "flex" else round(v, 3)
+    for k in ("estimate", "blocking"):
+        v = getattr(a, k, None)
+        if v in (INTAKE_ESTIMATES if k == "estimate" else INTAKE_BLOCKING):
+            d[k] = v
+    if getattr(a, "pausable_said", None) in ("yes", "no"):
+        d["pausable"] = a.pausable_said
+    files = [x for x in (getattr(a, "model_file", None) or []) if isinstance(x, str) and x.strip()]
+    if files:
+        total, found, missing = 0.0, 0, 0
+        for i, f in enumerate(files[:MODEL_FILES_MAX]):
+            f = os.path.expanduser(f)
+            gb = model_size_gb(f)
+            if gb is None:
+                missing += 1
+                notes.append(("model file %d of %d is not a local path (a network share or a link to one), so it is "
+                              "left out: Studio Lock never reads anything over the network" if model_path_local(f)
+                              is None and _network_path_anywhere(f) else
+                              "model file %d of %d was not found, so it is left out (only its size would be read)") % (
+                    i + 1, len(files)))
+            else:
+                total, found = total + gb, found + 1
+        if len(files) > MODEL_FILES_MAX:
+            notes.append("only the first %d model files are counted" % MODEL_FILES_MAX)
+        if found:
+            d["model_gb"], d["model_files"] = round(total, 3), found
+        if missing:
+            d["model_missing"] = missing
+    if getattr(a, "ready_by", None):
+        d["ready_by"] = True                            # the time itself is on the job already
+    for k, attr in (("agent", "report_agent"), ("model", "report_model"), ("effort", "report_effort")):
+        if getattr(a, attr, None):
+            d[k] = True                                 # the values are the agent fields, kept as before
+    return d, notes
+
+
+def intake_given(d):
+    """The form's fields given, by their names in INTAKE_FORM."""
+    d = d or {}
+    return [k for k in INTAKE_FORM if (k == "model_files" and (d.get("model_files") or d.get("model_missing")))
+            or (k != "model_files" and d.get(k) not in (None, False))]
+
+
+def intake_used(d):
+    """Did the AI use the Intake Form (a field beyond the older flags)? Only then does the reply list what was
+    missing: a zero-flag `run` stays as quiet as before."""
+    d = d or {}
+    return any(d.get(k) is not None for k in ("gpu_mem_gb", "estimate", "model_gb", "model_missing", "blocking",
+                                               "flex", "pausable"))
+
+
+def intake_say(a):
+    """One line naming what the form got and what was missing (all optional), for a job that used the form."""
+    d, notes = getattr(a, "intake", None) or {}, getattr(a, "intake_notes", None) or []
+    if not intake_used(d) and not notes:
+        return
+    got = intake_given(d)
+    miss = [k for k in INTAKE_FORM if k not in got]
+    say("intake: got %s; not given: %s (every field is optional; each one helps place this job)%s. Nothing to do." % (
+        ", ".join(INTAKE_FLAG[k] for k in got) or "nothing", ", ".join(INTAKE_FLAG[k] for k in miss) or "nothing",
+        "; " + "; ".join(notes) if notes else ""), state="intake", given=got, missing=miss, notes=notes or None)
+
+
+def intake_entry(d):
+    """What a queue entry and a booking keep of the form: numbers and short words only."""
+    keep = ("mem_gb", "gpu_mem_gb", "minutes", "estimate", "model_gb", "model_files", "model_missing", "blocking",
+            "flex", "pausable")
+    out = {k: d[k] for k in keep if isinstance(d, dict) and d.get(k) is not None}
+    return out or None
+
+
+_INTAKE_CFG = {}
+
+
+def intake_routing_on(cfg=None, pr=None):
+    """Is the Intake's routing on? On unless the person turned it off: their signed setting (`intake-routing off`),
+    or "intake_routing": false in their private config (the shared config, which agents can write, never turns it
+    off). While off, Studio Lock books and orders exactly as before and records what it would have done."""
+    try:
+        if setting("intake_routing", pr) == "off":
+            return False
+    except Exception:
+        pass
+    if cfg is None:
+        p = config_path()
+        try:
+            key = (p, os.path.getmtime(p), private_config_path() if private_ready() else None)
+        except Exception:
+            key = (p, None, None)
+        if _INTAKE_CFG.get("key") != key or 0 > time.time() - _INTAKE_CFG.get("t", 0) or \
+                time.time() - _INTAKE_CFG.get("t", 0) > 30:
+            try:
+                got = load_config(p).get("intake_routing")
+            except (SystemExit, Exception):
+                got = None
+            _INTAKE_CFG.update(key=key, t=time.time(), v=got)
+        return _INTAKE_CFG.get("v") is not False
+    return cfg.get("intake_routing") is not False
+
+
+def intake_tool(command):
+    """The build or test tool a command runs (one of INTAKE_TOOLS), or None. Only the tool's name is kept."""
+    for w in words(list(command or [])):
+        w = INTAKE_TOOL_ALIASES.get(w, w)
+        if w in INTAKE_TOOLS:
+            return w
+    return None
+
+
+def _hi(xs):
+    """learned_v4's memory rule: the 90th percentile plus a 15% and 0.25 GB margin, to the half GB."""
+    return max(0.5, math.ceil((quantile(xs, 0.9) * 1.15 + 0.25) * 2) / 2)
+
+
+def _blend(local, n, below, k):
+    """(n * local + k * below) / (n + k)."""
+    if below is None:
+        return local
+    if local is None or n <= 0:
+        return below
+    return (n * local + k * below) / (n + k)
+
+
+def similar_key(project, task_type, tool):
+    return "%s\n%s\n%s" % (project or "", task_type or "other", tool or "")
+
+
+def claim_key(agent, project, what):
+    return "%s\n%s\n%s" % (what, agent or "", project or "")
+
+
+def trust_of(agent, project, st=None):
+    """(trust from 0 to 1, claims with a known outcome) for this AI's "project is blocked" claims in this project: the
+    share that held, starting from TRUST_PRIOR (0.75 with no record). Up with each claim that held, down with each
+    that broke."""
+    st = st if st is not None else learned_stats()
+    held, broken = (st.get("trust") or {}).get(claim_key(agent, project, "b"), [0, 0])
+    return (held + TRUST_PRIOR[0]) / (held + broken + TRUST_PRIOR[0] + TRUST_PRIOR[1]), held + broken
+
+
+def model_fit(st=None):
+    """This computer's fit memory GB = a * model GB + b from its AI runs with a model size (least squares on the
+    last INTAKE_KEEP), as (a, b, runs). Fewer than MODEL_FIT_MIN runs, or sizes too alike to fit a slope: the shipped
+    fit with 0 runs."""
+    st = st if st is not None else learned_stats()
+    pts = [(float(x), float(y)) for x, y in (st.get("model_fit") or [])[-INTAKE_KEEP:]
+           if _num(x) is not None and _num(y) is not None]
+    base = INTAKE_DEFAULTS["model_fit"]
+    if len(pts) < MODEL_FIT_MIN:
+        return base["a"], base["b"], 0
+    n = len(pts)
+    mx, my = sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    if sxx < 0.25:                                      # one model size: keep the shipped slope through its mean
+        return base["a"], max(0.0, my - base["a"] * mx), n
+    a = sum((x - mx) * (y - my) for x, y in pts) / sxx
+    a = min(4.0, max(0.5, a))                           # a model needs about its size, plus what runs it
+    return a, max(0.0, my - a * mx), n
+
+
+def shipped_default(task_type, tool, m):
+    """Layer 4: (memory GB, minutes, runs behind it, where from). A shipped row for the type and tool, else for the
+    type, else the type's default (type_default) as before."""
+    rows = INTAKE_DEFAULTS.get("rows") or {}
+    for key in (("%s|%s" % (task_type, tool)) if tool else None, task_type):
+        r = rows.get(key) if key else None
+        if isinstance(r, dict) and (r.get("n") or 0) >= INTAKE_DEFAULTS.get("min_count", 5) and \
+                _num(r.get("mem_gb")) is not None:
+            return float(r["mem_gb"]), _num(r.get("minutes")), int(r["n"]), "shipped defaults v%s (%s)" % (
+                INTAKE_DEFAULTS["version"], key)
+    _, mem, _ = type_default(task_type, m)
+    return float(mem), float(TYPE_MINUTES.get(task_type, 15)), 0, "the default for %s jobs" % task_type
+
+
+def intake_estimate(owner, task_type, job, cmd_key, project, agent, tool, form, m, old_mem=None, old_minutes=None):
+    """The layered estimate of a job's memory peak (GB) and minutes, with every layer kept for the record. `form`:
+    the Intake fields (intake_entry). `old_mem`: what the rules before the Intake booked, recorded beside it."""
+    form, st = form or {}, learned_stats()
+    learn = st.get("learn") or {}
+    layers, n = {}, {}
+    # 4: the shipped defaults (for an AI job with model files: the shipped fit)
+    d_mem, d_min, d_n, d_src = shipped_default(task_type, tool, m)
+    if d_n == 0 and old_mem is not None and _num(form.get("mem_gb")) is None:
+        d_mem, d_src = float(old_mem), "the rules before the Intake"   # no shipped row: the old booking exactly
+    model_gb = _num(form.get("model_gb"))
+    a_, b_, fit_n = model_fit(st) if model_gb else (None, None, 0)
+    if model_gb and fit_n == 0:
+        d_mem, d_src = max(d_mem, a_ * model_gb + b_), "the shipped fit for model size"
+    layers["default"], n["default"] = round(d_mem, 2), d_n
+    # 3: the claim, times this AI's usual actual-to-claimed ratio in this project
+    claim = _num(form.get("mem_gb"))
+    ratios = [float(x) for x in ((st.get("claims") or {}).get(claim_key(agent, project, "m")) or [])
+              if _num(x) is not None and 0 < float(x) < 100]
+    ratio = quantile(ratios, 0.5) if len(ratios) >= RATIO_MIN else None
+    if claim is not None:
+        layers["claim"], n["claim"] = round(claim * (ratio or 1.0), 2), len(ratios)
+    # 2: similar jobs (same project, type and tool), or this computer's fit for the model's size
+    l2 = l2n = None
+    if model_gb and fit_n:
+        l2, l2n = a_ * model_gb + b_, fit_n
+        layers["model"], n["model"] = round(l2, 2), fit_n
+    sim = [r for r in ((st.get("similar") or {}).get(similar_key(project, task_type, tool)) or [])
+           if isinstance(r, list) and r and _num(r[0]) is not None]
+    if sim and project:
+        layers["similar"], n["similar"] = _hi([float(r[0]) for r in sim[-20:]]), len(sim[-20:])
+        if l2 is None:
+            l2, l2n = layers["similar"], n["similar"]
+    # 1: this exact job
+    got = learned_v4(owner, task_type, job, cmd_key)
+    exact_rows = []
+    for key in [x for x in learn_keys(owner, task_type, job, cmd_key) if x[:2] in ("c\n", "j\n")]:
+        exact_rows = [r for r in learn.get(key, []) if r and r[0] is not None]
+        if exact_rows:
+            break
+    floor = None
+    if got:
+        layers["exact"], n["exact"] = got["mem_gb"], len([r for r in exact_rows][-10:]) or INTAKE_LEARN_MIN
+        floor = got["mem_gb"]
+    elif exact_rows:
+        peaks = [float(r[0]) for r in exact_rows[-10:]]
+        layers["exact"], n["exact"] = round(max(peaks), 2), len(peaks)
+        floor = max(peaks)
+    # the blend, from the bottom up
+    if claim is not None:
+        est, k = layers["claim"], CLAIM_K.get(form.get("estimate") or "guess", CLAIM_K["guess"]) + len(ratios)
+    else:
+        est, k = d_mem, INTAKE_K
+    if l2 is not None:
+        est, k = _blend(l2, l2n, est, k), l2n + k
+    if got and claim is None:
+        est = got["mem_gb"]                             # LEARN_MIN runs of this job: they stand on their own
+    elif got:
+        est = _blend(got["mem_gb"], n["exact"], est, CLAIM_K.get(form.get("estimate") or "guess", 2.0))
+    elif exact_rows:
+        est = _blend(layers["exact"], n["exact"], est, k)
+    if floor is not None:
+        est = max(est, floor)                           # never below what Studio Lock measured for this job
+    est = round(max(0.5, est), 2)
+    source = "measured" if got else "similar" if (l2 is not None and (layers.get("model") is not None or
+                                                                       layers.get("similar") is not None)) \
+        else "given" if claim is not None else "default"
+    # minutes: the same layers (no floor: a wrong guess of minutes harms no one's memory)
+    m_claim = _num(form.get("minutes"))
+    mr = [float(x) for x in ((st.get("claims") or {}).get(claim_key(agent, project, "t")) or [])
+          if _num(x) is not None and 0 < float(x) < 100]
+    m_ratio = quantile(mr, 0.5) if len(mr) >= RATIO_MIN else None
+    mins = (m_claim * (m_ratio or 1.0)) if m_claim is not None else (d_min or TYPE_MINUTES.get(task_type, 15))
+    mk = CLAIM_K.get(form.get("estimate") or "guess", 2.0) + len(mr) if m_claim is not None else INTAKE_K
+    sim_min = [float(r[1]) for r in sim[-20:] if len(r) > 1 and _num(r[1]) is not None]
+    if sim_min:
+        mins = _blend(quantile(sim_min, 0.5), len(sim_min), mins, mk)
+    ex_min = [float(r[2]) for r in exact_rows[-10:] if len(r) > 2 and _num(r[2]) is not None]
+    if got and got.get("minutes"):
+        mins = _blend(got["minutes"], len(ex_min) or INTAKE_LEARN_MIN, mins, mk)
+    elif ex_min:
+        mins = _blend(quantile(ex_min, 0.5), len(ex_min), mins, mk)
+    shares = [float(r[10]) for r in exact_rows[-10:] if len(r) > 10 and _num(r[10]) is not None]
+    out = {"v": INTAKE_VERSION, "gb": est, "source": source, "layers": layers, "n": n,
+           "minutes": round(max(0.1, mins), 1), "default_from": d_src}
+    if ratio is not None:
+        out["ratio"] = round(ratio, 3)
+    if m_ratio is not None:
+        out["minutes_ratio"] = round(m_ratio, 3)
+    if shares:
+        out["peak_share"] = round(quantile(shares, 0.5), 3)
+    if ex_min:
+        out["exact_minutes"] = round(quantile(ex_min, 0.5), 1)
+    if old_mem is not None:
+        out["old_gb"] = round(float(old_mem), 2)
+    if old_minutes is not None:
+        out["old_minutes"] = round(float(old_minutes), 1)
+    return out
+
+
+def intake_cost(cfg, c, owner, task_type, job, cmd_key, command, form, ctx):
+    """job_cost's answer with the Intake's estimate: recorded always (c["intake_est"], with the booking the older
+    rules gave as old_gb), and used for the booking only while intake_routing is on. `ctx`: {"project", "agent"}."""
+    ctx = ctx or {}
+    try:
+        m = machine(cfg, v4=True)
+        tool = intake_tool(command or str(job).split())
+        est = intake_estimate(owner, task_type, job, cmd_key, ctx.get("project"), ctx.get("agent"), tool, form, m,
+                              old_mem=c["mem_gb"], old_minutes=ctx.get("minutes"))
+    except Exception as e:                              # an estimate is never worth a failed booking
+        log_event("intake_skipped", why="%s: %s" % (type(e).__name__, e))
+        return c
+    if _num((form or {}).get("mem_gb")) is None and uses_daemon(command or str(job).split()):
+        floor = type_default(task_type, m)[1]
+        if est["gb"] < floor:
+            est["gb"], est["daemon_floor"] = round(floor, 2), True
+    on = intake_routing_on(cfg)
+    est["routing"] = "on" if on else "off"
+    out = dict(c, intake_est=est, tool=tool)
+    gpu_claim = _num((form or {}).get("gpu_mem_gb"))
+    if gpu_claim is not None:
+        learned = _num(c.get("gpu_gb"))
+        est["gpu_gb"] = round(max(learned, (3 * learned + 2 * gpu_claim) / 5) if learned else gpu_claim, 2)
+    if not on:
+        return out
+    mem = min(m["budget_memory_gb"], max(0.5, est["gb"]))
+    if abs(mem - c["mem_gb"]) > 1e-9:
+        out.update(mem_gb=mem, source=est["source"], basis="the Intake estimate (%s)" % ", ".join(
+            "%s %.1f GB" % (k, v) for k, v in est["layers"].items()))
+    if est["source"] in ("measured", "similar"):
+        out["expect_peak_gb"] = mem                     # Studio Lock's own measurements: a settled job's peak to come
+    if gpu_claim is not None and c.get("gpu") and not c.get("gpu_multi") and est.get("gpu_gb"):
+        out.update(gpu_gb=est["gpu_gb"], gpu_basis="the Intake estimate")
+    return out
+
+
+def intake_factor(q, st=None):
+    """The Intake's change to a waiting job's planner weight: its blocking level times its AI's trust in this project
+    (1 + (level weight - 1) * trust), in place of the older "waiting on purpose" weight. 1.0 for a job that didn't say
+    what waits on it."""
+    lvl = ((q or {}).get("intake") or {}).get("blocking")
+    if lvl not in BLOCKING_WEIGHT:
+        return 1.0
+    t, _ = trust_of(entry_agent(q), q.get("project"), st)
+    w = 1.0 + (BLOCKING_WEIGHT[lvl] - 1.0) * t
+    return w / (BLOCKED_WEIGHT if q.get("waiting_on_purpose") else 1.0)
+
+
+def intake_ctx(src, info, minutes, owner):
+    """What intake_cost needs to know about where a job runs: its project, its AI (as entry_agent names it) and the
+    minutes it was booked for."""
+    src = src if isinstance(src, dict) else {}
+    try:
+        project = src.get("project") or project_of(src.get("cwd") or None)
+    except Exception:
+        project = None
+    return {"project": project, "agent": entry_agent({"agent_info": info, "owner": owner}), "minutes": minutes}
+
+
+def entry_agent(q):
+    """The AI behind a waiting job or booking: its agent's name when known, else its owner."""
+    info = (q or {}).get("agent_info") or {}
+    return agent_value(info.get("agent"), lower=True) if isinstance(info, dict) and info.get("agent") else \
+        (owner_agent((q or {}).get("owner")) or (q or {}).get("owner"))
+
+
+def intake_relevant(b, entry):
+    """Could the Intake's routing decide differently here? Only when a waiting job (or this one) used the Intake Form:
+    otherwise its weights and minutes are the older ones exactly."""
+    return any((x or {}).get("intake") for x in [entry] + b["queue"])
+
+
+def intake_minutes(q):
+    """The Intake's expected minutes for a waiting job that used the form (the planner's duration while routing is
+    on), else None (the planner's own)."""
+    if not (q or {}).get("intake"):
+        return None
+    return _num((q.get("intake_est") or {}).get("minutes"))
+
+
+def pinned_size(pr, q):
+    """The memory size (GB) the person pinned for this waiting job (`priority set size NAME GB`), or None. By its
+    ticket or its [name] only, never by the job's own name (an agent chooses that)."""
+    sizes = (((pr or {}).get("data") or {}).get("sizes")) or {}
+    for key in (q.get("ticket"), handle(q)):
+        v = _num(sizes.get(key)) if key else None
+        if v is not None and 0 < v < 100000:
+            return float(v)
+    return None
+
+
+def intake_hold_refusal(b, entry, c, names, m, pr, st=None):
+    """Why a new LONG start waits for a whole-project blocker, or None. Only a blocker of another project, whose agent
+    is still there, with good trust, waiting less than INTAKE_HOLD_MINUTES, and only when this start would take what
+    it needs (the measured memory room for both, the graphics card or a one-at-a-time device). Never a job the person
+    raised (High or Urgent), never one that has itself waited INTAKE_HOLD_MINUTES (nothing waits forever), and never
+    running work."""
+    mins = _num(((entry.get("intake_est") or {}).get("minutes"))) or _num(entry.get("expected_minutes")) or 0.0
+    if mins < INTAKE_LONG_MINUTES or level_of(entry, pr)[0] in ("high", "urgent"):
+        return None
+    mine = minutes_since(queued_at(entry))
+    if mine is not None and mine >= INTAKE_HOLD_MINUTES:
+        return None
+    room = (m.get("room") or {}).get("room_gb") if isinstance(m.get("room"), dict) else None
+    for q in b["queue"]:
+        if same(q, (entry["owner"], entry["job"])) or q.get("lane") == "overnight" or waiter_gone(q):
+            continue
+        if (q.get("intake") or {}).get("blocking") != "project" or not q.get("project") or \
+                q.get("project") == entry.get("project"):
+            continue
+        age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
+        if age is None or age >= PLANNER_ACTIVE_MINUTES:
+            continue
+        waited = minutes_since(queued_at(q))
+        if waited is None or waited >= INTAKE_HOLD_MINUTES:
+            continue
+        t, _ = trust_of(entry_agent(q), q.get("project"), st)
+        if t < TRUST_GOOD:
+            continue
+        theirs = float(q.get("mem_gb") or 0)
+        clash = []
+        if room is not None and c["mem_gb"] + theirs > room + 1e-9:
+            clash.append("memory for both (%.1f GB room, %.1f GB and %.1f GB asked)" % (max(0.0, room), c["mem_gb"],
+                                                                                        theirs))
+        if c.get("gpu") and q.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(q)):
+            clash.append("the graphics card")
+        shared = one_at_a_time(q.get("resources"), m) & set(names)
+        if shared:
+            clash.append(", ".join(sorted(shared)))
+        if not clash:
+            continue
+        return "holding new long starts for %s (%r), which blocks its whole project and has waited %.0f minutes " \
+               "(trust %.0f%%); this %.0f-minute job would take %s; at most %.0f more minutes" % (
+                   q.get("owner"), q.get("job"), waited, 100 * t, mins, " and ".join(clash),
+                   max(1.0, INTAKE_HOLD_MINUTES - waited))
+    return None
+
+
+def intake_flex(owner, task_type, job, cmd_key, form, c, m):
+    """(width, memory GB at that width) when --flex lets the job run narrower than it would and its learned peak at
+    that width is smaller than its booking; else None. Needs runs that recorded their width (learned_peak_at)."""
+    fw = (form or {}).get("flex")
+    if not fw:
+        return None
+    fw = max(1, min(int(fw), int(m.get("cores") or fw)))
+    if fw >= int(m.get("cores") or 1):
+        return None
+    need = learned_peak_at(owner, task_type, job, cmd_key, fw, m.get("cores") or fw)
+    if need is None or need >= c["mem_gb"] - 1e-9:
+        return None
+    return fw, need
+
+
+_WOULD = {}
+
+
+def intake_would(what, entry, why, kind="intake_would", q=None, stamp=None, **more):
+    """Write down what the Intake's routing would have done (it is off), once per wait and kind in
+    INTAKE_WOULD_MINUTES: an "intake_would" row with what (start, wait, hold, flex or pause_other). kind
+    "intake_did": what it did (it is on), for the same counts. Across processes the last write is stamped on the
+    board's queue entry (`q`, the wait's entry as the board has it; `stamp`, the entry about to be saved), the way the
+    shown reason is kept, so many agents' processes asking about one wait write one row."""
+    key = (history_path(), kind, what, wait_key(entry) if isinstance(entry, dict) else str(entry))
+    if 0 <= time.time() - _WOULD.get(key, -1e9) < INTAKE_WOULD_MINUTES * 60:
+        return
+    mark = "%s:%s" % (kind, what)
+    last = ((q or {}).get("intake_logged") or {}).get(mark) if isinstance(q, dict) else None
+    ago = minutes_since(last) if isinstance(last, str) else None
+    if ago is not None and 0 <= ago < INTAKE_WOULD_MINUTES:
+        return
+    if isinstance(stamp, dict):
+        logged = dict(((q or {}).get("intake_logged") or {}) if isinstance(q, dict) else {})
+        logged[mark] = iso()
+        stamp["intake_logged"] = logged
+    _WOULD[key] = time.time()
+    while len(_WOULD) > 256:
+        _WOULD.pop(next(iter(_WOULD)))
+    e = entry if isinstance(entry, dict) else {}
+    log_event(kind, what=what, owner=e.get("owner"), job=e.get("job"), project=e.get("project"),
+              wait_id=e.get("wait_id") or wait_key(e) if e else None, why=why,
+              blocking=(e.get("intake") or {}).get("blocking"), **more)
+
+
+def intake_blocking_note(b, entry):
+    """A new job or booking from an AI that has a "project is blocked" job waiting in the same project breaks that
+    claim (the AI had other Studio Lock work there after all): the waiting job is marked, its claim counted broken
+    when it starts. Returns True if a mark was made (the board needs saving)."""
+    who, proj, changed = entry_agent(entry), entry.get("project"), False
+    if not proj:
+        return False
+    for q in b["queue"]:
+        if same(q, (entry["owner"], entry["job"])) or (q.get("intake") or {}).get("blocking") != "project":
+            continue
+        if q.get("project") == proj and entry_agent(q) == who and not q.get("blocking_broken"):
+            q["blocking_broken"] = iso()
+            changed = True
+    return changed
+
+
+def intake_log_fields(h, q=None):
+    """A claimed row's Intake fields: the form, the estimate and, for a blocker, whether its claim held."""
+    out = {}
+    if h.get("intake"):
+        out["intake"] = h["intake"]
+    if h.get("intake_est"):
+        out["intake_est"] = h["intake_est"]
+    lvl = (h.get("intake") or {}).get("blocking")
+    if lvl in ("step", "project"):
+        out["blocking"] = lvl
+        if lvl == "project":
+            out["blocking_held"] = not h.get("blocking_broken")
+    if h.get("flex_width"):
+        out["flex_width"] = h["flex_width"]
     return out
 
 
@@ -12420,7 +13680,9 @@ def job_extra(a):
     night = getattr(a, "overnight", False)
     return {"level": getattr(a, "priority", None), "ready_by": getattr(a, "ready_by", None),
             "lane": "overnight" if night else None, "pausable": True if night or getattr(a, "pausable", False)
-            else None, "agent_info": agent_info(a.owner, own=True, a=a)}
+            else None, "agent_info": agent_info(a.owner, own=True, a=a),
+            "intake": intake_entry(getattr(a, "intake", None)),
+            "pausable_no": True if getattr(a, "pausable", None) is False and not night else None}
 
 
 def run_info(a, h, cmd_key):
@@ -13613,6 +14875,8 @@ def note_activity(b):
         h["cpu_seen"] = [round(cpu, 2), iso()]
         mem = sum((_win_rss(p) or 0.0) if IS_WIN else (t[p][2] or 0.0) for p in tree)
         h["mem_now_gb"] = round(mem, 2)
+        if mem > (_num(h.get("mem_hi_gb")) or 0.0):     # the highest reading and when (the Intake's peak time,
+            h["mem_hi_gb"], h["mem_hi_at"] = round(mem, 2), iso()   # where the job's own sampler can't say)
 
 
 def idle_minutes(h):
@@ -13881,6 +15145,9 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why, who=None):
          "agent_info": who if who is not None else agent_info(a.owner, own=True, a=a),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
+         "intake": intake_entry(getattr(a, "intake", None)),
+         "pausable_no": True if getattr(a, "pausable", None) is False and not getattr(a, "overnight", False)
+         else None,
          "created": iso(), "host": socket.gethostname(), "v": __version__}
     try:                                                # a `run --ticket` just refused keeps its place in line
         with BoardLock():
@@ -13994,7 +15261,8 @@ def run_ticket(tid, command):
     a = argparse.Namespace(owner=t["owner"], job=t["job"], task_type=t["type"], minutes=float(t["minutes"]),
                            resources=t["resources"], cpu=t.get("cpu"), mem=t.get("mem"), gpu=t.get("gpu"))
     v4 = v4_owner(a.owner)
-    c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), command)
+    c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), command,
+                 intake=t.get("intake") or {}, ctx=intake_ctx(t, t.get("agent_info"), a.minutes, a.owner))
     plan, last = wsl_plan(), None
     t["cost"] = c                                       # the service books with it (it never sees the command)
     save_ticket(t)
@@ -14047,11 +15315,12 @@ def run_ticket(tid, command):
     if c.get("gpu_gb"):
         room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
     log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
-              mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=h["id"], expected_minutes=a.minutes,
+              mem_gb=h.get("mem_gb", c["mem_gb"]), gpu=c["gpu"], cost_source=h.get("cost_source", c["source"]),
+              hold=h["id"], expected_minutes=a.minutes,
               waited_minutes=round(minutes_since(t.get("since") or t["created"]) or 0, 1), ticket=tid,
               project=t.get("project"), via=t.get("origin") or "ticket",
               **agent_fields(t.get("agent_info") or agent_info(a.owner)),
-              **dict(room, **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {})))
+              **dict(room, **dict(({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {}), **intake_log_fields(h))))
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
     w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
@@ -14105,7 +15374,8 @@ def ticket_book(t, cfg, c):
     extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
              "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
              "pausable": t.get("pausable") or None, "cwd": t.get("cwd"), "project": t.get("project"),
-             "origin": t.get("origin"), "agent_info": t.get("agent_info")}
+             "origin": t.get("origin"), "agent_info": t.get("agent_info"), "intake": t.get("intake") or None,
+             "pausable_no": t.get("pausable_no") or None}
     try:
         return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
@@ -14187,7 +15457,12 @@ def _ticket_wsl(t, plan, command):
         if v is not None:
             argv += [flag, str(v)]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
-        ["--pausable"] if t.get("pausable") else [])
+        ["--pausable"] if t.get("pausable") else []) + (["--pausable", "no"] if t.get("pausable_no") else [])
+    form = t.get("intake") or {}                        # the Intake Form, as the Windows side reads it (model
+    for flag, k in (("--gpu-mem", "gpu_mem_gb"), ("--estimate", "estimate"), ("--blocking", "blocking"),  # files:
+                    ("--flex", "flex")):                                                                # by size)
+        if form.get(k) is not None:
+            argv += [flag, str(form[k])]
     return wsl_forward(argv + ["--"] + list(command), plan)
 
 
@@ -14439,6 +15714,8 @@ def priority_command(a):
                 print("  %-6s %-30s %s" % (kind[:-1], k, v))
         if d.get("ready_by"):
             print("  jobs within an hour of their ready-by time: %s" % d["ready_by"])
+        for k, v in sorted((d.get("sizes") or {}).items()):
+            print("  size   %-30s %g GB (pinned by you)" % (k, v))
         if d.get("stuck_beside_minutes"):
             print("  a job may start beside one stuck for %s minutes" % d["stuck_beside_minutes"])
         th = nudge_strengths(d)
@@ -14453,6 +15730,14 @@ def priority_command(a):
                 sys.exit("studio_lock: priority set ready-by LEVEL (low, normal, high or urgent)")
             what, apply = "jobs close to their ready-by time become %s" % a.rest[0], lambda: d.update(
                 ready_by=a.rest[0])
+        elif kind == "size":
+            gb = _num(a.rest[1]) if len(a.rest) == 2 else None
+            if gb is None or not 0.1 <= gb <= 4096:
+                sys.exit("studio_lock: priority set size NAME GB (a waiting job's [name] or ticket, and its memory in "
+                         "GB, from 0.1 to 4096)")
+            key = a.rest[0]
+            what = "job %s is booked at %g GB of memory, whatever its estimate" % (key, gb)
+            apply = lambda: d.setdefault("sizes", {}).update({key: gb})
         else:
             if len(a.rest) != 2 or a.rest[1] not in LEVELS:
                 sys.exit("studio_lock: priority set %s KEY LEVEL (low, normal, high or urgent)" % kind)
@@ -14468,6 +15753,8 @@ def priority_command(a):
         def apply():
             if a.kind == "ready-by":
                 d.pop("ready_by", None)
+            elif a.kind == "size":
+                (d.get("sizes") or {}).pop(a.rest[0] if a.rest else "", None)
             else:
                 (d.get({"job": "jobs", "owner": "owners", "type": "types", "hours": "hours"}[a.kind]) or {}).pop(
                     a.rest[0] if a.rest else "", None)
@@ -14551,7 +15838,20 @@ MCP_TOOLS = [
          "ready_by": {"type": "string", "description": "HH:MM"},
          "agent": {"type": "string", "description": "the agent tool you are (claude, codex, antigravity...)"},
          "model": {"type": "string", "description": "the model you run on, if you know it"},
-         "effort": {"type": "string", "description": "your effort or reasoning level, in your tool's words"}}}},
+         "effort": {"type": "string", "description": "your effort or reasoning level, in your tool's words"},
+         # the AI Intake Form: every field optional; the job is never refused for leaving one out
+         "mem_gb": {"type": "number", "description": "memory in GB the job will use, if you know it"},
+         "gpu_mem_gb": {"type": "number", "description": "graphics memory in GB the job will use, if you know it"},
+         "estimate": {"type": "string", "enum": list(INTAKE_ESTIMATES),
+                      "description": "whether mem_gb, gpu_mem_gb and minutes are a guess or were measured"},
+         "model_files": {"type": "array", "items": {"type": "string"}, "description": "local AI model files (or "
+                         "folders) the job loads; Studio Lock reads only their size on disk"},
+         "blocking": {"type": "string", "enum": list(INTAKE_BLOCKING), "description": "what waits on this job: "
+                      "none (you have other work), step (your next step), project (all your work in this project)"},
+         "flex": {"type": "integer", "description": "the job may run this many cores wide (narrower) to start "
+                  "sooner"},
+         "pausable": {"type": "string", "enum": ["yes", "no"], "description": "yes: may be paused (never stopped) "
+                      "for the person's urgent work; no: the memory guard pauses another job first"}}}},
     {"name": "job_status", "description": "A ticket's state; waits up to wait_seconds (at most 40) for it to finish. "
      "When finished it includes the exit code and the last lines of output.",
      "inputSchema": {"type": "object", "required": ["ticket"], "properties": {
@@ -14563,6 +15863,30 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}}]
 
 
+def mcp_intake(args):
+    """The start_job tool's Intake fields, checked, in the names the command line's flags use."""
+    out = {}
+    for k, flag, low in (("mem_gb", "mem", 0.0), ("gpu_mem_gb", "gpu_mem", 0.0), ("flex", "flex", 1)):
+        v = args.get(k)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < low or v > 1e6:
+            raise ValueError("%s is a number of at least %s" % (k, low))
+        out[flag] = int(v) if k == "flex" else float(v)
+    for k, allowed in (("estimate", INTAKE_ESTIMATES), ("blocking", INTAKE_BLOCKING), ("pausable", ("yes", "no"))):
+        if args.get(k) is not None:
+            if args[k] not in allowed:
+                raise ValueError("%s is one of: %s" % (k, ", ".join(allowed)))
+            out[k] = args[k]
+    files = args.get("model_files")
+    if files is not None:
+        if not (isinstance(files, list) and len(files) <= MODEL_FILES_MAX and all(isinstance(x, str) and len(x) <= 4096
+                                                                                  for x in files)):
+            raise ValueError("model_files is a short list of paths")
+        out["model_file"] = list(files)
+    return out
+
+
 def mcp_call(name, args):
     import contextlib
     import io
@@ -14571,9 +15895,11 @@ def mcp_call(name, args):
     cfg = load_config(config_path())
     with contextlib.redirect_stdout(buf):
         if name == "start_job":
-            for k in ("owner", "job", "type", "cwd", "ready_by", "priority", "agent", "model", "effort"):
+            for k in ("owner", "job", "type", "cwd", "ready_by", "priority", "agent", "model", "effort", "estimate",
+                      "blocking", "pausable"):
                 if args.get(k) is not None and not isinstance(args[k], str):
                     raise ValueError("%s is text" % k)
+            form = mcp_intake(args)
             res = args.get("resources") or []
             if not (isinstance(res, list) and len(res) <= 16 and all(isinstance(x, str) and len(x) <= 64
                                                                       for x in res)):
@@ -14602,11 +15928,16 @@ def mcp_call(name, args):
                 a = argparse.Namespace(origin="mcp", owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
                                        job=job_name(args.get("job") or "") or None, minutes=mins,
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
-                                       resources=res, cpu=None, mem=None, gpu=False,
-                                       priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
-                                       ready_by=parse_ready_by(args.get("ready_by")),
+                                       resources=res, cpu=None, mem=form.get("mem"), gpu=False,
+                                       priority=lvl, overnight=bool(args.get("overnight")),
+                                       pausable=form.get("pausable"), ready_by=parse_ready_by(args.get("ready_by")),
                                        report_agent=args.get("agent"), report_model=args.get("model"),
-                                       report_effort=args.get("effort"))
+                                       report_effort=args.get("effort"), gpu_mem=form.get("gpu_mem"),
+                                       estimate=form.get("estimate"), model_file=form.get("model_file"),
+                                       blocking=form.get("blocking"), flex=form.get("flex"))
+                pausable_flag(a)
+                a.intake, a.intake_notes = intake_from(a)
+                intake_say(a)
                 cmd_key = zero_flags(a, command)
                 encoder_auto(a, command)
                 t = start_ticket(cfg, a, command, cmd_key)
@@ -14675,7 +16006,7 @@ def mcp_main(stdin=None, stdout=None):
 # environment, no command lines; job names are redacted), rotated past 2 MB. Studio Lock writes only its own file.
 
 SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("off", "on", "until"), "width": ("on", "off"),
-            "presence": ("on", "off")}
+            "presence": ("on", "off"), "intake_routing": ("on", "off")}
 AUDIT_ROTATE_BYTES = 2_000_000
 
 
@@ -14940,7 +16271,8 @@ def service_run(env_file=None, seconds=None):
     log_event("service", action="started", pid=os.getpid())
     guard_tick(force=True, startup=True, service=True)  # a crash never leaves a job paused that needn't be
     phone = PhoneHost(None, "service").start()          # opens nothing while Phone link is off
-    page = ServicePage()                                # opens the dashboard's port only when it is asked for
+    web = PhoneWeb(None, "service").start()             # opens nothing until a phone's browser is paired
+    page = ServicePage(web=web)                         # opens the dashboard's port only when it is asked for
     page.resume(was)
     print("studio_lock: the service runs (process %d): it decides the turns of waiting tickets and watches memory. "
           "Stop it with Ctrl+C; everything keeps working without it." % os.getpid(), flush=True)
@@ -14967,7 +16299,9 @@ def service_run(env_file=None, seconds=None):
                 if page.page is not None:               # the page's address and key carry over (see resume)
                     page.page.server.shutdown()
                     page.page.server.server_close()
+                web.stop()                              # the new code opens its own phone listener
                 restart(STUDIO_LOCK_SERVICE_PID=str(os.getpid()))
+                web = page.web = PhoneWeb(None, "service").start()
                 if page.page is not None:               # the restart failed: carry on with the loaded code
                     page.open(page.page.port, page.page.token)
             if _restart.get("reverted"):                # swapped back to Studio Lock 3, which has no service
@@ -14980,6 +16314,7 @@ def service_run(env_file=None, seconds=None):
     finally:
         page.close()
         phone.stop()
+        web.stop()
         if (_read_json(path("service.json")) or {}).get("pid") == os.getpid():
             try:
                 os.remove(path("service.json"))             # tickets' runners go back to asking for themselves
@@ -16269,6 +17604,89 @@ def _split_by_hour(a, e):
     return out
 
 
+def _row_peak(r):
+    """A finished run's measured memory peak (GB), as the learning reads it, or None."""
+    full = (_measured(r, "tree_peak_gb") or 0.0) + (_measured(r, "daemon_mem_gb") or 0.0)
+    xs = [x for x in (_measured(r, "peak_mem_gb"), full or None) if x is not None]
+    return max(xs) if xs else None
+
+
+def insights_intake(rows):
+    """The AI Intake Form's part of the insights (docs/METRICS.md): how close each estimate layer and each AI's own
+    claims came to what was measured, the memory booked but unused, the minutes each project spent blocked, how
+    "project is blocked" claims held, and what the Intake's routing would have done (or did)."""
+    med = lambda xs: round(quantile(xs, 0.5), 3) if xs else None   # noqa: E731
+    r1 = lambda x: round(x, 1)                                     # noqa: E731
+    layers, agents, unused, unused_by = {}, {}, 0.0, {}
+    ovn = {"runs": 0, "old_unused_gb_hours": 0.0, "new_unused_gb_hours": 0.0, "old_under_runs": 0,
+           "new_under_runs": 0}
+    shares = []
+    for r in rows:
+        if r.get("kind") != "released" or not r.get("owner"):
+            continue
+        peak, held = _row_peak(r), _num(r.get("held_minutes"))
+        who = r.get("agent") or "unknown"
+        if _num(r.get("peak_share")) is not None:
+            shares.append(float(r["peak_share"]))
+        booked = _num(r.get("mem_gb"))
+        if peak is not None and booked is not None and held:
+            gbh = max(0.0, booked - peak) * held / 60
+            unused += gbh
+            unused_by[who] = unused_by.get(who, 0.0) + gbh
+        est = r.get("intake_est") if isinstance(r.get("intake_est"), dict) else {}
+        form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
+        if peak is not None and peak > 0.05 and est:
+            pairs = dict((k, v) for k, v in (est.get("layers") or {}).items() if _num(v) is not None)
+            pairs.update({x: est[y] for x, y in (("blend", "gb"), ("old", "old_gb")) if _num(est.get(y)) is not None})
+            for k, v in pairs.items():
+                g = layers.setdefault(k, {"err": [], "under": 0})
+                g["err"].append(abs(float(v) - peak) / peak * 100)
+                g["under"] += 1 if float(v) < peak - 1e-9 else 0
+            if _num(est.get("old_gb")) is not None and _num(est.get("gb")) is not None and held:
+                ovn["runs"] += 1
+                for k, x in (("old", est["old_gb"]), ("new", est["gb"])):
+                    ovn["%s_unused_gb_hours" % k] += max(0.0, float(x) - peak) * held / 60
+                    ovn["%s_under_runs" % k] += 1 if float(x) < peak - 1e-9 else 0
+        a = agents.setdefault(who, {"mem": [], "minutes": []}) if form else None
+        if a is not None and peak is not None and (_num(form.get("mem_gb")) or 0) > 0:
+            a["mem"].append(peak / float(form["mem_gb"]))
+        if a is not None and held is not None and (_num(form.get("minutes")) or 0) > 0:
+            a["minutes"].append(held / float(form["minutes"]))
+    by_layer = {k: {"runs": len(v["err"]), "median_error_pct": r1(quantile(v["err"], 0.5)),
+                    "under_share": round(v["under"] / len(v["err"]), 3)} for k, v in sorted(layers.items()) if v["err"]}
+    by_agent = {k: {"mem_claims": len(v["mem"]), "mem_actual_to_claimed": med(v["mem"]),
+                    "mem_claimed_under_share": round(sum(1 for x in v["mem"] if x > 1.0) / len(v["mem"]), 3)
+                    if v["mem"] else None, "minutes_claims": len(v["minutes"]),
+                    "minutes_actual_to_claimed": med(v["minutes"])}
+                for k, v in sorted(agents.items()) if v["mem"] or v["minutes"]}
+    blocked, claims_held = {}, {}
+    for r in rows:
+        if r.get("kind") != "claimed" or r.get("blocking") not in ("step", "project"):
+            continue
+        p = blocked.setdefault(r.get("project") or "unknown", {"step": 0.0, "project": 0.0, "jobs": 0})
+        p[r["blocking"]] += _num(r.get("waited_minutes")) or 0.0
+        p["jobs"] += 1
+        if r["blocking"] == "project" and isinstance(r.get("blocking_held"), bool):
+            c = claims_held.setdefault(r.get("agent") or "unknown", {"held": 0, "broken": 0})
+            c["held" if r["blocking_held"] else "broken"] += 1
+    would, did = {}, {}
+    for r in rows:
+        if r.get("kind") in ("intake_would", "intake_did") and r.get("what"):
+            d = (would if r["kind"] == "intake_would" else did).setdefault(r["what"], set())
+            d.add(r.get("wait_id") or "%s\n%s" % (r.get("owner"), r.get("job")))
+    for x in ("old_unused_gb_hours", "new_unused_gb_hours"):
+        ovn[x] = r1(ovn[x])
+    return {"estimate_accuracy": {"by_layer": by_layer, "by_agent": by_agent},
+            "old_vs_new": ovn, "booked_unused_gb_hours": {"total": r1(unused), "by_agent": {
+                k: r1(v) for k, v in sorted(unused_by.items())}},
+            "blocked_minutes": {"by_project": {k: {"step": r1(v["step"]), "project": r1(v["project"]), "jobs": v["jobs"]}
+                                               for k, v in sorted(blocked.items())}},
+            "blocking_claims": {"by_agent": dict(sorted(claims_held.items()))},
+            "peak_share_median": med(shares),
+            "would": {k: len(v) for k, v in sorted(would.items())},
+            "did": {k: len(v) for k, v in sorted(did.items())}}
+
+
 def insights_compute(rows, hours, days, now_dt=None):
     """The insights document (schema in docs/METRICS.md) from history rows and rollup hours of the same window."""
     now_dt = now_dt or now()
@@ -16448,7 +17866,7 @@ def insights_compute(rows, hours, days, now_dt=None):
             "from": first_day.isoformat(), "to": now_dt.date().isoformat(), "jobs_per_day": jobs_per_day,
             "jobs_finished": sum(d["finished"] for d in jobs_per_day), "capacity": capacity, "waits": waits_doc,
             "outside_load": outside_doc, "machine_days": machine_daily(hours), "repeat_work": repeat_doc,
-            "recommendations": recs, "notes": notes}
+            "recommendations": recs, "notes": notes, "intake": insights_intake(rows)}
 
 
 def insights_report(days=14):
@@ -16477,12 +17895,23 @@ def insights(days=14, as_json=False):
         na(m["avail_gb_mean"]), na(m["avail_gb_lowest"]), pct(m["booked_memory_used_share"])))
     print("  waits: %d jobs waited %.0f min in all; by cause: %s" % (w["waited_jobs"], w["minutes"], ", ".join(
         "%s %.0f min" % (k, v["minutes"]) for k, v in w["by_cause"].items()) or "none"))
-    print("  load from outside Studio Lock: %s of heavy processor time (bypass rate), %s of all busy time; AI "
-          "runtimes: %s" % (pct(o["bypass_rate"]), pct(o["outside_share"]), ", ".join(
+    print("  heavy load outside Studio Lock's measured jobs (includes claims and the agents' own tools): %s of heavy "
+          "processor time; all load outside them: %s of busy time; AI runtimes: %s" % (
+              pct(o["bypass_rate"]), pct(o["outside_share"]), ", ".join(
               "%s %.1f core-hours" % kv for kv in o["ai_runtime_core_hours"].items()) or "none seen"))
     print("  repeat work (information only): %d commands run again on the same commit, %d extra runs, %.0f min; "
           "%d of them passed twice or more" % (rp["groups"], rp["repeat_runs"], rp["repeat_minutes"],
                                                rp["groups_passed_twice_or_more"]))
+    it = doc.get("intake") or {}
+    acc = (it.get("estimate_accuracy") or {}).get("by_layer") or {}
+    if acc or it.get("would") or it.get("did"):
+        print("  AI Intake: estimate error by layer (median): %s; booked but unused at peak: %.1f GB-hours; the "
+              "routing %s: %s" % (", ".join("%s %.0f%% (%d runs)" % (k, v["median_error_pct"], v["runs"])
+                                            for k, v in acc.items()) or "no runs yet",
+                                  (it.get("booked_unused_gb_hours") or {}).get("total") or 0.0,
+                                  "did" if it.get("did") else "would have done",
+                                  ", ".join("%s %d" % kv for kv in (it.get("did") or it.get("would") or {}).items())
+                                  or "nothing different"))
     if doc["recommendations"]:
         print("  what Studio Lock could change, biggest first (by the waiting minutes each touches):")
         for x in doc["recommendations"]:
@@ -18152,6 +19581,8 @@ def job_width(cfg, h, command=None):
             log_event("width_room_skipped", why="%s: %s" % (type(e).__name__, e))
         if full_by_room:
             width = m["cores"]
+    if _num(h.get("flex_width")):                       # --flex: booked narrower so it could start now
+        width, full_by_room = max(1, min(width, int(h["flex_width"]))), False
     w = {"n": width, "of": m["cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,
          "full_by_room": full_by_room, "vars": {k: str(width) for k in width_vars()}}
     if h.get("gpu_pin"):                                # several cards: the job sees the one it booked
@@ -18361,6 +19792,7 @@ GUARD_RESUME_GAP_SECONDS = 20
 GUARD_EFFECT_SECONDS = 45       # after a pause, the next waits this long: paging a paused job out takes a while
 RUNAWAY_PROCS = 200
 COMMIT_WHY = "the system's commit limit is almost full"
+COMMIT_TIGHT_WHY = "the commit limit is nearly full"
 RELIEF_MINUTES = 10
 RELIEF_QUIET_SECONDS = 30       # a model server counts as idle after this long with almost no processor use
 _RELIEF = {}
@@ -18383,9 +19815,10 @@ def guard_memory():
     fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")      # tests: "...,avail=2,total=64,pressure=critical,swap=3"
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
-        return {"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
-                "pressure": d.get("pressure"), "swap_gb": float(d["swap"]) if "swap" in d else None,
-                "low": d.get("low") == "1"}
+        return dict({"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
+                     "pressure": d.get("pressure"), "swap_gb": float(d["swap"]) if "swap" in d else None,
+                     "low": d.get("low") == "1"}, **{k + "_gb": float(d[k]) for k in ("commit_free", "commit_used",
+                                                                                      "commit_limit") if k in d})
     ms = dict(mem_state(), swap_gb=None, low=False)
     try:
         if IS_WIN:
@@ -18407,15 +19840,35 @@ def guard_memory():
     return ms
 
 
+def commit_numbers(ms, mark):
+    """The measured numbers behind a commit-limit reason (every wait names them): ": 58.2 GB of a 64.0 GB commit
+    limit used (90.9%, over the 85% mark)", or "" when the reading has none. Never "; " (reasons are joined by it)."""
+    used, lim = _num(ms.get("commit_used_gb")), _num(ms.get("commit_limit_gb"))
+    if used is None and lim and _num(ms.get("commit_free_gb")) is not None:
+        used = max(0.0, lim - ms["commit_free_gb"])
+    if used is None or not lim:
+        return ""
+    return ": %.1f GB of a %.1f GB commit limit used (%.1f%%, over the %d%% mark)" % (used, lim, 100 * used / lim,
+                                                                                     mark)
+
+
+def commit_why(why):
+    """Is this one reason (or every reason of a "; " joined list) about the commit limit alone?"""
+    parts = [x for x in (why or "").split("; ") if x]
+    return bool(parts) and all(x.startswith((COMMIT_WHY, COMMIT_TIGHT_WHY)) for x in parts)
+
+
 def pressure_level(ms, st, tnow):
     """("normal" | "tight" | "critical", why or None). Swap growth counts too: the pressure level alone has been
     seen to stay "normal" while a Mac swapped itself to a standstill."""
     crit, tight = [], []
     commit = IS_WIN and ms.get("commit_free_gb") is not None    # Windows' pressure is how full the commit limit is
     if ms.get("pressure") == "critical":
-        crit.append(COMMIT_WHY if commit else "the system reports critical memory pressure")
+        crit.append(COMMIT_WHY + commit_numbers(ms, COMMIT_CRITICAL_PCT) if commit else
+                    "the system reports critical memory pressure")
     elif ms.get("pressure") == "warning":
-        tight.append("the commit limit is nearly full" if commit else "the system reports memory pressure")
+        tight.append(COMMIT_TIGHT_WHY + commit_numbers(ms, COMMIT_TIGHT_PCT) if commit else
+                     "the system reports memory pressure")
     if ms.get("low"):
         crit.append("Windows reports low memory")
     tot, av = ms.get("total_gb"), ms.get("avail_gb")
@@ -18432,7 +19885,7 @@ def pressure_level(ms, st, tnow):
             crit.append("swap grew %.1f GB in a minute" % grew)
         elif grew >= 0.25:
             tight.append("swap grew %.1f GB in a minute" % grew)
-    crit.sort(key=lambda w: w == COMMIT_WHY)            # commit last: alone it only holds new starts (pausing a job
+    crit.sort(key=commit_why)                           # commit last: alone it only holds new starts (pausing a job
     return ("critical" if crit else "tight" if tight else "normal"), "; ".join(crit or tight) or None   # never
     #                                                     lowers the commit charge)
 
@@ -18761,17 +20214,19 @@ def _guard_tick(force, startup, cfg, own=False):
                   **({"helped": mb > before} if mb is not None and before is not None else {}))
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
     waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
-    commit_only = (why or "") in (COMMIT_WHY, "the commit limit is nearly full")   # pausing never lowers commit
+    commit_only = commit_why(why)                       # pausing never lowers commit
     if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (
             fast and level != "normal" and not commit_only)):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
                  if h["id"] not in paused and h["id"] not in guard_allowed()]            # job that grows
         if cands:
-            def rank(h):
-                r = growth(h["id"])[0]
-                return (bool(h.get("gpu")), r <= 0.05, LEVELS.index(level_of(h, pr)[0]), -r,
-                        -float(h.get("mem_gb") or 0))
-            v = min(cands, key=rank)
+            routed = intake_routing_on(cfg, pr)         # --pausable no: another job is paused first (still never
+            v = guard_pick(cands, lambda h: growth(h["id"])[0], pr, routed)   # stopped); off: only written down
+            if not routed:
+                alt = guard_pick(cands, lambda h: growth(h["id"])[0], pr, True)
+                if alt is not v:
+                    intake_would("pause_other", v, "%s's %r said --pausable no; %s's %r would be paused instead" % (
+                        v.get("owner"), v.get("job"), alt.get("owner"), alt.get("job")), instead=alt.get("job"))
             r, n = growth(v["id"])
             reason = "the computer was critically short of memory (%s) and this job %s" % (
                 why or "its processes multiplied", "added %d processes in a minute" % n if v in fast else
@@ -18811,6 +20266,17 @@ def _guard_tick(force, startup, cfg, own=False):
         write_json(person_path("paused.json"), {"items": keep})
     write_json(person_path("guard.json"), st)
     return st, marks
+
+
+def guard_pick(cands, rate, pr, routed=False):
+    """The job the memory guard pauses: graphics jobs last, then the ones not growing, then by priority (lowest
+    first), fastest growing, largest. While intake_routing is on, a job that said --pausable no comes after every
+    other (it can still be paused when it is the only one: the guard never stops a job). `rate(h)`: GB a minute."""
+    def rank(h):
+        r = rate(h)
+        return ((routed and bool(h.get("pausable_no"))), bool(h.get("gpu")), r <= 0.05,
+                LEVELS.index(level_of(h, pr)[0]), -r, -float(h.get("mem_gb") or 0))
+    return min(cands, key=rank)
 
 
 def _relief_sample(t, st, tnow):
@@ -19538,6 +21004,13 @@ PHONE_TAILSCALE = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 PHONE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 PHONE_PAIR_RE = re.compile(r"^[0-9a-f]{16}$")
 PHONE_OFF_TEXT = "Phone link is off"
+PHONE_WEB_PORT = 47824                    # the page for a phone's own browser, on the private overlay network only
+PHONE_WEB_PAIR_SECONDS = 300              # a pairing code in the link works once, for 5 minutes
+PHONE_WEB_MAX = 16                        # phones paired this way
+PHONE_WEB_TICK = 5.0                      # how often the listener looks at the overlay address and the paired list
+PHONE_WEB_PAIRS_PER_MINUTE = 20           # pairing tries one listener answers in a minute (a code has 256 bits)
+PHONE_WEB_KEY_RE = re.compile(r"^([0-9a-f]{32})\.([A-Za-z0-9_-]{43})$")
+PHONE_WEB_CODE_RE = re.compile(r"^([0-9a-f]{16})\.([A-Za-z0-9_-]{43})$")
 
 
 def phone_support():
@@ -19584,7 +21057,7 @@ def b64url(raw):
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-PHONE_DEFAULT = {"on": False, "port": PHONE_PORT, "devices": [], "pairing": None}
+PHONE_DEFAULT = {"on": False, "port": PHONE_PORT, "devices": [], "pairing": None, "browsers": [], "web_pairing": None}
 
 
 def _phone_sig(key, data):
@@ -19594,9 +21067,18 @@ def _phone_sig(key, data):
 
 def _phone_clean(data):
     """phones.json's data in its one shape; anything else is dropped."""
-    d = dict(PHONE_DEFAULT, devices=[], pairing=None)
+    d = dict(PHONE_DEFAULT, devices=[], pairing=None, browsers=[], web_pairing=None)
     if not isinstance(data, dict):
         return d
+    for x in data.get("browsers") or []:                # phones that open the page in their browser (PhoneWeb)
+        if isinstance(x, dict) and isinstance(x.get("id"), str) and PHONE_ID_RE.match(x["id"]) and \
+                not any(y["id"] == x["id"] for y in d["browsers"]) and len(d["browsers"]) < PHONE_WEB_MAX:
+            d["browsers"].append({"id": x["id"], "name": phone_name(x.get("name")),
+                                  "paired": x.get("paired") if isinstance(x.get("paired"), str) else None})
+    wp = data.get("web_pairing")
+    if isinstance(wp, dict) and isinstance(wp.get("id"), str) and PHONE_PAIR_RE.match(wp["id"]) and \
+            isinstance(wp.get("expires"), int) and not isinstance(wp.get("expires"), bool):
+        d["web_pairing"] = {"id": wp["id"], "expires": wp["expires"], "used": wp.get("used") is True}
     d["on"] = data.get("on") is True
     p = data.get("port")
     d["port"] = p if isinstance(p, int) and not isinstance(p, bool) and 1024 <= p <= 65535 else PHONE_PORT
@@ -20508,6 +21990,225 @@ def phone_paired_line(name, device_id):
             "phone? Forget it\" on the dashboard)." % (name, device_id[:8]))
 
 
+# ---------------------------------------------------------------- a phone's own browser, no app (PhoneWeb)
+# Karim, Dec 18: "I shouldn't have to switch on Phone Link. It should just work... they should still be able to view
+# it even if it's just a link in the browser". "Open on your phone" on the dashboard shows a QR code holding a link
+# to this computer's address on a private overlay network (Tailscale), with a one-time pairing code after the "#"
+# (a browser never sends that part to any server). The phone's browser trades the code, once and within 5 minutes,
+# for a lasting key of its own, kept in that browser; every later request carries it. Studio Lock listens for this
+# only on the overlay network's own address (never 0.0.0.0, never the home network or the internet), and only while
+# a phone is paired or a code is open. Tailscale (WireGuard) encrypts the way between the phone and the computer;
+# the key decides who may ask. Showing a code needs the person: a Studio Lock box on their own screen says Yes, or a
+# page they proved at the reorder console, or `studio_lock phone web` in their own terminal. A paired phone sees the
+# same dashboard and may reorder the line and ask for less (I'm using it, Pause new jobs), like a Phone link phone;
+# giving agents more room, Undo of a switch and Break the glass stay at the computer.
+
+def phone_web_ts4():
+    """This computer's Tailscale IPv4 address, or None: the source address of the route to Tailscale's own resolver
+    (100.100.100.100), and only when it differs from the source of the default route (192.0.2.1). On a carrier or
+    hotspot that hands out 100.64.0.0/10 itself, the two are the same address (no tunnel): then None, and only the
+    fd7a address is used. Route lookups only (a UDP socket's connect() picks a route; no packet leaves). Tests:
+    STUDIO_LOCK_FAKE_PHONE_ROUTES "default=A,tailscale=B", or else the fake address list's first IPv4 address is the
+    default route's and its first 100.64.0.0/10 address the Tailscale route's."""
+    import ipaddress
+    v4 = ipaddress.ip_network(PHONE_TAILSCALE[0])
+    fake, routes = pinned_reading("STUDIO_LOCK_FAKE_PHONE_ROUTES"), {}
+    if fake is not None:
+        routes = dict(x.split("=", 1) for x in fake.split(",") if "=" in x)
+    elif pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS") is not None:
+        fours = [a for a in map(_phone_addr, _local_addresses()) if a is not None and a.version == 4]
+        routes = {"default": str(fours[0]) if fours else None,
+                  "tailscale": next((str(a) for a in fours if a in v4), None)}
+    else:
+        for name, target in (("default", "192.0.2.1"), ("tailscale", "100.100.100.100")):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect((target, 9))
+                    routes[name] = s.getsockname()[0]
+            except OSError:
+                routes[name] = None
+    ts, dflt = _phone_addr(routes.get("tailscale")), _phone_addr(routes.get("default"))
+    if ts is None or ts.version != 4 or ts not in v4 or ts == dflt:
+        return None
+    return str(ts)
+
+
+def phone_web_addr_ok(addr, tailscale=None, ts4=None):
+    """May the phone page listen on (and answer) this address? Only a private overlay network's own address:
+    Tailscale's IPv6 range always (no internet provider hands it out), and an IPv4 address in 100.64.0.0/10 only when
+    this computer runs Tailscale and it is the address Tailscale's own route uses, not the default route's
+    (phone_web_ts4: internet providers share that range between customers too). Never 0.0.0.0 or ::, a loopback,
+    link-local, home network or public address. `ts4`: the Tailscale IPv4 address when already known."""
+    import ipaddress
+    a = _phone_addr(addr)
+    if a is None or a.is_unspecified or a.is_loopback or a.is_link_local or a.is_multicast:
+        return False
+    v4, v6 = (ipaddress.ip_network(x) for x in PHONE_TAILSCALE)
+    if a.version == 6:
+        return a in v6
+    if a not in v4 or not (tailscale_here() if tailscale is None else tailscale):
+        return False
+    return str(a) == (phone_web_ts4() if ts4 is None else ts4)
+
+
+def phone_web_addresses():
+    """This computer's own addresses on a private overlay network, IPv4 first, or [] when there is none. Found from
+    the system's address list and route lookups only: no packet is sent, no admin rights, no tailscale command."""
+    ts, ts4, seen, out = tailscale_here(), phone_web_ts4() or "", set(), []
+    for x in _local_addresses():
+        a = _phone_addr(x)
+        if a is None or a in seen or not phone_web_addr_ok(str(a), ts, ts4):
+            continue
+        seen.add(a)
+        out.append(a)
+    return [str(a) for a in sorted(out, key=lambda a: a.version)][:4]
+
+
+_OWN_ADDRS = {}
+
+
+def phone_web_peer_ok(ip):
+    """May this source address talk to the phone page? Only another device on the overlay network: an address in
+    Tailscale's ranges that is not one of this computer's own (a program on this computer reaching the overlay
+    address would come from one of them; it could pair itself with a code meant for the person's phone). This
+    computer's addresses are looked up again at most every 5 seconds."""
+    import ipaddress
+    a = _phone_addr(ip)
+    if a is None or not any(a.version == n.version and a in n for n in map(ipaddress.ip_network, PHONE_TAILSCALE)):
+        return False
+    t = time.monotonic()
+    if _OWN_ADDRS.get("fake") != pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS") or \
+            not 0 <= t - _OWN_ADDRS.get("t", -1e9) < 5:
+        own = {x for x in map(_phone_addr, _local_addresses()) if x is not None}
+        _OWN_ADDRS.update(t=t, own=own, fake=pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS"))
+    return a not in _OWN_ADDRS["own"]
+
+
+def phone_web_hostport(addr, port=PHONE_WEB_PORT):
+    a = _phone_addr(addr)
+    return ("[%s]:%d" if a is not None and a.version == 6 else "%s:%d") % (a if a is not None else addr, port)
+
+
+def phone_web_link(addr, code, port=PHONE_WEB_PORT):
+    """The link in the QR code. The code is after "#": a browser keeps that part to itself (never in a request, a
+    server's log or a Referer header)."""
+    return "http://%s/#p=%s" % (phone_web_hostport(addr, port), code)
+
+
+def phone_web_key(device_id, key=None):
+    """A paired browser's lasting key, derived from person.key (no other secret is stored), or None."""
+    raw = phone_secret(b"browser key", device_id, key=key)
+    return b64url(raw) if raw else None
+
+
+def phone_web_code_secret(wp, key=None):
+    raw = phone_secret(b"browser pairing", wp["id"], wp["expires"], key=key)
+    return b64url(raw) if raw else None
+
+
+def phone_web_open_pairing(by="the person"):
+    """A new pairing code (the caller has the person's yes): {"id", "expires", "code"}, or None when 16 phones are
+    paired already. A code still open is replaced; only the newest works."""
+    wp = {"id": secrets.token_hex(8), "expires": int(time.time()) + PHONE_WEB_PAIR_SECONDS, "used": False}
+
+    def go(d):
+        if len(d["browsers"]) >= PHONE_WEB_MAX:
+            return False
+        d["web_pairing"] = dict(wp)
+        return True
+    if not change_phones(go):
+        return None
+    log_event("phone", action="web_pairing_open")
+    audit("phone", "a code to open Studio Lock in a phone's browser, for 5 minutes", by=by)
+    return dict(wp, code="%s.%s" % (wp["id"], phone_web_code_secret(wp)))
+
+
+def phone_web_pair(code, name):
+    """A phone's browser trades the code from its link for a lasting key: (HTTP status, answer). The code works once
+    and only until it expires; a wrong code and an unknown one get the same answer."""
+    import hmac
+    m = PHONE_WEB_CODE_RE.match(str(code or ""))
+    if not m:
+        return 400, {"error": "bad_code", "text": "That link isn't a Studio Lock pairing link."}
+    pid, sec = m.groups()
+    got = {}
+
+    def go(d):
+        wp = d["web_pairing"]
+        want = phone_web_code_secret(wp) if wp and wp["id"] == pid else None
+        if not want or not hmac.compare_digest(sec.encode("ascii"), want.encode("ascii")):
+            got.update(code=404, error="unknown")
+        elif wp["used"]:
+            got.update(code=409, error="code_used")
+        elif time.time() >= wp["expires"]:
+            got.update(code=410, error="expired")
+        elif len(d["browsers"]) >= PHONE_WEB_MAX:
+            got.update(code=409, error="too_many_phones")
+        else:
+            wp["used"] = True
+            dev = {"id": secrets.token_hex(16), "name": phone_name(name), "paired": iso()}
+            d["browsers"].append(dev)
+            got.update(code=200, device=dev)
+    if not os.path.lexists(person_path("phones.json")):
+        return 404, {"error": "unknown", "text": PHONE_WEB_TEXT["unknown"]}
+    change_phones(go)
+    if got["code"] != 200:
+        return got["code"], {"error": got["error"], "text": PHONE_WEB_TEXT[got["error"]]}
+    dev = got["device"]
+    log_event("phone", action="web_paired", device=dev["id"][:8])
+    audit("phone", "a phone's browser paired: %s (%s)" % (dev["name"], dev["id"][:8]), by="the person's link")
+    return 200, {"device": {"id": dev["id"], "name": dev["name"]},
+                 "key": "%s.%s" % (dev["id"], phone_web_key(dev["id"]))}
+
+
+PHONE_WEB_TEXT = {"unknown": "This pairing link isn't valid. On your computer, click Open on your phone for a new one.",
+                  "code_used": "This link was already used by another device. Check the Studio Lock page on your "
+                               "computer: remove any phone you don't know.",
+                  "expired": "This link expired. On your computer, click Open on your phone for a new one.",
+                  "too_many_phones": "16 phones are paired already. Remove one on your computer first."}
+
+
+def phone_web_device(value):
+    """The paired browser a request's x-studio-device header names and proves, or None. Read from the signed
+    phones.json on every request, so a removed phone is refused at once."""
+    import hmac
+    m = PHONE_WEB_KEY_RE.match(str(value or "").strip())
+    if not m:
+        return None
+    did, k = m.groups()
+    dev = next((x for x in load_phones()["data"]["browsers"] if x["id"] == did), None)
+    want = phone_web_key(did) if dev else None
+    return dev if want and hmac.compare_digest(k.encode("ascii"), want.encode("ascii")) else None
+
+
+def phone_web_forget(device_id, by=None):
+    """Remove a phone's browser: its key is refused from the next request on. Returns its entry, or None."""
+    def go(d):
+        hit = next((y for y in d["browsers"] if y["id"] == device_id), None)
+        d["browsers"] = [y for y in d["browsers"] if y["id"] != device_id]
+        return hit
+    if not os.path.lexists(person_path("phones.json")):
+        return None
+    hit = change_phones(go)
+    if hit:
+        log_event("phone", action="web_forgot", device=device_id[:8], by=by)
+        audit("phone", "a phone's browser was removed: %s (%s)" % (hit["name"], device_id[:8]), by=by)
+    return hit
+
+
+def phone_web_view():
+    """For the dashboard's phone card: the overlay address if any, the paired browsers, and whether a code is open
+    (never the code itself)."""
+    d = load_phones()["data"]
+    wp = d["web_pairing"]
+    addrs = phone_web_addresses()
+    return {"addresses": addrs, "port": PHONE_WEB_PORT, "private_network": bool(addrs),
+            "phones": [dict(x) for x in d["browsers"]],
+            "code": {"open": bool(wp and not wp["used"] and time.time() < wp["expires"]),
+                     "used": bool(wp and wp["used"]),
+                     "expires": iso(datetime.datetime.fromtimestamp(wp["expires"]).astimezone()) if wp else None}}
+
+
 def phone_pairing_view(cfg, pa, hosts=None):
     """The pairing link and its QR code."""
     ident = machine_identity(cfg)
@@ -20549,6 +22250,11 @@ def phone_command(a, cp):
                                              isinstance(seen.get(x["id"]), str) else ""))
         if not d["devices"]:
             print("  No phones paired. Pair one with `studio_lock phone pair` in your own terminal.")
+        if d["browsers"]:
+            print("Phones that open Studio Lock in their browser (over your private Tailscale network):")
+        for x in d["browsers"]:
+            print("  %-24s %s  paired %s" % (x["name"], x["id"][:8], local_text(x["paired"]) if x["paired"] else
+                                            "(unknown)"))
         why = phone_support()
         if why and d["on"]:
             print("  NOTE: %s, so this computer doesn't answer phones now." % why)
@@ -20565,18 +22271,26 @@ def phone_command(a, cp):
         return 0
     if act == "forget":
         key = (a.target or "").strip()
-        hits = [x for x in d["devices"] if x["id"] == key or (len(key) >= 6 and x["id"].startswith(key))] or \
-            [x for x in d["devices"] if x["name"].lower() == key.lower()]
+        every = d["devices"] + d["browsers"]
+        hits = [x for x in every if x["id"] == key or (len(key) >= 6 and x["id"].startswith(key))] or \
+            [x for x in every if x["name"].lower() == key.lower()]
         if len(hits) != 1:
             print("studio_lock: %s. `studio_lock phone list` shows each phone's name and id." % (
                 "no paired phone is called %r" % key if not hits else "several phones are called %r: use the id" %
                 key))
             return 1
         gone = hits[0]["id"]
+        if any(x["id"] == gone for x in d["browsers"]):
+            phone_web_forget(gone, by="the terminal")
+            print("studio_lock: removed %s (%s): its browser is refused from its next request on." % (
+                hits[0]["name"], gone[:8]))
+            return 0
         phone_forget(gone)
         print("studio_lock: forgot %s (%s): it can't connect any more, and a connection it has now ends within "
               "seconds." % (hits[0]["name"], gone[:8]))
         return 0
+    if act == "web":                                    # a phone's own browser: needs no TLS-PSK, so any Python 3
+        return phone_web_cli(cp)
     why = phone_support()
     if why:
         print("studio_lock: %s. Everything else in Studio Lock works on this Python." % why)
@@ -20689,16 +22403,19 @@ class DashPhone:
     def __init__(self, cfg_path):
         self.cfg_path = cfg_path
         self.host = PhoneHost(cfg_path, "dashboard")
+        self.web = PhoneWeb(cfg_path, "dashboard")       # a phone's own browser, on the private overlay network
         self.lock = threading.Lock()
         self.pairing, self.gen, self.flow_stop = {"state": None}, 0, threading.Event()
 
     def start(self):
         self.host.start()
+        self.web.start()
         return self
 
     def stop(self):
         self.close()
         self.host.stop()
+        self.web.stop()
 
     def close(self):
         """End a pairing this page opened (the dashboard stops, or restarts on new code)."""
@@ -20820,6 +22537,133 @@ class DashPhone:
         return found
 
 
+class PhoneWeb:
+    """The listener for paired phones' browsers. It looks every few seconds: while a phone's browser is paired or a
+    pairing code is open, and this computer has an address on a private overlay network (Tailscale), it serves the
+    dashboard on that address only (PHONE_WEB_PORT), and on no other; otherwise nothing is open. Run by the dashboard,
+    the background service and `phone web`; whichever binds first answers, the others leave it alone."""
+
+    def __init__(self, cfg_path, by, touch=None):
+        self.cfg_path, self.by, self.touch, self.port = cfg_path, by, touch, PHONE_WEB_PORT
+        self.servers, self.lock = {}, threading.Lock()
+        self.stopped, self.wake, self.thread = threading.Event(), threading.Event(), None
+
+    @staticmethod
+    def wanted():
+        d = load_phones()["data"]
+        wp = d["web_pairing"]
+        return bool(d["browsers"]) or bool(wp and not wp["used"] and time.time() < wp["expires"])
+
+    @property
+    def listening(self):
+        with self.lock:
+            return sorted(self.servers)
+
+    def refresh(self):
+        """Open or close listeners to match what is wanted now. Returns the addresses this process listens on."""
+        try:
+            addrs = phone_web_addresses() if not self.stopped.is_set() and self.wanted() else []
+        except Exception as e:                          # a broken phones.json or address list: nothing open
+            log_event("phone", action="web_skipped", why="%s: %s" % (type(e).__name__, e))
+            addrs = []
+        with self.lock:
+            for a in [a for a in self.servers if a not in addrs]:
+                self._close(a)
+            for a in addrs:
+                if a not in self.servers:
+                    try:
+                        self.servers[a] = self._open(a)
+                    except (OSError, ValueError):       # another Studio Lock process answers there, or it went away
+                        pass
+            return sorted(self.servers)
+
+    def _open(self, addr):
+        if not phone_web_addr_ok(addr):
+            raise ValueError("not a private overlay network address: %s" % addr)
+        srv = dashboard_server(self.cfg_path, self.port, secrets.token_urlsafe(24), {"on": False},
+                               remote={"addr": addr}, touch=lambda sid: self.touch and self.touch(sid))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        log_event("phone", action="web_listening", by=self.by, port=self.port)
+        return srv
+
+    def _close(self, addr):
+        srv = self.servers.pop(addr, None)
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+            log_event("phone", action="web_closed", by=self.by)
+
+    def poke(self):
+        self.wake.set()
+
+    def loop(self):
+        while not self.stopped.is_set():
+            self.refresh()
+            self.wake.wait(PHONE_WEB_TICK)
+            self.wake.clear()
+
+    def start(self):
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.stopped.set()
+        self.wake.set()
+        with self.lock:
+            for a in list(self.servers):
+                self._close(a)
+
+
+def phone_web_cli(cp):
+    """`phone web`: the person, in their own terminal, opens Studio Lock in a phone's browser: a link and its QR code
+    here, answered while this runs (or by the dashboard or the service)."""
+    addrs = phone_web_addresses()
+    if not addrs:
+        print("studio_lock: " + PHONE_WEB_SETUP)
+        return 1
+    ok, no = person_confirms("a phone's browser may pair with Studio Lock in the next 5 minutes (this computer "
+                             "answers it on your private Tailscale network only)", does="opens Studio Lock on a phone")
+    if not ok:
+        print("studio_lock: not changed: %s." % no)
+        return 1
+    before = {x["id"] for x in load_phones()["data"]["browsers"]}
+    wp = phone_web_open_pairing()
+    if wp is None:
+        print("studio_lock: 16 phones are paired already. Remove one with `studio_lock phone forget NAME` first.")
+        return 1
+    web = PhoneWeb(cp, "phone web").start()
+    link = phone_web_link(addrs[0], wp["code"])
+    print(qr_text(qr_matrix(link.encode("utf-8"))))
+    print("Scan this with your phone's camera (Tailscale on, on the phone too). It works once, for 5 minutes.")
+    print("Or open this on the phone: %s" % link, flush=True)
+    try:
+        while time.time() < wp["expires"] + 2:
+            new = [x for x in load_phones()["data"]["browsers"] if x["id"] not in before]
+            if new:
+                print("studio_lock: Paired: %s, just now. Not your phone? Run `studio_lock phone forget %s`." % (
+                    new[0]["name"], new[0]["id"][:8]), flush=True)
+                print("Your phone keeps working while the dashboard or the background service runs. Ctrl+C here "
+                      "stops answering from this terminal.", flush=True)
+                while True:
+                    time.sleep(1)
+            time.sleep(0.5)
+        print("studio_lock: the code expired unused. Run `studio_lock phone web` again for a new one.")
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        web.stop()
+
+
+PHONE_WEB_SETUP = ("No private network found on this computer, so Studio Lock won't open a link to it (it never "
+                   "opens one on your Wi-Fi or the internet). One-time setup: install Tailscale on this computer and "
+                   "on your phone and sign in to the same account on both (tailscale.com). Then try again.")
+
+
 AGENT_HELP = """Studio Lock shares this computer between several AI agents and the person using it. Run every heavy
 command (builds, test suites, renders, local AI models, installs to a phone) through it, so jobs take turns and the
 computer stays usable. It never stops a job by itself (only the person can, by breaking the glass). If memory runs
@@ -20857,6 +22701,23 @@ person is away) or --ready-by 17:00. High and Urgent priorities are set only by 
 object per Studio Lock line.
 When you know them, say which tool, model and effort level you are, so the person can compare agents on real
 numbers: --agent codex --model gpt-5 --effort high (or STUDIO_LOCK_AGENT, STUDIO_LOCK_MODEL, STUDIO_LOCK_EFFORT).
+
+The AI Intake Form: tell Studio Lock what you know when you ask for a turn (run, start, claim, or the MCP tool's
+fields of the same names). Every field is optional, a job is never refused for leaving one out, and the reply names
+what was missing.
+  --mem GB, --gpu-mem GB     memory and graphics memory the job will use
+  --minutes N                how long it will run
+  --estimate guess|measured  whether those numbers are guesses or measured
+  --model-file PATH          a local AI model file or folder the job loads (repeatable); only its size on disk is read
+  --blocking none|step|project   what waits on this job: nothing, your next step, or all your work in this project.
+                             It is checked: a "project" job is trusted less if you start other Studio Lock work in
+                             that project while it waits
+  --flex WIDTH               it may run that many cores wide (narrower) to start sooner
+  --pausable yes|no          yes: it may be paused (never stopped) for the person's urgent work; no: if memory runs
+                             critically short, another job is paused first
+  --ready-by HH:MM, --agent, --model, --effort   as above
+Studio Lock learns from what really happens: your numbers are checked against the measured ones, per agent and
+project, and the person sees how close they came.
 
 Integrating with a dashboard ("put Studio Lock on my dashboard"): read INTEGRATE.md first (beside this file, or
 https://github.com/karimabaz/studio-lock/blob/main/INTEGRATE.md). Studio Lock runs no integration code: dashboards
@@ -20936,10 +22797,37 @@ the computer stays usable. Below, `studio_lock` stands for `{how}`.
   --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
 - Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
   `studio_lock setup` and start a new session; never run the job some other way to get around it.
+- The AI Intake Form: tell Studio Lock what you know when you ask for a turn. Every field is optional, a job is
+  never refused for leaving one out, and the reply names what was missing: `--mem GB` and `--gpu-mem GB` (memory the
+  job will use), `--minutes N`, `--estimate guess|measured` (are those numbers guesses or measured?), `--model-file
+  PATH` (a local AI model the job loads, repeatable; only its size on disk is read), `--blocking none|step|project`
+  (what waits on this job: nothing, your next step, or all your work in this project; it is checked, so say project
+  only when you will start nothing else there meanwhile), `--flex WIDTH` (it may run that many cores wide to start
+  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
 another agent's job or get around a busy answer: those belong to the person at this computer."""
+
+SETUP_GUIDE_V3 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
+(builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
+the computer stays usable. Below, `studio_lock` stands for `{how}`.
+
+- `studio_lock run -- <command>` runs the command when there is room, with its own output and exit code. Exit 75
+  means busy: read the reason it prints, do other work, then run the same command again later.
+- `studio_lock start -- <command>` returns at once with a ticket, and the job runs by itself when its turn comes.
+  Then `studio_lock ticket status <ticket> --wait 40` (exit 75: not finished yet, ask again). Never start the same
+  command twice while its ticket waits or runs.
+- `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
+- `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
+  makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
+  --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
+- Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
+  `studio_lock setup` and start a new session; never run the job some other way to get around it.
+
+Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
+Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
+another agent's job or get around a busy answer: those belong to the person at this computer."""   # setup's text of Dec 17 and 18, 2026 (recognized and refreshed)
 
 SETUP_GUIDE_V2 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
 (builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
@@ -21168,7 +23056,7 @@ def setup_is_template(fmt, text):
     it. Line endings don't matter."""
     if fmt not in _TEMPLATES:
         rows = []
-        for guide in (SETUP_GUIDE, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
+        for guide in (SETUP_GUIDE, SETUP_GUIDE_V3, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
             g = guide.format(how=_HOW_SLOT)
             if fmt == "block":
                 t = "\n".join([SETUP_BLOCK_BEGIN] + ("## Studio Lock: this computer is shared\n\n" + g).split("\n") +
@@ -25426,7 +27314,7 @@ class BenchBooking:
             os.environ["STUDIO_LOCK_CORES"] = str(int(cores))
         if memory_gb:
             os.environ["STUDIO_LOCK_MEMORY_GB"] = "%.3f" % float(memory_gb)
-        for d in (_PLAN, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
+        for d in (_PLAN, _PLAN_STUDY, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
             d.clear()
         _BENCH.update(on=True, presence="active" if present else "away")
         write_json(os.path.join(self.dir, "config.json"), {"auto_detect": False, "service_autostart": False,
@@ -25467,7 +27355,7 @@ class BenchBooking:
             if k.startswith("STUDIO_LOCK"):
                 del os.environ[k]
         os.environ.update(self.saved)
-        for d in (_PLAN, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
+        for d in (_PLAN, _PLAN_STUDY, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
             d.clear()
         shutil.rmtree(self.dir, ignore_errors=True)     # the bench's own temporary folder
 
@@ -26309,8 +28197,21 @@ def main(argv=None):
                        "is away or the computer is idle, never several at once")
         p.add_argument("--ready-by", help="when the result is needed (HH:MM, or a date and time); it moves up as "
                        "the time nears")
-        p.add_argument("--pausable", action="store_true", help="may be paused (never stopped) while the person's "
-                       "High or Urgent work needs the room; it resumes by itself (overnight jobs are pausable)")
+        p.add_argument("--pausable", nargs="?", const=True, metavar="yes|no", help="yes (or the flag alone): may "
+                       "be paused (never stopped) while the person's High or Urgent work needs the room; it resumes by "
+                       "itself (overnight jobs are pausable). no: if memory runs critically short, the memory guard "
+                       "pauses another job first")
+        # The AI Intake Form (Dec 17, 2026): every field is optional; a job is never refused for leaving one out.
+        p.add_argument("--gpu-mem", dest="gpu_mem", type=_count(float, "--gpu-mem", 0.0), metavar="GB",
+                       help="graphics memory in GB the job will use, if you know it")
+        p.add_argument("--estimate", choices=INTAKE_ESTIMATES, help="whether your --mem, --gpu-mem and --minutes "
+                       "are a guess or were measured")
+        p.add_argument("--model-file", dest="model_file", action="append", metavar="PATH", help="a local AI model "
+                       "file (or folder) the job loads (repeatable); Studio Lock reads only its size on disk")
+        p.add_argument("--blocking", choices=INTAKE_BLOCKING, help="what waits on this job: none (you have other "
+                       "work), step (your next step), project (all your work in this project)")
+        p.add_argument("--flex", type=_count(int, "--flex", 1), metavar="WIDTH", help="the job may run this many "
+                       "cores wide (narrower) to start sooner")
         p.add_argument("--agent", dest="report_agent", metavar="TOOL", help="the agent tool you are (claude, codex, "
                        "antigravity...), for the person's comparisons (default: $STUDIO_LOCK_AGENT, else detected)")
         p.add_argument("--model", dest="report_model", help="the model you run on, if you know it (default: "
@@ -26359,6 +28260,7 @@ def main(argv=None):
                             "                             (an owner or type level applies to any job that names it)\n"
                             "set hours 22-6 LEVEL         a level for jobs waiting in those hours\n"
                             "set ready-by LEVEL           a level for jobs within an hour of their ready-by time\n"
+                            "set size NAME GB             pin a waiting job's memory size (wins over every estimate)\n"
                             "clear KIND [KEY]             remove one\n"
                             "mode auto|my-order           Auto scores every job; My order uses only your values\n"
                             "nudge FIRST --before SECOND  move one waiting job ahead of another (and teach Auto)\n"
@@ -26395,7 +28297,9 @@ def main(argv=None):
     for name, what in (("presence", "notice when you are at the computer (on) and keep more for you; new starts only"),
                        ("observe", "observe-only: write down what Studio Lock would do by itself, do none of it "
                                    "(until 72h, 3d or a date: then it goes live by itself)"),
-                       ("width", "size each job's worker count to its share (on), or leave every tool's own")):
+                       ("width", "size each job's worker count to its share (on), or leave every tool's own"),
+                       ("intake-routing", "let the AI Intake Form change the order, holds, --flex and --pausable no "
+                                          "(on, the default), or only write down what it would do (off)")):
         x = sub.add_parser(name, help=what + " (confirmed at your terminal)")
         x.add_argument("value", choices=["on", "off", "until"] if name == "observe" else ["on", "off"])
         if name == "observe":
@@ -26467,10 +28371,12 @@ def main(argv=None):
                             "off                          close it: no port, nothing sent (phones are kept)\n"
                             "list                         the paired phones\n"
                             "forget NAME|ID               that phone can't connect any more (at once)\n"
+                            "web                          open Studio Lock in a phone's browser, no app: a link and QR "
+                            "code over your private Tailscale network (once, 5 minutes)\n"
                             "serve                        answer paired phones while this runs (the dashboard and "
                             "the service do too)\n"
                             "Off by default. Needs Python 3.13 or newer. The protocol: PHONE-LINK.md."))
-    ph.add_argument("action", choices=["pair", "on", "off", "list", "forget", "serve"])
+    ph.add_argument("action", choices=["pair", "on", "off", "list", "forget", "serve", "web"])
     ph.add_argument("target", nargs="?", help="with forget: the phone's name or id")
     ph.add_argument("--port", type=int, help="with pair: the port to listen on (default %d)" % PHONE_PORT)
     ph.add_argument("--host", action="append", help="with pair: an address of this computer to put in the code "
@@ -26575,6 +28481,9 @@ def main(argv=None):
             a.ready_by = parse_ready_by(a.ready_by)
         except ValueError as e:
             ap.error(str(e))
+    if a.cmd in ("run", "start", "claim"):
+        pausable_flag(a)                                # --pausable phone: the flag alone, then a device name
+        a.intake, a.intake_notes = intake_from(a)       # before zero_flags fills in --minutes from the history
     if a.cmd in ("status", "report", "service", "dashboard", "integrate"):
         old_integrations_notice()
     if a.cmd == "_runner":
@@ -26611,6 +28520,8 @@ def main(argv=None):
         return bench_command(a)
     if a.cmd == "guard":
         return guard_command(a)
+    if a.cmd == "intake-routing":
+        return setting_command("intake_routing", a.value)
     if a.cmd in ("presence", "observe", "width"):
         until = None
         if a.value == "until" or getattr(a, "when", None):
@@ -26622,8 +28533,8 @@ def main(argv=None):
     if a.cmd == "priority":
         w = list(a.words)
         a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)
-        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "type", "hours", "ready-by"):
-            ap.error("priority %s takes job, owner, type, hours or ready-by" % a.action)
+        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "type", "hours", "ready-by", "size"):
+            ap.error("priority %s takes job, owner, type, hours, ready-by or size" % a.action)
         if a.action == "mode" and a.value not in ("auto", "my-order"):
             ap.error("priority mode auto or my-order")
         if a.action == "stuck-after" and not (a.value == "off" or re.match(r"^\d+(\.\d+)?$", a.value or "")):
@@ -26656,6 +28567,7 @@ def main(argv=None):
         ap.error("--owner is required (or set STUDIO_LOCK_OWNER)")
     if a.cmd in ("claim", "run", "start"):
         service_autostart()                             # this login only; never in the way of the job
+        intake_say(a)
     try:
         if a.cmd == "status":
             text, s = status_text(cfg)
@@ -26878,6 +28790,8 @@ DASHBOARD_HTML = r"""<!doctype html>
 "use strict";
 const SETTINGS = __SETTINGS__;
 const CMD = __COMMAND__, WHERE = __WHERE__;
+const REMOTE = __REMOTE__;   /* true: this page is on a paired phone, over the private overlay network */
+if (REMOTE) { try { const kept = JSON.parse(localStorage.getItem("studio-lock-look") || "null"); if (kept && typeof kept === "object") for (const k of ["density", "theme"]) if (typeof kept[k] === "string") SETTINGS[k] = kept[k]; } catch (e) { /* the phone's own look is extra */ } }
 const DARK = matchMedia("(prefers-color-scheme: dark)");   /* "system" follows prefers-color-scheme, live */
 function paint() { const r = document.documentElement; r.dataset.theme = SETTINGS.theme === "system" ? (DARK.matches ? "dark" : "light") : SETTINGS.theme; r.dataset.density = SETTINGS.density; }
 DARK.addEventListener("change", paint);
@@ -26949,12 +28863,13 @@ nav .gear { margin-left: auto; }
 :root[data-density="compact"] .rail { height: 30px; border-radius: 9px; }
 .seg { height: 100%; display: flex; align-items: center; padding: 0 10px; color: #13232B; font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; border-right: 2px solid var(--surface); transition: flex-basis .6s cubic-bezier(.2, .8, .2, 1); }
 .seg.free { background: transparent; color: var(--soft); font-weight: 600; border-right: 0; }
-.seg.keep { margin-left: auto; color: var(--paper); background: repeating-linear-gradient(135deg, var(--keep) 0 7px, color-mix(in srgb, var(--keep) 82%, transparent) 7px 14px); border-right: 0; justify-content: center; }
+.seg.floor { margin-left: auto; color: var(--soft); background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--soft) 26%, transparent) 0 2px, transparent 2px 9px); border-right: 0; justify-content: center; font-weight: 650; }
 .live-line { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--amber); transition: left .6s cubic-bezier(.2, .8, .2, 1); pointer-events: none; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--soft); font-size: 13px; margin-top: 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 8px; }
 .legend b { width: 14px; height: 14px; border-radius: 4px; display: inline-block; }
-.legend .k { background: repeating-linear-gradient(135deg, var(--keep) 0 3px, transparent 3px 6px); border: 1px solid var(--keep); }
+.legend .k { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--soft) 45%, transparent) 0 2px, transparent 2px 5px); border: 1px solid var(--line); }
+.legend .you { width: 14px; height: 14px; border-radius: 50%; background: var(--ok); }
 .legend .l { width: 4px; background: var(--amber); }
 .gpu { display: inline-flex; align-items: center; gap: 10px; padding: 6px 14px; border-radius: 999px; background: var(--rail); font-weight: 650; font-size: 14px; }
 .gpu i { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); }
@@ -26965,7 +28880,6 @@ nav .gear { margin-left: auto; }
 
 .tags { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); }
 .tag { position: relative; border-radius: 14px; padding: 12px 14px 12px 20px; background: var(--paper); overflow: hidden; }
-.tag::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--c); }
 .who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-weight: 750; }
 .who em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
 .who em.ai { background: none; padding: 2px 0; font-weight: 600; }
@@ -26985,7 +28899,7 @@ nav .gear { margin-left: auto; }
 .s.free { color: var(--ok); } .s.held { color: var(--warn); } .s.down { color: var(--bad); }
 .s.working { color: var(--warn); } .s.waiting { color: var(--bad); } .s.done { color: var(--ok); } .s.ended { color: var(--soft); }
 .line { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; counter-reset: q; }
-.line > li { position: relative; display: grid; grid-template-columns: auto 40px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 12px 14px 12px 6px; border-radius: 14px; background: var(--paper); border-left: 6px solid var(--c); transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
+.line > li { position: relative; display: grid; grid-template-columns: auto 40px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 12px 14px 12px 6px; border-radius: 14px; background: var(--paper); transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
 .line > li.lift { z-index: 5; background: var(--surface); box-shadow: 0 18px 36px -14px rgba(0, 0, 0, .45); transition: box-shadow .2s; }
 .line.dragging { user-select: none; -webkit-user-select: none; }
 .grip { width: 30px; height: 44px; border: 0; background: none; border-radius: 8px; color: var(--soft); cursor: grab; touch-action: none; display: grid; place-items: center; }
@@ -27037,15 +28951,250 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 .modebar:not(:has(button:not([hidden]))) { padding: 12px 18px; }
 .modebar button { border: 0; border-radius: 9px; padding: 6px 16px; min-height: 36px; background: var(--paper); color: var(--ink); font-weight: 750; cursor: pointer; }
 .modebar button:hover { background: var(--rail); }
-.phone { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 18px 28px; align-items: center; }
-.phone button { border: 0; background: var(--ink); color: var(--paper); padding: 9px 16px; border-radius: 999px; cursor: pointer; }
-.phone button:disabled { opacity: .5; cursor: default; }
-.phone canvas { background: #fff; border-radius: 8px; image-rendering: pixelated; }
-.phone p { margin: 0; max-width: 46ch; }
 .tip { position: fixed; z-index: 60; max-width: min(320px, calc(100vw - 24px)); background: var(--ink); color: var(--paper); padding: 8px 12px; border-radius: 10px; font-size: 13px; font-weight: 500; line-height: 1.4; pointer-events: none; box-shadow: 0 10px 24px -12px rgba(0, 0, 0, .55); }
 .sr-tip { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { *, .pulse i { animation: none !important; transition: none !important; } }
+/* ---------- the four tabs (Dec 17): Overview, Insights, Recommendations, History ---------- */
+a { color: inherit; }
+nav.tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding: 4px 2px 8px; margin-left: -2px; margin-right: -2px; }
+nav.tabs::-webkit-scrollbar { display: none; }
+nav .v { white-space: nowrap; flex: none; font-size: 15px; display: inline-flex; align-items: center; }
+nav .v:hover { color: var(--ink); }
+nav .v b.new { background: var(--amber); color: #13232B; }
+nav .gear { flex: none; }
+.linkish { border: 0; background: none; padding: 0; cursor: pointer; color: var(--ink); font-weight: 650; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--ink) 35%, transparent); text-underline-offset: 3px; font-size: 14px; }
+.linkish:hover { text-decoration-color: var(--ink); }
+.pills { display: inline-flex; flex-wrap: wrap; padding: 3px; border-radius: 999px; background: var(--paper); border: 1px solid var(--line); gap: 2px; }
+.pills button { border: 0; background: none; padding: 6px 13px; border-radius: 999px; cursor: pointer; font-weight: 650; font-size: 13.5px; min-height: 36px; color: var(--soft); }
+.pills button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.pills button:hover:not([aria-pressed="true"]) { background: var(--rail); color: var(--ink); }
+.card-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 12px; }
+.card-top h2 { margin-bottom: 0; }
+.card h3 { font-size: 15px; font-weight: 750; margin: 0 0 6px; }
+.modepill { font-size: 12.5px; font-weight: 750; padding: 5px 12px; border-radius: 999px; background: var(--rail); color: var(--ink); }
+
+/* Overview */
+.ov { display: grid; gap: var(--gap); grid-template-columns: repeat(12, minmax(0, 1fr)); align-items: start; }
+.ov > * { min-width: 0; }
+.ov > .top { grid-column: 1 / -1; }
+.ov > .span7 { grid-column: span 7; }
+.ov > .span5 { grid-column: span 5; }
+.stack { display: grid; gap: var(--gap); min-width: 0; }
+@media (max-width: 1000px) { .ov > .span7, .ov > .span5 { grid-column: 1 / -1; } }
+.notice { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; padding: 10px 14px; border-radius: 12px; background: var(--paper); font-size: 14px; }
+.notice b { color: var(--warn); }
+.drive { display: inline-flex; align-items: center; gap: 8px; color: var(--soft); font-size: 14px; }
+.drive strong { color: var(--ink); }
+.tiles { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
+.tile { border-radius: 14px; padding: 14px 16px; background: var(--paper); min-width: 0; }
+.idrow { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.id { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--c); margin-top: 7px; }
+.who2 { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.pn { font-weight: 750; overflow-wrap: anywhere; }
+.chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.chips em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
+.chips em.ai { background: none; padding: 2px 0; font-weight: 600; }
+.chips em.hi { color: var(--warn); }
+.tile .what { margin: 8px 0; }
+.time { height: 6px; }
+.line > li { grid-template-columns: 44px 34px minmax(0, 1fr) auto; padding: 12px 12px 12px 4px; min-height: 64px; }
+.grip { width: 44px; height: 48px; }
+.pos { font-size: 18px; }
+.line > li.lift { background: var(--surface); box-shadow: 0 22px 40px -16px rgba(0, 0, 0, .45), 0 0 0 1px var(--line); }
+.line .because { font-size: 14px; color: var(--soft); }
+.line .because b { color: var(--ink); }
+.line .what { margin: 2px 0 0; font-weight: 600; }
+.tools button { min-width: 44px; min-height: 44px; font-size: 16px; }
+@media (max-width: 700px) {
+  .line > li { grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "g b" "p b" "t b"; grid-template-rows: auto auto 1fr; align-items: start; padding: 10px 14px 10px 4px; column-gap: 10px; }
+  .pos { font-size: 15px; }
+  .tools { flex-direction: column; align-self: end; gap: 6px; }
+}
+nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 56px), transparent); }
+.wk-sum { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--soft); font-size: 14px; margin-bottom: 14px; }
+.wk-sum strong { color: var(--ink); }
+.wk { gap: 10px; }
+.wk .bar { margin: 4px 0 0; height: 7px; }
+.wk .top { font-size: 14px; }
+.wk .top span:first-child { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.wk .top i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); flex: none; }
+.phonecard .part + .part { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+.phonecard p { color: var(--soft); font-size: 14px; }
+.phonecard .split { margin: 10px 0 0; }
+.phonecard canvas { background: #fff; border-radius: 10px; image-rendering: pixelated; max-width: 100%; height: auto; }
+.qrbox { display: grid; gap: 8px; justify-items: start; margin-top: 12px; }
+.qrbox .cmd { width: 100%; }
+.phonecard .rows { margin-top: 8px; }
+.phonecard .rows button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; padding: 4px 12px; min-height: 36px; cursor: pointer; font-weight: 650; font-size: 13px; }
+
+/* Insights */
+.ins { display: grid; gap: var(--gap); grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.ins > * { min-width: 0; }
+.ins > .wide { grid-column: 1 / -1; }
+@media (max-width: 960px) { .ins { grid-template-columns: minmax(0, 1fr); } }
+.range { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: var(--gap); }
+.range p { color: var(--soft); }
+.range p strong { color: var(--ink); }
+.track { position: relative; height: 10px; border-radius: 10px; background: var(--rail); min-width: 60px; }
+.track .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 10px; background: var(--c, var(--ink)); }
+.track .tick { position: absolute; top: -5px; bottom: -5px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--ink); }
+.brows { display: grid; }
+.brow { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(80px, 1fr) minmax(92px, auto); gap: 4px 16px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+.brow:first-child { border-top: 0; }
+.brow .nm { font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
+.brow .nm small { display: block; color: var(--soft); font-weight: 500; font-size: 12.5px; }
+.brow .num { text-align: right; font-weight: 700; white-space: nowrap; }
+.brow .num small { display: block; color: var(--soft); font-weight: 500; font-size: 12.5px; }
+.brow .track { height: 9px; }
+@media (max-width: 760px) { .brow { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "nm num" "tr tr"; } .brow .nm { grid-area: nm; } .brow .num { grid-area: num; } .brow .track { grid-area: tr; } }
+.days { display: flex; align-items: flex-end; gap: 6px; height: 150px; padding-top: 8px; }
+.days > div { flex: 1; min-width: 0; display: grid; grid-template-rows: 1fr auto; gap: 6px; height: 100%; }
+.days .col { align-self: end; border-radius: 8px 8px 4px 4px; background: var(--o1); min-height: 2px; position: relative; }
+.days .col i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--bad); border-radius: 0 0 4px 4px; }
+.days small { color: var(--soft); font-size: 12px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.split2 { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); margin-bottom: 14px; }
+.stat { background: var(--paper); border-radius: 14px; padding: 14px 16px; display: grid; gap: 4px; align-content: start; }
+.stat .k { color: var(--soft); font-size: 13px; font-weight: 650; }
+.stat .v { font-size: 26px; font-weight: 780; letter-spacing: -.02em; line-height: 1.1; overflow-wrap: anywhere; }
+.stat .v small { font-size: 15px; font-weight: 650; color: var(--soft); letter-spacing: 0; }
+.stat .d { color: var(--soft); font-size: 13px; }
+.stat .good { color: var(--ok); } .stat .watch { color: var(--warn); } .stat .na { color: var(--soft); font-size: 18px; }
+.ho-tab { width: 100%; border-collapse: collapse; font-size: 14px; }
+.ho-tab th { text-align: left; color: var(--soft); font-weight: 650; font-size: 12.5px; padding: 0 10px 8px 0; }
+.ho-tab td { padding: 9px 10px 9px 0; border-top: 1px solid var(--line); vertical-align: middle; }
+.ho-tab td:first-child { font-weight: 700; white-space: nowrap; }
+.ho-tab .num { text-align: right; white-space: nowrap; font-weight: 650; }
+.ho-bar { display: flex; align-items: center; gap: 10px; min-width: 120px; }
+.ho-bar span { flex: 1; height: 8px; border-radius: 8px; background: var(--rail); overflow: hidden; }
+.ho-bar span i { display: block; height: 100%; border-radius: 8px; background: var(--c, var(--ink)); }
+.ho-bar b { font-weight: 650; font-size: 13px; min-width: 54px; text-align: right; }
+.ho-foot { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 14px; color: var(--soft); font-size: 13px; }
+.ho-foot strong { color: var(--ink); font-weight: 700; }
+@media (max-width: 700px) {
+  .ho-tab thead { display: none; }
+  .ho-tab, .ho-tab tbody { display: block; }
+  .ho-tab tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .ho-tab td { border: 0; padding: 0; }
+  .ho-tab td[data-l] { grid-column: 1 / -1; display: grid; grid-template-columns: 118px minmax(0, 1fr); align-items: center; gap: 10px; color: var(--soft); font-size: 13px; }
+  .ho-tab td[data-l]::before { content: attr(data-l); }
+  .ho-tab.ai td[data-l] { grid-template-columns: minmax(0, 1fr) auto; }
+  .ho-tab.ai td[data-l]::before { text-align: left; }
+  .ho-bar { min-width: 0; }
+}
+.bu-head, .bu-row { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.5fr) minmax(0, 1.5fr) minmax(0, 1fr); gap: 6px 22px; align-items: center; }
+.bu-head { color: var(--soft); font-weight: 650; font-size: 12.5px; padding-bottom: 8px; }
+.bu-row { padding: 11px 0; border-top: 1px solid var(--line); }
+.bu-nm { font-weight: 700; display: flex; align-items: center; gap: 9px; min-width: 0; }
+.bu-nm i { width: 9px; height: 9px; border-radius: 50%; background: var(--c, var(--soft)); flex: none; }
+.bu-nm small { display: block; color: var(--soft); font-weight: 500; font-size: 12.5px; }
+.bu-cell { display: grid; gap: 5px; min-width: 0; }
+.bu-cell .t { font-size: 13px; color: var(--soft); }
+.bu-cell .t b { color: var(--ink); font-weight: 700; }
+.verdict { font-size: 13.5px; font-weight: 650; }
+.verdict.warn { color: var(--warn); } .verdict.ok { color: var(--ok); } .verdict.soft { color: var(--soft); font-weight: 600; }
+.key { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--soft); font-size: 13px; margin-top: 12px; }
+.key span { display: inline-flex; align-items: center; gap: 8px; }
+.key .kf { width: 22px; height: 8px; border-radius: 8px; background: var(--soft); display: inline-block; }
+.key .kt { width: 3px; height: 16px; border-radius: 2px; background: var(--ink); display: inline-block; }
+@media (max-width: 760px) {
+  .bu-head { display: none; }
+  .bu-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "nm v" "m m" "c c"; gap: 8px 12px; padding: 14px 0; }
+  .bu-row .bu-nm { grid-area: nm; } .bu-row .verdict { grid-area: v; text-align: right; } .bu-row .m { grid-area: m; } .bu-row .c { grid-area: c; }
+  .bu-cell .t::before { content: attr(data-l) ": "; }
+}
+.kv { list-style: none; margin: 0; padding: 0; }
+.kv li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.kv li:first-child { border-top: 0; }
+.kv li span { color: var(--soft); overflow-wrap: anywhere; }
+.kv li b { white-space: nowrap; }
+.card .foot { color: var(--soft); font-size: 13px; margin-top: 12px; }
+.waiting-note { display: grid; gap: 8px; justify-items: start; padding: 26px; }
+.waiting-note strong { font-size: 18px; }
+.waiting-note p { color: var(--soft); max-width: 60ch; }
+
+/* Recommendations */
+.rec-sec { margin: 4px 0 12px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.rec-sec h2 { font-size: 20px; font-weight: 760; letter-spacing: -.01em; }
+.rec-sec p { color: var(--soft); font-size: 14px; }
+.recs { display: grid; gap: var(--gap); margin-bottom: 30px; list-style: none; padding: 0; }
+.rec h3 { font-size: 21px; font-weight: 760; letter-spacing: -.015em; line-height: 1.25; margin: 0 0 14px; }
+.rec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.kind { font-size: 12px; font-weight: 750; padding: 3px 10px; border-radius: 999px; background: var(--rail); color: var(--ink); }
+.rank { font-size: 12px; font-weight: 800; padding: 3px 9px; border-radius: 999px; background: var(--amber); color: #13232B; }
+.proj { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 650; color: var(--soft); }
+.proj i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); }
+.rec-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.rec-grid > div { background: var(--paper); border-radius: 14px; padding: 13px 15px; display: grid; gap: 4px; align-content: start; }
+.rec-grid .k { color: var(--soft); font-size: 12.5px; font-weight: 700; }
+.rec-grid .big { font-size: 22px; font-weight: 780; letter-spacing: -.02em; line-height: 1.15; overflow-wrap: anywhere; }
+.rec-grid p { font-size: 14px; color: var(--soft); overflow-wrap: anywhere; }
+.rec-grid .sug p { color: var(--ink); }
+.rec .foot { margin-top: 12px; }
+.card h3.sub { font-size: 15px; font-weight: 720; margin: 0 0 8px; }
+@media (max-width: 860px) { .rec-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* History */
+.frow { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+.sel { position: relative; display: inline-flex; flex: 0 1 auto; min-width: 0; }
+.sel select { font: inherit; font-size: 14px; font-weight: 650; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 9px 34px 9px 12px; min-height: 44px; appearance: none; -webkit-appearance: none; cursor: pointer; max-width: 100%; }
+.sel select.on { border-color: var(--ink); }
+.sel svg { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--soft); }
+.flab { color: var(--soft); font-size: 13px; font-weight: 650; }
+.hist-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 16px 0 4px; }
+.hist-bar .count { font-weight: 700; }
+.hist-bar .count span { color: var(--soft); font-weight: 500; }
+.export { margin-left: auto; display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; justify-content: flex-end; }
+.export .note { margin: 0; font-size: 13px; max-width: 40ch; text-align: right; }
+.hcols, .hrow { display: grid; grid-template-columns: 76px minmax(0, 1.1fr) minmax(0, 1.6fr) 84px 66px 66px 76px minmax(0, 1fr) 18px; gap: 12px; align-items: center; }
+.hcols { color: var(--soft); font-size: 12.5px; font-weight: 650; padding: 12px 4px 8px; }
+.hcols .r, .hrow .r { text-align: right; }
+.day { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 14px; padding: 12px 4px 10px; border-bottom: 1px solid var(--line); }
+.day h3 { font-size: 15px; font-weight: 780; margin: 0; }
+.day span { color: var(--soft); font-size: 13px; }
+.hitem { border-bottom: 1px solid var(--line); list-style: none; }
+.hlist { margin: 0; padding: 0; }
+.hrow { width: 100%; text-align: left; border: 0; background: none; font: inherit; color: inherit; font-size: 14px; padding: 9px 4px; cursor: pointer; border-radius: 10px; min-height: 44px; }
+.hrow:hover { background: var(--paper); }
+.hrow .t { color: var(--soft); font-weight: 650; white-space: nowrap; }
+.hrow .p { display: flex; align-items: center; gap: 8px; font-weight: 700; min-width: 0; }
+.hrow .p i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); flex: none; }
+.hrow .p span, .hrow .j { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hrow .j small { color: var(--soft); font-size: 12.5px; margin-left: 6px; }
+.ty { font-size: 12px; font-weight: 650; color: var(--soft); background: var(--paper); padding: 2px 9px; border-radius: 999px; justify-self: start; white-space: nowrap; }
+.hrow:hover .ty { background: var(--rail); }
+.oc { font-size: 12.5px; font-weight: 750; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; justify-self: start; }
+.oc::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.oc.ok { color: var(--ok); } .oc.failed { color: var(--bad); } .oc.note { color: var(--soft); }
+.hrow .nt { color: var(--soft); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hrow .nt.warn { color: var(--warn); font-weight: 650; }
+.chev { color: var(--soft); transition: transform .2s; justify-self: end; }
+.hrow[aria-expanded="true"] .chev { transform: rotate(180deg); }
+.hdet { margin: 0 4px 12px 88px; padding: 12px 16px; border-radius: 12px; background: var(--paper); list-style: none; display: grid; gap: 6px; font-size: 14px; }
+.hdet li { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px; overflow-wrap: anywhere; }
+.hdet li b { color: var(--soft); font-weight: 650; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 16px 4px 4px; color: var(--soft); font-size: 14px; }
+.pager .btn:disabled { opacity: .45; cursor: not-allowed; }
+.noresult { padding: 30px 4px; color: var(--soft); }
+@media (max-width: 860px) {
+  .hcols { display: none; }
+  .hrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 12px 4px; }
+  .hrow .t { order: 1; min-width: 64px; }
+  .hrow .p { order: 2; flex: 1 1 0; }
+  .hrow .oc { order: 3; }
+  .hrow .j { order: 4; flex: 1 1 100%; white-space: normal; padding-left: 76px; }
+  .hrow .ty { order: 5; margin-left: 76px; }
+  .hrow .wt, .hrow .rn { order: 6; font-size: 13px; color: var(--soft); text-align: left; }
+  .hrow .wt:not(:empty)::before { content: "waited "; } .hrow .rn:not(:empty)::before { content: "ran "; }
+  .hrow .nt { order: 7; flex: 1 1 100%; padding-left: 76px; white-space: normal; }
+  .chev { display: none; }
+  .hdet { margin-left: 4px; }
+  .hrow .p span { white-space: normal; }
+  .sel { flex: 1 1 150px; } .sel select { width: 100%; }
+  .export { margin-left: 0; justify-content: flex-start; } .export .note { text-align: left; }
+}
+.gate { max-width: 560px; margin: 40px auto; }
+.gate p { color: var(--soft); margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -27065,51 +29214,104 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 
 <div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. To let agents book jobs again, type this in your own terminal:</span><div class="cmd" data-cmd="restore"></div></div>
 
-<nav aria-label="Views" id="nav"></nav>
+<section class="card gate" id="gate" hidden aria-labelledby="gate-h"><h2 id="gate-h">Open Studio Lock on this phone</h2><p id="gate-p">This phone isn't paired yet. On your computer's Studio Lock page, click Open on your phone and scan the code with this phone's camera.</p></section>
 
-<main>
-<section data-view="now" aria-label="Now">
-  <div class="cards" id="cards">
-    <section class="card bench wide" data-card="bench" aria-labelledby="h-bench">
-      <h2 id="h-bench" data-tip="How this computer's cores and memory are split between agents right now, with your own share kept free.">The bench <span id="bench-line">How this computer is shared right now.</span></h2>
-      <div class="split"><span class="gpu" id="gpu" data-tip="Whether a job has booked the graphics card right now."><i></i><span>Graphics card free</span></span><span class="heat" id="heat" hidden data-tip="How hot this computer runs now, as Windows reports it. Studio Lock only watches it: heat never decides whether a job runs or waits."></span></div>
-      <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label="" data-tip="Each color is the cores one agent booked. The striped end is kept free for you. The yellow line is how busy the processor really is."></div><div class="val" id="cpu-val" data-tip="Cores booked by running jobs, and how busy the processor is now."></div></div>
-      <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label="" data-tip="Each color is the memory one agent booked. The striped end is kept free for you. The yellow line is the memory really in use."></div><div class="val" id="mem-val" data-tip="Memory booked by running jobs, and how much is free now."></div></div>
-      <div class="legend"><span><b class="k"></b>Kept free for you</span><span><b class="l"></b>Actually in use right now</span><span>Each color is one agent's booked share</span></div>
+<nav class="tabs" aria-label="Views" id="nav"></nav>
+
+<main id="main">
+<section data-view="overview" aria-label="Overview">
+  <div class="ov" id="ov">
+    <div class="top stack" id="ov-top"></div>
+    <div class="span7 stack" id="ov-left"></div>
+    <div class="span5 stack" id="ov-side"></div>
+  </div>
+  <div hidden id="cards">
+    <section class="card bench" data-card="bench" aria-labelledby="h-bench">
+      <h2 id="h-bench" data-tip="How this computer's cores and memory are booked by agent jobs right now. Agent jobs run at lower priority, so your own apps come first.">The bench <span id="bench-line">How this computer is shared right now.</span></h2>
+      <div class="split"><span class="gpu" id="gpu" data-tip="Whether a job has booked the graphics card right now."><i></i><span>Graphics card free</span></span><span class="heat" id="heat" hidden data-tip="How hot this computer runs now, as Windows reports it. Studio Lock only watches it: heat never decides whether a job runs or waits."></span><button type="button" class="linkish" id="heat-more" hidden data-tip="What heat costs your work, by job type, on the Insights tab.">Heat and output</button><span class="drive" id="drive" hidden data-tip="Free space on the drive Studio Lock's folder is on. Studio Lock starts no job that would fill it past its floor."></span></div>
+      <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label="" data-tip="Each color is the cores one project's running jobs booked. The yellow line is how busy the processor really is."></div><div class="val" id="cpu-val" data-tip="Cores booked by running jobs, and how busy the processor is now."></div></div>
+      <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label="" data-tip="Each color is the memory one project's running jobs booked. The yellow line is the memory really in use. The light striped end is the floor no job may take."></div><div class="val" id="mem-val" data-tip="Memory booked by running jobs, and how much is free now."></div></div>
+      <div class="legend"><span data-tip="Studio Lock keeps no cores or memory aside for you. It runs every agent job at lower priority, so your own apps get the processor first."><b class="you"></b>You come first: agent jobs run at lower priority</span><span><b class="l"></b>Actually in use right now</span><span id="floor-key" hidden data-tip="No job may start if it would leave less memory free than this, so the computer never runs out."><b class="k"></b>Floor: memory no job may take</span><span>Each color is one project's booked share</span></div>
+      <div class="notice" id="held" hidden></div>
     </section>
-    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which agent, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tags" id="running"></ul></section>
-    <section class="card" data-card="waiting" aria-labelledby="h-wait"><h2 id="h-wait" data-tip="Jobs in line: how long each has waited and why.">Waiting <span id="wait-n"></span></h2><ul class="tags" id="waiting"></ul></section>
+    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which project and AI, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tiles" id="running"></ul></section>
+    <section class="card linecard" data-card="line" aria-labelledby="h-queue">
+      <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><span class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line."></span></div>
+      <p class="lede" id="queue-how">In the order they start, and why each one waits.</p>
+      <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Shows how to open a page that may reorder the line. Only you can, from your own Studio Lock reorder shortcut or terminal.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
+      <ol class="line" id="queue"></ol>
+    </section>
     <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev" data-tip="Devices and tools only one job can use at a time, and who holds each one.">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
     <section class="card" data-card="agents" aria-labelledby="h-agents"><h2 id="h-agents" data-tip="AI agent sessions on this computer and what each is doing: working, waiting for you, done or ended.">Agents <span id="agents-n"></span></h2><ul class="rows" id="agents"></ul></section>
-    <section class="card" data-card="week" aria-labelledby="h-week"><h2 id="h-week" data-tip="Hours each agent used this computer over the last 7 days, with waits and failures.">Last 7 days</h2><div class="wk" id="week"></div></section>
+    <section class="card" data-card="week" aria-labelledby="h-week"><div class="card-top"><h2 id="h-week" data-tip="Hours each project used this computer over the last 7 days, with waits and failures.">Last 7 days</h2><button type="button" class="linkish" id="week-more" data-tip="Details and insights over the last days.">Insights</button></div><div class="wk-sum" id="week-sum"></div><div class="wk" id="week"></div></section>
+    <section class="card phonecard" data-card="phone" aria-labelledby="h-phone">
+      <h2 id="h-phone" data-tip="See this page on your phone: in its browser over your private Tailscale network, or in B7 Launcher with Phone link.">Your phone</h2>
+      <div class="part" id="ph-web">
+        <h3>Open on your phone</h3>
+        <p id="web-line">See this page in your phone's browser, no app. Studio Lock opens nothing for it until you click.</p>
+        <div class="split"><button type="button" class="btn primary" id="web-open" data-tip="Shows a code to scan with your phone's camera. It works once, for 5 minutes, over your private Tailscale network only. A Studio Lock box on your screen asks you first.">Open on your phone</button></div>
+        <p class="note" id="web-msg" role="status" aria-live="polite"></p>
+        <div class="qrbox" id="web-qr-box" hidden><canvas id="web-qr" width="0" height="0" aria-label="QR code to scan with your phone's camera"></canvas><p class="note" id="web-step"></p><div id="web-link"></div></div>
+        <ul class="rows" id="web-phones"></ul>
+      </div>
+      <div class="part" id="ph-me" hidden>
+        <h3>This phone</h3>
+        <p id="me-line"></p>
+        <div class="split"><button type="button" class="btn" id="me-forget" data-tip="This phone can't open Studio Lock any more until you pair it again on the computer.">Remove this phone</button></div>
+      </div>
+      <div class="part" id="ph-link">
+        <h3>Phone link (B7 Launcher)</h3>
+        <p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p>
+        <div class="split"><button type="button" class="btn" id="pair" data-tip="Turn on Phone link and show a code to scan in B7 Launcher. You confirm by typing a word in the terminal of a dashboard started with --foreground, or run phone pair there.">Pair a phone</button><button type="button" class="btn" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></div>
+        <canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p class="note" id="phone-step" aria-live="polite"></p>
+      </div>
+    </section>
   </div>
 </section>
 
-<section data-view="queue" aria-labelledby="h-queue" hidden>
-  <div class="card"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><p class="lede">In the order they start, and why each one waits.</p><p class="note" id="queue-how"></p><div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Shows how to open a page that may reorder the line. Only you can, from your own Studio Lock reorder shortcut or terminal.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div><ol class="line" id="queue"></ol></div>
-</section>
-
-<section data-view="why" aria-labelledby="h-why" hidden>
-  <div class="cards">
-    <div class="card"><h2 id="h-why" data-tip="What is holding jobs back at this moment.">Right now</h2><ul class="rows" id="why-now"></ul></div>
-    <div class="card"><h2 data-tip="Studio Lock's latest decisions: who waited, started, finished, was paused or moved.">Recent decisions <span>newest first</span></h2><ul class="rows" id="why-past"><li class="empty">Loading...</li></ul></div>
+<section data-view="insights" aria-label="Insights" hidden>
+  <div class="range"><p id="ins-range">Details and insights from what Studio Lock measured.</p><div class="pills" role="group" aria-label="Time" id="ins-days"><button type="button" data-days="1" aria-pressed="false" data-tip="Show the last 24 hours.">24 hours</button><button type="button" data-days="3" aria-pressed="false" data-tip="Show the last 3 days.">3 days</button><button type="button" data-days="7" aria-pressed="true" data-tip="Show the last 7 days.">7 days</button></div></div>
+  <div class="ins">
+    <div class="wide" id="ins-measured"></div>
+    <section class="card wide" aria-labelledby="h-heat">
+      <h2 id="h-heat" data-tip="What heat costs your work, from the readings each finished job kept. Watch only: heat never decides whether a job runs or waits.">Heat and output <span>watch only</span></h2>
+      <div id="heat-card"><p class="empty">Loading...</p></div>
+    </section>
+    <section class="card wide" aria-labelledby="h-booked">
+      <h2 id="h-booked" data-tip="What each project's jobs booked against what they really used, per run.">Booked vs actually used <span>memory and cores, per run</span></h2>
+      <div id="booked"><p class="empty">Loading...</p></div>
+    </section>
+    <section class="card" aria-labelledby="h-clean"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock stops nothing here.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
+      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><div id="leaks"></div></section>
+    <section class="card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could delete yourself.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
+      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></section>
+    <section class="card wide" aria-labelledby="h-picked"><h2 id="h-picked" data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></section>
   </div>
 </section>
 
-<section data-view="cleanup" aria-labelledby="h-clean" hidden>
-  <div class="cards">
-    <div class="card"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock stops nothing here.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
-      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><div id="leaks"></div></div>
-    <div class="card"><h2 data-tip="Build folders, caches and unused models you could delete yourself.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
-      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></div>
-    <div class="card wide"><h2 data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></div>
+<section data-view="recommendations" aria-label="Recommendations" hidden>
+  <div class="range"><p id="rec-range">What Studio Lock could change in its own rules, ranked by what it measured.</p></div>
+  <div class="rec-sec"><h2>Studio Lock could change these</h2><p>Changes to Studio Lock itself, each with the size it measured.</p></div>
+  <ol class="recs" id="recs"></ol>
+</section>
+
+<section data-view="history" aria-label="History" hidden>
+  <div class="card">
+    <div class="card-top"><h2 id="h-hist" data-tip="Every finished job and every decision Studio Lock made, newest first.">History <span>every job and decision, newest first</span></h2></div>
+    <div class="frow">
+      <label class="sel"><span class="sr-tip">Project</span><select id="f-project"><option value="">All projects</option></select><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></label>
+      <label class="sel"><span class="sr-tip">Type</span><select id="f-type"><option value="">All types</option></select><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></label>
+      <span class="flab">Time</span><div class="pills" role="group" aria-label="Time" id="f-days"><button type="button" data-days="1" aria-pressed="false" data-tip="Show the last 24 hours.">24 hours</button><button type="button" data-days="3" aria-pressed="false" data-tip="Show the last 3 days.">3 days</button><button type="button" data-days="7" aria-pressed="true" data-tip="Show the last 7 days.">7 days</button></div>
+    </div>
+    <div class="hist-bar"><p class="count" id="h-count" role="status" aria-live="polite">Loading...</p><div class="export" id="export-box"><p class="note">Saves your whole history file, older than 7 days too, to this computer. Nothing is sent anywhere.</p><button type="button" class="btn" id="export" data-tip="Download every line of Studio Lock's history as one file.">Export everything</button></div></div>
+    <div class="hcols" aria-hidden="true"><span>Time</span><span>Project</span><span>Job</span><span>Type</span><span class="r">Waited</span><span class="r">Ran</span><span>Outcome</span><span>Heat or memory</span><span></span></div>
+    <div id="h-list"></div>
+    <div class="pager"><button type="button" class="btn" id="h-newer" data-tip="The newer page of the history.">Newer</button><button type="button" class="btn" id="h-older" data-tip="The older page of the history.">Older</button><span id="h-page"></span></div>
   </div>
 </section>
 </main>
 
-<section class="card phone" aria-labelledby="h-phone"><div><h2 id="h-phone" data-tip="See Studio Lock in B7 Launcher on your phone, on your own network. Off until you pair a phone.">Phone link</h2><p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p></div><button type="button" id="pair" data-tip="Turn on Phone link and show a code to scan. You confirm by typing a word in the terminal of a dashboard started with --foreground, or run phone pair there.">Pair a phone</button><canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p id="phone-step" aria-live="polite"></p><button type="button" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></section>
-
-<footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>For other programs: /api/report and /metrics (send the x-studio-token header)</span><span>Plug it into any dashboard: see INTEGRATE.md</span></footer>
+<footer><span>Studio Lock __VERSION__</span><span id="foot-where">Only this computer can open this page.</span><span id="foot-api">For other programs: /api/report and /metrics (send the x-studio-token header)</span><span>Plug it into any dashboard: see INTEGRATE.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="modebar" id="mode-bar" role="status" aria-live="polite" hidden><span id="mode-bar-text"></span><button type="button" id="mode-undo" hidden data-tip="Put back the mode that was on before this switch. Open for one minute.">Undo</button></div>
 <div id="tips" hidden></div>
@@ -27132,11 +29334,11 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 
 <dialog id="prefs" aria-labelledby="prefs-h"><form class="in" id="prefs-form" method="dialog">
   <h2 id="prefs-h">Customize this page</h2>
-  <fieldset><legend>Views, in order</legend><div id="pv"></div></fieldset>
-  <fieldset><legend>Cards on Now, in order</legend><div id="pc"></div></fieldset>
+  <fieldset><legend>Tabs, in order</legend><div id="pv"></div></fieldset>
+  <fieldset><legend>Cards on Overview, in order</legend><div id="pc"></div></fieldset>
   <fieldset><legend>Spacing</legend><div class="opt"><input type="radio" name="density" id="d-roomy" value="roomy"><label for="d-roomy">Roomy</label></div><div class="opt"><input type="radio" name="density" id="d-compact" value="compact"><label for="d-compact">Compact</label></div></fieldset>
   <fieldset><legend>Colors</legend><div class="opt"><input type="radio" name="theme" id="t-system" value="system"><label for="t-system">Follow the system</label></div><div class="opt"><input type="radio" name="theme" id="t-light" value="light"><label for="t-light">Light</label></div><div class="opt"><input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark">Dark</label></div></fieldset>
-  <p class="note">Kept on this computer only, in Studio Lock's own folder.</p>
+  <p class="note" id="prefs-where">Kept on this computer only, in Studio Lock's own folder.</p>
   <p class="bad" id="prefs-err" role="alert"></p>
   <div class="actions"><button type="button" class="btn" id="prefs-cancel" data-tip="Close without saving.">Cancel</button><button type="submit" class="btn primary" data-tip="Keep these choices for this page, on this computer only.">Save</button></div>
 </form></dialog>
@@ -27144,10 +29346,12 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 <script>
 "use strict";
 const TOKEN = "__TOKEN__", SESSION = "__SESSION__", CHECK = "__CHECK__";   /* this page's own session and check code: in memory only */
-const VIEWS = { now: "Now", queue: "Queue", why: "Why", cleanup: "Cleanup" };
-const VIEW_TIPS = { now: "What runs and waits right now, and how the computer is shared.", queue: "The line of waiting jobs in the order they start, and why each waits. The number is how many wait.", why: "What holds jobs back now, and Studio Lock's recent decisions.", cleanup: "Programs agents left running, and disk space you could get back. Nothing is stopped or deleted here." };
-const FLOOR = ["now", "running", "waiting"];   /* what runs and who waits can never be hidden */
-const CARDS = { bench: "The bench", running: "Running", waiting: "Waiting", devices: "Devices and tools", week: "Last 7 days" };
+const PAIR_WORDS = [["blue", "green", "orange", "purple", "red", "yellow", "silver", "gold"], ["fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"]];   /* PAIR_TAG_WORDS */
+const VIEWS = { overview: "Overview", insights: "Insights", recommendations: "Recommendations", history: "History" };
+const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock could change in its own rules, ranked, each with the size it measured.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
+const FLOOR = ["overview", "running", "line"];   /* what runs and who waits can never be hidden */
+const CARDS = { bench: "The bench", running: "Running", line: "The line", devices: "Devices and tools", agents: "Agents", week: "Last 7 days", phone: "Your phone" };
+const PLACE = { bench: "ov-top", running: "ov-top", line: "ov-left" };   /* every other card goes in the side column */
 const PALETTE = ["--o1", "--o2", "--o3", "--o4", "--o5", "--o6", "--o7", "--o8"];
 const colorOf = (() => { const seen = new Map(); return (who) => { if (!seen.has(who)) { let h = 0; for (const ch of String(who)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; let i = h % PALETTE.length; const used = new Set(seen.values()); for (let k = 0; k < PALETTE.length && used.has(PALETTE[i]); k++) i = (i + 1) % PALETTE.length; seen.set(who, PALETTE[i]); } return "var(" + seen.get(who) + ")"; }; })();
 const $ = (id) => document.getElementById(id);
@@ -27157,8 +29361,14 @@ const mins = (m) => m == null ? "" : m < 1 ? "under a minute" : m < 90 ? Math.ro
 const gb = (n) => (n == null ? "?" : (Number.isInteger(n) ? n : n.toFixed(1)) + " GB");
 const cap = (t) => t ? String(t).charAt(0).toUpperCase() + String(t).slice(1) : "";
 const clock = (t) => { const d = new Date(t); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
-const api = (route, opts) => fetch(route, Object.assign({ cache: "no-store" }, opts || {}, { headers: Object.assign({ "x-studio-token": TOKEN, "x-studio-session": SESSION }, (opts || {}).headers || {}) }));
-let lastOk = 0, snap = null, view = SETTINGS.views[0];
+let DEVICE = null;   /* a paired phone's own key, kept in this phone's browser only */
+if (REMOTE) { try { DEVICE = localStorage.getItem("studio-lock-device"); } catch (e) { DEVICE = null; } }
+const auth = () => REMOTE ? (DEVICE ? { "x-studio-device": DEVICE } : {}) : { "x-studio-token": TOKEN, "x-studio-session": SESSION };
+const api = (route, opts) => fetch(route, Object.assign({ cache: "no-store" }, opts || {}, { headers: Object.assign(auth(), (opts || {}).headers || {}) })).then((r) => { if (REMOTE && r.status === 403) r.clone().json().then((d) => { if (d && d.error === "not_paired") gate("removed"); }).catch(() => {}); return r; });
+const post = (route, body) => api(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
+const num = (x) => typeof x === "number" && isFinite(x) ? x : null;
+const fmt1 = (n) => n == null ? "?" : Math.abs(n) >= 100 ? Math.round(n).toLocaleString() : String(Math.round(n * 10) / 10);
+let lastOk = 0, snap = null, view = SETTINGS.views.filter((v) => VIEWS[v])[0] || "overview";
 
 function toast(text) { const t = $("toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 3200); }
 async function copy(text) {
@@ -27209,37 +29419,44 @@ $("glass-btn").addEventListener("click", () => $("glass").showModal());
 $("glass-close").addEventListener("click", () => $("glass").close());
 /* end glass */
 
-function rail(node, total, keep, parts, liveUsed, unit) {
+function rail(node, total, parts, liveUsed, unit, floor) {   /* nothing is kept aside: the floor is memory no job may take */
   node.replaceChildren();
-  const all = total + keep;
   let booked = 0;
+  for (const p of parts) booked += p.amount || 0;
+  const fl = floor || 0, all = Math.max(total, booked + fl) || 1;
   for (const p of parts) {
     if (!p.amount) continue;
-    booked += p.amount;
     const s = el("div", "seg", p.label);
     s.style.flexBasis = (100 * p.amount / all) + "%"; s.style.background = p.color; s.title = p.label + ": " + unit(p.amount);
     node.append(s);
   }
-  const free = Math.max(0, total - booked), f = el("div", "seg free", free ? unit(free) + " free" : "");
+  const free = Math.max(0, total - booked - fl), f = el("div", "seg free", free ? unit(free) + " free" : "");
   f.style.flexBasis = (100 * free / all) + "%";
-  const k = el("div", "seg keep", "Yours");
-  k.style.flexBasis = (100 * keep / all) + "%";
-  node.append(f, k);
+  node.append(f);
+  if (fl) { const k = el("div", "seg floor", "Floor"); k.style.flexBasis = (100 * fl / all) + "%"; node.append(k); }
   if (liveUsed != null) {
     const line = el("div", "live-line");
     line.style.left = "calc(" + Math.min(100, 100 * liveUsed / all) + "% - 1px)";
     node.append(line);
   }
-  node.setAttribute("aria-label", unit(booked) + " of " + unit(total) + " shared booked, " + unit(keep) + " kept free for you" + (liveUsed != null ? ", " + unit(liveUsed) + " in use now" : ""));
+  node.setAttribute("aria-label", unit(booked) + " of " + unit(total) + " booked by agent jobs" + (fl ? ", " + unit(fl) + " floor no job may take" : "") + (liveUsed != null ? ", " + unit(liveUsed) + " in use now" : ""));
 }
 
 function needs(j) { return j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "") + (j.resources && j.resources.length ? ", " + j.resources.join(", ") : ""); }
-function who(j) { const w = el("div", "who", j.owner), t = el("em", null, TYPES[j.type] || "Other"), ai = el("em", "ai", j.ai || "AI unknown"); t.dataset.tip = "The kind of job. It sets the share a job books until Studio Lock has measured it."; ai.dataset.tip = "The AI agent that runs this job, as Studio Lock recognized it."; w.append(t, ai); return w; }
+function who(j) {   /* a small colored dot before the project's name (style A), then the job type and the AI */
+  const row = el("div", "idrow"), dot = el("i", "id"), w = el("div", "who2"), chips = el("span", "chips"), t = el("em", null, TYPES[j.type] || "Other"), ai = el("em", "ai", j.ai || "AI unknown");
+  dot.setAttribute("aria-hidden", "true");
+  t.dataset.tip = "The kind of job. It sets the share a job books until Studio Lock has measured it."; ai.dataset.tip = "The AI agent that runs this job, as Studio Lock recognized it.";
+  chips.append(t, ai);
+  if (j.level && j.level !== "normal") { const hi = el("em", "hi", cap(j.level)); hi.dataset.tip = "Its priority level, set by you."; chips.append(hi); }
+  w.append(el("span", "pn", j.owner), chips); row.append(dot, w);
+  return row;
+}
 const whoAi = (r) => r.owner + " (" + (r.ai || "AI unknown") + ")";
 function whyText(j) { return j.why ? cap(j.why) + "." : "No reason written down yet: it was refused before this version kept one."; }
 
 function tag(j, waiting) {
-  const li = el("li", "tag" + (!waiting && j.late_minutes > 30 ? " late" : ""));
+  const li = el("li", "tile" + (!waiting && j.late_minutes > 30 ? " late" : ""));
   li.style.setProperty("--c", colorOf(j.owner));
   li.append(who(j), el("p", "what", j.job));
   const meta = el("div", "meta");
@@ -27256,16 +29473,18 @@ function tag(j, waiting) {
 }
 const list = (node, items, make, empty) => node.replaceChildren(...(items.length ? items.map(make) : [el("li", "empty", empty)]));
 
-function renderNow(s) {
+function renderOverview(s) {
   const m = s.machine, b = s.booked;
   $("bench-line").textContent = s.running.length ? s.running.length + (s.running.length === 1 ? " job is" : " jobs are") + " sharing this computer." : "Nothing is running. The whole bench is free.";
   const byOwner = (key) => { const map = new Map(); for (const j of s.running) map.set(j.owner, (map.get(j.owner) || 0) + (j[key] || 0)); return [...map].map(([o, v]) => ({ label: o, amount: v, color: colorOf(o) })); };
   const liveCores = s.live.cpu_percent == null ? null : m.cores * s.live.cpu_percent / 100;
   const liveMem = s.live.free_memory_gb == null ? null : Math.max(0, m.memory_gb - s.live.free_memory_gb);
-  rail($("rail-cpu"), m.budget_cores, m.keep_cores, byOwner("cpu"), liveCores, (n) => Math.round(n) + (Math.round(n) === 1 ? " core" : " cores"));
-  rail($("rail-mem"), m.budget_memory_gb, m.keep_memory_gb, byOwner("memory_gb"), liveMem, gb);
-  $("cores-sub").textContent = m.budget_cores + " shared";
-  $("mem-sub").textContent = gb(m.budget_memory_gb) + " shared";
+  const coreWord = (n) => Math.round(n) + (Math.round(n) === 1 ? " core" : " cores");
+  rail($("rail-cpu"), m.cores, byOwner("cpu"), liveCores, coreWord, 0);
+  rail($("rail-mem"), m.memory_gb, byOwner("memory_gb"), liveMem, gb, m.floor_gb || 0);
+  $("floor-key").hidden = !m.floor_gb;
+  $("cores-sub").textContent = m.cores + " in all";
+  $("mem-sub").textContent = gb(m.memory_gb) + " in all";
   $("cpu-val").replaceChildren(b.cores + " booked", el("small", null, s.live.cpu_percent == null ? "" : Math.round(s.live.cpu_percent) + "% busy now"));
   $("mem-val").replaceChildren(gb(b.memory_gb) + " booked", el("small", null, s.live.free_memory_gb == null ? "" : gb(s.live.free_memory_gb) + " free now"));
   const g = $("gpu"), gj = s.running.find((j) => j.gpu);
@@ -27273,10 +29492,18 @@ function renderNow(s) {
   g.lastChild.textContent = b.gpu ? "Graphics card: " + (gj ? gj.owner : "taken") : "Graphics card free" + (s.live.gpu_percent ? " (" + Math.round(s.live.gpu_percent) + "% busy)" : "");
   const ht = $("heat"), heat = s.live.heat;
   ht.hidden = !heat; ht.textContent = heat && heat.words ? heat.words : "";
+  $("heat-more").hidden = !heat || !SETTINGS.views.includes("insights");
+  const dr = $("drive"), dk = s.disk;
+  dr.hidden = !dk || dk.free_gb == null;
+  if (dk && dk.free_gb != null) dr.replaceChildren("Drive: ", el("strong", null, gb(dk.free_gb) + " free"), dk.total_gb ? " of " + gb(dk.total_gb) : "");
+  const held = [];   /* what holds every job back now; each waiting job's own reason is in the line */
+  if (s.mode && s.mode.mode === "using") held.push(["You are using the computer.", "Only light jobs start until you share it again."]);
+  if (s.mode && s.mode.mode === "paused") held.push(["New jobs are paused.", "Running jobs finish; nothing new starts."]);
+  if (s.guard && (s.guard.level === "tight" || s.guard.level === "critical")) held.push(["Memory is " + s.guard.level + ".", cap(s.guard.why) + ". New jobs wait; running ones go on."]);
+  $("held").hidden = !held.length;
+  $("held").replaceChildren(...held.map(([a, d]) => { const x = el("span"); x.append(el("b", null, a), " " + d); return x; }));
   $("run-n").textContent = s.running.length || "";
-  $("wait-n").textContent = s.waiting.length || "";
   list($("running"), s.running, (j) => tag(j, false), "Nothing is running.");
-  list($("waiting"), s.waiting, (j) => tag(j, true), "No one is waiting.");
   list($("devices"), s.resources, (d) => {
     const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", whoAi(d.held_by)] : ["free", "Free"];
     const pill = el("span", "s " + st[0], st[1]); pill.dataset.tip = "Free, held by the agent named here, or marked down as broken.";
@@ -27292,15 +29519,21 @@ function renderNow(s) {
   }, "No agent sessions reporting. Run: " + CMD + " setup");
   const owners = Object.entries(s.week.owners).sort((a, b2) => b2[1].hours - a[1].hours);
   const most = Math.max(0.1, ...owners.map(([, o]) => o.hours));
+  const tot = owners.reduce((t, [, o]) => ({ jobs: t.jobs + o.jobs, hours: t.hours + o.hours, waited: t.waited + o.waited_minutes, failed: t.failed + o.failed }), { jobs: 0, hours: 0, waited: 0, failed: 0 });
+  const sum = (n, w) => { const x = el("span"); x.append(el("strong", null, n), " " + w); return x; };
+  $("week-sum").replaceChildren(...(owners.length ? [sum(tot.jobs.toLocaleString(), "jobs"), sum(fmt1(tot.hours) + " h", "of work"), sum(mins(tot.waited) || "0 min", "waited"), sum(String(tot.failed), "failed")] : []));
+  $("week-more").hidden = !SETTINGS.views.includes("insights");
   $("week").replaceChildren(...(owners.length ? owners.map(([name, o]) => {
     const d = el("div"); d.style.setProperty("--c", colorOf(name));
-    const top = el("div", "top"); top.append(el("span", null, name), el("span", null, o.hours.toFixed(1) + " h"));
+    const top = el("div", "top"), nm = el("span"), dot = el("i"); dot.setAttribute("aria-hidden", "true"); nm.append(dot, name);
+    top.append(nm, el("span", null, o.hours.toFixed(1) + " h"));
     const bar = el("div", "bar"), i = el("i"); i.style.width = (100 * o.hours / most) + "%"; bar.append(i);
     const bits = [o.jobs + " jobs", "waited " + (mins(o.waited_minutes) || "0 min")];
     if (o.ran_long) bits.push(o.ran_long + " ran long"); if (o.failed) bits.push(o.failed + " failed"); if (o.stuck) bits.push(o.stuck + " got stuck");
-    d.append(top, bar, el("div", "sub", bits.join(", ")));
+    d.title = bits.join(", "); d.append(top, bar);
     return d;
   }) : [el("p", "empty", "No finished jobs yet this week.")]));
+  renderQueue(s);
 }
 
 const reduce = matchMedia("(prefers-reduced-motion: reduce)"), qrows = new Map();
@@ -27338,12 +29571,13 @@ function renumber() {
 }
 function renderQueue(s) {
   const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
-  $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting" : "";
+  $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting, in the order they start" : "";
+  $("order-mode").textContent = s.priorities.mode === "auto" ? "Auto" : "My order";
   $("reorder-box").hidden = can || (!s.waiting.length && !CHECK);
   if (CHECK && !can && !$("reorder-step").textContent) showCheck();
-  $("queue-how").textContent = !s.waiting.length ? "" : !can ? "Only you can reorder the line: see Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
+  $("queue-how").textContent = !s.waiting.length ? "Nobody waits. New jobs start right away when there is room." : !can ? "In the order they start, and why each one waits. Only you can reorder the line: see Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
   if (drag || busy) return;
-  if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting. New jobs start right away when there is room.")); return; }
+  if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting.")); return; }
   const keep = new Set(s.waiting.map((j) => j.name));
   for (const [k, li] of qrows) if (!keep.has(k)) { li.remove(); qrows.delete(k); }
   for (const x of ol.querySelectorAll(".empty")) x.remove();
@@ -27353,11 +29587,11 @@ function renderQueue(s) {
     grip.setAttribute("aria-label", "Drag " + name + " to reorder (or arrow keys)");
     tools.children[0].setAttribute("aria-label", "Move " + name + " up"); tools.children[1].setAttribute("aria-label", "Move " + name + " down");
     const top = who(j), p = el("div", "because"), meta = el("div", "meta");
-    top.append(el("span", "what", j.job)); p.append(el("b", null, "Why it waits: "), whyText(j));
+    p.append(el("b", null, "Why it waits: "), whyText(j));
     meta.append(el("span", null, "waiting " + mins(j.minutes)), el("span", null, "needs " + needs(j)));
     if (j.lane === "overnight") meta.append(el("span", null, "overnight lane"));
     if (j.priority) meta.append(el("span", null, "priority: " + j.priority));
-    body.replaceChildren(top, p, meta);
+    body.replaceChildren(top, el("p", "what", j.job), p, meta);
     if (ol.children[i] !== li) ol.insertBefore(li, ol.children[i] || null);
   }));
   renumber();
@@ -27412,6 +29646,7 @@ async function order(keys, moved, again) {
       if (at >= 0) { k.splice(at, 0, moved); return order(k, moved, true); }
     }
     toast(r.ok ? got.done : got.error === "person" ? "To reorder, open Studio Lock reorder (see Let me reorder)." : cap(got.error || "that didn't work") + ".");
+    if (!r.ok) tick();
   } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
 }
 
@@ -27432,19 +29667,6 @@ function row(text, detail, when, cls) {
   if (detail) li.append(el("span", "d", detail));
   return li;
 }
-function renderWhyNow(s) {
-  const out = [];
-  if (s.lockdown) out.push(row("Locked down", "The glass was broken. Nothing new starts until you restore.", clock(s.lockdown.since), "bad"));
-  if (s.mode && s.mode.mode === "using") out.push(row("You are using the computer", "Only light jobs start until you share it again."));
-  if (s.mode && s.mode.mode === "paused") out.push(row("New jobs are paused", "Running jobs finish; nothing new starts."));
-  if (s.guard && (s.guard.level === "tight" || s.guard.level === "critical")) out.push(row("Memory is " + s.guard.level, cap(s.guard.why) + ". New jobs wait; running ones go on.", "", "bad"));
-  for (const j of s.running) {
-    if (j.paused) out.push(row(whoAi(j) + "'s \"" + j.job + "\" is paused, not stopped", cap(j.paused_why) + ". It resumes by itself."));
-    if (j.likely_stuck) out.push(row(whoAi(j) + "'s \"" + j.job + "\" looks stuck", "Almost no processor for " + j.likely_stuck.idle_minutes + " min, often an agent waiting on a question. Studio Lock never stops it."));
-  }
-  for (const j of s.waiting) out.push(row(whoAi(j) + "'s \"" + j.job + "\" waits (#" + j.position + ")", whyText(j), "for " + mins(j.minutes)));
-  list($("why-now"), out, (x) => x, "Nothing is held back. Jobs start as soon as they ask.");
-}
 const PAST = {
   busy: (r) => [whoAi(r) + "'s \"" + r.job + "\" had to wait", r.why],
   claimed: (r) => [whoAi(r) + "'s \"" + r.job + "\" started", r.waited_minutes ? "after waiting " + mins(r.waited_minutes) : ""],
@@ -27460,14 +29682,6 @@ const PAST = {
   up: (r) => [r.resource + " is working again", ""],
   ticket_canceled: (r) => [whoAi(r) + "'s \"" + r.job + "\" was canceled", ""],
 };
-async function loadWhy() {
-  try {
-    const r = await api("/api/why"); if (!r.ok) throw new Error(r.status);
-    const rows = (await r.json()).decisions;
-    list($("why-past"), rows, (x) => { const [t, d] = (PAST[x.kind] || (() => [x.kind, x.why]))(x); return row(t, d ? cap(d) : "", clock(x.time)); }, "Nothing decided in the last three days.");
-  } catch (e) { /* the next look tries again */ }
-}
-
 const picked = new Map();
 function pickList(node, items, make, empty) {
   node.replaceChildren();
@@ -27509,12 +29723,12 @@ function render(s) {
   snap = s;
   $("host").textContent = s.host + ": " + s.machine.cores + " cores, " + gb(s.machine.memory_gb);
   $("locked").hidden = !s.lockdown;
-  for (const b of document.querySelectorAll("nav .v b")) b.textContent = b.parentNode.dataset.v === "queue" && s.waiting.length ? s.waiting.length : "";
   for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
-  if (view === "now") renderNow(s); else if (view === "queue") renderQueue(s); else if (view === "why") renderWhyNow(s);
+  if (view === "overview") renderOverview(s);
 }
 let gone = false;
 async function tick() {
+  if (REMOTE && !DEVICE) return;
   try {
     const r = await api("/api/status"); if (!r.ok) throw new Error(r.status);
     render(await r.json()); lastOk = Date.now(); gone = false;
@@ -27529,19 +29743,27 @@ function show(v) {
   for (const b of document.querySelectorAll("nav .v")) b.setAttribute("aria-pressed", String(b.dataset.v === v));
   for (const sec of document.querySelectorAll("[data-view]")) sec.hidden = sec.dataset.view !== v;
   if (snap) render(snap);
-  if (v === "why") loadWhy();
-  if (v === "cleanup") loadCleanup(false);
+  if (REMOTE && !DEVICE) return;
+  if (v === "insights") { loadInsights(); loadCleanup(false); }
+  if (v === "recommendations") loadInsights();
+  if (v === "history") loadLog();
 }
 function layout() {
   const nav = $("nav"); nav.replaceChildren();
-  for (const v of SETTINGS.views) { const b = el("button", "v", VIEWS[v]); b.type = "button"; b.dataset.v = v; b.dataset.tip = VIEW_TIPS[v]; b.append(el("b")); b.addEventListener("click", () => show(v)); nav.append(b); }
-  const gear = el("button", "btn gear", "Customize"); gear.type = "button"; gear.dataset.tip = "Pick which views and cards show, their order, the spacing and the colors."; gear.setAttribute("aria-haspopup", "dialog"); gear.addEventListener("click", openPrefs); nav.append(gear);
-  const cards = $("cards");
-  for (const c of cards.querySelectorAll("[data-card]")) c.hidden = !SETTINGS.cards.includes(c.dataset.card);
-  for (const id of SETTINGS.cards) cards.append(cards.querySelector('[data-card="' + id + '"]'));
+  const views = SETTINGS.views.filter((v) => VIEWS[v]);
+  for (const v of views) { const b = el("button", "v", VIEWS[v]); b.type = "button"; b.dataset.v = v; b.dataset.tip = VIEW_TIPS[v]; b.append(el("b", v === "recommendations" ? "new" : null)); b.addEventListener("click", () => show(v)); nav.append(b); }
+  const gear = el("button", "btn gear", "Customize"); gear.type = "button"; gear.dataset.tip = "Pick which tabs and cards show, their order, the spacing and the colors."; gear.setAttribute("aria-haspopup", "dialog"); gear.addEventListener("click", openPrefs); nav.append(gear);
+  const all = [...document.querySelectorAll("#cards [data-card], .ov [data-card]")], byId = new Map(all.map((c) => [c.dataset.card, c]));
+  for (const c of all) { c.hidden = !SETTINGS.cards.includes(c.dataset.card); if (c.hidden) $("cards").append(c); }
+  for (const id of SETTINGS.cards) { const c = byId.get(id); if (c) $(PLACE[id] || "ov-side").append(c); }
+  $("ov-left").hidden = !$("ov-left").children.length; $("ov-side").hidden = !$("ov-side").children.length;
+  $("ov-left").className = $("ov-side").hidden ? "top stack" : "span7 stack"; $("ov-side").className = $("ov-left").hidden ? "top stack" : "span5 stack";
   paint();
-  show(SETTINGS.views.includes(view) ? view : SETTINGS.views[0]);
+  show(views.includes(view) ? view : views[0]);
+  edge();
 }
+const edge = () => { const t = $("nav"); t.classList.toggle("more", t.scrollLeft + t.clientWidth < t.scrollWidth - 4); };
+$("nav").addEventListener("scroll", edge, { passive: true }); addEventListener("resize", edge);
 
 let draft = null;
 function orderList(node, names, key) {
@@ -27573,10 +29795,14 @@ $("prefs-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const f = $("prefs-form");
   const body = { views: draft.views, cards: draft.cards, density: f.density.value, theme: f.theme.value };
-  if (!body.views.length) { $("prefs-err").textContent = "Keep at least one view."; return; }
+  if (!body.views.length) { $("prefs-err").textContent = "Keep at least one tab."; return; }
+  if (REMOTE) {   /* a phone keeps its own look, in its own browser */
+    try { localStorage.setItem("studio-lock-look", JSON.stringify(body)); } catch (e) { /* the look still applies until the page reloads */ }
+    Object.assign(SETTINGS, body); layout(); $("prefs").close(); toast("Saved on this phone."); return;
+  }
   try {
     const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (r.status === 403) { $("prefs-err").textContent = "To change these, open Studio Lock reorder (see Let me reorder on the Queue view)."; return; }
+    if (r.status === 403) { $("prefs-err").textContent = "To change these, open Studio Lock reorder (see Let me reorder in the line on Overview)."; return; }
     if (!r.ok) throw new Error(r.status);
     Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
@@ -27597,7 +29823,7 @@ async function postMode(body) {
 }
 function modeRefused(r, d, mode) {
   const e = d && d.error;
-  return e === "loosen" ? "No Studio Lock box can open on this screen. To give agents more room, type " + CMD + " mode " + mode + " in your own terminal."
+  return e === "loosen" ? (REMOTE ? "From a phone, Studio Lock only takes less. To give agents more room, use the computer." : "No Studio Lock box can open on this screen. To give agents more room, type " + CMD + " mode " + mode + " in your own terminal.")
     : e === "no" ? "Not switched: the box on your screen said No, or got no answer."
     : e === "asking" ? "A Studio Lock box is already asking on your screen. Answer it there."
     : e === "cooldown" ? "Not switched: you said No a moment ago. Try again in " + d.seconds + " seconds."
@@ -27622,6 +29848,7 @@ async function switchMode(mode, loosen) {
 for (const btn of document.querySelectorAll(".modes button")) btn.addEventListener("click", () => {
   const mode = btn.dataset.mode, now = snap && snap.mode ? snap.mode.mode : null;
   if (now === mode) { toast("Already on: " + MODE_NAME[mode] + "."); return; }
+  if (now && MODE_RANK[mode] < MODE_RANK[now] && REMOTE) { toast("From a phone, Studio Lock only takes less. To give agents more room, use the computer."); return; }
   if (now && MODE_RANK[mode] < MODE_RANK[now]) { switchMode(mode, true); return; }   /* the box on the screen asks */
   switchTo = mode; switchFrom = btn;
   $("switch-h").textContent = "Switch to " + MODE_NAME[mode] + "?";
@@ -27643,8 +29870,8 @@ $("mode-undo").addEventListener("click", async () => {
   tick();
 });
 /* end mode */
-function drawQr(rows) {
-  const c = $("qr");
+function drawQr(rows, c) {
+  c = c || $("qr");
   if (!rows) { c.hidden = true; return; }
   const n = rows.length + 8, scale = Math.max(3, Math.floor(240 / n));
   c.width = c.height = n * scale;
@@ -27657,25 +29884,30 @@ function drawQr(rows) {
 let phoneTimer = null, pairSession = null, pairTag = null, pairedDevice = null;   // kept only in this page
 function showPhone(p) {
   if (!p) return;
+  lastPhone = p;
+  const pa = p.pairing || {};
+  $("ph-link").hidden = REMOTE || !p.pairing;   /* no Phone link host in this page process */
   $("phone-line").textContent = p.support ? p.support + "." : p.on ? "On: answering " + p.phones + (p.phones === 1 ? " paired phone" : " paired phones") + " on your own network, encrypted." : "Off. Studio Lock opens no port and sends nothing until you pair a phone.";
-  const st = (p.pairing || {}).state;
-  drawQr(st === "ready" ? p.pairing.qr : null);
+  const st = pa.state;
+  drawQr(st === "ready" ? pa.qr : null);
+  if (p.web) showWeb(p.web);
   $("pair").disabled = st === "asking" || st === "ready";
   $("phone-step").textContent = ({
     asking: "Look at the terminal where you started the dashboard and type the word it shows" + (pairTag ? " (its question names this page: " + pairTag + ")" : "") + ". The code appears here only after that.",
     canceled: "Canceled: two requests to pair came at once. Click Pair a phone to start again.",
-    ready: p.pairing.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." : "A phone is pairing now.",
-    paired: "Paired: " + (p.pairing.name || "a phone") + ", just now.",
+    ready: pa.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." : "A phone is pairing now.",
+    paired: "Paired: " + (pa.name || "a phone") + ", just now.",
     forgotten: "Forgotten. That phone can't connect any more.",
     expired: "The code expired unused. Pair a phone again for a new one.",
-    refused: "Not paired: " + ((p.pairing || {}).why || "the terminal said no") + ".",
+    refused: "Not paired: " + (pa.why || "the terminal said no") + ".",
   })[st] || "";
-  pairedDevice = st === "paired" ? p.pairing.device : null;
+  pairedDevice = st === "paired" ? pa.device : null;
   $("not-mine").hidden = !pairedDevice;
   clearTimeout(phoneTimer);
-  if (st === "asking" || st === "ready") phoneTimer = setTimeout(pollPhone, 1500);
+  if (st === "asking" || st === "ready" || webOpen) phoneTimer = setTimeout(pollPhone, 1500);
 }
 async function pollPhone() {
+  if (REMOTE) return;
   const h = { "x-studio-token": TOKEN }; if (pairSession) h["x-studio-pairing"] = pairSession;
   try { const r = await fetch("/api/phone", { cache: "no-store", headers: h }); if (r.ok) showPhone(await r.json()); } catch (e) { /* try again on the next tick */ }
 }
@@ -27687,6 +29919,431 @@ $("not-mine").addEventListener("click", async () => {
   try { await fetch("/api/phone/forget", { method: "POST", headers: { "content-type": "application/json", "x-studio-token": TOKEN }, body: JSON.stringify({ device: pairedDevice }) }); } catch (e) { /* the dashboard is gone */ }
   pollPhone();
 });
+/* ---------- Open on your phone: a phone's own browser over the private overlay network (no app) ---------- */
+let webOpen = false, webUntil = 0, webBefore = null, webTimer = null;
+function showWeb(w) {
+  if (REMOTE) return;
+  const phones = w.phones || [];
+  $("web-line").textContent = !w.private_network ? "See this page in your phone's browser, no app. It needs Tailscale on this computer and your phone (one-time setup; click to see how)." : phones.length ? "Your paired phones open this page over your private Tailscale network (" + w.addresses[0] + "). Studio Lock listens there only, never on your Wi-Fi or the internet." : "See this page in your phone's browser, no app, over your private Tailscale network. Studio Lock listens there only after you click.";
+  list($("web-phones"), phones, (x) => {
+    const li = el("li"), b = el("button", null, "Remove");
+    b.type = "button"; b.dataset.tip = "This phone can't open Studio Lock any more. It can pair again from this page."; b.setAttribute("aria-label", "Remove " + x.name);
+    b.addEventListener("click", async () => { try { await post("/api/phone/web/forget", { device: x.id }); toast("Removed " + x.name + "."); } catch (e) { toast("That didn't work. Is Studio Lock still running?"); } pollPhone(); });
+    li.append(el("span", "n", x.name), b, el("span", "d", "paired " + (x.paired ? new Date(x.paired).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "")));
+    return li;
+  }, "No phone paired this way yet.");
+  if (webOpen && webBefore) {
+    const fresh = phones.find((x) => !webBefore.has(x.id));
+    if (fresh) { webDone("Paired: " + fresh.name + ", just now. Not your phone? Remove it below."); return; }
+    if (w.code && w.code.used) { webDone("The code was used, but no new phone shows here. Remove any phone you don't know."); return; }
+    if (Date.now() > webUntil) webDone("The code expired unused. Click Open on your phone for a new one.");
+  }
+}
+function webDone(text) {
+  webOpen = false; clearInterval(webTimer);
+  $("web-qr-box").hidden = true; drawQr(null, $("web-qr")); $("web-link").replaceChildren();
+  $("web-msg").textContent = text; $("web-open").disabled = false;
+}
+$("web-open").addEventListener("click", async () => {
+  const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.reorder), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
+  const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
+  $("web-open").disabled = true;
+  if (proven) m.replaceChildren("Making a code...");
+  else m.replaceChildren("Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words ", el("strong", null, words), ".");
+  try {
+    const r = await post("/api/phone/web", { words }), d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      $("web-open").disabled = false;
+      if (d.error === "no_private_network") { m.replaceChildren(d.text || ""); return; }
+      if (d.error === "person") { m.replaceChildren("No Studio Lock box can open on this screen. Type this in your own terminal instead:", cmdBox(CMD + " phone web", "the phone web command")); return; }
+      m.textContent = d.error === "no" ? "Not opened: the box on your screen said No, or got no answer." : d.error === "cooldown" ? "Not opened: you said No a moment ago. Try again in " + d.seconds + " seconds." : d.error === "asking" ? "A Studio Lock box is already asking on your screen. Answer it there." : (d.text || "That didn't work. Is Studio Lock still running?");
+      return;
+    }
+    webBefore = new Set(((lastPhone && lastPhone.web && lastPhone.web.phones) || []).map((x) => x.id));
+    webOpen = true; webUntil = Date.now() + (d.seconds || 300) * 1000;
+    drawQr(d.qr, $("web-qr")); $("web-qr-box").hidden = false;
+    $("web-link").replaceChildren(cmdBox(d.link, "the link for your phone"));
+    m.textContent = "";
+    const left = () => { const s = Math.max(0, Math.round((webUntil - Date.now()) / 1000)); $("web-step").textContent = "Scan it with your phone's camera, with Tailscale on there too. It works once, for " + Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0") + " more. Only this page shows it."; if (!s && webOpen) pollPhone(); };
+    left(); clearInterval(webTimer); webTimer = setInterval(left, 1000);
+    pollPhone();
+  } catch (e) { $("web-open").disabled = false; m.textContent = "That didn't work. Is Studio Lock still running?"; }
+});
+let lastPhone = null;
+
+/* this page on a paired phone */
+function gate(why) {
+  if (!REMOTE) return;
+  if (why === "removed") { try { localStorage.removeItem("studio-lock-device"); } catch (e) { /* nothing kept */ } DEVICE = null; }
+  $("gate").hidden = false; $("main").hidden = $("nav").hidden = true;
+  $("gate-p").textContent = why === "removed" ? "This phone was removed from Studio Lock, or its key no longer matches. To see it again, click Open on your phone on your computer's Studio Lock page and scan the new code." : why && why.length > 20 ? why : "This phone isn't paired yet. On your computer's Studio Lock page, click Open on your phone and scan the code with this phone's camera.";
+}
+function phoneName() {
+  const u = navigator.userAgent || "";
+  return /iPhone/.test(u) ? "iPhone" : /iPad/.test(u) ? "iPad" : /Android/.test(u) ? "Android phone" : "Phone browser";
+}
+async function pairWith(code) {
+  $("gate").hidden = false; $("gate-p").textContent = "Pairing this phone...";
+  try {
+    const r = await fetch("/api/web/pair", { method: "POST", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify({ code, name: phoneName() }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.key) { gate(d.text || "That didn't work. Is Studio Lock still running on your computer?"); return; }
+    DEVICE = d.key;
+    try { localStorage.setItem("studio-lock-device", d.key); } catch (e) { toast("This browser can't keep the key, so it pairs only until this tab closes."); }
+    $("gate").hidden = true; $("main").hidden = $("nav").hidden = false;
+    toast("Paired as " + d.device.name + ". You can see Studio Lock from this phone now.");
+    remoteStart();
+  } catch (e) { gate("That didn't work. Are this phone and your computer both on Tailscale?"); }
+}
+async function showMe() {
+  try { const r = await api("/api/web/me"), d = await r.json(); if (d.device) $("me-line").textContent = "Paired as " + d.device.name + (d.device.paired ? ", " + new Date(d.device.paired).toLocaleDateString([], { month: "short", day: "numeric" }) : "") + ". This phone sees Studio Lock and may reorder the line and ask for less. Giving agents more room and breaking the glass stay at the computer."; } catch (e) { /* next look */ }
+}
+$("me-forget").addEventListener("click", async () => {
+  try { await post("/api/web/forget", {}); } catch (e) { /* removed or gone either way */ }
+  gate("removed");
+});
+function remoteStart() { showMe(); layout(); tips(); tick(); }
+if (REMOTE) {
+  $("ph-web").hidden = $("ph-link").hidden = true; $("ph-me").hidden = false; $("export-box").hidden = true;
+  $("ph-web").before($("ph-me"));
+  $("foot-where").textContent = "Seen from your phone over your private network."; $("foot-api").hidden = true;
+  $("prefs-where").textContent = "Kept on this phone only, in its own browser.";
+  const m = /^#p=([0-9a-f]{16}\.[A-Za-z0-9_-]{43})$/.exec(location.hash);
+  if (m) history.replaceState(null, "", location.pathname);   /* the code leaves the address bar at once */
+  if (m) pairWith(m[1]); else if (!DEVICE) gate(); else showMe();
+}
+
+/* ---------- Insights and Recommendations: /api/insights (measured; its fields are in docs/METRICS.md), and /api/details (heat, booked vs used) ---------- */
+let insDays = 7, insights = undefined, details = null, insBusy = false, insEver = false;
+const CAUSES = { memory: "Memory", processor: "Processor", graphics: "Graphics card", room: "Room on the bench", disk: "Disk space", queue: "Their turn in the line", overnight: "Waiting for the night", person: "You were using the PC", lockdown: "Lockdown", device_down: "A device was down", device_taken: "A device was in use", other: "Other reasons", unrecorded: "Reason not recorded" };
+const WOULD = { start: "start a job sooner", wait: "hold a job back", hold: "hold room for a blocked project", flex: "start a job narrower (--flex)", pause_other: "pause another job" };
+const REC_TITLES = { memory_waits_with_idle_processor: "Memory ran short while the processor had room", turn_waits_with_room: "Jobs waited for their turn while there was room", idle_hours_with_waiting_jobs: "Quiet hours while jobs waited", booked_far_above_use: "Jobs booked far more than they used" };
+const OUTSIDE_HEAVY = "Heavy load outside Studio Lock's measured jobs (includes claims and the agents' own tools)";
+const share = (x) => x == null ? "n/a" : Math.round(100 * x) + "%";
+const hrs = (h) => h == null ? "?" : fmt1(h) + " h";
+const ents = (o) => o && typeof o === "object" && !Array.isArray(o) ? Object.entries(o) : [];
+const dayLabel = (day, opt) => { const d = new Date(day + "T12:00:00"); return isNaN(d) ? day : d.toLocaleDateString([], opt || { weekday: "short" }); };
+$("ins-days").addEventListener("click", (e) => { const b = e.target.closest("button[data-days]"); if (!b) return; insDays = +b.dataset.days; for (const x of $("ins-days").children) x.setAttribute("aria-pressed", String(x === b)); loadInsights(); });
+function dayOfData(d) {   /* a day of measurements: a day of machine readings, or finished jobs on two days */
+  const c = d.capacity || {}, seen = new Set();
+  for (const r of d.jobs_per_day || []) if (r.finished) seen.add(r.day);
+  for (const r of d.machine_days || []) if (r.hours_sampled) seen.add(r.day);
+  return (num(c.hours_sampled) || 0) >= 0.9 * Math.min(24, num(c.hours_in_window) || 24) || seen.size >= 2;
+}
+async function loadInsights() {
+  if (insBusy) return; insBusy = true;
+  const [a, b] = await Promise.all([
+    api("/api/insights?days=" + insDays).then((r) => r.ok ? r.json() : null).catch(() => null),
+    api("/api/details?days=" + insDays).then((r) => r.ok ? r.json() : null).catch(() => null)]);
+  insBusy = false;
+  const ok = a && typeof a === "object" && a.kind === "studio-lock-insights" && a.capacity && a.waits;
+  if (ok && dayOfData(a)) insEver = true;
+  insights = ok && insEver ? a : null; details = b;
+  renderInsights(); renderRecs();
+}
+function card(title, sub, tip) {
+  const c = el("section", "card"), h = el("h2", null, title);
+  if (sub) h.append(el("span", null, sub));
+  if (tip) h.dataset.tip = tip;
+  c.append(h); return c;
+}
+function bars(rows, label, value, detail, color) {   /* one bar per row, scaled to the largest */
+  const most = Math.max(1e-9, ...rows.map((r) => value(r) || 0)), box = el("div", "brows");
+  for (const r of rows) {
+    const v = value(r) || 0, row = el("div", "brow"), nm = el("div", "nm", label(r)), d = detail ? detail(r) : "";
+    if (d) nm.append(el("small", null, d));
+    const tr = el("div", "track"), f = el("div", "fill"); f.style.width = (100 * v / most) + "%"; f.style.setProperty("--c", color ? color(r) : "var(--o1)"); tr.append(f);
+    const n = el("div", "num", r.__shown || fmt1(v)); if (r.__sub) n.append(el("small", null, r.__sub));
+    row.append(nm, tr, n); box.append(row);
+  }
+  return box;
+}
+function kvList(pairs) {   /* [[label, value], ...] */
+  const ul = el("ul", "kv");
+  for (const [k, v] of pairs) { const li = el("li"); li.append(el("span", null, k), el("b", null, v)); ul.append(li); }
+  return ul;
+}
+const stat = (k, v, dsc, cls) => { const x = el("div", "stat"); x.append(el("div", "k", k), el("div", "v" + (cls ? " " + cls : ""), v)); if (dsc) x.append(el("div", "d", dsc)); return x; };
+function renderInsights() {
+  const box = $("ins-measured"); box.replaceChildren();
+  const d = details, jobs = d ? d.jobs : null;
+  $("ins-range").replaceChildren("Over the ", el("strong", null, insDays === 1 ? "last 24 hours" : "last " + insDays + " days"), jobs != null ? ": " + jobs.toLocaleString() + " finished jobs." : ".");
+  renderDetails();
+  if (!insights) {
+    const c = el("section", "card waiting-note"); c.append(el("strong", null, "Insights appear after a day of measurements"), el("p", null, "Jobs per day, busy and idle time, waits by cause, outside load, repeat work and the AI Intake Form show here once Studio Lock has measured a full day. Heat, booked against used, leftovers and disk space are below."));
+    box.append(c); return;
+  }
+  const I = insights, grid = el("div", "ins"), cap_ = I.capacity, w = I.waits, o = I.outside_load || {};
+  /* jobs per day */
+  const perDay = (I.jobs_per_day || []).slice(-31);
+  if (perDay.length) {
+    const c = card("Jobs per day", I.jobs_finished.toLocaleString() + " finished", "Finished jobs each day; the red part failed or was stopped."), cols = el("div", "days"), most = Math.max(1, ...perDay.map((r) => r.finished || 0));
+    for (const r of perDay) {
+      const n = r.finished || 0, f = (r.failed || 0) + (r.stopped || 0), x = el("div"), col = el("div", "col"), bad = el("i");
+      col.style.height = (100 * n / most) + "%"; bad.style.height = (n ? 100 * f / n : 0) + "%"; col.append(bad);
+      col.title = n + " jobs" + (f ? ", " + f + " failed or stopped" : "") + ", " + hrs(r.job_hours) + " booked, " + hrs(r.core_hours) + " of processor time on " + r.day;
+      x.append(col, el("small", null, perDay.length > 10 ? dayLabel(r.day, { day: "numeric" }) : dayLabel(r.day)));
+      cols.append(x);
+    }
+    c.append(cols); grid.append(c);
+  }
+  /* busy vs idle: what the machine had and used (the rollup), and what jobs booked and used (the history) */
+  {
+    const p = cap_.processor || {}, m = cap_.memory || {};
+    const c = card("Busy vs idle", "from " + fmt1(cap_.hours_sampled) + " of " + cap_.hours_in_window + " hours measured", "How busy this computer was while Studio Lock measured it, and how much of what jobs booked they really used."), s2 = el("div", "split2");
+    s2.append(stat("Processor busy", p.busy_pct == null ? "n/a" : Math.round(p.busy_pct) + "%", fmt1(p.busy_core_hours) + " core-hours used, " + fmt1(p.idle_core_hours) + " idle, on " + p.cores + " cores"));
+    s2.append(stat("Memory in use", m.used_pct_mean == null ? "n/a" : Math.round(m.used_pct_mean) + "%", m.avail_gb_mean == null ? "no memory readings yet" : gb(m.avail_gb_mean) + " free on average, lowest " + gb(m.avail_gb_lowest) + (m.total_gb ? " of " + gb(m.total_gb) : "")));
+    c.append(s2, kvList([["Booked cores actually used", share(p.booked_cores_used_share)], ["Booked memory used at peak", share(m.booked_memory_used_share)], ["Free memory over the window", fmt1(m.idle_gb_hours) + " GB-hours"]]));
+    grid.append(c);
+  }
+  /* waits by cause */
+  {
+    const c = card("Waits by cause", w.waited_jobs ? w.waited_jobs.toLocaleString() + " jobs, " + mins(w.minutes) : "no waits", "Why jobs waited, in minutes, most first. A wait's time is split by the reason that held at each moment.");
+    const rows = ents(w.by_cause).map(([k, v]) => ({ cause: k, minutes: v.minutes, waits: v.waits, __shown: mins(v.minutes) || "0 min", __sub: v.waits + (v.waits === 1 ? " wait" : " waits") }));
+    if (rows.length) c.append(bars(rows, (r) => CAUSES[r.cause] || cap(r.cause.replace(/_/g, " ")), (r) => r.minutes, null, (r) => ["queue", "overnight"].includes(r.cause) ? "var(--o5)" : "var(--amber)"));
+    else c.append(el("p", "empty", "No job waited in this window."));
+    const t = w.turn_waits_with_room || {};
+    const foot = [];
+    if (w.longest_minutes) foot.push("The longest wait was " + mins(w.longest_minutes) + ".");
+    if (t.minutes) foot.push(t.jobs + " jobs waited " + mins(t.minutes) + " only for their turn while memory, cores and graphics all had room.");
+    if (foot.length) c.append(el("p", "note", foot.join(" ")));
+    grid.append(c);
+  }
+  /* load from outside Studio Lock: an upper bound, never called anything stronger */
+  {
+    const c = card("Outside load", null, "Processor time from programs Studio Lock didn't measure as one of its jobs. It includes claims (booked, not measured) and the agents' own tools, such as editors and language servers."), s2 = el("div", "split2");
+    s2.append(stat(OUTSIDE_HEAVY, share(o.bypass_rate), fmt1(o.outside_heavy_core_hours) + " core-hours of heavy processor time"));
+    s2.append(stat("All load outside Studio Lock's measured jobs", share(o.outside_share), fmt1(o.outside_core_hours) + " of " + fmt1((o.outside_core_hours || 0) + (o.inside_core_hours || 0)) + " core-hours"));
+    const kv = [["Measured jobs", fmt1(o.inside_core_hours) + " core-hours"], ["Claims (booked, not measured)", hrs(o.unmeasured_booked_job_hours)]];
+    for (const [k, v] of ents(o.ai_runtime_core_hours)) kv.push([k, fmt1(v) + " core-hours"]);
+    c.append(s2, kvList(kv));
+    grid.append(c);
+  }
+  /* by day, from the machine rollup */
+  const md = (I.machine_days || []).filter((r) => r.hours_sampled);
+  if (md.length) {
+    const c = card("Day by day", "processor busy", "Each day this computer was measured: how busy the processor was, free memory, and heavy load outside Studio Lock's measured jobs.");
+    const rows = md.slice(-14).map((r) => Object.assign({}, r, { __shown: r.busy_pct == null ? "n/a" : Math.round(r.busy_pct) + "%", __sub: hrs(r.hours_sampled) + " measured" }));
+    c.append(bars(rows, (r) => dayLabel(r.day, { weekday: "short", month: "short", day: "numeric" }), (r) => r.busy_pct, (r) => (r.mem_avail_gb_mean != null ? gb(r.mem_avail_gb_mean) + " free on average" : "no memory readings") + ", heavy outside load " + share(r.bypass_rate), () => "var(--o1)"));
+    grid.append(c);
+  }
+  /* repeat work: information only */
+  {
+    const rp = I.repeat_work || {}, c = card("Repeat work", "information only", "The same command on the same commit run more than once. Information only: the agents own their work, and Studio Lock never changes a job for it.");
+    c.append(el("p", "lede", "The same command on the same commit, run more than once. Information only: the agents own their work."));
+    if (rp.groups) {
+      const s2 = el("div", "split2");
+      s2.append(stat("Extra runs", (rp.repeat_runs || 0).toLocaleString(), "of " + rp.groups + " commands, " + mins(rp.repeat_minutes) + " in all"), stat("Passed twice or more", String(rp.groups_passed_twice_or_more || 0), "commands that passed and ran again on the same commit"));
+      const rows = (rp.top || []).map((r) => Object.assign({}, r, { __shown: r.runs + " runs", __sub: mins(r.repeat_minutes) + " again" }));
+      c.append(s2, bars(rows, (r) => r.cmd_key, (r) => r.repeat_minutes, (r) => "commit " + r.commit + ", passed " + r.passed + " of " + r.runs, () => "var(--o5)"));
+    } else c.append(el("p", "empty", rp.runs_without_commit ? "Finished runs carry no commit yet, so repeat work can't be counted." : "No command ran twice on the same commit."));
+    grid.append(c);
+  }
+  /* the AI Intake Form */
+  grid.append(intakeCard(I.intake || {}));
+  if (I.notes && I.notes.length) { const n = el("div", "wide"); for (const x of I.notes) n.append(el("p", "note", x)); grid.append(n); }
+  box.append(grid);
+}
+function intakeCard(it) {
+  const c = card("AI Intake Form", "what each AI said against what was measured", "How close each AI's own claims came to what Studio Lock measured, memory booked but not used, minutes each project was blocked, and what the Intake's routing would have done."); c.classList.add("wide");
+  const acc = ents((it.estimate_accuracy || {}).by_agent), unused = it.booked_unused_gb_hours || {}, blocked = ents((it.blocked_minutes || {}).by_project);
+  const would = ents(it.would), did = ents(it.did);
+  if (!acc.length && !unused.total && !blocked.length && !would.length && !did.length) { c.append(el("p", "empty", "No AI used the Intake Form in this window.")); return c; }
+  const parts = el("div", "ins");
+  const sub = (title, tip) => { const s = el("div"), h = el("h3", "sub", title); if (tip) h.dataset.tip = tip; s.append(h); parts.append(s); return s; };
+  /* estimate accuracy per AI */
+  const a = sub("Estimate accuracy per AI", "Measured use over what each AI said (1.0x is exact). Claimed too low: runs that used more than the AI said.");
+  if (acc.length) {
+    const t = el("table", "ho-tab ai"), head = el("thead"), hr = el("tr"), tb = el("tbody");
+    for (const [x, cls] of [["AI"], ["Memory used vs said", "num"], ["Said too low", "num"], ["Time taken vs said", "num"]]) hr.append(el("th", cls || null, x));
+    head.append(hr); t.append(head, tb);
+    const ratio = (x, n) => x == null ? "no claims" : fmt1(x) + "x (" + n + (n === 1 ? " claim)" : " claims)");
+    for (const [ai, v] of acc) {
+      const tr = el("tr"), cell = (lab, text) => { const td = el("td", "num", text); td.dataset.l = lab; return td; };
+      tr.append(el("td", null, ai), cell("Memory used vs said", ratio(v.mem_actual_to_claimed, v.mem_claims)), cell("Said too low", share(v.mem_claimed_under_share)), cell("Time taken vs said", ratio(v.minutes_actual_to_claimed, v.minutes_claims)));
+      tb.append(tr);
+    }
+    a.append(t);
+  } else a.append(el("p", "empty", "No AI gave its own memory or time yet."));
+  /* booked but unused */
+  const u = sub("Booked but unused", "Memory booked but not used at its peak, times the hours it ran: a measure of how good the estimates are.");
+  const ub = ents(unused.by_agent).map(([k, v]) => ({ name: k, v: v, __shown: fmt1(v) + " GB-h" }));
+  u.append(el("p", "note", fmt1(unused.total || 0) + " GB-hours booked and not used at peak in all."));
+  if (ub.length) u.append(bars(ub, (r) => r.name, (r) => r.v, null, () => "var(--o3)"));
+  /* blocked minutes per project */
+  const b = sub("Blocked minutes per project", "Minutes a project's jobs waited while their AI said the whole project, or one step, waits on them.");
+  if (blocked.length) b.append(bars(blocked.map(([k, v]) => ({ name: k, v: (v.step || 0) + (v.project || 0), __shown: mins((v.step || 0) + (v.project || 0)) || "0 min", __sub: v.jobs + (v.jobs === 1 ? " job" : " jobs"), d: "whole project " + (mins(v.project) || "0 min") + ", a step " + (mins(v.step) || "0 min") })), (r) => r.name, (r) => r.v, (r) => r.d, (r) => colorOf(r.name)));
+  else b.append(el("p", "empty", "No AI said a project was blocked."));
+  /* what the routing would have done (off) or did (on) */
+  const r = sub(did.length ? "What the Intake's routing did" : "What the Intake's routing would have done", "Waits where the Intake's routing decided, or would have decided, differently from the usual rules. While it is off, nothing changes: it is only written down.");
+  const list = did.length ? did : would;
+  if (list.length) r.append(kvList(list.map(([k, v]) => [cap(WOULD[k] || k.replace(/_/g, " ")), v + (v === 1 ? " wait" : " waits")])));
+  else r.append(el("p", "empty", "Nothing different from the usual rules."));
+  if (!did.length && would.length) r.append(el("p", "note", "Only written down: the routing was off, and nothing changed."));
+  c.append(parts);
+  return c;
+}
+function renderRecs() {
+  const ol = $("recs"), recs = insights ? (insights.recommendations || []).slice().sort((a, b) => a.rank - b.rank) : [];
+  const badge = document.querySelector('nav .v[data-v="recommendations"] b');
+  if (badge) badge.textContent = recs.length || "";
+  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ", biggest first by the minutes of waiting each one touches (they can overlap)." : "What Studio Lock could change in its own rules, ranked by what it measured.";
+  if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock ranks changes to its own rules by the size it measured. None yet: come back after a day of jobs.")); ol.replaceChildren(li); return; }
+  if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing to change: Studio Lock's rules look right for what it measured.")); return; }
+  ol.replaceChildren(...recs.map((r) => {
+    const li = el("li", "card rec"), head = el("div", "rec-head");
+    head.append(el("span", "rank", "#" + r.rank), el("span", "kind", "Studio Lock's own rules"));
+    const g = el("div", "rec-grid"), box = (cls, k, big, p) => { const x = el("div", cls); x.append(el("div", "k", k)); if (big) x.append(el("div", "big", big)); if (p) x.append(el("p", null, p)); return x; };
+    g.append(box("", "What we saw", null, r.measure), box("sug", "What Studio Lock could change", null, r.change), box("", "Measured size", mins(r.minutes) || "0 min", "of job waiting this touches"));
+    li.append(head, el("h3", null, REC_TITLES[r.id] || cap(String(r.id).replace(/_/g, " "))), g);
+    li.append(el("p", "foot", "A change to Studio Lock itself. Nothing changes from this page."));
+    return li;
+  }));
+}
+function renderDetails() {
+  const d = details, hc = $("heat-card"), bk = $("booked");
+  if (!d) { hc.replaceChildren(el("p", "empty", "Not available: is Studio Lock still running?")); bk.replaceChildren(); return; }
+  const h = d.heat, seen = d.readings || {}, stats = el("div", "split2");
+  const NA = "Not reported by this PC";
+  stats.append(seen.throttle ? stat("Runs slowed by heat or power", h.throttled_runs + " of " + d.jobs, h.throttled_runs ? "Those runs took " + mins(h.throttled_minutes) + " of " + mins(h.minutes) + " in all. Studio Lock measures how often, not how much time was lost." : "The processor ran at full speed in every run it measured.", h.throttled_runs ? "watch" : "good") : stat("Runs slowed by heat or power", NA, "This PC's processor counters don't say when it slows itself down.", "na"));
+  const hot = h.hot_runs, cool = h.cool_runs;
+  stats.append(!seen.temp ? stat("Failures when hot", NA, "No chip temperature from this PC, so heat and failures can't be compared.", "na") : !hot ? stat("Failures when hot", "No hot runs", "No run reached " + d.hot_c + " C in this window.", "good") : stat("Failures when hot", h.hot_failed_pct === h.cool_failed_pct ? "No difference" : h.hot_failed_pct + "% vs " + (h.cool_failed_pct == null ? "?" : h.cool_failed_pct + "%"), h.hot_failed_pct + "% of " + hot + " runs at " + d.hot_c + " C or more failed; " + (h.cool_failed_pct == null ? "no cooler runs" : h.cool_failed_pct + "% of " + cool + " cooler runs") + ".", h.hot_failed_pct > (h.cool_failed_pct || 0) ? "watch" : "good"));
+  const hottest = h.by_type.find((t) => t.chip_c_avg != null);
+  stats.append(hottest ? stat("Hottest kind of job", TYPES[hottest.type] || cap(hottest.type), "Chip peaks at " + Math.round(hottest.chip_c_avg) + " C on average" + (hottest.above_rest_c != null ? ", " + Math.round(hottest.above_rest_c) + " C above resting" : "") + ", over " + hottest.temp_runs + " runs.") : stat("Hottest kind of job", NA, "No chip temperature from this PC.", "na"));
+  const t = el("table", "ho-tab"), head = el("thead"), hr = el("tr"), tb = el("tbody");
+  for (const [x, cls] of [["Job type"], ["Runs", "num"], [d.rest_c != null ? "Chip above resting" : "Chip peak"], ["Slowed by heat"], ["Lowest speed", "num"]]) { const th = el("th", cls || null, x); hr.append(th); }
+  head.append(hr); t.append(head, tb);
+  const most = Math.max(1, ...h.by_type.map((x) => (d.rest_c != null ? x.above_rest_c : x.chip_c_avg) || 0));
+  for (const x of h.by_type) {
+    const tr = el("tr"), v = d.rest_c != null ? x.above_rest_c : x.chip_c_avg;
+    const barCell = (lab, val, of, text, color) => { const td = el("td"); td.dataset.l = lab; const b = el("div", "ho-bar"), sp = el("span"), i = el("i"); b.style.setProperty("--c", color); i.style.width = (val == null ? 0 : Math.max(2, 100 * val / of)) + "%"; sp.append(i); b.append(sp, el("b", null, text)); td.append(b); return td; };
+    tr.append(el("td", null, TYPES[x.type] || cap(x.type)), el("td", "num", String(x.runs)),
+      barCell(d.rest_c != null ? "Chip above resting" : "Chip peak", v, most, v == null ? "not reported" : (d.rest_c != null ? (v >= 0 ? "+" : "") : "") + Math.round(v) + " C", "var(--o3)"),
+      barCell("Slowed by heat", x.throttle_runs ? x.throttled : null, Math.max(1, x.throttle_runs), x.throttle_runs ? x.throttled + " of " + x.throttle_runs + " runs" : "not reported", "var(--amber)"),
+      el("td", "num", x.lowest_speed != null ? Math.round(x.lowest_speed) + "%" : x.throttled ? "?" : "full"));
+    tb.append(tr);
+  }
+  const foot = el("div", "ho-foot"), now_ = snap && snap.live && snap.live.heat;
+  const fs = (a, b) => { const x = el("span"); x.append(a, b ? el("strong", null, b) : ""); return x; };
+  foot.append(fs("Now: ", now_ && now_.zone_c != null ? "chip " + Math.round(now_.zone_c) + " C" : now_ ? "not reported" : "not read"), fs("Resting: ", d.rest_c != null ? Math.round(d.rest_c) + " C" : "not measured yet"), fs("Fan: ", seen.fan ? "measured in " + seen.fan + " runs" : "not reported by this PC"), fs("Watch only: heat never decides whether a job runs or waits.", ""));
+  hc.replaceChildren(stats, h.by_type.length ? t : el("p", "empty", "No finished jobs in this window."), foot);
+  /* booked vs used */
+  const rows = (d.booked || []).filter((r) => r.booked_gb != null || r.booked_cores != null);
+  if (!rows.length) { bk.replaceChildren(el("p", "empty", "No finished jobs with measurements in this window.")); return; }
+  const wrap = el("div"), hd = el("div", "bu-head");
+  hd.append(el("span", null, "Project"), el("span", null, "Memory"), el("span", null, "Cores"), el("span", null, "What it means"));
+  wrap.append(hd);
+  const mostG = Math.max(1, ...rows.map((r) => Math.max(r.booked_gb || 0, r.peak_max_gb || 0))), mostC = Math.max(1, ...rows.map((r) => Math.max(r.booked_cores || 0, r.used_cores || 0)));
+  for (const r of rows) {
+    const row = el("div", "bu-row"), nm = el("div", "bu-nm"), dot = el("i"), who_ = el("span", null, r.project);
+    row.style.setProperty("--c", colorOf(r.project)); dot.setAttribute("aria-hidden", "true");
+    who_.append(el("small", null, (TYPES[r.type] || cap(r.type)).toLowerCase() + ", " + r.runs + " runs")); nm.append(dot, who_);
+    const cell = (cls, lab, fill, tick, of, text) => { const c = el("div", "bu-cell " + cls), tr = el("div", "track"), f = el("div", "fill"), tk = el("div", "tick"); f.style.width = (fill == null ? 0 : 100 * Math.min(fill, of) / of) + "%"; tk.style.left = (tick == null ? 0 : 100 * Math.min(tick, of) / of) + "%"; tr.append(f); if (tick != null) tr.append(tk); const tt = el("div", "t"); tt.dataset.l = lab; tt.append(...text); c.append(tr, tt); return c; };
+    const memText = r.booked_gb == null ? ["not measured"] : ["booked ", el("b", null, gb(r.booked_gb)), ", peak ", el("b", null, gb(r.peak_max_gb))];
+    const coreText = r.booked_cores == null ? ["not measured"] : ["booked ", el("b", null, fmt1(r.booked_cores)), ", busy ", el("b", null, fmt1(r.used_cores)), " on average"];
+    let v = ["About right", "ok"];
+    if (r.booked_gb != null && r.peak_max_gb > r.booked_gb * 1.05) v = [r.over_runs + " of " + r.runs + " runs peaked past their booking", "warn"];
+    else if (r.booked_gb != null && r.peak_gb != null && r.peak_gb < r.booked_gb * 0.5) v = ["Books about " + Math.round(r.booked_gb / Math.max(0.1, r.peak_gb)) + "x what it uses", "soft"];
+    else if (r.booked_cores != null && r.used_cores < r.booked_cores * 0.5) v = ["Cores half idle", "soft"];
+    row.append(nm, cell("m", "Memory", r.peak_max_gb, r.booked_gb, mostG, memText), cell("c", "Cores", r.used_cores, r.booked_cores, mostC, coreText), el("div", "verdict " + v[1], v[0]));
+    wrap.append(row);
+  }
+  const key = el("div", "key"), k1 = el("span"), k2 = el("span");
+  k1.append(el("i", "kf"), "Peak use (memory) or average use (cores)"); k2.append(el("i", "kt"), "What it booked");
+  key.append(k1, k2, el("span", null, "Past the mark: it needed more than it booked. Well short: room sat unused."));
+  bk.replaceChildren(wrap, key);
+}
+/* ---------- History: one page of 50 at a time, filtered without reloading ---------- */
+const hist = { days: 7, project: "", type: "", offset: 0, total: 0 };
+const DECIDED = {   /* a decision in a History row: the project is in its own column already */
+  busy: (r) => ["Had to wait: " + (r.job || "a job"), r.why],
+  guard_pause: (r) => ["Paused, not stopped: " + (r.job || "a job"), r.why],
+  priority_pause: (r) => ["Paused for a more urgent job: " + (r.job || "a job"), r.why],
+  cleanup: (r) => ["Stopped " + (r.program || "a program") + " a job left behind", r.why],
+  mode: (r) => ["The mode became " + ({ normal: "Share it", using: "I'm using it", paused: "Pause new jobs" }[r.mode] || r.mode), r.by ? "by " + r.by : ""],
+  break_glass: (r) => ["The glass was broken", (r.stopped || 0) + " jobs stopped"],
+  restore: () => ["Restored: agents may book jobs again", ""],
+  reorder: (r) => ["Moved in the line: " + (r.job || "a job"), r.why || "by you"],
+  down: (r) => [(r.resource || "A device") + " was marked down", r.why],
+  up: (r) => [(r.resource || "A device") + " works again", ""],
+  ticket_canceled: (r) => ["Canceled: " + (r.job || "a job"), ""],
+};
+const short = (m) => m == null ? "" : m < 1 ? "<1 min" : mins(m);
+const TYPE_NAMES = Object.assign({}, TYPES, { decision: "Decisions" });
+function dayName(t) { const d = new Date(t), n = new Date(); const y = new Date(n); y.setDate(n.getDate() - 1); const same = (a, b) => a.toDateString() === b.toDateString(); return (same(d, n) ? "Today, " : same(d, y) ? "Yesterday, " : "") + d.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" }); }
+function fillSelect(sel, values, names, all) {
+  const keep = sel.value; sel.replaceChildren(new Option(all, ""));
+  const vals = values.slice(); if (keep && !vals.includes(keep)) vals.unshift(keep);
+  for (const v of vals) sel.append(new Option(names ? names[v] || cap(v) : v, v));
+  sel.value = keep; sel.classList.toggle("on", !!keep);
+}
+async function loadLog() {
+  $("h-count").textContent = "Loading...";
+  const q = "/api/log?days=" + hist.days + "&offset=" + hist.offset + (hist.project ? "&project=" + encodeURIComponent(hist.project) : "") + (hist.type ? "&type=" + encodeURIComponent(hist.type) : "");
+  try {
+    const r = await api(q); if (!r.ok) throw new Error(r.status);
+    const d = await r.json(); hist.total = d.total; hist.offset = d.offset;
+    fillSelect($("f-project"), d.projects, null, "All projects"); fillSelect($("f-type"), d.types, TYPE_NAMES, "All types");
+    const span = d.days === 1 ? "last 24 hours" : "last " + d.days + " days";
+    $("h-count").replaceChildren(d.total ? "Showing " + (d.offset + 1).toLocaleString() + " to " + (d.offset + d.rows.length).toLocaleString() + " of " + d.total.toLocaleString() : "Nothing", el("span", null, ", " + span));
+    renderLog(d.rows);
+    $("h-newer").disabled = d.offset <= 0; $("h-older").disabled = d.offset + d.rows.length >= d.total;
+    $("h-page").textContent = d.total > d.limit ? "Page " + (Math.floor(d.offset / d.limit) + 1) + " of " + Math.ceil(d.total / d.limit) : "";
+  } catch (e) { $("h-count").textContent = "That didn't work. Is Studio Lock still running?"; }
+}
+function renderLog(rows) {
+  const box = $("h-list"); box.replaceChildren();
+  if (!rows.length) { box.append(el("p", "noresult", "Nothing in this window" + (hist.project || hist.type ? " with these filters." : "."))); return; }
+  let day = null, ul = null;
+  rows.forEach((x, i) => {
+    const dn = dayName(x.time);
+    if (dn !== day) { day = dn; const h = el("div", "day"); h.append(el("h3", null, dn)); box.append(h); ul = el("ul", "hlist"); box.append(ul); }
+    const li = el("li", "hitem"), b = el("button", "hrow"), p = el("span", "p"), dot = el("i"), jb = el("span", "j");
+    b.type = "button"; b.setAttribute("aria-expanded", "false");
+    p.style.setProperty("--c", colorOf(x.owner || "Studio Lock")); dot.setAttribute("aria-hidden", "true"); p.append(dot, el("span", null, x.owner || "Studio Lock"));
+    let what, out, note = "", warn = false;
+    if (x.kind === "job") {
+      what = x.job; out = x.outcome === "ok" ? ["ok", "Ok"] : ["failed", cap(x.outcome)];
+      if (x.peak_mem_gb != null && x.mem_gb && x.peak_mem_gb > x.mem_gb) { note = fmt1(x.peak_mem_gb - x.mem_gb) + " GB over its booking"; warn = true; }
+      else if (x.throttle_pct) { note = (x.chip_c != null ? "chip " + Math.round(x.chip_c) + " C, " : "") + "slowed " + Math.round(x.throttle_pct) + "%"; warn = true; }
+      else if (x.chip_c != null) note = "chip " + Math.round(x.chip_c) + " C";
+      else if (x.peak_mem_gb != null) note = "peak " + gb(x.peak_mem_gb);
+    } else {
+      const [t, dsc] = (DECIDED[x.event] || (() => [cap(String(x.event).replace(/_/g, " ")), x.why]))(x);
+      what = t; note = dsc ? cap(dsc) : ""; out = ["note", "Decision"];
+    }
+    jb.append(what || ""); if (x.ai) jb.append(el("small", null, x.ai));
+    const ty = el("span", "ty", TYPE_NAMES[x.type] || cap(x.type));
+    b.append(el("span", "t", clock(x.time)), p, jb, ty, el("span", "r wt", x.waited_minutes != null ? (x.waited_minutes ? short(x.waited_minutes) : "0 min") : ""), el("span", "r rn", x.held_minutes != null ? short(x.held_minutes) : ""), el("span", "oc " + out[0], out[1]), el("span", "nt" + (warn ? " warn" : ""), note), el("span", "chev", "\u25be"));
+    b.lastChild.setAttribute("aria-hidden", "true");
+    const det = el("ul", "hdet"), id = "hd-" + hist.offset + "-" + i; det.id = id; det.hidden = true; b.setAttribute("aria-controls", id);
+    const add = (k, v) => { if (v == null || v === "") return; const l = el("li"); l.append(el("b", null, k), el("span", null, String(v))); det.append(l); };
+    add("When", new Date(x.time).toLocaleString()); add("AI", x.ai); add("Job", x.job);
+    if (x.kind === "job") { add("Waited", x.waited_minutes != null ? mins(x.waited_minutes) || "0 min" : "not recorded"); add("Ran", mins(x.held_minutes)); add("Memory", x.mem_gb != null ? "booked " + gb(x.mem_gb) + (x.peak_mem_gb != null ? ", peak " + gb(x.peak_mem_gb) : ", peak not measured") : null); add("Heat", x.chip_c != null ? "chip peaked at " + Math.round(x.chip_c) + " C" + (x.throttle_pct != null ? (x.throttle_pct >= 1 ? ", slowed by up to " + Math.round(x.throttle_pct) + "%" : ", full speed") : "") : "not reported by this PC"); add("Why", x.why); }
+    else { add("What", what); add("Why", x.why); add("By", x.by); }
+    b.addEventListener("click", () => { const open = b.getAttribute("aria-expanded") !== "true"; b.setAttribute("aria-expanded", String(open)); det.hidden = !open; });
+    li.append(b, det); ul.append(li);
+  });
+}
+$("f-project").addEventListener("change", (e) => { hist.project = e.target.value; hist.offset = 0; loadLog(); });
+$("f-type").addEventListener("change", (e) => { hist.type = e.target.value; hist.offset = 0; loadLog(); });
+$("f-days").addEventListener("click", (e) => { const b = e.target.closest("button[data-days]"); if (!b) return; hist.days = +b.dataset.days; hist.offset = 0; for (const x of $("f-days").children) x.setAttribute("aria-pressed", String(x === b)); loadLog(); });
+$("h-newer").addEventListener("click", () => { hist.offset = Math.max(0, hist.offset - 50); loadLog(); $("h-hist").scrollIntoView({ block: "start" }); });
+$("h-older").addEventListener("click", () => { hist.offset += 50; loadLog(); $("h-hist").scrollIntoView({ block: "start" }); });
+$("export").addEventListener("click", async () => {   /* the whole history file, saved by this browser on this computer */
+  $("export").disabled = true;
+  try {
+    const r = await api("/api/export"); if (!r.ok) throw new Error(r.status);
+    const name = (/filename="([^"]+)"/.exec(r.headers.get("content-disposition") || "") || [])[1] || "studio-lock-history.jsonl";
+    const url = URL.createObjectURL(await r.blob()), a = el("a"); a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast("Saved " + name + " to your downloads.");
+  } catch (e) { toast("Not saved. Is Studio Lock still running?"); }
+  $("export").disabled = false;
+});
+$("week-more").addEventListener("click", () => show("insights"));
+$("heat-more").addEventListener("click", () => { show("insights"); setTimeout(() => $("h-heat").scrollIntoView({ block: "start" }), 50); });
+
 pollPhone();
 
 layout();
@@ -27694,7 +30351,7 @@ tips();
 tick();
 let n = 0;
 let hid = 0;
-setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); if (view === "why" && ++n % 4 === 0) loadWhy(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
+setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); if ((view === "insights" || view === "recommendations") && ++n % 15 === 0) loadInsights(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 </script>
 </body>
