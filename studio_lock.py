@@ -7304,7 +7304,7 @@ def snapshot(cfg, offers=False, quick=False):
         "machine": {"id": ident["id"], "name": ident["name"],
                     "cores": m["cores"], "memory_gb": m["memory_gb"], "keep_cores": m["keep_cores"],
                     "keep_memory_gb": m["keep_memory_gb"], "budget_cores": m["budget_cores"],
-                    "budget_memory_gb": m["budget_memory_gb"]},
+                    "budget_memory_gb": m["budget_memory_gb"], "floor_gb": memory_floor(m["memory_gb"])},
         "booked": {"cores": cpu, "memory_gb": round(mem, 1), "gpu": gpu},
         "live": {"cpu_percent": lv["cpu"], "free_memory_gb": lv["avail_gb"], "gpu_percent": lv["gpu"],
                  "memory_pressure": mem_state()["pressure"], "heat": live_heat(gpu=bool(gpu)) if heat_enabled(cfg) else None},
@@ -7735,10 +7735,11 @@ WHY_WORDS = {"presence": "it waits while you are at the computer and the process
              "sandbox_cache": "the agent's sandbox blocked a tool's shared cache; Studio Lock points it inside the "
                               "project for the next run",
              "sandbox_cache_after": "a module was missing because an earlier install hit a blocked cache"}
-DASH_VIEWS = ("now", "queue", "why", "cleanup")
-DASH_CARDS = ("bench", "running", "waiting", "devices", "agents", "week")
+DASH_VIEWS = ("overview", "insights", "recommendations", "history")   # the four tabs (Karim, Dec 17)
+DASH_CARDS = ("bench", "running", "line", "devices", "agents", "week", "phone")
 DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system"}
-DASH_FLOOR = {"views": ["now"], "cards": ["running", "waiting"]}
+DASH_FLOOR = {"views": ["overview"], "cards": ["running", "line"]}
+DASH_OLD_NAMES = {"now": "overview", "queue": "overview", "why": "history", "cleanup": "insights", "waiting": "line"}
 DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark")}
 WHY_KINDS = ("reorder", "busy", "claimed", "released", "guard_pause", "priority_pause", "cleanup", "mode", "break_glass",
              "restore", "down", "up", "ticket_canceled")
@@ -7822,6 +7823,14 @@ def dashboard_settings_check(d):
     out = json.loads(json.dumps(DASH_DEFAULT))
     for k, known in (("views", DASH_VIEWS), ("cards", DASH_CARDS)):
         v = d.get(k, out[k])
+        if isinstance(v, list) and all(isinstance(x, str) for x in v):     # choices saved before the four tabs:
+            was_old = any(x in DASH_OLD_NAMES for x in v)
+            if was_old:
+                v = list(dict.fromkeys(DASH_OLD_NAMES.get(x, x) for x in v))    # their new names, once each
+            if was_old and k == "cards" and "phone" not in v:
+                v.append("phone")                                         # a card that is new since then
+            if was_old and k == "views":
+                v += [x for x in known if x not in v]                     # and the tabs that are new since then
         if not isinstance(v, list) or len(v) > len(known) or len(set(map(str, v))) != len(v) or \
                 not all(isinstance(x, str) and x in known for x in v):
             return None
@@ -7864,6 +7873,195 @@ def dashboard_why(limit=40):
             row["why"] = WHY_WORDS.get(why, why)
         out.append(alias_doc(row))
     return out[-limit:][::-1]
+
+
+DASH_LOG_DAYS = (1, 3, 7)          # the History tab's windows: last 24 hours, 3 days, 7 days
+DASH_LOG_PAGE = 50                 # rows a page of the History tab shows; never the whole list at once
+DASH_HOT_C = 85.0                  # a run whose chip peaked at this or more counts as "hot" on the Insights tab
+_DASH_ROWS = {}                    # (days, file, size, mtime): (time, rows), so paging through History reads once
+
+
+def _dash_rows(days):
+    """The history of the last `days` days, reused for 15 seconds while the file is unchanged."""
+    hp = history_path()
+    try:
+        st = os.stat(hp)
+        stamp = (st.st_size, st.st_mtime)
+    except OSError:
+        stamp = None
+    key = (days, hp, stamp)
+    got = _DASH_ROWS.get(key)
+    if got and 0 <= time.time() - got[0] < 15:
+        return got[1]
+    rows = read_history(days=days)
+    _DASH_ROWS.clear()
+    _DASH_ROWS[key] = (time.time(), rows)
+    return rows
+
+
+def _heat_peak(r):
+    """A finished job's hottest chip reading, from whichever source this PC has, or None."""
+    for k in ("chip_c_peak", "zone_c_peak"):
+        v = _num(r.get(k))
+        if v is not None and HEAT_C[0] <= v <= HEAT_C[1]:
+            return v
+    return None
+
+
+def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE):
+    """The History tab: finished jobs and Studio Lock's decisions over the last 1, 3 or 7 days, newest first, one
+    page at a time (`offset`, at most DASH_LOG_PAGE rows), filtered by project and by type (a job type, or
+    "decision"). Job names are shown the way the page shows them (shown_job); nothing here changes anything."""
+    days = days if days in DASH_LOG_DAYS else 7
+    limit = max(1, min(DASH_LOG_PAGE, int(limit or DASH_LOG_PAGE)))
+    rows = _dash_rows(days)
+    waited = {r.get("hold"): _num(r.get("waited_minutes")) for r in rows if r.get("kind") == "claimed" and
+              r.get("hold")}
+    items, last, projects, kinds = [], {}, set(), set()
+    for r in rows:
+        k, owner = r.get("kind"), r.get("owner")
+        if k == "released":
+            typ = r.get("type") if r.get("type") in TYPES else "other"
+            out = {"time": r.get("time"), "kind": "job", "type": typ, "owner": owner, "job": shown_job(r.get("job")),
+                   "held_minutes": _num(r.get("held_minutes")), "outcome": r.get("outcome") or "ok",
+                   "waited_minutes": waited.get(r.get("hold")), "mem_gb": _num(r.get("mem_gb")),
+                   "peak_mem_gb": _num(r.get("peak_mem_gb")), "chip_c": _heat_peak(r),
+                   "throttle_pct": _num(r.get("throttle_pct_max")), "ai": ai_fields(r, owner)["ai"] if owner else None}
+            if r.get("outcome") not in (None, "ok") and r.get("why"):
+                out["why"] = redact(neutral(str(r["why"])), names=True)
+        elif k in WHY_KINDS and k not in ("released", "claimed"):   # a start shows as its job's wait
+            why = r.get("explanation") or r.get("why") or r.get("timing_why")
+            if k == "busy":                             # a waiting job's reason only when it changed in words
+                key_ = (owner, r.get("job"))
+                if not reason_changed(last.get(key_), why):
+                    continue
+                last[key_] = why
+            out = {x: r.get(x) for x in WHY_FIELDS if r.get(x) is not None}
+            out.update(kind="decision", event=k, type="decision")
+            if "job" in out:
+                out["job"] = shown_job(out["job"])
+            if why:
+                why = redact(neutral(str(why)), names=True)
+                out["why"] = WHY_WORDS.get(why, why)
+            if owner:
+                out["ai"] = ai_fields(r, owner)["ai"]
+        else:
+            continue
+        if owner:
+            projects.add(str(owner))
+        kinds.add(out["type"])
+        if (project and owner != project) or (kind and out["type"] != kind):
+            continue
+        items.append(out)
+    items.reverse()
+    offset = max(0, min(int(offset or 0), max(0, len(items) - 1)))
+    return alias_doc({"days": days, "total": len(items), "offset": offset, "limit": limit,
+                      "rows": items[offset:offset + limit], "projects": sorted(projects, key=str.casefold),
+                      "types": [t for t in list(TYPES) + ["decision"] if t in kinds]})
+
+
+def history_files():
+    """The whole history as it stands on disk, oldest file first: (path, size) for each file that exists."""
+    out = []
+    for p in (history_path() + ".1", history_path()):
+        try:
+            out.append((p, os.path.getsize(p)))
+        except OSError:
+            pass
+    return out
+
+
+def dashboard_details(days=7):
+    """What the Insights tab measures from the history itself, watch only: heat and output by job type (from the
+    readings each finished job kept) and booked against used by project. Every reading this PC never gave is
+    reported as missing, never as zero."""
+    rows = [r for r in _dash_rows(days) if r.get("kind") == "released"]
+    rest = {}
+    try:
+        rest = heat_rest_summary()
+    except Exception:                                   # the resting level is extra
+        rest = {}
+    rest_c = next((rest[n]["median"] for n in ("chip", "zone") if isinstance(rest.get(n), dict) and
+                   rest[n].get("median") is not None), None)
+    types, hot, cool, seen = {}, [0, 0], [0, 0], {"temp": 0, "throttle": 0, "freq": 0, "fan": 0}
+    for r in rows:
+        t = types.setdefault(r.get("type") if r.get("type") in TYPES else "other",
+                             {"runs": 0, "temp_runs": 0, "peaks": [], "throttled": 0, "throttle_runs": 0,
+                              "lowest_speed": None, "fan_peak": None, "minutes": 0.0, "throttled_minutes": 0.0})
+        t["runs"] += 1
+        held = _num(r.get("held_minutes")) or 0.0
+        t["minutes"] += held
+        c = _heat_peak(r)
+        if c is not None:
+            seen["temp"] += 1
+            t["temp_runs"] += 1
+            t["peaks"].append(c)
+            bucket = hot if c >= DASH_HOT_C else cool
+            bucket[0] += 1
+            bucket[1] += 1 if r.get("outcome") not in (None, "ok") else 0
+        th = _num(r.get("throttle_pct_max"))
+        if th is not None:
+            seen["throttle"] += 1
+            t["throttle_runs"] += 1
+            if th >= 1:
+                t["throttled"] += 1
+                t["throttled_minutes"] += held
+        fq = _num(r.get("freq_pct_min_throttled"))
+        if fq is not None:
+            seen["freq"] += 1
+            t["lowest_speed"] = fq if t["lowest_speed"] is None else min(t["lowest_speed"], fq)
+        fan = _num(r.get("fan_rpm_peak"))
+        if fan is not None and 0 < fan <= HEAT_FAN_MAX:
+            seen["fan"] += 1
+            t["fan_peak"] = fan if t["fan_peak"] is None else max(t["fan_peak"], fan)
+    by_type = []
+    for name, t in types.items():
+        pk = t.pop("peaks")
+        by_type.append(dict(t, type=name, chip_c_avg=round(sum(pk) / len(pk), 1) if pk else None,
+                            chip_c_max=round(max(pk), 1) if pk else None,
+                            above_rest_c=round(sum(pk) / len(pk) - rest_c, 1) if pk and rest_c is not None else None,
+                            minutes=round(t["minutes"], 1), throttled_minutes=round(t["throttled_minutes"], 1)))
+    by_type.sort(key=lambda x: (-(x["chip_c_avg"] or -1e9), -x["runs"]))
+    proj = {}
+    for r in rows:
+        o = r.get("owner")
+        if not o:
+            continue
+        p_ = proj.setdefault(str(o), {"runs": 0, "mem_runs": 0, "booked_gb": 0.0, "peak_gb": 0.0, "peak_max_gb": 0.0,
+                                      "over": 0, "core_runs": 0, "booked_cores": 0.0, "used_cores": 0.0, "types": {}})
+        p_["runs"] += 1
+        typ = r.get("type") if r.get("type") in TYPES else "other"
+        p_["types"][typ] = p_["types"].get(typ, 0) + 1
+        bk, pk = _num(r.get("mem_gb")), _num(r.get("peak_mem_gb"))
+        if bk and pk is not None:
+            p_["mem_runs"] += 1
+            p_["booked_gb"] += bk
+            p_["peak_gb"] += pk
+            p_["peak_max_gb"] = max(p_["peak_max_gb"], pk)
+            p_["over"] += 1 if pk > bk else 0
+        bc, uc = _num(r.get("cpu")), _num(r.get("avg_cores"))
+        if bc and uc is not None:
+            p_["core_runs"] += 1
+            p_["booked_cores"] += bc
+            p_["used_cores"] += uc
+    booked = []
+    for name, p_ in proj.items():
+        m, c = p_["mem_runs"], p_["core_runs"]
+        booked.append({"project": name, "runs": p_["runs"], "type": max(p_["types"], key=p_["types"].get),
+                       "booked_gb": round(p_["booked_gb"] / m, 1) if m else None,
+                       "peak_gb": round(p_["peak_gb"] / m, 1) if m else None,
+                       "peak_max_gb": round(p_["peak_max_gb"], 1) if m else None, "over_runs": p_["over"],
+                       "booked_cores": round(p_["booked_cores"] / c, 1) if c else None,
+                       "used_cores": round(p_["used_cores"] / c, 1) if c else None})
+    booked.sort(key=lambda x: (-x["runs"], x["project"].casefold()))
+    rate = lambda b: round(100.0 * b[1] / b[0]) if b[0] else None
+    return alias_doc({"days": days, "jobs": len(rows), "rest_c": rest_c, "hot_c": DASH_HOT_C, "readings": seen,
+                      "heat": {"by_type": by_type, "hot_runs": hot[0], "hot_failed_pct": rate(hot),
+                               "cool_runs": cool[0], "cool_failed_pct": rate(cool),
+                               "throttled_runs": sum(t["throttled"] for t in by_type),
+                               "throttled_minutes": round(sum(t["throttled_minutes"] for t in by_type), 1),
+                               "minutes": round(sum(t["minutes"] for t in by_type), 1)},
+                      "booked": booked})
 
 
 _DISK_SEEN = {}
@@ -7912,27 +8110,56 @@ def dashboard_command():
     return ("%s %s" % (py, q), "") if q else ("%s %s" % (py, name), "Run it from the Studio Lock folder.")
 
 
-def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, touch=None):
+DASH_REMOTE_GET = ("/", "/index.html", "/api/status", "/api/history", "/api/why", "/api/log", "/api/details",
+                   "/api/insights", "/api/cleanup", "/api/settings", "/api/alive", "/api/web/me")
+DASH_REMOTE_POST = ("/api/mode", "/api/order", "/api/web/pair", "/api/web/forget")
+PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe page shows a code. A phone that scans it in the next 5 "
+                      "minutes can watch this computer and reorder the line, over your private Tailscale network."
+                      "\n\nIf you didn't just click Open on your phone on the Studio Lock page, click No.")
+
+
+def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, touch=None, remote=None,
+                     _loopback_for_tests=False):
     """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}, which lets every page of this server
     reorder the line; Studio Lock itself always passes False (a key reaches any program that can read it). Each page
     load is its own session (a secret held only in that page's memory), and a
     session may reorder only once the person typed that session's check code into the console of the reorder launch
     that started this page (DashSessions; nothing over HTTP can start or answer that proof). `phone`: the dashboard's Phone link (DashPhone; the
     running dashboard's, for its port), or None for a page without it. `touch`: called with the session on every
-    request that carries the page's key (the idle clock of a background page)."""
+    request that carries the page's key (the idle clock of a background page).
+    `remote` ({"addr": IP}): the same page for paired phones' browsers (PhoneWeb), served on that private overlay
+    network address only. There every request but the page itself and the pairing trade needs a paired phone's key
+    (x-studio-device), the page carries no key of this computer's, and a phone may reorder and ask for less only."""
     import hmac
     import http.server
     import socketserver
     import urllib.parse
-    page = DASHBOARD_HTML.replace("__TOKEN__", token).replace("__VERSION__", __version__).replace(
-        "__COMMAND__", json.dumps(dashboard_command()[0]).replace("<", "\\u003c")).replace(
-        "__WHERE__", json.dumps(dashboard_command()[1]))
-    origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
-    phone = phone or _DASH_PHONE.get(port)
+    if remote is not None:
+        bind = "127.0.0.1" if _loopback_for_tests else remote["addr"]
+        if not (_loopback_for_tests or phone_web_addr_ok(bind)):
+            raise ValueError("the phone page listens only on a private overlay network address, not %s" % bind)
+        here = phone_web_hostport(remote["addr"], port)
+        hosts_ok, origin_ok = (here,), {"http://" + here}
+        phone, sessions, token = None, DashSessions(), secrets.token_urlsafe(32)   # this key is never sent anywhere
+    else:
+        bind, hosts_ok = "127.0.0.1", ("127.0.0.1:%d" % port, "localhost:%d" % port)
+        origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
+    cmd, where = ("python studio_lock.py", "") if remote else dashboard_command()   # a phone's page: no local path
+    page = DASHBOARD_HTML.replace("__TOKEN__", "" if remote else token).replace("__VERSION__", __version__).replace(
+        "__COMMAND__", json.dumps(cmd).replace("<", "\\u003c")).replace(
+        "__WHERE__", json.dumps(where)).replace("__REMOTE__", "true" if remote else "false")
+    phone = phone or (None if remote else _DASH_PHONE.get(port))
+    web = getattr(phone, "web", None)
+    pair_times = collections.deque()                    # the remote pairing trades of the last minute
     sessions = sessions if sessions is not None else DashSessions()
     undo_rec = {}                                       # this page's last switch, for its Undo (never in a file)
 
     def keyed(headers):
+        if remote is not None:                          # a paired phone's own key, checked on every request
+            ok = phone_web_device(headers.get("x-studio-device")) is not None
+            if ok and touch:
+                touch(None)
+            return ok
         auth = str(headers.get("authorization") or "")     # x-studio-token, or Authorization: Bearer KEY
         got = str(headers.get("x-studio-token") or (auth[7:].strip() if auth[:7].lower() == "bearer " else ""))
         ok = hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8"))
@@ -7941,7 +8168,17 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
         return ok
 
     def may_reorder(headers):
+        if remote is not None:                          # a paired phone was paired by the person (PhoneWeb)
+            return phone_web_device(headers.get("x-studio-device")) is not None
         return bool(person["on"]) or sessions.granted(headers.get("x-studio-session"))
+
+    def peer_ok(ip):
+        if remote is None or _loopback_for_tests and ip == "127.0.0.1":
+            return True
+        import ipaddress
+        a = _phone_addr(ip)
+        return a is not None and any(a.version == n.version and a in n for n in map(
+            ipaddress.ip_network, PHONE_TAILSCALE))
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 15                                    # a client that stops sending is let go
@@ -7982,12 +8219,17 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             self.wfile.write(data)
 
         def host_ok(self):
-            return self.headers.get("host", "") in ("127.0.0.1:%d" % port, "localhost:%d" % port)
+            return self.headers.get("host", "") in hosts_ok and peer_ok(self.client_address[0])
 
         def do_GET(self):
             if not self.host_ok():  # refuses other names that point here (DNS rebinding)
                 return self.send(403, '{"error":"wrong host"}')
             route, _, query = self.path.partition("?")
+            if remote is not None and route not in DASH_REMOTE_GET:
+                return self.send(404, '{"error":"not found"}')
+            if remote is not None and route in ("/", "/index.html"):   # the page itself: no data and no key in it,
+                return self.send(200, page.replace("__SETTINGS__", json.dumps(DASH_DEFAULT)).replace(   # the same
+                    "__SESSION__", "").replace("__CHECK__", ""), "text/html; charset=utf-8")   # file as the repo's
             if route in ("/", "/index.html"):           # the key is in the address Studio Lock printed
                 got = urllib.parse.parse_qs(query).get("t", [""])[0]
                 if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
@@ -8003,6 +8245,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(200, page.replace("__SETTINGS__", json.dumps(dashboard_settings())).replace(
                     "__SESSION__", sid).replace("__CHECK__", check or ""), "text/html; charset=utf-8")
             if not keyed(self.headers):
+                if remote is not None:
+                    return self.send(403, '{"error":"not_paired"}')
                 return self.send(403, '{"error":"send the x-studio-token header, or Authorization: Bearer KEY (the '
                                       'key in the printed address)"}')
             if route in ("/metrics", "/api/report"):    # for other programs: the shared (redacted) report
@@ -8025,6 +8269,22 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(503, json.dumps({"error": str(e)}))
             if route == "/api/history":
                 return self.send(200, json.dumps(alias_doc(week(14))))
+            if route == "/api/web/me":                  # which paired phone this is (its own page asks)
+                dev = phone_web_device(self.headers.get("x-studio-device"))
+                return self.send(200, json.dumps({"device": {"id": dev["id"], "name": dev["name"],
+                                                             "paired": dev["paired"]} if dev else None}))
+            if route == "/api/log":                     # the History tab, one page at a time
+                q = urllib.parse.parse_qs(query)
+                num = lambda k, d: int(q[k][0]) if q.get(k, [""])[0].isdigit() else d
+                return self.send(200, json.dumps(dashboard_log(
+                    days=num("days", 7), project=q.get("project", [None])[0] or None,
+                    kind=q.get("type", [None])[0] or None, offset=num("offset", 0))))
+            if route == "/api/details":                 # the Insights tab's heat and booked-vs-used, watch only
+                q = urllib.parse.parse_qs(query)
+                days = int(q["days"][0]) if q.get("days", [""])[0] in ("1", "3", "7") else 7
+                return self.send(200, json.dumps(dashboard_details(days)))
+            if route == "/api/export":                  # the whole history file, to save on this computer
+                return self.export()
             if route == "/api/why":
                 return self.send(200, json.dumps({"decisions": dashboard_why()}))
             if route == "/api/cleanup":                 # read only: nothing here stops or deletes anything
@@ -8032,15 +8292,95 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
             if route == "/api/settings":
                 return self.send(200, json.dumps(dashboard_settings()))
-            if route == "/api/phone" and phone is not None:
-                return self.send(200, json.dumps(phone.view(self.headers.get("x-studio-pairing"))))
+            if route == "/api/phone":
+                got = phone.view(self.headers.get("x-studio-pairing")) if phone is not None else {}
+                return self.send(200, json.dumps(dict(got, web=phone_web_view())))
             return self.send(404, '{"error":"not found"}')
+
+        def export(self):
+            """Every history file there is, oldest first, as one download. Sizes are taken first and exactly that
+            much is sent, so a line Studio Lock appends meanwhile can't break the length."""
+            files = history_files()
+            self.send_response(200)
+            self.send_header("content-type", "application/x-ndjson")
+            self.send_header("content-length", str(sum(n for _, n in files)))
+            self.send_header("content-disposition", 'attachment; filename="studio-lock-history-%s.jsonl"' %
+                             now().strftime("%Y-%m-%d"))
+            self.send_header("cache-control", "no-store")
+            self.send_header("x-content-type-options", "nosniff")
+            self.send_header("referrer-policy", "no-referrer")
+            self.end_headers()
+            for p_, n in files:
+                left = n
+                try:
+                    with open(p_, "rb") as f:
+                        while left > 0:
+                            chunk = f.read(min(1 << 16, left))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            left -= len(chunk)
+                except OSError:
+                    pass
+                if left > 0:                            # the file shrank (rotated) meanwhile: keep the length true
+                    self.wfile.write(b"\n" * left)
+
+        def remote_post(self, body):
+            """A paired phone's browser: the pairing trade, its own removal, the line, and asking for less."""
+            if self.path == "/api/web/pair":            # the only request here without a phone's key
+                t = time.monotonic()
+                while pair_times and t - pair_times[0] > 60:
+                    pair_times.popleft()
+                if len(pair_times) >= PHONE_WEB_PAIRS_PER_MINUTE:
+                    return self.send(429, '{"error":"slow_down","text":"Too many tries. Wait a minute."}')
+                pair_times.append(t)
+                if not isinstance(body, dict) or set(body) - {"code", "name"}:
+                    return self.send(400, '{"error":"bad_request"}')
+                code, got = phone_web_pair(body.get("code"), body.get("name"))
+                return self.send(code, json.dumps(got))
+            dev = phone_web_device(self.headers.get("x-studio-device"))
+            if dev is None:
+                return self.send(403, '{"error":"not_paired","text":"This phone isn\'t paired, or was removed."}')
+            if self.path == "/api/web/forget":          # a phone removes itself (asking for less)
+                phone_web_forget(dev["id"], by="that phone")
+                return self.send(200, '{"forgot":true}')
+            if self.path == "/api/order":
+                return self.reorder(body)
+            mode = body.get("mode") if isinstance(body, dict) else None
+            if mode not in ("normal", "using", "paused") or not set(body) <= {"mode", "undo"}:
+                return self.send(400, '{"error":"mode is normal, using or paused"}')
+            if "undo" in body or mode_loosens(mode):    # a phone only asks for less (as Phone link phones do)
+                return self.send(403, json.dumps({"error": "loosen", "how": "studio_lock mode %s" % mode,
+                                                  "text": "From a phone, Studio Lock only takes less. To give "
+                                                          "agents more room, use the computer."}))
+            if lockdown() and mode != "paused":
+                return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+            with mode_lock():
+                if mode_loosens(mode):                  # someone tightened more meanwhile
+                    return self.send(409, '{"error":"changed","text":"the mode changed: ask again"}')
+                before = mode_state_now()
+                set_mode(mode, by="a paired phone (%s)" % dev["name"])
+            return self.send(200, json.dumps(dict(mode_now(), undo=None, was=before["mode"])))
+
+        def reorder(self, body):
+            ok_ = isinstance(body, dict) and set(body) <= {"keys", "moved"} and "keys" in body
+            keys, moved = (body.get("keys"), body.get("moved")) if ok_ else (None, None)
+            if not isinstance(keys, list) or not 0 < len(keys) <= 200 or \
+                    not all(isinstance(k, str) and HANDLE_RE.match(k) for k in keys) or \
+                    len(set(keys)) != len(keys) or (moved is not None and moved not in keys):
+                return self.send(400, '{"error":"keys: the waiting jobs\' names, in the new order (at most 200)"}')
+            code, got = dashboard_reorder(keys, moved)
+            return self.send(code, json.dumps(got))
 
         def do_POST(self):
             if not self.host_ok() or self.headers.get("origin") not in origin_ok:
                 return self.send(403, '{"error":"only this page can change the mode"}')
-            if self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
-                                 "/api/phone/forget") or not keyed(self.headers):
+            if remote is not None:
+                if self.path not in DASH_REMOTE_POST or (self.path != "/api/web/pair" and not keyed(self.headers)):
+                    return self.send(403, '{"error":"not_paired"}')
+            elif self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
+                                   "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget") or \
+                    not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
             if self.path in ("/api/settings", "/api/order") and not may_reorder(self.headers):  # the order and the
                 #                                         page's choices: the person's (Phone link asks itself)
@@ -8059,6 +8399,16 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 body = json.loads(self.rfile.read(n))
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
+            if remote is not None:
+                return self.remote_post(body)
+            if self.path == "/api/phone/web":           # "Open on your phone": the person says yes first
+                return self.send(*self.web_pair())
+            if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
+                gone = body.get("device") if isinstance(body, dict) else None
+                if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
+                    return self.send(400, '{"error":"device is a paired phone\'s id"}')
+                found = phone_web_forget(gone, by="the dashboard")
+                return self.send(200 if found else 404, json.dumps({"forgot": bool(found)}))
             if self.path.startswith("/api/phone/"):
                 if phone is None:
                     return self.send(404, '{"error":"not found"}')
@@ -8079,14 +8429,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)}))
                 return self.send(200, json.dumps(got))
             if self.path == "/api/order":               # the waiting jobs' names in their new order, nothing else
-                ok_ = isinstance(body, dict) and set(body) <= {"keys", "moved"} and "keys" in body
-                keys, moved = (body.get("keys"), body.get("moved")) if ok_ else (None, None)
-                if not isinstance(keys, list) or not 0 < len(keys) <= 200 or \
-                        not all(isinstance(k, str) and HANDLE_RE.match(k) for k in keys) or \
-                        len(set(keys)) != len(keys) or (moved is not None and moved not in keys):
-                    return self.send(400, '{"error":"keys: the waiting jobs\' names, in the new order (at most 200)"}')
-                code, got = dashboard_reorder(keys, moved)
-                return self.send(code, json.dumps(got))
+                return self.reorder(body)
             mode = body.get("mode") if isinstance(body, dict) else None
             if mode not in ("normal", "using", "paused") or not set(body) <= {"mode", "undo"}:
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
@@ -8129,6 +8472,36 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return self.send(200, json.dumps(dict(mode_now(), undo=ticket, undo_seconds=MODE_UNDO_SECONDS,
                                                   was=before["mode"])))
 
+        def web_pair(self):
+            """A pairing code for a phone's browser, only on a private overlay network, and only with the person's
+            yes: a page they proved at the reorder console, or a Studio Lock box on their own screen. The link and
+            its QR code go only to the page that asked, in this answer."""
+            addrs = phone_web_addresses()
+            if not addrs:
+                return 409, json.dumps({"error": "no_private_network", "text": PHONE_WEB_SETUP})
+            by = "the person, on a page they proved at the reorder console"
+            if not may_reorder(self.headers):
+                if ScreenAsk.cooling():
+                    return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
+                said = ask_person_on_screen(PHONE_WEB_QUESTION)
+                if said == "asking":
+                    return 409, '{"error":"asking","text":"already asking on the screen"}'
+                if said is None:
+                    return 403, json.dumps({"error": "person", "how": "studio_lock phone web"})
+                if said is not True:
+                    ScreenAsk.said_no()
+                    return 403, '{"error":"no","text":"the box on the screen said no"}'
+                by = "the person, confirmed on screen"
+            wp = phone_web_open_pairing(by)
+            if wp is None:
+                return 409, json.dumps({"error": "too_many_phones", "text": PHONE_WEB_TEXT["too_many_phones"]})
+            if web is not None:
+                web.poke()
+            link = phone_web_link(addrs[0], wp["code"])
+            return 200, json.dumps({"link": link, "address": addrs[0], "seconds": PHONE_WEB_PAIR_SECONDS,
+                                    "qr": ["".join("1" if c else "0" for c in r) for r in qr_matrix(
+                                        link.encode("utf-8"))]})
+
         def undo(self, ticket, mode):
             """Puts back the mode in force just before this page's last switch. It may give agents more room
             without the box only while nothing else changed the mode since (every mode file still holds exactly what
@@ -8156,14 +8529,17 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
 
     class Server(http.server.ThreadingHTTPServer):
         allow_reuse_address = not IS_WIN                # Windows: no other program may bind the page's port too
+        address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
 
         def server_bind(self):                          # skips the name lookup that takes ~30 s on some Macs
             if IS_WIN and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            if self.address_family == socket.AF_INET6:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             socketserver.TCPServer.server_bind(self)
-            self.server_name, self.server_port = "127.0.0.1", port
+            self.server_name, self.server_port = bind, port
 
-    return Server(("127.0.0.1", port), Handler)
+    return Server((bind, port), Handler)
 
 
 DASH_HANDOVER_SECONDS = 60
@@ -8202,7 +8578,9 @@ def dashboard(cfg_path, port, open_browser):
                 keep = private_file("dashboard.key.%s" % slot, path("dashboard.key.%s" % slot))   # never the environment
                 write_json(keep, {"key": token})        # (other programs can read an environment)
                 phone.close()                           # a pairing's QR code lives only in this process
+                phone.web.stop()                        # the new code opens the phone page's listener itself
                 restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
+                phone.web = PhoneWeb(cfg_path, "dashboard").start()
                 _remove_quiet(keep)
                 server = serve()                        # the restart failed: carry on with the code already loaded
     except KeyboardInterrupt:
@@ -8715,6 +9093,8 @@ class DashPage:
         return self.ended.is_set() or bool(self.sessions.stopped) or time.time() - self.last > self.idle_after
 
     def open(self):
+        if getattr(self.phone, "web", None) is not None:
+            self.phone.web.touch = lambda _sid: self.touch()    # a paired phone looking keeps the page open too
         self.server = dashboard_server(self.cfg_path, self.port, self.token, self.person, phone=self.phone,
                                        sessions=self.sessions, touch=self.touch)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -9056,7 +9436,10 @@ def dashboard_serve(cfg_path, port, launched=False):
                 keep = path("dashboard.key.%s" % slot)
                 write_json(keep, {"key": token, "last": page.last})
                 phone.close()
+                phone.web.stop()                        # the new code opens the phone page's listener itself
                 restart(STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
+                phone.web = PhoneWeb(cfg_path, "dashboard").start()
+                phone.web.touch = lambda _sid: page.touch()
                 _remove_quiet(keep)
                 page.open()
     except KeyboardInterrupt:
@@ -9084,8 +9467,8 @@ class ServicePage:
     after DASH_IDLE_SECONDS unused. It never carries a grant (only a launch's page can). The service opens no port
     otherwise."""
 
-    def __init__(self, cfg_path=None):
-        self.cfg_path, self.page = cfg_path, None
+    def __init__(self, cfg_path=None, web=None):
+        self.cfg_path, self.page, self.web = cfg_path, None, web
 
     def resume(self, was_pid):
         """After the service restarted on new code: the page it had open, with the same address and key."""
@@ -9095,8 +9478,11 @@ class ServicePage:
 
     def open(self, port, token=None):
         try:
+            ph = DashPhone(self.cfg_path)
+            if self.web is not None:                    # the service's own phone listener, already running
+                ph.web = self.web
             self.page = DashPage(self.cfg_path or config_path(), port, token or secrets.token_urlsafe(24),
-                                 "service", phone=DashPhone(self.cfg_path)).open()
+                                 "service", phone=ph).open()
         except OSError as e:
             self.page = None
             log_event("dashboard", action="not opened", by="service", why="%s: %s" % (type(e).__name__, e))
@@ -14840,7 +15226,8 @@ def service_run(env_file=None, seconds=None):
     log_event("service", action="started", pid=os.getpid())
     guard_tick(force=True, startup=True, service=True)  # a crash never leaves a job paused that needn't be
     phone = PhoneHost(None, "service").start()          # opens nothing while Phone link is off
-    page = ServicePage()                                # opens the dashboard's port only when it is asked for
+    web = PhoneWeb(None, "service").start()             # opens nothing until a phone's browser is paired
+    page = ServicePage(web=web)                         # opens the dashboard's port only when it is asked for
     page.resume(was)
     print("studio_lock: the service runs (process %d): it decides the turns of waiting tickets and watches memory. "
           "Stop it with Ctrl+C; everything keeps working without it." % os.getpid(), flush=True)
@@ -14867,7 +15254,9 @@ def service_run(env_file=None, seconds=None):
                 if page.page is not None:               # the page's address and key carry over (see resume)
                     page.page.server.shutdown()
                     page.page.server.server_close()
+                web.stop()                              # the new code opens its own phone listener
                 restart(STUDIO_LOCK_SERVICE_PID=str(os.getpid()))
+                web = page.web = PhoneWeb(None, "service").start()
                 if page.page is not None:               # the restart failed: carry on with the loaded code
                     page.open(page.page.port, page.page.token)
             if _restart.get("reverted"):                # swapped back to Studio Lock 3, which has no service
@@ -14880,6 +15269,7 @@ def service_run(env_file=None, seconds=None):
     finally:
         page.close()
         phone.stop()
+        web.stop()
         if (_read_json(path("service.json")) or {}).get("pid") == os.getpid():
             try:
                 os.remove(path("service.json"))             # tickets' runners go back to asking for themselves
@@ -18571,6 +18961,13 @@ PHONE_TAILSCALE = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 PHONE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 PHONE_PAIR_RE = re.compile(r"^[0-9a-f]{16}$")
 PHONE_OFF_TEXT = "Phone link is off"
+PHONE_WEB_PORT = 47824                    # the page for a phone's own browser, on the private overlay network only
+PHONE_WEB_PAIR_SECONDS = 300              # a pairing code in the link works once, for 5 minutes
+PHONE_WEB_MAX = 16                        # phones paired this way
+PHONE_WEB_TICK = 5.0                      # how often the listener looks at the overlay address and the paired list
+PHONE_WEB_PAIRS_PER_MINUTE = 20           # pairing tries one listener answers in a minute (a code has 256 bits)
+PHONE_WEB_KEY_RE = re.compile(r"^([0-9a-f]{32})\.([A-Za-z0-9_-]{43})$")
+PHONE_WEB_CODE_RE = re.compile(r"^([0-9a-f]{16})\.([A-Za-z0-9_-]{43})$")
 
 
 def phone_support():
@@ -18617,7 +19014,7 @@ def b64url(raw):
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-PHONE_DEFAULT = {"on": False, "port": PHONE_PORT, "devices": [], "pairing": None}
+PHONE_DEFAULT = {"on": False, "port": PHONE_PORT, "devices": [], "pairing": None, "browsers": [], "web_pairing": None}
 
 
 def _phone_sig(key, data):
@@ -18627,9 +19024,18 @@ def _phone_sig(key, data):
 
 def _phone_clean(data):
     """phones.json's data in its one shape; anything else is dropped."""
-    d = dict(PHONE_DEFAULT, devices=[], pairing=None)
+    d = dict(PHONE_DEFAULT, devices=[], pairing=None, browsers=[], web_pairing=None)
     if not isinstance(data, dict):
         return d
+    for x in data.get("browsers") or []:                # phones that open the page in their browser (PhoneWeb)
+        if isinstance(x, dict) and isinstance(x.get("id"), str) and PHONE_ID_RE.match(x["id"]) and \
+                not any(y["id"] == x["id"] for y in d["browsers"]) and len(d["browsers"]) < PHONE_WEB_MAX:
+            d["browsers"].append({"id": x["id"], "name": phone_name(x.get("name")),
+                                  "paired": x.get("paired") if isinstance(x.get("paired"), str) else None})
+    wp = data.get("web_pairing")
+    if isinstance(wp, dict) and isinstance(wp.get("id"), str) and PHONE_PAIR_RE.match(wp["id"]) and \
+            isinstance(wp.get("expires"), int) and not isinstance(wp.get("expires"), bool):
+        d["web_pairing"] = {"id": wp["id"], "expires": wp["expires"], "used": wp.get("used") is True}
     d["on"] = data.get("on") is True
     p = data.get("port")
     d["port"] = p if isinstance(p, int) and not isinstance(p, bool) and 1024 <= p <= 65535 else PHONE_PORT
@@ -19541,6 +19947,172 @@ def phone_paired_line(name, device_id):
             "phone? Forget it\" on the dashboard)." % (name, device_id[:8]))
 
 
+# ---------------------------------------------------------------- a phone's own browser, no app (PhoneWeb)
+# Karim, Dec 18: "I shouldn't have to switch on Phone Link. It should just work... they should still be able to view
+# it even if it's just a link in the browser". "Open on your phone" on the dashboard shows a QR code holding a link
+# to this computer's address on a private overlay network (Tailscale), with a one-time pairing code after the "#"
+# (a browser never sends that part to any server). The phone's browser trades the code, once and within 5 minutes,
+# for a lasting key of its own, kept in that browser; every later request carries it. Studio Lock listens for this
+# only on the overlay network's own address (never 0.0.0.0, never the home network or the internet), and only while
+# a phone is paired or a code is open. Tailscale (WireGuard) encrypts the way between the phone and the computer;
+# the key decides who may ask. Showing a code needs the person: a Studio Lock box on their own screen says Yes, or a
+# page they proved at the reorder console, or `studio_lock phone web` in their own terminal. A paired phone sees the
+# same dashboard and may reorder the line and ask for less (I'm using it, Pause new jobs), like a Phone link phone;
+# giving agents more room, Undo of a switch and Break the glass stay at the computer.
+
+def phone_web_addr_ok(addr, tailscale=None):
+    """May the phone page listen on (and answer) this address? Only a private overlay network's own address:
+    Tailscale's IPv6 range always (no internet provider hands it out), and its IPv4 range 100.64.0.0/10 only when this
+    computer runs Tailscale (internet providers share that range between customers too). Never 0.0.0.0 or ::, a
+    loopback, link-local, home network or public address."""
+    import ipaddress
+    a = _phone_addr(addr)
+    if a is None or a.is_unspecified or a.is_loopback or a.is_link_local or a.is_multicast:
+        return False
+    v4, v6 = (ipaddress.ip_network(x) for x in PHONE_TAILSCALE)
+    if a.version == 6:
+        return a in v6
+    return a in v4 and bool(tailscale_here() if tailscale is None else tailscale)
+
+
+def phone_web_addresses():
+    """This computer's own addresses on a private overlay network, IPv4 first, or [] when there is none. Found from
+    the system's address list and route lookups only: no packet is sent, no admin rights, no tailscale command."""
+    ts, seen, out = tailscale_here(), set(), []
+    for x in _local_addresses():
+        a = _phone_addr(x)
+        if a is None or a in seen or not phone_web_addr_ok(str(a), ts):
+            continue
+        seen.add(a)
+        out.append(a)
+    return [str(a) for a in sorted(out, key=lambda a: a.version)][:4]
+
+
+def phone_web_hostport(addr, port=PHONE_WEB_PORT):
+    a = _phone_addr(addr)
+    return ("[%s]:%d" if a is not None and a.version == 6 else "%s:%d") % (a if a is not None else addr, port)
+
+
+def phone_web_link(addr, code, port=PHONE_WEB_PORT):
+    """The link in the QR code. The code is after "#": a browser keeps that part to itself (never in a request, a
+    server's log or a Referer header)."""
+    return "http://%s/#p=%s" % (phone_web_hostport(addr, port), code)
+
+
+def phone_web_key(device_id, key=None):
+    """A paired browser's lasting key, derived from person.key (no other secret is stored), or None."""
+    raw = phone_secret(b"browser key", device_id, key=key)
+    return b64url(raw) if raw else None
+
+
+def phone_web_code_secret(wp, key=None):
+    raw = phone_secret(b"browser pairing", wp["id"], wp["expires"], key=key)
+    return b64url(raw) if raw else None
+
+
+def phone_web_open_pairing(by="the person"):
+    """A new pairing code (the caller has the person's yes): {"id", "expires", "code"}, or None when 16 phones are
+    paired already. A code still open is replaced; only the newest works."""
+    wp = {"id": secrets.token_hex(8), "expires": int(time.time()) + PHONE_WEB_PAIR_SECONDS, "used": False}
+
+    def go(d):
+        if len(d["browsers"]) >= PHONE_WEB_MAX:
+            return False
+        d["web_pairing"] = dict(wp)
+        return True
+    if not change_phones(go):
+        return None
+    log_event("phone", action="web_pairing_open")
+    audit("phone", "a code to open Studio Lock in a phone's browser, for 5 minutes", by=by)
+    return dict(wp, code="%s.%s" % (wp["id"], phone_web_code_secret(wp)))
+
+
+def phone_web_pair(code, name):
+    """A phone's browser trades the code from its link for a lasting key: (HTTP status, answer). The code works once
+    and only until it expires; a wrong code and an unknown one get the same answer."""
+    import hmac
+    m = PHONE_WEB_CODE_RE.match(str(code or ""))
+    if not m:
+        return 400, {"error": "bad_code", "text": "That link isn't a Studio Lock pairing link."}
+    pid, sec = m.groups()
+    got = {}
+
+    def go(d):
+        wp = d["web_pairing"]
+        want = phone_web_code_secret(wp) if wp and wp["id"] == pid else None
+        if not want or not hmac.compare_digest(sec.encode("ascii"), want.encode("ascii")):
+            got.update(code=404, error="unknown")
+        elif wp["used"]:
+            got.update(code=409, error="code_used")
+        elif time.time() >= wp["expires"]:
+            got.update(code=410, error="expired")
+        elif len(d["browsers"]) >= PHONE_WEB_MAX:
+            got.update(code=409, error="too_many_phones")
+        else:
+            wp["used"] = True
+            dev = {"id": secrets.token_hex(16), "name": phone_name(name), "paired": iso()}
+            d["browsers"].append(dev)
+            got.update(code=200, device=dev)
+    if not os.path.lexists(person_path("phones.json")):
+        return 404, {"error": "unknown", "text": PHONE_WEB_TEXT["unknown"]}
+    change_phones(go)
+    if got["code"] != 200:
+        return got["code"], {"error": got["error"], "text": PHONE_WEB_TEXT[got["error"]]}
+    dev = got["device"]
+    log_event("phone", action="web_paired", device=dev["id"][:8])
+    audit("phone", "a phone's browser paired: %s (%s)" % (dev["name"], dev["id"][:8]), by="the person's link")
+    return 200, {"device": {"id": dev["id"], "name": dev["name"]},
+                 "key": "%s.%s" % (dev["id"], phone_web_key(dev["id"]))}
+
+
+PHONE_WEB_TEXT = {"unknown": "This pairing link isn't valid. On your computer, click Open on your phone for a new one.",
+                  "code_used": "This link was already used by another device. Check the Studio Lock page on your "
+                               "computer: remove any phone you don't know.",
+                  "expired": "This link expired. On your computer, click Open on your phone for a new one.",
+                  "too_many_phones": "16 phones are paired already. Remove one on your computer first."}
+
+
+def phone_web_device(value):
+    """The paired browser a request's x-studio-device header names and proves, or None. Read from the signed
+    phones.json on every request, so a removed phone is refused at once."""
+    import hmac
+    m = PHONE_WEB_KEY_RE.match(str(value or "").strip())
+    if not m:
+        return None
+    did, k = m.groups()
+    dev = next((x for x in load_phones()["data"]["browsers"] if x["id"] == did), None)
+    want = phone_web_key(did) if dev else None
+    return dev if want and hmac.compare_digest(k.encode("ascii"), want.encode("ascii")) else None
+
+
+def phone_web_forget(device_id, by=None):
+    """Remove a phone's browser: its key is refused from the next request on. Returns its entry, or None."""
+    def go(d):
+        hit = next((y for y in d["browsers"] if y["id"] == device_id), None)
+        d["browsers"] = [y for y in d["browsers"] if y["id"] != device_id]
+        return hit
+    if not os.path.lexists(person_path("phones.json")):
+        return None
+    hit = change_phones(go)
+    if hit:
+        log_event("phone", action="web_forgot", device=device_id[:8], by=by)
+        audit("phone", "a phone's browser was removed: %s (%s)" % (hit["name"], device_id[:8]), by=by)
+    return hit
+
+
+def phone_web_view():
+    """For the dashboard's phone card: the overlay address if any, the paired browsers, and whether a code is open
+    (never the code itself)."""
+    d = load_phones()["data"]
+    wp = d["web_pairing"]
+    addrs = phone_web_addresses()
+    return {"addresses": addrs, "port": PHONE_WEB_PORT, "private_network": bool(addrs),
+            "phones": [dict(x) for x in d["browsers"]],
+            "code": {"open": bool(wp and not wp["used"] and time.time() < wp["expires"]),
+                     "used": bool(wp and wp["used"]),
+                     "expires": iso(datetime.datetime.fromtimestamp(wp["expires"]).astimezone()) if wp else None}}
+
+
 def phone_pairing_view(cfg, pa, hosts=None):
     """The pairing link and its QR code."""
     ident = machine_identity(cfg)
@@ -19582,6 +20154,11 @@ def phone_command(a, cp):
                                              isinstance(seen.get(x["id"]), str) else ""))
         if not d["devices"]:
             print("  No phones paired. Pair one with `studio_lock phone pair` in your own terminal.")
+        if d["browsers"]:
+            print("Phones that open Studio Lock in their browser (over your private Tailscale network):")
+        for x in d["browsers"]:
+            print("  %-24s %s  paired %s" % (x["name"], x["id"][:8], local_text(x["paired"]) if x["paired"] else
+                                            "(unknown)"))
         why = phone_support()
         if why and d["on"]:
             print("  NOTE: %s, so this computer doesn't answer phones now." % why)
@@ -19598,18 +20175,26 @@ def phone_command(a, cp):
         return 0
     if act == "forget":
         key = (a.target or "").strip()
-        hits = [x for x in d["devices"] if x["id"] == key or (len(key) >= 6 and x["id"].startswith(key))] or \
-            [x for x in d["devices"] if x["name"].lower() == key.lower()]
+        every = d["devices"] + d["browsers"]
+        hits = [x for x in every if x["id"] == key or (len(key) >= 6 and x["id"].startswith(key))] or \
+            [x for x in every if x["name"].lower() == key.lower()]
         if len(hits) != 1:
             print("studio_lock: %s. `studio_lock phone list` shows each phone's name and id." % (
                 "no paired phone is called %r" % key if not hits else "several phones are called %r: use the id" %
                 key))
             return 1
         gone = hits[0]["id"]
+        if any(x["id"] == gone for x in d["browsers"]):
+            phone_web_forget(gone, by="the terminal")
+            print("studio_lock: removed %s (%s): its browser is refused from its next request on." % (
+                hits[0]["name"], gone[:8]))
+            return 0
         phone_forget(gone)
         print("studio_lock: forgot %s (%s): it can't connect any more, and a connection it has now ends within "
               "seconds." % (hits[0]["name"], gone[:8]))
         return 0
+    if act == "web":                                    # a phone's own browser: needs no TLS-PSK, so any Python 3
+        return phone_web_cli(cp)
     why = phone_support()
     if why:
         print("studio_lock: %s. Everything else in Studio Lock works on this Python." % why)
@@ -19722,16 +20307,19 @@ class DashPhone:
     def __init__(self, cfg_path):
         self.cfg_path = cfg_path
         self.host = PhoneHost(cfg_path, "dashboard")
+        self.web = PhoneWeb(cfg_path, "dashboard")       # a phone's own browser, on the private overlay network
         self.lock = threading.Lock()
         self.pairing, self.gen, self.flow_stop = {"state": None}, 0, threading.Event()
 
     def start(self):
         self.host.start()
+        self.web.start()
         return self
 
     def stop(self):
         self.close()
         self.host.stop()
+        self.web.stop()
 
     def close(self):
         """End a pairing this page opened (the dashboard stops, or restarts on new code)."""
@@ -19851,6 +20439,133 @@ class DashPhone:
             if found and self.pairing.get("device") == device_id:
                 self.pairing["state"] = "forgotten"
         return found
+
+
+class PhoneWeb:
+    """The listener for paired phones' browsers. It looks every few seconds: while a phone's browser is paired or a
+    pairing code is open, and this computer has an address on a private overlay network (Tailscale), it serves the
+    dashboard on that address only (PHONE_WEB_PORT), and on no other; otherwise nothing is open. Run by the dashboard,
+    the background service and `phone web`; whichever binds first answers, the others leave it alone."""
+
+    def __init__(self, cfg_path, by, touch=None):
+        self.cfg_path, self.by, self.touch, self.port = cfg_path, by, touch, PHONE_WEB_PORT
+        self.servers, self.lock = {}, threading.Lock()
+        self.stopped, self.wake, self.thread = threading.Event(), threading.Event(), None
+
+    @staticmethod
+    def wanted():
+        d = load_phones()["data"]
+        wp = d["web_pairing"]
+        return bool(d["browsers"]) or bool(wp and not wp["used"] and time.time() < wp["expires"])
+
+    @property
+    def listening(self):
+        with self.lock:
+            return sorted(self.servers)
+
+    def refresh(self):
+        """Open or close listeners to match what is wanted now. Returns the addresses this process listens on."""
+        try:
+            addrs = phone_web_addresses() if not self.stopped.is_set() and self.wanted() else []
+        except Exception as e:                          # a broken phones.json or address list: nothing open
+            log_event("phone", action="web_skipped", why="%s: %s" % (type(e).__name__, e))
+            addrs = []
+        with self.lock:
+            for a in [a for a in self.servers if a not in addrs]:
+                self._close(a)
+            for a in addrs:
+                if a not in self.servers:
+                    try:
+                        self.servers[a] = self._open(a)
+                    except (OSError, ValueError):       # another Studio Lock process answers there, or it went away
+                        pass
+            return sorted(self.servers)
+
+    def _open(self, addr):
+        if not phone_web_addr_ok(addr):
+            raise ValueError("not a private overlay network address: %s" % addr)
+        srv = dashboard_server(self.cfg_path, self.port, secrets.token_urlsafe(24), {"on": False},
+                               remote={"addr": addr}, touch=lambda sid: self.touch and self.touch(sid))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        log_event("phone", action="web_listening", by=self.by, port=self.port)
+        return srv
+
+    def _close(self, addr):
+        srv = self.servers.pop(addr, None)
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+            log_event("phone", action="web_closed", by=self.by)
+
+    def poke(self):
+        self.wake.set()
+
+    def loop(self):
+        while not self.stopped.is_set():
+            self.refresh()
+            self.wake.wait(PHONE_WEB_TICK)
+            self.wake.clear()
+
+    def start(self):
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.stopped.set()
+        self.wake.set()
+        with self.lock:
+            for a in list(self.servers):
+                self._close(a)
+
+
+def phone_web_cli(cp):
+    """`phone web`: the person, in their own terminal, opens Studio Lock in a phone's browser: a link and its QR code
+    here, answered while this runs (or by the dashboard or the service)."""
+    addrs = phone_web_addresses()
+    if not addrs:
+        print("studio_lock: " + PHONE_WEB_SETUP)
+        return 1
+    ok, no = person_confirms("a phone's browser may pair with Studio Lock in the next 5 minutes (this computer "
+                             "answers it on your private Tailscale network only)", does="opens Studio Lock on a phone")
+    if not ok:
+        print("studio_lock: not changed: %s." % no)
+        return 1
+    before = {x["id"] for x in load_phones()["data"]["browsers"]}
+    wp = phone_web_open_pairing()
+    if wp is None:
+        print("studio_lock: 16 phones are paired already. Remove one with `studio_lock phone forget NAME` first.")
+        return 1
+    web = PhoneWeb(cp, "phone web").start()
+    link = phone_web_link(addrs[0], wp["code"])
+    print(qr_text(qr_matrix(link.encode("utf-8"))))
+    print("Scan this with your phone's camera (Tailscale on, on the phone too). It works once, for 5 minutes.")
+    print("Or open this on the phone: %s" % link, flush=True)
+    try:
+        while time.time() < wp["expires"] + 2:
+            new = [x for x in load_phones()["data"]["browsers"] if x["id"] not in before]
+            if new:
+                print("studio_lock: Paired: %s, just now. Not your phone? Run `studio_lock phone forget %s`." % (
+                    new[0]["name"], new[0]["id"][:8]), flush=True)
+                print("Your phone keeps working while the dashboard or the background service runs. Ctrl+C here "
+                      "stops answering from this terminal.", flush=True)
+                while True:
+                    time.sleep(1)
+            time.sleep(0.5)
+        print("studio_lock: the code expired unused. Run `studio_lock phone web` again for a new one.")
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        web.stop()
+
+
+PHONE_WEB_SETUP = ("No private network found on this computer, so Studio Lock won't open a link to it (it never "
+                   "opens one on your Wi-Fi or the internet). One-time setup: install Tailscale on this computer and "
+                   "on your phone and sign in to the same account on both (tailscale.com). Then try again.")
 
 
 AGENT_HELP = """Studio Lock shares this computer between several AI agents and the person using it. Run every heavy
@@ -25500,10 +26215,12 @@ def main(argv=None):
                             "off                          close it: no port, nothing sent (phones are kept)\n"
                             "list                         the paired phones\n"
                             "forget NAME|ID               that phone can't connect any more (at once)\n"
+                            "web                          open Studio Lock in a phone's browser, no app: a link and QR "
+                            "code over your private Tailscale network (once, 5 minutes)\n"
                             "serve                        answer paired phones while this runs (the dashboard and "
                             "the service do too)\n"
                             "Off by default. Needs Python 3.13 or newer. The protocol: PHONE-LINK.md."))
-    ph.add_argument("action", choices=["pair", "on", "off", "list", "forget", "serve"])
+    ph.add_argument("action", choices=["pair", "on", "off", "list", "forget", "serve", "web"])
     ph.add_argument("target", nargs="?", help="with forget: the phone's name or id")
     ph.add_argument("--port", type=int, help="with pair: the port to listen on (default %d)" % PHONE_PORT)
     ph.add_argument("--host", action="append", help="with pair: an address of this computer to put in the code "
@@ -25904,6 +26621,8 @@ DASHBOARD_HTML = r"""<!doctype html>
 "use strict";
 const SETTINGS = __SETTINGS__;
 const CMD = __COMMAND__, WHERE = __WHERE__;
+const REMOTE = __REMOTE__;   /* true: this page is on a paired phone, over the private overlay network */
+if (REMOTE) { try { const kept = JSON.parse(localStorage.getItem("studio-lock-look") || "null"); if (kept && typeof kept === "object") for (const k of ["density", "theme"]) if (typeof kept[k] === "string") SETTINGS[k] = kept[k]; } catch (e) { /* the phone's own look is extra */ } }
 const DARK = matchMedia("(prefers-color-scheme: dark)");   /* "system" follows prefers-color-scheme, live */
 function paint() { const r = document.documentElement; r.dataset.theme = SETTINGS.theme === "system" ? (DARK.matches ? "dark" : "light") : SETTINGS.theme; r.dataset.density = SETTINGS.density; }
 DARK.addEventListener("change", paint);
@@ -25975,12 +26694,13 @@ nav .gear { margin-left: auto; }
 :root[data-density="compact"] .rail { height: 30px; border-radius: 9px; }
 .seg { height: 100%; display: flex; align-items: center; padding: 0 10px; color: #13232B; font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; border-right: 2px solid var(--surface); transition: flex-basis .6s cubic-bezier(.2, .8, .2, 1); }
 .seg.free { background: transparent; color: var(--soft); font-weight: 600; border-right: 0; }
-.seg.keep { margin-left: auto; color: var(--paper); background: repeating-linear-gradient(135deg, var(--keep) 0 7px, color-mix(in srgb, var(--keep) 82%, transparent) 7px 14px); border-right: 0; justify-content: center; }
+.seg.floor { margin-left: auto; color: var(--soft); background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--soft) 26%, transparent) 0 2px, transparent 2px 9px); border-right: 0; justify-content: center; font-weight: 650; }
 .live-line { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--amber); transition: left .6s cubic-bezier(.2, .8, .2, 1); pointer-events: none; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--soft); font-size: 13px; margin-top: 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 8px; }
 .legend b { width: 14px; height: 14px; border-radius: 4px; display: inline-block; }
-.legend .k { background: repeating-linear-gradient(135deg, var(--keep) 0 3px, transparent 3px 6px); border: 1px solid var(--keep); }
+.legend .k { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--soft) 45%, transparent) 0 2px, transparent 2px 5px); border: 1px solid var(--line); }
+.legend .you { width: 14px; height: 14px; border-radius: 50%; background: var(--ok); }
 .legend .l { width: 4px; background: var(--amber); }
 .gpu { display: inline-flex; align-items: center; gap: 10px; padding: 6px 14px; border-radius: 999px; background: var(--rail); font-weight: 650; font-size: 14px; }
 .gpu i { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); }
@@ -25991,7 +26711,6 @@ nav .gear { margin-left: auto; }
 
 .tags { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); }
 .tag { position: relative; border-radius: 14px; padding: 12px 14px 12px 20px; background: var(--paper); overflow: hidden; }
-.tag::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--c); }
 .who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-weight: 750; }
 .who em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
 .who em.ai { background: none; padding: 2px 0; font-weight: 600; }
@@ -26011,7 +26730,7 @@ nav .gear { margin-left: auto; }
 .s.free { color: var(--ok); } .s.held { color: var(--warn); } .s.down { color: var(--bad); }
 .s.working { color: var(--warn); } .s.waiting { color: var(--bad); } .s.done { color: var(--ok); } .s.ended { color: var(--soft); }
 .line { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; counter-reset: q; }
-.line > li { position: relative; display: grid; grid-template-columns: auto 40px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 12px 14px 12px 6px; border-radius: 14px; background: var(--paper); border-left: 6px solid var(--c); transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
+.line > li { position: relative; display: grid; grid-template-columns: auto 40px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 12px 14px 12px 6px; border-radius: 14px; background: var(--paper); transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
 .line > li.lift { z-index: 5; background: var(--surface); box-shadow: 0 18px 36px -14px rgba(0, 0, 0, .45); transition: box-shadow .2s; }
 .line.dragging { user-select: none; -webkit-user-select: none; }
 .grip { width: 30px; height: 44px; border: 0; background: none; border-radius: 8px; color: var(--soft); cursor: grab; touch-action: none; display: grid; place-items: center; }
@@ -26063,15 +26782,247 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 .modebar:not(:has(button:not([hidden]))) { padding: 12px 18px; }
 .modebar button { border: 0; border-radius: 9px; padding: 6px 16px; min-height: 36px; background: var(--paper); color: var(--ink); font-weight: 750; cursor: pointer; }
 .modebar button:hover { background: var(--rail); }
-.phone { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 18px 28px; align-items: center; }
-.phone button { border: 0; background: var(--ink); color: var(--paper); padding: 9px 16px; border-radius: 999px; cursor: pointer; }
-.phone button:disabled { opacity: .5; cursor: default; }
-.phone canvas { background: #fff; border-radius: 8px; image-rendering: pixelated; }
-.phone p { margin: 0; max-width: 46ch; }
 .tip { position: fixed; z-index: 60; max-width: min(320px, calc(100vw - 24px)); background: var(--ink); color: var(--paper); padding: 8px 12px; border-radius: 10px; font-size: 13px; font-weight: 500; line-height: 1.4; pointer-events: none; box-shadow: 0 10px 24px -12px rgba(0, 0, 0, .55); }
 .sr-tip { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { *, .pulse i { animation: none !important; transition: none !important; } }
+/* ---------- the four tabs (Dec 17): Overview, Insights, Recommendations, History ---------- */
+a { color: inherit; }
+nav.tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding: 4px 2px 8px; margin-left: -2px; margin-right: -2px; }
+nav.tabs::-webkit-scrollbar { display: none; }
+nav .v { white-space: nowrap; flex: none; font-size: 15px; display: inline-flex; align-items: center; }
+nav .v:hover { color: var(--ink); }
+nav .v b.new { background: var(--amber); color: #13232B; }
+nav .gear { flex: none; }
+.linkish { border: 0; background: none; padding: 0; cursor: pointer; color: var(--ink); font-weight: 650; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--ink) 35%, transparent); text-underline-offset: 3px; font-size: 14px; }
+.linkish:hover { text-decoration-color: var(--ink); }
+.pills { display: inline-flex; flex-wrap: wrap; padding: 3px; border-radius: 999px; background: var(--paper); border: 1px solid var(--line); gap: 2px; }
+.pills button { border: 0; background: none; padding: 6px 13px; border-radius: 999px; cursor: pointer; font-weight: 650; font-size: 13.5px; min-height: 36px; color: var(--soft); }
+.pills button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.pills button:hover:not([aria-pressed="true"]) { background: var(--rail); color: var(--ink); }
+.card-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 12px; }
+.card-top h2 { margin-bottom: 0; }
+.card h3 { font-size: 15px; font-weight: 750; margin: 0 0 6px; }
+.modepill { font-size: 12.5px; font-weight: 750; padding: 5px 12px; border-radius: 999px; background: var(--rail); color: var(--ink); }
+
+/* Overview */
+.ov { display: grid; gap: var(--gap); grid-template-columns: repeat(12, minmax(0, 1fr)); align-items: start; }
+.ov > * { min-width: 0; }
+.ov > .top { grid-column: 1 / -1; }
+.ov > .span7 { grid-column: span 7; }
+.ov > .span5 { grid-column: span 5; }
+.stack { display: grid; gap: var(--gap); min-width: 0; }
+@media (max-width: 1000px) { .ov > .span7, .ov > .span5 { grid-column: 1 / -1; } }
+.notice { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; padding: 10px 14px; border-radius: 12px; background: var(--paper); font-size: 14px; }
+.notice b { color: var(--warn); }
+.drive { display: inline-flex; align-items: center; gap: 8px; color: var(--soft); font-size: 14px; }
+.drive strong { color: var(--ink); }
+.tiles { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
+.tile { border-radius: 14px; padding: 14px 16px; background: var(--paper); min-width: 0; }
+.idrow { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.id { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--c); margin-top: 7px; }
+.who2 { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.pn { font-weight: 750; overflow-wrap: anywhere; }
+.chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.chips em { font-style: normal; font-size: 12px; font-weight: 650; color: var(--soft); background: var(--surface); padding: 2px 8px; border-radius: 999px; }
+.chips em.ai { background: none; padding: 2px 0; font-weight: 600; }
+.chips em.hi { color: var(--warn); }
+.tile .what { margin: 8px 0; }
+.time { height: 6px; }
+.line > li { grid-template-columns: 44px 34px minmax(0, 1fr) auto; padding: 12px 12px 12px 4px; min-height: 64px; }
+.grip { width: 44px; height: 48px; }
+.pos { font-size: 18px; }
+.line > li.lift { background: var(--surface); box-shadow: 0 22px 40px -16px rgba(0, 0, 0, .45), 0 0 0 1px var(--line); }
+.line .because { font-size: 14px; color: var(--soft); }
+.line .because b { color: var(--ink); }
+.line .what { margin: 2px 0 0; font-weight: 600; }
+.tools button { min-width: 44px; min-height: 44px; font-size: 16px; }
+@media (max-width: 700px) {
+  .line > li { grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "g b" "p b" "t b"; grid-template-rows: auto auto 1fr; align-items: start; padding: 10px 14px 10px 4px; column-gap: 10px; }
+  .pos { font-size: 15px; }
+  .tools { flex-direction: column; align-self: end; gap: 6px; }
+}
+nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 56px), transparent); }
+.wk-sum { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--soft); font-size: 14px; margin-bottom: 14px; }
+.wk-sum strong { color: var(--ink); }
+.wk { gap: 10px; }
+.wk .bar { margin: 4px 0 0; height: 7px; }
+.wk .top { font-size: 14px; }
+.wk .top span:first-child { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.wk .top i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); flex: none; }
+.phonecard .part + .part { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+.phonecard p { color: var(--soft); font-size: 14px; }
+.phonecard .split { margin: 10px 0 0; }
+.phonecard canvas { background: #fff; border-radius: 10px; image-rendering: pixelated; max-width: 100%; height: auto; }
+.qrbox { display: grid; gap: 8px; justify-items: start; margin-top: 12px; }
+.qrbox .cmd { width: 100%; }
+.phonecard .rows { margin-top: 8px; }
+.phonecard .rows button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; padding: 4px 12px; min-height: 36px; cursor: pointer; font-weight: 650; font-size: 13px; }
+
+/* Insights */
+.ins { display: grid; gap: var(--gap); grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.ins > * { min-width: 0; }
+.ins > .wide { grid-column: 1 / -1; }
+@media (max-width: 960px) { .ins { grid-template-columns: minmax(0, 1fr); } }
+.range { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: var(--gap); }
+.range p { color: var(--soft); }
+.range p strong { color: var(--ink); }
+.track { position: relative; height: 10px; border-radius: 10px; background: var(--rail); min-width: 60px; }
+.track .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 10px; background: var(--c, var(--ink)); }
+.track .tick { position: absolute; top: -5px; bottom: -5px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--ink); }
+.brows { display: grid; }
+.brow { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(80px, 1fr) minmax(92px, auto); gap: 4px 16px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+.brow:first-child { border-top: 0; }
+.brow .nm { font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
+.brow .nm small { display: block; color: var(--soft); font-weight: 500; font-size: 12.5px; }
+.brow .num { text-align: right; font-weight: 700; white-space: nowrap; }
+.brow .num small { display: block; color: var(--soft); font-weight: 500; font-size: 12.5px; }
+.brow .track { height: 9px; }
+@media (max-width: 760px) { .brow { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "nm num" "tr tr"; } .brow .nm { grid-area: nm; } .brow .num { grid-area: num; } .brow .track { grid-area: tr; } }
+.days { display: flex; align-items: flex-end; gap: 6px; height: 150px; padding-top: 8px; }
+.days > div { flex: 1; min-width: 0; display: grid; grid-template-rows: 1fr auto; gap: 6px; height: 100%; }
+.days .col { align-self: end; border-radius: 8px 8px 4px 4px; background: var(--o1); min-height: 2px; position: relative; }
+.days .col i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--bad); border-radius: 0 0 4px 4px; }
+.days small { color: var(--soft); font-size: 12px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.split2 { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); margin-bottom: 14px; }
+.stat { background: var(--paper); border-radius: 14px; padding: 14px 16px; display: grid; gap: 4px; align-content: start; }
+.stat .k { color: var(--soft); font-size: 13px; font-weight: 650; }
+.stat .v { font-size: 26px; font-weight: 780; letter-spacing: -.02em; line-height: 1.1; overflow-wrap: anywhere; }
+.stat .v small { font-size: 15px; font-weight: 650; color: var(--soft); letter-spacing: 0; }
+.stat .d { color: var(--soft); font-size: 13px; }
+.stat .good { color: var(--ok); } .stat .watch { color: var(--warn); } .stat .na { color: var(--soft); font-size: 18px; }
+.ho-tab { width: 100%; border-collapse: collapse; font-size: 14px; }
+.ho-tab th { text-align: left; color: var(--soft); font-weight: 650; font-size: 12.5px; padding: 0 10px 8px 0; }
+.ho-tab td { padding: 9px 10px 9px 0; border-top: 1px solid var(--line); vertical-align: middle; }
+.ho-tab td:first-child { font-weight: 700; white-space: nowrap; }
+.ho-tab .num { text-align: right; white-space: nowrap; font-weight: 650; }
+.ho-bar { display: flex; align-items: center; gap: 10px; min-width: 120px; }
+.ho-bar span { flex: 1; height: 8px; border-radius: 8px; background: var(--rail); overflow: hidden; }
+.ho-bar span i { display: block; height: 100%; border-radius: 8px; background: var(--c, var(--ink)); }
+.ho-bar b { font-weight: 650; font-size: 13px; min-width: 54px; text-align: right; }
+.ho-foot { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 14px; color: var(--soft); font-size: 13px; }
+.ho-foot strong { color: var(--ink); font-weight: 700; }
+@media (max-width: 700px) {
+  .ho-tab thead { display: none; }
+  .ho-tab, .ho-tab tbody { display: block; }
+  .ho-tab tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .ho-tab td { border: 0; padding: 0; }
+  .ho-tab td[data-l] { grid-column: 1 / -1; display: grid; grid-template-columns: 118px minmax(0, 1fr); align-items: center; gap: 10px; color: var(--soft); font-size: 13px; }
+  .ho-tab td[data-l]::before { content: attr(data-l); }
+  .ho-bar { min-width: 0; }
+}
+.bu-head, .bu-row { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.5fr) minmax(0, 1.5fr) minmax(0, 1fr); gap: 6px 22px; align-items: center; }
+.bu-head { color: var(--soft); font-weight: 650; font-size: 12.5px; padding-bottom: 8px; }
+.bu-row { padding: 11px 0; border-top: 1px solid var(--line); }
+.bu-nm { font-weight: 700; display: flex; align-items: center; gap: 9px; min-width: 0; }
+.bu-nm i { width: 9px; height: 9px; border-radius: 50%; background: var(--c, var(--soft)); flex: none; }
+.bu-nm small { display: block; color: var(--soft); font-weight: 500; font-size: 12.5px; }
+.bu-cell { display: grid; gap: 5px; min-width: 0; }
+.bu-cell .t { font-size: 13px; color: var(--soft); }
+.bu-cell .t b { color: var(--ink); font-weight: 700; }
+.verdict { font-size: 13.5px; font-weight: 650; }
+.verdict.warn { color: var(--warn); } .verdict.ok { color: var(--ok); } .verdict.soft { color: var(--soft); font-weight: 600; }
+.key { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--soft); font-size: 13px; margin-top: 12px; }
+.key span { display: inline-flex; align-items: center; gap: 8px; }
+.key .kf { width: 22px; height: 8px; border-radius: 8px; background: var(--soft); display: inline-block; }
+.key .kt { width: 3px; height: 16px; border-radius: 2px; background: var(--ink); display: inline-block; }
+@media (max-width: 760px) {
+  .bu-head { display: none; }
+  .bu-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "nm v" "m m" "c c"; gap: 8px 12px; padding: 14px 0; }
+  .bu-row .bu-nm { grid-area: nm; } .bu-row .verdict { grid-area: v; text-align: right; } .bu-row .m { grid-area: m; } .bu-row .c { grid-area: c; }
+  .bu-cell .t::before { content: attr(data-l) ": "; }
+}
+.kv { list-style: none; margin: 0; padding: 0; }
+.kv li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.kv li:first-child { border-top: 0; }
+.kv li span { color: var(--soft); overflow-wrap: anywhere; }
+.kv li b { white-space: nowrap; }
+.card .foot { color: var(--soft); font-size: 13px; margin-top: 12px; }
+.waiting-note { display: grid; gap: 8px; justify-items: start; padding: 26px; }
+.waiting-note strong { font-size: 18px; }
+.waiting-note p { color: var(--soft); max-width: 60ch; }
+
+/* Recommendations */
+.rec-sec { margin: 4px 0 12px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.rec-sec h2 { font-size: 20px; font-weight: 760; letter-spacing: -.01em; }
+.rec-sec p { color: var(--soft); font-size: 14px; }
+.recs { display: grid; gap: var(--gap); margin-bottom: 30px; list-style: none; padding: 0; }
+.rec h3 { font-size: 21px; font-weight: 760; letter-spacing: -.015em; line-height: 1.25; margin: 0 0 14px; }
+.rec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.kind { font-size: 12px; font-weight: 750; padding: 3px 10px; border-radius: 999px; background: var(--rail); color: var(--ink); }
+.rank { font-size: 12px; font-weight: 800; padding: 3px 9px; border-radius: 999px; background: var(--amber); color: #13232B; }
+.proj { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 650; color: var(--soft); }
+.proj i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); }
+.rec-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.rec-grid > div { background: var(--paper); border-radius: 14px; padding: 13px 15px; display: grid; gap: 4px; align-content: start; }
+.rec-grid .k { color: var(--soft); font-size: 12.5px; font-weight: 700; }
+.rec-grid .big { font-size: 22px; font-weight: 780; letter-spacing: -.02em; line-height: 1.15; overflow-wrap: anywhere; }
+.rec-grid p { font-size: 14px; color: var(--soft); overflow-wrap: anywhere; }
+.rec-grid .sug p { color: var(--ink); }
+.rec .foot { margin-top: 12px; }
+@media (max-width: 860px) { .rec-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* History */
+.frow { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+.sel { position: relative; display: inline-flex; flex: 0 1 auto; min-width: 0; }
+.sel select { font: inherit; font-size: 14px; font-weight: 650; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 9px 34px 9px 12px; min-height: 44px; appearance: none; -webkit-appearance: none; cursor: pointer; max-width: 100%; }
+.sel select.on { border-color: var(--ink); }
+.sel svg { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--soft); }
+.flab { color: var(--soft); font-size: 13px; font-weight: 650; }
+.hist-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 16px 0 4px; }
+.hist-bar .count { font-weight: 700; }
+.hist-bar .count span { color: var(--soft); font-weight: 500; }
+.export { margin-left: auto; display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; justify-content: flex-end; }
+.export .note { margin: 0; font-size: 13px; max-width: 40ch; text-align: right; }
+.hcols, .hrow { display: grid; grid-template-columns: 76px minmax(0, 1.1fr) minmax(0, 1.6fr) 84px 66px 66px 76px minmax(0, 1fr) 18px; gap: 12px; align-items: center; }
+.hcols { color: var(--soft); font-size: 12.5px; font-weight: 650; padding: 12px 4px 8px; }
+.hcols .r, .hrow .r { text-align: right; }
+.day { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 14px; padding: 12px 4px 10px; border-bottom: 1px solid var(--line); }
+.day h3 { font-size: 15px; font-weight: 780; margin: 0; }
+.day span { color: var(--soft); font-size: 13px; }
+.hitem { border-bottom: 1px solid var(--line); list-style: none; }
+.hlist { margin: 0; padding: 0; }
+.hrow { width: 100%; text-align: left; border: 0; background: none; font: inherit; color: inherit; font-size: 14px; padding: 9px 4px; cursor: pointer; border-radius: 10px; min-height: 44px; }
+.hrow:hover { background: var(--paper); }
+.hrow .t { color: var(--soft); font-weight: 650; white-space: nowrap; }
+.hrow .p { display: flex; align-items: center; gap: 8px; font-weight: 700; min-width: 0; }
+.hrow .p i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); flex: none; }
+.hrow .p span, .hrow .j { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hrow .j small { color: var(--soft); font-size: 12.5px; margin-left: 6px; }
+.ty { font-size: 12px; font-weight: 650; color: var(--soft); background: var(--paper); padding: 2px 9px; border-radius: 999px; justify-self: start; white-space: nowrap; }
+.hrow:hover .ty { background: var(--rail); }
+.oc { font-size: 12.5px; font-weight: 750; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; justify-self: start; }
+.oc::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.oc.ok { color: var(--ok); } .oc.failed { color: var(--bad); } .oc.note { color: var(--soft); }
+.hrow .nt { color: var(--soft); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hrow .nt.warn { color: var(--warn); font-weight: 650; }
+.chev { color: var(--soft); transition: transform .2s; justify-self: end; }
+.hrow[aria-expanded="true"] .chev { transform: rotate(180deg); }
+.hdet { margin: 0 4px 12px 88px; padding: 12px 16px; border-radius: 12px; background: var(--paper); list-style: none; display: grid; gap: 6px; font-size: 14px; }
+.hdet li { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px; overflow-wrap: anywhere; }
+.hdet li b { color: var(--soft); font-weight: 650; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 16px 4px 4px; color: var(--soft); font-size: 14px; }
+.pager .btn:disabled { opacity: .45; cursor: not-allowed; }
+.noresult { padding: 30px 4px; color: var(--soft); }
+@media (max-width: 860px) {
+  .hcols { display: none; }
+  .hrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 12px 4px; }
+  .hrow .t { order: 1; min-width: 64px; }
+  .hrow .p { order: 2; flex: 1 1 0; }
+  .hrow .oc { order: 3; }
+  .hrow .j { order: 4; flex: 1 1 100%; white-space: normal; padding-left: 76px; }
+  .hrow .ty { order: 5; margin-left: 76px; }
+  .hrow .wt, .hrow .rn { order: 6; font-size: 13px; color: var(--soft); text-align: left; }
+  .hrow .wt:not(:empty)::before { content: "waited "; } .hrow .rn:not(:empty)::before { content: "ran "; }
+  .hrow .nt { order: 7; flex: 1 1 100%; padding-left: 76px; white-space: normal; }
+  .chev { display: none; }
+  .hdet { margin-left: 4px; }
+  .hrow .p span { white-space: normal; }
+  .sel { flex: 1 1 150px; } .sel select { width: 100%; }
+  .export { margin-left: 0; justify-content: flex-start; } .export .note { text-align: left; }
+}
+.gate { max-width: 560px; margin: 40px auto; }
+.gate p { color: var(--soft); margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -26091,51 +27042,104 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 
 <div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. To let agents book jobs again, type this in your own terminal:</span><div class="cmd" data-cmd="restore"></div></div>
 
-<nav aria-label="Views" id="nav"></nav>
+<section class="card gate" id="gate" hidden aria-labelledby="gate-h"><h2 id="gate-h">Open Studio Lock on this phone</h2><p id="gate-p">This phone isn't paired yet. On your computer's Studio Lock page, click Open on your phone and scan the code with this phone's camera.</p></section>
 
-<main>
-<section data-view="now" aria-label="Now">
-  <div class="cards" id="cards">
-    <section class="card bench wide" data-card="bench" aria-labelledby="h-bench">
-      <h2 id="h-bench" data-tip="How this computer's cores and memory are split between agents right now, with your own share kept free.">The bench <span id="bench-line">How this computer is shared right now.</span></h2>
-      <div class="split"><span class="gpu" id="gpu" data-tip="Whether a job has booked the graphics card right now."><i></i><span>Graphics card free</span></span><span class="heat" id="heat" hidden data-tip="How hot this computer runs now, as Windows reports it. Studio Lock only watches it: heat never decides whether a job runs or waits."></span></div>
-      <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label="" data-tip="Each color is the cores one agent booked. The striped end is kept free for you. The yellow line is how busy the processor really is."></div><div class="val" id="cpu-val" data-tip="Cores booked by running jobs, and how busy the processor is now."></div></div>
-      <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label="" data-tip="Each color is the memory one agent booked. The striped end is kept free for you. The yellow line is the memory really in use."></div><div class="val" id="mem-val" data-tip="Memory booked by running jobs, and how much is free now."></div></div>
-      <div class="legend"><span><b class="k"></b>Kept free for you</span><span><b class="l"></b>Actually in use right now</span><span>Each color is one agent's booked share</span></div>
+<nav class="tabs" aria-label="Views" id="nav"></nav>
+
+<main id="main">
+<section data-view="overview" aria-label="Overview">
+  <div class="ov" id="ov">
+    <div class="top stack" id="ov-top"></div>
+    <div class="span7 stack" id="ov-left"></div>
+    <div class="span5 stack" id="ov-side"></div>
+  </div>
+  <div hidden id="cards">
+    <section class="card bench" data-card="bench" aria-labelledby="h-bench">
+      <h2 id="h-bench" data-tip="How this computer's cores and memory are booked by agent jobs right now. Agent jobs run at lower priority, so your own apps come first.">The bench <span id="bench-line">How this computer is shared right now.</span></h2>
+      <div class="split"><span class="gpu" id="gpu" data-tip="Whether a job has booked the graphics card right now."><i></i><span>Graphics card free</span></span><span class="heat" id="heat" hidden data-tip="How hot this computer runs now, as Windows reports it. Studio Lock only watches it: heat never decides whether a job runs or waits."></span><button type="button" class="linkish" id="heat-more" hidden data-tip="What heat costs your work, by job type, on the Insights tab.">Heat and output</button><span class="drive" id="drive" hidden data-tip="Free space on the drive Studio Lock's folder is on. Studio Lock starts no job that would fill it past its floor."></span></div>
+      <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label="" data-tip="Each color is the cores one project's running jobs booked. The yellow line is how busy the processor really is."></div><div class="val" id="cpu-val" data-tip="Cores booked by running jobs, and how busy the processor is now."></div></div>
+      <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label="" data-tip="Each color is the memory one project's running jobs booked. The yellow line is the memory really in use. The light striped end is the floor no job may take."></div><div class="val" id="mem-val" data-tip="Memory booked by running jobs, and how much is free now."></div></div>
+      <div class="legend"><span data-tip="Studio Lock keeps no cores or memory aside for you. It runs every agent job at lower priority, so your own apps get the processor first."><b class="you"></b>You come first: agent jobs run at lower priority</span><span><b class="l"></b>Actually in use right now</span><span id="floor-key" hidden data-tip="No job may start if it would leave less memory free than this, so the computer never runs out."><b class="k"></b>Floor: memory no job may take</span><span>Each color is one project's booked share</span></div>
+      <div class="notice" id="held" hidden></div>
     </section>
-    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which agent, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tags" id="running"></ul></section>
-    <section class="card" data-card="waiting" aria-labelledby="h-wait"><h2 id="h-wait" data-tip="Jobs in line: how long each has waited and why.">Waiting <span id="wait-n"></span></h2><ul class="tags" id="waiting"></ul></section>
+    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which project and AI, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tiles" id="running"></ul></section>
+    <section class="card linecard" data-card="line" aria-labelledby="h-queue">
+      <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><span class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line."></span></div>
+      <p class="lede" id="queue-how">In the order they start, and why each one waits.</p>
+      <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Shows how to open a page that may reorder the line. Only you can, from your own Studio Lock reorder shortcut or terminal.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
+      <ol class="line" id="queue"></ol>
+    </section>
     <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev" data-tip="Devices and tools only one job can use at a time, and who holds each one.">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
     <section class="card" data-card="agents" aria-labelledby="h-agents"><h2 id="h-agents" data-tip="AI agent sessions on this computer and what each is doing: working, waiting for you, done or ended.">Agents <span id="agents-n"></span></h2><ul class="rows" id="agents"></ul></section>
-    <section class="card" data-card="week" aria-labelledby="h-week"><h2 id="h-week" data-tip="Hours each agent used this computer over the last 7 days, with waits and failures.">Last 7 days</h2><div class="wk" id="week"></div></section>
+    <section class="card" data-card="week" aria-labelledby="h-week"><div class="card-top"><h2 id="h-week" data-tip="Hours each project used this computer over the last 7 days, with waits and failures.">Last 7 days</h2><button type="button" class="linkish" id="week-more" data-tip="Details and insights over the last days.">Insights</button></div><div class="wk-sum" id="week-sum"></div><div class="wk" id="week"></div></section>
+    <section class="card phonecard" data-card="phone" aria-labelledby="h-phone">
+      <h2 id="h-phone" data-tip="See this page on your phone: in its browser over your private Tailscale network, or in B7 Launcher with Phone link.">Your phone</h2>
+      <div class="part" id="ph-web">
+        <h3>Open on your phone</h3>
+        <p id="web-line">See this page in your phone's browser, no app. Studio Lock opens nothing for it until you click.</p>
+        <div class="split"><button type="button" class="btn primary" id="web-open" data-tip="Shows a code to scan with your phone's camera. It works once, for 5 minutes, over your private Tailscale network only. A Studio Lock box on your screen asks you first.">Open on your phone</button></div>
+        <p class="note" id="web-msg" role="status" aria-live="polite"></p>
+        <div class="qrbox" id="web-qr-box" hidden><canvas id="web-qr" width="0" height="0" aria-label="QR code to scan with your phone's camera"></canvas><p class="note" id="web-step"></p><div id="web-link"></div></div>
+        <ul class="rows" id="web-phones"></ul>
+      </div>
+      <div class="part" id="ph-me" hidden>
+        <h3>This phone</h3>
+        <p id="me-line"></p>
+        <div class="split"><button type="button" class="btn" id="me-forget" data-tip="This phone can't open Studio Lock any more until you pair it again on the computer.">Remove this phone</button></div>
+      </div>
+      <div class="part" id="ph-link">
+        <h3>Phone link (B7 Launcher)</h3>
+        <p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p>
+        <div class="split"><button type="button" class="btn" id="pair" data-tip="Turn on Phone link and show a code to scan in B7 Launcher. You confirm by typing a word in the terminal of a dashboard started with --foreground, or run phone pair there.">Pair a phone</button><button type="button" class="btn" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></div>
+        <canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p class="note" id="phone-step" aria-live="polite"></p>
+      </div>
+    </section>
   </div>
 </section>
 
-<section data-view="queue" aria-labelledby="h-queue" hidden>
-  <div class="card"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><p class="lede">In the order they start, and why each one waits.</p><p class="note" id="queue-how"></p><div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Shows how to open a page that may reorder the line. Only you can, from your own Studio Lock reorder shortcut or terminal.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div><ol class="line" id="queue"></ol></div>
-</section>
-
-<section data-view="why" aria-labelledby="h-why" hidden>
-  <div class="cards">
-    <div class="card"><h2 id="h-why" data-tip="What is holding jobs back at this moment.">Right now</h2><ul class="rows" id="why-now"></ul></div>
-    <div class="card"><h2 data-tip="Studio Lock's latest decisions: who waited, started, finished, was paused or moved.">Recent decisions <span>newest first</span></h2><ul class="rows" id="why-past"><li class="empty">Loading...</li></ul></div>
+<section data-view="insights" aria-label="Insights" hidden>
+  <div class="range"><p id="ins-range">Details and insights from what Studio Lock measured.</p><div class="pills" role="group" aria-label="Time" id="ins-days"><button type="button" data-days="1" aria-pressed="false" data-tip="Show the last 24 hours.">24 hours</button><button type="button" data-days="3" aria-pressed="false" data-tip="Show the last 3 days.">3 days</button><button type="button" data-days="7" aria-pressed="true" data-tip="Show the last 7 days.">7 days</button></div></div>
+  <div class="ins">
+    <div class="wide" id="ins-measured"></div>
+    <section class="card wide" aria-labelledby="h-heat">
+      <h2 id="h-heat" data-tip="What heat costs your work, from the readings each finished job kept. Watch only: heat never decides whether a job runs or waits.">Heat and output <span>watch only</span></h2>
+      <div id="heat-card"><p class="empty">Loading...</p></div>
+    </section>
+    <section class="card wide" aria-labelledby="h-booked">
+      <h2 id="h-booked" data-tip="What each project's jobs booked against what they really used, per run.">Booked vs actually used <span>memory and cores, per run</span></h2>
+      <div id="booked"><p class="empty">Loading...</p></div>
+    </section>
+    <section class="card" aria-labelledby="h-clean"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock stops nothing here.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
+      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><div id="leaks"></div></section>
+    <section class="card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could delete yourself.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
+      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></section>
+    <section class="card wide" aria-labelledby="h-picked"><h2 id="h-picked" data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></section>
   </div>
 </section>
 
-<section data-view="cleanup" aria-labelledby="h-clean" hidden>
-  <div class="cards">
-    <div class="card"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock stops nothing here.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
-      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><div id="leaks"></div></div>
-    <div class="card"><h2 data-tip="Build folders, caches and unused models you could delete yourself.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
-      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></div>
-    <div class="card wide"><h2 data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></div>
+<section data-view="recommendations" aria-label="Recommendations" hidden>
+  <div class="range"><p id="rec-range">What Studio Lock could change in its own settings, ranked by what it measured.</p></div>
+  <div class="rec-sec"><h2>Studio Lock could change these</h2><p>Its own settings only, each with the size it measured.</p></div>
+  <ol class="recs" id="recs"></ol>
+</section>
+
+<section data-view="history" aria-label="History" hidden>
+  <div class="card">
+    <div class="card-top"><h2 id="h-hist" data-tip="Every finished job and every decision Studio Lock made, newest first.">History <span>every job and decision, newest first</span></h2></div>
+    <div class="frow">
+      <label class="sel"><span class="sr-tip">Project</span><select id="f-project"><option value="">All projects</option></select><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></label>
+      <label class="sel"><span class="sr-tip">Type</span><select id="f-type"><option value="">All types</option></select><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></label>
+      <span class="flab">Time</span><div class="pills" role="group" aria-label="Time" id="f-days"><button type="button" data-days="1" aria-pressed="false" data-tip="Show the last 24 hours.">24 hours</button><button type="button" data-days="3" aria-pressed="false" data-tip="Show the last 3 days.">3 days</button><button type="button" data-days="7" aria-pressed="true" data-tip="Show the last 7 days.">7 days</button></div>
+    </div>
+    <div class="hist-bar"><p class="count" id="h-count" role="status" aria-live="polite">Loading...</p><div class="export" id="export-box"><p class="note">Saves your whole history file, older than 7 days too, to this computer. Nothing is sent anywhere.</p><button type="button" class="btn" id="export" data-tip="Download every line of Studio Lock's history as one file.">Export everything</button></div></div>
+    <div class="hcols" aria-hidden="true"><span>Time</span><span>Project</span><span>Job</span><span>Type</span><span class="r">Waited</span><span class="r">Ran</span><span>Outcome</span><span>Heat or memory</span><span></span></div>
+    <div id="h-list"></div>
+    <div class="pager"><button type="button" class="btn" id="h-newer" data-tip="The newer page of the history.">Newer</button><button type="button" class="btn" id="h-older" data-tip="The older page of the history.">Older</button><span id="h-page"></span></div>
   </div>
 </section>
 </main>
 
-<section class="card phone" aria-labelledby="h-phone"><div><h2 id="h-phone" data-tip="See Studio Lock in B7 Launcher on your phone, on your own network. Off until you pair a phone.">Phone link</h2><p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p></div><button type="button" id="pair" data-tip="Turn on Phone link and show a code to scan. You confirm by typing a word in the terminal of a dashboard started with --foreground, or run phone pair there.">Pair a phone</button><canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p id="phone-step" aria-live="polite"></p><button type="button" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></section>
-
-<footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>For other programs: /api/report and /metrics (send the x-studio-token header)</span><span>Plug it into any dashboard: see INTEGRATE.md</span></footer>
+<footer><span>Studio Lock __VERSION__</span><span id="foot-where">Only this computer can open this page.</span><span id="foot-api">For other programs: /api/report and /metrics (send the x-studio-token header)</span><span>Plug it into any dashboard: see INTEGRATE.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="modebar" id="mode-bar" role="status" aria-live="polite" hidden><span id="mode-bar-text"></span><button type="button" id="mode-undo" hidden data-tip="Put back the mode that was on before this switch. Open for one minute.">Undo</button></div>
 <div id="tips" hidden></div>
@@ -26158,11 +27162,11 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 
 <dialog id="prefs" aria-labelledby="prefs-h"><form class="in" id="prefs-form" method="dialog">
   <h2 id="prefs-h">Customize this page</h2>
-  <fieldset><legend>Views, in order</legend><div id="pv"></div></fieldset>
-  <fieldset><legend>Cards on Now, in order</legend><div id="pc"></div></fieldset>
+  <fieldset><legend>Tabs, in order</legend><div id="pv"></div></fieldset>
+  <fieldset><legend>Cards on Overview, in order</legend><div id="pc"></div></fieldset>
   <fieldset><legend>Spacing</legend><div class="opt"><input type="radio" name="density" id="d-roomy" value="roomy"><label for="d-roomy">Roomy</label></div><div class="opt"><input type="radio" name="density" id="d-compact" value="compact"><label for="d-compact">Compact</label></div></fieldset>
   <fieldset><legend>Colors</legend><div class="opt"><input type="radio" name="theme" id="t-system" value="system"><label for="t-system">Follow the system</label></div><div class="opt"><input type="radio" name="theme" id="t-light" value="light"><label for="t-light">Light</label></div><div class="opt"><input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark">Dark</label></div></fieldset>
-  <p class="note">Kept on this computer only, in Studio Lock's own folder.</p>
+  <p class="note" id="prefs-where">Kept on this computer only, in Studio Lock's own folder.</p>
   <p class="bad" id="prefs-err" role="alert"></p>
   <div class="actions"><button type="button" class="btn" id="prefs-cancel" data-tip="Close without saving.">Cancel</button><button type="submit" class="btn primary" data-tip="Keep these choices for this page, on this computer only.">Save</button></div>
 </form></dialog>
@@ -26170,10 +27174,11 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 <script>
 "use strict";
 const TOKEN = "__TOKEN__", SESSION = "__SESSION__", CHECK = "__CHECK__";   /* this page's own session and check code: in memory only */
-const VIEWS = { now: "Now", queue: "Queue", why: "Why", cleanup: "Cleanup" };
-const VIEW_TIPS = { now: "What runs and waits right now, and how the computer is shared.", queue: "The line of waiting jobs in the order they start, and why each waits. The number is how many wait.", why: "What holds jobs back now, and Studio Lock's recent decisions.", cleanup: "Programs agents left running, and disk space you could get back. Nothing is stopped or deleted here." };
-const FLOOR = ["now", "running", "waiting"];   /* what runs and who waits can never be hidden */
-const CARDS = { bench: "The bench", running: "Running", waiting: "Waiting", devices: "Devices and tools", week: "Last 7 days" };
+const VIEWS = { overview: "Overview", insights: "Insights", recommendations: "Recommendations", history: "History" };
+const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock could change in its own settings, ranked, each with the size it measured.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
+const FLOOR = ["overview", "running", "line"];   /* what runs and who waits can never be hidden */
+const CARDS = { bench: "The bench", running: "Running", line: "The line", devices: "Devices and tools", agents: "Agents", week: "Last 7 days", phone: "Your phone" };
+const PLACE = { bench: "ov-top", running: "ov-top", line: "ov-left" };   /* every other card goes in the side column */
 const PALETTE = ["--o1", "--o2", "--o3", "--o4", "--o5", "--o6", "--o7", "--o8"];
 const colorOf = (() => { const seen = new Map(); return (who) => { if (!seen.has(who)) { let h = 0; for (const ch of String(who)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; let i = h % PALETTE.length; const used = new Set(seen.values()); for (let k = 0; k < PALETTE.length && used.has(PALETTE[i]); k++) i = (i + 1) % PALETTE.length; seen.set(who, PALETTE[i]); } return "var(" + seen.get(who) + ")"; }; })();
 const $ = (id) => document.getElementById(id);
@@ -26183,8 +27188,14 @@ const mins = (m) => m == null ? "" : m < 1 ? "under a minute" : m < 90 ? Math.ro
 const gb = (n) => (n == null ? "?" : (Number.isInteger(n) ? n : n.toFixed(1)) + " GB");
 const cap = (t) => t ? String(t).charAt(0).toUpperCase() + String(t).slice(1) : "";
 const clock = (t) => { const d = new Date(t); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
-const api = (route, opts) => fetch(route, Object.assign({ cache: "no-store" }, opts || {}, { headers: Object.assign({ "x-studio-token": TOKEN, "x-studio-session": SESSION }, (opts || {}).headers || {}) }));
-let lastOk = 0, snap = null, view = SETTINGS.views[0];
+let DEVICE = null;   /* a paired phone's own key, kept in this phone's browser only */
+if (REMOTE) { try { DEVICE = localStorage.getItem("studio-lock-device"); } catch (e) { DEVICE = null; } }
+const auth = () => REMOTE ? (DEVICE ? { "x-studio-device": DEVICE } : {}) : { "x-studio-token": TOKEN, "x-studio-session": SESSION };
+const api = (route, opts) => fetch(route, Object.assign({ cache: "no-store" }, opts || {}, { headers: Object.assign(auth(), (opts || {}).headers || {}) })).then((r) => { if (REMOTE && r.status === 403) r.clone().json().then((d) => { if (d && d.error === "not_paired") gate("removed"); }).catch(() => {}); return r; });
+const post = (route, body) => api(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
+const num = (x) => typeof x === "number" && isFinite(x) ? x : null;
+const fmt1 = (n) => n == null ? "?" : Math.abs(n) >= 100 ? Math.round(n).toLocaleString() : String(Math.round(n * 10) / 10);
+let lastOk = 0, snap = null, view = SETTINGS.views.filter((v) => VIEWS[v])[0] || "overview";
 
 function toast(text) { const t = $("toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 3200); }
 async function copy(text) {
@@ -26235,37 +27246,44 @@ $("glass-btn").addEventListener("click", () => $("glass").showModal());
 $("glass-close").addEventListener("click", () => $("glass").close());
 /* end glass */
 
-function rail(node, total, keep, parts, liveUsed, unit) {
+function rail(node, total, parts, liveUsed, unit, floor) {   /* nothing is kept aside: the floor is memory no job may take */
   node.replaceChildren();
-  const all = total + keep;
   let booked = 0;
+  for (const p of parts) booked += p.amount || 0;
+  const fl = floor || 0, all = Math.max(total, booked + fl) || 1;
   for (const p of parts) {
     if (!p.amount) continue;
-    booked += p.amount;
     const s = el("div", "seg", p.label);
     s.style.flexBasis = (100 * p.amount / all) + "%"; s.style.background = p.color; s.title = p.label + ": " + unit(p.amount);
     node.append(s);
   }
-  const free = Math.max(0, total - booked), f = el("div", "seg free", free ? unit(free) + " free" : "");
+  const free = Math.max(0, total - booked - fl), f = el("div", "seg free", free ? unit(free) + " free" : "");
   f.style.flexBasis = (100 * free / all) + "%";
-  const k = el("div", "seg keep", "Yours");
-  k.style.flexBasis = (100 * keep / all) + "%";
-  node.append(f, k);
+  node.append(f);
+  if (fl) { const k = el("div", "seg floor", "Floor"); k.style.flexBasis = (100 * fl / all) + "%"; node.append(k); }
   if (liveUsed != null) {
     const line = el("div", "live-line");
     line.style.left = "calc(" + Math.min(100, 100 * liveUsed / all) + "% - 1px)";
     node.append(line);
   }
-  node.setAttribute("aria-label", unit(booked) + " of " + unit(total) + " shared booked, " + unit(keep) + " kept free for you" + (liveUsed != null ? ", " + unit(liveUsed) + " in use now" : ""));
+  node.setAttribute("aria-label", unit(booked) + " of " + unit(total) + " booked by agent jobs" + (fl ? ", " + unit(fl) + " floor no job may take" : "") + (liveUsed != null ? ", " + unit(liveUsed) + " in use now" : ""));
 }
 
 function needs(j) { return j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "") + (j.resources && j.resources.length ? ", " + j.resources.join(", ") : ""); }
-function who(j) { const w = el("div", "who", j.owner), t = el("em", null, TYPES[j.type] || "Other"), ai = el("em", "ai", j.ai || "AI unknown"); t.dataset.tip = "The kind of job. It sets the share a job books until Studio Lock has measured it."; ai.dataset.tip = "The AI agent that runs this job, as Studio Lock recognized it."; w.append(t, ai); return w; }
+function who(j) {   /* a small colored dot before the project's name (style A), then the job type and the AI */
+  const row = el("div", "idrow"), dot = el("i", "id"), w = el("div", "who2"), chips = el("span", "chips"), t = el("em", null, TYPES[j.type] || "Other"), ai = el("em", "ai", j.ai || "AI unknown");
+  dot.setAttribute("aria-hidden", "true");
+  t.dataset.tip = "The kind of job. It sets the share a job books until Studio Lock has measured it."; ai.dataset.tip = "The AI agent that runs this job, as Studio Lock recognized it.";
+  chips.append(t, ai);
+  if (j.level && j.level !== "normal") { const hi = el("em", "hi", cap(j.level)); hi.dataset.tip = "Its priority level, set by you."; chips.append(hi); }
+  w.append(el("span", "pn", j.owner), chips); row.append(dot, w);
+  return row;
+}
 const whoAi = (r) => r.owner + " (" + (r.ai || "AI unknown") + ")";
 function whyText(j) { return j.why ? cap(j.why) + "." : "No reason written down yet: it was refused before this version kept one."; }
 
 function tag(j, waiting) {
-  const li = el("li", "tag" + (!waiting && j.late_minutes > 30 ? " late" : ""));
+  const li = el("li", "tile" + (!waiting && j.late_minutes > 30 ? " late" : ""));
   li.style.setProperty("--c", colorOf(j.owner));
   li.append(who(j), el("p", "what", j.job));
   const meta = el("div", "meta");
@@ -26282,16 +27300,18 @@ function tag(j, waiting) {
 }
 const list = (node, items, make, empty) => node.replaceChildren(...(items.length ? items.map(make) : [el("li", "empty", empty)]));
 
-function renderNow(s) {
+function renderOverview(s) {
   const m = s.machine, b = s.booked;
   $("bench-line").textContent = s.running.length ? s.running.length + (s.running.length === 1 ? " job is" : " jobs are") + " sharing this computer." : "Nothing is running. The whole bench is free.";
   const byOwner = (key) => { const map = new Map(); for (const j of s.running) map.set(j.owner, (map.get(j.owner) || 0) + (j[key] || 0)); return [...map].map(([o, v]) => ({ label: o, amount: v, color: colorOf(o) })); };
   const liveCores = s.live.cpu_percent == null ? null : m.cores * s.live.cpu_percent / 100;
   const liveMem = s.live.free_memory_gb == null ? null : Math.max(0, m.memory_gb - s.live.free_memory_gb);
-  rail($("rail-cpu"), m.budget_cores, m.keep_cores, byOwner("cpu"), liveCores, (n) => Math.round(n) + (Math.round(n) === 1 ? " core" : " cores"));
-  rail($("rail-mem"), m.budget_memory_gb, m.keep_memory_gb, byOwner("memory_gb"), liveMem, gb);
-  $("cores-sub").textContent = m.budget_cores + " shared";
-  $("mem-sub").textContent = gb(m.budget_memory_gb) + " shared";
+  const coreWord = (n) => Math.round(n) + (Math.round(n) === 1 ? " core" : " cores");
+  rail($("rail-cpu"), m.cores, byOwner("cpu"), liveCores, coreWord, 0);
+  rail($("rail-mem"), m.memory_gb, byOwner("memory_gb"), liveMem, gb, m.floor_gb || 0);
+  $("floor-key").hidden = !m.floor_gb;
+  $("cores-sub").textContent = m.cores + " in all";
+  $("mem-sub").textContent = gb(m.memory_gb) + " in all";
   $("cpu-val").replaceChildren(b.cores + " booked", el("small", null, s.live.cpu_percent == null ? "" : Math.round(s.live.cpu_percent) + "% busy now"));
   $("mem-val").replaceChildren(gb(b.memory_gb) + " booked", el("small", null, s.live.free_memory_gb == null ? "" : gb(s.live.free_memory_gb) + " free now"));
   const g = $("gpu"), gj = s.running.find((j) => j.gpu);
@@ -26299,10 +27319,18 @@ function renderNow(s) {
   g.lastChild.textContent = b.gpu ? "Graphics card: " + (gj ? gj.owner : "taken") : "Graphics card free" + (s.live.gpu_percent ? " (" + Math.round(s.live.gpu_percent) + "% busy)" : "");
   const ht = $("heat"), heat = s.live.heat;
   ht.hidden = !heat; ht.textContent = heat && heat.words ? heat.words : "";
+  $("heat-more").hidden = !heat || !SETTINGS.views.includes("insights");
+  const dr = $("drive"), dk = s.disk;
+  dr.hidden = !dk || dk.free_gb == null;
+  if (dk && dk.free_gb != null) dr.replaceChildren("Drive: ", el("strong", null, gb(dk.free_gb) + " free"), dk.total_gb ? " of " + gb(dk.total_gb) : "");
+  const held = [];   /* what holds every job back now; each waiting job's own reason is in the line */
+  if (s.mode && s.mode.mode === "using") held.push(["You are using the computer.", "Only light jobs start until you share it again."]);
+  if (s.mode && s.mode.mode === "paused") held.push(["New jobs are paused.", "Running jobs finish; nothing new starts."]);
+  if (s.guard && (s.guard.level === "tight" || s.guard.level === "critical")) held.push(["Memory is " + s.guard.level + ".", cap(s.guard.why) + ". New jobs wait; running ones go on."]);
+  $("held").hidden = !held.length;
+  $("held").replaceChildren(...held.map(([a, d]) => { const x = el("span"); x.append(el("b", null, a), " " + d); return x; }));
   $("run-n").textContent = s.running.length || "";
-  $("wait-n").textContent = s.waiting.length || "";
   list($("running"), s.running, (j) => tag(j, false), "Nothing is running.");
-  list($("waiting"), s.waiting, (j) => tag(j, true), "No one is waiting.");
   list($("devices"), s.resources, (d) => {
     const li = el("li"), st = d.down ? ["down", "Down"] : d.held_by ? ["held", whoAi(d.held_by)] : ["free", "Free"];
     const pill = el("span", "s " + st[0], st[1]); pill.dataset.tip = "Free, held by the agent named here, or marked down as broken.";
@@ -26318,15 +27346,21 @@ function renderNow(s) {
   }, "No agent sessions reporting. Run: " + CMD + " setup");
   const owners = Object.entries(s.week.owners).sort((a, b2) => b2[1].hours - a[1].hours);
   const most = Math.max(0.1, ...owners.map(([, o]) => o.hours));
+  const tot = owners.reduce((t, [, o]) => ({ jobs: t.jobs + o.jobs, hours: t.hours + o.hours, waited: t.waited + o.waited_minutes, failed: t.failed + o.failed }), { jobs: 0, hours: 0, waited: 0, failed: 0 });
+  const sum = (n, w) => { const x = el("span"); x.append(el("strong", null, n), " " + w); return x; };
+  $("week-sum").replaceChildren(...(owners.length ? [sum(tot.jobs.toLocaleString(), "jobs"), sum(fmt1(tot.hours) + " h", "of work"), sum(mins(tot.waited) || "0 min", "waited"), sum(String(tot.failed), "failed")] : []));
+  $("week-more").hidden = !SETTINGS.views.includes("insights");
   $("week").replaceChildren(...(owners.length ? owners.map(([name, o]) => {
     const d = el("div"); d.style.setProperty("--c", colorOf(name));
-    const top = el("div", "top"); top.append(el("span", null, name), el("span", null, o.hours.toFixed(1) + " h"));
+    const top = el("div", "top"), nm = el("span"), dot = el("i"); dot.setAttribute("aria-hidden", "true"); nm.append(dot, name);
+    top.append(nm, el("span", null, o.hours.toFixed(1) + " h"));
     const bar = el("div", "bar"), i = el("i"); i.style.width = (100 * o.hours / most) + "%"; bar.append(i);
     const bits = [o.jobs + " jobs", "waited " + (mins(o.waited_minutes) || "0 min")];
     if (o.ran_long) bits.push(o.ran_long + " ran long"); if (o.failed) bits.push(o.failed + " failed"); if (o.stuck) bits.push(o.stuck + " got stuck");
-    d.append(top, bar, el("div", "sub", bits.join(", ")));
+    d.title = bits.join(", "); d.append(top, bar);
     return d;
   }) : [el("p", "empty", "No finished jobs yet this week.")]));
+  renderQueue(s);
 }
 
 const reduce = matchMedia("(prefers-reduced-motion: reduce)"), qrows = new Map();
@@ -26364,12 +27398,13 @@ function renumber() {
 }
 function renderQueue(s) {
   const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
-  $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting" : "";
+  $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting, in the order they start" : "";
+  $("order-mode").textContent = s.priorities.mode === "auto" ? "Auto" : "My order";
   $("reorder-box").hidden = can || (!s.waiting.length && !CHECK);
   if (CHECK && !can && !$("reorder-step").textContent) showCheck();
-  $("queue-how").textContent = !s.waiting.length ? "" : !can ? "Only you can reorder the line: see Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
+  $("queue-how").textContent = !s.waiting.length ? "Nobody waits. New jobs start right away when there is room." : !can ? "In the order they start, and why each one waits. Only you can reorder the line: see Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
   if (drag || busy) return;
-  if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting. New jobs start right away when there is room.")); return; }
+  if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting.")); return; }
   const keep = new Set(s.waiting.map((j) => j.name));
   for (const [k, li] of qrows) if (!keep.has(k)) { li.remove(); qrows.delete(k); }
   for (const x of ol.querySelectorAll(".empty")) x.remove();
@@ -26379,11 +27414,11 @@ function renderQueue(s) {
     grip.setAttribute("aria-label", "Drag " + name + " to reorder (or arrow keys)");
     tools.children[0].setAttribute("aria-label", "Move " + name + " up"); tools.children[1].setAttribute("aria-label", "Move " + name + " down");
     const top = who(j), p = el("div", "because"), meta = el("div", "meta");
-    top.append(el("span", "what", j.job)); p.append(el("b", null, "Why it waits: "), whyText(j));
+    p.append(el("b", null, "Why it waits: "), whyText(j));
     meta.append(el("span", null, "waiting " + mins(j.minutes)), el("span", null, "needs " + needs(j)));
     if (j.lane === "overnight") meta.append(el("span", null, "overnight lane"));
     if (j.priority) meta.append(el("span", null, "priority: " + j.priority));
-    body.replaceChildren(top, p, meta);
+    body.replaceChildren(top, el("p", "what", j.job), p, meta);
     if (ol.children[i] !== li) ol.insertBefore(li, ol.children[i] || null);
   }));
   renumber();
@@ -26438,6 +27473,7 @@ async function order(keys, moved, again) {
       if (at >= 0) { k.splice(at, 0, moved); return order(k, moved, true); }
     }
     toast(r.ok ? got.done : got.error === "person" ? "To reorder, open Studio Lock reorder (see Let me reorder)." : cap(got.error || "that didn't work") + ".");
+    if (!r.ok) tick();
   } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
 }
 
@@ -26458,19 +27494,6 @@ function row(text, detail, when, cls) {
   if (detail) li.append(el("span", "d", detail));
   return li;
 }
-function renderWhyNow(s) {
-  const out = [];
-  if (s.lockdown) out.push(row("Locked down", "The glass was broken. Nothing new starts until you restore.", clock(s.lockdown.since), "bad"));
-  if (s.mode && s.mode.mode === "using") out.push(row("You are using the computer", "Only light jobs start until you share it again."));
-  if (s.mode && s.mode.mode === "paused") out.push(row("New jobs are paused", "Running jobs finish; nothing new starts."));
-  if (s.guard && (s.guard.level === "tight" || s.guard.level === "critical")) out.push(row("Memory is " + s.guard.level, cap(s.guard.why) + ". New jobs wait; running ones go on.", "", "bad"));
-  for (const j of s.running) {
-    if (j.paused) out.push(row(whoAi(j) + "'s \"" + j.job + "\" is paused, not stopped", cap(j.paused_why) + ". It resumes by itself."));
-    if (j.likely_stuck) out.push(row(whoAi(j) + "'s \"" + j.job + "\" looks stuck", "Almost no processor for " + j.likely_stuck.idle_minutes + " min, often an agent waiting on a question. Studio Lock never stops it."));
-  }
-  for (const j of s.waiting) out.push(row(whoAi(j) + "'s \"" + j.job + "\" waits (#" + j.position + ")", whyText(j), "for " + mins(j.minutes)));
-  list($("why-now"), out, (x) => x, "Nothing is held back. Jobs start as soon as they ask.");
-}
 const PAST = {
   busy: (r) => [whoAi(r) + "'s \"" + r.job + "\" had to wait", r.why],
   claimed: (r) => [whoAi(r) + "'s \"" + r.job + "\" started", r.waited_minutes ? "after waiting " + mins(r.waited_minutes) : ""],
@@ -26486,14 +27509,6 @@ const PAST = {
   up: (r) => [r.resource + " is working again", ""],
   ticket_canceled: (r) => [whoAi(r) + "'s \"" + r.job + "\" was canceled", ""],
 };
-async function loadWhy() {
-  try {
-    const r = await api("/api/why"); if (!r.ok) throw new Error(r.status);
-    const rows = (await r.json()).decisions;
-    list($("why-past"), rows, (x) => { const [t, d] = (PAST[x.kind] || (() => [x.kind, x.why]))(x); return row(t, d ? cap(d) : "", clock(x.time)); }, "Nothing decided in the last three days.");
-  } catch (e) { /* the next look tries again */ }
-}
-
 const picked = new Map();
 function pickList(node, items, make, empty) {
   node.replaceChildren();
@@ -26535,12 +27550,12 @@ function render(s) {
   snap = s;
   $("host").textContent = s.host + ": " + s.machine.cores + " cores, " + gb(s.machine.memory_gb);
   $("locked").hidden = !s.lockdown;
-  for (const b of document.querySelectorAll("nav .v b")) b.textContent = b.parentNode.dataset.v === "queue" && s.waiting.length ? s.waiting.length : "";
   for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
-  if (view === "now") renderNow(s); else if (view === "queue") renderQueue(s); else if (view === "why") renderWhyNow(s);
+  if (view === "overview") renderOverview(s);
 }
 let gone = false;
 async function tick() {
+  if (REMOTE && !DEVICE) return;
   try {
     const r = await api("/api/status"); if (!r.ok) throw new Error(r.status);
     render(await r.json()); lastOk = Date.now(); gone = false;
@@ -26555,19 +27570,27 @@ function show(v) {
   for (const b of document.querySelectorAll("nav .v")) b.setAttribute("aria-pressed", String(b.dataset.v === v));
   for (const sec of document.querySelectorAll("[data-view]")) sec.hidden = sec.dataset.view !== v;
   if (snap) render(snap);
-  if (v === "why") loadWhy();
-  if (v === "cleanup") loadCleanup(false);
+  if (REMOTE && !DEVICE) return;
+  if (v === "insights") { loadInsights(); loadCleanup(false); }
+  if (v === "recommendations") loadInsights();
+  if (v === "history") loadLog();
 }
 function layout() {
   const nav = $("nav"); nav.replaceChildren();
-  for (const v of SETTINGS.views) { const b = el("button", "v", VIEWS[v]); b.type = "button"; b.dataset.v = v; b.dataset.tip = VIEW_TIPS[v]; b.append(el("b")); b.addEventListener("click", () => show(v)); nav.append(b); }
-  const gear = el("button", "btn gear", "Customize"); gear.type = "button"; gear.dataset.tip = "Pick which views and cards show, their order, the spacing and the colors."; gear.setAttribute("aria-haspopup", "dialog"); gear.addEventListener("click", openPrefs); nav.append(gear);
-  const cards = $("cards");
-  for (const c of cards.querySelectorAll("[data-card]")) c.hidden = !SETTINGS.cards.includes(c.dataset.card);
-  for (const id of SETTINGS.cards) cards.append(cards.querySelector('[data-card="' + id + '"]'));
+  const views = SETTINGS.views.filter((v) => VIEWS[v]);
+  for (const v of views) { const b = el("button", "v", VIEWS[v]); b.type = "button"; b.dataset.v = v; b.dataset.tip = VIEW_TIPS[v]; b.append(el("b", v === "recommendations" ? "new" : null)); b.addEventListener("click", () => show(v)); nav.append(b); }
+  const gear = el("button", "btn gear", "Customize"); gear.type = "button"; gear.dataset.tip = "Pick which tabs and cards show, their order, the spacing and the colors."; gear.setAttribute("aria-haspopup", "dialog"); gear.addEventListener("click", openPrefs); nav.append(gear);
+  const all = [...document.querySelectorAll("#cards [data-card], .ov [data-card]")], byId = new Map(all.map((c) => [c.dataset.card, c]));
+  for (const c of all) { c.hidden = !SETTINGS.cards.includes(c.dataset.card); if (c.hidden) $("cards").append(c); }
+  for (const id of SETTINGS.cards) { const c = byId.get(id); if (c) $(PLACE[id] || "ov-side").append(c); }
+  $("ov-left").hidden = !$("ov-left").children.length; $("ov-side").hidden = !$("ov-side").children.length;
+  $("ov-left").className = $("ov-side").hidden ? "top stack" : "span7 stack"; $("ov-side").className = $("ov-left").hidden ? "top stack" : "span5 stack";
   paint();
-  show(SETTINGS.views.includes(view) ? view : SETTINGS.views[0]);
+  show(views.includes(view) ? view : views[0]);
+  edge();
 }
+const edge = () => { const t = $("nav"); t.classList.toggle("more", t.scrollLeft + t.clientWidth < t.scrollWidth - 4); };
+$("nav").addEventListener("scroll", edge, { passive: true }); addEventListener("resize", edge);
 
 let draft = null;
 function orderList(node, names, key) {
@@ -26599,10 +27622,14 @@ $("prefs-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const f = $("prefs-form");
   const body = { views: draft.views, cards: draft.cards, density: f.density.value, theme: f.theme.value };
-  if (!body.views.length) { $("prefs-err").textContent = "Keep at least one view."; return; }
+  if (!body.views.length) { $("prefs-err").textContent = "Keep at least one tab."; return; }
+  if (REMOTE) {   /* a phone keeps its own look, in its own browser */
+    try { localStorage.setItem("studio-lock-look", JSON.stringify(body)); } catch (e) { /* the look still applies until the page reloads */ }
+    Object.assign(SETTINGS, body); layout(); $("prefs").close(); toast("Saved on this phone."); return;
+  }
   try {
     const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (r.status === 403) { $("prefs-err").textContent = "To change these, open Studio Lock reorder (see Let me reorder on the Queue view)."; return; }
+    if (r.status === 403) { $("prefs-err").textContent = "To change these, open Studio Lock reorder (see Let me reorder in the line on Overview)."; return; }
     if (!r.ok) throw new Error(r.status);
     Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
@@ -26623,7 +27650,7 @@ async function postMode(body) {
 }
 function modeRefused(r, d, mode) {
   const e = d && d.error;
-  return e === "loosen" ? "No Studio Lock box can open on this screen. To give agents more room, type " + CMD + " mode " + mode + " in your own terminal."
+  return e === "loosen" ? (REMOTE ? "From a phone, Studio Lock only takes less. To give agents more room, use the computer." : "No Studio Lock box can open on this screen. To give agents more room, type " + CMD + " mode " + mode + " in your own terminal.")
     : e === "no" ? "Not switched: the box on your screen said No, or got no answer."
     : e === "asking" ? "A Studio Lock box is already asking on your screen. Answer it there."
     : e === "cooldown" ? "Not switched: you said No a moment ago. Try again in " + d.seconds + " seconds."
@@ -26648,6 +27675,7 @@ async function switchMode(mode, loosen) {
 for (const btn of document.querySelectorAll(".modes button")) btn.addEventListener("click", () => {
   const mode = btn.dataset.mode, now = snap && snap.mode ? snap.mode.mode : null;
   if (now === mode) { toast("Already on: " + MODE_NAME[mode] + "."); return; }
+  if (now && MODE_RANK[mode] < MODE_RANK[now] && REMOTE) { toast("From a phone, Studio Lock only takes less. To give agents more room, use the computer."); return; }
   if (now && MODE_RANK[mode] < MODE_RANK[now]) { switchMode(mode, true); return; }   /* the box on the screen asks */
   switchTo = mode; switchFrom = btn;
   $("switch-h").textContent = "Switch to " + MODE_NAME[mode] + "?";
@@ -26669,8 +27697,8 @@ $("mode-undo").addEventListener("click", async () => {
   tick();
 });
 /* end mode */
-function drawQr(rows) {
-  const c = $("qr");
+function drawQr(rows, c) {
+  c = c || $("qr");
   if (!rows) { c.hidden = true; return; }
   const n = rows.length + 8, scale = Math.max(3, Math.floor(240 / n));
   c.width = c.height = n * scale;
@@ -26683,25 +27711,30 @@ function drawQr(rows) {
 let phoneTimer = null, pairSession = null, pairTag = null, pairedDevice = null;   // kept only in this page
 function showPhone(p) {
   if (!p) return;
+  lastPhone = p;
+  const pa = p.pairing || {};
+  $("ph-link").hidden = REMOTE || !p.pairing;   /* no Phone link host in this page process */
   $("phone-line").textContent = p.support ? p.support + "." : p.on ? "On: answering " + p.phones + (p.phones === 1 ? " paired phone" : " paired phones") + " on your own network, encrypted." : "Off. Studio Lock opens no port and sends nothing until you pair a phone.";
-  const st = (p.pairing || {}).state;
-  drawQr(st === "ready" ? p.pairing.qr : null);
+  const st = pa.state;
+  drawQr(st === "ready" ? pa.qr : null);
+  if (p.web) showWeb(p.web);
   $("pair").disabled = st === "asking" || st === "ready";
   $("phone-step").textContent = ({
     asking: "Look at the terminal where you started the dashboard and type the word it shows" + (pairTag ? " (its question names this page: " + pairTag + ")" : "") + ". The code appears here only after that.",
     canceled: "Canceled: two requests to pair came at once. Click Pair a phone to start again.",
-    ready: p.pairing.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." : "A phone is pairing now.",
-    paired: "Paired: " + (p.pairing.name || "a phone") + ", just now.",
+    ready: pa.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." : "A phone is pairing now.",
+    paired: "Paired: " + (pa.name || "a phone") + ", just now.",
     forgotten: "Forgotten. That phone can't connect any more.",
     expired: "The code expired unused. Pair a phone again for a new one.",
-    refused: "Not paired: " + ((p.pairing || {}).why || "the terminal said no") + ".",
+    refused: "Not paired: " + (pa.why || "the terminal said no") + ".",
   })[st] || "";
-  pairedDevice = st === "paired" ? p.pairing.device : null;
+  pairedDevice = st === "paired" ? pa.device : null;
   $("not-mine").hidden = !pairedDevice;
   clearTimeout(phoneTimer);
-  if (st === "asking" || st === "ready") phoneTimer = setTimeout(pollPhone, 1500);
+  if (st === "asking" || st === "ready" || webOpen) phoneTimer = setTimeout(pollPhone, 1500);
 }
 async function pollPhone() {
+  if (REMOTE) return;
   const h = { "x-studio-token": TOKEN }; if (pairSession) h["x-studio-pairing"] = pairSession;
   try { const r = await fetch("/api/phone", { cache: "no-store", headers: h }); if (r.ok) showPhone(await r.json()); } catch (e) { /* try again on the next tick */ }
 }
@@ -26713,6 +27746,377 @@ $("not-mine").addEventListener("click", async () => {
   try { await fetch("/api/phone/forget", { method: "POST", headers: { "content-type": "application/json", "x-studio-token": TOKEN }, body: JSON.stringify({ device: pairedDevice }) }); } catch (e) { /* the dashboard is gone */ }
   pollPhone();
 });
+/* ---------- Open on your phone: a phone's own browser over the private overlay network (no app) ---------- */
+let webOpen = false, webUntil = 0, webBefore = null, webTimer = null;
+function showWeb(w) {
+  if (REMOTE) return;
+  const phones = w.phones || [];
+  $("web-line").textContent = !w.private_network ? "See this page in your phone's browser, no app. It needs Tailscale on this computer and your phone (one-time setup; click to see how)." : phones.length ? "Your paired phones open this page over your private Tailscale network (" + w.addresses[0] + "). Studio Lock listens there only, never on your Wi-Fi or the internet." : "See this page in your phone's browser, no app, over your private Tailscale network. Studio Lock listens there only after you click.";
+  list($("web-phones"), phones, (x) => {
+    const li = el("li"), b = el("button", null, "Remove");
+    b.type = "button"; b.dataset.tip = "This phone can't open Studio Lock any more. It can pair again from this page."; b.setAttribute("aria-label", "Remove " + x.name);
+    b.addEventListener("click", async () => { try { await post("/api/phone/web/forget", { device: x.id }); toast("Removed " + x.name + "."); } catch (e) { toast("That didn't work. Is Studio Lock still running?"); } pollPhone(); });
+    li.append(el("span", "n", x.name), b, el("span", "d", "paired " + (x.paired ? new Date(x.paired).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "")));
+    return li;
+  }, "No phone paired this way yet.");
+  if (webOpen && webBefore) {
+    const fresh = phones.find((x) => !webBefore.has(x.id));
+    if (fresh) { webDone("Paired: " + fresh.name + ", just now. Not your phone? Remove it below."); return; }
+    if (w.code && w.code.used) { webDone("The code was used, but no new phone shows here. Remove any phone you don't know."); return; }
+    if (Date.now() > webUntil) webDone("The code expired unused. Click Open on your phone for a new one.");
+  }
+}
+function webDone(text) {
+  webOpen = false; clearInterval(webTimer);
+  $("web-qr-box").hidden = true; drawQr(null, $("web-qr")); $("web-link").replaceChildren();
+  $("web-msg").textContent = text; $("web-open").disabled = false;
+}
+$("web-open").addEventListener("click", async () => {
+  const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.reorder);
+  $("web-open").disabled = true; m.replaceChildren(proven ? "Making a code..." : "Confirm on your screen: a Studio Lock box is asking.");
+  try {
+    const r = await post("/api/phone/web", {}), d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      $("web-open").disabled = false;
+      if (d.error === "no_private_network") { m.replaceChildren(d.text || ""); return; }
+      if (d.error === "person") { m.replaceChildren("No Studio Lock box can open on this screen. Type this in your own terminal instead:", cmdBox(CMD + " phone web", "the phone web command")); return; }
+      m.textContent = d.error === "no" ? "Not opened: the box on your screen said No, or got no answer." : d.error === "cooldown" ? "Not opened: you said No a moment ago. Try again in " + d.seconds + " seconds." : d.error === "asking" ? "A Studio Lock box is already asking on your screen. Answer it there." : (d.text || "That didn't work. Is Studio Lock still running?");
+      return;
+    }
+    webBefore = new Set(((lastPhone && lastPhone.web && lastPhone.web.phones) || []).map((x) => x.id));
+    webOpen = true; webUntil = Date.now() + (d.seconds || 300) * 1000;
+    drawQr(d.qr, $("web-qr")); $("web-qr-box").hidden = false;
+    $("web-link").replaceChildren(cmdBox(d.link, "the link for your phone"));
+    m.textContent = "";
+    const left = () => { const s = Math.max(0, Math.round((webUntil - Date.now()) / 1000)); $("web-step").textContent = "Scan it with your phone's camera, with Tailscale on there too. It works once, for " + Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0") + " more. Only this page shows it."; if (!s && webOpen) pollPhone(); };
+    left(); clearInterval(webTimer); webTimer = setInterval(left, 1000);
+    pollPhone();
+  } catch (e) { $("web-open").disabled = false; m.textContent = "That didn't work. Is Studio Lock still running?"; }
+});
+let lastPhone = null;
+
+/* this page on a paired phone */
+function gate(why) {
+  if (!REMOTE) return;
+  if (why === "removed") { try { localStorage.removeItem("studio-lock-device"); } catch (e) { /* nothing kept */ } DEVICE = null; }
+  $("gate").hidden = false; $("main").hidden = $("nav").hidden = true;
+  $("gate-p").textContent = why === "removed" ? "This phone was removed from Studio Lock, or its key no longer matches. To see it again, click Open on your phone on your computer's Studio Lock page and scan the new code." : why && why.length > 20 ? why : "This phone isn't paired yet. On your computer's Studio Lock page, click Open on your phone and scan the code with this phone's camera.";
+}
+function phoneName() {
+  const u = navigator.userAgent || "";
+  return /iPhone/.test(u) ? "iPhone" : /iPad/.test(u) ? "iPad" : /Android/.test(u) ? "Android phone" : "Phone browser";
+}
+async function pairWith(code) {
+  $("gate").hidden = false; $("gate-p").textContent = "Pairing this phone...";
+  try {
+    const r = await fetch("/api/web/pair", { method: "POST", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify({ code, name: phoneName() }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.key) { gate(d.text || "That didn't work. Is Studio Lock still running on your computer?"); return; }
+    DEVICE = d.key;
+    try { localStorage.setItem("studio-lock-device", d.key); } catch (e) { toast("This browser can't keep the key, so it pairs only until this tab closes."); }
+    $("gate").hidden = true; $("main").hidden = $("nav").hidden = false;
+    toast("Paired as " + d.device.name + ". You can see Studio Lock from this phone now.");
+    remoteStart();
+  } catch (e) { gate("That didn't work. Are this phone and your computer both on Tailscale?"); }
+}
+async function showMe() {
+  try { const r = await api("/api/web/me"), d = await r.json(); if (d.device) $("me-line").textContent = "Paired as " + d.device.name + (d.device.paired ? ", " + new Date(d.device.paired).toLocaleDateString([], { month: "short", day: "numeric" }) : "") + ". This phone sees Studio Lock and may reorder the line and ask for less. Giving agents more room and breaking the glass stay at the computer."; } catch (e) { /* next look */ }
+}
+$("me-forget").addEventListener("click", async () => {
+  try { await post("/api/web/forget", {}); } catch (e) { /* removed or gone either way */ }
+  gate("removed");
+});
+function remoteStart() { showMe(); layout(); tips(); tick(); }
+if (REMOTE) {
+  $("ph-web").hidden = $("ph-link").hidden = true; $("ph-me").hidden = false; $("export-box").hidden = true;
+  $("ph-web").before($("ph-me"));
+  $("foot-where").textContent = "Seen from your phone over your private network."; $("foot-api").hidden = true;
+  $("prefs-where").textContent = "Kept on this phone only, in its own browser.";
+  const m = /^#p=([0-9a-f]{16}\.[A-Za-z0-9_-]{43})$/.exec(location.hash);
+  if (m) history.replaceState(null, "", location.pathname);   /* the code leaves the address bar at once */
+  if (m) pairWith(m[1]); else if (!DEVICE) gate(); else showMe();
+}
+
+/* ---------- Insights and Recommendations: /api/insights (measured), and /api/details (heat, booked vs used) ---------- */
+let insDays = 7, insights = undefined, details = null, insBusy = false;
+const pick = (o, ...ks) => { for (const k of ks) if (o && typeof o === "object" && o[k] != null) return o[k]; return null; };
+const rowsOf = (x) => Array.isArray(x) ? x.filter((r) => r && typeof r === "object") : x && typeof x === "object" ? Object.entries(x).map(([k, v]) => v && typeof v === "object" && !Array.isArray(v) ? Object.assign({ name: k }, v) : { name: k, value: v }) : [];
+const words = (k) => cap(String(k).replace(/_/g, " "));
+function says(v) {   /* any measured value, as short text: numbers rounded, objects by their own text or value and unit */
+  if (v == null) return "";
+  if (typeof v === "number") return fmt1(v);
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean") return v ? "yes" : "no";
+  if (typeof v === "object") { const t = pick(v, "text", "label", "words"); if (t != null) return String(t); const n = pick(v, "value", "amount", "size"); return n != null ? says(n) + (v.unit ? " " + v.unit : "") : ""; }
+  return String(v);
+}
+function hoursOf(r) { const h = num(pick(r, "hours")); if (h != null) return h; const m = num(pick(r, "minutes", "wait_minutes", "waited_minutes")); return m != null ? m / 60 : null; }
+$("ins-days").addEventListener("click", (e) => { const b = e.target.closest("button[data-days]"); if (!b) return; insDays = +b.dataset.days; for (const x of $("ins-days").children) x.setAttribute("aria-pressed", String(x === b)); loadInsights(); });
+async function loadInsights() {
+  if (insBusy) return; insBusy = true;
+  const [a, b] = await Promise.all([
+    api("/api/insights?days=" + insDays).then((r) => r.ok ? r.json() : null).catch(() => null),
+    api("/api/details?days=" + insDays).then((r) => r.ok ? r.json() : null).catch(() => null)]);
+  insBusy = false;
+  insights = a && typeof a === "object" && !Array.isArray(a) ? a : null; details = b;
+  renderInsights(); renderRecs();
+}
+function card(title, sub, tip) {
+  const c = el("section", "card"), h = el("h2", null, title);
+  if (sub) h.append(el("span", null, sub));
+  if (tip) h.dataset.tip = tip;
+  c.append(h); return c;
+}
+function bars(rows, label, value, detail, color) {   /* one bar per row, scaled to the largest */
+  const most = Math.max(1e-9, ...rows.map((r) => value(r) || 0)), box = el("div", "brows");
+  for (const r of rows) {
+    const v = value(r) || 0, row = el("div", "brow"), nm = el("div", "nm", label(r)), d = detail ? detail(r) : "";
+    if (d) nm.append(el("small", null, d));
+    const tr = el("div", "track"), f = el("div", "fill"); f.style.width = (100 * v / most) + "%"; f.style.setProperty("--c", color ? color(r) : "var(--o1)"); tr.append(f);
+    const n = el("div", "num", r.__shown || fmt1(v)); if (r.__sub) n.append(el("small", null, r.__sub));
+    row.append(nm, tr, n); box.append(row);
+  }
+  return box;
+}
+function kvList(o) {
+  const ul = el("ul", "kv");
+  for (const r of rowsOf(o)) { const li = el("li"); li.append(el("span", null, says(pick(r, "label", "what", "name")) || "?"), el("b", null, says(pick(r, "text", "value", "percent", "pct", "hours", "count")))); ul.append(li); }
+  return ul;
+}
+function renderInsights() {
+  const box = $("ins-measured"); box.replaceChildren();
+  const d = details, jobs = d ? d.jobs : null;
+  $("ins-range").replaceChildren("Over the ", el("strong", null, insDays === 1 ? "last 24 hours" : "last " + insDays + " days"), jobs != null ? ": " + jobs.toLocaleString() + " finished jobs." : ".");
+  renderDetails();
+  if (!insights) {
+    const c = el("section", "card waiting-note"); c.append(el("strong", null, "Insights appear after a day of measurements"), el("p", null, "Jobs per day, busy and idle time, waits by cause, outside load and repeat work show here once Studio Lock has measured a full day. Heat, booked against used, leftovers and disk space are below."));
+    box.append(c); return;
+  }
+  const grid = el("div", "ins");
+  const perDay = rowsOf(pick(insights, "jobs_per_day", "per_day", "daily"));
+  if (perDay.length) {
+    const c = card("Jobs per day", null, "Finished jobs each day, failures in red."), cols = el("div", "days"), most = Math.max(1, ...perDay.map((r) => num(pick(r, "jobs", "count", "value")) || 0));
+    for (const r of perDay.slice(-31)) {
+      const n = num(pick(r, "jobs", "count", "value")) || 0, f = num(pick(r, "failed", "failures")) || 0, w = el("div"), col = el("div", "col"), bad = el("i");
+      col.style.height = (100 * n / most) + "%"; bad.style.height = (n ? 100 * f / n : 0) + "%"; col.append(bad);
+      const day = String(pick(r, "day", "date", "name") || ""), dt = new Date(day + (day.length === 10 ? "T12:00:00" : ""));
+      col.title = n + " jobs" + (f ? ", " + f + " failed" : "") + " on " + day;
+      w.append(col, el("small", null, isNaN(dt) ? day : dt.toLocaleDateString([], { weekday: "short" })));
+      cols.append(w);
+    }
+    c.append(cols); grid.append(c);
+  }
+  const bi = pick(insights, "busy_vs_idle", "busy_idle", "utilization");
+  if (bi && typeof bi === "object") {
+    const c = card("Busy vs idle", null, "How much of the time agent jobs kept this computer busy."), s2 = el("div", "split2");
+    let busy = num(pick(bi, "busy_pct", "busy_percent", "busy")), bh = num(pick(bi, "busy_hours")), ih = num(pick(bi, "idle_hours"));
+    if ((busy == null || busy > 100) && bh != null && ih != null && bh + ih > 0) busy = 100 * bh / (bh + ih);
+    const stat = (k, v, dsc, cls) => { const x = el("div", "stat"); x.append(el("div", "k", k), el("div", "v" + (cls ? " " + cls : ""), v)); if (dsc) x.append(el("div", "d", dsc)); return x; };
+    if (busy != null) s2.append(stat("Busy", Math.round(busy) + "%", bh != null ? fmt1(bh) + " h with jobs running" : ""));
+    if (ih != null) s2.append(stat("Idle", fmt1(ih) + " h", "nothing booked"));
+    c.append(s2);
+    const rest = rowsOf(bi).filter((r) => !["busy_pct", "busy_percent", "busy", "busy_hours", "idle_hours"].includes(r.name));
+    if (rest.length) c.append(kvList(rest));
+    grid.append(c);
+  }
+  const waits = rowsOf(pick(insights, "waits_by_cause", "waits", "wait_causes"));
+  if (waits.length) {
+    const c = card("Waits by cause", null, "Why jobs waited, in hours, most first.");
+    const rows = waits.map((r) => Object.assign({}, r, { __h: hoursOf(r) || 0 })).sort((a, b) => b.__h - a.__h);
+    for (const r of rows) { r.__shown = fmt1(r.__h) + " h"; const n = num(pick(r, "jobs", "count")); r.__sub = n != null ? n + " jobs" : ""; }
+    c.append(bars(rows, (r) => says(pick(r, "label", "cause", "name", "why")), (r) => r.__h, (r) => says(pick(r, "detail", "note", "example")), () => "var(--amber)"));
+    grid.append(c);
+  }
+  const out = pick(insights, "outside_load", "outside", "other_load");
+  if (out != null) {
+    const c = card("Outside load", null, "Load on this computer from programs Studio Lock didn't start.");
+    if (typeof out === "object") c.append(kvList(out)); else c.append(el("p", null, says(out)));
+    grid.append(c);
+  }
+  const rep = rowsOf(pick(insights, "repeat_work", "repeats", "repeated"));
+  if (rep.length) {
+    const c = card("Repeat work", null, "The same job run again and again, with the time it took.");
+    const rows = rep.map((r) => Object.assign({}, r, { __m: (hoursOf(r) || 0) * 60 }));
+    for (const r of rows) { const n = num(pick(r, "runs", "count", "times")); r.__shown = n != null ? n + " runs" : mins(r.__m); r.__sub = r.__m ? mins(r.__m) : ""; }
+    c.append(bars(rows, (r) => says(pick(r, "job", "label", "name", "command")), (r) => num(pick(r, "runs", "count", "times")) || r.__m, (r) => says(pick(r, "owner", "project")), (r) => pick(r, "owner", "project") ? colorOf(pick(r, "owner", "project")) : "var(--o5)"));
+    grid.append(c);
+  }
+  if (!grid.children.length) grid.append(el("p", "empty", "Nothing measured in this window yet."));
+  box.append(grid);
+}
+function renderDetails() {
+  const d = details, hc = $("heat-card"), bk = $("booked");
+  if (!d) { hc.replaceChildren(el("p", "empty", "Not available: is Studio Lock still running?")); bk.replaceChildren(); return; }
+  const h = d.heat, seen = d.readings || {}, stats = el("div", "split2");
+  const stat = (k, v, dsc, cls) => { const x = el("div", "stat"); x.append(el("div", "k", k), el("div", "v" + (cls ? " " + cls : ""), v)); if (dsc) x.append(el("div", "d", dsc)); return x; };
+  const NA = "Not reported by this PC";
+  stats.append(seen.throttle ? stat("Runs slowed by heat or power", h.throttled_runs + " of " + d.jobs, h.throttled_runs ? "Those runs took " + mins(h.throttled_minutes) + " of " + mins(h.minutes) + " in all. Studio Lock measures how often, not how much time was lost." : "The processor ran at full speed in every run it measured.", h.throttled_runs ? "watch" : "good") : stat("Runs slowed by heat or power", NA, "This PC's processor counters don't say when it slows itself down.", "na"));
+  const hot = h.hot_runs, cool = h.cool_runs;
+  stats.append(!seen.temp ? stat("Failures when hot", NA, "No chip temperature from this PC, so heat and failures can't be compared.", "na") : !hot ? stat("Failures when hot", "No hot runs", "No run reached " + d.hot_c + " C in this window.", "good") : stat("Failures when hot", h.hot_failed_pct === h.cool_failed_pct ? "No difference" : h.hot_failed_pct + "% vs " + (h.cool_failed_pct == null ? "?" : h.cool_failed_pct + "%"), h.hot_failed_pct + "% of " + hot + " runs at " + d.hot_c + " C or more failed; " + (h.cool_failed_pct == null ? "no cooler runs" : h.cool_failed_pct + "% of " + cool + " cooler runs") + ".", h.hot_failed_pct > (h.cool_failed_pct || 0) ? "watch" : "good"));
+  const hottest = h.by_type.find((t) => t.chip_c_avg != null);
+  stats.append(hottest ? stat("Hottest kind of job", TYPES[hottest.type] || cap(hottest.type), "Chip peaks at " + Math.round(hottest.chip_c_avg) + " C on average" + (hottest.above_rest_c != null ? ", " + Math.round(hottest.above_rest_c) + " C above resting" : "") + ", over " + hottest.temp_runs + " runs.") : stat("Hottest kind of job", NA, "No chip temperature from this PC.", "na"));
+  const t = el("table", "ho-tab"), head = el("thead"), hr = el("tr"), tb = el("tbody");
+  for (const [x, cls] of [["Job type"], ["Runs", "num"], [d.rest_c != null ? "Chip above resting" : "Chip peak"], ["Slowed by heat"], ["Lowest speed", "num"]]) { const th = el("th", cls || null, x); hr.append(th); }
+  head.append(hr); t.append(head, tb);
+  const most = Math.max(1, ...h.by_type.map((x) => (d.rest_c != null ? x.above_rest_c : x.chip_c_avg) || 0));
+  for (const x of h.by_type) {
+    const tr = el("tr"), v = d.rest_c != null ? x.above_rest_c : x.chip_c_avg;
+    const barCell = (lab, val, of, text, color) => { const td = el("td"); td.dataset.l = lab; const b = el("div", "ho-bar"), sp = el("span"), i = el("i"); b.style.setProperty("--c", color); i.style.width = (val == null ? 0 : Math.max(2, 100 * val / of)) + "%"; sp.append(i); b.append(sp, el("b", null, text)); td.append(b); return td; };
+    tr.append(el("td", null, TYPES[x.type] || cap(x.type)), el("td", "num", String(x.runs)),
+      barCell(d.rest_c != null ? "Chip above resting" : "Chip peak", v, most, v == null ? "not reported" : (d.rest_c != null ? (v >= 0 ? "+" : "") : "") + Math.round(v) + " C", "var(--o3)"),
+      barCell("Slowed by heat", x.throttle_runs ? x.throttled : null, Math.max(1, x.throttle_runs), x.throttle_runs ? x.throttled + " of " + x.throttle_runs + " runs" : "not reported", "var(--amber)"),
+      el("td", "num", x.lowest_speed != null ? Math.round(x.lowest_speed) + "%" : x.throttled ? "?" : "full"));
+    tb.append(tr);
+  }
+  const foot = el("div", "ho-foot"), now_ = snap && snap.live && snap.live.heat;
+  const fs = (a, b) => { const x = el("span"); x.append(a, b ? el("strong", null, b) : ""); return x; };
+  foot.append(fs("Now: ", now_ && now_.zone_c != null ? "chip " + Math.round(now_.zone_c) + " C" : now_ ? "not reported" : "not read"), fs("Resting: ", d.rest_c != null ? Math.round(d.rest_c) + " C" : "not measured yet"), fs("Fan: ", seen.fan ? "measured in " + seen.fan + " runs" : "not reported by this PC"), fs("Watch only: heat never decides whether a job runs or waits.", ""));
+  hc.replaceChildren(stats, h.by_type.length ? t : el("p", "empty", "No finished jobs in this window."), foot);
+  /* booked vs used */
+  const rows = (d.booked || []).filter((r) => r.booked_gb != null || r.booked_cores != null);
+  if (!rows.length) { bk.replaceChildren(el("p", "empty", "No finished jobs with measurements in this window.")); return; }
+  const wrap = el("div"), hd = el("div", "bu-head");
+  hd.append(el("span", null, "Project"), el("span", null, "Memory"), el("span", null, "Cores"), el("span", null, "What it means"));
+  wrap.append(hd);
+  const mostG = Math.max(1, ...rows.map((r) => Math.max(r.booked_gb || 0, r.peak_max_gb || 0))), mostC = Math.max(1, ...rows.map((r) => Math.max(r.booked_cores || 0, r.used_cores || 0)));
+  for (const r of rows) {
+    const row = el("div", "bu-row"), nm = el("div", "bu-nm"), dot = el("i"), who_ = el("span", null, r.project);
+    row.style.setProperty("--c", colorOf(r.project)); dot.setAttribute("aria-hidden", "true");
+    who_.append(el("small", null, (TYPES[r.type] || cap(r.type)).toLowerCase() + ", " + r.runs + " runs")); nm.append(dot, who_);
+    const cell = (cls, lab, fill, tick, of, text) => { const c = el("div", "bu-cell " + cls), tr = el("div", "track"), f = el("div", "fill"), tk = el("div", "tick"); f.style.width = (fill == null ? 0 : 100 * Math.min(fill, of) / of) + "%"; tk.style.left = (tick == null ? 0 : 100 * Math.min(tick, of) / of) + "%"; tr.append(f); if (tick != null) tr.append(tk); const tt = el("div", "t"); tt.dataset.l = lab; tt.append(...text); c.append(tr, tt); return c; };
+    const memText = r.booked_gb == null ? ["not measured"] : ["booked ", el("b", null, gb(r.booked_gb)), ", peak ", el("b", null, gb(r.peak_max_gb))];
+    const coreText = r.booked_cores == null ? ["not measured"] : ["booked ", el("b", null, fmt1(r.booked_cores)), ", busy ", el("b", null, fmt1(r.used_cores)), " on average"];
+    let v = ["About right", "ok"];
+    if (r.booked_gb != null && r.peak_max_gb > r.booked_gb * 1.05) v = [r.over_runs + " of " + r.runs + " runs peaked past their booking", "warn"];
+    else if (r.booked_gb != null && r.peak_gb != null && r.peak_gb < r.booked_gb * 0.5) v = ["Books about " + Math.round(r.booked_gb / Math.max(0.1, r.peak_gb)) + "x what it uses", "soft"];
+    else if (r.booked_cores != null && r.used_cores < r.booked_cores * 0.5) v = ["Cores half idle", "soft"];
+    row.append(nm, cell("m", "Memory", r.peak_max_gb, r.booked_gb, mostG, memText), cell("c", "Cores", r.used_cores, r.booked_cores, mostC, coreText), el("div", "verdict " + v[1], v[0]));
+    wrap.append(row);
+  }
+  const key = el("div", "key"), k1 = el("span"), k2 = el("span");
+  k1.append(el("i", "kf"), "Peak use (memory) or average use (cores)"); k2.append(el("i", "kt"), "What it booked");
+  key.append(k1, k2, el("span", null, "Past the mark: it needed more than it booked. Well short: room sat unused."));
+  bk.replaceChildren(wrap, key);
+}
+function controllable(r) {   /* only what Studio Lock itself controls: its own settings */
+  if (r.studio_lock === false || r.controls === false || r.controllable === false) return false;
+  const k = String(pick(r, "kind", "scope", "type") || "").toLowerCase();
+  return !/advice|outside|manual|yours/.test(k);
+}
+function renderRecs() {
+  const ol = $("recs"), all = insights ? rowsOf(pick(insights, "recommendations", "ranked_recommendations", "recs")) : [];
+  const recs = all.filter(controllable).sort((a, b) => (num(pick(a, "rank")) || 1e9) - (num(pick(b, "rank")) || 1e9));
+  const badge = document.querySelector('nav .v[data-v="recommendations"] b');
+  if (badge) badge.textContent = recs.length || "";
+  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ". Each one is a change to Studio Lock's own settings, with its measured size." : "What Studio Lock could change in its own settings, ranked by what it measured.";
+  if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock ranks changes to its own settings by the size it measured. None yet: come back after a day of jobs.")); ol.replaceChildren(li); return; }
+  if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing to change: Studio Lock's settings look right for what it measured.")); return; }
+  ol.replaceChildren(...recs.map((r, i) => {
+    const li = el("li", "card rec"), head = el("div", "rec-head"), proj = pick(r, "owner", "project");
+    head.append(el("span", "rank", "#" + (num(pick(r, "rank")) || i + 1)), el("span", "kind", "Studio Lock setting"));
+    if (proj) { const p = el("span", "proj"), d = el("i"); p.style.setProperty("--c", colorOf(proj)); d.setAttribute("aria-hidden", "true"); p.append(d, String(proj)); head.append(p); }
+    const g = el("div", "rec-grid"), box = (cls, k, big, p) => { const x = el("div", cls); x.append(el("div", "k", k)); if (big) x.append(el("div", "big", big)); if (p) x.append(el("p", null, p)); return x; };
+    const saw = pick(r, "saw", "evidence", "why", "because"), change = pick(r, "change", "suggest", "suggestion", "do"), size = pick(r, "size", "measured", "measured_size", "gain", "impact");
+    g.append(box("", "What we saw", null, says(saw) || "Measured over the window above."), box("sug", "What Studio Lock could change", null, says(change) || says(pick(r, "title", "what"))), box("", "Measured size", says(size) || "not measured", says(pick(r, "size_detail", "sure", "confidence", "based_on"))));
+    li.append(head, el("h3", null, says(pick(r, "title", "what", "text", "change")) || "A change to Studio Lock's settings"), g);
+    const how = pick(r, "command", "how");
+    if (typeof how === "string" && how) li.append(cmdBox(how.startsWith("studio_lock ") ? CMD + how.slice(11) : how, "the command for this change"));
+    li.append(el("p", "foot", "Changes only Studio Lock's own settings. Nothing changes until you do it."));
+    return li;
+  }));
+}
+
+/* ---------- History: one page of 50 at a time, filtered without reloading ---------- */
+const hist = { days: 7, project: "", type: "", offset: 0, total: 0 };
+const DECIDED = {   /* a decision in a History row: the project is in its own column already */
+  busy: (r) => ["Had to wait: " + (r.job || "a job"), r.why],
+  guard_pause: (r) => ["Paused, not stopped: " + (r.job || "a job"), r.why],
+  priority_pause: (r) => ["Paused for a more urgent job: " + (r.job || "a job"), r.why],
+  cleanup: (r) => ["Stopped " + (r.program || "a program") + " a job left behind", r.why],
+  mode: (r) => ["The mode became " + ({ normal: "Share it", using: "I'm using it", paused: "Pause new jobs" }[r.mode] || r.mode), r.by ? "by " + r.by : ""],
+  break_glass: (r) => ["The glass was broken", (r.stopped || 0) + " jobs stopped"],
+  restore: () => ["Restored: agents may book jobs again", ""],
+  reorder: (r) => ["Moved in the line: " + (r.job || "a job"), r.why || "by you"],
+  down: (r) => [(r.resource || "A device") + " was marked down", r.why],
+  up: (r) => [(r.resource || "A device") + " works again", ""],
+  ticket_canceled: (r) => ["Canceled: " + (r.job || "a job"), ""],
+};
+const short = (m) => m == null ? "" : m < 1 ? "<1 min" : mins(m);
+const TYPE_NAMES = Object.assign({}, TYPES, { decision: "Decisions" });
+function dayName(t) { const d = new Date(t), n = new Date(); const y = new Date(n); y.setDate(n.getDate() - 1); const same = (a, b) => a.toDateString() === b.toDateString(); return (same(d, n) ? "Today, " : same(d, y) ? "Yesterday, " : "") + d.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" }); }
+function fillSelect(sel, values, names, all) {
+  const keep = sel.value; sel.replaceChildren(new Option(all, ""));
+  const vals = values.slice(); if (keep && !vals.includes(keep)) vals.unshift(keep);
+  for (const v of vals) sel.append(new Option(names ? names[v] || cap(v) : v, v));
+  sel.value = keep; sel.classList.toggle("on", !!keep);
+}
+async function loadLog() {
+  $("h-count").textContent = "Loading...";
+  const q = "/api/log?days=" + hist.days + "&offset=" + hist.offset + (hist.project ? "&project=" + encodeURIComponent(hist.project) : "") + (hist.type ? "&type=" + encodeURIComponent(hist.type) : "");
+  try {
+    const r = await api(q); if (!r.ok) throw new Error(r.status);
+    const d = await r.json(); hist.total = d.total; hist.offset = d.offset;
+    fillSelect($("f-project"), d.projects, null, "All projects"); fillSelect($("f-type"), d.types, TYPE_NAMES, "All types");
+    const span = d.days === 1 ? "last 24 hours" : "last " + d.days + " days";
+    $("h-count").replaceChildren(d.total ? "Showing " + (d.offset + 1).toLocaleString() + " to " + (d.offset + d.rows.length).toLocaleString() + " of " + d.total.toLocaleString() : "Nothing", el("span", null, ", " + span));
+    renderLog(d.rows);
+    $("h-newer").disabled = d.offset <= 0; $("h-older").disabled = d.offset + d.rows.length >= d.total;
+    $("h-page").textContent = d.total > d.limit ? "Page " + (Math.floor(d.offset / d.limit) + 1) + " of " + Math.ceil(d.total / d.limit) : "";
+  } catch (e) { $("h-count").textContent = "That didn't work. Is Studio Lock still running?"; }
+}
+function renderLog(rows) {
+  const box = $("h-list"); box.replaceChildren();
+  if (!rows.length) { box.append(el("p", "noresult", "Nothing in this window" + (hist.project || hist.type ? " with these filters." : "."))); return; }
+  let day = null, ul = null;
+  rows.forEach((x, i) => {
+    const dn = dayName(x.time);
+    if (dn !== day) { day = dn; const h = el("div", "day"); h.append(el("h3", null, dn)); box.append(h); ul = el("ul", "hlist"); box.append(ul); }
+    const li = el("li", "hitem"), b = el("button", "hrow"), p = el("span", "p"), dot = el("i"), jb = el("span", "j");
+    b.type = "button"; b.setAttribute("aria-expanded", "false");
+    p.style.setProperty("--c", colorOf(x.owner || "Studio Lock")); dot.setAttribute("aria-hidden", "true"); p.append(dot, el("span", null, x.owner || "Studio Lock"));
+    let what, out, note = "", warn = false;
+    if (x.kind === "job") {
+      what = x.job; out = x.outcome === "ok" ? ["ok", "Ok"] : ["failed", cap(x.outcome)];
+      if (x.peak_mem_gb != null && x.mem_gb && x.peak_mem_gb > x.mem_gb) { note = fmt1(x.peak_mem_gb - x.mem_gb) + " GB over its booking"; warn = true; }
+      else if (x.throttle_pct) { note = (x.chip_c != null ? "chip " + Math.round(x.chip_c) + " C, " : "") + "slowed " + Math.round(x.throttle_pct) + "%"; warn = true; }
+      else if (x.chip_c != null) note = "chip " + Math.round(x.chip_c) + " C";
+      else if (x.peak_mem_gb != null) note = "peak " + gb(x.peak_mem_gb);
+    } else {
+      const [t, dsc] = (DECIDED[x.event] || (() => [cap(String(x.event).replace(/_/g, " ")), x.why]))(x);
+      what = t; note = dsc ? cap(dsc) : ""; out = ["note", "Decision"];
+    }
+    jb.append(what || ""); if (x.ai) jb.append(el("small", null, x.ai));
+    const ty = el("span", "ty", TYPE_NAMES[x.type] || cap(x.type));
+    b.append(el("span", "t", clock(x.time)), p, jb, ty, el("span", "r wt", x.waited_minutes != null ? (x.waited_minutes ? short(x.waited_minutes) : "0 min") : ""), el("span", "r rn", x.held_minutes != null ? short(x.held_minutes) : ""), el("span", "oc " + out[0], out[1]), el("span", "nt" + (warn ? " warn" : ""), note), el("span", "chev", "\u25be"));
+    b.lastChild.setAttribute("aria-hidden", "true");
+    const det = el("ul", "hdet"), id = "hd-" + hist.offset + "-" + i; det.id = id; det.hidden = true; b.setAttribute("aria-controls", id);
+    const add = (k, v) => { if (v == null || v === "") return; const l = el("li"); l.append(el("b", null, k), el("span", null, String(v))); det.append(l); };
+    add("When", new Date(x.time).toLocaleString()); add("AI", x.ai); add("Job", x.job);
+    if (x.kind === "job") { add("Waited", x.waited_minutes != null ? mins(x.waited_minutes) || "0 min" : "not recorded"); add("Ran", mins(x.held_minutes)); add("Memory", x.mem_gb != null ? "booked " + gb(x.mem_gb) + (x.peak_mem_gb != null ? ", peak " + gb(x.peak_mem_gb) : ", peak not measured") : null); add("Heat", x.chip_c != null ? "chip peaked at " + Math.round(x.chip_c) + " C" + (x.throttle_pct != null ? (x.throttle_pct >= 1 ? ", slowed by up to " + Math.round(x.throttle_pct) + "%" : ", full speed") : "") : "not reported by this PC"); add("Why", x.why); }
+    else { add("What", what); add("Why", x.why); add("By", x.by); }
+    b.addEventListener("click", () => { const open = b.getAttribute("aria-expanded") !== "true"; b.setAttribute("aria-expanded", String(open)); det.hidden = !open; });
+    li.append(b, det); ul.append(li);
+  });
+}
+$("f-project").addEventListener("change", (e) => { hist.project = e.target.value; hist.offset = 0; loadLog(); });
+$("f-type").addEventListener("change", (e) => { hist.type = e.target.value; hist.offset = 0; loadLog(); });
+$("f-days").addEventListener("click", (e) => { const b = e.target.closest("button[data-days]"); if (!b) return; hist.days = +b.dataset.days; hist.offset = 0; for (const x of $("f-days").children) x.setAttribute("aria-pressed", String(x === b)); loadLog(); });
+$("h-newer").addEventListener("click", () => { hist.offset = Math.max(0, hist.offset - 50); loadLog(); $("h-hist").scrollIntoView({ block: "start" }); });
+$("h-older").addEventListener("click", () => { hist.offset += 50; loadLog(); $("h-hist").scrollIntoView({ block: "start" }); });
+$("export").addEventListener("click", async () => {   /* the whole history file, saved by this browser on this computer */
+  $("export").disabled = true;
+  try {
+    const r = await api("/api/export"); if (!r.ok) throw new Error(r.status);
+    const name = (/filename="([^"]+)"/.exec(r.headers.get("content-disposition") || "") || [])[1] || "studio-lock-history.jsonl";
+    const url = URL.createObjectURL(await r.blob()), a = el("a"); a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast("Saved " + name + " to your downloads.");
+  } catch (e) { toast("Not saved. Is Studio Lock still running?"); }
+  $("export").disabled = false;
+});
+$("week-more").addEventListener("click", () => show("insights"));
+$("heat-more").addEventListener("click", () => { show("insights"); setTimeout(() => $("h-heat").scrollIntoView({ block: "start" }), 50); });
+
 pollPhone();
 
 layout();
@@ -26720,7 +28124,7 @@ tips();
 tick();
 let n = 0;
 let hid = 0;
-setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); if (view === "why" && ++n % 4 === 0) loadWhy(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
+setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); if ((view === "insights" || view === "recommendations") && ++n % 15 === 0) loadInsights(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 </script>
 </body>

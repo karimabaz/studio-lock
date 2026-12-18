@@ -1041,7 +1041,7 @@ class Tips(Base, Http):
         buttons = re.findall(r"<button[^>]*>", html)
         self.assertTrue(buttons)
         self.assertEqual([b for b in buttons if "data-tip=" not in b], [])
-        for x in ('id="h-bench" data-tip', 'id="h-run" data-tip', 'id="h-wait" data-tip', 'id="pulse" data-tip',
+        for x in ('id="h-bench" data-tip', 'id="h-run" data-tip', 'id="h-queue" data-tip', 'id="pulse" data-tip',
                   'id="gpu" data-tip', "aria-describedby", '"focusin"', "VIEW_TIPS", "Let me reorder"):
             self.assertIn(x, page)
         for tip in re.findall(r'data-tip="([^"]*)"', page):
