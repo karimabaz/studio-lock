@@ -771,10 +771,10 @@ class Shortcut(unittest.TestCase):
     def check_posix(self, name):
         def go():
             plans = self.plans()
-            self.assertEqual([sl.shortcut_state(p) for p in plans], ["missing", "missing"])
+            self.assertEqual([sl.shortcut_state(p) for p in plans], ["missing"] * 3)   # open, reorder, bench
             state, msg, made = sl.setup_shortcut(plans=plans)
             self.assertEqual(state, "done", msg)
-            self.assertEqual([sl.shortcut_state(p) for p in plans], ["installed", "installed"])
+            self.assertEqual([sl.shortcut_state(p) for p in plans], ["installed"] * 3)
             for plan in plans:
                 for f, text, mode in plan["files"]:
                     with open(f) as fh:
@@ -785,9 +785,10 @@ class Shortcut(unittest.TestCase):
             self.assertIn("-I '/opt/sl/studio_lock.py' dashboard --open" if name == "darwin" else
                           '-I "/opt/sl/studio_lock.py" dashboard --open', runs)
             self.assertIn("dashboard --open --reorder", runs)
+            self.assertIn("studio_lock.py" + ("'" if name == "darwin" else '"') + " bench --from-shortcut", runs)
             self.assertEqual(sl.setup_shortcut(plans=plans)[0], "installed")
             moved = self.plans(py="/opt/py/bin/python3.13", script="/home/x/My Tools/studio_lock.py")
-            self.assertEqual([sl.shortcut_state(p) for p in moved], ["stale", "stale"])
+            self.assertEqual([sl.shortcut_state(p) for p in moved], ["stale"] * 3)
             self.assertEqual(sl.setup_shortcut(plans=moved)[0], "done")
             self.assertIn("removed", sl.setup_shortcut_undo(plans=moved, made=made))
             for plan in moved:
@@ -805,11 +806,16 @@ class Shortcut(unittest.TestCase):
         self.assertTrue(plans[0]["files"][0][0].endswith(os.path.join("applications", "studio-lock.desktop")))
         self.assertIn("Terminal=false", plans[0]["files"][0][1])
         self.assertIn("Terminal=true", plans[1]["files"][0][1])     # the reorder one asks in a console
+        self.assertTrue(plans[2]["files"][0][0].endswith("studio-lock-bench.desktop"))
+        self.assertIn("Terminal=true", plans[2]["files"][0][1])     # the bench asks your word in a console too
+        self.assertIn("Name=Studio Lock: bench", plans[2]["files"][0][1])
 
     def test_macos_app_and_reorder_command(self):
         plans = self.check_posix("darwin")
         self.assertTrue(plans[0]["bundle"].endswith(os.path.join("Applications", "Studio Lock.app")))
         self.assertTrue(plans[1]["files"][0][0].endswith("Studio Lock reorder.command"))
+        self.assertTrue(plans[2]["files"][0][0].endswith("Studio Lock bench.command"))
+        self.assertIn("bench --from-shortcut", plans[2]["files"][0][1])
 
     def test_a_path_with_a_line_break_is_refused(self):
         def go():
@@ -892,8 +898,12 @@ class Shortcut(unittest.TestCase):
             self.assertIn(os.path.join("Start Menu", "Programs", "Studio Lock reorder.lnk"), f1)
             self.assertEqual(plans[0]["windows"][1], "-I C:\\Users\\k\\studio_lock.py dashboard --open")
             self.assertEqual(plans[1]["windows"][1], "-I C:\\Users\\k\\studio_lock.py dashboard --open --reorder")
+            f2 = plans[2]["files"][0][0]
+            self.assertIn(os.path.join("Start Menu", "Programs", "Studio Lock bench.lnk"), f2)
+            self.assertEqual(plans[2]["windows"][1], "-I C:\\Users\\k\\studio_lock.py bench --from-shortcut")
             self.assertEqual(sl.setup_shortcut(plans=plans, win=win)[0], "done")
             self.assertEqual(links[f1][2], 1)           # the reorder one: a console the person sees
+            self.assertEqual(links[f2][2], 1)           # the bench too: the person types its word there
             self.assertEqual(sl.shortcut_state(plans[0], read=win), "installed")
             links[f0] = ("C:\\Other\\pythonw.exe", '-I "C:\\Users\\k\\My Tools\\studio_lock.py" dashboard --open', 7)
             self.assertEqual(sl.shortcut_state(plans[0], read=win), "stale")
@@ -903,6 +913,7 @@ class Shortcut(unittest.TestCase):
             self.assertIn("left alone", got)
             self.assertTrue(os.path.exists(f0))
             self.assertFalse(os.path.exists(f1))
+            self.assertFalse(os.path.exists(f2))        # setup --undo takes the bench shortcut back too
         self.run_system("windows", go)
 
     @unittest.skipUnless(os.name == "nt", "a real Start menu link needs Windows")
@@ -911,7 +922,7 @@ class Shortcut(unittest.TestCase):
             plans = self.plans(py=sys.executable, script=SCRIPT)
             state, msg, made = sl.setup_shortcut(plans=plans)
             self.assertEqual(state, "done", msg)
-            self.assertEqual([sl.shortcut_state(p) for p in plans], ["installed", "installed"])
+            self.assertEqual([sl.shortcut_state(p) for p in plans], ["installed"] * 3)
             self.assertEqual(sl.setup_shortcut(plans=plans)[0], "installed")
             self.assertIn("removed", sl.setup_shortcut_undo(plans=plans, made=made))
             for p in plans:

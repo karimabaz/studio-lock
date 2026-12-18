@@ -238,7 +238,7 @@ class Sources(unittest.TestCase):
 
         def counters(paths):
             asked.append(list(paths))
-            return {p: vals[p] for p in paths}
+            return {p: vals[p] for p in paths if p in vals}   # a counter this PC lacks (% Passive Limit) gives nothing
         with mock.patch.object(sl, "_heat_counters", counters), \
                 mock.patch.object(sl, "_heat_gpu", return_value=(True, 58.0, None)):
             h = sl.heat_reading(fresh=True, gpu=True)
