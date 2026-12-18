@@ -54,14 +54,18 @@ Choices saved before the four tabs get their new names by themselves):
   and the heat reading sit above the bars. Then what runs, the line in the order it starts (with why each job waits,
   in plain words, and for how long, reorderable right there under the rules below), devices and tools, the AI agent
   sessions (working, needs you, done or ended; from `setup`'s agent state hooks), the last 7 days, and your phone.
-- **Insights:** details from what Studio Lock measured, over 24 hours, 3 days or 7 days. Jobs per day, busy vs idle,
-  waits by cause, outside load and repeat work come from `/api/insights` once a day of measurements exists (until then
-  the tab says so). Heat and output (watch only: which kinds of job run the chip hottest, how many runs slowed for heat
-  or power and how far, failures when hot against otherwise; every reading this PC doesn't give is shown as not
-  reported, never as zero), booked against actually used per project, programs agents left running and space you could
-  get back (pick items to see their own commands to run yourself; the page stops and deletes nothing).
-- **Recommendations:** the ranked list from `/api/insights`: each item is a change to Studio Lock's own settings, with
-  what was seen and the size it measured. Only things Studio Lock controls are shown, and nothing changes from here.
+- **Insights:** details from what Studio Lock measured, over 24 hours, 3 days or 7 days. From `/api/insights`, once a
+  day of measurements exists (until then the tab says so): jobs per day, busy vs idle (processor and memory, and how
+  much of what jobs booked they used), waits by cause, outside load ("heavy load outside Studio Lock's measured jobs",
+  which includes claims and the agents' own tools, so it is an upper bound), day by day, repeat work (information only:
+  the agents own their work) and the AI Intake Form (each AI's estimate accuracy, memory booked but unused, minutes
+  each project was blocked, and what the Intake's routing would have done while it is off). Heat and output (watch
+  only: which kinds of job run the chip hottest, how many runs slowed for heat or power and how far, failures when hot
+  against otherwise; every reading this PC doesn't give is shown as not reported, never as zero), booked against
+  actually used per project, programs agents left running and space you could get back (pick items to see their own
+  commands to run yourself; the page stops and deletes nothing).
+- **Recommendations:** the ranked list from `/api/insights`: each item is a change Studio Lock itself could make, with
+  what was measured and its size (the minutes of waiting it touches; they can overlap). Nothing changes from here.
 - **History:** every finished job and every decision (who waited, was paused or moved, mode switches), newest first,
   50 to a page, filtered by project, by type (a job type, or decisions) and by the last 24 hours, 3 days or 7 days,
   without reloading. **Export everything** saves the whole history file (older than 7 days too) to this computer.
@@ -161,6 +165,12 @@ key as `x-studio-token` or `Authorization: Bearer KEY`) is the same document wit
 notes that looks like a secret replaced by `***`: that is the one other programs should read. Studio Lock runs no
 integration code. [INTEGRATE.md](INTEGRATE.md) has the metric names and recipes for Grafana, Home Assistant, Glance,
 Homepage, Uptime Kuma and hosted dashboards.
+
+`GET /api/insights?days=14` (the same key, or on a paired phone its own key; other websites refused) returns the insights document that `python
+studio_lock.py insights --json` prints: jobs finished per day, busy and idle capacity, waits by cause, load from
+outside Studio Lock, repeat work and a ranked list of Studio Lock changes that could raise output, computed on this
+computer from the history and the machine rollup. Its fields, and every other measured field: [docs/METRICS.md](
+docs/METRICS.md).
 
 **For other programs, use `report`.** It is the supported way to read Studio Lock (a several-computer view, a
 script). A phone reads the same report over Phone link (PHONE-LINK.md), with no companion program. Don't read the

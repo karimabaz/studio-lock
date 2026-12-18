@@ -135,6 +135,7 @@ python studio_lock.py release --owner agent-1      ...and done
 python studio_lock.py dashboard --open             the live page
 python studio_lock.py mode using --hours 2         only light jobs for two hours (paused, normal)
 python studio_lock.py history                      who used what, waits, measured costs
+python studio_lock.py insights                     what the machine produced, what sat idle, why jobs waited (docs/METRICS.md)
 python studio_lock.py report                       everything as JSON (--format prometheus|text, --out FILE)
 python studio_lock.py report --where               where report.json and report.prom are, for dashboards (INTEGRATE.md)
 python studio_lock.py heat                         heat and fan readings (Windows for now); watch-only

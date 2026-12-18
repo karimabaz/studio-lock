@@ -577,7 +577,9 @@ def load_config(p):
 # config), or from the default when the person set none.
 CONFIG_LIMITS = {"encoders": ("min", None), "disk_floor_gb": ("max", None), "stuck_minutes": ("max", "STUCK"),
                  "leftover_idle_minutes": ("min", "LEFTOVER"), "ticket_wait_seconds": ("min", "TICKET_WAIT"),
-                 "width": ("on", None)}
+                 "width": ("on", None), "intake_routing": ("on", None)}
+# intake_routing: only the person's private config turns the Intake's routing off (an agent that could turn it off
+# could undo a hold made for another agent's whole-project block); the shared config's value is ignored.
 # encoders and disk_floor_gb have no fixed default (the cards' engines, 5% of the drive): with no value of the
 # person's, a shared value is kept apart ("_shared_" + the name) and counts only where it is tighter (encoder_cap,
 # disk_floor).
@@ -1936,9 +1938,13 @@ def usable_cores():
     return max(1, min(n, lim) if lim else n)
 
 
+COMMIT_TIGHT_PCT = 85           # Windows: the commit limit this full is "warning" (the guard holds new starts)
+COMMIT_CRITICAL_PCT = 95        # and this full "critical"
+
+
 def mem_state():
     """Memory as the system sees it, never a sum of process sizes: {"total_gb", "avail_gb", "pressure",
-    "commit_free_gb"}. Pressure is the system's own smoothed signal (normal, warning, critical or None): Linux
+    "commit_free_gb"} (and on Windows "commit_used_gb" and "commit_limit_gb", for the guard's reasons). Pressure is the system's own smoothed signal (normal, warning, critical or None): Linux
     /proc/pressure/memory (10-second averages), the macOS memory pressure level, and on Windows how full the commit
     limit is (when it fills, programs fail to get memory however much the screen says is free)."""
     total, avail = _mem()
@@ -1948,8 +1954,11 @@ def mem_state():
             m = _win_memstatus()
             if m and m.ullTotalPageFile:
                 out["commit_free_gb"] = m.ullAvailPageFile / 2 ** 30
+                out["commit_limit_gb"] = m.ullTotalPageFile / 2 ** 30
+                out["commit_used_gb"] = (m.ullTotalPageFile - m.ullAvailPageFile) / 2 ** 30
                 used = 1 - m.ullAvailPageFile / m.ullTotalPageFile
-                out["pressure"] = "critical" if used > 0.95 else "warning" if used > 0.85 else "normal"
+                out["pressure"] = ("critical" if used > COMMIT_CRITICAL_PCT / 100 else "warning"
+                                   if used > COMMIT_TIGHT_PCT / 100 else "normal")
                 out["pressure_num"] = "the commit limit is %.0f%% full" % (100 * used)
         elif sys.platform == "darwin":
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
@@ -3504,7 +3513,10 @@ def _dashboard_key_kept():
     _DASH_KEY_SLOT[:] = [was]                           # a later restart hands over under the same name: on Windows
                                                         # the first starter restarts with this name again
     p = private_file("dashboard.key.%s" % was, path("dashboard.key.%s" % was))
-    d = _read_json(p) or {}
+    home_copy = path("dashboard.key.%s" % was)      # where a page on an older version (or a background page before
+    d = _read_json(p) or (_read_json(home_copy) if os.path.abspath(home_copy) != os.path.abspath(p) else None) or {}
+    if os.path.abspath(home_copy) != os.path.abspath(p):  # Dec 18, 2026) left it: an open tab keeps its key
+        _remove_quiet(home_copy)
     key = str(d.get("key") or "") if isinstance(d, dict) else ""
     last = d.get("last") if isinstance(d, dict) else None
     if isinstance(last, (int, float)) and not isinstance(last, bool) and math.isfinite(last) and \
@@ -3993,9 +4005,13 @@ def learned_cost(owner, task_type, job):
     return cpu, float(mem), any(r[2] >= 50 for r in runs)
 
 
-def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False, cmd_key=None, command=None):
+def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False, cmd_key=None, command=None,
+             intake=None, ctx=None):
+    """`intake` (the AI Intake Form's fields, {} when none were given) adds the Intake's estimate (intake_cost): always
+    recorded, used for the booking only while intake_routing is on. None: no estimate (the bench's own jobs)."""
     if v4_owner(owner):
-        return job_cost_v4(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
+        c = job_cost_v4(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
+        return c if intake is None else intake_cost(cfg, c, owner, task_type, job, cmd_key, command, intake, ctx)
     d_cpu, d_mem, d_gpu = TYPES.get(task_type, TYPES["other"])
     learned = learned_cost(owner, task_type, job)
     src = "measured" if learned else "default"
@@ -4021,7 +4037,7 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 11            # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+STATS_VERSION = 12            # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
 #                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
 #                               5 to 7 meant different things on two branches (the graphics spill fold on one, the
 #                               redaction of "-" pieces and long runs on the other), so 8 covers both: the learned
@@ -4033,11 +4049,48 @@ STATS_VERSION = 11            # 2: adds "learn" (costs by command fingerprint); 
 #                               (ConvertTo-SecureString, gh secret set, openssl, zip, 7z, kubectl --from-literal)
 #                               11: each sample keeps the width its run had (index 9), so peaks are learned per
 #                               width; and one set of redaction rules from the merged branches (claude/v4-rc)
+#                               12: the AI Intake Form: each sample keeps when its peak came (index 10), and the
+#                               similar-jobs groups, claim ratios, trust and the model-size fit
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
 def _stats_fresh():
-    return {"costs": {}, "runs": {}, "fails": {}, "ratio": {}, "by_type": {}, "asked": {}, "learn": {}}
+    return {"costs": {}, "runs": {}, "fails": {}, "ratio": {}, "by_type": {}, "asked": {}, "learn": {},
+            "similar": {}, "claims": {}, "trust": {}, "model_fit": []}
+
+
+def _intake_add(st, r):
+    """The Intake's learning from one history row: similar jobs (project, type, tool), this computer's model-size
+    fit, each AI's actual-to-claimed ratios per project, and each AI's "project is blocked" claims that held or broke.
+    Numbers only, keyed by project, type, tool and agent names (never a path or a command)."""
+    kind, r_agent = r.get("kind"), r.get("agent") or owner_agent(r.get("owner")) or r.get("owner")
+    form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
+    if kind == "claimed" and r.get("blocking") == "project" and isinstance(r.get("blocking_held"), bool):
+        t = st.setdefault("trust", {})
+        k = claim_key(r_agent, r.get("project"), "b")
+        v = t.pop(k, [0, 0])
+        v[0 if r["blocking_held"] else 1] += 1
+        t[k] = v
+        while len(t) > STATS_KEYS:
+            t.pop(next(iter(t)))
+        return
+    if kind != "released" or r.get("learn") is False or r.get("paused_run"):
+        return
+    full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
+    mem = max([x for x in (_num(r.get("peak_mem_gb")), full or None) if x is not None] or [None])
+    held = _num(r.get("held_minutes"))
+    if mem is not None and r.get("project"):
+        _remember(st.setdefault("similar", {}), similar_key(r.get("project"), r.get("type"), r.get("tool")),
+                  [mem, held], 20)
+    if mem is not None and _num(form.get("model_gb")):
+        st["model_fit"] = (list(st.get("model_fit") or []) + [[float(form["model_gb"]), mem]])[-INTAKE_KEEP:]
+    claims = st.setdefault("claims", {})
+    if mem is not None and (_num(form.get("mem_gb")) or 0) > 0:
+        _remember(claims, claim_key(r_agent, r.get("project"), "m"), round(mem / float(form["mem_gb"]), 4),
+                  INTAKE_KEEP)
+    if held is not None and (_num(form.get("minutes")) or 0) > 0:
+        _remember(claims, claim_key(r_agent, r.get("project"), "t"), round(held / float(form["minutes"]), 4),
+                  INTAKE_KEEP)
 
 
 def _remember(d, key, value, keep):
@@ -4061,10 +4114,23 @@ def learn_keys(owner, task_type, job, cmd_key):
     return keys + ["j\n%s\n%s" % (owner, job_key(job)), "a\n%s\n%s" % (owner, task_type or "other")]
 
 
+def peak_share(row, h, held_minutes):
+    """When in the run the job's memory peaked, as a share of the run (0 to 1), or None: from the job's own sampler
+    (peak_at_s over wall_seconds), else from the booking's highest reading (note_activity, about once a minute)."""
+    at, wall = _num(row.get("peak_at_s")), _num(row.get("wall_seconds"))
+    if at is not None and wall:
+        return round(min(1.0, max(0.0, at / wall)), 3)
+    hi, st = parse_time(h.get("mem_hi_at")), parse_time(h.get("started"))
+    if hi and st and held_minutes:
+        return round(min(1.0, max(0.0, (hi - st).total_seconds() / 60 / held_minutes)), 3)
+    return None
+
+
 def _learn_add(st, r):
     """One finished run as a sample [peak memory GB, cores, minutes, crowded, graphics peak, graphics memory GB, disk
     growth GB (None when another job shared the disk meanwhile), clean timing, used several cards, the width it was
-    sized to (None when not recorded)] under each of its keys (samples
+    sized to (None when not recorded), when in the run its memory peaked as a share of the run (None: not recorded)]
+    under each of its keys (samples
     from before Studio Lock 4 M4b have only the first five).
     The memory is the whole tree's peak plus the shared daemons' growth when Studio Lock 4 measured them."""
     full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
@@ -4077,7 +4143,7 @@ def _learn_add(st, r):
               r.get("crowded") if isinstance(r.get("crowded"), bool) else None, _num(r.get("gpu_max")) or 0.0,
               _num(r.get("gpu_mem_gb")), None if r.get("disk_shared") else _num(r.get("disk_gb")),
               {"clean": True, "disturbed": False}.get(r.get("timing")), bool(r.get("gpu_multi")),
-              int(width) if width and width >= 1 else None]
+              int(width) if width and width >= 1 else None, _num(r.get("peak_share"))]
     for k in learn_keys(r.get("owner"), r.get("type"), r.get("job"), r.get("cmd_key")):
         _remember(st.setdefault("learn", {}), k, sample, LEARN_KEEP)
 
@@ -4085,6 +4151,11 @@ def _learn_add(st, r):
 def _stats_add(st, r):
     r = row_norm(r)
     kind, owner, job = r.get("kind"), r.get("owner"), r.get("job")
+    if kind in ("claimed", "released"):
+        try:
+            _intake_add(st, r)
+        except (TypeError, ValueError, AttributeError):
+            pass
     if kind == "busy":
         st["asked"].setdefault("%s\n%s" % (owner, job), r.get("time"))
         while len(st["asked"]) > STATS_KEYS:
@@ -4403,10 +4474,12 @@ def memory_coming(b, beside=None, me=None):
     (note_activity's reading). Jobs that just started (job_fresh) are memory_fresh's, not these. [(owner, job, GB)]."""
     host, out = socket.gethostname(), []
     for h in b["holds"]:
-        if h.get("host") not in (None, host) or h.get("cost_source") != "measured" or h.get("mem_now_gb") is None \
-                or job_fresh(h):
+        expect = _num(h.get("expect_peak_gb"))          # the Intake's estimate from Studio Lock's own measurements
+        if h.get("host") not in (None, host) or (h.get("cost_source") != "measured" and expect is None) or \
+                h.get("mem_now_gb") is None or job_fresh(h):    # (set only while intake_routing is on)
             continue
-        gb = counted_mem(h, beside, me) - float(h["mem_now_gb"])
+        gb = (counted_mem(h, beside, me) if h.get("cost_source") == "measured" else
+              min(counted_mem(h, beside, me), expect)) - float(h["mem_now_gb"])
         if gb > 0.05:
             out.append((h.get("owner"), h.get("job"), round(gb, 2)))
     return out
@@ -4588,16 +4661,18 @@ def planner_knowledge():
         return Knowledge()
 
 
-def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=None, me_entry=None):
+def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=None, me_entry=None, dur_of=None):
     """Why the planner lets a waiting job go first, or None (start now). `weigh(entry)` multiplies a job's weight by
-    its priority level (Studio Lock 4, milestone 3)."""
+    its priority level (Studio Lock 4, milestone 3). `dur_of(entry)`: a job's expected minutes when it knows them (the
+    Intake's), else None (the planner's own)."""
     t0 = time.perf_counter()
     try:
         def entry(i, owner, job, kind, cost, res, stated, waited, on_purpose, q=None):
             fp = fingerprint(owner, kind, job)
+            dur = dur_of(q) if dur_of and q else None
             w = dict(id=i, owner=owner, job=job, type=kind, cpu=asked_cpu(cost), mem_gb=float(cost["mem_gb"]),
                      gpu=gpu_exclusive(cost), resources=list(res or []), waited=waited, blocked=on_purpose, fp=fp,
-                     dur=k.minutes(fp, owner, kind, stated)[0], fail_p=k.fail_rate(fp))
+                     dur=dur if dur else k.minutes(fp, owner, kind, stated)[0], fail_p=k.fail_rate(fp))
             w["weight"] = job_weight(w) * (weigh(q) if weigh and q else 1.0)
             return w
         mine = next((q for q in b["queue"] if same(q, me)), None)
@@ -5245,12 +5320,37 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             entry.update(since=iso(), queued=first)
         else:
             entry["since"] = first
+        routing, flex_set = (intake_routing_on(cfg, pr) if v4 else False), None
+        if v4:
+            if (c.get("intake_est") or {}).get("minutes") is not None:
+                entry["intake_est"] = {"minutes": c["intake_est"]["minutes"], "gb": c["intake_est"].get("gb")}
+            if q is not None and q.get("blocking_broken"):
+                entry["blocking_broken"] = q["blocking_broken"]
+            pin = pinned_size(pr, entry)
+            if pin is not None:                         # the person's size wins over every estimate
+                c = dict(c, mem_gb=pin, source="pinned", basis="the size the person pinned")
+                entry["mem_gb"] = pin
+            if intake_blocking_note(b, entry):          # this AI had other work in its "blocked" project
+                save_board(b)
         if v4:                                          # the person at the computer: a bigger share is kept for them
             m = machine(cfg, v4=True, present=(pres or {}).get("state") == "active" and mode["mode"] == "normal"
                         and not observing(cfg, pr))
             m["beside"], m["encoders"] = pr["data"].get("stuck_beside_minutes"), cfg.get("encoders")
             why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"], claim=claimed) or \
                 disk_refusal(cfg, b, c, where)
+            if why and why.startswith("waiting for memory:") and (entry.get("intake") or {}).get("flex") and \
+                    cfg.get("width") is not False and setting("width", pr) == "on":
+                fx = intake_flex(owner, task_type, job, cmd_key, entry.get("intake"), c, m)
+                c2 = dict(c, mem_gb=fx[1]) if fx else None
+                if c2 and not (refusal_v4(b, me, c2, names, lv, untracked, mode, m, m["beside"], claim=claimed) or
+                               disk_refusal(cfg, b, c2, where)):
+                    if routing:                         # narrower now rather than full width later
+                        c, why, flex_set = c2, None, fx[0]
+                        entry["mem_gb"] = c2["mem_gb"]
+                    else:
+                        intake_would("flex", dict(entry, wait_id=wait_id_for(owner, job, first, extra.get("ticket"))),
+                                     "it would start now %d cores wide, %.1f GB" % fx, width=fx[0],
+                                     mem_gb=round(fx[1], 2))
             budget0 = m["budget_cores"]
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
             m = live_memory_m(m, lv, b, me)             # and memory as the live room, never a sum of bookings
@@ -5262,14 +5362,20 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         m0 = m
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
-        def arbiter(bb):
+        def arbiter(bb, routed=None):
             # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
-            # planner (its weights carry the levels), in My order the person's line.
+            # planner (its weights carry the levels), in My order the person's line. `routed`: the Intake's routing
+            # (its weights and the whole-project hold); by default as the setting says.
+            routed = routing if routed is None else routed
             m = live_memory_m(m0, lv, bb, me) if v4 else m0
             PLAN_NOTE["ahead_mem"] = None               # the memory of the job that goes first, when one does
-            if k is not None and pr["data"].get("mode", "auto") == "auto":
+            auto = pr is None or pr["data"].get("mode", "auto") == "auto"
+            if k is not None and auto:
+                st = learned_stats() if routed else None
                 w = planner_refusal(bb, me, task_type, c, names, minutes, blocked, k, m,
-                                    weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
+                                    weigh=(lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]] * intake_factor(e, st))
+                                    if routed else (lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]]), me_entry=entry,
+                                    dur_of=intake_minutes if routed else None)
             else:
                 w = rank_refusal(bb, entry, m, k, pr, pres, lv, mode, hours) if v4 else None
             u = urgent_refusal(bb, entry, m, pr) if v4 and not w else None
@@ -5277,6 +5383,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 audit_once("hold", "would hold %s's %r: %s" % (owner, job, u))
                 u = None
             w = w or u
+            if not w and v4 and routed and auto:        # the person's own order (My order) is never held
+                w = intake_hold_refusal(bb, entry, c, names, m, pr)
             ahead = PLAN_NOTE.get("ahead_mem") if w else None
             if w and v4 and m.get("room") is not None and ahead is not None and \
                     c["mem_gb"] + ahead > m["room"]["room_gb"] + 1e-9:     # only when memory is why it waits
@@ -5298,6 +5406,23 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                                      claim=claimed)
         if not why and (k is not None or v4):
             why = arbiter(b)
+            if v4 and intake_relevant(b, entry):
+                wid = wait_id_for(owner, job, first, extra.get("ticket"))
+                if routing:
+                    if why and why.startswith("holding new long starts"):
+                        intake_would("hold", dict(entry, wait_id=wid), why, kind="intake_did")
+                else:                                   # the study: what the Intake's routing would have done
+                    saved = dict(PLAN_NOTE)
+                    try:
+                        alt = arbiter(b, routed=True)
+                    except Exception as e:
+                        alt = why
+                        log_event("intake_skipped", why="%s: %s" % (type(e).__name__, e))
+                    PLAN_NOTE.clear()
+                    PLAN_NOTE.update(saved)
+                    if (alt is None) != (why is None):
+                        intake_would("start" if alt is None else "hold" if alt.startswith("holding new long starts")
+                                     else "wait", dict(entry, wait_id=wid), alt or why)
         try:
             LAST_ROOM.update(**{"for": (owner, job), "fields": room_snapshot(b, lv, budget0, c, wait_id)})
         except Exception:
@@ -5331,6 +5456,14 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             hold["cmd_key"] = cmd_key
         if c.get("basis"):
             hold["cost_basis"] = c["basis"]
+        for x in ("intake", "pausable_no", "blocking_broken"):
+            if entry.get(x):
+                hold[x] = entry[x]
+        for x in ("intake_est", "tool", "expect_peak_gb"):
+            if c.get(x) is not None:
+                hold[x] = c[x]
+        if flex_set:
+            hold.update(flex_width=flex_set, cost_basis="its learned peak %d cores wide (--flex)" % flex_set)
         if v4 and c["gpu"]:                             # which card, how much of it (or all of it)
             hold.update(graphics_fit(b, c, lv)[1])
         ds = disk_state(where) if v4 else None
@@ -5363,8 +5496,9 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
         sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
     gpu = gpu or "gpu" in names            # check before "gpu" is taken out of the names, or it is lost
     names = sorted(set(check_name(n) for n in names if n != "gpu"))
-    c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
     info = (extra or {}).get("agent_info") or agent_info(owner, own=True)     # which agent asks, for the history
+    c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command,
+                 intake=(extra or {}).get("intake") or {}, ctx=intake_ctx(extra, info, minutes, owner))
     deadline = time.time() + min(max(wait, 0), MAX_WAIT_MINUTES) * 60
     try:                                   # a wait that restarted on a changed file keeps its first deadline
         deadline = min(deadline, float(os.environ.pop("STUDIO_LOCK_WAIT_UNTIL", "inf")))
@@ -5387,9 +5521,11 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             if c.get("gpu_gb"):
                 room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
-                      mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=got["id"],
-                      expected_minutes=minutes, waited_minutes=waited_minutes(owner, job), project=got.get("project"),
-                      via=got.get("origin") or via, **dict(room, **dict(extra, **agent_fields(info))))
+                      mem_gb=got.get("mem_gb", c["mem_gb"]), gpu=c["gpu"], cost_source=got.get("cost_source",
+                                                                                             c["source"]),
+                      hold=got["id"], expected_minutes=minutes, waited_minutes=waited_minutes(owner, job),
+                      project=got.get("project"), via=got.get("origin") or via,
+                      **dict(room, **dict(extra, **dict(agent_fields(info), **intake_log_fields(got)))))
             return got
         extra = {"cmd_key": cmd_key} if cmd_key else {}
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
@@ -5471,9 +5607,16 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
             row["exit_code"] = exit_code
         if h.get("cmd_key"):
             row["cmd_key"] = h["cmd_key"]
+        for x in ("intake", "intake_est", "tool", "flex_width"):   # the AI Intake Form and its estimate, kept beside
+            if h.get(x) is not None:                                # what really happened
+                row[x] = h[x]
         if "crowd" in h:                                # Studio Lock 4: did anything else run next to it?
             row["crowded"] = bool(h.get("crowd")) or others > 0
         row.update(measured or {})
+        share = peak_share(row, h, held)
+        if share is not None:
+            row["peak_share"] = share
+        row.pop("peak_at_s", None)
         if row.get("gpu_mem_gb") is not None:
             row["peak_gpu_mb"] = int(float(row["gpu_mem_gb"]) * 1024)
         row.update(extra or {})
@@ -6067,6 +6210,7 @@ class Sampler:
         self.gpu_card_peak = {}                         # card id: the job's own graphics memory peak there
         self.heat_peak, self.heat_src = {}, set()       # heat and fan while it ran (watch-only, never decides)
         self.heat_on = True                             # "heat": false in the config: never read
+        self.t0, self.tree_peak_at = time.time(), None  # when in the run the tree's memory peaked (the Intake)
         self.disk0 = self.disk_min = ds["free_gb"] if ds else None          # at any sample during the run
         self.vol = ds["vol"] if ds else None
         try:
@@ -6089,7 +6233,9 @@ class Sampler:
             if not IS_WIN and root:
                 tree = job_tree(t, root)
                 self.gpu_sample(tree, self.gpu_every)
-                self.tree_peak = max(self.tree_peak, sum(t[p][2] or 0.0 for p in tree if p not in self.names))
+                now_gb = sum(t[p][2] or 0.0 for p in tree if p not in self.names)
+                if now_gb > self.tree_peak:
+                    self.tree_peak, self.tree_peak_at = now_gb, time.time() - self.t0
                 for p in tree - {root} - set(self.seen):
                     self.seen[p] = (pid_start(p), _sig(t[p][3]))
                 if t and self.n % 12 == 0:              # about once a minute (on a real reading): forget the ended
@@ -7020,6 +7166,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                 cap_log(log)                            # a ticket's log never fills the disk
             if v4 and info.get("hold"):
                 guard_tick()
+                machine_tick_quiet(cfg_now)
                 x = paused_item(info["hold"])
                 if bool(x) != bool(info.get("paused_now")):
                     info["paused_now"], info["paused"] = bool(x), info.get("paused") or bool(x)
@@ -7133,6 +7280,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         grew, names = sampler.growth()
         if not IS_WIN:
             m["tree_peak_gb"] = round(sampler.tree_peak, 2)
+            if sampler.tree_peak_at is not None and sampler.tree_peak > 0:
+                m["peak_at_s"] = round(sampler.tree_peak_at, 1)
         if grew:
             m["daemon_mem_gb"] = round(grew, 2)
             info["daemons"] = names
@@ -7658,7 +7807,8 @@ def scrub_home(text):
 
 def export_month(month, out=None):
     """A redacted file of one month: the numbers above (combined and per owner) and one line per finished job
-    with its owner and its job name (secrets redacted). No times: nothing in it is a timeline of the person."""
+    with its owner and its job name (secrets redacted), plus the machine's daily totals. No hour of any day and no
+    commit: nothing in it is a timeline of the person."""
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month or ""):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
     rows = shown_rows([r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)])
@@ -7681,11 +7831,33 @@ def export_month(month, out=None):
         doc[name] = [_metric_row(scrub_home(n) if by == "project" else n if by == "agent_model" else
                                  agent_value(n) or "unknown", g, by)
                      for n, g in sorted(metrics_compute(rows, by)["groups"].items())]
+    doc.update(export_insights(month, rows))            # the machine's daily totals and the month's insights
     dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
     write_json(dest, doc, readable=True)
-    print("studio_lock: wrote %s (%d jobs, owners and job names kept; no times, no secrets, nothing about the person)"
+    print("studio_lock: wrote %s (%d jobs, owners and job names kept; daily totals only, no secrets, nothing about the person)"
           % (dest, len(jobs)))
     return 0
+
+
+def export_insights(month, rows):
+    """For `export`: the month's machine rollup as daily totals ("machine_days") and the month's insights
+    ("insights"), with repeat work's command fingerprints written with the home folder as ~ and the account name as
+    <user>. No hour of any day is kept."""
+    y, mo = (int(x) for x in month.split("-"))
+    first = datetime.date(y, mo, 1)
+    last = min((first.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1),
+               now().date())
+    if last < first:
+        return {"machine_days": [], "insights": None}
+    days = (last - first).days + 1
+    end = datetime.datetime(last.year, last.month, last.day, 12).astimezone()
+    hours = [h for h in machine_hours(days + 2, now_=end.timestamp() + 43200) if str(h.get("hour")).startswith(month)]
+    doc = insights_compute(rows, hours, days, end)
+    for g in doc["repeat_work"]["top"]:
+        g["cmd_key"] = scrub_home(g["cmd_key"])
+        g.pop("commit", None)                           # commits stay on this computer
+    doc.pop("machine_days", None)
+    return {"machine_days": machine_daily(hours), "insights": doc}
 
 
 def history(days, by="agent_model"):
@@ -8285,6 +8457,13 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(200, json.dumps(dashboard_details(days)))
             if route == "/api/export":                  # the whole history file, to save on this computer
                 return self.export()
+            if route == "/api/insights":                # the Insights and Recommendations tabs' data (read only)
+                if self.headers.get("origin") not in (None, "") and self.headers.get("origin") not in origin_ok:
+                    return self.send(403, '{"error":"not from another website"}')
+                got = urllib.parse.parse_qs(query).get("days", ["14"])[0]
+                if not re.fullmatch(r"[0-9]{1,3}", got) or not 1 <= int(got) <= 366:
+                    return self.send(400, '{"error":"days is a whole number from 1 to 366"}')
+                return self.send(200, json.dumps(insights_report(int(got))))
             if route == "/api/why":
                 return self.send(200, json.dumps({"decisions": dashboard_why()}))
             if route == "/api/cleanup":                 # read only: nothing here stops or deletes anything
@@ -9424,6 +9603,11 @@ def dashboard_serve(cfg_path, port, launched=False):
             time.sleep(1)
             if IS_WIN and not 0 <= time.time() - _HEAT_REST.get("t", -1e12) < HEAT_REST_SECONDS:
                 heat_rest_tick(_cfg_quiet(cfg_path))      # the resting heat level (once a minute, never blocking)
+            if not 0 <= time.time() - _MACHINE["t"] < MACHINE_SAMPLE_SECONDS:
+                try:
+                    machine_tick(_cfg_quiet(cfg_path))  # the machine rollup (once a minute, in a thread of its own)
+                except Exception:
+                    _MACHINE["t"] = time.time()         # watch-only: never ends the page
             if launched:
                 continue                                # a launch's page is never restarted
             try:
@@ -9433,7 +9617,7 @@ def dashboard_serve(cfg_path, port, launched=False):
             if changed:                                 # the same page on the new code: same address and key
                 page.close("restarting")
                 slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
-                keep = path("dashboard.key.%s" % slot)
+                keep = private_file("dashboard.key.%s" % slot, path("dashboard.key.%s" % slot))
                 write_json(keep, {"key": token, "last": page.last})
                 phone.close()
                 phone.web.stop()                        # the new code opens the phone page's listener itself
@@ -10522,7 +10706,7 @@ FORWARDED_KEYS = frozenset((   # what run_watched measures, and nothing else, ma
     "daemon_mem_gb", "mem_emergency", "gpu_mem_gb", "gpu_spill_gb", "gpu_neighbor", "disk_gb", "paused_run",
     "peak_cores", "left_running", "gpu_avg", "gpu_max", "diag_commit_gb", "diag_daemon_growth_gb",
     "diag_working_set_gb", "diag_gpu_dedicated_gb", "diag_gpu_shared_gb", "zone_c_peak", "gpu_temp_c_peak",
-    "fan_rpm_peak", "throttle_pct_max", "freq_pct_min_throttled"))
+    "fan_rpm_peak", "throttle_pct_max", "freq_pct_min_throttled", "peak_at_s"))
 FORWARDED_FLAGS = frozenset(("gpu_multi", "disk_shared"))   # passed on only as exactly true
 FORWARDED_MAX = 1e15            # a number past this is no measurement (and too big for a float to check)
 
@@ -11016,10 +11200,10 @@ def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
     cores divided by the jobs running), then learned_v4's quantile and margin."""
     learn = learned_stats().get("learn", {})
     for key in learn_keys(owner, task_type, job, cmd_key):
-        rows = [r for r in learn.get(key, []) if r[0] is not None][-10:]
-        if len(rows) < 3:
-            continue
-        mems = [float(r[0]) * width / float((r[9] if len(r) > 9 and r[9] else None) or old_width) for r in rows]
+        rows = [r for r in learn.get(key, []) if r[0] is not None and len(r) > 9 and r[9]][-10:]
+        if len(rows) < 3:                               # only runs that recorded their width: a run without one may
+            continue                                    # have run narrower than today's divided width (Dec 18 review)
+        mems = [float(r[0]) * width / float(r[9]) for r in rows]
         return max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2)
     return None
 
@@ -11058,6 +11242,604 @@ def job_cost_v4(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False
         out["gpu_multi"] = True
     elif g_gb and g_gb >= 0.25 and out["gpu"]:          # a learned graphics need: booked on one card, shared
         out.update(gpu_gb=g_gb, gpu_basis=g_basis)
+    return out
+
+
+# ================================================================ Studio Lock 4: the AI Intake Form (Dec 17, 2026)
+# What an AI tells Studio Lock when it asks for a turn. Every field is optional, a job is never refused for leaving one
+# out, and the reply names what was missing (intake_say). Fields (flag / MCP field): --mem GB / mem_gb, --gpu-mem GB /
+# gpu_mem_gb, --minutes N / minutes, --estimate guess|measured / estimate, --model-file PATH / model_files (repeatable:
+# Studio Lock reads only the size on disk, never the contents, and never keeps the path), --blocking
+# none|step|project / blocking, --flex WIDTH / flex, --pausable yes|no / pausable, --ready-by / ready_by, --agent,
+# --model, --effort.
+#
+# Learning (loop 1). A job's memory and minutes come from layers, most specific first, blended by how much data each
+# has (intake_estimate): (1) this exact job (learned_v4: the recency window's high percentile plus a margin; its
+# samples now also keep when in the run the peak came); (2) similar jobs: the same project, type and tool (gradle,
+# pytest, pnpm, jest, vitest, playwright, xcodebuild, tsc, cargo), or for an AI job this computer's fit memory =
+# a * model GB + b; (3) the AI's own claim times its usual actual-to-claimed ratio in this project; (4) the shipped
+# defaults (INTAKE_DEFAULTS, built by tools/build_defaults.py from aggregates only). Blend: (n * local + k * below) /
+# (n + k), where "below" is the next layer down. Layer 1 with LEARN_MIN or more runs stands on its own (learned_v4's
+# rule since Studio Lock 4), and a claim never pushes an estimate below what Studio Lock measured for that job.
+#
+# Reconciliation with what is live: since Dec 17, 2026 admission uses MEASURED free memory (memory_room), not a sum of
+# bookings. A booking now matters mainly while its job is fresh (job_fresh: counted at its booking) and as the job's
+# expected peak (memory_coming). The design's "give back the unused booking" is therefore already achieved by measured
+# admission and is not rebuilt here. The estimates feed (a) a fresh job's booking, (b) a settled job's remaining
+# expected peak (only when it comes from Studio Lock's own measurements), and (c) the order.
+#
+# Routing. The planner's weight for a job is its blocking level times the trust its AI has earned in this project (a
+# "project is blocked" claim held when that AI did no other Studio Lock work in that project while it waited), times
+# the person's priorities, over its expected minutes; waiting time keeps adding and the fair turn (FAIR_AFTER_MINUTES)
+# stays, so nothing waits forever. A whole-project blocker with good trust holds new LONG starts that would take what
+# it needs, for at most INTAKE_HOLD_MINUTES; running work is never touched. --flex runs a job narrower to fit now.
+# --pausable no makes the memory guard pick another job to pause first (it still never stops one). The person always
+# wins: My order, priorities, Urgent, and a size the person pins (`priority set size NAME GB`).
+#
+# The study rule (Karim, Dec 18, 2026): admission and scheduling must not change during his measurement study. Every
+# change in behavior above sits behind one setting, intake_routing: on by default; off with `studio_lock
+# intake-routing off` (typed back at the person's terminal) or "intake_routing": false in the person's private
+# config. While it is off, Studio Lock books exactly as before and writes down what it WOULD have done ("intake_would"
+# rows: start, wait, hold, flex, pause_other) and both estimates (old and new) on every booking, so the study can
+# measure the gain before it is switched on. The fields themselves, the measurements and the estimates are always
+# recorded.
+
+INTAKE_VERSION = 1
+INTAKE_BLOCKING = ("none", "step", "project")
+INTAKE_ESTIMATES = ("guess", "measured")
+INTAKE_TOOLS = ("gradle", "pytest", "pnpm", "jest", "vitest", "playwright", "xcodebuild", "tsc", "cargo")
+INTAKE_TOOL_ALIASES = {"gradlew": "gradle", "py.test": "pytest"}
+INTAKE_FORM = ("mem_gb", "gpu_mem_gb", "minutes", "estimate", "model_files", "blocking", "flex", "pausable",
+               "ready_by", "agent", "model", "effort")
+INTAKE_FLAG = {"mem_gb": "--mem", "gpu_mem_gb": "--gpu-mem", "minutes": "--minutes", "estimate": "--estimate",
+               "model_files": "--model-file", "blocking": "--blocking", "flex": "--flex", "pausable": "--pausable",
+               "ready_by": "--ready-by", "agent": "--agent", "model": "--model", "effort": "--effort"}
+BLOCKING_WEIGHT = {"none": 1.0, "step": 3.0, "project": 5.0}   # step: as much as an agent waiting on purpose
+TRUST_PRIOR = (3.0, 1.0)        # held, broken: an AI with no record starts at 0.75
+TRUST_GOOD = 0.7                # "good trust": what a whole-project blocker needs to hold new long starts
+INTAKE_HOLD_MINUTES = 30        # the most a whole-project blocker holds new long starts (then the fair turn takes over)
+INTAKE_LONG_MINUTES = 20        # a start this long or longer is "long"
+INTAKE_K = 2.0                  # what the layer below counts for in a blend, in runs
+CLAIM_K = {"guess": 2.0, "measured": 6.0}   # a claim's weight when it is the layer below
+RATIO_MIN = 3                   # claims with a known outcome before an AI's actual-to-claimed ratio is used
+MODEL_FIT_MIN = 3               # AI runs with a model size before this computer's own fit is used
+MODEL_FILES_MAX = 16
+MODEL_DIR_ENTRIES_MAX = 5000    # a model folder: at most this many entries are sized
+INTAKE_WOULD_MINUTES = 10       # the same "would" note for the same wait at most this often
+INTAKE_LEARN_MIN = 3            # runs of this exact job that stand on their own (learned_v4's rule)
+INTAKE_KEEP = 40                # samples kept per similar-jobs group, per claim ratio, and for the model fit
+
+# The shipped defaults (layer 4). Built by tools/build_defaults.py from history aggregates only (medians, spreads,
+# counts; no names, paths or commands), one row per "type" or "type|tool" with at least min_count runs. An empty table
+# means the type defaults (TYPES, type_default) as before. model_fit is the starting fit for AI jobs (memory GB =
+# a * model GB + b) until this computer has its own.
+INTAKE_DEFAULTS = {"version": 1, "built": None, "min_count": 5, "model_fit": {"a": 1.2, "b": 1.0}, "rows": {}}
+
+
+def pausable_flag(a):
+    """--pausable yes|no, or the flag alone (yes). A word after the flag alone that isn't yes or no was a device name
+    (`run --pausable phone -- ...`), so it goes back to the job's resources. Sets a.pausable True or False (or None:
+    not said) and a.pausable_said (the form's field, only for yes or no written out)."""
+    v = getattr(a, "pausable", None)
+    a.pausable_said = None
+    if v is None or v is False:
+        a.pausable = None
+        return
+    if v is True:
+        a.pausable = True
+        return
+    w = str(v).strip().lower()
+    if w in ("yes", "no"):
+        a.pausable, a.pausable_said = w == "yes", w
+        return
+    a.resources = list(getattr(a, "resources", None) or []) + [str(v)]
+    a.pausable = True
+
+
+def model_size_gb(p):
+    """The size on disk of a model file, or of the files in a model folder (at most MODEL_DIR_ENTRIES_MAX), in GB;
+    None when the path doesn't exist. Only sizes are read (stat), never a file's contents; links are not followed
+    into folders."""
+    try:
+        st = os.stat(p)
+    except (OSError, ValueError, TypeError):
+        return None
+    import stat as _st
+    if not _st.S_ISDIR(st.st_mode):
+        return st.st_size / 2 ** 30
+    total, n = 0, 0
+    for root, dirs, files in os.walk(p):
+        for f in files:
+            n += 1
+            if n > MODEL_DIR_ENTRIES_MAX:
+                return total / 2 ** 30
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total / 2 ** 30
+
+
+def intake_from(a):
+    """The Intake Form's fields from a job's flags (the MCP tool's are mapped onto the same names): (fields, notes).
+    Only what was given is kept, as numbers and short words; model files become their total size and count (never a
+    path). A model path that doesn't exist is left out with a note."""
+    d, notes = {}, []
+    for k, attr in (("mem_gb", "mem"), ("gpu_mem_gb", "gpu_mem"), ("minutes", "minutes"), ("flex", "flex")):
+        v = _num(getattr(a, attr, None))
+        if v is not None and math.isfinite(v) and v >= 0:
+            d[k] = int(v) if k == "flex" else round(v, 3)
+    for k in ("estimate", "blocking"):
+        v = getattr(a, k, None)
+        if v in (INTAKE_ESTIMATES if k == "estimate" else INTAKE_BLOCKING):
+            d[k] = v
+    if getattr(a, "pausable_said", None) in ("yes", "no"):
+        d["pausable"] = a.pausable_said
+    files = [x for x in (getattr(a, "model_file", None) or []) if isinstance(x, str) and x.strip()]
+    if files:
+        total, found, missing = 0.0, 0, 0
+        for i, f in enumerate(files[:MODEL_FILES_MAX]):
+            gb = model_size_gb(os.path.expanduser(f))
+            if gb is None:
+                missing += 1
+                notes.append("model file %d of %d was not found, so it is left out (only its size would be read)" % (
+                    i + 1, len(files)))
+            else:
+                total, found = total + gb, found + 1
+        if len(files) > MODEL_FILES_MAX:
+            notes.append("only the first %d model files are counted" % MODEL_FILES_MAX)
+        if found:
+            d["model_gb"], d["model_files"] = round(total, 3), found
+        if missing:
+            d["model_missing"] = missing
+    if getattr(a, "ready_by", None):
+        d["ready_by"] = True                            # the time itself is on the job already
+    for k, attr in (("agent", "report_agent"), ("model", "report_model"), ("effort", "report_effort")):
+        if getattr(a, attr, None):
+            d[k] = True                                 # the values are the agent fields, kept as before
+    return d, notes
+
+
+def intake_given(d):
+    """The form's fields given, by their names in INTAKE_FORM."""
+    d = d or {}
+    return [k for k in INTAKE_FORM if (k == "model_files" and (d.get("model_files") or d.get("model_missing")))
+            or (k != "model_files" and d.get(k) not in (None, False))]
+
+
+def intake_used(d):
+    """Did the AI use the Intake Form (a field beyond the older flags)? Only then does the reply list what was
+    missing: a zero-flag `run` stays as quiet as before."""
+    d = d or {}
+    return any(d.get(k) is not None for k in ("gpu_mem_gb", "estimate", "model_gb", "model_missing", "blocking",
+                                               "flex", "pausable"))
+
+
+def intake_say(a):
+    """One line naming what the form got and what was missing (all optional), for a job that used the form."""
+    d, notes = getattr(a, "intake", None) or {}, getattr(a, "intake_notes", None) or []
+    if not intake_used(d) and not notes:
+        return
+    got = intake_given(d)
+    miss = [k for k in INTAKE_FORM if k not in got]
+    say("intake: got %s; not given: %s (every field is optional; each one helps place this job)%s. Nothing to do." % (
+        ", ".join(INTAKE_FLAG[k] for k in got) or "nothing", ", ".join(INTAKE_FLAG[k] for k in miss) or "nothing",
+        "; " + "; ".join(notes) if notes else ""), state="intake", given=got, missing=miss, notes=notes or None)
+
+
+def intake_entry(d):
+    """What a queue entry and a booking keep of the form: numbers and short words only."""
+    keep = ("mem_gb", "gpu_mem_gb", "minutes", "estimate", "model_gb", "model_files", "model_missing", "blocking",
+            "flex", "pausable")
+    out = {k: d[k] for k in keep if isinstance(d, dict) and d.get(k) is not None}
+    return out or None
+
+
+_INTAKE_CFG = {}
+
+
+def intake_routing_on(cfg=None, pr=None):
+    """Is the Intake's routing on? On unless the person turned it off: their signed setting (`intake-routing off`),
+    or "intake_routing": false in their private config (the shared config, which agents can write, never turns it
+    off). While off, Studio Lock books and orders exactly as before and records what it would have done."""
+    try:
+        if setting("intake_routing", pr) == "off":
+            return False
+    except Exception:
+        pass
+    if cfg is None:
+        p = config_path()
+        try:
+            key = (p, os.path.getmtime(p), private_config_path() if private_ready() else None)
+        except Exception:
+            key = (p, None, None)
+        if _INTAKE_CFG.get("key") != key or 0 > time.time() - _INTAKE_CFG.get("t", 0) or \
+                time.time() - _INTAKE_CFG.get("t", 0) > 30:
+            try:
+                got = load_config(p).get("intake_routing")
+            except (SystemExit, Exception):
+                got = None
+            _INTAKE_CFG.update(key=key, t=time.time(), v=got)
+        return _INTAKE_CFG.get("v") is not False
+    return cfg.get("intake_routing") is not False
+
+
+def intake_tool(command):
+    """The build or test tool a command runs (one of INTAKE_TOOLS), or None. Only the tool's name is kept."""
+    for w in words(list(command or [])):
+        w = INTAKE_TOOL_ALIASES.get(w, w)
+        if w in INTAKE_TOOLS:
+            return w
+    return None
+
+
+def _hi(xs):
+    """learned_v4's memory rule: the 90th percentile plus a 15% and 0.25 GB margin, to the half GB."""
+    return max(0.5, math.ceil((quantile(xs, 0.9) * 1.15 + 0.25) * 2) / 2)
+
+
+def _blend(local, n, below, k):
+    """(n * local + k * below) / (n + k)."""
+    if below is None:
+        return local
+    if local is None or n <= 0:
+        return below
+    return (n * local + k * below) / (n + k)
+
+
+def similar_key(project, task_type, tool):
+    return "%s\n%s\n%s" % (project or "", task_type or "other", tool or "")
+
+
+def claim_key(agent, project, what):
+    return "%s\n%s\n%s" % (what, agent or "", project or "")
+
+
+def trust_of(agent, project, st=None):
+    """(trust from 0 to 1, claims with a known outcome) for this AI's "project is blocked" claims in this project: the
+    share that held, starting from TRUST_PRIOR (0.75 with no record). Up with each claim that held, down with each
+    that broke."""
+    st = st if st is not None else learned_stats()
+    held, broken = (st.get("trust") or {}).get(claim_key(agent, project, "b"), [0, 0])
+    return (held + TRUST_PRIOR[0]) / (held + broken + TRUST_PRIOR[0] + TRUST_PRIOR[1]), held + broken
+
+
+def model_fit(st=None):
+    """This computer's fit memory GB = a * model GB + b from its AI runs with a model size (least squares on the
+    last INTAKE_KEEP), as (a, b, runs). Fewer than MODEL_FIT_MIN runs, or sizes too alike to fit a slope: the shipped
+    fit with 0 runs."""
+    st = st if st is not None else learned_stats()
+    pts = [(float(x), float(y)) for x, y in (st.get("model_fit") or [])[-INTAKE_KEEP:]
+           if _num(x) is not None and _num(y) is not None]
+    base = INTAKE_DEFAULTS["model_fit"]
+    if len(pts) < MODEL_FIT_MIN:
+        return base["a"], base["b"], 0
+    n = len(pts)
+    mx, my = sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    if sxx < 0.25:                                      # one model size: keep the shipped slope through its mean
+        return base["a"], max(0.0, my - base["a"] * mx), n
+    a = sum((x - mx) * (y - my) for x, y in pts) / sxx
+    a = min(4.0, max(0.5, a))                           # a model needs about its size, plus what runs it
+    return a, max(0.0, my - a * mx), n
+
+
+def shipped_default(task_type, tool, m):
+    """Layer 4: (memory GB, minutes, runs behind it, where from). A shipped row for the type and tool, else for the
+    type, else the type's default (type_default) as before."""
+    rows = INTAKE_DEFAULTS.get("rows") or {}
+    for key in (("%s|%s" % (task_type, tool)) if tool else None, task_type):
+        r = rows.get(key) if key else None
+        if isinstance(r, dict) and (r.get("n") or 0) >= INTAKE_DEFAULTS.get("min_count", 5) and \
+                _num(r.get("mem_gb")) is not None:
+            return float(r["mem_gb"]), _num(r.get("minutes")), int(r["n"]), "shipped defaults v%s (%s)" % (
+                INTAKE_DEFAULTS["version"], key)
+    _, mem, _ = type_default(task_type, m)
+    return float(mem), float(TYPE_MINUTES.get(task_type, 15)), 0, "the default for %s jobs" % task_type
+
+
+def intake_estimate(owner, task_type, job, cmd_key, project, agent, tool, form, m, old_mem=None, old_minutes=None):
+    """The layered estimate of a job's memory peak (GB) and minutes, with every layer kept for the record. `form`:
+    the Intake fields (intake_entry). `old_mem`: what the rules before the Intake booked, recorded beside it."""
+    form, st = form or {}, learned_stats()
+    learn = st.get("learn") or {}
+    layers, n = {}, {}
+    # 4: the shipped defaults (for an AI job with model files: the shipped fit)
+    d_mem, d_min, d_n, d_src = shipped_default(task_type, tool, m)
+    if d_n == 0 and old_mem is not None and _num(form.get("mem_gb")) is None:
+        d_mem, d_src = float(old_mem), "the rules before the Intake"   # no shipped row: the old booking exactly
+    model_gb = _num(form.get("model_gb"))
+    a_, b_, fit_n = model_fit(st) if model_gb else (None, None, 0)
+    if model_gb and fit_n == 0:
+        d_mem, d_src = max(d_mem, a_ * model_gb + b_), "the shipped fit for model size"
+    layers["default"], n["default"] = round(d_mem, 2), d_n
+    # 3: the claim, times this AI's usual actual-to-claimed ratio in this project
+    claim = _num(form.get("mem_gb"))
+    ratios = [float(x) for x in ((st.get("claims") or {}).get(claim_key(agent, project, "m")) or [])
+              if _num(x) is not None and 0 < float(x) < 100]
+    ratio = quantile(ratios, 0.5) if len(ratios) >= RATIO_MIN else None
+    if claim is not None:
+        layers["claim"], n["claim"] = round(claim * (ratio or 1.0), 2), len(ratios)
+    # 2: similar jobs (same project, type and tool), or this computer's fit for the model's size
+    l2 = l2n = None
+    if model_gb and fit_n:
+        l2, l2n = a_ * model_gb + b_, fit_n
+        layers["model"], n["model"] = round(l2, 2), fit_n
+    sim = [r for r in ((st.get("similar") or {}).get(similar_key(project, task_type, tool)) or [])
+           if isinstance(r, list) and r and _num(r[0]) is not None]
+    if sim and project:
+        layers["similar"], n["similar"] = _hi([float(r[0]) for r in sim[-20:]]), len(sim[-20:])
+        if l2 is None:
+            l2, l2n = layers["similar"], n["similar"]
+    # 1: this exact job
+    got = learned_v4(owner, task_type, job, cmd_key)
+    exact_rows = []
+    for key in [x for x in learn_keys(owner, task_type, job, cmd_key) if x[:2] in ("c\n", "j\n")]:
+        exact_rows = [r for r in learn.get(key, []) if r and r[0] is not None]
+        if exact_rows:
+            break
+    floor = None
+    if got:
+        layers["exact"], n["exact"] = got["mem_gb"], len([r for r in exact_rows][-10:]) or INTAKE_LEARN_MIN
+        floor = got["mem_gb"]
+    elif exact_rows:
+        peaks = [float(r[0]) for r in exact_rows[-10:]]
+        layers["exact"], n["exact"] = round(max(peaks), 2), len(peaks)
+        floor = max(peaks)
+    # the blend, from the bottom up
+    if claim is not None:
+        est, k = layers["claim"], CLAIM_K.get(form.get("estimate") or "guess", CLAIM_K["guess"]) + len(ratios)
+    else:
+        est, k = d_mem, INTAKE_K
+    if l2 is not None:
+        est, k = _blend(l2, l2n, est, k), l2n + k
+    if got and claim is None:
+        est = got["mem_gb"]                             # LEARN_MIN runs of this job: they stand on their own
+    elif got:
+        est = _blend(got["mem_gb"], n["exact"], est, CLAIM_K.get(form.get("estimate") or "guess", 2.0))
+    elif exact_rows:
+        est = _blend(layers["exact"], n["exact"], est, k)
+    if floor is not None:
+        est = max(est, floor)                           # never below what Studio Lock measured for this job
+    est = round(max(0.5, est), 2)
+    source = "measured" if got else "similar" if (l2 is not None and (layers.get("model") is not None or
+                                                                       layers.get("similar") is not None)) \
+        else "given" if claim is not None else "default"
+    # minutes: the same layers (no floor: a wrong guess of minutes harms no one's memory)
+    m_claim = _num(form.get("minutes"))
+    mr = [float(x) for x in ((st.get("claims") or {}).get(claim_key(agent, project, "t")) or [])
+          if _num(x) is not None and 0 < float(x) < 100]
+    m_ratio = quantile(mr, 0.5) if len(mr) >= RATIO_MIN else None
+    mins = (m_claim * (m_ratio or 1.0)) if m_claim is not None else (d_min or TYPE_MINUTES.get(task_type, 15))
+    mk = CLAIM_K.get(form.get("estimate") or "guess", 2.0) + len(mr) if m_claim is not None else INTAKE_K
+    sim_min = [float(r[1]) for r in sim[-20:] if len(r) > 1 and _num(r[1]) is not None]
+    if sim_min:
+        mins = _blend(quantile(sim_min, 0.5), len(sim_min), mins, mk)
+    ex_min = [float(r[2]) for r in exact_rows[-10:] if len(r) > 2 and _num(r[2]) is not None]
+    if got and got.get("minutes"):
+        mins = _blend(got["minutes"], len(ex_min) or INTAKE_LEARN_MIN, mins, mk)
+    elif ex_min:
+        mins = _blend(quantile(ex_min, 0.5), len(ex_min), mins, mk)
+    shares = [float(r[10]) for r in exact_rows[-10:] if len(r) > 10 and _num(r[10]) is not None]
+    out = {"v": INTAKE_VERSION, "gb": est, "source": source, "layers": layers, "n": n,
+           "minutes": round(max(0.1, mins), 1), "default_from": d_src}
+    if ratio is not None:
+        out["ratio"] = round(ratio, 3)
+    if m_ratio is not None:
+        out["minutes_ratio"] = round(m_ratio, 3)
+    if shares:
+        out["peak_share"] = round(quantile(shares, 0.5), 3)
+    if ex_min:
+        out["exact_minutes"] = round(quantile(ex_min, 0.5), 1)
+    if old_mem is not None:
+        out["old_gb"] = round(float(old_mem), 2)
+    if old_minutes is not None:
+        out["old_minutes"] = round(float(old_minutes), 1)
+    return out
+
+
+def intake_cost(cfg, c, owner, task_type, job, cmd_key, command, form, ctx):
+    """job_cost's answer with the Intake's estimate: recorded always (c["intake_est"], with the booking the older
+    rules gave as old_gb), and used for the booking only while intake_routing is on. `ctx`: {"project", "agent"}."""
+    ctx = ctx or {}
+    try:
+        m = machine(cfg, v4=True)
+        tool = intake_tool(command or str(job).split())
+        est = intake_estimate(owner, task_type, job, cmd_key, ctx.get("project"), ctx.get("agent"), tool, form, m,
+                              old_mem=c["mem_gb"], old_minutes=ctx.get("minutes"))
+    except Exception as e:                              # an estimate is never worth a failed booking
+        log_event("intake_skipped", why="%s: %s" % (type(e).__name__, e))
+        return c
+    if _num((form or {}).get("mem_gb")) is None and uses_daemon(command or str(job).split()):
+        floor = type_default(task_type, m)[1]
+        if est["gb"] < floor:
+            est["gb"], est["daemon_floor"] = round(floor, 2), True
+    on = intake_routing_on(cfg)
+    est["routing"] = "on" if on else "off"
+    out = dict(c, intake_est=est, tool=tool)
+    gpu_claim = _num((form or {}).get("gpu_mem_gb"))
+    if gpu_claim is not None:
+        learned = _num(c.get("gpu_gb"))
+        est["gpu_gb"] = round(max(learned, (3 * learned + 2 * gpu_claim) / 5) if learned else gpu_claim, 2)
+    if not on:
+        return out
+    mem = min(m["budget_memory_gb"], max(0.5, est["gb"]))
+    if abs(mem - c["mem_gb"]) > 1e-9:
+        out.update(mem_gb=mem, source=est["source"], basis="the Intake estimate (%s)" % ", ".join(
+            "%s %.1f GB" % (k, v) for k, v in est["layers"].items()))
+    if est["source"] in ("measured", "similar"):
+        out["expect_peak_gb"] = mem                     # Studio Lock's own measurements: a settled job's peak to come
+    if gpu_claim is not None and c.get("gpu") and not c.get("gpu_multi") and est.get("gpu_gb"):
+        out.update(gpu_gb=est["gpu_gb"], gpu_basis="the Intake estimate")
+    return out
+
+
+def intake_factor(q, st=None):
+    """The Intake's change to a waiting job's planner weight: its blocking level times its AI's trust in this project
+    (1 + (level weight - 1) * trust), in place of the older "waiting on purpose" weight. 1.0 for a job that didn't say
+    what waits on it."""
+    lvl = ((q or {}).get("intake") or {}).get("blocking")
+    if lvl not in BLOCKING_WEIGHT:
+        return 1.0
+    t, _ = trust_of(entry_agent(q), q.get("project"), st)
+    w = 1.0 + (BLOCKING_WEIGHT[lvl] - 1.0) * t
+    return w / (BLOCKED_WEIGHT if q.get("waiting_on_purpose") else 1.0)
+
+
+def intake_ctx(src, info, minutes, owner):
+    """What intake_cost needs to know about where a job runs: its project, its AI (as entry_agent names it) and the
+    minutes it was booked for."""
+    src = src if isinstance(src, dict) else {}
+    try:
+        project = src.get("project") or project_of(src.get("cwd") or None)
+    except Exception:
+        project = None
+    return {"project": project, "agent": entry_agent({"agent_info": info, "owner": owner}), "minutes": minutes}
+
+
+def entry_agent(q):
+    """The AI behind a waiting job or booking: its agent's name when known, else its owner."""
+    info = (q or {}).get("agent_info") or {}
+    return agent_value(info.get("agent"), lower=True) if isinstance(info, dict) and info.get("agent") else \
+        (owner_agent((q or {}).get("owner")) or (q or {}).get("owner"))
+
+
+def intake_relevant(b, entry):
+    """Could the Intake's routing decide differently here? Only when a waiting job (or this one) used the Intake Form:
+    otherwise its weights and minutes are the older ones exactly."""
+    return any((x or {}).get("intake") for x in [entry] + b["queue"])
+
+
+def intake_minutes(q):
+    """The Intake's expected minutes for a waiting job that used the form (the planner's duration while routing is
+    on), else None (the planner's own)."""
+    if not (q or {}).get("intake"):
+        return None
+    return _num((q.get("intake_est") or {}).get("minutes"))
+
+
+def pinned_size(pr, q):
+    """The memory size (GB) the person pinned for this waiting job (`priority set size NAME GB`), or None. By its
+    ticket or its [name] only, never by the job's own name (an agent chooses that)."""
+    sizes = (((pr or {}).get("data") or {}).get("sizes")) or {}
+    for key in (q.get("ticket"), handle(q)):
+        v = _num(sizes.get(key)) if key else None
+        if v is not None and 0 < v < 100000:
+            return float(v)
+    return None
+
+
+def intake_hold_refusal(b, entry, c, names, m, pr, st=None):
+    """Why a new LONG start waits for a whole-project blocker, or None. Only a blocker of another project, whose agent
+    is still there, with good trust, waiting less than INTAKE_HOLD_MINUTES, and only when this start would take what
+    it needs (the measured memory room for both, the graphics card or a one-at-a-time device). Never a job the person
+    raised (High or Urgent), never one that has itself waited INTAKE_HOLD_MINUTES (nothing waits forever), and never
+    running work."""
+    mins = _num(((entry.get("intake_est") or {}).get("minutes"))) or _num(entry.get("expected_minutes")) or 0.0
+    if mins < INTAKE_LONG_MINUTES or level_of(entry, pr)[0] in ("high", "urgent"):
+        return None
+    mine = minutes_since(queued_at(entry))
+    if mine is not None and mine >= INTAKE_HOLD_MINUTES:
+        return None
+    room = (m.get("room") or {}).get("room_gb") if isinstance(m.get("room"), dict) else None
+    for q in b["queue"]:
+        if same(q, (entry["owner"], entry["job"])) or q.get("lane") == "overnight" or waiter_gone(q):
+            continue
+        if (q.get("intake") or {}).get("blocking") != "project" or not q.get("project") or \
+                q.get("project") == entry.get("project"):
+            continue
+        age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
+        if age is None or age >= PLANNER_ACTIVE_MINUTES:
+            continue
+        waited = minutes_since(queued_at(q))
+        if waited is None or waited >= INTAKE_HOLD_MINUTES:
+            continue
+        t, _ = trust_of(entry_agent(q), q.get("project"), st)
+        if t < TRUST_GOOD:
+            continue
+        theirs = float(q.get("mem_gb") or 0)
+        clash = []
+        if room is not None and c["mem_gb"] + theirs > room + 1e-9:
+            clash.append("memory for both (%.1f GB room, %.1f GB and %.1f GB asked)" % (max(0.0, room), c["mem_gb"],
+                                                                                        theirs))
+        if c.get("gpu") and q.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(q)):
+            clash.append("the graphics card")
+        shared = one_at_a_time(q.get("resources"), m) & set(names)
+        if shared:
+            clash.append(", ".join(sorted(shared)))
+        if not clash:
+            continue
+        return "holding new long starts for %s (%r), which blocks its whole project and has waited %.0f minutes " \
+               "(trust %.0f%%); this %.0f-minute job would take %s; at most %.0f more minutes" % (
+                   q.get("owner"), q.get("job"), waited, 100 * t, mins, " and ".join(clash),
+                   max(1.0, INTAKE_HOLD_MINUTES - waited))
+    return None
+
+
+def intake_flex(owner, task_type, job, cmd_key, form, c, m):
+    """(width, memory GB at that width) when --flex lets the job run narrower than it would and its learned peak at
+    that width is smaller than its booking; else None. Needs runs that recorded their width (learned_peak_at)."""
+    fw = (form or {}).get("flex")
+    if not fw:
+        return None
+    fw = max(1, min(int(fw), int(m.get("cores") or fw)))
+    if fw >= int(m.get("cores") or 1):
+        return None
+    need = learned_peak_at(owner, task_type, job, cmd_key, fw, m.get("cores") or fw)
+    if need is None or need >= c["mem_gb"] - 1e-9:
+        return None
+    return fw, need
+
+
+_WOULD = {}
+
+
+def intake_would(what, entry, why, kind="intake_would", **more):
+    """Write down what the Intake's routing would have done (it is off), once per wait and kind in
+    INTAKE_WOULD_MINUTES: an "intake_would" row with what (start, wait, hold, flex or pause_other). kind
+    "intake_did": what it did (it is on), for the same counts."""
+    key = (history_path(), kind, what, wait_key(entry) if isinstance(entry, dict) else str(entry))
+    if 0 <= time.time() - _WOULD.get(key, -1e9) < INTAKE_WOULD_MINUTES * 60:
+        return
+    _WOULD[key] = time.time()
+    while len(_WOULD) > 256:
+        _WOULD.pop(next(iter(_WOULD)))
+    e = entry if isinstance(entry, dict) else {}
+    log_event(kind, what=what, owner=e.get("owner"), job=e.get("job"), project=e.get("project"),
+              wait_id=e.get("wait_id") or wait_key(e) if e else None, why=why,
+              blocking=(e.get("intake") or {}).get("blocking"), **more)
+
+
+def intake_blocking_note(b, entry):
+    """A new job or booking from an AI that has a "project is blocked" job waiting in the same project breaks that
+    claim (the AI had other Studio Lock work there after all): the waiting job is marked, its claim counted broken
+    when it starts. Returns True if a mark was made (the board needs saving)."""
+    who, proj, changed = entry_agent(entry), entry.get("project"), False
+    if not proj:
+        return False
+    for q in b["queue"]:
+        if same(q, (entry["owner"], entry["job"])) or (q.get("intake") or {}).get("blocking") != "project":
+            continue
+        if q.get("project") == proj and entry_agent(q) == who and not q.get("blocking_broken"):
+            q["blocking_broken"] = iso()
+            changed = True
+    return changed
+
+
+def intake_log_fields(h, q=None):
+    """A claimed row's Intake fields: the form, the estimate and, for a blocker, whether its claim held."""
+    out = {}
+    if h.get("intake"):
+        out["intake"] = h["intake"]
+    if h.get("intake_est"):
+        out["intake_est"] = h["intake_est"]
+    lvl = (h.get("intake") or {}).get("blocking")
+    if lvl in ("step", "project"):
+        out["blocking"] = lvl
+        if lvl == "project":
+            out["blocking_held"] = not h.get("blocking_broken")
+    if h.get("flex_width"):
+        out["flex_width"] = h["flex_width"]
     return out
 
 
@@ -12767,13 +13549,74 @@ def job_extra(a):
     night = getattr(a, "overnight", False)
     return {"level": getattr(a, "priority", None), "ready_by": getattr(a, "ready_by", None),
             "lane": "overnight" if night else None, "pausable": True if night or getattr(a, "pausable", False)
-            else None, "agent_info": agent_info(a.owner, own=True, a=a)}
+            else None, "agent_info": agent_info(a.owner, own=True, a=a),
+            "intake": intake_entry(getattr(a, "intake", None)),
+            "pausable_no": True if getattr(a, "pausable", None) is False and not night else None}
 
 
 def run_info(a, h, cmd_key):
     """What run_watched is told about a booked job, the same for `run` and a ticket's runner."""
     return {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu"), "gpu_card": h.get("gpu_card"),
-            "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key)}
+            "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key), "commit": repo_commit()}
+
+
+HEX_SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+
+def repo_commit(where=None):
+    """The git commit the job's folder is at (its first 12 hex characters), read from the .git files themselves (no
+    program started), or None. Kept on the finished run's row so repeat work (the same command on the same commit)
+    can be counted; never a branch name, a path or a message. Never raises."""
+    try:
+        d = os.path.abspath(where or os.getcwd())
+        for _ in range(40):
+            g = os.path.join(d, ".git")
+            if os.path.isfile(g):                       # a worktree or submodule: "gitdir: <where>"
+                with open(g, encoding="utf-8") as f:
+                    line = f.read(4096).strip()
+                if not line.startswith("gitdir:"):
+                    return None
+                g = os.path.normpath(os.path.join(d, line[7:].strip()))
+            if os.path.isdir(g):
+                return _git_head(g)
+            up = os.path.dirname(d)
+            if up == d:
+                return None
+            d = up
+    except Exception:                                   # a job always starts
+        return None
+    return None
+
+
+def _git_head(g):
+    if not os.path.isfile(os.path.join(g, "HEAD")):     # never a pipe or a device (it could block the job's start)
+        return None
+    with open(os.path.join(g, "HEAD"), encoding="utf-8") as f:
+        head = f.read(512).strip()
+    if HEX_SHA.match(head):
+        return head[:12]
+    ref = head[4:].strip() if head.startswith("ref:") else ""
+    if not re.fullmatch(r"refs/[A-Za-z0-9._/-]{1,200}", ref) or ".." in ref:
+        return None
+    bases = [g]
+    if os.path.isfile(os.path.join(g, "commondir")):
+        with open(os.path.join(g, "commondir"), encoding="utf-8") as f:
+            bases.append(os.path.normpath(os.path.join(g, f.read(1024).strip())))
+    for b in bases:
+        p = os.path.join(b, *ref.split("/"))
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                v = f.read(100).strip()
+            return v[:12] if HEX_SHA.match(v) else None
+    for b in bases:
+        p = os.path.join(b, "packed-refs")
+        if os.path.isfile(p) and os.path.getsize(p) <= 8_000_000:
+            with open(p, encoding="utf-8") as f:
+                for line in f:
+                    x = line.split()
+                    if len(x) == 2 and x[1] == ref and HEX_SHA.match(x[0]):
+                        return x[0][:12]
+    return None
 
 
 def run_command(cfg, a, command):
@@ -12908,6 +13751,8 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
     extra = {"why": hit["why_code"]} if hit else {}
     if info.get("width"):
         extra["width"] = info["width"]                  # the cores it was sized to: peaks are learned per width
+    if info.get("commit"):
+        extra["commit"] = info["commit"]                # the folder's git commit: repeat work is counted by it
     cr = info.get("cache_redirect")
     if cr:
         extra["cache_redirect"] = cr                    # the tools whose caches went inside the project
@@ -13899,6 +14744,8 @@ def note_activity(b):
         h["cpu_seen"] = [round(cpu, 2), iso()]
         mem = sum((_win_rss(p) or 0.0) if IS_WIN else (t[p][2] or 0.0) for p in tree)
         h["mem_now_gb"] = round(mem, 2)
+        if mem > (_num(h.get("mem_hi_gb")) or 0.0):     # the highest reading and when (the Intake's peak time,
+            h["mem_hi_gb"], h["mem_hi_at"] = round(mem, 2), iso()   # where the job's own sampler can't say)
 
 
 def idle_minutes(h):
@@ -14167,6 +15014,9 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why, who=None):
          "agent_info": who if who is not None else agent_info(a.owner, own=True, a=a),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
+         "intake": intake_entry(getattr(a, "intake", None)),
+         "pausable_no": True if getattr(a, "pausable", None) is False and not getattr(a, "overnight", False)
+         else None,
          "created": iso(), "host": socket.gethostname(), "v": __version__}
     try:                                                # a `run --ticket` just refused keeps its place in line
         with BoardLock():
@@ -14280,7 +15130,8 @@ def run_ticket(tid, command):
     a = argparse.Namespace(owner=t["owner"], job=t["job"], task_type=t["type"], minutes=float(t["minutes"]),
                            resources=t["resources"], cpu=t.get("cpu"), mem=t.get("mem"), gpu=t.get("gpu"))
     v4 = v4_owner(a.owner)
-    c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), command)
+    c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), command,
+                 intake=t.get("intake") or {}, ctx=intake_ctx(t, t.get("agent_info"), a.minutes, a.owner))
     plan, last = wsl_plan(), None
     t["cost"] = c                                       # the service books with it (it never sees the command)
     save_ticket(t)
@@ -14333,11 +15184,12 @@ def run_ticket(tid, command):
     if c.get("gpu_gb"):
         room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
     log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
-              mem_gb=c["mem_gb"], gpu=c["gpu"], cost_source=c["source"], hold=h["id"], expected_minutes=a.minutes,
+              mem_gb=h.get("mem_gb", c["mem_gb"]), gpu=c["gpu"], cost_source=h.get("cost_source", c["source"]),
+              hold=h["id"], expected_minutes=a.minutes,
               waited_minutes=round(minutes_since(t.get("since") or t["created"]) or 0, 1), ticket=tid,
               project=t.get("project"), via=t.get("origin") or "ticket",
               **agent_fields(t.get("agent_info") or agent_info(a.owner)),
-              **dict(room, **({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {})))
+              **dict(room, **dict(({"cmd_key": t["cmd_key"]} if t.get("cmd_key") else {}), **intake_log_fields(h))))
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
     w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
@@ -14391,7 +15243,8 @@ def ticket_book(t, cfg, c):
     extra = {"ticket": tid, "runner_pid": t["runner_pid"], "runner_start": t.get("runner_start"),
              "lane": t.get("lane"), "level": t.get("level"), "ready_by": t.get("ready_by"), "since": t.get("since"),
              "pausable": t.get("pausable") or None, "cwd": t.get("cwd"), "project": t.get("project"),
-             "origin": t.get("origin"), "agent_info": t.get("agent_info")}
+             "origin": t.get("origin"), "agent_info": t.get("agent_info"), "intake": t.get("intake") or None,
+             "pausable_no": t.get("pausable_no") or None}
     try:
         return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
@@ -14473,7 +15326,12 @@ def _ticket_wsl(t, plan, command):
         if v is not None:
             argv += [flag, str(v)]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
-        ["--pausable"] if t.get("pausable") else [])
+        ["--pausable"] if t.get("pausable") else []) + (["--pausable", "no"] if t.get("pausable_no") else [])
+    form = t.get("intake") or {}                        # the Intake Form, as the Windows side reads it (model
+    for flag, k in (("--gpu-mem", "gpu_mem_gb"), ("--estimate", "estimate"), ("--blocking", "blocking"),  # files:
+                    ("--flex", "flex")):                                                                # by size)
+        if form.get(k) is not None:
+            argv += [flag, str(form[k])]
     return wsl_forward(argv + ["--"] + list(command), plan)
 
 
@@ -14725,6 +15583,8 @@ def priority_command(a):
                 print("  %-6s %-30s %s" % (kind[:-1], k, v))
         if d.get("ready_by"):
             print("  jobs within an hour of their ready-by time: %s" % d["ready_by"])
+        for k, v in sorted((d.get("sizes") or {}).items()):
+            print("  size   %-30s %g GB (pinned by you)" % (k, v))
         if d.get("stuck_beside_minutes"):
             print("  a job may start beside one stuck for %s minutes" % d["stuck_beside_minutes"])
         th = nudge_strengths(d)
@@ -14739,6 +15599,14 @@ def priority_command(a):
                 sys.exit("studio_lock: priority set ready-by LEVEL (low, normal, high or urgent)")
             what, apply = "jobs close to their ready-by time become %s" % a.rest[0], lambda: d.update(
                 ready_by=a.rest[0])
+        elif kind == "size":
+            gb = _num(a.rest[1]) if len(a.rest) == 2 else None
+            if gb is None or not 0.1 <= gb <= 4096:
+                sys.exit("studio_lock: priority set size NAME GB (a waiting job's [name] or ticket, and its memory in "
+                         "GB, from 0.1 to 4096)")
+            key = a.rest[0]
+            what = "job %s is booked at %g GB of memory, whatever its estimate" % (key, gb)
+            apply = lambda: d.setdefault("sizes", {}).update({key: gb})
         else:
             if len(a.rest) != 2 or a.rest[1] not in LEVELS:
                 sys.exit("studio_lock: priority set %s KEY LEVEL (low, normal, high or urgent)" % kind)
@@ -14754,6 +15622,8 @@ def priority_command(a):
         def apply():
             if a.kind == "ready-by":
                 d.pop("ready_by", None)
+            elif a.kind == "size":
+                (d.get("sizes") or {}).pop(a.rest[0] if a.rest else "", None)
             else:
                 (d.get({"job": "jobs", "owner": "owners", "type": "types", "hours": "hours"}[a.kind]) or {}).pop(
                     a.rest[0] if a.rest else "", None)
@@ -14837,7 +15707,20 @@ MCP_TOOLS = [
          "ready_by": {"type": "string", "description": "HH:MM"},
          "agent": {"type": "string", "description": "the agent tool you are (claude, codex, antigravity...)"},
          "model": {"type": "string", "description": "the model you run on, if you know it"},
-         "effort": {"type": "string", "description": "your effort or reasoning level, in your tool's words"}}}},
+         "effort": {"type": "string", "description": "your effort or reasoning level, in your tool's words"},
+         # the AI Intake Form: every field optional; the job is never refused for leaving one out
+         "mem_gb": {"type": "number", "description": "memory in GB the job will use, if you know it"},
+         "gpu_mem_gb": {"type": "number", "description": "graphics memory in GB the job will use, if you know it"},
+         "estimate": {"type": "string", "enum": list(INTAKE_ESTIMATES),
+                      "description": "whether mem_gb, gpu_mem_gb and minutes are a guess or were measured"},
+         "model_files": {"type": "array", "items": {"type": "string"}, "description": "local AI model files (or "
+                         "folders) the job loads; Studio Lock reads only their size on disk"},
+         "blocking": {"type": "string", "enum": list(INTAKE_BLOCKING), "description": "what waits on this job: "
+                      "none (you have other work), step (your next step), project (all your work in this project)"},
+         "flex": {"type": "integer", "description": "the job may run this many cores wide (narrower) to start "
+                  "sooner"},
+         "pausable": {"type": "string", "enum": ["yes", "no"], "description": "yes: may be paused (never stopped) "
+                      "for the person's urgent work; no: the memory guard pauses another job first"}}}},
     {"name": "job_status", "description": "A ticket's state; waits up to wait_seconds (at most 40) for it to finish. "
      "When finished it includes the exit code and the last lines of output.",
      "inputSchema": {"type": "object", "required": ["ticket"], "properties": {
@@ -14849,6 +15732,30 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}}]
 
 
+def mcp_intake(args):
+    """The start_job tool's Intake fields, checked, in the names the command line's flags use."""
+    out = {}
+    for k, flag, low in (("mem_gb", "mem", 0.0), ("gpu_mem_gb", "gpu_mem", 0.0), ("flex", "flex", 1)):
+        v = args.get(k)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < low or v > 1e6:
+            raise ValueError("%s is a number of at least %s" % (k, low))
+        out[flag] = int(v) if k == "flex" else float(v)
+    for k, allowed in (("estimate", INTAKE_ESTIMATES), ("blocking", INTAKE_BLOCKING), ("pausable", ("yes", "no"))):
+        if args.get(k) is not None:
+            if args[k] not in allowed:
+                raise ValueError("%s is one of: %s" % (k, ", ".join(allowed)))
+            out[k] = args[k]
+    files = args.get("model_files")
+    if files is not None:
+        if not (isinstance(files, list) and len(files) <= MODEL_FILES_MAX and all(isinstance(x, str) and len(x) <= 4096
+                                                                                  for x in files)):
+            raise ValueError("model_files is a short list of paths")
+        out["model_file"] = list(files)
+    return out
+
+
 def mcp_call(name, args):
     import contextlib
     import io
@@ -14857,9 +15764,11 @@ def mcp_call(name, args):
     cfg = load_config(config_path())
     with contextlib.redirect_stdout(buf):
         if name == "start_job":
-            for k in ("owner", "job", "type", "cwd", "ready_by", "priority", "agent", "model", "effort"):
+            for k in ("owner", "job", "type", "cwd", "ready_by", "priority", "agent", "model", "effort", "estimate",
+                      "blocking", "pausable"):
                 if args.get(k) is not None and not isinstance(args[k], str):
                     raise ValueError("%s is text" % k)
+            form = mcp_intake(args)
             res = args.get("resources") or []
             if not (isinstance(res, list) and len(res) <= 16 and all(isinstance(x, str) and len(x) <= 64
                                                                       for x in res)):
@@ -14888,11 +15797,16 @@ def mcp_call(name, args):
                 a = argparse.Namespace(origin="mcp", owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
                                        job=job_name(args.get("job") or "") or None, minutes=mins,
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
-                                       resources=res, cpu=None, mem=None, gpu=False,
-                                       priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
-                                       ready_by=parse_ready_by(args.get("ready_by")),
+                                       resources=res, cpu=None, mem=form.get("mem"), gpu=False,
+                                       priority=lvl, overnight=bool(args.get("overnight")),
+                                       pausable=form.get("pausable"), ready_by=parse_ready_by(args.get("ready_by")),
                                        report_agent=args.get("agent"), report_model=args.get("model"),
-                                       report_effort=args.get("effort"))
+                                       report_effort=args.get("effort"), gpu_mem=form.get("gpu_mem"),
+                                       estimate=form.get("estimate"), model_file=form.get("model_file"),
+                                       blocking=form.get("blocking"), flex=form.get("flex"))
+                pausable_flag(a)
+                a.intake, a.intake_notes = intake_from(a)
+                intake_say(a)
                 cmd_key = zero_flags(a, command)
                 encoder_auto(a, command)
                 t = start_ticket(cfg, a, command, cmd_key)
@@ -14961,7 +15875,7 @@ def mcp_main(stdin=None, stdout=None):
 # environment, no command lines; job names are redacted), rotated past 2 MB. Studio Lock writes only its own file.
 
 SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("off", "on", "until"), "width": ("on", "off"),
-            "presence": ("on", "off")}
+            "presence": ("on", "off"), "intake_routing": ("on", "off")}
 AUDIT_ROTATE_BYTES = 2_000_000
 
 
@@ -15915,6 +16829,966 @@ def report_files_tick(cfg=None):
 
 
 SERVICE_TASKS.append(("report files", report_files_tick))
+
+
+# ================================================================ Studio Lock 4: the machine rollup (watch-only)
+# Karim's two-week study (Dec 18, 2026): how much of the machine's capacity turns into finished jobs, and what holds
+# the rest back. About once a minute, whichever long-lived Studio Lock process already runs on a one-second timer (the
+# service, or the dashboard page when no service runs) takes one cheap look at the whole machine in a thread of its
+# own, and keeps hourly aggregates (lowest, mean, 95th percentile, highest, and sums) in machine-hours.jsonl in Studio
+# Lock's home. Machine readings only: no presence, no mode, no person, and no process name except the fixed AI
+# runtimes in AI_RUNTIMES. Nothing here is read by a booking, a wait, a pause or a turn: it only writes its own files
+# (machine-now.json, the current hour; machine-hours.jsonl, closed hours; machine.lock). The fields, their units and
+# how each is measured: docs/METRICS.md. "machine_rollup": false in the config turns all of it off.
+
+MACHINE_SCHEMA = 1
+MACHINE_SAMPLE_SECONDS = 60.0   # one look a minute, by whichever process gets there first
+MACHINE_GAP_SECONDS = 180.0     # a longer gap between two looks starts afresh: no sum ever spans it
+MACHINE_ROTATE_BYTES = 1_500_000   # machine-hours.jsonl moves to .1 past this (about 3 months; one old file kept)
+MACHINE_BUDGET_SECONDS = 3.0    # once a look has taken this long, its remaining readings are skipped
+MACHINE_GPU_WAIT = 2.5          # the most a look waits for the graphics reading; a slower one turns it off for good
+MACHINE_FORGET_SECONDS = 900.0  # a job that left the board without a released row seen is forgotten after this
+HEAVY_OUTSIDE_CORES = 1.0       # a minute with outside load at or above this many cores counts as heavy
+IDLE_BUSY_PCT = 50.0            # an hour whose processor was busy less than this is a quiet hour
+MACHINE_GAUGES = ("cpu_busy_pct", "mem_avail_gb", "commit_used_gb", "commit_limit_gb", "swap_used_gb",
+                  "gpu_busy_pct", "disk_free_gb", "outside_cores", "jobs_running", "jobs_waiting")
+MACHINE_SUMS = ("seconds", "busy_core_s", "inside_core_s", "outside_core_s", "outside_heavy_core_s", "claim_s")
+AI_RUNTIMES = ("ollama", "lm-studio", "llama-server", "mlx_lm", "vllm")   # the only process names ever written
+_MACHINE = {"t": 0.0, "thread": None, "gpu_thread": None, "gpu_off": False, "told": 0.0, "last_cost_ms": None,
+            "gpu_ms": None}
+
+
+def machine_files():
+    """(the closed hours, the current hour, the lock), all in Studio Lock's home."""
+    return path("machine-hours.jsonl"), path("machine-now.json"), path("machine.lock")
+
+
+def machine_rollup_enabled(cfg):
+    return (cfg or {}).get("machine_rollup", True) is not False
+
+
+def ai_runtime(text):
+    """Which known AI runtime a process is ("ollama", "lm-studio", "llama-server", "mlx_lm", "vllm"), from its name
+    or command line, or None. Only these labels are ever kept; any other process stays nameless."""
+    low = str(text or "").strip().lower().replace("\\", "/")
+    if not low:
+        return None
+    names = []
+    bundle = re.search(r"/([^/]+)\.app/contents/", low)   # a macOS app: its bundle's name
+    if bundle:
+        names.append(bundle.group(1))
+    if "/" not in low and len(low.split()) <= 2:        # a bare program name, spaces and all ("LM Studio.exe")
+        names.append(low)
+    names.append(os.path.basename(low.split(None, 1)[0]))
+    for n in names:
+        n = n[:-4] if n.endswith(".exe") else n
+        if n.startswith("ollama"):
+            return "ollama"
+        if n in ("lm studio", "lm-studio", "lmstudio", "lms") or n.startswith(("lm studio", "lm-studio")):
+            return "lm-studio"
+        if n.startswith("llama-server"):
+            return "llama-server"
+        if n.startswith("mlx_lm"):
+            return "mlx_lm"
+        if n == "vllm":
+            return "vllm"
+    head = names[-1]
+    if head.startswith(("python", "pythonw", "uv")):     # a Python runtime: only its module or script says which
+        if re.search(r"(?:^|[\s/])mlx_lm(?:[.\s]|$)", low):
+            return "mlx_lm"
+        if re.search(r"(?:^|[\s/])vllm(?:[.\s]|$)", low):
+            return "vllm"
+    return None
+
+
+def _win_job_cpu(token):
+    """Windows: processor seconds every process in the job's job object has used so far, the ended ones included
+    (JobObjectBasicAccountingInformation), or None."""
+    if not isinstance(token, str) or not TOKEN_RE.match(token):
+        return None
+    w = _win_api()
+    ctypes, k = w["ctypes"], w["k"]
+
+    class ACCT(ctypes.Structure):                       # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        _fields_ = [("TotalUserTime", ctypes.c_longlong), ("TotalKernelTime", ctypes.c_longlong),
+                    ("ThisPeriodTotalUserTime", ctypes.c_longlong), ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                    ("TotalPageFaultCount", ctypes.c_ulong), ("TotalProcesses", ctypes.c_ulong),
+                    ("ActiveProcesses", ctypes.c_ulong), ("TotalTerminatedProcesses", ctypes.c_ulong)]
+    h = k.OpenJobObjectW(0x0004, False, _win_job_name(token))   # JOB_OBJECT_QUERY
+    if not h:
+        return None
+    try:
+        a = ACCT()
+        if not k.QueryInformationJobObject(h, 1, ctypes.byref(a), ctypes.sizeof(a), None):
+            return None
+        return (a.TotalUserTime + a.TotalKernelTime) / 1e7
+    finally:
+        k.CloseHandle(h)
+
+
+def _machine_gpu(holds):
+    """Graphics busy percent when it is cheap and needs no admin, or None: Windows' own engine counters (what Task
+    Manager shows, in this process, nothing started); on Linux an AMD card's gpu_busy_percent while the card is
+    already awake; nvidia-smi only while a booked graphics job runs (the card is awake then). Never wakes a sleeping
+    graphics chip. macOS gives none without admin."""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")
+    if fake:
+        d = dict(p.split("=") for p in fake.split(",") if "=" in p)
+        return _num(d.get("gpu"))
+    if IS_WIN:
+        got = (pdh_values([GPU_3D], 1.0) or {}).get(GPU_3D)
+        return round(min(100.0, sum(got.values())), 1) if got is not None else None
+    if sys.platform.startswith("linux"):
+        best = None
+        import glob
+        for card in sorted(glob.glob("/sys/class/drm/card[0-9]*/device"))[:8]:
+            try:
+                with open(os.path.join(card, "power", "runtime_status")) as f:
+                    if f.read().strip() not in ("active", ""):
+                        continue                        # asleep: never woken to be measured
+                with open(os.path.join(card, "gpu_busy_percent")) as f:
+                    v = _num(f.read().strip())
+                best = v if best is None or (v is not None and v > best) else best
+            except OSError:
+                continue
+        if best is not None:
+            return round(best, 1)
+        if any(h.get("gpu") for h in holds) and nvidia_smi_here():
+            code, out = nvidia_smi("--query-gpu=utilization.gpu", "--format=csv,noheader,nounits")
+            got = [v for v in (nv_number(x) for x in out.splitlines()) if v is not None] if code == 0 else []
+            return max(got) if got else None
+    return None
+
+
+def _machine_gpu_bounded(holds):
+    """_machine_gpu, waited for at most MACHINE_GPU_WAIT seconds. A reading that takes longer is left to finish on
+    its own and graphics is not read again by this process (a hung driver never holds a look up twice)."""
+    st = _MACHINE
+    if st["gpu_off"] or (st["gpu_thread"] is not None and st["gpu_thread"].is_alive()):
+        return None, "gpu" if st["gpu_off"] else "gpu_busy"
+    got = {}
+
+    def work():
+        c0 = time.thread_time()
+        try:
+            got["v"] = _machine_gpu(holds)
+        except Exception:
+            got["v"] = None
+        got["ms"] = (time.thread_time() - c0) * 1000.0     # its own processor time, added to the look's cost
+    th = threading.Thread(target=work, daemon=True, name="studio-lock-machine-gpu")
+    st["gpu_thread"] = th
+    th.start()
+    th.join(MACHINE_GPU_WAIT)
+    if th.is_alive():
+        st["gpu_off"] = True
+        return None, "gpu"
+    st["gpu_ms"] = got.get("ms")
+    return got.get("v"), None
+
+
+def _machine_released_since(state):
+    """The released rows added to the history since the last look: [(hold, cpu seconds or None, wall seconds or
+    None, time)], reading only the bytes appended since then (at most 2 MB). The history's place moves in state."""
+    hp = history_path()
+    out = []
+    try:
+        size = os.path.getsize(hp)
+    except OSError:
+        state["hist"] = 0
+        return out
+    pos = state.get("hist")
+    if not isinstance(pos, int) or pos < 0:
+        state["hist"] = size                            # the first look: only what comes from now on
+        return out
+    if size < pos:
+        pos = max(0, size - 262_144)                    # the history was rotated: its newest part
+    start = max(pos, size - 2_000_000)
+    try:
+        with open(hp, "rb") as f:
+            f.seek(start)
+            data = f.read(size - start)
+    except OSError:
+        return out
+    state["hist"] = size
+    for line in data.split(b"\n"):
+        if b'"released"' not in line:
+            continue
+        try:
+            r = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if not isinstance(r, dict) or r.get("kind") != "released" or r.get("host") not in (None, socket.gethostname()):
+            continue
+        t = parse_time(r.get("time"))
+        out.append((r.get("hold"), _measured(r, "cpu_seconds"), _num(r.get("wall_seconds")),
+                    t.timestamp() if t else None))
+    return out
+
+
+def machine_readings(state, t, holds=None):
+    """One look at the machine, cheapest first, each skipped once the look has taken MACHINE_BUDGET_SECONDS:
+    {"counters": (idle, total) processor counters, "cores", the gauges (left out when unknown), "pressure", "jobs":
+    {booking: [processor seconds of its whole tree so far, started]}, "claims": running bookings Studio Lock can't
+    measure, "runtimes": {label: processor seconds of that runtime's processes outside jobs}, "released": rows since
+    the last look, "skipped": [readings skipped]}."""
+    t0, host, skipped = time.monotonic(), socket.gethostname(), []
+    out = {"counters": _cpu_times(), "cores": os.cpu_count() or 1, "skipped": skipped}
+    ms = guard_memory()
+    if ms.get("avail_gb") is not None:
+        out["mem_avail_gb"] = ms["avail_gb"]
+    if ms.get("total_gb"):
+        out["mem_total_gb"] = ms["total_gb"]
+    if ms.get("pressure"):
+        out["pressure"] = ms["pressure"]
+    if IS_WIN:
+        m = _win_memstatus()
+        if m and m.ullTotalPageFile:
+            out["commit_limit_gb"] = m.ullTotalPageFile / 2 ** 30
+            out["commit_used_gb"] = (m.ullTotalPageFile - m.ullAvailPageFile) / 2 ** 30
+    elif ms.get("swap_gb") is not None:
+        out["swap_used_gb"] = ms["swap_gb"]
+    try:
+        out["disk_free_gb"] = shutil.disk_usage(home_dir()).free / 2 ** 30
+    except OSError:
+        skipped.append("disk")
+    if holds is None:
+        try:
+            b = load_board()
+        except BoardError:
+            b = {"holds": [], "queue": []}
+        holds = [h for h in b["holds"] if isinstance(h, dict) and h.get("host") in (None, host) and not hold_stale(h)]
+        out["jobs_waiting"] = len([q for q in b.get("queue") or [] if active(q)])
+    out["jobs_running"] = len(holds)
+    out["released"] = _machine_released_since(state)
+    jobs, claims, rt = {}, 0, {}
+    measured = [h for h in holds if h.get("job_pid") and h.get("via") in ("run", "ticket") and not h.get("stand_in")]
+    claims = len(holds) - len(measured)
+    if time.monotonic() - t0 > MACHINE_BUDGET_SECONDS:
+        skipped.extend(("processes", "gpu"))            # past the budget: everything after it is skipped
+        out.update(jobs=None, claims=claims, runtimes=None)
+        return out
+    table = proc_table()
+    inside = set()
+    for h in measured:
+        started = parse_time(h.get("started"))
+        try:
+            root = int(h["job_pid"])
+        except (TypeError, ValueError):
+            continue
+        tree = job_tree(table, root) if root in table else set()
+        inside |= tree
+        if IS_WIN:
+            inside |= set(_win_job_object_pids(h.get("job_token")))
+            cpu = _win_job_cpu(h.get("job_token"))
+            if cpu is None and tree:                    # the job object could not be opened: its process tree
+                cpu = tree_cpu(table, tree)
+        else:
+            cpu = tree_cpu(table, tree) if tree else None
+        if cpu is not None:
+            jobs[h["id"]] = [round(cpu, 2), started.timestamp() if started else None]
+    if table and time.monotonic() - t0 <= MACHINE_BUDGET_SECONDS:
+        kids = {}
+        for pid, r in table.items():
+            kids.setdefault(r[0], []).append(pid)
+        roots = {}
+        for pid, r in table.items():
+            if pid in inside:
+                continue
+            text = r[3]
+            if not IS_WIN and sys.platform.startswith("linux") and str(text).lower().startswith("python"):
+                text = full_command(pid) or text        # a Python runtime is told apart only by its command line
+            label = ai_runtime(text)
+            if label:
+                roots[pid] = label
+        for pid, label in roots.items():
+            if table[pid][0] in roots:
+                continue                                # counted with the runtime process above it
+            tree, stack = {pid}, [pid]
+            while stack:
+                for c in kids.get(stack.pop(), []):
+                    if c not in tree and c not in inside:
+                        tree.add(c)
+                        stack.append(c)
+            cpu = tree_cpu(table, tree)
+            if cpu is not None:
+                rt[label] = round(rt.get(label, 0.0) + cpu, 2)
+    elif table:
+        skipped.append("runtimes")
+    out.update(jobs=jobs, claims=claims, runtimes=rt)
+    if time.monotonic() - t0 > MACHINE_BUDGET_SECONDS:
+        skipped.append("gpu")
+    else:
+        v, why = _machine_gpu_bounded(holds)
+        if v is not None:
+            out["gpu_busy_pct"] = v
+        elif why:
+            skipped.append("gpu")
+    return out
+
+
+def _hour_key(t):
+    d = datetime.datetime.fromtimestamp(t).astimezone().replace(minute=0, second=0, microsecond=0)
+    return d.isoformat(timespec="minutes")
+
+
+def _stats4(xs):
+    """[lowest, mean, 95th percentile (nearest rank), highest]."""
+    xs = sorted(x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x))
+    if not xs:
+        return None
+    p95 = xs[min(len(xs) - 1, max(0, int(math.ceil(0.95 * len(xs))) - 1))]
+    return [round(xs[0], 2), round(sum(xs) / len(xs), 2), round(p95, 2), round(xs[-1], 2)]
+
+
+def _machine_fresh_state():
+    return {"v": MACHINE_SCHEMA, "host": socket.gethostname(), "t": None, "hour": None, "n": 0, "g": {}, "p": {},
+            "s": {}, "rts": {}, "skipped": {}, "cost": [], "jobs": {}, "rt": {}, "cpu": None, "hist": None}
+
+
+def machine_close_hour(state):
+    """The state's hour as one line of machine-hours.jsonl (see docs/METRICS.md), or None when it has no sample."""
+    if not state.get("hour") or not state.get("n"):
+        return None
+    line = {"schema": MACHINE_SCHEMA, "hour": state["hour"], "samples": state["n"],
+            "cores": state.get("cores"), "mem_total_gb": state.get("mem_total_gb")}
+    for k in MACHINE_GAUGES:
+        s = _stats4((state.get("g") or {}).get(k) or [])
+        if s:
+            line[k] = s
+    if state.get("p"):
+        line["pressure"] = dict(sorted(state["p"].items()))
+    for k in MACHINE_SUMS:
+        line[k] = round(float((state.get("s") or {}).get(k) or 0.0), 1)
+    line["runtime_core_s"] = {k: round(v, 1) for k, v in sorted((state.get("rts") or {}).items()) if v}
+    if state.get("skipped"):
+        line["skipped"] = dict(sorted(state["skipped"].items()))
+    cost = _stats4(state.get("cost") or [])
+    if cost:
+        line["sample_cpu_ms"] = cost
+    return line
+
+
+def machine_fold(state, raw, t, cost_ms=None):
+    """Fold one look (machine_readings) taken at time t into the state; returns the hour it closed, or None. The
+    interval since the last look counts toward sums only when it is between 1 and MACHINE_GAP_SECONDS seconds long.
+    Processor time inside jobs is each job tree's own counter since the last look (the job object on Windows), plus
+    what the released rows since then add (a job that ended, or started and ended, between two looks); outside is
+    the machine's busy time minus that, never below 0."""
+    closed = None
+    if state.get("hour") and state["hour"] != _hour_key(t):
+        closed = machine_close_hour(state)
+        keep = {k: state.get(k) for k in ("t", "jobs", "rt", "cpu", "hist")}
+        state.clear()
+        state.update(_machine_fresh_state(), **keep)
+    state["hour"] = _hour_key(t)
+    prev_t = _num(state.get("t"))
+    dt = t - prev_t if prev_t is not None else None
+    ok = dt is not None and 1.0 <= dt <= MACHINE_GAP_SECONDS
+    cores = int(raw.get("cores") or 1)
+    state["cores"] = cores
+    if raw.get("mem_total_gb"):
+        state["mem_total_gb"] = round(raw["mem_total_gb"], 2)
+    g, s = state.setdefault("g", {}), state.setdefault("s", {})
+
+    def gauge(k, v, nd=2):
+        if v is not None:
+            g.setdefault(k, []).append(round(float(v), nd))
+    for k in ("mem_avail_gb", "commit_used_gb", "commit_limit_gb", "swap_used_gb", "disk_free_gb"):
+        gauge(k, raw.get(k))
+    gauge("gpu_busy_pct", raw.get("gpu_busy_pct"), 1)
+    for k in ("jobs_running", "jobs_waiting"):
+        gauge(k, raw.get(k), 0)
+    if raw.get("pressure"):
+        state.setdefault("p", {})[raw["pressure"]] = int(state["p"].get(raw["pressure"], 0)) + 1
+    busy = None
+    c0, c1 = state.get("cpu"), raw.get("counters")
+    if ok and c0 and c1 and c1[1] > c0[1] and c1[0] >= c0[0]:
+        frac = max(0.0, min(1.0, 1 - (c1[0] - c0[0]) / (c1[1] - c0[1])))
+        gauge("cpu_busy_pct", 100 * frac, 1)
+        busy = frac * cores * dt
+    state["cpu"] = list(c1) if c1 else None
+    jobs_now = raw.get("jobs")
+    old_jobs = state.get("jobs") or {}
+    inside = 0.0
+    if jobs_now is not None:
+        ended = {}
+        for hold, cpu, wall, rt_ in raw.get("released") or []:
+            if hold is not None:
+                ended[hold] = (cpu, wall, rt_)
+        for hold, (cpu, wall, rt_) in ended.items():
+            if cpu is None:
+                continue
+            if hold in old_jobs:
+                inside += max(0.0, cpu - float(old_jobs[hold][0]))
+            elif ok and rt_ is not None and rt_ > prev_t:
+                inside += cpu * min(1.0, dt / max(wall or dt, 1.0))
+        new_jobs = {}
+        for hold, (cum, started) in jobs_now.items():
+            if hold in ended:
+                continue
+            if hold in old_jobs:
+                inside += max(0.0, cum - float(old_jobs[hold][0]))
+            elif ok:
+                age = (t - started) if started else dt
+                inside += cum * min(1.0, dt / max(age, 1.0))
+            new_jobs[hold] = [cum, t]
+        for hold, v in old_jobs.items():            # gone without a released row seen yet: kept a while
+            if hold not in new_jobs and hold not in ended and t - float(v[1] if len(v) > 1 else t) < \
+                    MACHINE_FORGET_SECONDS:
+                new_jobs[hold] = v
+        state["jobs"] = new_jobs
+    if busy is not None:
+        inside = min(inside, busy) if jobs_now is not None else 0.0
+        outside = max(0.0, busy - inside) if jobs_now is not None else None
+        s["seconds"] = s.get("seconds", 0.0) + dt
+        s["busy_core_s"] = s.get("busy_core_s", 0.0) + busy
+        if outside is not None:
+            s["inside_core_s"] = s.get("inside_core_s", 0.0) + inside
+            s["outside_core_s"] = s.get("outside_core_s", 0.0) + outside
+            gauge("outside_cores", outside / dt, 2)
+            if outside / dt >= HEAVY_OUTSIDE_CORES:
+                s["outside_heavy_core_s"] = s.get("outside_heavy_core_s", 0.0) + outside
+        s["claim_s"] = s.get("claim_s", 0.0) + dt * int(raw.get("claims") or 0)
+    rt_now = raw.get("runtimes")
+    if rt_now is not None:
+        old_rt = state.get("rt") or {}
+        if ok:
+            for label, cum in rt_now.items():
+                if label not in AI_RUNTIMES:
+                    continue
+                d = cum - float(old_rt[label]) if label in old_rt else min(cum, dt * cores)
+                if d > 0:
+                    state.setdefault("rts", {})[label] = state["rts"].get(label, 0.0) + min(d, dt * cores)
+        state["rt"] = {k: v for k, v in rt_now.items() if k in AI_RUNTIMES}
+    for k in raw.get("skipped") or []:
+        state.setdefault("skipped", {})[k] = int(state["skipped"].get(k, 0)) + 1
+    if cost_ms is not None:
+        state.setdefault("cost", []).append(round(cost_ms, 2))
+    state["n"] = int(state.get("n") or 0) + 1
+    state["t"] = round(t, 2)
+    return closed
+
+
+def _machine_append(line):
+    hours, _, _ = machine_files()
+    with os.fdopen(safe_append_fd(hours), "a", encoding="utf-8") as f:   # never through a link
+        f.write(json.dumps(line, separators=(",", ":")) + "\n")
+    if os.path.getsize(hours) > MACHINE_ROTATE_BYTES:
+        try:
+            os.replace(hours, hours + ".1")             # one old file kept: the oldest months fall off
+        except OSError:
+            pass                                        # a reader has it open (Windows): tried again at the next hour
+
+
+def machine_sample(now_=None, raw=None):
+    """One look and fold, under machine.lock taken without waiting (another process looking now: skipped). True
+    when it sampled. Never raises."""
+    hours, now_p, lock = machine_files()
+    t = time.time() if now_ is None else now_
+    c0 = time.thread_time()
+    try:
+        with BoardLock(lock, wait=0):
+            state = _read_json(now_p, {}) or {}
+            if state.get("v") != MACHINE_SCHEMA or state.get("host") != socket.gethostname():
+                state = _machine_fresh_state()
+            last = _num(state.get("t"))
+            if last is not None and 0 <= t - last < MACHINE_SAMPLE_SECONDS - 5:
+                return False                            # another process looked a moment ago
+            if last is not None and t < last:
+                state.update(t=None, cpu=None)          # the clock was set back: start afresh
+            _MACHINE["gpu_ms"] = None
+            got = raw if raw is not None else machine_readings(state, t)
+            cost = (time.thread_time() - c0) * 1000.0 + (_MACHINE["gpu_ms"] or 0.0) if raw is None else None
+            closed = machine_fold(state, got, t, cost)
+            if closed:
+                _machine_append(closed)
+            write_json(now_p, state)
+            _MACHINE["last_cost_ms"] = cost
+            return True
+    except BoardError:
+        return False
+    except Exception as e:                              # a look is never anyone's trouble; said once an hour
+        if abs(time.time() - _MACHINE["told"]) > 3600:
+            _MACHINE["told"] = time.time()
+            log_event("machine_skipped", why="%s: %s" % (type(e).__name__, e))
+        return False
+
+
+def machine_tick(cfg=None):
+    """From the service's loop and the dashboard page's (each second): at most once a minute, one machine look in a
+    thread of its own, never two at once, so no turn, guard look, booking or release ever waits for it."""
+    st = _MACHINE
+    th = st["thread"]
+    if (th is not None and th.is_alive()) or 0 <= time.time() - st["t"] < MACHINE_SAMPLE_SECONDS:
+        return False
+    st["t"] = time.time()
+    if cfg is not None and not machine_rollup_enabled(cfg):
+        return False
+    st["thread"] = threading.Thread(target=machine_sample, daemon=True, name="studio-lock-machine")
+    st["thread"].start()
+    return True
+
+
+SERVICE_TASKS.append(("machine", machine_tick))
+
+
+def machine_tick_quiet(cfg=None):
+    """machine_tick from a job's own loops (a running job's watch, a waiting job's retries), for computers with no
+    service and no page open: the rollup is sampled whenever any job runs (never from a booking's own steps).
+    Watch-only; never raises."""
+    try:
+        machine_tick(cfg)
+    except Exception:
+        pass
+
+
+def machine_hours(days=14, now_=None, with_current=True):
+    """The rollup's hours of the last `days` days, oldest first: closed hours from machine-hours.jsonl (and .1), and
+    the current hour so far (marked "partial")."""
+    hours, now_p, _ = machine_files()
+    t = time.time() if now_ is None else now_
+    since = _hour_key(t - days * 86400)
+    out = []
+    for p in (hours + ".1", hours):
+        try:
+            with open(p, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and isinstance(r.get("hour"), str) and _hour_ts(r["hour"]) >= \
+                            _hour_ts(since):
+                        out.append(r)
+        except OSError:
+            continue
+    if with_current:
+        st = _read_json(now_p, {}) or {}
+        if st.get("v") == MACHINE_SCHEMA and st.get("host") == socket.gethostname():
+            cur = machine_close_hour(st)
+            if cur and _hour_ts(cur["hour"]) >= _hour_ts(since):
+                out.append(dict(cur, partial=True))
+    seen, uniq = set(), []
+    for r in sorted(out, key=lambda r: _hour_ts(r["hour"])):
+        if r["hour"] not in seen:
+            seen.add(r["hour"])
+            uniq.append(r)
+    return uniq
+
+
+def _hour_ts(h):
+    t = parse_time(h)
+    return t.timestamp() if t else 0.0
+
+
+_ts = _hour_ts                  # any ISO time as Unix seconds (0.0 when it can't be read)
+
+
+def machine_daily(hours):
+    """Daily totals from rollup hours: hours sampled, processor busy percent, mean free memory, and outside load:
+    its share of all busy time and its share of heavy processor time (the honest bypass rate)."""
+    days = collections.OrderedDict()
+    for h in hours:
+        d = days.setdefault(str(h.get("hour"))[:10], {"seconds": 0.0, "cap": 0.0, "busy": 0.0, "inside": 0.0,
+                                                       "outside": 0.0, "heavy": 0.0, "mem": [0.0, 0.0],
+                                                       "runtimes": {}})
+        sec = float(h.get("seconds") or 0.0)
+        d["seconds"] += sec
+        d["cap"] += sec * float(h.get("cores") or 0)
+        d["busy"] += float(h.get("busy_core_s") or 0.0)
+        d["inside"] += float(h.get("inside_core_s") or 0.0)
+        d["outside"] += float(h.get("outside_core_s") or 0.0)
+        d["heavy"] += float(h.get("outside_heavy_core_s") or 0.0)
+        if h.get("mem_avail_gb"):
+            d["mem"][0] += h["mem_avail_gb"][1] * int(h.get("samples") or 1)
+            d["mem"][1] += int(h.get("samples") or 1)
+        for k, v in (h.get("runtime_core_s") or {}).items():
+            if k in AI_RUNTIMES:
+                d["runtimes"][k] = d["runtimes"].get(k, 0.0) + float(v or 0.0)
+    ratio = lambda a, b: round(a / b, 3) if b else None             # noqa: E731
+    return [{"day": day, "hours_sampled": round(d["seconds"] / 3600, 1),
+             "busy_pct": round(100 * d["busy"] / d["cap"], 1) if d["cap"] else None,
+             "mem_avail_gb_mean": round(d["mem"][0] / d["mem"][1], 2) if d["mem"][1] else None,
+             "inside_core_hours": round(d["inside"] / 3600, 2), "outside_core_hours": round(d["outside"] / 3600, 2),
+             "outside_share": ratio(d["outside"], d["inside"] + d["outside"]),
+             "bypass_rate": ratio(d["heavy"], d["heavy"] + d["inside"]),
+             "ai_runtime_core_hours": {k: round(v / 3600, 2) for k, v in sorted(d["runtimes"].items())}}
+            for day, d in days.items()]
+
+
+# ================================================================ Studio Lock 4: insights (watch-only)
+# `studio_lock insights` (and the dashboard's /api/insights) reads the history and the machine rollup and says, in
+# fixed fields, how much the machine produced, how much of it sat idle and why jobs waited, and a short ranked list of
+# Studio Lock changes that could raise output, each sized from the data. It is computed here, on this computer, from
+# files Studio Lock already keeps; nothing is sent anywhere. Agents own the quality and efficiency of their own work:
+# repeat work is shown as information, and nothing here ever changes what a job experiences.
+
+INSIGHTS_SCHEMA = 1
+OVERBOOK_RATIO = 2.0            # a run booked at least this many times the memory it peaked at...
+OVERBOOK_MIN_GB = 1.0           # ...and at least this much more, counts as booked far above its use
+
+
+def _wait_segments(rows):
+    """Each finished wait split by why it waited, in time: [(start, end, cause, busy row, wait)], from the busy rows
+    between the wait's start and its claimed row (the reason holds until the next one). A wait with no busy row is
+    one segment, cause "unrecorded"."""
+    busy, segs = {}, []
+
+    def key(r):
+        return r.get("wait_id") or (r.get("owner"), r.get("job"))
+    for r in sorted((r for r in rows if isinstance(r, dict) and r.get("kind") in ("busy", "claimed")),
+                    key=lambda r: _ts(r.get("time"))):
+        t = _ts(r.get("time"))
+        if not t:
+            continue
+        if r["kind"] == "busy":
+            busy.setdefault(key(r), []).append((t, r))
+            continue
+        w = _num(r.get("waited_minutes")) or 0.0
+        notes = busy.pop(key(r), [])
+        if w <= 0:
+            continue
+        start = t - w * 60
+        notes = [(x, b) for x, b in notes if start - 60 <= x <= t]
+        wk = (str(key(r)), round(t))
+        if not notes:
+            segs.append((start, t, "unrecorded", {}, wk))
+            continue
+        for i, (x, b) in enumerate(notes):
+            a = start if i == 0 else max(start, x)
+            e = notes[i + 1][0] if i + 1 < len(notes) else t
+            if e > a:
+                segs.append((a, e, busy_cause(b.get("why")), b, wk))
+    return segs
+
+
+def _split_by_hour(a, e):
+    """[(hour key, seconds)] of the span from a to e."""
+    out = []
+    while a < e:
+        h = datetime.datetime.fromtimestamp(a).astimezone().replace(minute=0, second=0, microsecond=0)
+        nxt = min(e, (h + datetime.timedelta(hours=1)).timestamp())
+        out.append((h.isoformat(timespec="minutes"), nxt - a))
+        a = nxt
+    return out
+
+
+def _row_peak(r):
+    """A finished run's measured memory peak (GB), as the learning reads it, or None."""
+    full = (_measured(r, "tree_peak_gb") or 0.0) + (_measured(r, "daemon_mem_gb") or 0.0)
+    xs = [x for x in (_measured(r, "peak_mem_gb"), full or None) if x is not None]
+    return max(xs) if xs else None
+
+
+def insights_intake(rows):
+    """The AI Intake Form's part of the insights (docs/METRICS.md): how close each estimate layer and each AI's own
+    claims came to what was measured, the memory booked but unused, the minutes each project spent blocked, how
+    "project is blocked" claims held, and what the Intake's routing would have done (or did)."""
+    med = lambda xs: round(quantile(xs, 0.5), 3) if xs else None   # noqa: E731
+    r1 = lambda x: round(x, 1)                                     # noqa: E731
+    layers, agents, unused, unused_by = {}, {}, 0.0, {}
+    ovn = {"runs": 0, "old_unused_gb_hours": 0.0, "new_unused_gb_hours": 0.0, "old_under_runs": 0,
+           "new_under_runs": 0}
+    shares = []
+    for r in rows:
+        if r.get("kind") != "released" or not r.get("owner"):
+            continue
+        peak, held = _row_peak(r), _num(r.get("held_minutes"))
+        who = r.get("agent") or "unknown"
+        if _num(r.get("peak_share")) is not None:
+            shares.append(float(r["peak_share"]))
+        booked = _num(r.get("mem_gb"))
+        if peak is not None and booked is not None and held:
+            gbh = max(0.0, booked - peak) * held / 60
+            unused += gbh
+            unused_by[who] = unused_by.get(who, 0.0) + gbh
+        est = r.get("intake_est") if isinstance(r.get("intake_est"), dict) else {}
+        form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
+        if peak is not None and peak > 0.05 and est:
+            pairs = dict((k, v) for k, v in (est.get("layers") or {}).items() if _num(v) is not None)
+            pairs.update({x: est[y] for x, y in (("blend", "gb"), ("old", "old_gb")) if _num(est.get(y)) is not None})
+            for k, v in pairs.items():
+                g = layers.setdefault(k, {"err": [], "under": 0})
+                g["err"].append(abs(float(v) - peak) / peak * 100)
+                g["under"] += 1 if float(v) < peak - 1e-9 else 0
+            if _num(est.get("old_gb")) is not None and _num(est.get("gb")) is not None and held:
+                ovn["runs"] += 1
+                for k, x in (("old", est["old_gb"]), ("new", est["gb"])):
+                    ovn["%s_unused_gb_hours" % k] += max(0.0, float(x) - peak) * held / 60
+                    ovn["%s_under_runs" % k] += 1 if float(x) < peak - 1e-9 else 0
+        a = agents.setdefault(who, {"mem": [], "minutes": []}) if form else None
+        if a is not None and peak is not None and (_num(form.get("mem_gb")) or 0) > 0:
+            a["mem"].append(peak / float(form["mem_gb"]))
+        if a is not None and held is not None and (_num(form.get("minutes")) or 0) > 0:
+            a["minutes"].append(held / float(form["minutes"]))
+    by_layer = {k: {"runs": len(v["err"]), "median_error_pct": r1(quantile(v["err"], 0.5)),
+                    "under_share": round(v["under"] / len(v["err"]), 3)} for k, v in sorted(layers.items()) if v["err"]}
+    by_agent = {k: {"mem_claims": len(v["mem"]), "mem_actual_to_claimed": med(v["mem"]),
+                    "mem_claimed_under_share": round(sum(1 for x in v["mem"] if x > 1.0) / len(v["mem"]), 3)
+                    if v["mem"] else None, "minutes_claims": len(v["minutes"]),
+                    "minutes_actual_to_claimed": med(v["minutes"])}
+                for k, v in sorted(agents.items()) if v["mem"] or v["minutes"]}
+    blocked, claims_held = {}, {}
+    for r in rows:
+        if r.get("kind") != "claimed" or r.get("blocking") not in ("step", "project"):
+            continue
+        p = blocked.setdefault(r.get("project") or "unknown", {"step": 0.0, "project": 0.0, "jobs": 0})
+        p[r["blocking"]] += _num(r.get("waited_minutes")) or 0.0
+        p["jobs"] += 1
+        if r["blocking"] == "project" and isinstance(r.get("blocking_held"), bool):
+            c = claims_held.setdefault(r.get("agent") or "unknown", {"held": 0, "broken": 0})
+            c["held" if r["blocking_held"] else "broken"] += 1
+    would, did = {}, {}
+    for r in rows:
+        if r.get("kind") in ("intake_would", "intake_did") and r.get("what"):
+            d = (would if r["kind"] == "intake_would" else did).setdefault(r["what"], set())
+            d.add(r.get("wait_id") or "%s\n%s" % (r.get("owner"), r.get("job")))
+    for x in ("old_unused_gb_hours", "new_unused_gb_hours"):
+        ovn[x] = r1(ovn[x])
+    return {"estimate_accuracy": {"by_layer": by_layer, "by_agent": by_agent},
+            "old_vs_new": ovn, "booked_unused_gb_hours": {"total": r1(unused), "by_agent": {
+                k: r1(v) for k, v in sorted(unused_by.items())}},
+            "blocked_minutes": {"by_project": {k: {"step": r1(v["step"]), "project": r1(v["project"]), "jobs": v["jobs"]}
+                                               for k, v in sorted(blocked.items())}},
+            "blocking_claims": {"by_agent": dict(sorted(claims_held.items()))},
+            "peak_share_median": med(shares),
+            "would": {k: len(v) for k, v in sorted(would.items())},
+            "did": {k: len(v) for k, v in sorted(did.items())}}
+
+
+def insights_compute(rows, hours, days, now_dt=None):
+    """The insights document (schema in docs/METRICS.md) from history rows and rollup hours of the same window."""
+    now_dt = now_dt or now()
+    r1 = lambda x: round(x, 1)                                       # noqa: E731
+    ratio = lambda a, b: round(a / b, 3) if b else None             # noqa: E731
+    rows = [r for r in rows if isinstance(r, dict)]
+    by_hour = {h["hour"]: h for h in hours}
+    first_day = (now_dt - datetime.timedelta(days=days - 1)).date()
+    per_day = collections.OrderedDict(((first_day + datetime.timedelta(days=i)).isoformat(),
+                                       {"finished": 0, "ok": 0, "failed": 0, "stopped": 0, "job_hours": 0.0,
+                                        "core_hours": 0.0}) for i in range(days))
+    released = [r for r in rows if r.get("kind") == "released" and r.get("owner")]
+    for r in released:
+        t = parse_time(r.get("time"))
+        d = per_day.get(t.astimezone().date().isoformat()) if t else None
+        if d is None:
+            continue
+        d["finished"] += 1
+        out = r.get("outcome")
+        d["ok" if out == "ok" else "stopped" if out == "stopped" else "failed"] += 1
+        d["job_hours"] += (_num(r.get("held_minutes")) or 0.0) / 60
+        d["core_hours"] += (_measured(r, "cpu_seconds") or 0.0) / 3600
+    jobs_per_day = [dict(day=k, **{x: (round(y, 2) if isinstance(y, float) else y) for x, y in v.items()})
+                    for k, v in per_day.items()]
+
+    # capacity: what the machine had and what it used (the rollup), and what jobs booked and used (the history)
+    sec = sum(float(h.get("seconds") or 0) for h in hours)
+    cap = sum(float(h.get("seconds") or 0) * float(h.get("cores") or 0) for h in hours)
+    busy = sum(float(h.get("busy_core_s") or 0) for h in hours)
+    mem_n = sum(int(h.get("samples") or 0) for h in hours if h.get("mem_avail_gb"))
+    mem_avail = sum(h["mem_avail_gb"][1] * int(h.get("samples") or 0) for h in hours if h.get("mem_avail_gb"))
+    mem_total = max([float(h.get("mem_total_gb") or 0) for h in hours] or [0.0]) or None
+    m = metrics_compute(rows, "owner")["combined"]
+    mrow = _metric_row("all", m, "combined")
+    capacity = {
+        "hours_in_window": days * 24, "hours_sampled": r1(sec / 3600),
+        "processor": {"cores": max([int(h.get("cores") or 0) for h in hours] or [0]) or os.cpu_count(),
+                      "busy_core_hours": r1(busy / 3600), "idle_core_hours": r1(max(0.0, cap - busy) / 3600),
+                      "busy_pct": r1(100 * busy / cap) if cap else None,
+                      "booked_cores_used_share": mrow["cores_used_of_booked"]},
+        "memory": {"total_gb": mem_total, "avail_gb_mean": round(mem_avail / mem_n, 2) if mem_n else None,
+                   "avail_gb_lowest": min([h["mem_avail_gb"][0] for h in hours if h.get("mem_avail_gb")],
+                                          default=None),
+                   "used_pct_mean": r1(100 * (1 - (mem_avail / mem_n) / mem_total)) if mem_n and mem_total else None,
+                   "idle_gb_hours": r1(sum(h["mem_avail_gb"][1] * float(h.get("seconds") or 0) for h in hours
+                                           if h.get("mem_avail_gb")) / 3600),
+                   "booked_memory_used_share": mrow["memory_used_of_booked"]}}
+
+    # waits, by why, in minutes (each wait's time split by the reason that held at each moment)
+    segs = _wait_segments(rows)
+    by_cause, idle_mem, wait_by_hour, waits = {}, [0.0, 0], {}, set()
+    for a, e, cause, b, wk in segs:
+        mins = (e - a) / 60
+        c = by_cause.setdefault(cause, {"waits": set(), "minutes": 0.0})
+        c["waits"].add(wk)
+        c["minutes"] += mins
+        for hk, s in _split_by_hour(a, e):
+            wait_by_hour[hk] = wait_by_hour.get(hk, 0.0) + s / 60
+        if cause == "memory":
+            h = by_hour.get(_hour_key((a + e) / 2))
+            quiet = (h.get("cpu_busy_pct") or [None, None])[1] if h else None
+            cores_free, ask = _num(b.get("cores_free")), _num(b.get("ask_cores"))
+            if (quiet is not None and quiet < IDLE_BUSY_PCT) or (quiet is None and cores_free is not None and
+                                                                  ask is not None and cores_free >= ask):
+                idle_mem[0] += mins
+                idle_mem[1] += 1
+    waits_doc = {"waited_jobs": mrow["waited_jobs"], "minutes": mrow["minutes_waited"],
+                 "longest_minutes": mrow["longest_wait_minutes"],
+                 "by_cause": {k: {"waits": len(v["waits"]), "minutes": r1(v["minutes"])}
+                              for k, v in sorted(by_cause.items(), key=lambda kv: -kv[1]["minutes"])},
+                 "turn_waits_with_room": dict(mrow["missed_opportunities"])}
+
+    # load from outside Studio Lock
+    inside = sum(float(h.get("inside_core_s") or 0) for h in hours)
+    outside = sum(float(h.get("outside_core_s") or 0) for h in hours)
+    heavy = sum(float(h.get("outside_heavy_core_s") or 0) for h in hours)
+    rts = {}
+    for h in hours:
+        for k, v in (h.get("runtime_core_s") or {}).items():
+            if k in AI_RUNTIMES:
+                rts[k] = rts.get(k, 0.0) + float(v or 0)
+    outside_doc = {"busy_core_hours": r1(busy / 3600), "inside_core_hours": r1(inside / 3600),
+                   "outside_core_hours": r1(outside / 3600), "outside_heavy_core_hours": r1(heavy / 3600),
+                   "outside_share": ratio(outside, inside + outside), "bypass_rate": ratio(heavy, heavy + inside),
+                   "ai_runtime_core_hours": {k: round(v / 3600, 2) for k, v in sorted(rts.items())},
+                   "unmeasured_booked_job_hours": r1(sum(float(h.get("claim_s") or 0) for h in hours) / 3600)}
+
+    # repeat work: the same command on the same commit, run more than once (information only)
+    groups, no_commit = {}, 0
+    for r in released:
+        if not r.get("cmd_key"):
+            continue
+        if not r.get("commit"):
+            no_commit += 1
+            continue
+        g = groups.setdefault((r["cmd_key"], str(r["commit"])[:7]), {"runs": 0, "passed": 0, "minutes": []})
+        g["runs"] += 1
+        g["passed"] += 1 if r.get("outcome") == "ok" else 0
+        g["minutes"].append((_ts(r.get("time")), _num(r.get("held_minutes")) or 0.0))
+    rep = []
+    for (ck, commit), g in groups.items():
+        if g["runs"] < 2:
+            continue
+        mins = [x[1] for x in sorted(g["minutes"])]
+        rep.append({"cmd_key": ck, "commit": commit, "runs": g["runs"], "passed": g["passed"],
+                    "minutes": r1(sum(mins)), "repeat_minutes": r1(sum(mins[1:]))})
+    rep.sort(key=lambda x: -x["repeat_minutes"])
+    repeat_doc = {"groups": len(rep), "repeat_runs": sum(x["runs"] - 1 for x in rep),
+                  "repeat_minutes": r1(sum(x["repeat_minutes"] for x in rep)),
+                  "groups_passed_twice_or_more": sum(1 for x in rep if x["passed"] >= 2),
+                  "runs_without_commit": no_commit, "top": rep[:10],
+                  "meaning": "the same command on the same commit run more than once; information only (the agents "
+                             "own their work)"}
+
+    # what Studio Lock could change, each sized from the data, biggest first
+    recs = []
+    if idle_mem[0] > 0:
+        recs.append({"id": "memory_waits_with_idle_processor", "minutes": r1(idle_mem[0]),
+                     "measure": "%d memory waits, %.0f min, while the processor had room" % (idle_mem[1], idle_mem[0]),
+                     "change": "Book memory closer to each job's measured peak, so more jobs fit beside each other "
+                               "when memory, not the processor, is what runs short."})
+    mo = mrow["missed_opportunities"]
+    if mo["minutes"] > 0:
+        recs.append({"id": "turn_waits_with_room", "minutes": mo["minutes"],
+                     "measure": "%d jobs waited %.0f min only for their turn while memory, cores and graphics all had "
+                                "room" % (mo["jobs"], mo["minutes"]),
+                     "change": "Let a job that fits start ahead of one that can't start yet, instead of keeping "
+                               "the line's order."})
+    quiet_hours = [(hk, w) for hk, w in wait_by_hour.items() if hk in by_hour and
+                   (by_hour[hk].get("cpu_busy_pct") or [None, None])[1] is not None and
+                   by_hour[hk]["cpu_busy_pct"][1] < IDLE_BUSY_PCT]
+    if quiet_hours:
+        idle_ch = sum(max(0.0, float(by_hour[hk].get("seconds") or 0) * float(by_hour[hk].get("cores") or 0)
+                          - float(by_hour[hk].get("busy_core_s") or 0)) for hk, _ in quiet_hours) / 3600
+        qmin = sum(w for _, w in quiet_hours)
+        causes, quiet = {}, {hk for hk, _ in quiet_hours}
+        for a, e, cause, b, wk in segs:
+            for hk, s in _split_by_hour(a, e):
+                if hk in quiet:
+                    causes[cause] = causes.get(cause, 0.0) + s / 60
+        top = ", ".join("%s %.0f min" % kv for kv in sorted(causes.items(), key=lambda kv: -kv[1])[:3])
+        recs.append({"id": "idle_hours_with_waiting_jobs", "minutes": r1(qmin),
+                     "measure": "%d hours with the processor under %d%% busy while jobs waited %.0f min (%.1f idle "
+                                "core-hours); held back by: %s" % (len(quiet_hours), IDLE_BUSY_PCT, qmin, idle_ch,
+                                                                   top or "unknown"),
+                     "change": "Loosen the rule behind the biggest of those causes in quiet hours, when the "
+                               "machine has room to spare."})
+    over, over_gbh, over_cores = 0, 0.0, 0
+    for r in released:
+        mem, peak, held = _num(r.get("mem_gb")), _measured(r, "peak_mem_gb"), _num(r.get("held_minutes"))
+        if mem and peak is not None and held and mem >= OVERBOOK_RATIO * max(peak, 0.01) and \
+                mem - peak >= OVERBOOK_MIN_GB:
+            over += 1
+            over_gbh += (mem - peak) * held / 60
+        cpu, avg = _num(r.get("cpu")), _measured(r, "avg_cores")
+        if cpu and avg is not None and held and cpu >= OVERBOOK_RATIO * max(avg, 0.01) and cpu - avg >= 1:
+            over_cores += 1
+    if over or over_cores:
+        mem_wait = sum(v["minutes"] for k, v in by_cause.items() if k in ("memory", "room"))
+        recs.append({"id": "booked_far_above_use", "minutes": r1(mem_wait),
+                     "measure": "%d runs booked at least %d times the memory they peaked at (%.1f GB-hours booked "
+                                "and unused); %d runs booked at least %d times the cores they used; jobs waited %.0f "
+                                "min for memory or room" % (over, OVERBOOK_RATIO, over_gbh, over_cores, OVERBOOK_RATIO,
+                                                            mem_wait),
+                     "change": "Size these jobs from their measured use sooner (fewer runs before the learned cost "
+                               "counts), so their bookings stop holding room they don't use."})
+    recs.sort(key=lambda x: -x["minutes"])
+    for i, x in enumerate(recs):
+        x["rank"] = i + 1
+    notes = []
+    if sec < 3600:
+        notes.append("Less than an hour of machine readings: the service or the dashboard takes them, once a minute "
+                     "while it runs.")
+    if no_commit and not groups:
+        notes.append("Finished runs carry no commit yet, so repeat work can't be counted.")
+    return {"schema": INSIGHTS_SCHEMA, "kind": "studio-lock-insights", "studio_lock": __version__, "days": days,
+            "from": first_day.isoformat(), "to": now_dt.date().isoformat(), "jobs_per_day": jobs_per_day,
+            "jobs_finished": sum(d["finished"] for d in jobs_per_day), "capacity": capacity, "waits": waits_doc,
+            "outside_load": outside_doc, "machine_days": machine_daily(hours), "repeat_work": repeat_doc,
+            "recommendations": recs, "notes": notes, "intake": insights_intake(rows)}
+
+
+def insights_report(days=14):
+    """The insights for the last `days` days, from this computer's history and machine rollup."""
+    days = max(1, min(366, int(days)))
+    rows = shown_rows(read_history(days=days, tail_bytes=64_000_000))
+    return insights_compute(rows, machine_hours(days), days)
+
+
+def insights(days=14, as_json=False):
+    doc = insights_report(days)
+    if as_json:
+        print(json.dumps(doc, indent=1))
+        return 0
+    c, w, o, rp = doc["capacity"], doc["waits"], doc["outside_load"], doc["repeat_work"]
+    pct = lambda v: "n/a" if v is None else "%d%%" % round(100 * v)   # noqa: E731
+    na = lambda v, f="%.1f": "n/a" if v is None else f % v            # noqa: E731
+    print("Studio Lock insights, %s to %s (%d days; %.1f of %d hours with machine readings)" % (
+        doc["from"], doc["to"], doc["days"], c["hours_sampled"], c["hours_in_window"]))
+    print("  jobs finished: %d; per day: %s" % (doc["jobs_finished"], ", ".join(
+        "%s %d" % (d["day"][5:], d["finished"]) for d in doc["jobs_per_day"])))
+    p, m = c["processor"], c["memory"]
+    print("  processor: %s busy (%s core-hours used, %s idle); booked cores used: %s" % (
+        na(p["busy_pct"], "%.0f%%"), p["busy_core_hours"], p["idle_core_hours"], pct(p["booked_cores_used_share"])))
+    print("  memory: %s GB free on average, lowest %s GB; booked memory used at peak: %s" % (
+        na(m["avail_gb_mean"]), na(m["avail_gb_lowest"]), pct(m["booked_memory_used_share"])))
+    print("  waits: %d jobs waited %.0f min in all; by cause: %s" % (w["waited_jobs"], w["minutes"], ", ".join(
+        "%s %.0f min" % (k, v["minutes"]) for k, v in w["by_cause"].items()) or "none"))
+    print("  load from outside Studio Lock: %s of heavy processor time (bypass rate), %s of all busy time; AI "
+          "runtimes: %s" % (pct(o["bypass_rate"]), pct(o["outside_share"]), ", ".join(
+              "%s %.1f core-hours" % kv for kv in o["ai_runtime_core_hours"].items()) or "none seen"))
+    print("  repeat work (information only): %d commands run again on the same commit, %d extra runs, %.0f min; "
+          "%d of them passed twice or more" % (rp["groups"], rp["repeat_runs"], rp["repeat_minutes"],
+                                               rp["groups_passed_twice_or_more"]))
+    it = doc.get("intake") or {}
+    acc = (it.get("estimate_accuracy") or {}).get("by_layer") or {}
+    if acc or it.get("would") or it.get("did"):
+        print("  AI Intake: estimate error by layer (median): %s; booked but unused at peak: %.1f GB-hours; the "
+              "routing %s: %s" % (", ".join("%s %.0f%% (%d runs)" % (k, v["median_error_pct"], v["runs"])
+                                            for k, v in acc.items()) or "no runs yet",
+                                  (it.get("booked_unused_gb_hours") or {}).get("total") or 0.0,
+                                  "did" if it.get("did") else "would have done",
+                                  ", ".join("%s %d" % kv for kv in (it.get("did") or it.get("would") or {}).items())
+                                  or "nothing different"))
+    if doc["recommendations"]:
+        print("  what Studio Lock could change, biggest first (by the waiting minutes each touches):")
+        for x in doc["recommendations"]:
+            print("    %d. %s (%s)" % (x["rank"], x["change"], x["measure"]))
+    else:
+        print("  nothing for Studio Lock to change in this window.")
+    for n in doc["notes"]:
+        print("  note: " + n)
+    return 0
 
 
 def old_integrations_notice():
@@ -17575,6 +19449,8 @@ def job_width(cfg, h, command=None):
             log_event("width_room_skipped", why="%s: %s" % (type(e).__name__, e))
         if full_by_room:
             width = m["cores"]
+    if _num(h.get("flex_width")):                       # --flex: booked narrower so it could start now
+        width, full_by_room = max(1, min(width, int(h["flex_width"]))), False
     w = {"n": width, "of": m["cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,
          "full_by_room": full_by_room, "vars": {k: str(width) for k in width_vars()}}
     if h.get("gpu_pin"):                                # several cards: the job sees the one it booked
@@ -17784,6 +19660,7 @@ GUARD_RESUME_GAP_SECONDS = 20
 GUARD_EFFECT_SECONDS = 45       # after a pause, the next waits this long: paging a paused job out takes a while
 RUNAWAY_PROCS = 200
 COMMIT_WHY = "the system's commit limit is almost full"
+COMMIT_TIGHT_WHY = "the commit limit is nearly full"
 RELIEF_MINUTES = 10
 RELIEF_QUIET_SECONDS = 30       # a model server counts as idle after this long with almost no processor use
 _RELIEF = {}
@@ -17806,9 +19683,10 @@ def guard_memory():
     fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")      # tests: "...,avail=2,total=64,pressure=critical,swap=3"
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
-        return {"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
-                "pressure": d.get("pressure"), "swap_gb": float(d["swap"]) if "swap" in d else None,
-                "low": d.get("low") == "1"}
+        return dict({"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
+                     "pressure": d.get("pressure"), "swap_gb": float(d["swap"]) if "swap" in d else None,
+                     "low": d.get("low") == "1"}, **{k + "_gb": float(d[k]) for k in ("commit_free", "commit_used",
+                                                                                      "commit_limit") if k in d})
     ms = dict(mem_state(), swap_gb=None, low=False)
     try:
         if IS_WIN:
@@ -17830,15 +19708,35 @@ def guard_memory():
     return ms
 
 
+def commit_numbers(ms, mark):
+    """The measured numbers behind a commit-limit reason (every wait names them): ": 58.2 GB of a 64.0 GB commit
+    limit used (91%, over the 85% mark)", or "" when the reading has none. Never "; " (reasons are joined by it)."""
+    used, lim = _num(ms.get("commit_used_gb")), _num(ms.get("commit_limit_gb"))
+    if used is None and lim and _num(ms.get("commit_free_gb")) is not None:
+        used = max(0.0, lim - ms["commit_free_gb"])
+    if used is None or not lim:
+        return ""
+    return ": %.1f GB of a %.1f GB commit limit used (%.0f%%, over the %d%% mark)" % (used, lim, 100 * used / lim,
+                                                                                     mark)
+
+
+def commit_why(why):
+    """Is this one reason (or every reason of a "; " joined list) about the commit limit alone?"""
+    parts = [x for x in (why or "").split("; ") if x]
+    return bool(parts) and all(x.startswith((COMMIT_WHY, COMMIT_TIGHT_WHY)) for x in parts)
+
+
 def pressure_level(ms, st, tnow):
     """("normal" | "tight" | "critical", why or None). Swap growth counts too: the pressure level alone has been
     seen to stay "normal" while a Mac swapped itself to a standstill."""
     crit, tight = [], []
     commit = IS_WIN and ms.get("commit_free_gb") is not None    # Windows' pressure is how full the commit limit is
     if ms.get("pressure") == "critical":
-        crit.append(COMMIT_WHY if commit else "the system reports critical memory pressure")
+        crit.append(COMMIT_WHY + commit_numbers(ms, COMMIT_CRITICAL_PCT) if commit else
+                    "the system reports critical memory pressure")
     elif ms.get("pressure") == "warning":
-        tight.append("the commit limit is nearly full" if commit else "the system reports memory pressure")
+        tight.append(COMMIT_TIGHT_WHY + commit_numbers(ms, COMMIT_TIGHT_PCT) if commit else
+                     "the system reports memory pressure")
     if ms.get("low"):
         crit.append("Windows reports low memory")
     tot, av = ms.get("total_gb"), ms.get("avail_gb")
@@ -17855,7 +19753,7 @@ def pressure_level(ms, st, tnow):
             crit.append("swap grew %.1f GB in a minute" % grew)
         elif grew >= 0.25:
             tight.append("swap grew %.1f GB in a minute" % grew)
-    crit.sort(key=lambda w: w == COMMIT_WHY)            # commit last: alone it only holds new starts (pausing a job
+    crit.sort(key=commit_why)                           # commit last: alone it only holds new starts (pausing a job
     return ("critical" if crit else "tight" if tight else "normal"), "; ".join(crit or tight) or None   # never
     #                                                     lowers the commit charge)
 
@@ -18184,17 +20082,19 @@ def _guard_tick(force, startup, cfg, own=False):
                   **({"helped": mb > before} if mb is not None and before is not None else {}))
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
     waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
-    commit_only = (why or "") in (COMMIT_WHY, "the commit limit is nearly full")   # pausing never lowers commit
+    commit_only = commit_why(why)                       # pausing never lowers commit
     if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (
             fast and level != "normal" and not commit_only)):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
                  if h["id"] not in paused and h["id"] not in guard_allowed()]            # job that grows
         if cands:
-            def rank(h):
-                r = growth(h["id"])[0]
-                return (bool(h.get("gpu")), r <= 0.05, LEVELS.index(level_of(h, pr)[0]), -r,
-                        -float(h.get("mem_gb") or 0))
-            v = min(cands, key=rank)
+            routed = intake_routing_on(cfg, pr)         # --pausable no: another job is paused first (still never
+            v = guard_pick(cands, lambda h: growth(h["id"])[0], pr, routed)   # stopped); off: only written down
+            if not routed:
+                alt = guard_pick(cands, lambda h: growth(h["id"])[0], pr, True)
+                if alt is not v:
+                    intake_would("pause_other", v, "%s's %r said --pausable no; %s's %r would be paused instead" % (
+                        v.get("owner"), v.get("job"), alt.get("owner"), alt.get("job")), instead=alt.get("job"))
             r, n = growth(v["id"])
             reason = "the computer was critically short of memory (%s) and this job %s" % (
                 why or "its processes multiplied", "added %d processes in a minute" % n if v in fast else
@@ -18234,6 +20134,17 @@ def _guard_tick(force, startup, cfg, own=False):
         write_json(person_path("paused.json"), {"items": keep})
     write_json(person_path("guard.json"), st)
     return st, marks
+
+
+def guard_pick(cands, rate, pr, routed=False):
+    """The job the memory guard pauses: graphics jobs last, then the ones not growing, then by priority (lowest
+    first), fastest growing, largest. While intake_routing is on, a job that said --pausable no comes after every
+    other (it can still be paused when it is the only one: the guard never stops a job). `rate(h)`: GB a minute."""
+    def rank(h):
+        r = rate(h)
+        return ((routed and bool(h.get("pausable_no"))), bool(h.get("gpu")), r <= 0.05,
+                LEVELS.index(level_of(h, pr)[0]), -r, -float(h.get("mem_gb") or 0))
+    return min(cands, key=rank)
 
 
 def _relief_sample(t, st, tnow):
@@ -20606,6 +22517,23 @@ object per Studio Lock line.
 When you know them, say which tool, model and effort level you are, so the person can compare agents on real
 numbers: --agent codex --model gpt-5 --effort high (or STUDIO_LOCK_AGENT, STUDIO_LOCK_MODEL, STUDIO_LOCK_EFFORT).
 
+The AI Intake Form: tell Studio Lock what you know when you ask for a turn (run, start, claim, or the MCP tool's
+fields of the same names). Every field is optional, a job is never refused for leaving one out, and the reply names
+what was missing.
+  --mem GB, --gpu-mem GB     memory and graphics memory the job will use
+  --minutes N                how long it will run
+  --estimate guess|measured  whether those numbers are guesses or measured
+  --model-file PATH          a local AI model file or folder the job loads (repeatable); only its size on disk is read
+  --blocking none|step|project   what waits on this job: nothing, your next step, or all your work in this project.
+                             It is checked: a "project" job is trusted less if you start other Studio Lock work in
+                             that project while it waits
+  --flex WIDTH               it may run that many cores wide (narrower) to start sooner
+  --pausable yes|no          yes: it may be paused (never stopped) for the person's urgent work; no: if memory runs
+                             critically short, another job is paused first
+  --ready-by HH:MM, --agent, --model, --effort   as above
+Studio Lock learns from what really happens: your numbers are checked against the measured ones, per agent and
+project, and the person sees how close they came.
+
 Integrating with a dashboard ("put Studio Lock on my dashboard"): read INTEGRATE.md first (beside this file, or
 https://github.com/karimabaz/studio-lock/blob/main/INTEGRATE.md). Studio Lock runs no integration code: dashboards
 read it. `report` prints it (JSON, or --format prometheus or text); `report --where` names report.json and report.prom,
@@ -20684,10 +22612,37 @@ the computer stays usable. Below, `studio_lock` stands for `{how}`.
   --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
 - Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
   `studio_lock setup` and start a new session; never run the job some other way to get around it.
+- The AI Intake Form: tell Studio Lock what you know when you ask for a turn. Every field is optional, a job is
+  never refused for leaving one out, and the reply names what was missing: `--mem GB` and `--gpu-mem GB` (memory the
+  job will use), `--minutes N`, `--estimate guess|measured` (are those numbers guesses or measured?), `--model-file
+  PATH` (a local AI model the job loads, repeatable; only its size on disk is read), `--blocking none|step|project`
+  (what waits on this job: nothing, your next step, or all your work in this project; it is checked, so say project
+  only when you will start nothing else there meanwhile), `--flex WIDTH` (it may run that many cores wide to start
+  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
 another agent's job or get around a busy answer: those belong to the person at this computer."""
+
+SETUP_GUIDE_V3 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
+(builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
+the computer stays usable. Below, `studio_lock` stands for `{how}`.
+
+- `studio_lock run -- <command>` runs the command when there is room, with its own output and exit code. Exit 75
+  means busy: read the reason it prints, do other work, then run the same command again later.
+- `studio_lock start -- <command>` returns at once with a ticket, and the job runs by itself when its turn comes.
+  Then `studio_lock ticket status <ticket> --wait 40` (exit 75: not finished yet, ask again). Never start the same
+  command twice while its ticket waits or runs.
+- `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
+- `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
+  makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
+  --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
+- Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
+  `studio_lock setup` and start a new session; never run the job some other way to get around it.
+
+Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
+Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
+another agent's job or get around a busy answer: those belong to the person at this computer."""   # setup's text of Dec 17 and 18, 2026 (recognized and refreshed)
 
 SETUP_GUIDE_V2 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
 (builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
@@ -20916,7 +22871,7 @@ def setup_is_template(fmt, text):
     it. Line endings don't matter."""
     if fmt not in _TEMPLATES:
         rows = []
-        for guide in (SETUP_GUIDE, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
+        for guide in (SETUP_GUIDE, SETUP_GUIDE_V3, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
             g = guide.format(how=_HOW_SLOT)
             if fmt == "block":
                 t = "\n".join([SETUP_BLOCK_BEGIN] + ("## Studio Lock: this computer is shared\n\n" + g).split("\n") +
@@ -26057,8 +28012,21 @@ def main(argv=None):
                        "is away or the computer is idle, never several at once")
         p.add_argument("--ready-by", help="when the result is needed (HH:MM, or a date and time); it moves up as "
                        "the time nears")
-        p.add_argument("--pausable", action="store_true", help="may be paused (never stopped) while the person's "
-                       "High or Urgent work needs the room; it resumes by itself (overnight jobs are pausable)")
+        p.add_argument("--pausable", nargs="?", const=True, metavar="yes|no", help="yes (or the flag alone): may "
+                       "be paused (never stopped) while the person's High or Urgent work needs the room; it resumes by "
+                       "itself (overnight jobs are pausable). no: if memory runs critically short, the memory guard "
+                       "pauses another job first")
+        # The AI Intake Form (Dec 17, 2026): every field is optional; a job is never refused for leaving one out.
+        p.add_argument("--gpu-mem", dest="gpu_mem", type=_count(float, "--gpu-mem", 0.0), metavar="GB",
+                       help="graphics memory in GB the job will use, if you know it")
+        p.add_argument("--estimate", choices=INTAKE_ESTIMATES, help="whether your --mem, --gpu-mem and --minutes "
+                       "are a guess or were measured")
+        p.add_argument("--model-file", dest="model_file", action="append", metavar="PATH", help="a local AI model "
+                       "file (or folder) the job loads (repeatable); Studio Lock reads only its size on disk")
+        p.add_argument("--blocking", choices=INTAKE_BLOCKING, help="what waits on this job: none (you have other "
+                       "work), step (your next step), project (all your work in this project)")
+        p.add_argument("--flex", type=_count(int, "--flex", 1), metavar="WIDTH", help="the job may run this many "
+                       "cores wide (narrower) to start sooner")
         p.add_argument("--agent", dest="report_agent", metavar="TOOL", help="the agent tool you are (claude, codex, "
                        "antigravity...), for the person's comparisons (default: $STUDIO_LOCK_AGENT, else detected)")
         p.add_argument("--model", dest="report_model", help="the model you run on, if you know it (default: "
@@ -26107,6 +28075,7 @@ def main(argv=None):
                             "                             (an owner or type level applies to any job that names it)\n"
                             "set hours 22-6 LEVEL         a level for jobs waiting in those hours\n"
                             "set ready-by LEVEL           a level for jobs within an hour of their ready-by time\n"
+                            "set size NAME GB             pin a waiting job's memory size (wins over every estimate)\n"
                             "clear KIND [KEY]             remove one\n"
                             "mode auto|my-order           Auto scores every job; My order uses only your values\n"
                             "nudge FIRST --before SECOND  move one waiting job ahead of another (and teach Auto)\n"
@@ -26143,7 +28112,9 @@ def main(argv=None):
     for name, what in (("presence", "notice when you are at the computer (on) and keep more for you; new starts only"),
                        ("observe", "observe-only: write down what Studio Lock would do by itself, do none of it "
                                    "(until 72h, 3d or a date: then it goes live by itself)"),
-                       ("width", "size each job's worker count to its share (on), or leave every tool's own")):
+                       ("width", "size each job's worker count to its share (on), or leave every tool's own"),
+                       ("intake-routing", "let the AI Intake Form change the order, holds, --flex and --pausable no "
+                                          "(on, the default), or only write down what it would do (off)")):
         x = sub.add_parser(name, help=what + " (confirmed at your terminal)")
         x.add_argument("value", choices=["on", "off", "until"] if name == "observe" else ["on", "off"])
         if name == "observe":
@@ -26236,7 +28207,12 @@ def main(argv=None):
     mt.add_argument("--by", choices=METRIC_GROUPINGS, default="owner",
                     help="one row per owner (the project an agent works on) next to the combined row; or per project, "
                     "agent tool, model, effort level, or agent_model (all three) to compare agents")
-    ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, no times, no secrets)")
+    ins = sub.add_parser("insights", help="what the machine produced, what sat idle, why jobs waited, and what Studio "
+                                         "Lock could change to raise output (from the history and the machine rollup; "
+                                         "computed here, sent nowhere)")
+    ins.add_argument("--days", type=_count(int, "--days", 1), default=14)
+    ins.add_argument("--json", action="store_true", help="one JSON document (\"schema\": 1, docs/METRICS.md)")
+    ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, daily totals, no secrets)")
     ex.add_argument("--month", required=True, help="YYYY-MM")
     ex.add_argument("--out", help="where to write it (default: ~/.studio-lock/exports/)")
     ht = sub.add_parser("heat", help="heat and fan readings this computer gives (Windows for now), and what is "
@@ -26320,6 +28296,9 @@ def main(argv=None):
             a.ready_by = parse_ready_by(a.ready_by)
         except ValueError as e:
             ap.error(str(e))
+    if a.cmd in ("run", "start", "claim"):
+        pausable_flag(a)                                # --pausable phone: the flag alone, then a device name
+        a.intake, a.intake_notes = intake_from(a)       # before zero_flags fills in --minutes from the history
     if a.cmd in ("status", "report", "service", "dashboard", "integrate"):
         old_integrations_notice()
     if a.cmd == "_runner":
@@ -26356,6 +28335,8 @@ def main(argv=None):
         return bench_command(a)
     if a.cmd == "guard":
         return guard_command(a)
+    if a.cmd == "intake-routing":
+        return setting_command("intake_routing", a.value)
     if a.cmd in ("presence", "observe", "width"):
         until = None
         if a.value == "until" or getattr(a, "when", None):
@@ -26367,8 +28348,8 @@ def main(argv=None):
     if a.cmd == "priority":
         w = list(a.words)
         a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)
-        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "type", "hours", "ready-by"):
-            ap.error("priority %s takes job, owner, type, hours or ready-by" % a.action)
+        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "type", "hours", "ready-by", "size"):
+            ap.error("priority %s takes job, owner, type, hours, ready-by or size" % a.action)
         if a.action == "mode" and a.value not in ("auto", "my-order"):
             ap.error("priority mode auto or my-order")
         if a.action == "stuck-after" and not (a.value == "off" or re.match(r"^\d+(\.\d+)?$", a.value or "")):
@@ -26401,6 +28382,7 @@ def main(argv=None):
         ap.error("--owner is required (or set STUDIO_LOCK_OWNER)")
     if a.cmd in ("claim", "run", "start"):
         service_autostart()                             # this login only; never in the way of the job
+        intake_say(a)
     try:
         if a.cmd == "status":
             text, s = status_text(cfg)
@@ -26519,6 +28501,8 @@ def main(argv=None):
             return history(a.days, a.by)
         if a.cmd == "metrics":
             return metrics(a.days, a.json, a.by)
+        if a.cmd == "insights":
+            return insights(a.days, a.json)
         if a.cmd == "export":
             return export_month(a.month, a.out)
         if a.cmd == "selftest":
@@ -26909,6 +28893,8 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
   .ho-tab td { border: 0; padding: 0; }
   .ho-tab td[data-l] { grid-column: 1 / -1; display: grid; grid-template-columns: 118px minmax(0, 1fr); align-items: center; gap: 10px; color: var(--soft); font-size: 13px; }
   .ho-tab td[data-l]::before { content: attr(data-l); }
+  .ho-tab.ai td[data-l] { grid-template-columns: minmax(0, 1fr) auto; }
+  .ho-tab.ai td[data-l]::before { text-align: left; }
   .ho-bar { min-width: 0; }
 }
 .bu-head, .bu-row { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.5fr) minmax(0, 1.5fr) minmax(0, 1fr); gap: 6px 22px; align-items: center; }
@@ -26960,6 +28946,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 .rec-grid p { font-size: 14px; color: var(--soft); overflow-wrap: anywhere; }
 .rec-grid .sug p { color: var(--ink); }
 .rec .foot { margin-top: 12px; }
+.card h3.sub { font-size: 15px; font-weight: 720; margin: 0 0 8px; }
 @media (max-width: 860px) { .rec-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* History */
@@ -27118,8 +29105,8 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 </section>
 
 <section data-view="recommendations" aria-label="Recommendations" hidden>
-  <div class="range"><p id="rec-range">What Studio Lock could change in its own settings, ranked by what it measured.</p></div>
-  <div class="rec-sec"><h2>Studio Lock could change these</h2><p>Its own settings only, each with the size it measured.</p></div>
+  <div class="range"><p id="rec-range">What Studio Lock could change in its own rules, ranked by what it measured.</p></div>
+  <div class="rec-sec"><h2>Studio Lock could change these</h2><p>Changes to Studio Lock itself, each with the size it measured.</p></div>
   <ol class="recs" id="recs"></ol>
 </section>
 
@@ -27175,7 +29162,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 "use strict";
 const TOKEN = "__TOKEN__", SESSION = "__SESSION__", CHECK = "__CHECK__";   /* this page's own session and check code: in memory only */
 const VIEWS = { overview: "Overview", insights: "Insights", recommendations: "Recommendations", history: "History" };
-const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock could change in its own settings, ranked, each with the size it measured.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
+const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock could change in its own rules, ranked, each with the size it measured.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
 const FLOOR = ["overview", "running", "line"];   /* what runs and who waits can never be hidden */
 const CARDS = { bench: "The bench", running: "Running", line: "The line", devices: "Devices and tools", agents: "Agents", week: "Last 7 days", phone: "Your phone" };
 const PLACE = { bench: "ov-top", running: "ov-top", line: "ov-left" };   /* every other card goes in the side column */
@@ -27837,28 +29824,32 @@ if (REMOTE) {
   if (m) pairWith(m[1]); else if (!DEVICE) gate(); else showMe();
 }
 
-/* ---------- Insights and Recommendations: /api/insights (measured), and /api/details (heat, booked vs used) ---------- */
-let insDays = 7, insights = undefined, details = null, insBusy = false;
-const pick = (o, ...ks) => { for (const k of ks) if (o && typeof o === "object" && o[k] != null) return o[k]; return null; };
-const rowsOf = (x) => Array.isArray(x) ? x.filter((r) => r && typeof r === "object") : x && typeof x === "object" ? Object.entries(x).map(([k, v]) => v && typeof v === "object" && !Array.isArray(v) ? Object.assign({ name: k }, v) : { name: k, value: v }) : [];
-const words = (k) => cap(String(k).replace(/_/g, " "));
-function says(v) {   /* any measured value, as short text: numbers rounded, objects by their own text or value and unit */
-  if (v == null) return "";
-  if (typeof v === "number") return fmt1(v);
-  if (typeof v === "string") return v;
-  if (typeof v === "boolean") return v ? "yes" : "no";
-  if (typeof v === "object") { const t = pick(v, "text", "label", "words"); if (t != null) return String(t); const n = pick(v, "value", "amount", "size"); return n != null ? says(n) + (v.unit ? " " + v.unit : "") : ""; }
-  return String(v);
-}
-function hoursOf(r) { const h = num(pick(r, "hours")); if (h != null) return h; const m = num(pick(r, "minutes", "wait_minutes", "waited_minutes")); return m != null ? m / 60 : null; }
+/* ---------- Insights and Recommendations: /api/insights (measured; its fields are in docs/METRICS.md), and /api/details (heat, booked vs used) ---------- */
+let insDays = 7, insights = undefined, details = null, insBusy = false, insEver = false;
+const CAUSES = { memory: "Memory", processor: "Processor", graphics: "Graphics card", room: "Room on the bench", disk: "Disk space", queue: "Their turn in the line", overnight: "Waiting for the night", person: "You were using the PC", lockdown: "Lockdown", device_down: "A device was down", device_taken: "A device was in use", other: "Other reasons", unrecorded: "Reason not recorded" };
+const WOULD = { start: "start a job sooner", wait: "hold a job back", hold: "hold room for a blocked project", flex: "start a job narrower (--flex)", pause_other: "pause another job" };
+const REC_TITLES = { memory_waits_with_idle_processor: "Memory ran short while the processor had room", turn_waits_with_room: "Jobs waited for their turn while there was room", idle_hours_with_waiting_jobs: "Quiet hours while jobs waited", booked_far_above_use: "Jobs booked far more than they used" };
+const OUTSIDE_HEAVY = "Heavy load outside Studio Lock's measured jobs (includes claims and the agents' own tools)";
+const share = (x) => x == null ? "n/a" : Math.round(100 * x) + "%";
+const hrs = (h) => h == null ? "?" : fmt1(h) + " h";
+const ents = (o) => o && typeof o === "object" && !Array.isArray(o) ? Object.entries(o) : [];
+const dayLabel = (day, opt) => { const d = new Date(day + "T12:00:00"); return isNaN(d) ? day : d.toLocaleDateString([], opt || { weekday: "short" }); };
 $("ins-days").addEventListener("click", (e) => { const b = e.target.closest("button[data-days]"); if (!b) return; insDays = +b.dataset.days; for (const x of $("ins-days").children) x.setAttribute("aria-pressed", String(x === b)); loadInsights(); });
+function dayOfData(d) {   /* a day of measurements: a day of machine readings, or finished jobs on two days */
+  const c = d.capacity || {}, seen = new Set();
+  for (const r of d.jobs_per_day || []) if (r.finished) seen.add(r.day);
+  for (const r of d.machine_days || []) if (r.hours_sampled) seen.add(r.day);
+  return (num(c.hours_sampled) || 0) >= 0.9 * Math.min(24, num(c.hours_in_window) || 24) || seen.size >= 2;
+}
 async function loadInsights() {
   if (insBusy) return; insBusy = true;
   const [a, b] = await Promise.all([
     api("/api/insights?days=" + insDays).then((r) => r.ok ? r.json() : null).catch(() => null),
     api("/api/details?days=" + insDays).then((r) => r.ok ? r.json() : null).catch(() => null)]);
   insBusy = false;
-  insights = a && typeof a === "object" && !Array.isArray(a) ? a : null; details = b;
+  const ok = a && typeof a === "object" && a.kind === "studio-lock-insights" && a.capacity && a.waits;
+  if (ok && dayOfData(a)) insEver = true;
+  insights = ok && insEver ? a : null; details = b;
   renderInsights(); renderRecs();
 }
 function card(title, sub, tip) {
@@ -27878,77 +29869,152 @@ function bars(rows, label, value, detail, color) {   /* one bar per row, scaled 
   }
   return box;
 }
-function kvList(o) {
+function kvList(pairs) {   /* [[label, value], ...] */
   const ul = el("ul", "kv");
-  for (const r of rowsOf(o)) { const li = el("li"); li.append(el("span", null, says(pick(r, "label", "what", "name")) || "?"), el("b", null, says(pick(r, "text", "value", "percent", "pct", "hours", "count")))); ul.append(li); }
+  for (const [k, v] of pairs) { const li = el("li"); li.append(el("span", null, k), el("b", null, v)); ul.append(li); }
   return ul;
 }
+const stat = (k, v, dsc, cls) => { const x = el("div", "stat"); x.append(el("div", "k", k), el("div", "v" + (cls ? " " + cls : ""), v)); if (dsc) x.append(el("div", "d", dsc)); return x; };
 function renderInsights() {
   const box = $("ins-measured"); box.replaceChildren();
   const d = details, jobs = d ? d.jobs : null;
   $("ins-range").replaceChildren("Over the ", el("strong", null, insDays === 1 ? "last 24 hours" : "last " + insDays + " days"), jobs != null ? ": " + jobs.toLocaleString() + " finished jobs." : ".");
   renderDetails();
   if (!insights) {
-    const c = el("section", "card waiting-note"); c.append(el("strong", null, "Insights appear after a day of measurements"), el("p", null, "Jobs per day, busy and idle time, waits by cause, outside load and repeat work show here once Studio Lock has measured a full day. Heat, booked against used, leftovers and disk space are below."));
+    const c = el("section", "card waiting-note"); c.append(el("strong", null, "Insights appear after a day of measurements"), el("p", null, "Jobs per day, busy and idle time, waits by cause, outside load, repeat work and the AI Intake Form show here once Studio Lock has measured a full day. Heat, booked against used, leftovers and disk space are below."));
     box.append(c); return;
   }
-  const grid = el("div", "ins");
-  const perDay = rowsOf(pick(insights, "jobs_per_day", "per_day", "daily"));
+  const I = insights, grid = el("div", "ins"), cap_ = I.capacity, w = I.waits, o = I.outside_load || {};
+  /* jobs per day */
+  const perDay = (I.jobs_per_day || []).slice(-31);
   if (perDay.length) {
-    const c = card("Jobs per day", null, "Finished jobs each day, failures in red."), cols = el("div", "days"), most = Math.max(1, ...perDay.map((r) => num(pick(r, "jobs", "count", "value")) || 0));
-    for (const r of perDay.slice(-31)) {
-      const n = num(pick(r, "jobs", "count", "value")) || 0, f = num(pick(r, "failed", "failures")) || 0, w = el("div"), col = el("div", "col"), bad = el("i");
+    const c = card("Jobs per day", I.jobs_finished.toLocaleString() + " finished", "Finished jobs each day; the red part failed or was stopped."), cols = el("div", "days"), most = Math.max(1, ...perDay.map((r) => r.finished || 0));
+    for (const r of perDay) {
+      const n = r.finished || 0, f = (r.failed || 0) + (r.stopped || 0), x = el("div"), col = el("div", "col"), bad = el("i");
       col.style.height = (100 * n / most) + "%"; bad.style.height = (n ? 100 * f / n : 0) + "%"; col.append(bad);
-      const day = String(pick(r, "day", "date", "name") || ""), dt = new Date(day + (day.length === 10 ? "T12:00:00" : ""));
-      col.title = n + " jobs" + (f ? ", " + f + " failed" : "") + " on " + day;
-      w.append(col, el("small", null, isNaN(dt) ? day : dt.toLocaleDateString([], { weekday: "short" })));
-      cols.append(w);
+      col.title = n + " jobs" + (f ? ", " + f + " failed or stopped" : "") + ", " + hrs(r.job_hours) + " booked, " + hrs(r.core_hours) + " of processor time on " + r.day;
+      x.append(col, el("small", null, perDay.length > 10 ? dayLabel(r.day, { day: "numeric" }) : dayLabel(r.day)));
+      cols.append(x);
     }
     c.append(cols); grid.append(c);
   }
-  const bi = pick(insights, "busy_vs_idle", "busy_idle", "utilization");
-  if (bi && typeof bi === "object") {
-    const c = card("Busy vs idle", null, "How much of the time agent jobs kept this computer busy."), s2 = el("div", "split2");
-    let busy = num(pick(bi, "busy_pct", "busy_percent", "busy")), bh = num(pick(bi, "busy_hours")), ih = num(pick(bi, "idle_hours"));
-    if ((busy == null || busy > 100) && bh != null && ih != null && bh + ih > 0) busy = 100 * bh / (bh + ih);
-    const stat = (k, v, dsc, cls) => { const x = el("div", "stat"); x.append(el("div", "k", k), el("div", "v" + (cls ? " " + cls : ""), v)); if (dsc) x.append(el("div", "d", dsc)); return x; };
-    if (busy != null) s2.append(stat("Busy", Math.round(busy) + "%", bh != null ? fmt1(bh) + " h with jobs running" : ""));
-    if (ih != null) s2.append(stat("Idle", fmt1(ih) + " h", "nothing booked"));
-    c.append(s2);
-    const rest = rowsOf(bi).filter((r) => !["busy_pct", "busy_percent", "busy", "busy_hours", "idle_hours"].includes(r.name));
-    if (rest.length) c.append(kvList(rest));
+  /* busy vs idle: what the machine had and used (the rollup), and what jobs booked and used (the history) */
+  {
+    const p = cap_.processor || {}, m = cap_.memory || {};
+    const c = card("Busy vs idle", "from " + fmt1(cap_.hours_sampled) + " of " + cap_.hours_in_window + " hours measured", "How busy this computer was while Studio Lock measured it, and how much of what jobs booked they really used."), s2 = el("div", "split2");
+    s2.append(stat("Processor busy", p.busy_pct == null ? "n/a" : Math.round(p.busy_pct) + "%", fmt1(p.busy_core_hours) + " core-hours used, " + fmt1(p.idle_core_hours) + " idle, on " + p.cores + " cores"));
+    s2.append(stat("Memory in use", m.used_pct_mean == null ? "n/a" : Math.round(m.used_pct_mean) + "%", m.avail_gb_mean == null ? "no memory readings yet" : gb(m.avail_gb_mean) + " free on average, lowest " + gb(m.avail_gb_lowest) + (m.total_gb ? " of " + gb(m.total_gb) : "")));
+    c.append(s2, kvList([["Booked cores actually used", share(p.booked_cores_used_share)], ["Booked memory used at peak", share(m.booked_memory_used_share)], ["Free memory over the window", fmt1(m.idle_gb_hours) + " GB-hours"]]));
     grid.append(c);
   }
-  const waits = rowsOf(pick(insights, "waits_by_cause", "waits", "wait_causes"));
-  if (waits.length) {
-    const c = card("Waits by cause", null, "Why jobs waited, in hours, most first.");
-    const rows = waits.map((r) => Object.assign({}, r, { __h: hoursOf(r) || 0 })).sort((a, b) => b.__h - a.__h);
-    for (const r of rows) { r.__shown = fmt1(r.__h) + " h"; const n = num(pick(r, "jobs", "count")); r.__sub = n != null ? n + " jobs" : ""; }
-    c.append(bars(rows, (r) => says(pick(r, "label", "cause", "name", "why")), (r) => r.__h, (r) => says(pick(r, "detail", "note", "example")), () => "var(--amber)"));
+  /* waits by cause */
+  {
+    const c = card("Waits by cause", w.waited_jobs ? w.waited_jobs.toLocaleString() + " jobs, " + mins(w.minutes) : "no waits", "Why jobs waited, in minutes, most first. A wait's time is split by the reason that held at each moment.");
+    const rows = ents(w.by_cause).map(([k, v]) => ({ cause: k, minutes: v.minutes, waits: v.waits, __shown: mins(v.minutes) || "0 min", __sub: v.waits + (v.waits === 1 ? " wait" : " waits") }));
+    if (rows.length) c.append(bars(rows, (r) => CAUSES[r.cause] || cap(r.cause.replace(/_/g, " ")), (r) => r.minutes, null, (r) => ["queue", "overnight"].includes(r.cause) ? "var(--o5)" : "var(--amber)"));
+    else c.append(el("p", "empty", "No job waited in this window."));
+    const t = w.turn_waits_with_room || {};
+    const foot = [];
+    if (w.longest_minutes) foot.push("The longest wait was " + mins(w.longest_minutes) + ".");
+    if (t.minutes) foot.push(t.jobs + " jobs waited " + mins(t.minutes) + " only for their turn while memory, cores and graphics all had room.");
+    if (foot.length) c.append(el("p", "note", foot.join(" ")));
     grid.append(c);
   }
-  const out = pick(insights, "outside_load", "outside", "other_load");
-  if (out != null) {
-    const c = card("Outside load", null, "Load on this computer from programs Studio Lock didn't start.");
-    if (typeof out === "object") c.append(kvList(out)); else c.append(el("p", null, says(out)));
+  /* load from outside Studio Lock: an upper bound, never called anything stronger */
+  {
+    const c = card("Outside load", null, "Processor time from programs Studio Lock didn't measure as one of its jobs. It includes claims (booked, not measured) and the agents' own tools, such as editors and language servers."), s2 = el("div", "split2");
+    s2.append(stat(OUTSIDE_HEAVY, share(o.bypass_rate), fmt1(o.outside_heavy_core_hours) + " core-hours of heavy processor time"));
+    s2.append(stat("All load outside Studio Lock's measured jobs", share(o.outside_share), fmt1(o.outside_core_hours) + " of " + fmt1((o.outside_core_hours || 0) + (o.inside_core_hours || 0)) + " core-hours"));
+    const kv = [["Measured jobs", fmt1(o.inside_core_hours) + " core-hours"], ["Claims (booked, not measured)", hrs(o.unmeasured_booked_job_hours)]];
+    for (const [k, v] of ents(o.ai_runtime_core_hours)) kv.push([k, fmt1(v) + " core-hours"]);
+    c.append(s2, kvList(kv));
     grid.append(c);
   }
-  const rep = rowsOf(pick(insights, "repeat_work", "repeats", "repeated"));
-  if (rep.length) {
-    const c = card("Repeat work", null, "The same job run again and again, with the time it took.");
-    const rows = rep.map((r) => Object.assign({}, r, { __m: (hoursOf(r) || 0) * 60 }));
-    for (const r of rows) { const n = num(pick(r, "runs", "count", "times")); r.__shown = n != null ? n + " runs" : mins(r.__m); r.__sub = r.__m ? mins(r.__m) : ""; }
-    c.append(bars(rows, (r) => says(pick(r, "job", "label", "name", "command")), (r) => num(pick(r, "runs", "count", "times")) || r.__m, (r) => says(pick(r, "owner", "project")), (r) => pick(r, "owner", "project") ? colorOf(pick(r, "owner", "project")) : "var(--o5)"));
+  /* by day, from the machine rollup */
+  const md = (I.machine_days || []).filter((r) => r.hours_sampled);
+  if (md.length) {
+    const c = card("Day by day", "processor busy", "Each day this computer was measured: how busy the processor was, free memory, and heavy load outside Studio Lock's measured jobs.");
+    const rows = md.slice(-14).map((r) => Object.assign({}, r, { __shown: r.busy_pct == null ? "n/a" : Math.round(r.busy_pct) + "%", __sub: hrs(r.hours_sampled) + " measured" }));
+    c.append(bars(rows, (r) => dayLabel(r.day, { weekday: "short", month: "short", day: "numeric" }), (r) => r.busy_pct, (r) => (r.mem_avail_gb_mean != null ? gb(r.mem_avail_gb_mean) + " free on average" : "no memory readings") + ", heavy outside load " + share(r.bypass_rate), () => "var(--o1)"));
     grid.append(c);
   }
-  if (!grid.children.length) grid.append(el("p", "empty", "Nothing measured in this window yet."));
+  /* repeat work: information only */
+  {
+    const rp = I.repeat_work || {}, c = card("Repeat work", "information only", "The same command on the same commit run more than once. Information only: the agents own their work, and Studio Lock never changes a job for it.");
+    c.append(el("p", "lede", "The same command on the same commit, run more than once. Information only: the agents own their work."));
+    if (rp.groups) {
+      const s2 = el("div", "split2");
+      s2.append(stat("Extra runs", (rp.repeat_runs || 0).toLocaleString(), "of " + rp.groups + " commands, " + mins(rp.repeat_minutes) + " in all"), stat("Passed twice or more", String(rp.groups_passed_twice_or_more || 0), "commands that passed and ran again on the same commit"));
+      const rows = (rp.top || []).map((r) => Object.assign({}, r, { __shown: r.runs + " runs", __sub: mins(r.repeat_minutes) + " again" }));
+      c.append(s2, bars(rows, (r) => r.cmd_key, (r) => r.repeat_minutes, (r) => "commit " + r.commit + ", passed " + r.passed + " of " + r.runs, () => "var(--o5)"));
+    } else c.append(el("p", "empty", rp.runs_without_commit ? "Finished runs carry no commit yet, so repeat work can't be counted." : "No command ran twice on the same commit."));
+    grid.append(c);
+  }
+  /* the AI Intake Form */
+  grid.append(intakeCard(I.intake || {}));
+  if (I.notes && I.notes.length) { const n = el("div", "wide"); for (const x of I.notes) n.append(el("p", "note", x)); grid.append(n); }
   box.append(grid);
+}
+function intakeCard(it) {
+  const c = card("AI Intake Form", "what each AI said against what was measured", "How close each AI's own claims came to what Studio Lock measured, memory booked but not used, minutes each project was blocked, and what the Intake's routing would have done."); c.classList.add("wide");
+  const acc = ents((it.estimate_accuracy || {}).by_agent), unused = it.booked_unused_gb_hours || {}, blocked = ents((it.blocked_minutes || {}).by_project);
+  const would = ents(it.would), did = ents(it.did);
+  if (!acc.length && !unused.total && !blocked.length && !would.length && !did.length) { c.append(el("p", "empty", "No AI used the Intake Form in this window.")); return c; }
+  const parts = el("div", "ins");
+  const sub = (title, tip) => { const s = el("div"), h = el("h3", "sub", title); if (tip) h.dataset.tip = tip; s.append(h); parts.append(s); return s; };
+  /* estimate accuracy per AI */
+  const a = sub("Estimate accuracy per AI", "Measured use over what each AI said (1.0x is exact). Claimed too low: runs that used more than the AI said.");
+  if (acc.length) {
+    const t = el("table", "ho-tab ai"), head = el("thead"), hr = el("tr"), tb = el("tbody");
+    for (const [x, cls] of [["AI"], ["Memory used vs said", "num"], ["Said too low", "num"], ["Time taken vs said", "num"]]) hr.append(el("th", cls || null, x));
+    head.append(hr); t.append(head, tb);
+    const ratio = (x, n) => x == null ? "no claims" : fmt1(x) + "x (" + n + (n === 1 ? " claim)" : " claims)");
+    for (const [ai, v] of acc) {
+      const tr = el("tr"), cell = (lab, text) => { const td = el("td", "num", text); td.dataset.l = lab; return td; };
+      tr.append(el("td", null, ai), cell("Memory used vs said", ratio(v.mem_actual_to_claimed, v.mem_claims)), cell("Said too low", share(v.mem_claimed_under_share)), cell("Time taken vs said", ratio(v.minutes_actual_to_claimed, v.minutes_claims)));
+      tb.append(tr);
+    }
+    a.append(t);
+  } else a.append(el("p", "empty", "No AI gave its own memory or time yet."));
+  /* booked but unused */
+  const u = sub("Booked but unused", "Memory booked but not used at its peak, times the hours it ran: a measure of how good the estimates are.");
+  const ub = ents(unused.by_agent).map(([k, v]) => ({ name: k, v: v, __shown: fmt1(v) + " GB-h" }));
+  u.append(el("p", "note", fmt1(unused.total || 0) + " GB-hours booked and not used at peak in all."));
+  if (ub.length) u.append(bars(ub, (r) => r.name, (r) => r.v, null, () => "var(--o3)"));
+  /* blocked minutes per project */
+  const b = sub("Blocked minutes per project", "Minutes a project's jobs waited while their AI said the whole project, or one step, waits on them.");
+  if (blocked.length) b.append(bars(blocked.map(([k, v]) => ({ name: k, v: (v.step || 0) + (v.project || 0), __shown: mins((v.step || 0) + (v.project || 0)) || "0 min", __sub: v.jobs + (v.jobs === 1 ? " job" : " jobs"), d: "whole project " + (mins(v.project) || "0 min") + ", a step " + (mins(v.step) || "0 min") })), (r) => r.name, (r) => r.v, (r) => r.d, (r) => colorOf(r.name)));
+  else b.append(el("p", "empty", "No AI said a project was blocked."));
+  /* what the routing would have done (off) or did (on) */
+  const r = sub(did.length ? "What the Intake's routing did" : "What the Intake's routing would have done", "Waits where the Intake's routing decided, or would have decided, differently from the usual rules. While it is off, nothing changes: it is only written down.");
+  const list = did.length ? did : would;
+  if (list.length) r.append(kvList(list.map(([k, v]) => [cap(WOULD[k] || k.replace(/_/g, " ")), v + (v === 1 ? " wait" : " waits")])));
+  else r.append(el("p", "empty", "Nothing different from the usual rules."));
+  if (!did.length && would.length) r.append(el("p", "note", "Only written down: the routing was off, and nothing changed."));
+  c.append(parts);
+  return c;
+}
+function renderRecs() {
+  const ol = $("recs"), recs = insights ? (insights.recommendations || []).slice().sort((a, b) => a.rank - b.rank) : [];
+  const badge = document.querySelector('nav .v[data-v="recommendations"] b');
+  if (badge) badge.textContent = recs.length || "";
+  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ", biggest first by the minutes of waiting each one touches (they can overlap)." : "What Studio Lock could change in its own rules, ranked by what it measured.";
+  if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock ranks changes to its own rules by the size it measured. None yet: come back after a day of jobs.")); ol.replaceChildren(li); return; }
+  if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing to change: Studio Lock's rules look right for what it measured.")); return; }
+  ol.replaceChildren(...recs.map((r) => {
+    const li = el("li", "card rec"), head = el("div", "rec-head");
+    head.append(el("span", "rank", "#" + r.rank), el("span", "kind", "Studio Lock's own rules"));
+    const g = el("div", "rec-grid"), box = (cls, k, big, p) => { const x = el("div", cls); x.append(el("div", "k", k)); if (big) x.append(el("div", "big", big)); if (p) x.append(el("p", null, p)); return x; };
+    g.append(box("", "What we saw", null, r.measure), box("sug", "What Studio Lock could change", null, r.change), box("", "Measured size", mins(r.minutes) || "0 min", "of job waiting this touches"));
+    li.append(head, el("h3", null, REC_TITLES[r.id] || cap(String(r.id).replace(/_/g, " "))), g);
+    li.append(el("p", "foot", "A change to Studio Lock itself. Nothing changes from this page."));
+    return li;
+  }));
 }
 function renderDetails() {
   const d = details, hc = $("heat-card"), bk = $("booked");
   if (!d) { hc.replaceChildren(el("p", "empty", "Not available: is Studio Lock still running?")); bk.replaceChildren(); return; }
   const h = d.heat, seen = d.readings || {}, stats = el("div", "split2");
-  const stat = (k, v, dsc, cls) => { const x = el("div", "stat"); x.append(el("div", "k", k), el("div", "v" + (cls ? " " + cls : ""), v)); if (dsc) x.append(el("div", "d", dsc)); return x; };
   const NA = "Not reported by this PC";
   stats.append(seen.throttle ? stat("Runs slowed by heat or power", h.throttled_runs + " of " + d.jobs, h.throttled_runs ? "Those runs took " + mins(h.throttled_minutes) + " of " + mins(h.minutes) + " in all. Studio Lock measures how often, not how much time was lost." : "The processor ran at full speed in every run it measured.", h.throttled_runs ? "watch" : "good") : stat("Runs slowed by heat or power", NA, "This PC's processor counters don't say when it slows itself down.", "na"));
   const hot = h.hot_runs, cool = h.cool_runs;
@@ -27998,34 +30064,6 @@ function renderDetails() {
   key.append(k1, k2, el("span", null, "Past the mark: it needed more than it booked. Well short: room sat unused."));
   bk.replaceChildren(wrap, key);
 }
-function controllable(r) {   /* only what Studio Lock itself controls: its own settings */
-  if (r.studio_lock === false || r.controls === false || r.controllable === false) return false;
-  const k = String(pick(r, "kind", "scope", "type") || "").toLowerCase();
-  return !/advice|outside|manual|yours/.test(k);
-}
-function renderRecs() {
-  const ol = $("recs"), all = insights ? rowsOf(pick(insights, "recommendations", "ranked_recommendations", "recs")) : [];
-  const recs = all.filter(controllable).sort((a, b) => (num(pick(a, "rank")) || 1e9) - (num(pick(b, "rank")) || 1e9));
-  const badge = document.querySelector('nav .v[data-v="recommendations"] b');
-  if (badge) badge.textContent = recs.length || "";
-  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ". Each one is a change to Studio Lock's own settings, with its measured size." : "What Studio Lock could change in its own settings, ranked by what it measured.";
-  if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock ranks changes to its own settings by the size it measured. None yet: come back after a day of jobs.")); ol.replaceChildren(li); return; }
-  if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing to change: Studio Lock's settings look right for what it measured.")); return; }
-  ol.replaceChildren(...recs.map((r, i) => {
-    const li = el("li", "card rec"), head = el("div", "rec-head"), proj = pick(r, "owner", "project");
-    head.append(el("span", "rank", "#" + (num(pick(r, "rank")) || i + 1)), el("span", "kind", "Studio Lock setting"));
-    if (proj) { const p = el("span", "proj"), d = el("i"); p.style.setProperty("--c", colorOf(proj)); d.setAttribute("aria-hidden", "true"); p.append(d, String(proj)); head.append(p); }
-    const g = el("div", "rec-grid"), box = (cls, k, big, p) => { const x = el("div", cls); x.append(el("div", "k", k)); if (big) x.append(el("div", "big", big)); if (p) x.append(el("p", null, p)); return x; };
-    const saw = pick(r, "saw", "evidence", "why", "because"), change = pick(r, "change", "suggest", "suggestion", "do"), size = pick(r, "size", "measured", "measured_size", "gain", "impact");
-    g.append(box("", "What we saw", null, says(saw) || "Measured over the window above."), box("sug", "What Studio Lock could change", null, says(change) || says(pick(r, "title", "what"))), box("", "Measured size", says(size) || "not measured", says(pick(r, "size_detail", "sure", "confidence", "based_on"))));
-    li.append(head, el("h3", null, says(pick(r, "title", "what", "text", "change")) || "A change to Studio Lock's settings"), g);
-    const how = pick(r, "command", "how");
-    if (typeof how === "string" && how) li.append(cmdBox(how.startsWith("studio_lock ") ? CMD + how.slice(11) : how, "the command for this change"));
-    li.append(el("p", "foot", "Changes only Studio Lock's own settings. Nothing changes until you do it."));
-    return li;
-  }));
-}
-
 /* ---------- History: one page of 50 at a time, filtered without reloading ---------- */
 const hist = { days: 7, project: "", type: "", offset: 0, total: 0 };
 const DECIDED = {   /* a decision in a History row: the project is in its own column already */

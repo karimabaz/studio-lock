@@ -89,6 +89,46 @@ class Settings(Home):
         self.assertEqual(sum(ch in "\u2013\u2014" for ch in page), 0)
 
 
+class InsightsWiring(Home):
+    """The Insights and Recommendations tabs read the real insights document (docs/METRICS.md), not guessed names."""
+    def test_the_tabs_read_the_documents_own_fields(self):
+        from test_v4_measure import fixture
+        import datetime
+        rows, hours = fixture()
+        doc = sl.insights_compute(rows, hours, 2, datetime.datetime(2026, 12, 18, 18).astimezone())
+        page = sl.DASHBOARD_HTML
+        js = page[page.index("/* ---------- Insights and Recommendations"):page.index("/* ---------- History:")]
+        c, w, o, rp, it = doc["capacity"], doc["waits"], doc["outside_load"], doc["repeat_work"], doc["intake"]
+        used = {"jobs_per_day": doc, "jobs_finished": doc, "machine_days": doc, "recommendations": doc,
+                "notes": doc, "hours_sampled": c, "hours_in_window": c, "busy_pct": c["processor"],
+                "busy_core_hours": c["processor"], "idle_core_hours": c["processor"],
+                "booked_cores_used_share": c["processor"], "used_pct_mean": c["memory"], "avail_gb_mean": c["memory"],
+                "avail_gb_lowest": c["memory"], "idle_gb_hours": c["memory"], "booked_memory_used_share": c["memory"],
+                "by_cause": w, "turn_waits_with_room": w, "longest_minutes": w, "waited_jobs": w,
+                "bypass_rate": o, "outside_share": o, "outside_heavy_core_hours": o, "inside_core_hours": o,
+                "outside_core_hours": o, "ai_runtime_core_hours": o, "unmeasured_booked_job_hours": o,
+                "groups": rp, "repeat_runs": rp, "repeat_minutes": rp, "groups_passed_twice_or_more": rp, "top": rp,
+                "runs_without_commit": rp, "estimate_accuracy": it, "booked_unused_gb_hours": it,
+                "blocked_minutes": it, "would": it, "did": it}
+        for k, where in used.items():
+            self.assertIn(k, where, k)
+            self.assertIn(k, js, k)
+        for k in ("rank", "id", "minutes", "measure", "change"):
+            self.assertIn(k, doc["recommendations"][0])
+            self.assertIn("r." + k, js)
+        for k in ("mem_actual_to_claimed", "mem_claimed_under_share", "minutes_actual_to_claimed", "mem_claims",
+                  "minutes_claims"):
+            self.assertIn("v." + k, js)
+        for guessed in ("busy_vs_idle", "waits_by_cause", "ranked_recommendations", "controllable", "pick(",
+                        "rowsOf(", "says("):
+            self.assertNotIn(guessed, js)
+        self.assertIn("Heavy load outside Studio Lock's measured jobs (includes claims and the agents' own tools)",
+                      js)
+        self.assertNotIn("bypass", js.replace("bypass_rate", "").lower())    # never called that on the page
+        self.assertIn("Insights appear after a day of measurements", js)    # the empty state stays
+        self.assertIn("information only", js.lower())
+
+
 class HistoryTab(Home):
     def test_pages_filters_and_windows(self):
         rows = [job(i, minutes_ago=10 + i * 30, owner="A" if i % 2 else "B", typ="build" if i % 3 else "test")
@@ -177,7 +217,14 @@ class LocalServer(Home):
         d = json.loads(body)
         self.assertEqual((code, d["offset"], len(d["rows"]), d["total"]), (200, 50, 10, 60))
         self.assertEqual(json.loads(self.get("/api/details?days=3")[1])["days"], 3)
-        self.assertEqual(self.get("/api/insights")[0], 404)                 # until the measure branch adds it
+        code, body, _ = self.get("/api/insights?days=3")
+        d = json.loads(body)
+        self.assertEqual((code, d["kind"], d["days"]), (200, "studio-lock-insights", 3))
+        self.assertIn("intake", d)
+        self.assertEqual(http(self.port, "/api/insights")[0], 403)          # the page's key, as every route
+        self.assertEqual(self.get("/api/insights?days=0")[0], 400)
+        self.assertEqual(http(self.port, "/api/insights", headers={"x-studio-token": TOKEN,
+                                                                   "origin": "http://evil.example"})[0], 403)
 
     def test_open_on_your_phone_needs_a_private_network_and_the_person(self):
         with mock.patch.dict(os.environ, NONE):
@@ -268,7 +315,8 @@ class RemotePage(Home):
         return wp, json.loads(body)["key"]
 
     def test_unpaired_requests_are_refused(self):
-        for route in ("/api/status", "/api/log", "/api/details", "/api/history", "/api/settings", "/api/web/me"):
+        for route in ("/api/status", "/api/log", "/api/details", "/api/history", "/api/settings", "/api/web/me",
+                      "/api/insights"):
             code, body, _ = self.call(route)
             self.assertEqual((code, json.loads(body)["error"]), (403, "not_paired"), route)
             self.assertEqual(self.call(route, key="0" * 32 + "." + "A" * 43)[0], 403, route)
@@ -310,6 +358,8 @@ class RemotePage(Home):
         self.assertEqual(code, 200)
         self.assertTrue(json.loads(body)["dashboard"]["reorder"])
         self.assertEqual(json.loads(self.call("/api/web/me", key=key)[1])["device"]["name"], "iPhone")
+        code, body, _ = self.call("/api/insights?days=7", key=key)            # read only, with the phone's key
+        self.assertEqual((code, json.loads(body)["kind"]), (200, "studio-lock-insights"))
         code, body, _ = self.call("/api/mode", {"mode": "paused"}, key=key)
         self.assertEqual(code, 200, body)
         self.assertIsNone(json.loads(body)["undo"])

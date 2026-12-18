@@ -128,12 +128,11 @@ class Width(Base):
         me = self.two_running()
         self.assertEqual(self.width(me, 60.0)["n"], 8)
 
-    def test_a_peak_learned_without_a_width_counts_as_learned_at_the_old_rules_width(self):
-        history(self.home, runs("me", "build it", 9.0))                    # no width: the old rule's 8 of 16
-        me = self.two_running()
-        room_for_unscaled = 6.4 + 12.0                                      # 12 GB of room: the 9 GB peak fits...
-        self.assertEqual(self.width(me, room_for_unscaled)["n"], 8)        # ...but not 9 * 16 / 8 with its margin
-        self.assertEqual(self.width(me, 6.4 + 30.0)["n"], 16)
+    def test_peaks_learned_without_a_width_never_give_full_width(self):
+        history(self.home, runs("me", "build it", 9.0))                    # no width: it may have run narrower than
+        me = self.two_running()                                             # today's divided width, so its scaled
+        self.assertEqual(self.width(me, 6.4 + 12.0)["n"], 8)               # peak is unknown: the divided width,
+        self.assertEqual(self.width(me, 6.4 + 50.0)["n"], 8)               # however much room (Dec 18 review, S2)
 
     def test_peaks_learned_at_full_width_are_not_scaled_up(self):
         history(self.home, runs("me", "build it", 9.0, width=16))
@@ -162,3 +161,38 @@ class Width(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DashboardKeyHandOver(Base):
+    """S1 (Dec 18 review): a page restarting on a changed file hands its key over in the private folder, and a key an
+    older version left in the home is still taken, so an open tab keeps working across the upgrade."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        sl._DASH_KEY_SLOT[:] = []
+        self.addCleanup(os.environ.pop, "STUDIO_LOCK_DASHBOARD_KEY_FROM", None)
+
+    def test_a_key_an_older_version_left_in_the_home_is_taken_and_removed(self):
+        home_copy = sl.path("dashboard.key.4242")
+        sl.write_json(home_copy, {"key": "k" * 32})
+        os.environ["STUDIO_LOCK_DASHBOARD_KEY_FROM"] = "4242"
+        self.assertEqual(sl._dashboard_key_kept(), "k" * 32)
+        self.assertFalse(os.path.exists(home_copy))
+
+    def test_the_private_copy_wins_and_both_are_removed(self):
+        priv = sl.private_file("dashboard.key.4243", sl.path("dashboard.key.4243"))
+        home_copy = sl.path("dashboard.key.4243")
+        sl.write_json(priv, {"key": "p" * 32})
+        if os.path.abspath(priv) != os.path.abspath(home_copy):
+            sl.write_json(home_copy, {"key": "h" * 32})
+        os.environ["STUDIO_LOCK_DASHBOARD_KEY_FROM"] = "4243"
+        self.assertEqual(sl._dashboard_key_kept(), "p" * 32)
+        self.assertFalse(os.path.exists(priv))
+        self.assertFalse(os.path.exists(home_copy))
+
+    def test_the_background_page_writes_its_key_in_the_private_folder(self):
+        src = open(sl.__file__, encoding="utf-8").read()
+        body = src[src.index("def dashboard_serve("):]
+        body = body[:body.index("\ndef ")]
+        self.assertIn('private_file("dashboard.key.%s" % slot', body)
+        self.assertNotIn('keep = path("dashboard.key.%s" % slot)', body)
