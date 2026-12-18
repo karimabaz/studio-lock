@@ -149,6 +149,12 @@ notes that looks like a secret replaced by `***`: that is the one other programs
 integration code. [INTEGRATE.md](INTEGRATE.md) has the metric names and recipes for Grafana, Home Assistant, Glance,
 Homepage, Uptime Kuma and hosted dashboards.
 
+`GET /api/insights?days=14` (the same key; other websites refused) returns the insights document that `python
+studio_lock.py insights --json` prints: jobs finished per day, busy and idle capacity, waits by cause, load from
+outside Studio Lock, repeat work and a ranked list of Studio Lock changes that could raise output, computed on this
+computer from the history and the machine rollup. Its fields, and every other measured field: [docs/METRICS.md](
+docs/METRICS.md).
+
 **For other programs, use `report`.** It is the supported way to read Studio Lock (a several-computer view, a
 script). A phone reads the same report over Phone link (PHONE-LINK.md), with no companion program. Don't read the
 files in Studio Lock's home folder: they are private and can change.

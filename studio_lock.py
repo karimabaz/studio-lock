@@ -7684,11 +7684,32 @@ def export_month(month, out=None):
         doc[name] = [_metric_row(scrub_home(n) if by == "project" else n if by == "agent_model" else
                                  agent_value(n) or "unknown", g, by)
                      for n, g in sorted(metrics_compute(rows, by)["groups"].items())]
+    doc.update(export_insights(month, rows))            # the machine's daily totals and the month's insights
     dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
     write_json(dest, doc, readable=True)
     print("studio_lock: wrote %s (%d jobs, owners and job names kept; no times, no secrets, nothing about the person)"
           % (dest, len(jobs)))
     return 0
+
+
+def export_insights(month, rows):
+    """For `export`: the month's machine rollup as daily totals ("machine_days") and the month's insights
+    ("insights"), with repeat work's command fingerprints written with the home folder as ~ and the account name as
+    <user>. No hour of any day is kept."""
+    y, mo = (int(x) for x in month.split("-"))
+    first = datetime.date(y, mo, 1)
+    last = min((first.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1),
+               now().date())
+    if last < first:
+        return {"machine_days": [], "insights": None}
+    days = (last - first).days + 1
+    end = datetime.datetime(last.year, last.month, last.day, 12).astimezone()
+    hours = [h for h in machine_hours(days + 2, now_=end.timestamp() + 43200) if str(h.get("hour")).startswith(month)]
+    doc = insights_compute(rows, hours, days, end)
+    for g in doc["repeat_work"]["top"]:
+        g["cmd_key"] = scrub_home(g["cmd_key"])
+    doc.pop("machine_days", None)
+    return {"machine_days": machine_daily(hours), "insights": doc}
 
 
 def history(days, by="agent_model"):
@@ -8028,6 +8049,13 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(503, json.dumps({"error": str(e)}))
             if route == "/api/history":
                 return self.send(200, json.dumps(alias_doc(week(14))))
+            if route == "/api/insights":                # the Insights and Recommendations tabs' data (read only)
+                if self.headers.get("origin") not in (None, "") and self.headers.get("origin") not in origin_ok:
+                    return self.send(403, '{"error":"not from another website"}')
+                got = urllib.parse.parse_qs(query).get("days", ["14"])[0]
+                if not re.fullmatch(r"[0-9]{1,3}", got) or not 1 <= int(got) <= 366:
+                    return self.send(400, '{"error":"days is a whole number from 1 to 366"}')
+                return self.send(200, json.dumps(insights_report(int(got))))
             if route == "/api/why":
                 return self.send(200, json.dumps({"decisions": dashboard_why()}))
             if route == "/api/cleanup":                 # read only: nothing here stops or deletes anything
@@ -9047,6 +9075,8 @@ def dashboard_serve(cfg_path, port, launched=False):
             time.sleep(1)
             if IS_WIN and not 0 <= time.time() - _HEAT_REST.get("t", -1e12) < HEAT_REST_SECONDS:
                 heat_rest_tick(_cfg_quiet(cfg_path))      # the resting heat level (once a minute, never blocking)
+            if not 0 <= time.time() - _MACHINE["t"] < MACHINE_SAMPLE_SECONDS:
+                machine_tick(_cfg_quiet(cfg_path))      # the machine rollup (once a minute, in a thread of its own)
             if launched:
                 continue                                # a launch's page is never restarted
             try:
@@ -12390,7 +12420,64 @@ def job_extra(a):
 def run_info(a, h, cmd_key):
     """What run_watched is told about a booked job, the same for `run` and a ticket's runner."""
     return {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu"), "gpu_card": h.get("gpu_card"),
-            "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key)}
+            "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key), "commit": repo_commit()}
+
+
+HEX_SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+
+def repo_commit(where=None):
+    """The git commit the job's folder is at (its first 12 hex characters), read from the .git files themselves (no
+    program started), or None. Kept on the finished run's row so repeat work (the same command on the same commit)
+    can be counted; never a branch name, a path or a message. Never raises."""
+    try:
+        d = os.path.abspath(where or os.getcwd())
+        for _ in range(40):
+            g = os.path.join(d, ".git")
+            if os.path.isfile(g):                       # a worktree or submodule: "gitdir: <where>"
+                with open(g, encoding="utf-8") as f:
+                    line = f.read(4096).strip()
+                if not line.startswith("gitdir:"):
+                    return None
+                g = os.path.normpath(os.path.join(d, line[7:].strip()))
+            if os.path.isdir(g):
+                return _git_head(g)
+            up = os.path.dirname(d)
+            if up == d:
+                return None
+            d = up
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def _git_head(g):
+    with open(os.path.join(g, "HEAD"), encoding="utf-8") as f:
+        head = f.read(512).strip()
+    if HEX_SHA.match(head):
+        return head[:12]
+    ref = head[4:].strip() if head.startswith("ref:") else ""
+    if not re.fullmatch(r"refs/[A-Za-z0-9._/-]{1,200}", ref) or ".." in ref:
+        return None
+    bases = [g]
+    if os.path.isfile(os.path.join(g, "commondir")):
+        with open(os.path.join(g, "commondir"), encoding="utf-8") as f:
+            bases.append(os.path.normpath(os.path.join(g, f.read(1024).strip())))
+    for b in bases:
+        p = os.path.join(b, *ref.split("/"))
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                v = f.read(100).strip()
+            return v[:12] if HEX_SHA.match(v) else None
+    for b in bases:
+        p = os.path.join(b, "packed-refs")
+        if os.path.isfile(p) and os.path.getsize(p) <= 8_000_000:
+            with open(p, encoding="utf-8") as f:
+                for line in f:
+                    x = line.split()
+                    if len(x) == 2 and x[1] == ref and HEX_SHA.match(x[0]):
+                        return x[0][:12]
+    return None
 
 
 def run_command(cfg, a, command):
@@ -12525,6 +12612,8 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
     extra = {"why": hit["why_code"]} if hit else {}
     if info.get("width"):
         extra["width"] = info["width"]                  # the cores it was sized to: peaks are learned per width
+    if info.get("commit"):
+        extra["commit"] = info["commit"]                # the folder's git commit: repeat work is counted by it
     cr = info.get("cache_redirect")
     if cr:
         extra["cache_redirect"] = cr                    # the tools whose caches went inside the project
@@ -15528,6 +15617,858 @@ def report_files_tick(cfg=None):
 
 
 SERVICE_TASKS.append(("report files", report_files_tick))
+
+
+# ================================================================ Studio Lock 4: the machine rollup (watch-only)
+# Karim's two-week study (Dec 18, 2026): how much of the machine's capacity turns into finished jobs, and what holds
+# the rest back. About once a minute, whichever long-lived Studio Lock process already runs on a one-second timer (the
+# service, or the dashboard page when no service runs) takes one cheap look at the whole machine in a thread of its
+# own, and keeps hourly aggregates (lowest, mean, 95th percentile, highest, and sums) in machine-hours.jsonl in Studio
+# Lock's home. Machine readings only: no presence, no mode, no person, and no process name except the fixed AI
+# runtimes in AI_RUNTIMES. Nothing here is read by a booking, a wait, a pause or a turn: it only writes its own files
+# (machine-now.json, the current hour; machine-hours.jsonl, closed hours; machine.lock). The fields, their units and
+# how each is measured: docs/METRICS.md. "machine_rollup": false in the config turns all of it off.
+
+MACHINE_SCHEMA = 1
+MACHINE_SAMPLE_SECONDS = 60.0   # one look a minute, by whichever process gets there first
+MACHINE_GAP_SECONDS = 180.0     # a longer gap between two looks starts afresh: no sum ever spans it
+MACHINE_ROTATE_BYTES = 1_500_000   # machine-hours.jsonl moves to .1 past this (about 3 months; one old file kept)
+MACHINE_BUDGET_SECONDS = 3.0    # once a look has taken this long, its remaining readings are skipped
+MACHINE_GPU_WAIT = 2.5          # the most a look waits for the graphics reading; a slower one turns it off for good
+MACHINE_FORGET_SECONDS = 900.0  # a job that left the board without a released row seen is forgotten after this
+HEAVY_OUTSIDE_CORES = 1.0       # a minute with outside load at or above this many cores counts as heavy
+IDLE_BUSY_PCT = 50.0            # an hour whose processor was busy less than this is a quiet hour
+MACHINE_GAUGES = ("cpu_busy_pct", "mem_avail_gb", "commit_used_gb", "commit_limit_gb", "swap_used_gb",
+                  "gpu_busy_pct", "disk_free_gb", "outside_cores", "jobs_running", "jobs_waiting")
+MACHINE_SUMS = ("seconds", "busy_core_s", "inside_core_s", "outside_core_s", "outside_heavy_core_s", "claim_s")
+AI_RUNTIMES = ("ollama", "lm-studio", "llama-server", "mlx_lm", "vllm")   # the only process names ever written
+_MACHINE = {"t": 0.0, "thread": None, "gpu_thread": None, "gpu_off": False, "told": 0.0, "last_cost_ms": None,
+            "gpu_ms": None}
+
+
+def machine_files():
+    """(the closed hours, the current hour, the lock), all in Studio Lock's home."""
+    return path("machine-hours.jsonl"), path("machine-now.json"), path("machine.lock")
+
+
+def machine_rollup_enabled(cfg):
+    return (cfg or {}).get("machine_rollup", True) is not False
+
+
+def ai_runtime(text):
+    """Which known AI runtime a process is ("ollama", "lm-studio", "llama-server", "mlx_lm", "vllm"), from its name
+    or command line, or None. Only these labels are ever kept; any other process stays nameless."""
+    low = str(text or "").strip().lower().replace("\\", "/")
+    if not low:
+        return None
+    names = []
+    bundle = re.search(r"/([^/]+)\.app/contents/", low)   # a macOS app: its bundle's name
+    if bundle:
+        names.append(bundle.group(1))
+    if "/" not in low and len(low.split()) <= 2:        # a bare program name, spaces and all ("LM Studio.exe")
+        names.append(low)
+    names.append(os.path.basename(low.split(None, 1)[0]))
+    for n in names:
+        n = n[:-4] if n.endswith(".exe") else n
+        if n.startswith("ollama"):
+            return "ollama"
+        if n in ("lm studio", "lm-studio", "lmstudio", "lms") or n.startswith(("lm studio", "lm-studio")):
+            return "lm-studio"
+        if n.startswith("llama-server"):
+            return "llama-server"
+        if n.startswith("mlx_lm"):
+            return "mlx_lm"
+        if n == "vllm":
+            return "vllm"
+    head = names[-1]
+    if head.startswith(("python", "pythonw", "uv")):     # a Python runtime: only its module or script says which
+        if re.search(r"(?:^|[\s/])mlx_lm(?:[.\s]|$)", low):
+            return "mlx_lm"
+        if re.search(r"(?:^|[\s/])vllm(?:[.\s]|$)", low):
+            return "vllm"
+    return None
+
+
+def _win_job_cpu(token):
+    """Windows: processor seconds every process in the job's job object has used so far, the ended ones included
+    (JobObjectBasicAccountingInformation), or None."""
+    if not isinstance(token, str) or not TOKEN_RE.match(token):
+        return None
+    w = _win_api()
+    ctypes, k = w["ctypes"], w["k"]
+
+    class ACCT(ctypes.Structure):                       # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        _fields_ = [("TotalUserTime", ctypes.c_longlong), ("TotalKernelTime", ctypes.c_longlong),
+                    ("ThisPeriodTotalUserTime", ctypes.c_longlong), ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                    ("TotalPageFaultCount", ctypes.c_ulong), ("TotalProcesses", ctypes.c_ulong),
+                    ("ActiveProcesses", ctypes.c_ulong), ("TotalTerminatedProcesses", ctypes.c_ulong)]
+    h = k.OpenJobObjectW(0x0004, False, _win_job_name(token))   # JOB_OBJECT_QUERY
+    if not h:
+        return None
+    try:
+        a = ACCT()
+        if not k.QueryInformationJobObject(h, 1, ctypes.byref(a), ctypes.sizeof(a), None):
+            return None
+        return (a.TotalUserTime + a.TotalKernelTime) / 1e7
+    finally:
+        k.CloseHandle(h)
+
+
+def _machine_gpu(holds):
+    """Graphics busy percent when it is cheap and needs no admin, or None: Windows' own engine counters (what Task
+    Manager shows, in this process, nothing started); on Linux an AMD card's gpu_busy_percent while the card is
+    already awake; nvidia-smi only while a booked graphics job runs (the card is awake then). Never wakes a sleeping
+    graphics chip. macOS gives none without admin."""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")
+    if fake:
+        d = dict(p.split("=") for p in fake.split(",") if "=" in p)
+        return _num(d.get("gpu"))
+    if IS_WIN:
+        got = (pdh_values([GPU_3D], 1.0) or {}).get(GPU_3D)
+        return round(min(100.0, sum(got.values())), 1) if got is not None else None
+    if sys.platform.startswith("linux"):
+        best = None
+        import glob
+        for card in sorted(glob.glob("/sys/class/drm/card[0-9]*/device"))[:8]:
+            try:
+                with open(os.path.join(card, "power", "runtime_status")) as f:
+                    if f.read().strip() not in ("active", ""):
+                        continue                        # asleep: never woken to be measured
+                with open(os.path.join(card, "gpu_busy_percent")) as f:
+                    v = _num(f.read().strip())
+                best = v if best is None or (v is not None and v > best) else best
+            except OSError:
+                continue
+        if best is not None:
+            return round(best, 1)
+        if any(h.get("gpu") for h in holds) and nvidia_smi_here():
+            code, out = nvidia_smi("--query-gpu=utilization.gpu", "--format=csv,noheader,nounits")
+            got = [v for v in (nv_number(x) for x in out.splitlines()) if v is not None] if code == 0 else []
+            return max(got) if got else None
+    return None
+
+
+def _machine_gpu_bounded(holds):
+    """_machine_gpu, waited for at most MACHINE_GPU_WAIT seconds. A reading that takes longer is left to finish on
+    its own and graphics is not read again by this process (a hung driver never holds a look up twice)."""
+    st = _MACHINE
+    if st["gpu_off"] or (st["gpu_thread"] is not None and st["gpu_thread"].is_alive()):
+        return None, "gpu" if st["gpu_off"] else "gpu_busy"
+    got = {}
+
+    def work():
+        c0 = time.thread_time()
+        try:
+            got["v"] = _machine_gpu(holds)
+        except Exception:
+            got["v"] = None
+        got["ms"] = (time.thread_time() - c0) * 1000.0     # its own processor time, added to the look's cost
+    th = threading.Thread(target=work, daemon=True, name="studio-lock-machine-gpu")
+    st["gpu_thread"] = th
+    th.start()
+    th.join(MACHINE_GPU_WAIT)
+    if th.is_alive():
+        st["gpu_off"] = True
+        return None, "gpu"
+    st["gpu_ms"] = got.get("ms")
+    return got.get("v"), None
+
+
+def _machine_released_since(state):
+    """The released rows added to the history since the last look: [(hold, cpu seconds or None, wall seconds or
+    None, time)], reading only the bytes appended since then (at most 2 MB). The history's place moves in state."""
+    hp = history_path()
+    out = []
+    try:
+        size = os.path.getsize(hp)
+    except OSError:
+        state["hist"] = 0
+        return out
+    pos = state.get("hist")
+    if not isinstance(pos, int) or pos < 0:
+        state["hist"] = size                            # the first look: only what comes from now on
+        return out
+    if size < pos:
+        pos = max(0, size - 262_144)                    # the history was rotated: its newest part
+    start = max(pos, size - 2_000_000)
+    try:
+        with open(hp, "rb") as f:
+            f.seek(start)
+            data = f.read(size - start)
+    except OSError:
+        return out
+    state["hist"] = size
+    for line in data.split(b"\n"):
+        if b'"released"' not in line:
+            continue
+        try:
+            r = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if not isinstance(r, dict) or r.get("kind") != "released" or r.get("host") not in (None, socket.gethostname()):
+            continue
+        t = parse_time(r.get("time"))
+        out.append((r.get("hold"), _measured(r, "cpu_seconds"), _num(r.get("wall_seconds")),
+                    t.timestamp() if t else None))
+    return out
+
+
+def machine_readings(state, t, holds=None):
+    """One look at the machine, cheapest first, each skipped once the look has taken MACHINE_BUDGET_SECONDS:
+    {"counters": (idle, total) processor counters, "cores", the gauges (left out when unknown), "pressure", "jobs":
+    {booking: [processor seconds of its whole tree so far, started]}, "claims": running bookings Studio Lock can't
+    measure, "runtimes": {label: processor seconds of that runtime's processes outside jobs}, "released": rows since
+    the last look, "skipped": [readings skipped]}."""
+    t0, host, skipped = time.monotonic(), socket.gethostname(), []
+    out = {"counters": _cpu_times(), "cores": os.cpu_count() or 1, "skipped": skipped}
+    ms = guard_memory()
+    if ms.get("avail_gb") is not None:
+        out["mem_avail_gb"] = ms["avail_gb"]
+    if ms.get("total_gb"):
+        out["mem_total_gb"] = ms["total_gb"]
+    if ms.get("pressure"):
+        out["pressure"] = ms["pressure"]
+    if IS_WIN:
+        m = _win_memstatus()
+        if m and m.ullTotalPageFile:
+            out["commit_limit_gb"] = m.ullTotalPageFile / 2 ** 30
+            out["commit_used_gb"] = (m.ullTotalPageFile - m.ullAvailPageFile) / 2 ** 30
+    elif ms.get("swap_gb") is not None:
+        out["swap_used_gb"] = ms["swap_gb"]
+    try:
+        out["disk_free_gb"] = shutil.disk_usage(home_dir()).free / 2 ** 30
+    except OSError:
+        skipped.append("disk")
+    if holds is None:
+        try:
+            b = load_board()
+        except BoardError:
+            b = {"holds": [], "queue": []}
+        holds = [h for h in b["holds"] if isinstance(h, dict) and h.get("host") in (None, host) and not hold_stale(h)]
+        out["jobs_waiting"] = len([q for q in b.get("queue") or [] if active(q)])
+    out["jobs_running"] = len(holds)
+    out["released"] = _machine_released_since(state)
+    jobs, claims, rt = {}, 0, {}
+    measured = [h for h in holds if h.get("job_pid") and h.get("via") in ("run", "ticket") and not h.get("stand_in")]
+    claims = len(holds) - len(measured)
+    if time.monotonic() - t0 > MACHINE_BUDGET_SECONDS:
+        skipped.extend(("processes", "gpu"))            # past the budget: everything after it is skipped
+        out.update(jobs=None, claims=claims, runtimes=None)
+        return out
+    table = proc_table()
+    inside = set()
+    for h in measured:
+        started = parse_time(h.get("started"))
+        try:
+            root = int(h["job_pid"])
+        except (TypeError, ValueError):
+            continue
+        tree = job_tree(table, root) if root in table else set()
+        inside |= tree
+        if IS_WIN:
+            inside |= set(_win_job_object_pids(h.get("job_token")))
+            cpu = _win_job_cpu(h.get("job_token"))
+        else:
+            cpu = tree_cpu(table, tree) if tree else None
+        if cpu is not None:
+            jobs[h["id"]] = [round(cpu, 2), started.timestamp() if started else None]
+    if table and time.monotonic() - t0 <= MACHINE_BUDGET_SECONDS:
+        kids = {}
+        for pid, r in table.items():
+            kids.setdefault(r[0], []).append(pid)
+        roots = {}
+        for pid, r in table.items():
+            if pid in inside:
+                continue
+            text = r[3]
+            if not IS_WIN and sys.platform.startswith("linux") and str(text).lower().startswith("python"):
+                text = full_command(pid) or text        # a Python runtime is told apart only by its command line
+            label = ai_runtime(text)
+            if label:
+                roots[pid] = label
+        for pid, label in roots.items():
+            if table[pid][0] in roots:
+                continue                                # counted with the runtime process above it
+            tree, stack = {pid}, [pid]
+            while stack:
+                for c in kids.get(stack.pop(), []):
+                    if c not in tree and c not in inside:
+                        tree.add(c)
+                        stack.append(c)
+            cpu = tree_cpu(table, tree)
+            if cpu is not None:
+                rt[label] = round(rt.get(label, 0.0) + cpu, 2)
+    elif table:
+        skipped.append("runtimes")
+    out.update(jobs=jobs, claims=claims, runtimes=rt)
+    if time.monotonic() - t0 > MACHINE_BUDGET_SECONDS:
+        skipped.append("gpu")
+    else:
+        v, why = _machine_gpu_bounded(holds)
+        if v is not None:
+            out["gpu_busy_pct"] = v
+        elif why:
+            skipped.append("gpu")
+    return out
+
+
+def _hour_key(t):
+    d = datetime.datetime.fromtimestamp(t).astimezone().replace(minute=0, second=0, microsecond=0)
+    return d.isoformat(timespec="minutes")
+
+
+def _stats4(xs):
+    """[lowest, mean, 95th percentile (nearest rank), highest]."""
+    xs = sorted(x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x))
+    if not xs:
+        return None
+    p95 = xs[min(len(xs) - 1, max(0, int(math.ceil(0.95 * len(xs))) - 1))]
+    return [round(xs[0], 2), round(sum(xs) / len(xs), 2), round(p95, 2), round(xs[-1], 2)]
+
+
+def _machine_fresh_state():
+    return {"v": MACHINE_SCHEMA, "host": socket.gethostname(), "t": None, "hour": None, "n": 0, "g": {}, "p": {},
+            "s": {}, "rts": {}, "skipped": {}, "cost": [], "jobs": {}, "rt": {}, "cpu": None, "hist": None}
+
+
+def machine_close_hour(state):
+    """The state's hour as one line of machine-hours.jsonl (see docs/METRICS.md), or None when it has no sample."""
+    if not state.get("hour") or not state.get("n"):
+        return None
+    line = {"schema": MACHINE_SCHEMA, "hour": state["hour"], "samples": state["n"],
+            "cores": state.get("cores"), "mem_total_gb": state.get("mem_total_gb")}
+    for k in MACHINE_GAUGES:
+        s = _stats4((state.get("g") or {}).get(k) or [])
+        if s:
+            line[k] = s
+    if state.get("p"):
+        line["pressure"] = dict(sorted(state["p"].items()))
+    for k in MACHINE_SUMS:
+        line[k] = round(float((state.get("s") or {}).get(k) or 0.0), 1)
+    line["runtime_core_s"] = {k: round(v, 1) for k, v in sorted((state.get("rts") or {}).items()) if v}
+    if state.get("skipped"):
+        line["skipped"] = dict(sorted(state["skipped"].items()))
+    cost = _stats4(state.get("cost") or [])
+    if cost:
+        line["sample_cpu_ms"] = cost
+    return line
+
+
+def machine_fold(state, raw, t, cost_ms=None):
+    """Fold one look (machine_readings) taken at time t into the state; returns the hour it closed, or None. The
+    interval since the last look counts toward sums only when it is between 1 and MACHINE_GAP_SECONDS seconds long.
+    Processor time inside jobs is each job tree's own counter since the last look (the job object on Windows), plus
+    what the released rows since then add (a job that ended, or started and ended, between two looks); outside is
+    the machine's busy time minus that, never below 0."""
+    closed = None
+    if state.get("hour") and state["hour"] != _hour_key(t):
+        closed = machine_close_hour(state)
+        keep = {k: state.get(k) for k in ("t", "jobs", "rt", "cpu", "hist")}
+        state.clear()
+        state.update(_machine_fresh_state(), **keep)
+    state["hour"] = _hour_key(t)
+    prev_t = _num(state.get("t"))
+    dt = t - prev_t if prev_t is not None else None
+    ok = dt is not None and 1.0 <= dt <= MACHINE_GAP_SECONDS
+    cores = int(raw.get("cores") or 1)
+    state["cores"] = cores
+    if raw.get("mem_total_gb"):
+        state["mem_total_gb"] = round(raw["mem_total_gb"], 2)
+    g, s = state.setdefault("g", {}), state.setdefault("s", {})
+
+    def gauge(k, v, nd=2):
+        if v is not None:
+            g.setdefault(k, []).append(round(float(v), nd))
+    for k in ("mem_avail_gb", "commit_used_gb", "commit_limit_gb", "swap_used_gb", "disk_free_gb"):
+        gauge(k, raw.get(k))
+    gauge("gpu_busy_pct", raw.get("gpu_busy_pct"), 1)
+    for k in ("jobs_running", "jobs_waiting"):
+        gauge(k, raw.get(k), 0)
+    if raw.get("pressure"):
+        state.setdefault("p", {})[raw["pressure"]] = int(state["p"].get(raw["pressure"], 0)) + 1
+    busy = None
+    c0, c1 = state.get("cpu"), raw.get("counters")
+    if ok and c0 and c1 and c1[1] > c0[1] and c1[0] >= c0[0]:
+        frac = max(0.0, min(1.0, 1 - (c1[0] - c0[0]) / (c1[1] - c0[1])))
+        gauge("cpu_busy_pct", 100 * frac, 1)
+        busy = frac * cores * dt
+    state["cpu"] = list(c1) if c1 else None
+    jobs_now = raw.get("jobs")
+    old_jobs = state.get("jobs") or {}
+    inside = 0.0
+    if jobs_now is not None:
+        ended = {}
+        for hold, cpu, wall, rt_ in raw.get("released") or []:
+            if hold is not None:
+                ended[hold] = (cpu, wall, rt_)
+        for hold, (cpu, wall, rt_) in ended.items():
+            if cpu is None:
+                continue
+            if hold in old_jobs:
+                inside += max(0.0, cpu - float(old_jobs[hold][0]))
+            elif ok and rt_ is not None and rt_ > prev_t:
+                inside += cpu * min(1.0, dt / max(wall or dt, 1.0))
+        new_jobs = {}
+        for hold, (cum, started) in jobs_now.items():
+            if hold in ended:
+                continue
+            if hold in old_jobs:
+                inside += max(0.0, cum - float(old_jobs[hold][0]))
+            elif ok:
+                age = (t - started) if started else dt
+                inside += cum * min(1.0, dt / max(age, 1.0))
+            new_jobs[hold] = [cum, t]
+        for hold, v in old_jobs.items():            # gone without a released row seen yet: kept a while
+            if hold not in new_jobs and hold not in ended and t - float(v[1] if len(v) > 1 else t) < \
+                    MACHINE_FORGET_SECONDS:
+                new_jobs[hold] = v
+        state["jobs"] = new_jobs
+    if busy is not None:
+        inside = min(inside, busy) if jobs_now is not None else 0.0
+        outside = max(0.0, busy - inside) if jobs_now is not None else None
+        s["seconds"] = s.get("seconds", 0.0) + dt
+        s["busy_core_s"] = s.get("busy_core_s", 0.0) + busy
+        if outside is not None:
+            s["inside_core_s"] = s.get("inside_core_s", 0.0) + inside
+            s["outside_core_s"] = s.get("outside_core_s", 0.0) + outside
+            gauge("outside_cores", outside / dt, 2)
+            if outside / dt >= HEAVY_OUTSIDE_CORES:
+                s["outside_heavy_core_s"] = s.get("outside_heavy_core_s", 0.0) + outside
+        s["claim_s"] = s.get("claim_s", 0.0) + dt * int(raw.get("claims") or 0)
+    rt_now = raw.get("runtimes")
+    if rt_now is not None:
+        old_rt = state.get("rt") or {}
+        if ok:
+            for label, cum in rt_now.items():
+                if label not in AI_RUNTIMES:
+                    continue
+                d = cum - float(old_rt[label]) if label in old_rt else min(cum, dt * cores)
+                if d > 0:
+                    state.setdefault("rts", {})[label] = state["rts"].get(label, 0.0) + min(d, dt * cores)
+        state["rt"] = {k: v for k, v in rt_now.items() if k in AI_RUNTIMES}
+    for k in raw.get("skipped") or []:
+        state.setdefault("skipped", {})[k] = int(state["skipped"].get(k, 0)) + 1
+    if cost_ms is not None:
+        state.setdefault("cost", []).append(round(cost_ms, 2))
+    state["n"] = int(state.get("n") or 0) + 1
+    state["t"] = round(t, 2)
+    return closed
+
+
+def _machine_append(line):
+    hours, _, _ = machine_files()
+    with os.fdopen(safe_append_fd(hours), "a", encoding="utf-8") as f:   # never through a link
+        f.write(json.dumps(line, separators=(",", ":")) + "\n")
+    if os.path.getsize(hours) > MACHINE_ROTATE_BYTES:
+        os.replace(hours, hours + ".1")                 # one old file kept: the oldest months fall off
+
+
+def machine_sample(now_=None, raw=None):
+    """One look and fold, under machine.lock taken without waiting (another process looking now: skipped). True
+    when it sampled. Never raises."""
+    hours, now_p, lock = machine_files()
+    t = time.time() if now_ is None else now_
+    c0 = time.thread_time()
+    try:
+        with BoardLock(lock, wait=0):
+            state = _read_json(now_p, {}) or {}
+            if state.get("v") != MACHINE_SCHEMA or state.get("host") != socket.gethostname():
+                state = _machine_fresh_state()
+            last = _num(state.get("t"))
+            if last is not None and 0 <= t - last < MACHINE_SAMPLE_SECONDS - 5:
+                return False                            # another process looked a moment ago
+            if last is not None and t < last:
+                state.update(t=None, cpu=None)          # the clock was set back: start afresh
+            _MACHINE["gpu_ms"] = None
+            got = raw if raw is not None else machine_readings(state, t)
+            cost = (time.thread_time() - c0) * 1000.0 + (_MACHINE["gpu_ms"] or 0.0) if raw is None else None
+            closed = machine_fold(state, got, t, cost)
+            if closed:
+                _machine_append(closed)
+            write_json(now_p, state)
+            _MACHINE["last_cost_ms"] = cost
+            return True
+    except BoardError:
+        return False
+    except Exception as e:                              # a look is never anyone's trouble; said once an hour
+        if abs(time.time() - _MACHINE["told"]) > 3600:
+            _MACHINE["told"] = time.time()
+            log_event("machine_skipped", why="%s: %s" % (type(e).__name__, e))
+        return False
+
+
+def machine_tick(cfg=None):
+    """From the service's loop and the dashboard page's (each second): at most once a minute, one machine look in a
+    thread of its own, never two at once, so no turn, guard look, booking or release ever waits for it."""
+    st = _MACHINE
+    th = st["thread"]
+    if (th is not None and th.is_alive()) or 0 <= time.time() - st["t"] < MACHINE_SAMPLE_SECONDS:
+        return False
+    st["t"] = time.time()
+    if cfg is not None and not machine_rollup_enabled(cfg):
+        return False
+    st["thread"] = threading.Thread(target=machine_sample, daemon=True, name="studio-lock-machine")
+    st["thread"].start()
+    return True
+
+
+SERVICE_TASKS.append(("machine", machine_tick))
+
+
+def machine_hours(days=14, now_=None, with_current=True):
+    """The rollup's hours of the last `days` days, oldest first: closed hours from machine-hours.jsonl (and .1), and
+    the current hour so far (marked "partial")."""
+    hours, now_p, _ = machine_files()
+    t = time.time() if now_ is None else now_
+    since = _hour_key(t - days * 86400)
+    out = []
+    for p in (hours + ".1", hours):
+        try:
+            with open(p, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and isinstance(r.get("hour"), str) and _hour_ts(r["hour"]) >= \
+                            _hour_ts(since):
+                        out.append(r)
+        except OSError:
+            continue
+    if with_current:
+        st = _read_json(now_p, {}) or {}
+        if st.get("v") == MACHINE_SCHEMA and st.get("host") == socket.gethostname():
+            cur = machine_close_hour(st)
+            if cur and _hour_ts(cur["hour"]) >= _hour_ts(since):
+                out.append(dict(cur, partial=True))
+    seen, uniq = set(), []
+    for r in sorted(out, key=lambda r: _hour_ts(r["hour"])):
+        if r["hour"] not in seen:
+            seen.add(r["hour"])
+            uniq.append(r)
+    return uniq
+
+
+def _hour_ts(h):
+    t = parse_time(h)
+    return t.timestamp() if t else 0.0
+
+
+_ts = _hour_ts                  # any ISO time as Unix seconds (0.0 when it can't be read)
+
+
+def machine_daily(hours):
+    """Daily totals from rollup hours: hours sampled, processor busy percent, mean free memory, and outside load:
+    its share of all busy time and its share of heavy processor time (the honest bypass rate)."""
+    days = collections.OrderedDict()
+    for h in hours:
+        d = days.setdefault(str(h.get("hour"))[:10], {"seconds": 0.0, "cap": 0.0, "busy": 0.0, "inside": 0.0,
+                                                       "outside": 0.0, "heavy": 0.0, "mem": [0.0, 0.0],
+                                                       "runtimes": {}})
+        sec = float(h.get("seconds") or 0.0)
+        d["seconds"] += sec
+        d["cap"] += sec * float(h.get("cores") or 0)
+        d["busy"] += float(h.get("busy_core_s") or 0.0)
+        d["inside"] += float(h.get("inside_core_s") or 0.0)
+        d["outside"] += float(h.get("outside_core_s") or 0.0)
+        d["heavy"] += float(h.get("outside_heavy_core_s") or 0.0)
+        if h.get("mem_avail_gb"):
+            d["mem"][0] += h["mem_avail_gb"][1] * int(h.get("samples") or 1)
+            d["mem"][1] += int(h.get("samples") or 1)
+        for k, v in (h.get("runtime_core_s") or {}).items():
+            if k in AI_RUNTIMES:
+                d["runtimes"][k] = d["runtimes"].get(k, 0.0) + float(v or 0.0)
+    ratio = lambda a, b: round(a / b, 3) if b else None             # noqa: E731
+    return [{"day": day, "hours_sampled": round(d["seconds"] / 3600, 1),
+             "busy_pct": round(100 * d["busy"] / d["cap"], 1) if d["cap"] else None,
+             "mem_avail_gb_mean": round(d["mem"][0] / d["mem"][1], 2) if d["mem"][1] else None,
+             "inside_core_hours": round(d["inside"] / 3600, 2), "outside_core_hours": round(d["outside"] / 3600, 2),
+             "outside_share": ratio(d["outside"], d["inside"] + d["outside"]),
+             "bypass_rate": ratio(d["heavy"], d["heavy"] + d["inside"]),
+             "ai_runtime_core_hours": {k: round(v / 3600, 2) for k, v in sorted(d["runtimes"].items())}}
+            for day, d in days.items()]
+
+
+# ================================================================ Studio Lock 4: insights (watch-only)
+# `studio_lock insights` (and the dashboard's /api/insights) reads the history and the machine rollup and says, in
+# fixed fields, how much the machine produced, how much of it sat idle and why jobs waited, and a short ranked list of
+# Studio Lock changes that could raise output, each sized from the data. It is computed here, on this computer, from
+# files Studio Lock already keeps; nothing is sent anywhere. Agents own the quality and efficiency of their own work:
+# repeat work is shown as information, and nothing here ever changes what a job experiences.
+
+INSIGHTS_SCHEMA = 1
+OVERBOOK_RATIO = 2.0            # a run booked at least this many times the memory it peaked at...
+OVERBOOK_MIN_GB = 1.0           # ...and at least this much more, counts as booked far above its use
+
+
+def _wait_segments(rows):
+    """Each finished wait split by why it waited, in time: [(start, end, cause, busy row, wait)], from the busy rows
+    between the wait's start and its claimed row (the reason holds until the next one). A wait with no busy row is
+    one segment, cause "unrecorded"."""
+    busy, segs = {}, []
+
+    def key(r):
+        return r.get("wait_id") or (r.get("owner"), r.get("job"))
+    for r in sorted((r for r in rows if isinstance(r, dict) and r.get("kind") in ("busy", "claimed")),
+                    key=lambda r: _ts(r.get("time"))):
+        t = _ts(r.get("time"))
+        if not t:
+            continue
+        if r["kind"] == "busy":
+            busy.setdefault(key(r), []).append((t, r))
+            continue
+        w = _num(r.get("waited_minutes")) or 0.0
+        notes = busy.pop(key(r), [])
+        if w <= 0:
+            continue
+        start = t - w * 60
+        notes = [(x, b) for x, b in notes if start - 60 <= x <= t]
+        wk = (str(key(r)), round(t))
+        if not notes:
+            segs.append((start, t, "unrecorded", {}, wk))
+            continue
+        for i, (x, b) in enumerate(notes):
+            a = start if i == 0 else max(start, x)
+            e = notes[i + 1][0] if i + 1 < len(notes) else t
+            if e > a:
+                segs.append((a, e, busy_cause(b.get("why")), b, wk))
+    return segs
+
+
+def _split_by_hour(a, e):
+    """[(hour key, seconds)] of the span from a to e."""
+    out = []
+    while a < e:
+        h = datetime.datetime.fromtimestamp(a).astimezone().replace(minute=0, second=0, microsecond=0)
+        nxt = min(e, (h + datetime.timedelta(hours=1)).timestamp())
+        out.append((h.isoformat(timespec="minutes"), nxt - a))
+        a = nxt
+    return out
+
+
+def insights_compute(rows, hours, days, now_dt=None):
+    """The insights document (schema in docs/METRICS.md) from history rows and rollup hours of the same window."""
+    now_dt = now_dt or now()
+    r1 = lambda x: round(x, 1)                                       # noqa: E731
+    ratio = lambda a, b: round(a / b, 3) if b else None             # noqa: E731
+    rows = [r for r in rows if isinstance(r, dict)]
+    by_hour = {h["hour"]: h for h in hours}
+    first_day = (now_dt - datetime.timedelta(days=days - 1)).date()
+    per_day = collections.OrderedDict(((first_day + datetime.timedelta(days=i)).isoformat(),
+                                       {"finished": 0, "ok": 0, "failed": 0, "stopped": 0, "job_hours": 0.0,
+                                        "core_hours": 0.0}) for i in range(days))
+    released = [r for r in rows if r.get("kind") == "released" and r.get("owner")]
+    for r in released:
+        t = parse_time(r.get("time"))
+        d = per_day.get(t.astimezone().date().isoformat()) if t else None
+        if d is None:
+            continue
+        d["finished"] += 1
+        out = r.get("outcome")
+        d["ok" if out == "ok" else "stopped" if out == "stopped" else "failed"] += 1
+        d["job_hours"] += (_num(r.get("held_minutes")) or 0.0) / 60
+        d["core_hours"] += (_measured(r, "cpu_seconds") or 0.0) / 3600
+    jobs_per_day = [dict(day=k, **{x: (round(y, 2) if isinstance(y, float) else y) for x, y in v.items()})
+                    for k, v in per_day.items()]
+
+    # capacity: what the machine had and what it used (the rollup), and what jobs booked and used (the history)
+    sec = sum(float(h.get("seconds") or 0) for h in hours)
+    cap = sum(float(h.get("seconds") or 0) * float(h.get("cores") or 0) for h in hours)
+    busy = sum(float(h.get("busy_core_s") or 0) for h in hours)
+    mem_n = sum(int(h.get("samples") or 0) for h in hours if h.get("mem_avail_gb"))
+    mem_avail = sum(h["mem_avail_gb"][1] * int(h.get("samples") or 0) for h in hours if h.get("mem_avail_gb"))
+    mem_total = max([float(h.get("mem_total_gb") or 0) for h in hours] or [0.0]) or None
+    m = metrics_compute(rows, "owner")["combined"]
+    mrow = _metric_row("all", m, "combined")
+    capacity = {
+        "hours_in_window": days * 24, "hours_sampled": r1(sec / 3600),
+        "processor": {"cores": max([int(h.get("cores") or 0) for h in hours] or [0]) or os.cpu_count(),
+                      "busy_core_hours": r1(busy / 3600), "idle_core_hours": r1(max(0.0, cap - busy) / 3600),
+                      "busy_pct": r1(100 * busy / cap) if cap else None,
+                      "booked_cores_used_share": mrow["cores_used_of_booked"]},
+        "memory": {"total_gb": mem_total, "avail_gb_mean": round(mem_avail / mem_n, 2) if mem_n else None,
+                   "avail_gb_lowest": min([h["mem_avail_gb"][0] for h in hours if h.get("mem_avail_gb")],
+                                          default=None),
+                   "used_pct_mean": r1(100 * (1 - (mem_avail / mem_n) / mem_total)) if mem_n and mem_total else None,
+                   "idle_gb_hours": r1(sum(h["mem_avail_gb"][1] * float(h.get("seconds") or 0) for h in hours
+                                           if h.get("mem_avail_gb")) / 3600),
+                   "booked_memory_used_share": mrow["memory_used_of_booked"]}}
+
+    # waits, by why, in minutes (each wait's time split by the reason that held at each moment)
+    segs = _wait_segments(rows)
+    by_cause, idle_mem, wait_by_hour, waits = {}, [0.0, 0], {}, set()
+    for a, e, cause, b, wk in segs:
+        mins = (e - a) / 60
+        c = by_cause.setdefault(cause, {"waits": set(), "minutes": 0.0})
+        c["waits"].add(wk)
+        c["minutes"] += mins
+        for hk, s in _split_by_hour(a, e):
+            wait_by_hour[hk] = wait_by_hour.get(hk, 0.0) + s / 60
+        if cause == "memory":
+            h = by_hour.get(_hour_key((a + e) / 2))
+            quiet = (h.get("cpu_busy_pct") or [None, None])[1] if h else None
+            cores_free, ask = _num(b.get("cores_free")), _num(b.get("ask_cores"))
+            if (quiet is not None and quiet < IDLE_BUSY_PCT) or (quiet is None and cores_free is not None and
+                                                                  ask is not None and cores_free >= ask):
+                idle_mem[0] += mins
+                idle_mem[1] += 1
+    waits_doc = {"waited_jobs": mrow["waited_jobs"], "minutes": mrow["minutes_waited"],
+                 "longest_minutes": mrow["longest_wait_minutes"],
+                 "by_cause": {k: {"waits": len(v["waits"]), "minutes": r1(v["minutes"])}
+                              for k, v in sorted(by_cause.items(), key=lambda kv: -kv[1]["minutes"])},
+                 "turn_waits_with_room": dict(mrow["missed_opportunities"])}
+
+    # load from outside Studio Lock
+    inside = sum(float(h.get("inside_core_s") or 0) for h in hours)
+    outside = sum(float(h.get("outside_core_s") or 0) for h in hours)
+    heavy = sum(float(h.get("outside_heavy_core_s") or 0) for h in hours)
+    rts = {}
+    for h in hours:
+        for k, v in (h.get("runtime_core_s") or {}).items():
+            if k in AI_RUNTIMES:
+                rts[k] = rts.get(k, 0.0) + float(v or 0)
+    outside_doc = {"busy_core_hours": r1(busy / 3600), "inside_core_hours": r1(inside / 3600),
+                   "outside_core_hours": r1(outside / 3600), "outside_heavy_core_hours": r1(heavy / 3600),
+                   "outside_share": ratio(outside, inside + outside), "bypass_rate": ratio(heavy, heavy + inside),
+                   "ai_runtime_core_hours": {k: round(v / 3600, 2) for k, v in sorted(rts.items())},
+                   "unmeasured_booked_job_hours": r1(sum(float(h.get("claim_s") or 0) for h in hours) / 3600)}
+
+    # repeat work: the same command on the same commit, run more than once (information only)
+    groups, no_commit = {}, 0
+    for r in released:
+        if not r.get("cmd_key"):
+            continue
+        if not r.get("commit"):
+            no_commit += 1
+            continue
+        g = groups.setdefault((r["cmd_key"], str(r["commit"])[:7]), {"runs": 0, "passed": 0, "minutes": []})
+        g["runs"] += 1
+        g["passed"] += 1 if r.get("outcome") == "ok" else 0
+        g["minutes"].append((_ts(r.get("time")), _num(r.get("held_minutes")) or 0.0))
+    rep = []
+    for (ck, commit), g in groups.items():
+        if g["runs"] < 2:
+            continue
+        mins = [x[1] for x in sorted(g["minutes"])]
+        rep.append({"cmd_key": ck, "commit": commit, "runs": g["runs"], "passed": g["passed"],
+                    "minutes": r1(sum(mins)), "repeat_minutes": r1(sum(mins[1:]))})
+    rep.sort(key=lambda x: -x["repeat_minutes"])
+    repeat_doc = {"groups": len(rep), "repeat_runs": sum(x["runs"] - 1 for x in rep),
+                  "repeat_minutes": r1(sum(x["repeat_minutes"] for x in rep)),
+                  "groups_passed_twice_or_more": sum(1 for x in rep if x["passed"] >= 2),
+                  "runs_without_commit": no_commit, "top": rep[:10],
+                  "meaning": "the same command on the same commit run more than once; information only (the agents "
+                             "own their work)"}
+
+    # what Studio Lock could change, each sized from the data, biggest first
+    recs = []
+    if idle_mem[0] > 0:
+        recs.append({"id": "memory_waits_with_idle_processor", "minutes": r1(idle_mem[0]),
+                     "measure": "%d memory waits, %.0f min, while the processor had room" % (idle_mem[1], idle_mem[0]),
+                     "change": "Book memory closer to each job's measured peak, so more jobs fit beside each other "
+                               "when memory, not the processor, is what runs short."})
+    mo = mrow["missed_opportunities"]
+    if mo["minutes"] > 0:
+        recs.append({"id": "turn_waits_with_room", "minutes": mo["minutes"],
+                     "measure": "%d jobs waited %.0f min only for their turn while memory, cores and graphics all had "
+                                "room" % (mo["jobs"], mo["minutes"]),
+                     "change": "Let a job that fits start ahead of one that can't start yet, instead of keeping "
+                               "the line's order."})
+    quiet_hours = [(hk, w) for hk, w in wait_by_hour.items() if hk in by_hour and
+                   (by_hour[hk].get("cpu_busy_pct") or [None, None])[1] is not None and
+                   by_hour[hk]["cpu_busy_pct"][1] < IDLE_BUSY_PCT]
+    if quiet_hours:
+        idle_ch = sum(max(0.0, float(by_hour[hk].get("seconds") or 0) * float(by_hour[hk].get("cores") or 0)
+                          - float(by_hour[hk].get("busy_core_s") or 0)) for hk, _ in quiet_hours) / 3600
+        qmin = sum(w for _, w in quiet_hours)
+        causes, quiet = {}, {hk for hk, _ in quiet_hours}
+        for a, e, cause, b, wk in segs:
+            for hk, s in _split_by_hour(a, e):
+                if hk in quiet:
+                    causes[cause] = causes.get(cause, 0.0) + s / 60
+        top = ", ".join("%s %.0f min" % kv for kv in sorted(causes.items(), key=lambda kv: -kv[1])[:3])
+        recs.append({"id": "idle_hours_with_waiting_jobs", "minutes": r1(qmin),
+                     "measure": "%d hours with the processor under %d%% busy while jobs waited %.0f min (%.1f idle "
+                                "core-hours); held back by: %s" % (len(quiet_hours), IDLE_BUSY_PCT, qmin, idle_ch,
+                                                                   top or "unknown"),
+                     "change": "Loosen the rule behind the biggest of those causes in quiet hours, when the "
+                               "machine has room to spare."})
+    over, over_gbh, over_cores = 0, 0.0, 0
+    for r in released:
+        mem, peak, held = _num(r.get("mem_gb")), _measured(r, "peak_mem_gb"), _num(r.get("held_minutes"))
+        if mem and peak is not None and held and mem >= OVERBOOK_RATIO * max(peak, 0.01) and \
+                mem - peak >= OVERBOOK_MIN_GB:
+            over += 1
+            over_gbh += (mem - peak) * held / 60
+        cpu, avg = _num(r.get("cpu")), _measured(r, "avg_cores")
+        if cpu and avg is not None and held and cpu >= OVERBOOK_RATIO * max(avg, 0.01) and cpu - avg >= 1:
+            over_cores += 1
+    if over or over_cores:
+        mem_wait = sum(v["minutes"] for k, v in by_cause.items() if k in ("memory", "room"))
+        recs.append({"id": "booked_far_above_use", "minutes": r1(mem_wait),
+                     "measure": "%d runs booked at least %d times the memory they peaked at (%.1f GB-hours booked "
+                                "and unused); %d runs booked at least %d times the cores they used; jobs waited %.0f "
+                                "min for memory or room" % (over, OVERBOOK_RATIO, over_gbh, over_cores, OVERBOOK_RATIO,
+                                                            mem_wait),
+                     "change": "Size these jobs from their measured use sooner (fewer runs before the learned cost "
+                               "counts), so their bookings stop holding room they don't use."})
+    recs.sort(key=lambda x: -x["minutes"])
+    for i, x in enumerate(recs):
+        x["rank"] = i + 1
+    notes = []
+    if sec < 3600:
+        notes.append("Less than an hour of machine readings: the service or the dashboard takes them, once a minute "
+                     "while it runs.")
+    if no_commit and not groups:
+        notes.append("Finished runs carry no commit yet, so repeat work can't be counted.")
+    return {"schema": INSIGHTS_SCHEMA, "kind": "studio-lock-insights", "studio_lock": __version__, "days": days,
+            "from": first_day.isoformat(), "to": now_dt.date().isoformat(), "jobs_per_day": jobs_per_day,
+            "jobs_finished": sum(d["finished"] for d in jobs_per_day), "capacity": capacity, "waits": waits_doc,
+            "outside_load": outside_doc, "machine_days": machine_daily(hours), "repeat_work": repeat_doc,
+            "recommendations": recs, "notes": notes}
+
+
+def insights_report(days=14):
+    """The insights for the last `days` days, from this computer's history and machine rollup."""
+    days = max(1, min(366, int(days)))
+    rows = shown_rows(read_history(days=days, tail_bytes=64_000_000))
+    return insights_compute(rows, machine_hours(days), days)
+
+
+def insights(days=14, as_json=False):
+    doc = insights_report(days)
+    if as_json:
+        print(json.dumps(doc, indent=1))
+        return 0
+    c, w, o, rp = doc["capacity"], doc["waits"], doc["outside_load"], doc["repeat_work"]
+    pct = lambda v: "n/a" if v is None else "%d%%" % round(100 * v)   # noqa: E731
+    na = lambda v, f="%.1f": "n/a" if v is None else f % v            # noqa: E731
+    print("Studio Lock insights, %s to %s (%d days; %.1f of %d hours with machine readings)" % (
+        doc["from"], doc["to"], doc["days"], c["hours_sampled"], c["hours_in_window"]))
+    print("  jobs finished: %d; per day: %s" % (doc["jobs_finished"], ", ".join(
+        "%s %d" % (d["day"][5:], d["finished"]) for d in doc["jobs_per_day"])))
+    p, m = c["processor"], c["memory"]
+    print("  processor: %s busy (%s core-hours used, %s idle); booked cores used: %s" % (
+        na(p["busy_pct"], "%.0f%%"), p["busy_core_hours"], p["idle_core_hours"], pct(p["booked_cores_used_share"])))
+    print("  memory: %s GB free on average, lowest %s GB; booked memory used at peak: %s" % (
+        na(m["avail_gb_mean"]), na(m["avail_gb_lowest"]), pct(m["booked_memory_used_share"])))
+    print("  waits: %d jobs waited %.0f min in all; by cause: %s" % (w["waited_jobs"], w["minutes"], ", ".join(
+        "%s %.0f min" % (k, v["minutes"]) for k, v in w["by_cause"].items()) or "none"))
+    print("  load from outside Studio Lock: %s of heavy processor time (bypass rate), %s of all busy time; AI "
+          "runtimes: %s" % (pct(o["bypass_rate"]), pct(o["outside_share"]), ", ".join(
+              "%s %.1f core-hours" % kv for kv in o["ai_runtime_core_hours"].items()) or "none seen"))
+    print("  repeat work (information only): %d commands run again on the same commit, %d extra runs, %.0f min; "
+          "%d of them passed twice or more" % (rp["groups"], rp["repeat_runs"], rp["repeat_minutes"],
+                                               rp["groups_passed_twice_or_more"]))
+    if doc["recommendations"]:
+        print("  what Studio Lock could change, biggest first (by the waiting minutes each touches):")
+        for x in doc["recommendations"]:
+            print("    %d. %s (%s)" % (x["rank"], x["change"], x["measure"]))
+    else:
+        print("  nothing for Studio Lock to change in this window.")
+    for n in doc["notes"]:
+        print("  note: " + n)
+    return 0
 
 
 def old_integrations_notice():
@@ -25522,6 +26463,11 @@ def main(argv=None):
     mt.add_argument("--by", choices=METRIC_GROUPINGS, default="owner",
                     help="one row per owner (the project an agent works on) next to the combined row; or per project, "
                     "agent tool, model, effort level, or agent_model (all three) to compare agents")
+    ins = sub.add_parser("insights", help="what the machine produced, what sat idle, why jobs waited, and what Studio "
+                                         "Lock could change to raise output (from the history and the machine rollup; "
+                                         "computed here, sent nowhere)")
+    ins.add_argument("--days", type=_count(int, "--days", 1), default=14)
+    ins.add_argument("--json", action="store_true", help="one JSON document (\"schema\": 1, docs/METRICS.md)")
     ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, no times, no secrets)")
     ex.add_argument("--month", required=True, help="YYYY-MM")
     ex.add_argument("--out", help="where to write it (default: ~/.studio-lock/exports/)")
@@ -25805,6 +26751,8 @@ def main(argv=None):
             return history(a.days, a.by)
         if a.cmd == "metrics":
             return metrics(a.days, a.json, a.by)
+        if a.cmd == "insights":
+            return insights(a.days, a.json)
         if a.cmd == "export":
             return export_month(a.month, a.out)
         if a.cmd == "selftest":
