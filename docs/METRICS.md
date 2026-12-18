@@ -19,7 +19,8 @@ All of it is watch-only. No booking, wait, pause, turn or priority ever reads th
 ## Repeating the study on your own computer
 
 1. Let Studio Lock's background service run (`studio_lock setup` installs it), or keep the dashboard open. Either
-   one takes the machine's look once a minute. Without them there are history rows but no machine rollup.
+   one takes the machine's look once a minute. Without them, any job running under `run` takes it instead, so the
+   rollup covers the hours when jobs ran (`hours_sampled` says how many).
 2. Work as usual for a week or two. `machine-hours.jsonl` grows by about 0.6 KB an hour.
 3. `studio_lock insights` (plain text) or `studio_lock insights --days 14 --json` (the document below).
 4. To share: `studio_lock export --month 2026-12` writes one redacted file (whole days, no hours, no secrets) that
@@ -118,7 +119,7 @@ person (`mode`, presence) are never counted by any metric.
 
 ## Machine rollup (`machine-hours.jsonl`, schema 1)
 
-**How it is taken.** About once a minute, the background service (or the dashboard page when no service runs) starts
+**How it is taken.** About once a minute, the background service (or the dashboard page, or a job running under `run`, when no service runs) starts
 one look in a thread of its own (`machine_tick`). Only one look runs at a time on the computer (`machine.lock`, taken
 without waiting; a process that finds it held skips that minute). Each look reads, cheapest first: the processor's
 counters, memory, the drive, the board, the history rows added since the last look, the process list, and graphics.
@@ -192,7 +193,7 @@ key like every other route and refuses other websites.
 | `capacity.processor` | `cores`, `busy_core_hours`, `idle_core_hours`, `busy_pct`, and `booked_cores_used_share` (cores used over cores booked, from the history) |
 | `capacity.memory` | `total_gb`, `avail_gb_mean`, `avail_gb_lowest`, `used_pct_mean`, `idle_gb_hours` (free GB times hours), `booked_memory_used_share` (peak over booked) |
 | `waits` | `waited_jobs`, `minutes`, `longest_minutes`; `by_cause` (each cause's `waits` and `minutes`: a wait's time is split by the reason that held at each moment, from its busy rows); `turn_waits_with_room` (jobs held only for their turn while memory, cores and graphics all had room) |
-| `outside_load` | `busy_core_hours`, `inside_core_hours`, `outside_core_hours`, `outside_heavy_core_hours`; `outside_share` = outside / (inside + outside); `bypass_rate` = heavy outside / (heavy outside + inside), the honest share of heavy processor time that didn't go through Studio Lock; `ai_runtime_core_hours` by label; `unmeasured_booked_job_hours` (claims) |
+| `outside_load` | `busy_core_hours`, `inside_core_hours`, `outside_core_hours`, `outside_heavy_core_hours`; `outside_share` = outside / (inside + outside); `bypass_rate` = heavy outside / (heavy outside + inside), heavy processor time outside Studio Lock's measured jobs; it includes claims and the agents' own tools (editors, language servers), so it is an upper bound on work that skipped Studio Lock; `ai_runtime_core_hours` by label; `unmeasured_booked_job_hours` (claims) |
 | `machine_days[]` | Per day: `hours_sampled`, `busy_pct`, `mem_avail_gb_mean`, `inside_core_hours`, `outside_core_hours`, `outside_share`, `bypass_rate`, `ai_runtime_core_hours` |
 | `repeat_work` | The same `cmd_key` on the same commit (first 7 characters) run more than once: `groups`, `repeat_runs`, `repeat_minutes` (every run after the first), `groups_passed_twice_or_more`, `runs_without_commit`, `top[]` (`cmd_key`, `commit`, `runs`, `passed`, `minutes`, `repeat_minutes`). Information only: the agents own their work |
 | `recommendations[]` | Studio Lock changes that could raise output, biggest first: `rank`, `id`, `minutes` (the job-waiting minutes it touches, the ranking unit), `measure` (its size from the data), `change` (what Studio Lock itself could do). Ids: `memory_waits_with_idle_processor`, `turn_waits_with_room`, `idle_hours_with_waiting_jobs` (hours under 50% busy while jobs waited), `booked_far_above_use` (runs booked at least twice the memory, or cores, they used). Only those with a size above 0 appear; they can overlap |

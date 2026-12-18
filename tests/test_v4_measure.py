@@ -140,6 +140,23 @@ class Rollup(Base):
         self.assertTrue(got[-1].get("partial"))
         self.assertLess(os.path.getsize(now_p), 4000)
 
+    def test_a_rotation_blocked_by_a_reader_is_tried_again_later(self):
+        hours, _, _ = sl.machine_files()
+        h0 = local_ts(2026, 9, 1, 0)
+        real = os.replace
+
+        def busy(src, dst, *a, **k):                     # a reader holds the hours file open (Windows)
+            if os.path.abspath(src) == os.path.abspath(hours):
+                raise PermissionError("in use")
+            return real(src, dst, *a, **k)
+        with mock.patch.object(sl, "MACHINE_ROTATE_BYTES", 300), mock.patch.object(sl.os, "replace", busy):
+            for i in range(4):
+                self.assertTrue(sl.machine_sample(now_=h0 + 3600 * i + 30, raw=raw(1000 + i, 2000 + 4 * i)))
+        self.assertFalse(os.path.exists(hours + ".1"))
+        with mock.patch.object(sl, "MACHINE_ROTATE_BYTES", 300):
+            self.assertTrue(sl.machine_sample(now_=h0 + 3600 * 4 + 30, raw=raw(1004, 2016)))
+        self.assertTrue(os.path.exists(hours + ".1"))
+
     def test_a_second_look_within_the_minute_is_skipped(self):
         t = local_ts(2026, 12, 18, 9, 5)
         self.assertTrue(sl.machine_sample(now_=t, raw=raw(1, 2)))
@@ -230,6 +247,12 @@ class Rollup(Base):
         self.assertIn("machine_tick(", inspect.getsource(sl.dashboard_serve))
         for fn in (sl.claim, sl.try_book, sl.release, sl._guard_tick, sl.guard_tick):   # never in a booking's way
             self.assertNotRegex(inspect.getsource(fn), r"machine_(tick|sample|readings|fold)")
+
+    def test_jobs_sample_the_rollup_when_no_service_runs(self):
+        with mock.patch.object(sl, "machine_tick", side_effect=RuntimeError("no thread")):
+            sl.machine_tick_quiet({})                    # never raises into a job's loop
+        src = open(sl.SCRIPT_FILE, encoding="utf-8").read()
+        self.assertIn("machine_tick_quiet(cfg_now)", src)  # a running job's watch
 
     def test_off_in_the_config(self):
         self.assertFalse(sl.machine_tick({"machine_rollup": False}))
@@ -383,6 +406,7 @@ class Export(Base):
         self.assertEqual(d["insights"]["schema"], 1)
         self.assertEqual(d["insights"]["jobs_finished"], 1)
         self.assertNotIn("\"hour\"", json.dumps(d["machine_days"]))   # whole days only
+        self.assertNotIn("abc1234", json.dumps(d))                        # commits stay on this computer
 
 
 class Commit(Base):
@@ -413,6 +437,18 @@ class Commit(Base):
         self.addCleanup(shutil.rmtree, bare, True)
         self.assertIsNone(sl.repo_commit(bare))
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no named pipes here")
+    def test_a_pipe_for_head_never_blocks_a_start(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, ".git"))
+        os.mkfifo(os.path.join(d, ".git", "HEAD"))
+        got = []
+        t = threading.Thread(target=lambda: got.append(sl.repo_commit(d)), daemon=True)
+        t.start()
+        t.join(5)
+        self.assertEqual(got, [None])
+
     def test_a_finished_run_carries_its_commit(self):
         code, out = self.cli("run", "--owner", "a", "--job", "j", "--minutes", "1", "--", sys.executable, "-c", "pass")
         self.assertEqual(code, 0, out)
@@ -437,6 +473,9 @@ class PublicNumbers(unittest.TestCase):
                                     "busy_core_s": busy, "inside_core_s": ins, "outside_core_s": out,
                                     "outside_heavy_core_s": heavy, "runtime_core_s": {"ollama": 5},
                                     "mem_avail_gb": [1, 2, 3, 4]}) + "\n")
+            f.write(json.dumps({"schema": 1, "hour": "2026-12-17T09:00-05:00", "cores": 8, "seconds": 3600,
+                                "busy_core_s": 14400, "inside_core_s": 3600, "outside_core_s": 10800,
+                                "outside_heavy_core_s": 7200}) + "\n")   # an hour written twice counts once
         with open(os.path.join(d, "machine.json"), "w", encoding="utf-8") as f:
             json.dump({"cores": 8}, f)
         tool = os.path.join(HERE, "..", "tools", "public_numbers.py")

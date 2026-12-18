@@ -105,6 +105,7 @@ def number(h, k):
 def rollup_days(path):
     """{day: the ROLLUP_FIELDS} from machine-hours.jsonl (and .1 beside it): whole days only, never an hour."""
     sums = collections.defaultdict(lambda: collections.Counter())
+    seen = set()
     for p in (path + ".1", path):
         if not os.path.exists(p):
             continue
@@ -116,6 +117,9 @@ def rollup_days(path):
                     continue
                 if not isinstance(h, dict) or not isinstance(h.get("hour"), str):
                     continue
+                if h["hour"] in seen:                   # an hour written twice (a failed rotation) counts once
+                    continue
+                seen.add(h["hour"])
                 d = sums[h["hour"][:10]]
                 d["seconds"] += number(h, "seconds")
                 d["cap"] += number(h, "seconds") * number(h, "cores")
@@ -275,7 +279,9 @@ def main():
     if x.rollup:
         doc["notes"].append("machine_busy_pct is the whole processor's busy share over the hours sampled. "
                             "outside_share is processor time outside Studio Lock's jobs over all busy time; "
-                            "bypass_rate counts only minutes when that outside load was at least one core.")
+                            "bypass_rate counts only minutes when that outside load was at least one core. Outside includes "
+                            "claims and the agents' own tools (editors, language servers), so it overstates work "
+                            "that skipped Studio Lock.")
     doc["notes"] += x.extra_note
     for day, note in DATED_NOTES:
         if doc["period"]["from"] <= day <= doc["period"]["to"] and note not in doc["notes"]:
