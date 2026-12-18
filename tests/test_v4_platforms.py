@@ -699,7 +699,9 @@ class WindowsEditions(unittest.TestCase):
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.dict(os.environ, env), \
                 mock.patch.object(sl.sys, "executable", py), \
                 mock.patch.object(sl, "SCRIPT_FILE", "C:\\Users\\Zoë Ångström 李\\OneDrive - Contoso\\Studio Lock\\"
-                                                     "studio_lock.py"):
+                                                     "studio_lock.py"), \
+                mock.patch.object(sl, "_real_exe", lambda: py), \
+                mock.patch.object(sl, "_real_script", lambda: sl.SCRIPT_FILE):   # setup's real paths: POSIX here
             p = sl.service_plan("C:\\Users\\Zoë Ångström 李\\.studio-lock\\service-env.json")
         root = ET.fromstring(p["text"].encode("utf-16"))
         ns = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"

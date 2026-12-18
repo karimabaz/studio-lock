@@ -47,8 +47,8 @@ colors under **Customize**; kept on this computer only, in `dashboard-settings.j
 them needs the same proof as reordering, below, and Now with Running and Waiting always shows):
 
 - **Now:** the bench (two bars, cores and memory: each color is one agent's booked share, the striped end is the part
-  kept free for you, the thin yellow line is what's actually in use), what runs, who waits, devices and tools, and
-  the last 7 days.
+  kept free for you, the thin yellow line is what's actually in use), what runs, who waits, devices and tools, the
+  AI agent sessions (working, needs you, done or ended; from `setup`'s agent state hooks), and the last 7 days.
 - **Queue:** the line in the order it starts, with why each job waits, in plain words, and for how long.
 - **Why:** what holds things back right now, and Studio Lock's recent decisions (who waited, started, finished,
   was paused or moved), newest first.
@@ -150,13 +150,36 @@ files in Studio Lock's home folder: they are private and can change.
 - `machine.id` is this computer's lasting id: random, made once, kept in `machine.json` in Studio Lock's home, never
   tied to the computer's name or hardware. `machine.name` is what to show: `machine.name` in config.json if set, else
   the computer's name. Group several computers by the id, not the name.
-- To notice changes without asking all the time, watch Studio Lock's home folder for changes, then run `report` once,
-  at most every few seconds.
+- To notice changes without asking all the time, watch Studio Lock's home folder and its `agents` folder for
+  changes, then run `report` once, at most every few seconds.
+
+**`agents`** (added December 2026, schema still `1`): the AI agent sessions active on this computer, newest first,
+from the hooks `studio_lock setup` adds (docs/SETUP.md; `setup --no-agent-state` leaves them out, and then the list
+is empty). State only: nothing anyone wrote is ever in it. `python studio_lock.py agents --json` prints the same list.
+
+```json
+"agents": [
+  {"agent": "claude-code", "owner": "claude@my-app", "state": "waiting", "since": 1797447961},
+  {"agent": "codex", "owner": "codex@website", "state": "working", "since": 1797447420}
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `agent` | The tool: `claude-code`, `codex` or `cursor`. Readers show unknown values as they are. |
+| `owner` | The same label jobs carry (`agent@folder`, the working folder's last name, lowercase). |
+| `state` | `working` (a prompt or tool call is under way), `waiting` (show as "Needs you: question or permission": a permission question or a form waits for the person; Claude Code only), `done` (show as "Done, ready for you": the turn finished, failed or was interrupted) or `ended` (the session closed; shown for 15 minutes). |
+| `since` | When this state began, in Unix seconds. |
+
+Several sessions can share an owner label (two sessions in one folder). A session with no event for 6 hours drops out,
+and on Linux one whose agent process is gone drops out at once. `owner_aliases` in config.json can show another name
+for a folder (docs/SETUP.md). To notice changes, watch Studio Lock's home folder and its `agents` folder (each session
+is a file there), then run `report` once.
 
 The example below is the 3.0.0 shape; version 4 adds fields (schema, machine id and name, graphics, disk, guard,
-lockdown, observe, phone, presence, priorities, service, settings, tickets). `phone` is `{"on": false, "phones": 0}`:
-whether Phone link is on and how many phones are paired, never their names or keys. The full version 4 reference comes
-with the version 4 release.
+lockdown, observe, phone, presence, priorities, service, settings, tickets, agents). `phone` is `{"on": false,
+"phones": 0}`: whether Phone link is on and how many phones are paired, never their names or keys. The full version 4
+reference comes with the version 4 release.
 
 ```json
 {
@@ -219,7 +242,9 @@ My dashboard is: <what it is, for example "a Next.js admin page", "Home Assistan
 Show this: <what you want, for example "a bar of booked vs free cores, the running jobs, and a red badge when anything waits over 30 minutes">
 
 How to get the data:
-- Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first.
+- Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first. Its `agents` list says which
+  AI agent sessions are working, waiting for me, done or ended (empty unless `studio_lock setup` added its agent
+  state hooks); `python studio_lock.py agents --json` prints just that list.
 - On the computer that runs the agents, `python studio_lock.py report` prints it once, and
   `python studio_lock.py dashboard` opens it at http://127.0.0.1:8765/api/status for 30 minutes after the last
   request (this computer only; send the header `x-studio-token` with the key from the address it prints).
@@ -242,6 +267,6 @@ A few starting points the AI will know:
   computer), with template sensors for `booked.cores`, `running | count` and `waiting | count`.
 - **Grafana:** the Infinity data source reading the same URL, with a bar gauge for booked vs budget cores.
 - **A menu bar (SwiftBar or xbar on Mac, Rainmeter on Windows):** a script that runs `studio_lock.py report` and
-  prints "3 running, 1 waiting".
+  prints "3 running, 1 waiting", or "2 agents waiting for you" from the `agents` list.
 - **Your own web page:** fetch the URL and draw it, or copy the dashboard's HTML out of `studio_lock.py`
   (`DASHBOARD_HTML`) and restyle it.

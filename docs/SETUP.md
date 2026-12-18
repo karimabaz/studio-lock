@@ -130,6 +130,7 @@ Hooks are added only where a tool documents a hook that can add a note for the a
 | Claude Code | `SessionEnd`, timeout 1 s | Clears bookings whose processes are gone and places in line whose runners died (as any Studio Lock command does). It stops nothing. |
 | Codex | `PreToolUse` (matcher `^Bash$`), `SessionEnd` | The same. Codex runs a new hook only after the person reviews it in `/hooks`. |
 | Cursor | `sessionStart`, timeout 5 s | Returns `additional_context` with the short guide (Cursor keeps user rules in its settings, not in a file). |
+| Claude Code, Codex, Cursor | agent state events (below), timeout 2 s or less | Writes the session's state (working, needs you, done, ended) and prints nothing, without loading studio_lock.py. Left out with `--no-agent-state`. |
 
 Every hook is fail-open:
 - The hook command is `PYTHON -I -c "CODE" "STUDIO_LOCK_PY" EVENT studio-lock:setup`. CODE is a short loader with
@@ -145,6 +146,7 @@ Every hook is fail-open:
   it, so an edited file never runs stale, and a hook takes about 50 milliseconds. If that copy can't be written,
   each run compiles the file again (slower, still within the timeouts).
 - `hook_main` waits at most 2 seconds for its input and catches every error.
+- The agent state hooks use a smaller loader of their own ("Agent state" below) that doesn't load studio_lock.py.
 - Python's path goes without quotes only when it holds just letters, digits and `_ . / : ~ + -` (on Windows, its short
   8.3 form is tried first), and then the same line runs in sh, bash, dash, Git Bash, cmd and PowerShell. Off Windows,
   any other path (a space, an apostrophe, a parenthesis, `&`, `;`, `|`, `<`, `*`, a backslash) is put in double
@@ -157,6 +159,139 @@ Every hook is fail-open:
   whose `preToolUse` command hooks deny the tool call when the hook crashes (for example, when Python is missing).
 - No hook for Copilot CLI (its `preToolUse` fails closed), Antigravity (its `PreToolUse` returns only decisions, with no
   context field), OpenCode (its hooks are JavaScript plugins), Cline or Amp. Instructions and skills cover them.
+
+## Agent state: working, needs you, done, ended
+
+Setup also adds hooks that tell Studio Lock which AI agent sessions are active on this computer and the state of each.
+`studio_lock agents` (or `agents --json`), the report's `agents` field (DASHBOARD.md), the dashboard's Agents card and
+the B7 Launcher on a phone (through the Phone link) show it. Setup's output says so in one line ("Share agent state
+with Studio Lock (working, waiting, done; never what you or the agent wrote)"), and its diff shows every entry first.
+`setup --no-agent-state` sets up everything else without them, and takes out state hooks an earlier setup added
+(as undo cuts them: everyone else's entries and formatting stay, and an event list goes only if setup made it);
+`setup --undo` removes them like every other marked entry. Each run brings Studio Lock's own entries to exactly what
+that run wants and says what it took out.
+
+| State | Shown as | Means |
+|---|---|---|
+| `working` | Working | A prompt was sent or a tool is about to run. |
+| `waiting` | Needs you: question or permission | A permission question or an MCP form waits for the person (Claude Code only). |
+| `done` | Done, ready for you | The turn finished, failed on an API error, or was interrupted. |
+| `ended` | Ended | The session closed (shown for 15 minutes). |
+
+**What is kept, and what never is.** Each hook gets the tool's JSON on standard input. Studio Lock takes three things
+from it: the session id, the working folder, and (Cursor, which sends no working folder on these events) the first
+workspace folder. The event itself comes from the hook entry, not from the input. It keeps a hash of the session id,
+never the id, and the folder's last name in the owner label the report already uses (`claude@my-app`). The prompt,
+chat text, tool input and output, transcript path, model, email and everything else in the input are discarded
+without being written or logged. It never reads sign-in files, keys or model traffic, uses no network and opens no
+port. Each session is one small file in `STUDIO_LOCK_HOME/agents/` (folder 0700, files 0600, replaced in one step,
+never written by two sessions, so hooks never wait for each other or for the board). There is no history of sessions.
+
+**Dropping out.** A session drops out after 6 hours without an event, 15 minutes after it ended, or, on Linux, as soon
+as its agent's process is gone: the hook walks up past shells to its first parent and keeps that process's id only if
+its name looks like an agent (`claude`, `node`, `codex`, `cursor`, `cursor-agent`, `bun`, `deno`). Anything else, and
+Windows and macOS (no cheap check), fall back to the 6 hours.
+
+**A loader of their own: fast, and independent of studio_lock.py.** A state hook runs
+`PYTHON -I -S -c CODE STUDIO_LOCK_HOME EVENT studio-lock:setup SECONDS`, where CODE is about 5 KB of plain Python kept
+in studio_lock.py (`AGENT_STATE_SRC` and `AGENT_STATE_RUN`; Studio Lock runs the same `record` code itself). It
+doesn't load studio_lock.py, so it takes about 20 ms on Linux and keeps working while that file is missing, broken or
+being replaced. If Studio Lock's home folder is gone, it writes nothing. It reads the input whole (up to 8 MB is
+parsed; the rest is read and dropped, so the tool never gets a broken pipe, and the session id and folder are taken
+from the start of an input too large to parse). It prints nothing (Claude Code and Codex add a `UserPromptSubmit`
+hook's output to the conversation), never returns a decision, and exits 0 by SECONDS, the last argument (0.3 s under
+the tool's timeout of 2 s, 1 s for session end and Codex's `Interrupt`), even when its input never closes. A Python
+that is itself gone, or something that ends the process from outside, is the shell's failure, which these tools treat
+as non-blocking. Inside Cursor, which also runs the hooks in `~/.claude/settings.json`, the Claude Code state hooks
+exit 1 ("logged, and the action proceeds") and write nothing, so a Cursor session isn't counted twice. The command
+line holds no double quote, `$`, backtick, `%`, `!` or backslash, and its paths are quoted like the other hooks'.
+The hook and the report never follow a link or wait on a pipe planted in Studio Lock's home: `agents` must be a real
+folder, not a link or (on Windows) a junction or other reparse point; otherwise the hook writes nothing and changes no
+permissions. On Mac and Linux the folder is opened once without following links, and every file in it is opened,
+replaced and removed through that open folder, so swapping the folder for a link after the check changes nothing.
+Each session file is opened without following links and without blocking, must be a regular file, and is read only
+up to 4 KB. Anything else is skipped. A hook's leftover temporary file over a minute old is removed by the next
+report. A session "seen" more than 5 minutes in the future is dropped. Owner labels lose
+control and format characters (Unicode Cc and Cf: line breaks, bidi overrides, zero-width marks) wherever they are
+made or shown.
+
+**Claude Code's version decides some events.** Claude Code before 2.1.101 ignores a whole `~/.claude/settings.json`
+(the person's permission rules included) when it names a hook event it doesn't know, and versions up to 2.1.331 open
+a dialog at start for one. The same file is read by IDE extensions and Agent SDK programs, which may bundle a Claude
+Code older than the `claude` on PATH; setup can't see those versions. So setup decides conservatively: it asks
+`claude --version` and writes:
+
+| Event | Only for Claude Code | Changelog |
+|---|---|---|
+| `Notification` with matchers | 2.0.37 or newer | 2.0.37: "Added matcher values for Notification hook events" |
+| `StopFailure` | 2.1.101 or newer (the event came in 2.1.78) | 2.1.78: "Added `StopFailure` hook event"; 2.1.101: "an unrecognized hook event name in `settings.json` no longer causes the entire file to be ignored" |
+| `Interrupt` | 2.1.335 or newer | 2.1.335: "Added an `Interrupt` hook event"; 2.1.332 notes that older versions open "a dialog at start" for an event they don't know |
+
+Setup asks every `claude` program on PATH (one per absolute folder, never a relative one or the current folder: the
+one a shell would run there; on Windows only `claude.exe` and `claude.cmd` count, in PATHEXT order, the same rule the
+agent id uses for the running agent, so the `claude`, `claude.cmd` and `claude.ps1` that one npm install puts side by
+side count once), each within 8 seconds (a hung one is ended with its children), and goes by the lowest version they
+say. When `claude` isn't on PATH, any of them doesn't say its version, or there are more than 8, all three are left
+out (no "needs you" state, and an interrupted or failed turn shows working until the next event), and setup says so in
+one line. Running setup again after updating Claude Code adds them, and running it with an older Claude Code takes out
+what that version doesn't know, so the file and the note always agree. The manifest records the version and what was
+left out; undo doesn't depend on it. If an IDE extension or SDK program on this computer runs an older Claude Code
+that isn't on PATH, put that version's folder on PATH while running setup, so the lowest version counts. Source: the
+Claude Code changelog, [github.com/anthropics/claude-code/blob/main/CHANGELOG.md](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md), checked 2026-12-16. Codex's hooks page doesn't say what Codex does with an event it doesn't
+know; every Codex event setup writes is on that page today.
+
+| Tool | Event (matcher) | State | Source (checked 2026-12-16) |
+|---|---|---|---|
+| Claude Code | `UserPromptSubmit` | working | [code.claude.com/docs/en/hooks](https://code.claude.com/docs/en/hooks) |
+| Claude Code | `PreToolUse` (`*`, every tool) | working | same |
+| Claude Code | `Notification` (`permission_prompt\|elicitation_dialog\|elicitation_url_dialog`) | waiting | same: the matcher is the notification type, so the hook never reads the message |
+| Claude Code | `Stop` | done | same |
+| Claude Code | `StopFailure` (a turn ended by an API error; runs instead of `Stop`) | done | same |
+| Claude Code | `Interrupt` (`Esc`; `Stop` doesn't run then) | done | same |
+| Claude Code | `SessionEnd` | ended | same |
+| Codex | `UserPromptSubmit` | working | [learn.chatgpt.com/docs/hooks](https://learn.chatgpt.com/docs/hooks.md) |
+| Codex | `PreToolUse` (`*`) | working | same |
+| Codex | `Stop` | done | same |
+| Codex | `Interrupt` | done | same |
+| Codex | `SessionEnd` (also after 30 idle minutes outside a client) | ended | same |
+| Cursor | `beforeSubmitPrompt` | working | [docs.grok.com/build/agents-window/hooks](https://docs.grok.com/build/agents-window/hooks.md) (cursor.com/docs/hooks redirects there) |
+| Cursor | `stop` | done | same |
+| Cursor | `sessionEnd` | ended | same |
+
+Notes on each:
+- **Claude Code** sends `permission_prompt` after a permission question has waited about six seconds, so a session
+  shows working for those seconds first. `idle_prompt` (sent about 60 seconds after a turn finished) isn't hooked:
+  it would only say again that the turn is done. Once the person approves, the session shows "needs you" until its
+  next event (the next tool call, or the end of the turn): Claude Code has no event for "approved", and
+  `PostToolUse` would come only after the approved tool finished. `PermissionRequest` isn't used: it is a decision
+  event.
+- The existing `PreToolUse` hook stays as it was (only `Bash`, for the heavy-command note); the state hook is a second
+  entry, for every tool (`*`), so `--no-agent-state` and undo handle it on its own and the `Bash` entry keeps its
+  exact text.
+- **Codex can't report "needs you".** Its only event for an approval is `PermissionRequest`, a decision hook whose
+  page doesn't say what a failing hook does, and it has no notification event. A Codex session shows working until
+  its turn ends. Codex runs new hooks only after the person reviews them in `/hooks`.
+- **Cursor can't report "needs you"** (no such event). Its `preToolUse` isn't used: it is a permission hook, and its
+  page doesn't say whether an empty answer counts as invalid, which blocks.
+- **Not supported yet:** Copilot CLI, Antigravity (its hooks return only decisions), OpenCode (its hooks are
+  JavaScript plugins), Cline and Amp. Their hooks haven't been checked for these events, so setup adds none; they
+  still get the skill and instructions, and their sessions simply don't appear under agents.
+
+**Folder names.** Owner labels show a folder's last name (in the report, the dashboard and on a phone). To show
+something else, add `"owner_aliases": {"secret-client": "client-a"}` to `config.json` (folder names in any letter
+case). Aliases are a display convenience, not a guarantee that a folder's name never appears. Studio Lock keeps and
+decides everything with the real names (the history, the board, fair-share numbers, tickets and the audit log keep
+them, and ownership, cancel, `release --owner` and every permission check use them), and puts the alias in exactly
+once, as a thing is shown or exported. What aliases cover: every owner and project Studio Lock shows or exports
+(status, `agents`, `ticket list` and `ticket status`, the report, the dashboard and its history and recent decisions,
+a phone, the MCP tools, `history`, `metrics` by owner or project and `export`, where folders that share one alias are
+added together, `sweep`, `revert-check`, break-glass messages, desktop notifications and the questions Studio Lock
+asks the person), and Studio Lock's own sentences about them (why a job waits, who signed something out, who was moved
+ahead, why a job was paused), where an aliased folder is changed when it names an owner: agent@folder or the folder as
+a whole word. What they don't cover: file paths (a job's folder, and the paths in the leftover, sweep and disk
+reports), and anything that is the job's own: its name, its command and its output, including the job's lines in
+`ticket log` (Studio Lock's own lines there are covered). Text in quotes in a sentence is a job's name or a command
+and is left as it is. Off until set.
 
 An MCP server is optional. Setup doesn't write MCP settings, because those files often hold other servers' tokens. If
 a tool needs one, add a stdio server named `studio-lock` that runs `<python> <path>/studio_lock.py mcp`.
@@ -231,5 +366,10 @@ the same text with this computer's own Python and studio_lock.py paths filled in
   as a personal skill location without naming the CLI.
 - Cline's skills page doesn't mention `~/.agents/skills`, so Cline gets its own skill copy.
 - Antigravity's hooks page doesn't say whether it runs Claude Code's hooks.
+- Codex's page doesn't say what a failing `Stop` or `UserPromptSubmit` hook does beyond "exit 2 blocks" (the state
+  hooks never exit 2).
+- The version gates rest on the Claude Code changelog; no older Claude Code was run to see it.
+- Cursor's page shows no `cwd` for `beforeSubmitPrompt`, `stop` or `sessionEnd`, so the folder comes from
+  `workspace_roots`; its third-party hooks page doesn't document the input Cursor sends to imported Claude Code hooks.
 - OpenCode and Amp state `~/.config/...` paths without a separate Windows path; setup uses the same path under the
   user profile.

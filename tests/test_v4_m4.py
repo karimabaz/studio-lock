@@ -51,6 +51,7 @@ class Service(Base):
                 mock.patch.object(sl, "service_run_commands", lambda cmds: ran.extend(cmds) or []), \
                 mock.patch.object(sl, "setup_path_risk", lambda *x, **k: None), \
                 mock.patch.object(sl, "_path_risk", lambda p: None), \
+                mock.patch.object(sl, "service_unavailable", lambda: None), \
                 mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "linux"), \
                 mock.patch("sys.stdout", io.StringIO()):
             self.assertEqual(sl.service_command(a), 0)                 # from an agent, under setup's path checks

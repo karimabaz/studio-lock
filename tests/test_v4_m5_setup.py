@@ -56,6 +56,9 @@ def tree_home(root):
     return out
 
 
+REAL_SERVICE_UNAVAILABLE = sl.service_unavailable       # SetupBase pins it to None for every test
+
+
 class SetupBase(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="studio-lock-m5-")
@@ -72,8 +75,9 @@ class SetupBase(unittest.TestCase):
         self.addCleanup(patch.stop)
         for k in TOOL_VARS + ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY"]:
             os.environ.pop(k, None)                     # restored when the patch above stops
-        for name, value in (("_which", lambda n: None), ("setup_interactive", lambda: False),
-                            ("setup_path_risk", lambda *a, **k: None),
+        for name, value in (("_which", lambda n: None), ("agent_programs", lambda prog: []),   # no claude here
+                            ("setup_interactive", lambda: False),
+                            ("setup_path_risk", lambda *a, **k: None), ("service_unavailable", lambda: None),
                             ("service_run_commands", self.no_system_commands), ("_path_risk", lambda p: None),
                             ("win_task_query", self.registered_task),
                             ("setup_shortcut", self.fake_shortcut), ("setup_shortcut_undo", self.fake_shortcut_undo),
@@ -204,6 +208,7 @@ class SetupAndUndo(SetupBase):
 
     def test_an_agent_runs_setup_and_sees_every_change_and_how_to_undo(self):
         env = dict(os.environ, CLAUDECODE="1", PYTHONIOENCODING="utf-8")          # the real command, from an agent
+        # (UTF-8 both ways, so a temporary folder named in any script reads back the same on Windows)
         with mock.patch.object(sl, "_path_risk", sl._real_path_risk):
             risk = sl._real_risk()
         if risk:
@@ -419,7 +424,9 @@ class SetupAndUndo(SetupBase):
         code, out = self.run_setup(tools=["claude"], yes=True)
         self.assertEqual(code, 0, out)
         s = json.loads(self.read(p))
-        self.assertEqual([h["hooks"][0]["timeout"] for h in s["hooks"]["PreToolUse"]], [5])   # replaced, not doubled
+        self.assertEqual([h["hooks"][0]["timeout"] for h in s["hooks"]["PreToolUse"] if h.get("matcher") == "Bash"],
+                         [5])                                                   # replaced, not doubled (agent state
+        # adds its own PreToolUse entry beside it)
 
         def two(fmt):
             rows = real(fmt)
@@ -429,7 +436,7 @@ class SetupAndUndo(SetupBase):
             return rows + [("PreToolUse", extra)]
         with mock.patch.object(sl, "_hook_entries", two):
             self.run_setup(tools=["claude"], yes=True)
-        self.assertEqual(len(json.loads(self.read(p))["hooks"]["PreToolUse"]), 2)
+        self.assertEqual(len(json.loads(self.read(p))["hooks"]["PreToolUse"]), 3)   # Bash, agent state, the extra
         self.run_setup(undo=True)
         self.assertEqual(self.read(p), '{\n  "hooks": {}\n}\n')
 
@@ -654,6 +661,8 @@ class SetupAndUndoMore(SetupBase):
         if os.name == "nt":
             return                                                              # a drive path is never plain here
         plain = os.path.join(self.root, "odd", "studio_lock.py")
+        if not sl._shell_safe(os.path.realpath(plain)):                         # a temporary folder with spaces
+            plain = "/opt/studio-lock-test-%d/odd/studio_lock.py" % os.getpid()   # (the unicode paths CI job)
         if not sl.SETUP_PLAIN_PATH.match(os.path.realpath(plain)):
             self.skipTest("this machine's temporary folder isn't a plain path (a CI run with unicode paths)")
         with mock.patch.object(sl, "SCRIPT_FILE", plain), mock.patch.object(sl, "IS_WIN", False):
@@ -754,7 +763,8 @@ class SetupAndUndoMore(SetupBase):
             self.assertEqual(self.run_setup(tools=["claude"], yes=True)[0], 0)
         self.assertEqual(self.run_setup(tools=["claude", "codex", "cursor"], yes=True)[0], 0)   # adds and makes
         s = json.loads(self.read(self.h(".claude", "settings.json")))
-        self.assertEqual(sorted(s["hooks"]), ["PreToolUse", "SessionEnd", "Stop"])
+        self.assertEqual(sorted(s["hooks"]), ["PreToolUse", "SessionEnd", "Stop",
+                                              "UserPromptSubmit"])              # agent state adds to Stop too
         code, out = self.run_setup(undo=True, yes=True)
         self.assertEqual(code, 0, out)
         self.assertEqual(tree_home(self.home), before)                               # byte for byte, made files gone
@@ -850,7 +860,8 @@ class SetupAndUndoMore(SetupBase):
                 self.assertNotIn("old-" + commit, self.read(p), (commit, p))   # refreshed
                 self.assertIn(here, self.read(p).replace("\\\\", "\\"), (commit, p))
             s = json.loads(self.read(self.h(".claude", "settings.json")))
-            self.assertEqual(len(s["hooks"]["PreToolUse"]), 1)                 # replaced, not doubled
+            self.assertEqual(len([h for h in s["hooks"]["PreToolUse"] if h.get("matcher") == "Bash"]), 1)   # replaced,
+            # not doubled (agent state adds its own entry for every tool beside it)
             code, out = self.run_setup(undo=True, project=proj)
             self.assertEqual(code, 0, out)
             self.assertEqual(tree_home(self.home), before, commit)                  # files and folders, every byte
@@ -1245,7 +1256,8 @@ class ReReview(SetupBase):
 
     def test_setup_leaves_the_service_out_where_there_is_no_service_manager(self):
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_SERVICE_MANAGER": "none"}), \
-                mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "linux"):
+                mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "linux"), \
+                mock.patch.object(sl, "service_unavailable", REAL_SERVICE_UNAVAILABLE):
             state, msg = sl.setup_service()
         self.assertEqual(state, "unavailable")
         self.assertIn("Background service: not installed", msg)
