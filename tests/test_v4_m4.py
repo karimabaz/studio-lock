@@ -282,7 +282,9 @@ class Urgent(Jobs):
 
     def test_pausable_jobs_make_room_and_resume_when_it_ends(self):
         p, f, h = self.job(pausable=True, mem_gb=30)
-        p2, f2, h2 = self.job(mem_gb=10)                  # not pausable: never paused for this
+        p2, f2, h2 = self.job(mem_gb=10, cost_source="given")   # not pausable: never paused for this. Its peak
+        # isn't a measured one: had it one still to come, pausing the other (which uses next to nothing) would give
+        # back too little for 30 GB, and nothing is paused for room that pausing doesn't really make
         self.board(holds=[h, h2])
         c = {"cpu": 2, "mem_gb": 30, "gpu": False, "source": "given"}
         with mock.patch.object(sl, "swap_ok", lambda: True):

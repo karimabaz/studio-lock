@@ -92,7 +92,8 @@ class NeverSlower(Base):
         self.in_home()
         cfg = sl.load_config(os.path.join(self.home, "config.json"))
         m = sl.machine(cfg, v4=True)
-        b = {"holds": [hold(i, 20.0) for i in range(6)], "queue": [], "down": {}}   # 120 GB booked on 64 GB
+        settled = sl.iso(sl.now() - sl.datetime.timedelta(minutes=10))    # past their first minutes
+        b = {"holds": [hold(i, 20.0, started=settled) for i in range(6)], "queue": [], "down": {}}   # 120 GB on 64
         lv = {"cpu": 100.0, "avail_gb": 30.0, "gpu": 0.0, "pressure": "normal", "commit_free_gb": None, "disk": {}}
         mode = {"mode": "normal"}
         c = {"cpu": 16, "mem_gb": 10.0, "gpu": False, "source": "given"}
@@ -124,22 +125,30 @@ class NeverSlower(Base):
         self.assertTrue(ok, got)
         self.assertLess(time.monotonic() - t0, 0.9)                     # no one-second sample before the start
 
+    def run_build(self, owner, env):
+        return self.cli("run", "--owner", owner, "--job", "build", "--type", "build", "--", sys.executable, "-c",
+                        "pass", env=env)
+
     def test_at_the_desk_only_a_sustained_saturated_processor_holds_new_heavy_starts(self):
+        """For jobs Studio Lock starts (run), which run below normal priority. A claim runs at its agent's own
+        priority, so one busy reading holds it at the desk (test_v4_live_fixes)."""
         here = self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=97,avail=40,gpu=0,idle=0")    # input a moment ago: present
-        code, out = self.claim("a", "build", "--type", "build", env=here)
+        code, out = self.run_build("a", env=here)
         self.assertEqual(code, 0, out)                                  # one reading at 97%: not sustained
         t = time.time()
         sl.write_json(os.path.join(self.home, "readings.json"), {
             "t": t, "host": socket.gethostname(), "cpu": 98.0, "disk": None, "avail_gb": 40,
             "hist": [[t - 14, 97.5], [t - 8, 99.0], [t - 2, 98.0]]})
-        code, out = self.claim("b", "build", "--type", "build", env=here)
+        code, out = self.run_build("b", env=here)
         self.assertEqual(code, 75, out)
         self.assertRegex(out, r"processor at 9[78]% or more for 1\d s; you are at the computer, so new jobs wait above "
                               r"95%")
         os.remove(os.path.join(self.home, "presence.json"))            # (presence is reused for 15 s)
         away = self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=97,avail=40,gpu=0,idle=900")
-        code, out = self.claim("b", "build", "--type", "build", env=away)
+        code, out = self.run_build("b", env=away)
         self.assertEqual(code, 0, out)                                  # away: never held for the processor
+        code, out = self.claim("c", "build", "--type", "build", env=away)
+        self.assertEqual(code, 0, out)                                  # a claim too, while the person is away
         self.assertEqual(sl.neutral("the computer is busy right now (processor at 97% or more for 12 s; you are at "
                                     "the computer, so new jobs wait above 95%)"),
                          "the computer is busy right now (processor at 97% or more for 12 s)")

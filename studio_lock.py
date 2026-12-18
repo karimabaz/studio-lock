@@ -3636,41 +3636,61 @@ def memory_fall(avail_now):
     return round(max(0.0, max(xs) - avail_now), 2)
 
 
-def memory_coming(b, beside=None, me=None):
-    """Memory still to come from running jobs on this computer whose peak was MEASURED in earlier runs (never a
-    default or an agent's guess, never a sum of bookings): their measured peak minus what their processes use now
-    (note_activity's reading). A job with no reading of its own yet counts its whole measured peak for its first
-    COMING_FRESH_MINUTES. [(owner, job, GB)]."""
+def memory_fresh(b, beside=None, me=None):
+    """Running jobs on this computer that just started: no reading of their own yet (note_activity) and started less
+    than COMING_FRESH_MINUTES ago. Each counts at its booking, whatever its cost came from, until its first reading:
+    free memory doesn't show what a job is about to take in its first moments. [(owner, job, GB)]."""
     host, out = socket.gethostname(), []
     for h in b["holds"]:
-        if h.get("host") not in (None, host) or h.get("cost_source") != "measured":
+        if h.get("host") not in (None, host) or h.get("mem_now_gb") is not None:
             continue
-        peak = counted_mem(h, beside, me)
-        if h.get("mem_now_gb") is not None:
-            gb = peak - float(h["mem_now_gb"])
-        else:
-            gb = peak if (minutes_since(h.get("started")) or 0.0) < COMING_FRESH_MINUTES else 0.0
+        age = minutes_since(h.get("started"))
+        if age is None or age >= COMING_FRESH_MINUTES:
+            continue
+        gb = counted_mem(h, beside, me)
+        if gb > 0.05:
+            out.append((h.get("owner"), h.get("job"), round(gb, 2)))
+    return out
+
+
+def memory_coming(b, beside=None, me=None):
+    """Memory still to come from settled running jobs on this computer whose peak was MEASURED in earlier runs (never
+    a default or an agent's guess, never a sum of bookings): their measured peak minus what their processes use now
+    (note_activity's reading). Jobs with no reading yet are memory_fresh's, not these. [(owner, job, GB)]."""
+    host, out = socket.gethostname(), []
+    for h in b["holds"]:
+        if h.get("host") not in (None, host) or h.get("cost_source") != "measured" or h.get("mem_now_gb") is None:
+            continue
+        gb = counted_mem(h, beside, me) - float(h["mem_now_gb"])
         if gb > 0.05:
             out.append((h.get("owner"), h.get("job"), round(gb, 2)))
     return out
 
 
 def memory_room(m, lv, b, beside=None, me=None):
-    """Studio Lock 4's memory room, from live readings only: what is free now (plus what jobs paused for urgent work
-    may give up), less the floor, the spike margin and what measured jobs are still to take. None when free memory
-    can't be read (then memory is not a reason to wait: the memory guard still watches)."""
+    """Studio Lock 4's memory room, from live readings only: what is free now (plus what jobs paused for THIS job
+    may give up, reclaimable), less the floor, the spike margin, the bookings of jobs that just started (no reading
+    yet) and the largest measured peak a settled job is still to take. None when free memory can't be read (then
+    memory is not a reason to wait: the memory guard still watches)."""
     if lv.get("avail_gb") is None:
         return None
     floor = m.get("floor_gb") or memory_floor(m["memory_gb"])
-    avail = float(lv["avail_gb"]) + reclaimable(b)
+    back = reclaimable(b, me)
+    avail = float(lv["avail_gb"]) + back
     fall = memory_fall(lv["avail_gb"])
+    fresh = memory_fresh(b, beside, me)
     coming = memory_coming(b, beside, me)
-    # Only the single largest is kept in hand, never the sum: running jobs reach their peaks at different moments,
-    # so summing every job's remaining peak turned unused bookings back into a booking sum (Dec 17, 2026: four 8 GB
-    # tests held back a 1 GB job with 25 GB measured free). The memory guard stays the safety net if two peak at once.
-    gb = max([x[2] for x in coming] or [0.0])
-    return {"avail_gb": round(avail, 2), "floor_gb": floor, "fall_gb": fall, "coming": coming,
-            "coming_gb": round(gb, 2), "room_gb": round(avail - floor - fall - gb, 2),
+    # Settled jobs: only the single largest is kept in hand, never the sum: running jobs reach their peaks at
+    # different moments, so summing every job's remaining peak turned unused bookings back into a booking sum (Dec 17,
+    # 2026: four 8 GB tests held back a 1 GB job with 25 GB measured free). The memory guard stays the safety net if
+    # two peak at once. Jobs that just started have shown nothing yet, so each counts at its booking (summed) until
+    # its first reading: four starting at once must not all be let in on the same free memory.
+    fresh_gb, settled_gb = sum(x[2] for x in fresh), max([x[2] for x in coming] or [0.0])
+    gb = fresh_gb + settled_gb
+    return {"avail_gb": round(avail, 2), "free_gb": round(float(lv["avail_gb"]), 2), "reclaim_gb": round(back, 2),
+            "floor_gb": floor, "fall_gb": fall, "coming": coming, "fresh": fresh, "fresh_gb": round(fresh_gb, 2),
+            "settled_gb": round(settled_gb, 2), "coming_gb": round(gb, 2),
+            "room_gb": round(avail - floor - fall - gb, 2),
             "floor_why": ("10%% of %.0f GB or 4 GB, the larger" % m["memory_gb"] if m["memory_gb"] >= 4.0 / 0.6 else
              "60%% of %.1f GB" % m["memory_gb"])}
 
@@ -3686,30 +3706,41 @@ def live_memory_m(m, lv, b, me=None):
     return dict(m, budget_memory_gb=round(held + max(0.0, r["room_gb"]), 2), room=r)
 
 
-def room_words(r, need):
-    """The measured numbers behind a memory wait, as words."""
-    left = r["avail_gb"] - r["fall_gb"] - r["coming_gb"] - need
+def room_words(r, need, waiting_gb=0.0):
+    """The measured numbers behind a memory wait, as words. `need`: this job's own memory; `waiting_gb`: the memory
+    of a job that has waited longer and would start beside it (a fair turn), said separately."""
+    left = r["avail_gb"] - r["fall_gb"] - r["coming_gb"] - need - waiting_gb
     extra = []
+    if r.get("reclaim_gb", 0.0) > 0:
+        extra.append("%.1f GB more can come back from jobs paused so this one can start" % r["reclaim_gb"])
     if r["fall_gb"] > 0:
         extra.append("free memory fell %.1f GB in the last %d s, so as much again is kept in hand" % (
             r["fall_gb"], MEM_FALL_SECONDS))
+    if r.get("fresh"):
+        extra.append("%.1f GB is counted for %d job%s that just started (%s), at %s booking until %s first reading" % (
+            r["fresh_gb"], len(r["fresh"]), "" if len(r["fresh"]) == 1 else "s",
+            ", ".join("%s's %r" % (o, j) for o, j, _ in r["fresh"][:3]) + (", ..." if len(r["fresh"]) > 3 else ""),
+            "its" if len(r["fresh"]) == 1 else "their", "its" if len(r["fresh"]) == 1 else "their"))
     if r["coming"]:
         o, j, gb = max(r["coming"], key=lambda x: x[2])
         extra.append("%.1f GB is kept in hand for the running job most likely to still grow toward its measured "
                      "peak (%s's %r)" % (gb, o, j))
+    uses = "this job may use %.1f GB" % need + (
+        " and the job that has waited longer %.1f GB" % waiting_gb if waiting_gb else "")
     return "starting now would leave %.1f GB of memory free, below the %.1f GB floor (%s); %.1f GB is free now, " \
-           "this job may use %.1f GB%s" % (max(0.0, left), r["floor_gb"], r["floor_why"], r["avail_gb"], need,
-                                           "; " + "; ".join(extra) if extra else "")
+           "%s%s" % (max(0.0, left), r["floor_gb"], r["floor_why"], r.get("free_gb", r["avail_gb"]), uses,
+                     "; " + "; ".join(extra) if extra else "")
 
 
-def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
+def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False):
     """Why a gated owner's job waits, or None (it starts now). Never slower (Karim, Dec 17, 2026: "Under no
     circumstance should Studio Lock be slowing things down"): a job waits only for the person's own switch (paused,
     using, break the glass), a device or graphics card that is signed out, or a MEASURED reason that starting it now
     would hurt: memory or the commit limit would fall below the floor, the memory guard sees pressure, the drive
     would fill, or (only while the person is at the computer) the processor or disk has been saturated for a while.
     Never because of the sum of bookings and never to keep cores aside: jobs run below normal priority, so the
-    person's apps get the processor first. Every reason names its measured number."""
+    person's apps get the processor first. Every reason names its measured number. `claim`: the job is a claim, run by
+    its agent at the agent's own priority, so while the person is at the computer one busy reading holds it."""
     why = lockdown_refusal()
     if why:
         return why
@@ -3741,6 +3772,11 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
         d = disk_busy_refusal(lv.get("disk") or {})     # only while the person is there: it would stall their apps
         if d:
             return d + "; you are at the computer, so new jobs wait"
+        if lv.get("cpu") is not None and lv["cpu"] > m["busy_cpu"] and claim:
+            # A claimed job runs in its agent's own processes, which Studio Lock never lowers, so it doesn't yield
+            # to the person's apps: the older one-reading gate stays for it while the person is at the computer.
+            return "the computer is busy right now (processor at %.0f%%; a claimed job runs at its agent's own " \
+                   "priority; you are at the computer, so new jobs wait above %d%%)" % (lv["cpu"], m["busy_cpu"])
         if lv.get("cpu") is not None and lv["cpu"] > m["busy_cpu"]:
             hot, low, secs = cpu_sustained(m["busy_cpu"], PRESENT_BUSY_SECONDS)
             if hot:
@@ -3749,13 +3785,20 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None):
     elders = elders_before(b, me)
     if elders and not is_light(c):
         e = elders[0]
-        both = c["mem_gb"] + float(e.get("mem_gb") or 0)
-        if (r is not None and both > r["room_gb"] + 1e-9) or \
+        theirs = float(e.get("mem_gb") or 0)
+        both = c["mem_gb"] + theirs
+        mem_why = r is not None and both > r["room_gb"] + 1e-9
+        # A v3 agent's job (owner outside the v4 gate) is judged by the sum of bookings, so measured room never lets
+        # it in while v4 jobs keep starting: once it has waited its fair turn, new heavy v4 starts hold until it
+        # starts, as Studio Lock 3 held them.
+        v3 = not v4_owner(e.get("owner"))
+        if mem_why or v3 or \
                 (c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e))) or \
                 one_at_a_time(e.get("resources"), m) & set(names):
-            return "waiting behind %s (%r), which has waited %.0f minutes%s" % (
+            return "waiting behind %s (%r), which has waited %.0f minutes%s%s" % (
                 e["owner"], e["job"], minutes_since(e["since"]),
-                "; " + room_words(r, both) if r is not None and both > r["room_gb"] + 1e-9 else "")
+                " and runs by the Studio Lock 3 rules, so it starts first" if v3 and not mem_why else "",
+                "; " + room_words(r, c["mem_gb"], theirs) if mem_why else "")
     return None
 
 
@@ -3834,7 +3877,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
             return None
         bits = [x for x, on in (("its agent is waiting on it", first["blocked"]), ("it's quick", first["dur"] <= 5),
                                 ("it has waited longest", first["waited"] >= FAIR_AFTER_MINUTES)) if on]
-        PLAN_NOTE["wait"] = float(sched["me"][0])
+        PLAN_NOTE["wait"], PLAN_NOTE["ahead_mem"] = float(sched["me"][0]), float(first["mem_gb"])
         return "letting %s (%r) start first%s; yours starts in about %s (Studio Lock 4 planner)" % (
             first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
     except Exception as e:
@@ -4345,6 +4388,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     mode = mode_now()
     held = legacy_holders(cfg, names)
     me = (owner, job, extra["ticket"]) if extra.get("ticket") else (owner, job)
+    claimed = via == "claim"                            # its agent runs it, at the agent's own priority
     k = planner_knowledge() if v4 else None
     pr = load_priorities() if v4 else None
     hours = week_hours() if v4 and b["queue"] else {}
@@ -4382,7 +4426,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             m = machine(cfg, v4=True, present=(pres or {}).get("state") == "active" and mode["mode"] == "normal"
                         and not observing(cfg, pr))
             m["beside"], m["encoders"] = pr["data"].get("stuck_beside_minutes"), cfg.get("encoders")
-            why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"]) or disk_refusal(cfg, b, c, where)
+            why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"], claim=claimed) or \
+                disk_refusal(cfg, b, c, where)
             budget0 = m["budget_cores"]
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
             m = live_memory_m(m, lv, b, me)             # and memory as the live room, never a sum of bookings
@@ -4398,6 +4443,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
             # planner (its weights carry the levels), in My order the person's line.
             m = live_memory_m(m0, lv, bb, me) if v4 else m0
+            PLAN_NOTE["ahead_mem"] = None               # the memory of the job that goes first, when one does
             if k is not None and pr["data"].get("mode", "auto") == "auto":
                 w = planner_refusal(bb, me, task_type, c, names, minutes, blocked, k, m,
                                     weigh=lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]], me_entry=entry)
@@ -4408,7 +4454,9 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 audit_once("hold", "would hold %s's %r: %s" % (owner, job, u))
                 u = None
             w = w or u
-            if w and v4 and m.get("room") is not None:  # the measured number behind the order
+            ahead = PLAN_NOTE.get("ahead_mem") if w else None
+            if w and v4 and m.get("room") is not None and ahead is not None and \
+                    c["mem_gb"] + ahead > m["room"]["room_gb"] + 1e-9:     # only when memory is why it waits
                 w += "; measured: %.1f GB of memory free above the %.1f GB floor" % (
                     max(0.0, m["room"]["room_gb"]), m["room"]["floor_gb"])
             return w
@@ -4420,10 +4468,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 for h in b2["holds"]:
                     if h["id"] in ids:
                         h.update(paused="priority", paused_for=wait_key(entry))
-                if not (refusal_v4(b2, me, c, names, lv, untracked, mode, m, m["beside"]) or
+                if not (refusal_v4(b2, me, c, names, lv, untracked, mode, m, m["beside"], claim=claimed) or
                         disk_refusal(cfg, b2, c, where) or arbiter(b2)) and \
                         make_room(b, entry, c, m, pr, pick):
-                    why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"])   # paused jobs made room
+                    why = refusal_v4(b, me, c, names, lv, untracked, mode, m, m["beside"],   # paused jobs made room
+                                     claim=claimed)
         if not why and (k is not None or v4):
             why = arbiter(b)
         try:
@@ -5756,9 +5805,42 @@ def _stop_tree(tree):
 
 # ---------------------------------------------------------------- running a job and measuring it
 
+JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x20
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+
+
+def _win_job_below_normal(k, job):
+    """Hold every process in the job object below normal priority (JOB_OBJECT_LIMIT_PRIORITY_CLASS), so a child that
+    asks for normal priority still runs below the person's apps. The job's other limits are read first and kept.
+    True when Windows took it; False (and the job runs anyway, its first process started below normal) otherwise."""
+    import ctypes
+    from ctypes import wintypes
+
+    class BASIC(ctypes.Structure):                      # JOBOBJECT_BASIC_LIMIT_INFORMATION
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+    try:
+        k.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                ctypes.c_void_p]
+        k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k.SetInformationJobObject.restype = wintypes.BOOL
+        info = BASIC()
+        if not k.QueryInformationJobObject(job, 2, ctypes.byref(info), ctypes.sizeof(info), None):
+            info = BASIC()                              # a new job object has no limits of its own
+        info.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS
+        info.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS
+        return bool(k.SetInformationJobObject(job, 2, ctypes.byref(info), ctypes.sizeof(info)))
+    except Exception:
+        return False
+
+
 def _win_job_start(p, token):
     """Put the started (suspended) process tree in a job object named for the job's token (the proof of origin while
-    the run lasts), then let it run. Always resumes it, or stops it if it can't, so a job is never left frozen."""
+    the run lasts), hold it below normal priority (_win_job_below_normal; a refusal never stops the job), then let
+    it run. Always resumes it, or stops it if it can't, so a job is never left frozen."""
     import ctypes
     from ctypes import wintypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -5773,6 +5855,9 @@ def _win_job_start(p, token):
             k.CloseHandle.argtypes = [wintypes.HANDLE]
             k.CloseHandle(job)                          # never leak the handle
             job = None
+        if job and not _win_job_below_normal(k, job):
+            log_event("priority_skipped", why="Windows refused the job object's below normal priority limit; the "
+                                              "job's first process still started below normal")
     finally:
         try:
             nt = ctypes.WinDLL("ntdll")
@@ -10595,6 +10680,7 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
         if (mem + qm + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and me["gpu"] and (
                 gpu_exclusive(q) or gpu_exclusive(me)))
                 or qr & set(me["resources"])):
+            PLAN_NOTE["ahead_mem"] = qm
             return "waiting behind %s (%r), ahead in line: %s" % (q.get("owner"), q.get("job"), explain(parts))
     return None
 
@@ -13673,6 +13759,7 @@ def urgent_refusal(b, me, m, pr):
                 or (me["gpu"] and ((q.get("gpu") and (gpu_exclusive(q) or gpu_exclusive(me))) or gpu or (
                     gpu_exclusive(me) and booked(b)[2])))
                 or one_at_a_time(q.get("resources"), m) & set(me["resources"])):
+            PLAN_NOTE["ahead_mem"] = float(q.get("mem_gb") or 0)
             return "holding new starts for %s's %r (%s, set by the person), so it gets the next room" % (
                 q.get("owner"), q.get("job"), lvl.capitalize())
     return None
@@ -13688,9 +13775,19 @@ def swap_ok():
         return False
 
 
-def reclaimable(b):
-    return sum(float(h.get("mem_gb") or 0) for h in b["holds"] if h.get("paused") == "priority") if swap_ok() \
-        else 0.0
+def reclaim_gb(h):
+    """What pausing this job can give back: its booking, or what it really uses when that was read and is less."""
+    mem = float(h.get("mem_gb") or 0)
+    return min(mem, max(0.0, float(h["mem_now_gb"]))) if h.get("mem_now_gb") is not None else mem
+
+
+def reclaimable(b, me=None):
+    """Memory that jobs paused for `me`'s urgent work may give up (paged out): only for `me`, never for anyone else,
+    and each at most what it really uses. 0 where a paused job can't be paged out."""
+    key = _key_of(me)
+    if key is None or not swap_ok():
+        return 0.0
+    return sum(reclaim_gb(h) for h in b["holds"] if h.get("paused") == "priority" and h.get("paused_for") == key)
 
 
 def room_to_make(b, me, c, m, pr):
@@ -13698,19 +13795,25 @@ def room_to_make(b, me, c, m, pr):
     lvl = person_level(me, pr)
     if not lvl or not swap_ok():
         return None
-    need = sum(counted_mem(h, m.get("beside"), me) for h in b["holds"]) + c["mem_gb"] - m["budget_memory_gb"]
+    if (m.get("room") or {}).get("free_gb") is None:
+        return None                                     # no measured room: memory is not why it waits
+    lv, key = {"avail_gb": m["room"]["free_gb"]}, wait_key(me)
     host = socket.gethostname()
     cands = sorted([h for h in b["holds"] if h.get("pausable") and not h.get("paused") and h.get("job_pid")
                     and h.get("host") in (None, host) and v4_owner(h.get("owner"))
                     and LEVELS.index(level_of(h, pr)[0]) < LEVELS.index(lvl)],
                    key=lambda h: (LEVELS.index(level_of(h, pr)[0]), -float(h.get("mem_gb") or 0)))
-    pick, freed = [], 0.0
+    # Measured as memory_room will measure it once they are paused for this job: each gives back what it really
+    # uses (reclaimable, never its whole booking), and what it was still to take is no longer kept in hand.
+    pick = []
     for h in cands:
-        if freed >= need - 1e-9:
-            break
         pick.append(h)
-        freed += counted_mem(h, m.get("beside"), me)
-    return pick if pick and freed >= need - 1e-9 else None
+        ids = {x["id"] for x in pick}
+        b2 = dict(b, holds=[dict(x, paused="priority", paused_for=key) if x["id"] in ids else x for x in b["holds"]])
+        r = memory_room(m, lv, b2, m.get("beside"), me)
+        if r is not None and c["mem_gb"] <= r["room_gb"] + 1e-9:
+            return pick
+    return None
 
 
 def make_room(b, me, c, m, pr, pick):
