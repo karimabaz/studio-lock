@@ -7010,15 +7010,11 @@ def _follow(src, dst, tail, lock, done, ends=None):
 
 
 def _out_file(name):
-    """A private file for one stream of a job's output (removed when the job ends; old ones are swept)."""
+    """A private file (this user's only: 0600) for one stream of a job's output, named for this process (removed
+    when the job ends; any left behind are swept after a day by prune_out_files)."""
     d = path("out")
     os.makedirs(d, exist_ok=True)
-    for x in os.listdir(d):
-        try:
-            if time.time() - os.path.getmtime(os.path.join(d, x)) > 86400:
-                os.remove(os.path.join(d, x))
-        except OSError:
-            pass
+    prune_out_files()
     p = os.path.join(d, "%d-%s.%s" % (os.getpid(), uuid.uuid4().hex[:8], name))
     return p, os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")   # safe-write: O_EXCL
 
@@ -15097,6 +15093,81 @@ def ticket_check(t):
 
 
 TICKET_PRUNE_SECONDS = 3600     # finished tickets past TICKET_KEEP_DAYS are removed at most this often
+OUTPUT_KEEP_SECONDS = 86400     # a job's output (out/ files, a ticket's log): a day at most, read or not, since it
+                                # may hold whatever the job printed (a test once printed a pairing key)
+OUTPUT_READ_SECONDS = 900       # a finished ticket's log, once its agent has read the result: 15 minutes more
+
+
+def prune_out_files():
+    """Remove `run`'s output files (out/PID-x.stdout, .stderr) left over a day, unless the process that wrote them
+    (named in the file's name) still runs. Only names and times are looked at, never what a file holds."""
+    d = path("out")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for n in names:
+        p = os.path.join(d, n)
+        try:
+            pid = int(n.split("-", 1)[0])
+        except ValueError:
+            pid = None
+        try:
+            if time.time() - os.path.getmtime(p) > OUTPUT_KEEP_SECONDS and not (pid and pid_alive(pid)):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def ticket_read(tid):
+    """The agent has read a finished ticket's result (`ticket status` or `ticket log`): its log may go soon."""
+    try:
+        if not os.path.exists(ticket_file(tid, "read")):
+            write_bytes_safe(ticket_file(tid, "read"))
+    except (OSError, ValueError):
+        pass
+
+
+def ticket_job_running(tid, t=None):
+    """True while a ticket's job may still run or its result is still being written: it is waiting or running, or
+    it lost its runner while its job lives on (or the ticket can't be read)."""
+    t = t or read_ticket(tid)
+    if not t:                                           # no ticket left: nothing can write; unreadable: kept
+        return os.path.exists(ticket_file(tid, "json"))
+    t = ticket_check(t)
+    if t.get("state") in TICKET_LIVE:
+        return True
+    return bool(t.get("job_pid")) and t.get("state") == "lost" and t.get("host") in (None, socket.gethostname()) \
+        and not proc_gone(t["job_pid"], t.get("job_pid_start"))
+
+
+def prune_ticket_logs():
+    """A finished ticket's output (ID.log and its kept part ID.log.1) is removed OUTPUT_READ_SECONDS after its
+    agent read the result, and in any case OUTPUT_KEEP_SECONDS after it was last written. Never while its job runs,
+    waits or could still write. Only names, times and the ticket's state are looked at, never the output itself."""
+    try:
+        names = os.listdir(path("tickets"))
+    except OSError:
+        return
+    now_t = time.time()
+    for n in names:
+        if not (n.endswith(".log") or n.endswith(".log.1")):
+            continue
+        tid = n.split(".")[0]
+        p = os.path.join(path("tickets"), n)
+        try:
+            if not TICKET_RE.match(tid):
+                continue
+            age = now_t - os.path.getmtime(p)
+            try:
+                read_age = now_t - os.path.getmtime(ticket_file(tid, "read"))
+            except OSError:
+                read_age = None
+            if (age > OUTPUT_KEEP_SECONDS or read_age is not None and read_age > OUTPUT_READ_SECONDS) and \
+                    not ticket_job_running(tid):
+                os.remove(p)
+        except (OSError, ValueError):
+            pass
 
 
 def prune_tickets():
@@ -15110,6 +15181,8 @@ def prune_tickets():
         write_bytes_safe(stamp)
     except OSError:
         pass
+    prune_out_files()
+    prune_ticket_logs()
     state = {}
     try:
         for n in os.listdir(path("tickets")):
@@ -15721,10 +15794,18 @@ def ticket_command(a, cfg):
             say("there is no ticket %s. Next: check the id (`studio_lock ticket list`)." % a.id, state="unknown")
             return 2
         say_ticket(d)
+        if d["state"] not in TICKET_LIVE and not d.get("job_running"):
+            ticket_read(a.id)                           # its output goes 15 minutes from now (prune_ticket_logs)
         return ticket_exit(d)
     if a.action == "log":
         text = log_bytes(a.id).decode("utf-8", "replace")
         if not os.path.exists(ticket_file(a.id, "log")):
+            if os.path.exists(ticket_file(a.id, "json")) and not ticket_job_running(a.id) and (
+                    os.path.exists(ticket_file(a.id, "read")) or ticket_head_state(a.id)):
+                say("ticket %s's output is gone: a finished job's output is kept 15 minutes after its result was "
+                    "read and a day at most (it may hold what the job printed). `studio_lock ticket status %s` "
+                    "still says how it ended." % (a.id, a.id), state="log_removed")
+                return 2
             say("there is no log for ticket %s yet. Next: `studio_lock ticket status %s`." % (a.id, a.id),
                 state="no_log")
             return 2
@@ -15733,6 +15814,8 @@ def ticket_command(a, cfg):
             print("(the last 200 of %d lines; --all for everything)" % len(lines))
             lines = lines[-200:]
         print("\n".join(alias_text(x) if "studio_lock" in x else x for x in lines))   # Studio Lock's own lines
+        if not ticket_job_running(a.id):
+            ticket_read(a.id)
         return 0
     t = read_ticket(a.id)
     me = getattr(a, "owner", None) or infer_owner()
@@ -16267,7 +16350,7 @@ def service_pass(cfg):
 
 
 SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg, service=True)), ("cleanup", lambda cfg: leftovers_now(cfg)),
-                 ("rest_heat", lambda cfg: heat_rest_tick(cfg))]
+                 ("rest_heat", lambda cfg: heat_rest_tick(cfg)), ("outputs", lambda cfg: prune_tickets())]
 
 
 def service_env_trusted(env_file, env):
