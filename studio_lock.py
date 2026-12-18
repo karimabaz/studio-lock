@@ -577,7 +577,9 @@ def load_config(p):
 # config), or from the default when the person set none.
 CONFIG_LIMITS = {"encoders": ("min", None), "disk_floor_gb": ("max", None), "stuck_minutes": ("max", "STUCK"),
                  "leftover_idle_minutes": ("min", "LEFTOVER"), "ticket_wait_seconds": ("min", "TICKET_WAIT"),
-                 "width": ("on", None)}
+                 "width": ("on", None), "intake_routing": ("on", None)}
+# intake_routing: only the person's private config turns the Intake's routing off (an agent that could turn it off
+# could undo a hold made for another agent's whole-project block); the shared config's value is ignored.
 # encoders and disk_floor_gb have no fixed default (the cards' engines, 5% of the drive): with no value of the
 # person's, a shared value is kept apart ("_shared_" + the name) and counts only where it is tighter (encoder_cap,
 # disk_floor).
@@ -19667,14 +19669,10 @@ def _guard_tick(force, startup, cfg, own=False):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
                  if h["id"] not in paused and h["id"] not in guard_allowed()]            # job that grows
         if cands:
-            def rank(h, routed=False):
-                r = growth(h["id"])[0]
-                return ((routed and bool(h.get("pausable_no"))), bool(h.get("gpu")), r <= 0.05,
-                        LEVELS.index(level_of(h, pr)[0]), -r, -float(h.get("mem_gb") or 0))
             routed = intake_routing_on(cfg, pr)         # --pausable no: another job is paused first (still never
-            v = min(cands, key=lambda h: rank(h, routed))   # stopped); off: only written down
+            v = guard_pick(cands, lambda h: growth(h["id"])[0], pr, routed)   # stopped); off: only written down
             if not routed:
-                alt = min(cands, key=lambda h: rank(h, True))
+                alt = guard_pick(cands, lambda h: growth(h["id"])[0], pr, True)
                 if alt is not v:
                     intake_would("pause_other", v, "%s's %r said --pausable no; %s's %r would be paused instead" % (
                         v.get("owner"), v.get("job"), alt.get("owner"), alt.get("job")), instead=alt.get("job"))
@@ -19717,6 +19715,17 @@ def _guard_tick(force, startup, cfg, own=False):
         write_json(person_path("paused.json"), {"items": keep})
     write_json(person_path("guard.json"), st)
     return st, marks
+
+
+def guard_pick(cands, rate, pr, routed=False):
+    """The job the memory guard pauses: graphics jobs last, then the ones not growing, then by priority (lowest
+    first), fastest growing, largest. While intake_routing is on, a job that said --pausable no comes after every
+    other (it can still be paused when it is the only one: the guard never stops a job). `rate(h)`: GB a minute."""
+    def rank(h):
+        r = rate(h)
+        return ((routed and bool(h.get("pausable_no"))), bool(h.get("gpu")), r <= 0.05,
+                LEVELS.index(level_of(h, pr)[0]), -r, -float(h.get("mem_gb") or 0))
+    return min(cands, key=rank)
 
 
 def _relief_sample(t, st, tnow):
