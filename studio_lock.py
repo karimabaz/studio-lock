@@ -136,6 +136,45 @@ def check_name(name):
     return name
 
 
+def _finite(text):
+    """A number argparse can trust: no NaN or infinity, which would never compare as a past deadline."""
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("%r is not a number" % text)
+    if not math.isfinite(v):
+        raise argparse.ArgumentTypeError("%r is not a finite number" % text)
+    return v
+
+
+def positive_number(text):
+    v = _finite(text)
+    if v <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0, got %r" % text)
+    return v
+
+
+def non_negative_number(text):
+    v = _finite(text)
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more, got %r" % text)
+    return v
+
+
+def whole_number(low, high=None):
+    """argparse type for a whole number in [low, high]. The error names the option, so the user can fix it."""
+    def parse(text):
+        try:
+            v = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError("%r is not a whole number" % text)
+        if v < low or (high is not None and v > high):
+            limit = "%d or more" % low if high is None else "%d to %d" % (low, high)
+            raise argparse.ArgumentTypeError("must be a whole number from %s, got %r" % (limit, text))
+        return v
+    return parse
+
+
 def place(tmp, dest):
     """Move tmp onto dest only if dest doesn't exist yet: if two agents try at the same moment, exactly one wins."""
     if IS_WIN:
@@ -210,14 +249,30 @@ def read_history(days=None, tail_bytes=8_000_000):
 
 # ---------------------------------------------------------------- config and detection (from Studio Lock 1)
 
+def check_config(data, p):
+    """A config that isn't shaped like one is named here, before a command reads a key off it and dies in a trace."""
+    if not isinstance(data, dict):
+        sys.exit("studio_lock: %s must hold one JSON object, not a JSON %s" % (p, type(data).__name__))
+    if "machine" in data and not isinstance(data["machine"], dict):
+        sys.exit("studio_lock: %s: machine must be an object" % p)
+    res = data.get("resources", {})
+    if not isinstance(res, dict):
+        sys.exit("studio_lock: %s: resources must be an object of entries" % p)
+    for name, entry in res.items():
+        if not isinstance(entry, dict):
+            sys.exit("studio_lock: %s: resources.%s must be an object" % (p, name))
+    return data
+
+
 def raw_config(p):
     try:
         with open(p, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except FileNotFoundError:
         return {"auto_detect": True, "resources": {}}
     except ValueError as e:
         sys.exit("studio_lock: %s is not valid JSON (%s)" % (p, e))
+    return check_config(data, p)
 
 
 def load_config(p):
@@ -615,8 +670,11 @@ def load_board():
             continue
         if not isinstance(b, dict) or b.get("version") != 3:
             raise BoardError("the board is not a Studio Lock 3 board", "corrupt")
-        for k, v in (("holds", []), ("queue", []), ("down", {})):
-            b.setdefault(k, v)
+        for k, kind in (("holds", list), ("queue", list), ("down", dict)):
+            v = b.setdefault(k, kind())
+            items = v if kind is list else (v.values() if isinstance(v, dict) else [])
+            if not isinstance(v, kind) or any(not isinstance(x, dict) for x in items):
+                raise BoardError("the board's %s is not a %s of objects" % (k, kind.__name__), "corrupt")
         return b
 
 
@@ -643,7 +701,8 @@ def tidy(b):
         if why:
             log_event("stale_cleared", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), why=why,
                       held_minutes=round(minutes_since(h.get("started")) or 0, 1))
-            print("studio_lock: cleared a booking by %s (%r) because %s" % (h.get("owner"), h.get("job"), why))
+            print("studio_lock: cleared a booking by %s (%r) because %s" % (h.get("owner"), h.get("job"), why),
+                  file=sys.stderr)
         else:
             keep.append(h)
     b["holds"] = keep
@@ -727,7 +786,7 @@ def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False):
     if learned:
         d_cpu, d_mem = learned[0], learned[1]
         d_gpu = d_gpu or learned[2]
-    named_gpu = any((cfg["resources"].get(n) or {}).get("gpu") or n == "gpu" for n in names)
+    named_gpu = any((cfg["resources"].get(n) or {}).get("gpu") for n in names)  # "gpu" is not a resource: claim() takes it out
     if cpu is not None or mem is not None or gpu:
         src = "given"
     m = machine(cfg)
@@ -841,8 +900,8 @@ def waited_minutes(owner, job):
 def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, gpu=False, wait=0, via="claim"):
     if minutes > MAX_HOLD_MINUTES:
         sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
+    gpu = gpu or "gpu" in names          # naming "gpu" as a resource takes the graphics card too (Studio Lock 1 and 2 style)
     names = sorted(set(check_name(n) for n in names if n != "gpu"))
-    gpu = gpu or "gpu" in names
     c = job_cost(cfg, owner, task_type, job, names, cpu, mem, gpu)
     deadline = time.time() + min(max(wait, 0), MAX_WAIT_MINUTES) * 60
     while True:
@@ -1205,11 +1264,17 @@ def dashboard(cfg_path, port, open_browser):
                 return self.send(403, '{"error":"only this page can change the mode"}')
             if self.path != "/api/mode" or self.headers.get("x-studio-token") != token:
                 return self.send(403, '{"error":"refused"}')
-            n = int(self.headers.get("content-length") or 0)
+            declared = (self.headers.get("content-length") or "0").strip()
+            if not declared.isdigit():
+                return self.send(400, '{"error":"bad content-length"}')
+            if int(declared) > 2048:
+                return self.send(413, '{"error":"body too large"}')
             try:
-                body = json.loads(self.rfile.read(min(n, 2048)) or b"{}")
+                body = json.loads(self.rfile.read(int(declared)) or b"{}")
             except ValueError:
                 return self.send(400, '{"error":"not JSON"}')
+            if not isinstance(body, dict):
+                return self.send(400, '{"error":"body must be a JSON object"}')
             mode = body.get("mode")
             if mode not in ("normal", "using", "paused"):
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
@@ -1315,15 +1380,17 @@ def main(argv=None):
         p.add_argument("resources", nargs="*", help="devices or tools this job needs to itself (optional)")
         p.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"), help="who is asking")
         p.add_argument("--job", required=True, help="a few words on what the job is")
-        p.add_argument("--minutes", type=float, required=True, help="your honest estimate")
+        p.add_argument("--minutes", type=positive_number, required=True, help="your honest estimate")
         p.add_argument("--type", dest="task_type", choices=sorted(TYPES), default="other")
-        p.add_argument("--cpu", type=int, help="cores, if the job needs more than its type's default")
-        p.add_argument("--mem", type=float, help="memory in GB, if the job needs more than its type's default")
+        p.add_argument("--cpu", type=whole_number(1), help="cores, if the job needs more than its type's default")
+        p.add_argument("--mem", type=positive_number,
+                       help="memory in GB, if the job needs more than its type's default")
         p.add_argument("--gpu", action="store_true", help="the job needs the graphics card")
-        p.add_argument("--wait", type=float, default=0, help="minutes to wait on purpose if busy (at most 60)")
+        p.add_argument("--wait", type=non_negative_number, default=0,
+                       help="minutes to wait on purpose if busy (at most 60)")
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
-    c.add_argument("--pid", type=int, required=True, help="the job's process id")
+    c.add_argument("--pid", type=whole_number(1), required=True, help="the job's process id")
     r = sub.add_parser("run", help="book a share, run the command, release when it ends (even if it fails)")
     job_args(r)
     rl = sub.add_parser("release", help="release a booking")
@@ -1332,14 +1399,15 @@ def main(argv=None):
     rl.add_argument("--all", action="store_true", help="everything this owner holds")
     rl.add_argument("--outcome", choices=["ok", "failed", "stopped"], default="ok")
     db = sub.add_parser("dashboard", help="the live page, on this computer only")
-    db.add_argument("--port", type=int, default=8765)
+    db.add_argument("--port", type=whole_number(1, 65535), default=8765)
     db.add_argument("--open", action="store_true", help="open it in the browser")
     md = sub.add_parser("mode", help="the person at the computer: using, paused or normal")
     md.add_argument("mode", choices=["using", "paused", "normal"])
-    md.add_argument("--hours", type=float, help="end by itself after this long")
+    md.add_argument("--hours", type=positive_number, help="end by itself after this long")
     sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
     hi = sub.add_parser("history", help="who used what, waits, and measured costs")
-    hi.add_argument("--days", type=int, default=14)
+    hi.add_argument("--days", type=whole_number(1), default=14)
+    hi.add_argument("--json", action="store_true", help="the same summary as JSON (the shape of /api/history)")
     sub.add_parser("selftest", help="check every piece on this computer")
     sub.add_parser("reset-board", help="set an unreadable board aside (kept) and start fresh")
     dn = sub.add_parser("down", help="mark a device or tool as broken")
@@ -1411,6 +1479,9 @@ def main(argv=None):
             print(json.dumps(snapshot(cfg), indent=1))
             return 0
         if a.cmd == "history":
+            if a.json:
+                print(json.dumps(week(a.days), indent=1))
+                return 0
             return history(a.days)
         if a.cmd == "selftest":
             return selftest(cfg)
@@ -1473,6 +1544,15 @@ def main(argv=None):
     except BoardError as e:
         print("studio_lock: BUSY, %s. Try again in a moment." % e)
         return BUSY
+    except BrokenPipeError:
+        # the reader (head, less) closed the pipe: stop quietly and send the rest nowhere, never a traceback
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return 0
     return 0
 
 

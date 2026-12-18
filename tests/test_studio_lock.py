@@ -36,6 +36,20 @@ class StudioLock(unittest.TestCase):
                            env=dict(self.env, **(env or {})), timeout=120)
         return p.returncode, p.stdout + p.stderr
 
+    def cli_split(self, *args, env=None):
+        """The same call, with stdout and stderr kept apart."""
+        p = subprocess.run([sys.executable, SCRIPT] + list(args), capture_output=True, text=True,
+                           env=dict(self.env, **(env or {})), timeout=120)
+        return p.returncode, p.stdout, p.stderr
+
+    def stale_board(self):
+        """A board holding one booking whose process is long gone."""
+        with open(os.path.join(self.home, "board.json"), "w") as f:
+            json.dump({"version": 3, "queue": [], "down": {}, "holds": [{
+                "id": "x", "owner": "gone", "job": "export", "type": "build", "resources": [], "cpu": 4,
+                "mem_gb": 4, "gpu": False, "started": "2026-01-01T00:00:00+00:00", "expected_minutes": 30,
+                "pid": 2 ** 22 + 9, "host": socket.gethostname()}]}, f)
+
     def claim(self, owner, job, *extra, env=None):
         return self.cli("claim", *extra, "--owner", owner, "--job", job, "--minutes", "30", "--pid", self.pid, env=env)
 
@@ -73,6 +87,15 @@ class StudioLock(unittest.TestCase):
         self.assertEqual(code, 75)
         self.assertIn("graphics card is taken", out)
         self.assertEqual(self.claim("c", "screens", "--type", "capture")[0], 0)
+
+    def test_naming_gpu_takes_the_graphics_card(self):
+        self.assertEqual(self.claim("a", "images", "gpu", "--type", "capture")[0], 0)
+        self.assertTrue(self.board()["holds"][0]["gpu"])
+        code, out = self.claim("b", "render", "gpu", "--type", "capture")
+        self.assertEqual(code, 75, out)
+        self.assertIn("graphics card is taken", out)
+        self.assertEqual(self.cli("release", "--owner", "a")[0], 0)
+        self.assertEqual(self.claim("b", "render", "gpu", "--type", "capture")[0], 0)
 
     def test_mode_comes_first(self):
         self.cli("mode", "using")
@@ -163,6 +186,41 @@ class StudioLock(unittest.TestCase):
             json.dump({"owner": "v2-agent", "job": "old", "pid": int(self.pid), "host": socket.gethostname()}, f)
         self.assertIn("Studio Lock 1 or 2", self.claim("a", "install", "phone")[1])
 
+    def test_report_stays_json_when_a_stale_booking_is_cleared(self):
+        self.stale_board()
+        for args in (("report",), ("status", "--json")):
+            self.stale_board()
+            code, out, err = self.cli_split(*args)
+            self.assertEqual(code, 0, out + err)
+            self.assertEqual(json.loads(out)["running"], [])  # a note on stdout would make this a ValueError
+            self.assertIn("cleared a booking by gone", err)
+        self.assertTrue(any(r["kind"] == "stale_cleared" for r in self.history()))
+
+    def test_bad_numbers_are_refused_before_anything_is_booked(self):
+        cases = [
+            (("--minutes", "nan"), "--minutes"), (("--minutes", "-5"), "--minutes"),
+            (("--minutes", "inf"), "--minutes"), (("--minutes", "ten"), "--minutes"),
+            (("--minutes", "5", "--wait", "nan"), "--wait"), (("--minutes", "5", "--wait", "-1"), "--wait"),
+            (("--minutes", "5", "--cpu", "0"), "--cpu"), (("--minutes", "5", "--mem", "0"), "--mem"),
+            (("--minutes", "5", "--pid", "0"), "--pid"), (("--minutes", "5", "--pid", "abc"), "--pid"),
+        ]
+        for extra, flag in cases:
+            args = ["claim", "--owner", "a", "--job", "x"]
+            if "--pid" not in extra:
+                args += ["--pid", self.pid]
+            code, out = self.cli(*(args + list(extra)))
+            self.assertEqual(code, 2, "%s: %s" % (extra, out))
+            self.assertIn(flag, out)
+            self.assertNotIn("Traceback", out)
+        for args, flag in ((("dashboard", "--port", "70000"), "--port"), (("mode", "using", "--hours", "-1"), "--hours"),
+                           (("mode", "using", "--hours", "0"), "--hours"), (("history", "--days", "0"), "--days"),
+                           (("history", "--days", "-3"), "--days")):
+            code, out = self.cli(*args)
+            self.assertEqual(code, 2, "%s: %s" % (args, out))
+            self.assertIn(flag, out)
+            self.assertNotIn("Traceback", out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "board.json")))
+
     def test_report_schema(self):
         self.claim("a", "tests", "phone", "--type", "test")
         code, out = self.cli("report")
@@ -210,9 +268,101 @@ class StudioLock(unittest.TestCase):
             p.terminate()
             p.wait(10)
 
+    def test_dashboard_turns_down_malformed_switch_requests(self):
+        port = 19765 + os.getpid() % 1000
+        p = subprocess.Popen([sys.executable, SCRIPT, "dashboard", "--port", str(port)], env=self.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            base = "http://127.0.0.1:%d" % port
+            page = ""
+            for _ in range(50):
+                try:
+                    page = urllib.request.urlopen(base + "/", timeout=2).read().decode()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
+
+            def post(body, length=None):
+                head = ("POST /api/mode HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nOrigin: %s\r\nX-Studio-Token: %s\r\n"
+                        "Content-Type: application/json\r\nContent-Length: %s\r\n\r\n" %
+                        (port, base, token, len(body) if length is None else length))
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall((head + body).encode())
+                    s.settimeout(5)
+                    return s.recv(4096).split(b"\r\n", 1)[0]
+
+            self.assertIn(b" 400 ", post("[]"))                  # a JSON list is not a request body
+            self.assertIn(b" 400 ", post('"using"'))
+            self.assertIn(b" 400 ", post("{}", length="abc"))     # content-length that is not a number
+            self.assertIn(b" 400 ", post("{}", length="-5"))
+            self.assertIn(b" 413 ", post("{}", length="999999999"))  # refused, not waited for
+            self.assertIn(b" 200 ", post('{"mode": "paused"}'))   # the server is still serving
+            with open(os.path.join(self.home, "mode.json")) as f:
+                self.assertEqual(json.load(f)["mode"], "paused")
+        finally:
+            p.terminate()
+            err = p.communicate(timeout=10)[1] or ""
+        self.assertNotIn("Traceback", err)
+
     def test_parse_adb(self):
         out = "List of devices attached\nABC123 device usb:1-1 model:Pixel_9 device:x\nXYZ offline\n"
         self.assertEqual(studio_lock.parse_adb(out), [("ABC123", "Pixel_9")])
+
+    def test_a_config_that_is_not_a_config_is_named(self):
+        for content, expected in (("[]", "JSON object"),
+                                  ('{"auto_detect": false, "resources": []}', "resources"),
+                                  ('{"auto_detect": false, "resources": {"phone": "x"}}', "resources.phone"),
+                                  ('{"auto_detect": false, "machine": []}', "machine")):
+            with open(os.path.join(self.home, "config.json"), "w") as f:
+                f.write(content)
+            code, out = self.cli("status")
+            self.assertNotEqual(code, 0, content)
+            self.assertNotIn("Traceback", out)
+            self.assertIn(expected, out)
+
+    def test_a_misshapen_board_is_refused_and_left_alone(self):
+        for holds in ("x", [1]):
+            with open(os.path.join(self.home, "board.json"), "w") as f:
+                json.dump({"version": 3, "holds": holds, "queue": [], "down": {}}, f)
+            code, out = self.claim("a", "tests")
+            self.assertEqual(code, 75, out)
+            self.assertNotIn("Traceback", out)
+            with open(os.path.join(self.home, "board.json")) as f:
+                self.assertEqual(json.load(f)["holds"], holds)  # not wiped, not rewritten
+            self.assertEqual(self.cli("reset-board")[0], 0)
+        for bad in ({"version": 3, "holds": [], "queue": "x", "down": {}},
+                    {"version": 3, "holds": [], "queue": [], "down": []}):
+            with open(os.path.join(self.home, "board.json"), "w") as f:
+                json.dump(bad, f)
+            code, out = self.cli("down", "phone", "--why", "unplugged")
+            self.assertEqual(code, 75, out)
+            self.assertNotIn("Traceback", out)
+
+    def test_a_closed_pipe_is_quiet(self):
+        with open(os.path.join(self.home, "history.jsonl"), "w") as f:
+            for i in range(4000):
+                f.write(json.dumps({"time": studio_lock.iso(), "kind": "released", "owner": "owner-%04d" % i,
+                                    "held_minutes": 5, "outcome": "ok"}) + "\n")
+        p = subprocess.Popen([sys.executable, SCRIPT, "history", "--days", "14"], env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert p.stdout is not None and p.stderr is not None
+        p.stdout.read(200)          # enough rows to fill the pipe once the reader is gone
+        p.stdout.close()
+        err = p.stderr.read()
+        p.stderr.close()
+        self.assertEqual(p.wait(30), 0)
+        self.assertNotIn(b"BrokenPipeError", err)
+
+    def test_history_as_json(self):
+        self.assertEqual(self.claim("a", "tests", "phone", "--type", "test")[0], 0)
+        self.assertEqual(self.cli("release", "--owner", "a")[0], 0)
+        code, out, err = self.cli_split("history", "--days", "7", "--json")
+        self.assertEqual(code, 0, out + err)
+        w = json.loads(out)
+        self.assertEqual(w["days"], 7)
+        self.assertEqual(w["owners"]["a"]["jobs"], 1)
+        self.assertIn("down_minutes", w)
 
     def test_add_and_remove(self):
         self.assertEqual(self.cli("add", "printer", "--note", "3D printer", "--process", "slicer")[0], 0)
