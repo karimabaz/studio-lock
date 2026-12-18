@@ -3129,6 +3129,12 @@ def mode_question(mode):
             % ("back to" if mode == "normal" else "to", MODE_NAMES.get(mode, mode), more))
 
 
+# MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST: in front of other windows, but never MB_SETFOREGROUND or
+# MB_SYSTEMMODAL, so a box an agent's request opened doesn't take the keyboard while the person types (a Yes or No
+# box answers a bare Y); the person clicks it. No stays the default button.
+WIN_BOX_FLAGS = 0x4 | 0x20 | 0x100 | 0x40000
+
+
 def _ask_windows(text, seconds):
     """user32's message box, Yes or No with No the default, in front of other windows. None when this process has
     no desktop the person can see (a service in session 0, a hidden window station) or the box can't open."""
@@ -3149,8 +3155,7 @@ def _ask_windows(text, seconds):
     if not ws or not user32.GetUserObjectInformationW(ws, 1, ctypes.byref(f), ctypes.sizeof(f), ctypes.byref(need)) \
             or not f.dwFlags & 1:                       # UOI_FLAGS, WSF_VISIBLE
         return None
-    # MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SYSTEMMODAL | MB_SETFOREGROUND | MB_TOPMOST
-    flags, title, ms = 0x4 | 0x20 | 0x100 | 0x1000 | 0x10000 | 0x40000, "Studio Lock", max(1, int(seconds * 1000))
+    flags, title, ms = WIN_BOX_FLAGS, "Studio Lock", max(1, int(seconds * 1000))
     timed = getattr(user32, "MessageBoxTimeoutW", None)
     if timed is not None:                               # in user32 since Windows XP: closes itself, answer 32000
         timed.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT, wintypes.WORD,
@@ -3193,19 +3198,30 @@ def _ask_mac(text, seconds):
     return False if "(-128)" in (p.stderr or "") else None   # -128: Cancel; anything else: no way to ask here
 
 
-def _ask_linux(text, seconds):
+def _zenity():
+    """zenity from the system's own folders, never one found on PATH, or None."""
+    return next((p for p in ("/usr/bin/zenity", "/usr/local/bin/zenity", "/bin/zenity")
+                 if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+def _ask_linux(text, seconds, clock=time.monotonic):
+    """zenity's question. Only exit 1 after a real dialog is a No: zenity also exits 1 when it can't open the display,
+    and that is "can't ask here" (the terminal command), never a No that pauses the page."""
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         return None                                     # a background page has none (Studio Lock builds its env)
-    z = next((p for p in ("/usr/bin/zenity", "/usr/local/bin/zenity", "/bin/zenity")
-              if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+    z = _zenity()
     if z is None:
         return None
+    start = clock()
     try:
         p = subprocess.run([z, "--question", "--title", "Studio Lock", "--text", text, "--ok-label", "Switch",
                             "--cancel-label", "Cancel", "--default-cancel", "--no-markup", "--timeout",
                             str(int(seconds))], capture_output=True, text=True, timeout=seconds + 15)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    err = (p.stderr or "").lower()
+    if p.returncode == 1 and ("display" in err or "wayland" in err or clock() - start < 1.0 and err.strip()):
+        return None                                     # it never showed: no display, or it failed at once
     return {0: True, 1: False, 5: False}.get(p.returncode)   # 5: timed out; anything else: zenity failed
 
 
@@ -3257,12 +3273,7 @@ class ScreenAsk:
                 os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
                 fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
-                d = _read_json(p, None)
-                till = d.get("until") if isinstance(d, dict) else None
-                age = time.time() - os.path.getmtime(p) if os.path.exists(p) else 0
-                stale = isinstance(till, (int, float)) and till < time.time() or \
-                    not isinstance(till, (int, float)) and age > 5
-                if not stale:
+                if not ScreenAsk.stale(p):
                     return None
                 _remove_quiet(p)
                 continue
@@ -3272,6 +3283,22 @@ class ScreenAsk:
                 json.dump({"pid": os.getpid(), "ticket": ticket, "until": time.time() + MODE_ASK_SECONDS + 30}, f)
             return ticket
         return None
+
+    @staticmethod
+    def stale(p):
+        """A busy file left by a box that is no longer open: its time is up, its end is further ahead than any box
+        can last (planted), its process ended, or it can't be read after a few seconds (a crash while writing)."""
+        d = _read_json(p, None)
+        till = d.get("until") if isinstance(d, dict) else None
+        pid = d.get("pid") if isinstance(d, dict) else None
+        if not isinstance(till, (int, float)) or isinstance(till, bool):
+            try:
+                return time.time() - os.path.getmtime(p) > 5
+            except OSError:                             # gone meanwhile: nothing holds the turn
+                return True
+        t = time.time()
+        return till < t or till > t + MODE_ASK_SECONDS + 60 or not (
+            isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and pid_alive(pid))
 
     @staticmethod
     def give_back(ticket):
@@ -3315,7 +3342,70 @@ def mode_files_hold(o):
     return all(_read_json(p, None) == o for p in mode_files())
 
 
+_MODE_LOCK = threading.local()
+MODE_LOCK_WAIT = 5.0            # how long a switch waits for another one to finish writing
+MODE_LOCK_STALE = 10.0          # a lock file older than this (or whose process ended) was left by a crash
+
+
+def _mode_lock_stale(p):
+    d = _read_json(p, None)
+    at, pid = (d.get("at"), d.get("pid")) if isinstance(d, dict) else (None, None)
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        try:
+            return time.time() - os.path.getmtime(p) > 5
+        except OSError:
+            return True
+    return not 0 <= time.time() - at <= MODE_LOCK_STALE or not pid_alive(pid)
+
+
+class mode_lock:
+    """Every switch of the mode files, and a dashboard's check before its switch, under one lock file beside them,
+    so a check and the write that follows it can't have another switch land in between. Held for milliseconds, never
+    while a box asks the person; nested use in the same thread is free. If it can't be had in MODE_LOCK_WAIT seconds,
+    the switch goes ahead anyway (a stuck lock never leaves the person unable to switch) and the history says so."""
+    def __enter__(self):
+        self.mine = None
+        if getattr(_MODE_LOCK, "depth", 0):
+            _MODE_LOCK.depth += 1
+            return self
+        p, ticket, end = path("mode.lock"), uuid.uuid4().hex, time.monotonic() + MODE_LOCK_WAIT
+        while True:
+            try:
+                os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({"pid": os.getpid(), "ticket": ticket, "at": time.time()}, f)
+                self.mine = ticket
+                break
+            except FileExistsError:
+                if _mode_lock_stale(p):
+                    _remove_quiet(p)
+                    continue
+            except OSError:
+                break
+            if time.monotonic() > end:
+                log_event("mode_lock_wait", seconds=MODE_LOCK_WAIT)
+                break
+            time.sleep(0.02)
+        _MODE_LOCK.depth = 1
+        return self
+
+    def __exit__(self, *exc):
+        _MODE_LOCK.depth -= 1
+        if _MODE_LOCK.depth == 0 and self.mine:
+            p = path("mode.lock")
+            d = _read_json(p, None)
+            if isinstance(d, dict) and d.get("ticket") == self.mine:
+                _remove_quiet(p)
+        return False
+
+
 def set_mode(mode, hours=None, by="command line", failed=None, until=None):
+    with mode_lock():
+        return _set_mode(mode, hours, by, failed, until)
+
+
+def _set_mode(mode, hours=None, by="command line", failed=None, until=None):
     """Write the switch to every mode file. A file that can't be written (the kit's, on a drive that's gone) never
     stops the others: it is added to `failed` (path, why) and the history, and the caller says so. `until`: an end
     time as written before (an Undo putting back the mode it replaced), in place of `hours`."""
@@ -4000,17 +4090,30 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
         theirs = float(e.get("mem_gb") or 0)
         both = c["mem_gb"] + theirs
         mem_why = r is not None and both > r["room_gb"] + 1e-9
-        # A v3 agent's job (owner outside the v4 gate) is judged by the sum of bookings, so measured room never lets
-        # it in while v4 jobs keep starting: once it has waited its fair turn, new heavy v4 starts hold until it
-        # starts, as Studio Lock 3 held them.
         v3 = not v4_owner(e.get("owner"))
-        if mem_why or v3 or \
-                (c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e))) or \
-                one_at_a_time(e.get("resources"), m) & set(names):
-            return "waiting behind %s (%r), which has waited %.0f minutes%s%s" % (
-                e["owner"], e["job"], minutes_since(e["since"]),
-                " and runs by the Studio Lock 3 rules, so it starts first" if v3 and not mem_why else "",
-                "; " + room_words(r, c["mem_gb"], theirs) if mem_why else "")
+        if v3:
+            # A v3 agent's job (owner outside the v4 gate) keeps its fair turn only against what this start would
+            # really take from it: the measured room for both, the graphics card (Studio Lock 3 books it one job at
+            # a time) or a device it needs. If it waits for a device or the graphics card this job doesn't need,
+            # holding this job would be a wait with no measured reason, so it doesn't.
+            gpu_why = bool(c["gpu"] and e.get("gpu"))
+            shared = set(e.get("resources") or []) & set(names)
+            elsewhere = device_refusal(b, [n for n in (e.get("resources") or []) if n not in names], untracked,
+                                       {"encoders": m.get("encoders")}) or (e.get("gpu") and not c["gpu"]
+                                                                            and booked(b)[2])
+            if elsewhere:
+                mem_why = gpu_why = False
+                shared = set()
+        else:
+            gpu_why = bool(c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e)))
+            shared = one_at_a_time(e.get("resources"), m) & set(names)
+        if mem_why or gpu_why or shared:
+            said = ([room_words(r, c["mem_gb"], theirs)] if mem_why else []) + (
+                ["it needs the graphics card, which this job would take%s" % (
+                    " (Studio Lock 3 books it one job at a time)" if v3 else "")] if gpu_why else []) + (
+                ["it needs %s, which this job would take" % ", ".join(sorted(shared))] if shared else [])
+            return "waiting behind %s (%r), which has waited %.0f minutes; %s" % (
+                e["owner"], e["job"], minutes_since(e["since"]), "; ".join(said))
     return None
 
 
@@ -7423,14 +7526,22 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 if said is not True:
                     ScreenAsk.said_no()
                     return self.send(403, '{"error":"no","text":"not switched: the box on the screen said no"}')
-                if mode_state_now() != before or lockdown():   # the Yes was for the mode the box asked about
-                    return self.send(409, '{"error":"changed","text":"the mode changed while asking"}')
                 by = "dashboard, confirmed on screen"
-            failed = []
-            o = set_mode(mode, by=by, failed=failed)
+            with mode_lock():                           # what is checked is what is written: no other switch
+                if by == "dashboard":                   # can land in between (never held while the box asks)
+                    before = mode_state_now()
+                    if mode_loosens(mode):              # someone else tightened since the page asked
+                        return self.send(409, '{"error":"changed","text":"the mode changed: ask again"}')
+                elif mode_state_now() != before:        # the Yes was for the mode the box asked about
+                    return self.send(409, '{"error":"changed","text":"the mode changed while asking"}')
+                if lockdown() and mode != "paused":     # also when the glass broke while the box asked
+                    return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+                failed = []
+                o = set_mode(mode, by=by, failed=failed)
+                now_ = mode_state_now()
             undo_rec.clear()
             ticket = None
-            if not failed and before != mode_state_now():
+            if not failed and before != now_:
                 ticket = secrets.token_urlsafe(18)      # only this request's page learns it
                 undo_rec.update(ticket=ticket, session=self.headers.get("x-studio-session"), at=time.monotonic(),
                                 before=before, wrote=o)
@@ -7454,11 +7565,12 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             target = {"mode": mode, "until": before["until"] if mode == before["mode"] else None}
             if _mode_looser(target, before) or mode != before["mode"]:
                 return 403, '{"error":"undo","text":"Undo only puts back the mode that was on before"}'
-            if _mode_looser(target, mode_state_now()) and not mode_files_hold(rec["wrote"]):
+            with mode_lock():
+                if _mode_looser(target, mode_state_now()) and not mode_files_hold(rec["wrote"]):
+                    undo_rec.clear()
+                    return 409, '{"error":"undo","text":"the mode changed since: nothing undone"}'
                 undo_rec.clear()
-                return 409, '{"error":"undo","text":"the mode changed since: nothing undone"}'
-            undo_rec.clear()
-            set_mode(before["mode"], by="dashboard, undo", until=before["until"])
+                set_mode(before["mode"], by="dashboard, undo", until=before["until"])
             return 200, json.dumps(dict(mode_now(), undo=None))
 
     class Server(http.server.ThreadingHTTPServer):

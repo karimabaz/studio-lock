@@ -195,12 +195,178 @@ class Loosen(ModeConfirm):
     def test_a_box_another_dashboard_has_open_counts(self):
         sl.set_mode("using", by="test")
         b = self.box(say=True)
-        sl.write_json(os.path.join(self.home, "mode-ask.busy"), {"pid": 1, "ticket": "x", "until": time.time() + 60})
+        sl.write_json(os.path.join(self.home, "mode-ask.busy"), {"pid": os.getpid(), "ticket": "x",
+                                                                 "until": time.time() + 60})
         self.assertEqual(self.post({"mode": "normal"})[0], 409)
-        sl.write_json(os.path.join(self.home, "mode-ask.busy"), {"pid": 1, "ticket": "x", "until": time.time() - 1})
+        sl.write_json(os.path.join(self.home, "mode-ask.busy"), {"pid": os.getpid(), "ticket": "x",
+                                                                 "until": time.time() - 1})
         self.assertEqual(self.post({"mode": "normal"})[0], 200)   # a stale one (its process ended) doesn't
         self.assertEqual(len(b.asked), 1)
 
+
+class Review(ModeConfirm):
+    """The Dec 18 review of dfe338b."""
+    def busy(self, **d):
+        sl.write_json(os.path.join(self.home, "mode-ask.busy"), dict({"pid": os.getpid(), "ticket": "x"}, **d))
+
+    def test_the_windows_box_never_takes_the_keyboard(self):
+        f = sl.WIN_BOX_FLAGS
+        for need in (0x4, 0x20, 0x100, 0x40000):                 # Yes or No, a question, No by default, on top
+            self.assertEqual(f & need, need)
+        self.assertEqual(f & 0x10000, 0)                          # never MB_SETFOREGROUND
+        self.assertEqual(f & 0x1000, 0)                           # never MB_SYSTEMMODAL
+
+    def test_a_planted_or_orphaned_busy_file_doesnt_block_the_page(self):
+        sl.set_mode("using", by="test")
+        b = self.box(say=False)
+        self.busy(until=time.time() + 10 ** 9)                     # an end no box can have: planted
+        code, got = self.post({"mode": "normal"})
+        self.assertEqual((code, got["error"]), (403, "no"))       # asked, not blocked
+        os.remove(os.path.join(self.home, "mode-ask.json"))
+        dead = os.getpid()
+        with mock.patch.object(sl, "pid_alive", lambda pid: pid != dead):
+            self.busy(until=time.time() + 60)                      # its process ended
+            self.assertEqual(self.post({"mode": "normal"})[0], 403)
+        os.remove(os.path.join(self.home, "mode-ask.json"))
+        self.busy(until=time.time() + sl.MODE_ASK_SECONDS + 30)    # a real open box still counts
+        self.assertEqual(self.post({"mode": "normal"})[0], 409)
+        self.assertEqual(len(b.asked), 2)
+
+    def test_a_busy_file_that_vanishes_while_looked_at(self):
+        p = os.path.join(self.home, "mode-ask.busy")
+        with open(p, "w") as f:
+            f.write("")                                           # unreadable: judged by its age
+        real = os.path.getmtime
+
+        def gone(x):
+            if x == p and os.path.exists(p):
+                os.remove(p)
+            return real(x)
+        with mock.patch.object(sl.os.path, "getmtime", gone):
+            self.assertTrue(sl.ScreenAsk.stale(p))
+        ticket = sl.ScreenAsk.take()
+        self.assertTrue(ticket)
+        sl.ScreenAsk.give_back(ticket)
+
+    def test_the_glass_breaking_while_the_box_asks_voids_the_yes(self):
+        sl.set_mode("paused", by="test")
+        self.box(say=True, during=lambda: sl.write_json(sl.person_path("lockdown.json"),
+                                                         {"since": sl.iso(), "by": "the person"}))
+        code, got = self.post({"mode": "using"})
+        self.assertEqual(code, 409)
+        self.assertIn("the glass is broken", got["error"])
+        self.assertEqual(self.mode(), "paused")
+        self.assertIsNotNone(sl.lockdown())
+
+    def zenity(self, rc, err="", secs=0.0, display=":0"):
+        out = mock.Mock(returncode=rc, stderr=err, stdout="")
+        ticks = iter([0.0, secs])
+        env = {"DISPLAY": display} if display else {}
+        with mock.patch.dict(os.environ, env), mock.patch.object(sl, "_zenity", lambda: "/usr/bin/zenity"), \
+                mock.patch.object(sl.subprocess, "run", lambda *a, **k: out):
+            if not display:
+                os.environ.pop("DISPLAY", None)
+                os.environ.pop("WAYLAND_DISPLAY", None)
+            return sl._ask_linux("Switch?", 120, clock=lambda: next(ticks))
+
+    def test_zenity_that_cant_show_is_cant_ask_not_a_no(self):
+        self.assertIsNone(self.zenity(1, "(zenity:42): Gtk-WARNING **: cannot open display: :0", 0.1))
+        self.assertIsNone(self.zenity(1, "Failed to open display", 3.0))
+        self.assertIsNone(self.zenity(1, "zenity: something broke", 0.2))
+        self.assertIsNone(self.zenity(255, "", 0.2))
+        self.assertIsNone(self.zenity(0, "", 5.0, display=None))
+        self.assertIs(self.zenity(1, "", 8.0), False)               # a real dialog, then Cancel
+        self.assertIs(self.zenity(1, "", 0.2), False)               # a quick click with nothing said is a No
+        self.assertIs(self.zenity(5, "", 120.0), False)             # timed out
+        self.assertIs(self.zenity(0, "", 4.0), True)
+
+    def test_zenity_without_a_display_shows_the_command_and_starts_no_pause(self):
+        sl.set_mode("using", by="test")
+        out = mock.Mock(returncode=1, stderr="cannot open display: :0", stdout="")
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}), \
+                mock.patch.object(sl, "_zenity", lambda: "/usr/bin/zenity"), \
+                mock.patch.object(sl.subprocess, "run", lambda *a, **k: out), \
+                mock.patch.object(sl, "ask_on_screen", lambda text, secs: sl._ask_linux(text, secs)):
+            code, got = self.post({"mode": "normal"})
+        self.assertEqual((code, got["error"]), (403, "loosen"))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "mode-ask.json")))
+        self.assertEqual(self.mode(), "using")
+
+    def test_set_mode_waits_for_the_lock(self):
+        lock = sl.mode_lock()
+        lock.__enter__()
+        done = threading.Event()
+        t = threading.Thread(target=lambda: (sl.set_mode("paused", by="other"), done.set()))
+        t.start()
+        self.assertFalse(done.wait(0.4))                          # another switch waits while a check holds it
+        self.assertNotEqual(self.mode(), "paused")
+        lock.__exit__(None, None, None)
+        self.assertTrue(done.wait(10))
+        t.join(10)
+        self.assertEqual(self.mode(), "paused")
+        self.assertFalse(os.path.exists(os.path.join(self.home, "mode.lock")))
+
+    def test_a_stale_lock_never_stops_a_switch(self):
+        sl.write_json(os.path.join(self.home, "mode.lock"), {"pid": os.getpid(), "ticket": "x",
+                                                             "at": time.time() - 60})
+        start = time.time()
+        sl.set_mode("using", by="test")
+        self.assertLess(time.time() - start, 3)
+        self.assertEqual(self.mode(), "using")
+
+    def test_the_check_and_the_write_are_one_step_and_the_box_is_outside_it(self):
+        sl.set_mode("using", by="test")
+        held = lambda: os.path.exists(os.path.join(self.home, "mode.lock"))   # noqa: E731
+        seen = {"box": None, "checks": [], "write": None}
+
+        def box(text, secs):
+            seen["box"] = held()
+            return True
+        real_state, real_set = sl.mode_state_now, sl._set_mode
+
+        def state():
+            seen["checks"].append(held())
+            return real_state()
+
+        def write(*a, **k):
+            seen["write"] = held()
+            return real_set(*a, **k)
+        with mock.patch.object(sl, "ask_on_screen", box), mock.patch.object(sl, "mode_state_now", state), \
+                mock.patch.object(sl, "_set_mode", write):
+            self.assertEqual(self.post({"mode": "normal"})[0], 200)
+        self.assertIs(seen["box"], False)                         # never held while the box asks
+        self.assertIs(seen["write"], True)
+        self.assertEqual(seen["checks"][:2], [False, True])        # before the box, then again under the lock
+
+    def test_undo_checks_and_writes_under_the_lock(self):
+        self.box(say=False)
+        code, got = self.post({"mode": "using"})
+        seen = []
+        real = sl.mode_files_hold
+
+        def hold_(o):
+            seen.append(os.path.exists(os.path.join(self.home, "mode.lock")))
+            return real(o)
+        with mock.patch.object(sl, "mode_files_hold", hold_):
+            self.assertEqual(self.post({"mode": "normal", "undo": got["undo"]})[0], 200)
+        self.assertEqual(seen, [True])
+
+    def test_a_tighten_that_became_a_loosen_meanwhile_is_refused(self):
+        b = self.box(say=True)
+        real = sl.mode_loosens
+        calls = []
+
+        def loosens(mode, hours=None):                            # the page's "using" was a tighten when it came;
+            calls.append(mode)                                    # someone pauses before it writes
+            got = real(mode, hours)
+            if len(calls) == 1:
+                sl.set_mode("paused", by="someone else")
+            return got
+        with mock.patch.object(sl, "mode_loosens", loosens):
+            code, got = self.post({"mode": "using"})
+        self.assertEqual((code, got["error"]), (409, "changed"))
+        self.assertEqual(self.mode(), "paused")                   # never loosened past what was written meanwhile
+        self.assertEqual(b.asked, [])
 
 class Undo(ModeConfirm):
     def test_undo_puts_back_exactly_the_mode_before(self):

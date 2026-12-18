@@ -57,7 +57,8 @@ them needs the same proof as reordering, below, and Now with Running and Waiting
 - **Your switch:** every switch asks first. "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new
   starts; running jobs finish) ask on the page, with Cancel as the default. Going back to "Share it" (or from "Pause
   new jobs" to "I'm using it") gives agents more room, so the page's key alone is never enough: a Studio Lock box opens
-  on your own screen, with No as the default, and only Yes there switches. After a No (or no answer in 2 minutes) the
+  on your own screen, on top of other windows, with No as the default, and only Yes there switches. Click it: it
+  doesn't take the keyboard, so a key you were typing elsewhere can't answer it. After a No (or no answer in 2 minutes) the
   page can't ask again for a minute, and only one box opens at a time. Where no box can open (a background page on
   Linux, which has no display, or a service with no desktop), the page shows the command to type in your own terminal
   instead (`studio_lock mode normal`). After a switch from the page, Undo puts back the mode that was on before, for

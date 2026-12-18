@@ -126,27 +126,51 @@ class Fixes(Base):
 
     # ---------------------------------------------------------------- 3. a v3 agent's long waiter
 
-    def test_a_v3_agents_fair_turn_holds_new_heavy_v4_starts(self):
-        self.in_home()
+    def v3_case(self, elder_more=(), c_more=(), names=(), avail=40.0, holds=()):
         os.environ["STUDIO_LOCK_V4_OWNERS"] = "b7 base"
         old = sl.iso(sl.now() - sl.datetime.timedelta(minutes=31))
-        elder = {"owner": "lap pals", "job": "build", "type": "build", "resources": [], "cpu": 4, "mem_gb": 2.0,
-                 "gpu": False, "since": old, "seen": sl.iso(), "host": socket.gethostname()}
-        b = {"holds": [], "queue": [elder], "down": {}}
-        c = {"cpu": 4, "mem_gb": 2.0, "gpu": False, "source": "given"}
-        lv = dict(LV, avail_gb=40.0)
-        why = sl.refusal_v4(b, ("b7 base", "test"), c, [], lv, {}, MODE, self.m())
-        self.assertIsNotNone(why)
-        self.assertTrue(why.startswith("waiting behind lap pals ('build'), which has waited 31 minutes"), why)
-        self.assertIn("Studio Lock 3 rules", why)
-        self.assertNotIn("GB", why)                      # not a memory wait: no memory numbers
-        os.environ["STUDIO_LOCK_V4_OWNERS"] = "b7 base,lap pals"
-        self.assertIsNone(sl.refusal_v4(b, ("b7 base", "test"), c, [], lv, {}, MODE, self.m()))   # v4: it fits
+        elder = dict({"owner": "lap pals", "job": "build", "type": "build", "resources": [], "cpu": 4, "mem_gb": 2.0,
+                      "gpu": False, "since": old, "seen": sl.iso(), "host": socket.gethostname()}, **dict(elder_more))
+        b = {"holds": list(holds), "queue": [elder], "down": {}}
+        c = dict({"cpu": 4, "mem_gb": 2.0, "gpu": False, "source": "given"}, **dict(c_more))
+        return sl.refusal_v4(b, ("b7 base", "test"), c, list(names), dict(LV, avail_gb=avail), {}, MODE, self.m())
+
+    def test_a_v3_agents_fair_turn_holds_only_for_what_this_start_would_take(self):
+        """Dec 18 review: a v3 job that has waited its fair turn holds a new heavy v4 start only when that start
+        would take what it waits for (measured room for both, the graphics card, a device), and the wait names it."""
+        self.in_home()
+        self.assertIsNone(self.v3_case())                       # plenty of measured room, nothing shared: no hold
+        why = self.v3_case(elder_more={"mem_gb": 20.0}, c_more={"mem_gb": 12.0}, avail=30.0)
+        self.assertTrue(why.startswith("waiting behind lap pals ('build'), which has waited 31 minutes; "), why)
+        self.assertIn("this job may use 12.0 GB and the job that has waited longer 20.0 GB", why)
+        why = self.v3_case(elder_more={"gpu": True}, c_more={"gpu": True})
+        self.assertIn("it needs the graphics card, which this job would take (Studio Lock 3 books it", why)
+        self.assertNotIn("GB", why)
+        why = self.v3_case(elder_more={"resources": ["phone"]}, names=["phone"])
+        self.assertIn("it needs phone, which this job would take", why)
+        self.assertIsNone(self.v3_case(elder_more={"gpu": True}))           # graphics this job doesn't need
+        self.assertIsNone(self.v3_case(elder_more={"resources": ["phone"]}))  # a device this job doesn't need
         os.environ["STUDIO_LOCK_V4_OWNERS"] = "b7 base"
-        light = {"cpu": 1, "mem_gb": 1.0, "gpu": False, "source": "given"}
-        self.assertIsNone(sl.refusal_v4(b, ("b7 base", "lint"), light, [], lv, {}, MODE, self.m()))
-        young = dict(elder, since=sl.iso(sl.now() - sl.datetime.timedelta(minutes=5)))
-        self.assertIsNone(sl.refusal_v4(dict(b, queue=[young]), ("b7 base", "test"), c, [], lv, {}, MODE, self.m()))
+        light = {"mem_gb": 1.0, "cpu": 1}
+        self.assertIsNone(self.v3_case(elder_more={"gpu": True}, c_more=dict(light, gpu=False)))
+        young = sl.iso(sl.now() - sl.datetime.timedelta(minutes=5))
+        self.assertIsNone(self.v3_case(elder_more={"gpu": True, "since": young}, c_more={"gpu": True}))
+
+    def test_a_v3_job_waiting_for_something_else_holds_nothing(self):
+        """Its own wait is for a device that is signed out, or a graphics card another job holds, that this job
+        doesn't need: holding this job would be a wait with no measured reason."""
+        self.in_home()
+        printer = hold(1, 2.0, "other", "print", resources=["printer"])
+        tight = {"mem_gb": 20.0}
+        self.assertIsNotNone(self.v3_case(elder_more=dict(tight, resources=["printer"]), c_more={"mem_gb": 12.0},
+                                          avail=30.0))           # the printer is free: the room is what it waits for
+        self.assertIsNone(self.v3_case(elder_more=dict(tight, resources=["printer"]), c_more={"mem_gb": 12.0},
+                                       avail=30.0, holds=[printer]))
+        self.assertIsNone(self.v3_case(elder_more={"resources": ["printer", "phone"], "gpu": True},
+                                       c_more={"gpu": True}, names=["phone"], holds=[printer]))
+        card = hold(2, 2.0, "other", "render", gpu=True)
+        self.assertIsNone(self.v3_case(elder_more=dict(tight, gpu=True), c_more={"mem_gb": 12.0}, avail=30.0,
+                                       holds=[card]))
 
     def test_a_fair_turn_memory_wait_says_this_jobs_own_number(self):
         self.in_home()
