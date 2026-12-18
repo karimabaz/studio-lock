@@ -369,7 +369,7 @@ class TicketPruneStamp(Base):
         os.utime(stamp, (far, far))
         with mock.patch.object(sl.os, "listdir", side_effect=OSError("listed")) as ls:
             sl.prune_tickets()
-        self.assertEqual(ls.call_count, 1)
+        self.assertEqual(ls.call_count, 3)              # one pass: out/, then tickets/ for the logs and the rest
 
 
 # ---------------------------------------------------------------- the final check of 57fa937

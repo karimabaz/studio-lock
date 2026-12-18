@@ -717,6 +717,7 @@ def intake_routing_on(cfg=None, pr=None):
 def kit_main(original):
     """Run Studio Lock 4 on the kit's command line. A restart onto a changed file keeps the kit's own words, so a
     revert to the kit's v3 file is never handed a command line only Studio Lock 4 knows."""
+    safe_output()                                       # a folder name cp1252 can't show never crashes a line
     kit_defaults()
     res = kit_for(original)
     if res is not None and res not in ("pc", "phone"):  # v3's own answer to an unknown --for

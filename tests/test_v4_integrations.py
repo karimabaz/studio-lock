@@ -103,7 +103,11 @@ class Prometheus(InHome):
                 self.assertEqual(labels.get("machine"), mid, name)      # every sample says which computer
         self.assertEqual(value(fams["studio_lock_cores_total"]), 16)
         self.assertEqual(value(fams["studio_lock_cores_booked"]), 4)
-        self.assertEqual(value(fams["studio_lock_cores_free"]), 8)     # 16 cores, 4 kept: 12 budget, 4 booked
+        self.assertEqual(value(fams["studio_lock_cores_free"]), 12)    # v4's rules (the default): nothing kept
+        self.assertEqual(value(fams["studio_lock_cores_kept"]), 0)     # aside, 16 budget, 4 booked
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_V4_OWNERS": "none"}):    # v3's rules: 16 cores, 4 kept:
+            v3 = parse_prometheus(sl.report_prometheus(sl.shared_report(self.cfg)))   # 12 budget, 4 booked
+        self.assertEqual(value(v3["studio_lock_cores_free"]), 8)
         self.assertEqual(value(fams["studio_lock_memory_booked_bytes"]), 6 * 2 ** 30)
         self.assertEqual(value(fams["studio_lock_jobs_running"]), 1)
         self.assertEqual(value(fams["studio_lock_jobs_waiting"]), 1)
@@ -127,7 +131,9 @@ class Prometheus(InHome):
         self.assertIn("studio_lock_cores_budget", parse_prometheus(out))
         code, out = self.cli("report", "--format", "text")
         self.assertEqual(code, 0, out)
-        self.assertIn("booked 0 of 12 cores", out)
+        self.assertIn("booked 0 of 16 cores", out)                     # v4's rules: no cores kept aside
+        code, out = self.cli("report", "--format", "text", env={"STUDIO_LOCK_V4_OWNERS": "none"})
+        self.assertIn("booked 0 of 12 cores", out)                     # v3's: 4 of 16 kept for the person
         code, out = self.cli("report")
         self.assertEqual(json.loads(out)["schema"], 1)                  # the default is still the JSON
 

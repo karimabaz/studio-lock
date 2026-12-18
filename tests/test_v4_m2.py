@@ -31,9 +31,11 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.home + "-private", True)   # its private folder
         self.env = dict(os.environ, STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_CORES="16", STUDIO_LOCK_MEMORY_GB="64",
                         STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", PATH="", STUDIO_LOCK_WSL_FORWARD="0")
-        for k in ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_OWNER", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_V4_OWNERS",
-                  "STUDIO_LOCK_HISTORY"] + AGENT_VARS:
+        for k in ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_OWNER", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_HISTORY"] + AGENT_VARS:
             self.env.pop(k, None)
+        # Studio Lock 4's rules are the default since 4.0.0-beta.1. These tests compare an owner on v4's rules
+        # (self.v4()) with one on v3's, so v3's are asked for here the documented way (docs/ROLLOUT.md).
+        self.env["STUDIO_LOCK_V4_OWNERS"] = "none"
         self.config({"keep_cores": 4, "keep_memory_gb": 16})
         self.pid = str(os.getpid())
         self.cwd = os.path.join(self.home, "My-App")
@@ -104,7 +106,9 @@ def write_rows(p, rows):
 
 class Version(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(sl.__version__, "4.0.0.dev")
+        self.assertEqual(sl.__version__, "4.0.0-beta.1")              # the first public pre-release
+        p = subprocess.run([sys.executable, SCRIPT, "--version"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.stdout.strip(), "studio_lock 4.0.0-beta.1")
 
 
 class ZeroFlags(Base):

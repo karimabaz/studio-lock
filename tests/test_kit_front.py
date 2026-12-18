@@ -673,20 +673,49 @@ class KitV3Habits(KitBase):
         self.assertEqual(seen, {})
         for p in procs:
             p.wait(60)
-        port = 18765 + os.getpid() % 1000                                  # the dashboard: on this computer only
+        import socket
+        with socket.socket() as s:                                          # a port nothing holds
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        # The dashboard: on this computer only. `dashboard` starts the page in a background process of its own and
+        # returns once it serves; that process is found from its record and stopped here, so it never outlives the
+        # test (left running, it held the port another test's dashboard then wanted).
         dash = subprocess.Popen([sys.executable, "-I", "-B", self.file, "dashboard", "--port", str(port)], env=env,
                                 **quiet)
         self.addCleanup(lambda: dash.poll() is None and dash.kill())
-        for _ in range(100):
-            seen = listening_ports(tree_pids(dash.pid)) or {}
+        record = os.path.join(self.dir, "studio-lock-4", "dashboard-page.json")
+        self.addCleanup(self.stop_page, record)
+        seen = {}
+        for _ in range(150):
+            pids = set(tree_pids(dash.pid)) if dash.poll() is None else set()
+            try:
+                with open(record, encoding="utf-8") as f:
+                    pids.add(int(json.load(f)["pid"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            seen = listening_ports(pids) or {}
             if seen:
                 break
             time.sleep(0.2)
         addrs = [a for v in seen.values() for a in v]
-        self.assertTrue(addrs)
+        self.assertTrue(addrs, "no dashboard listened on port %d (exit code %s)" % (port, dash.poll()))
         for a in addrs:                                                     # 127.0.0.1:port, never Phone link's
             self.assertIn(a.rsplit(":", 1)[0], ("127.0.0.1", "0100007F"), addrs)
             self.assertEqual(int(a.rsplit(":", 1)[1], 16 if os.name != "nt" else 10), port)
+
+    @staticmethod
+    def stop_page(record):
+        """Stop the background dashboard page this test started (its pid is in its record)."""
+        try:
+            with open(record, encoding="utf-8") as f:
+                pid = int(json.load(f)["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        import signal
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
     def test_the_real_kit_v3_and_the_phone_both_ways(self):
         kit = os.environ.get("STUDIO_LOCK_KIT_V3")

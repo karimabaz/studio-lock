@@ -29,8 +29,12 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.home + "-private", True)   # its private folder
         self.env = dict(os.environ, STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_CORES="16", STUDIO_LOCK_MEMORY_GB="64",
                         STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", PATH="", STUDIO_LOCK_WSL_FORWARD="0")
-        for k in ("STUDIO_LOCK_CONFIG", "STUDIO_LOCK_OWNER", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_V4_OWNERS"):
+        for k in ("STUDIO_LOCK_CONFIG", "STUDIO_LOCK_OWNER", "STUDIO_LOCK_BOARD"):
             self.env.pop(k, None)
+        # These tests check Studio Lock 4's file side by side with Studio Lock 3, as during a rollout, where agents
+        # not yet moved get v3's rules. Studio Lock 4's rules are the default since 4.0.0-beta.1, so the v3 rules
+        # are asked for here the documented way (docs/ROLLOUT.md); a test that wants v4's sets the variable itself.
+        self.env["STUDIO_LOCK_V4_OWNERS"] = "none"
         with open(os.path.join(self.home, "config.json"), "w") as f:
             json.dump({"auto_detect": False, "machine": {"keep_cores": 4, "keep_memory_gb": 16}, "resources": {
                 "phone": {"note": "test phone"}}}, f)
@@ -313,9 +317,20 @@ class OwnerGate(Base):
     def test_who_is_listed(self):
         saved = os.environ.get("STUDIO_LOCK_V4_OWNERS")
         try:
-            for value, owner, want in (("", "a", False), ("a, B", "b", True), ("a,b", "c", False), ("*", "z", True)):
-                os.environ["STUDIO_LOCK_V4_OWNERS"] = value
+            for value, owner, want in ((None, "a", True), ("none", "a", False), (" None ", "a", False),
+                                       ("", "a", False), ("a, B", "b", True), ("a,b", "c", False), ("*", "z", True),
+                                       ("none,*", "z", True), ("a,none", "a", True)):
+                if value is None:                       # unset: Studio Lock 4's rules for everyone (4.0.0-beta.1)
+                    os.environ.pop("STUDIO_LOCK_V4_OWNERS", None)
+                else:
+                    os.environ["STUDIO_LOCK_V4_OWNERS"] = value
                 self.assertEqual(studio_lock.v4_owner(owner), want, (value, owner))
+            for value, rules in ((None, "v4"), ("*", "v4"), ("none", "v3"), ("", "v3"), ("a", "mixed")):
+                if value is None:
+                    os.environ.pop("STUDIO_LOCK_V4_OWNERS", None)
+                else:
+                    os.environ["STUDIO_LOCK_V4_OWNERS"] = value
+                self.assertEqual(studio_lock.v4_rules(), rules, value)
         finally:
             if saved is None:
                 os.environ.pop("STUDIO_LOCK_V4_OWNERS", None)
@@ -371,12 +386,12 @@ class OwnerGate(Base):
         self.assertIn("ValueError: boom", whys[0])
         self.assertIn("the plan took", whys[1])
 
-V3_REFS = ("v3.0.0", "107f2bb", "origin/main")   # Studio Lock 3.0.0, the last MIT version, is commit 107f2bb
+V3_REFS = ("107f2bb",)   # Studio Lock 3.0.0, the last MIT version: commit 107f2bb on main (the repo has no tags)
 
 
 def v3_source():
-    """Studio Lock 3.0.0 as released (the v3.0.0 tag, its commit 107f2bb, else origin/main), or None when git or the
-    history is missing. The commit stays right once v4 reaches main."""
+    """Studio Lock 3.0.0 as released (commit 107f2bb on main), or None when git or the history is missing. The commit
+    stays right once v4 reaches main."""
     for ref in V3_REFS:
         try:
             p = subprocess.run(["git", "-C", ROOT, "show", ref + ":studio_lock.py"], capture_output=True, timeout=30)
@@ -524,7 +539,8 @@ class OldVersions(WithV3):
         os.makedirs(tmp)
         r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=self.v3dir,
                            capture_output=True, text=True, timeout=600,
-                           env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp))
+                           env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp,
+                                    STUDIO_LOCK_V4_OWNERS="none"))   # v3's rules: the documented way back
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
@@ -883,7 +899,7 @@ class WslForwarding(Base):
                                       "--cpu", "2", "--mem", "2", "--", *self.job())[0], 0)
         rel = [r for r in studio_lock.read_history() if r["kind"] == "released"][-1]
         self.assertIn("tree_peak_gb", rel)
-        os.environ.pop("STUDIO_LOCK_V4_OWNERS")
+        os.environ["STUDIO_LOCK_V4_OWNERS"] = "none"                       # v3's rules again
         code, out = self.forward("run", "--owner", "wsl-agent", "--job", "fails", "--minutes", "1", "--cpu", "1",
                                  "--mem", "1", "--", sys.executable, "-c", "raise SystemExit(3)")
         self.assertEqual(code, 3)

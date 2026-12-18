@@ -386,7 +386,7 @@ class PersonOnly(Base):
         self.assertEqual(self.cli("mode", "paused", "--hours", "1", env=AGENT)[0], 1)   # ending sooner loosens too
         self.assertEqual(sl.mode_now()["mode"], "paused")
         self.assertEqual(self.cli("mode", "paused")[0], 0)              # for good: tighter still
-        code, out = self.cli("mode", "normal", env=dict(AGENT, STUDIO_LOCK_V4_OWNERS=""))
+        code, out = self.cli("mode", "normal", env=dict(AGENT, STUDIO_LOCK_V4_OWNERS="none"))
         self.assertEqual(code, 1, out)                                  # outside the v4 gate too: only the person
         self.assertEqual(sl.mode_now()["mode"], "paused")
 

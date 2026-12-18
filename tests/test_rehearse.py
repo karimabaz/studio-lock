@@ -16,6 +16,8 @@ REHEARSE = os.path.join(HERE, "..", "tools", "rehearse.py")
 class Rehearsal(unittest.TestCase):
     def rehearse(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("STUDIO_", "PHONE_LOCK"))}
+        env["PYTHONIOENCODING"] = "utf-8"       # read back as UTF-8: the result's path may hold any letters (on
+                                                # Windows a pipe is the code page, which writes "?" for them)
         p = subprocess.run([sys.executable, REHEARSE, "--no-board"] + list(args), capture_output=True,
                            encoding="utf-8", errors="replace", env=env, timeout=2400, stdin=subprocess.DEVNULL)
         out = p.stdout + p.stderr
@@ -28,8 +30,9 @@ class Rehearsal(unittest.TestCase):
             result = {}
         if "no Studio Lock 3 file" in out:
             self.skipTest("Studio Lock 3.0.0 is not in this checkout's git history")
-        self.assertEqual(p.returncode, 0, out[-6000:])
-        self.assertTrue(result.get("ok"), out[-6000:])
+        failed = "\n".join(x for x in out.splitlines() if x.lstrip().startswith("FAIL") and "FAILED" not in x)
+        self.assertEqual(p.returncode, 0, "failed checks:\n%s\n\n%s" % (failed, out[-6000:]))   # the failed
+        self.assertTrue(result.get("ok"), "failed checks:\n%s\n\n%s" % (failed, out[-6000:]))   # rows first
         self.assertGreaterEqual(len(result["rows"]), 70)               # both gates
         return result
 

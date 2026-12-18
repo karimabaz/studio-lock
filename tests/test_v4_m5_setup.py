@@ -1078,7 +1078,7 @@ class Hooks(SetupBase):
     def test_an_older_broken_or_half_written_studio_lock_never_blocks(self):
         here = sl.SCRIPT_FILE.replace("\\", "/")
         olds = {}
-        for name, ref in (("v4-before-setup", "78aea26"), ("v3", "v3.0.0")):  # no hook command: their argparse
+        for name, ref in (("v4-before-setup", "78aea26"), ("v3", "107f2bb")):  # no hook command: their argparse
             try:                                                                # exits 2 on "hook"
                 olds[name] = subprocess.run(["git", "show", ref + ":studio_lock.py"], cwd=ROOT, capture_output=True,
                                             check=True, timeout=60).stdout

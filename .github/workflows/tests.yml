@@ -53,7 +53,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0   # the compatibility tests load Studio Lock 3.0.0 from the v3.0.0 tag
+          fetch-depth: 0   # the compatibility tests load Studio Lock 3.0.0 from commit 107f2bb on main (no tags)
+      - name: Studio Lock 3.0.0 is in the history (commit 107f2bb on main)
+        shell: bash
+        run: git show 107f2bb:studio_lock.py | grep -c '__version__ = "3.0.0"' > /dev/null
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -109,7 +112,7 @@ jobs:
       - run: ${{ matrix.setup }}
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0   # the compatibility tests load Studio Lock 3.0.0 from the v3.0.0 tag
+          fetch-depth: 0   # the compatibility tests load Studio Lock 3.0.0 from commit 107f2bb on main (no tags)
       - name: tests, as an ordinary user
         run: |
           python3 --version
@@ -117,7 +120,7 @@ jobs:
           useradd -m tester
           chown -R tester "$GITHUB_WORKSPACE"
           # a login shell: the user's own HOME, PATH and umask, as a person's terminal would have them
-          runuser -l tester -c "cd '$GITHUB_WORKSPACE' && git config --global --add safe.directory '$GITHUB_WORKSPACE' && python3 -m unittest discover tests -v"
+          runuser -l tester -c "cd '$GITHUB_WORKSPACE' && git config --global --add safe.directory '$GITHUB_WORKSPACE' && git show 107f2bb:studio_lock.py | grep -c '__version__ = \"3.0.0\"' > /dev/null && python3 -m unittest discover tests -v"
       - name: selftest and the service in a container, as an ordinary user
         run: |
           runuser -l tester -c "cd '$GITHUB_WORKSPACE' && python3 studio_lock.py selftest"

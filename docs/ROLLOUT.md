@@ -1,5 +1,27 @@
 # Rollout notes
 
+## Studio Lock 4's rules, and going back to Studio Lock 3's
+
+From 4.0.0-beta.1 on, every agent gets Studio Lock 4's rules by default: nothing is kept aside for the person, agent
+jobs run at lower priority, and a job waits only when starting it would leave less memory free than the floor (10% of
+the memory or 4 GB, the larger), when a device it needs is signed out, or when the person's switch says so.
+`studio_lock status` says so on its first line.
+
+`STUDIO_LOCK_V4_OWNERS` changes that, for everyone who runs Studio Lock with it set:
+
+| Value | Who gets Studio Lock 4's rules |
+|---|---|
+| not set (the default), or `*` | every agent |
+| `none` | nobody: every agent gets exactly Studio Lock 3's rules (a share kept free for the person, bookings summed against the rest, the memory guard never pauses a job) |
+| a comma separated list of owners, such as `web-app, art-bot` | those owners only; every other agent gets Studio Lock 3's rules |
+
+To go back to Studio Lock 3's rules with this file, set `STUDIO_LOCK_V4_OWNERS=none` where your agents and your
+terminal get their environment (on Windows: `setx STUDIO_LOCK_V4_OWNERS none`, then open a new terminal; on macOS and
+Linux: `export STUDIO_LOCK_V4_OWNERS=none` in your shell's profile), then run `studio_lock service install` again so
+the background service gets it too. An empty value means the same as `none` where your shell can set one, but
+Windows can't keep an empty variable, so use `none`. Delete the variable to go back to Studio Lock 4's rules. To swap
+the whole file back to Studio Lock 3 instead, run `studio_lock revert-check` first.
+
 ## The studio PC: the private folder and sandboxes
 
 Studio Lock 4 builds from before the private folder read the person's files (person.key, priorities, lockdown, Phone

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Studio Lock 4 (in development): share one computer between many AI agents without slowing it to a crawl.
+"""Studio Lock 4 (4.0.0-beta.1, a pre-release): share one computer between many AI agents without slowing it to a crawl.
 
 Several agents (or people, or scripts) working on one machine share two kinds of things:
-  - The machine itself: processor cores, memory and the graphics card. Each job books its share and starts when its
-    share fits, so light jobs from different agents run side by side, and a share is always kept free for the person
-    using the computer. In Studio Lock 4 memory is hard (a job books its learned peak and starts only when that fits)
-    and the processor is soft (a job starts at low priority when the processor isn't busy).
+  - The machine itself: processor cores, memory and the graphics card. Each job books what it needs and starts when
+    starting it wouldn't hurt, so jobs from different agents run side by side. Nothing is kept aside: agent jobs run
+    at lower priority, so the person's own apps come first, and no job starts if it would leave less memory free than
+    the floor (10% of the memory or 4 GB, the larger). STUDIO_LOCK_V4_OWNERS=none gives every agent Studio Lock 3's
+    rules instead (a share kept free for the person, bookings summed against the rest).
   - Things only one job can use at a time: a phone plugged in for testing, a heavy app, a local AI server, a network
     port (port-3000), the mouse and keyboard (desktop), the clipboard. Each of those gets a sign-out slip.
 
@@ -47,7 +48,7 @@ import threading
 import time
 import uuid
 
-__version__ = "4.0.0.dev"
+__version__ = "4.0.0-beta.1"
 
 BUSY = 75                     # EX_TEMPFAIL: busy now, try again later
 MAX_WAIT_MINUTES = 60         # --wait never waits longer than this in one call
@@ -3824,9 +3825,19 @@ class mode_lock:
         _MODE_LOCK.depth -= 1
         if _MODE_LOCK.depth == 0 and self.mine:
             p = path("mode.lock")
-            d = _read_json(p, None)
-            if isinstance(d, dict) and d.get("ticket") == self.mine:
-                _remove_quiet(p)
+            for _ in range(20):                         # Windows: a scanner may hold the new file open for a moment,
+                d = _read_json(p, None)                 # so reading or removing it fails; tried again for up to 1 s
+                if isinstance(d, dict) and d.get("ticket") != self.mine or d is None and not os.path.exists(p):
+                    break                               # gone, or another's now (ours was taken as stale)
+                if isinstance(d, dict):
+                    try:
+                        os.remove(p)
+                        break
+                    except FileNotFoundError:
+                        break
+                    except OSError:
+                        pass
+                time.sleep(0.05)
         return False
 
 
@@ -4509,8 +4520,7 @@ def memory_room(m, lv, b, beside=None, me=None):
             "floor_gb": floor, "fall_gb": fall, "coming": coming, "fresh": fresh, "fresh_gb": round(fresh_gb, 2),
             "settled_gb": round(settled_gb, 2), "coming_gb": round(gb, 2),
             "room_gb": round(avail - floor - fall - gb, 2),
-            "floor_why": ("10%% of %.0f GB or 4 GB, the larger" % m["memory_gb"] if m["memory_gb"] >= 4.0 / 0.6 else
-             "60%% of %.1f GB" % m["memory_gb"])}
+            "floor_why": floor_words(m["memory_gb"])}
 
 
 def live_memory_m(m, lv, b, me=None):
@@ -4638,19 +4648,40 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
 
 
 # ================================================================ Studio Lock 4: the owner gate and the planner
-# New rules that change who starts when apply only to owners listed in STUDIO_LOCK_V4_OWNERS (comma separated, "*"
-# for everyone); everyone else gets exactly the v3 rules. For a listed owner whose job fits by the v3 rules, the
-# planner may still let a waiting job go first, but only one whose agent asked in the last few minutes, so the
-# computer never sits idle for an agent that isn't there. Any planner error, or a plan that takes over 200 ms, falls
-# back to the v3 rules and the history says why.
+# Studio Lock 4's rules (no share kept aside, the memory floor, jobs at lower priority, the guard, the planner) apply
+# to every agent by default. STUDIO_LOCK_V4_OWNERS narrows that: "none" gives every agent exactly Studio Lock 3's
+# rules again (an empty value counts the same where the shell can set one), a comma separated list of owners gives
+# Studio Lock 4's rules to those owners only (the rest get v3's), and "*" (or leaving it unset) is everyone. For an
+# owner on v4's rules whose job fits by the v3 rules, the planner may still let a waiting job go first, but only one
+# whose agent asked in the last few minutes, so the computer never sits idle for an agent that isn't there. Any
+# planner error, or a plan that takes over 200 ms, falls back to the v3 rules and the history says why.
 
 PLANNER_BUDGET_SECONDS = 0.2
 PLANNER_ACTIVE_MINUTES = 3
+V4_OWNERS_NONE = "none"
+
+
+def v4_gate():
+    """Who gets Studio Lock 4's rules: None for every owner (STUDIO_LOCK_V4_OWNERS unset, or "*" in it), else the
+    set of owner names (casefolded) that do; an empty set (the value "none", or an empty value) means nobody."""
+    raw = os.environ.get("STUDIO_LOCK_V4_OWNERS")
+    if raw is None:
+        return None
+    names = {n.strip().casefold() for n in raw.split(",") if n.strip()}
+    if "*" in names:
+        return None
+    return names - {V4_OWNERS_NONE}
 
 
 def v4_owner(owner):
-    names = [n.strip().casefold() for n in os.environ.get("STUDIO_LOCK_V4_OWNERS", "").split(",") if n.strip()]
-    return "*" in names or str(owner).casefold() in names
+    gate = v4_gate()
+    return gate is None or str(owner).casefold() in gate
+
+
+def v4_rules():
+    """"v4" when every agent gets Studio Lock 4's rules, "v3" when none does, else "mixed" (a list of owners)."""
+    gate = v4_gate()
+    return "v4" if gate is None else "v3" if not gate else "mixed"
 
 
 def planner_knowledge():
@@ -6979,15 +7010,11 @@ def _follow(src, dst, tail, lock, done, ends=None):
 
 
 def _out_file(name):
-    """A private file for one stream of a job's output (removed when the job ends; old ones are swept)."""
+    """A private file (this user's only: 0600) for one stream of a job's output, named for this process (removed
+    when the job ends; any left behind are swept after a day by prune_out_files)."""
     d = path("out")
     os.makedirs(d, exist_ok=True)
-    for x in os.listdir(d):
-        try:
-            if time.time() - os.path.getmtime(os.path.join(d, x)) > 86400:
-                os.remove(os.path.join(d, x))
-        except OSError:
-            pass
+    prune_out_files()
     p = os.path.join(d, "%d-%s.%s" % (os.getpid(), uuid.uuid4().hex[:8], name))
     return p, os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")   # safe-write: O_EXCL
 
@@ -7390,7 +7417,8 @@ def snapshot(cfg, offers=False, quick=False):
     """Everything the dashboard shows, as plain JSON. The schema is in DASHBOARD.md. quick (the service's report
     files): no new processor sample and no graphics probe; readings come from counters and caches only."""
     b = board_now()
-    m, (cpu, mem, gpu) = machine(cfg), booked(b)
+    rules = v4_rules()                                  # the machine as the rules most agents get see it
+    m, (cpu, mem, gpu) = machine(cfg, v4=rules == "v4"), booked(b)
     lv = quick_live() if quick else live(with_gpu=True)
     t = now()
     pr = load_priorities()
@@ -7460,7 +7488,8 @@ def snapshot(cfg, offers=False, quick=False):
         "machine": {"id": ident["id"], "name": ident["name"],
                     "cores": m["cores"], "memory_gb": m["memory_gb"], "keep_cores": m["keep_cores"],
                     "keep_memory_gb": m["keep_memory_gb"], "budget_cores": m["budget_cores"],
-                    "budget_memory_gb": m["budget_memory_gb"], "floor_gb": memory_floor(m["memory_gb"])},
+                    "budget_memory_gb": m["budget_memory_gb"], "floor_gb": memory_floor(m["memory_gb"]),
+                    "rules": rules, "v4_owners": sorted(v4_gate() or []) if rules == "mixed" else None},
         "booked": {"cores": cpu, "memory_gb": round(mem, 1), "gpu": gpu},
         "live": {"cpu_percent": lv["cpu"], "free_memory_gb": lv["avail_gb"], "gpu_percent": lv["gpu"],
                  "memory_pressure": mem_state()["pressure"], "heat": live_heat(gpu=bool(gpu)) if heat_enabled(cfg) else None},
@@ -7489,11 +7518,30 @@ def _agents_safe():
         return []
 
 
+def machine_line(s):
+    """The first line of `status`: what the rules agents get keep for the person. Studio Lock 4's keep nothing aside:
+    the memory floor and lower priority protect the person. Studio Lock 3's keep a share (STUDIO_LOCK_V4_OWNERS)."""
+    m = s["machine"]
+    if m.get("rules") == "v4":
+        return ("Studio Lock %s on %s: %d cores and %.0f GB, nothing kept aside: agent jobs run at lower priority, "
+                "and no job starts if it would leave less than %.1f GB of memory free (the floor: %s)" % (
+                    __version__, s["host"], m["cores"], m["memory_gb"], m["floor_gb"], floor_words(m["memory_gb"])))
+    line = "Studio Lock %s on %s: shared %d cores and %.0f GB (kept free for you: %d cores, %.0f GB)" % (
+        __version__, s["host"], m["budget_cores"], m["budget_memory_gb"], m["keep_cores"], m["keep_memory_gb"])
+    if m.get("rules") == "mixed":
+        line += "; Studio Lock 4's rules for %s only" % ", ".join(m.get("v4_owners") or [])
+    return line
+
+
+def floor_words(mem_gb):
+    """How the memory floor is set, in words (memory_floor)."""
+    return "10%% of %.0f GB or 4 GB, the larger" % mem_gb if mem_gb >= 4.0 / 0.6 else "60%% of %.1f GB" % mem_gb
+
+
 def status_text(cfg):
     s = alias_doc(snapshot(cfg, offers=True))           # as shown: folder aliases put in once
     m, bk = s["machine"], s["booked"]
-    lines = ["Studio Lock %s on %s: shared %d cores and %.0f GB (kept free for you: %d cores, %.0f GB)" % (
-        __version__, s["host"], m["budget_cores"], m["budget_memory_gb"], m["keep_cores"], m["keep_memory_gb"]),
+    lines = [machine_line(s),
         "  booked %d cores, %.0f GB, graphics %s; mode: %s" % (
             bk["cores"], bk["memory_gb"], "free" if not bk["gpu"] else "shared by memory" if all(
                 j.get("gpu_gb") or j.get("gpu_shared") for j in s["running"] if j["gpu"]) else "taken",
@@ -8372,8 +8420,9 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             pass
 
         def drain(self):
-            """A refused POST's small body is read before the answer: closing a connection with unread data resets
-            it (on Windows the page then loses the answer, "connection aborted")."""
+            """A refused POST's body (up to 64 KB, so a "too big" one too) is read before the answer: closing a
+            connection with unread data resets it (on Windows the page then loses the answer, "connection aborted",
+            as a 7 KB body refused with 413 did in CI). A client that stops sending is let go after `timeout`."""
             if self.command != "POST" or getattr(self, "body_read", False):
                 return
             self.body_read = True
@@ -8381,7 +8430,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 n = int(self.headers.get("content-length") or 0)
             except ValueError:
                 return
-            if 0 < n <= 4096 and not self.headers.get("transfer-encoding"):
+            if 0 < n <= 65536 and not self.headers.get("transfer-encoding"):
                 try:
                     self.rfile.read(n)
                 except OSError:
@@ -15044,6 +15093,81 @@ def ticket_check(t):
 
 
 TICKET_PRUNE_SECONDS = 3600     # finished tickets past TICKET_KEEP_DAYS are removed at most this often
+OUTPUT_KEEP_SECONDS = 86400     # a job's output (out/ files, a ticket's log): a day at most, read or not, since it
+                                # may hold whatever the job printed (a test once printed a pairing key)
+OUTPUT_READ_SECONDS = 900       # a finished ticket's log, once its agent has read the result: 15 minutes more
+
+
+def prune_out_files():
+    """Remove `run`'s output files (out/PID-x.stdout, .stderr) left over a day, unless the process that wrote them
+    (named in the file's name) still runs. Only names and times are looked at, never what a file holds."""
+    d = path("out")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for n in names:
+        p = os.path.join(d, n)
+        try:
+            pid = int(n.split("-", 1)[0])
+        except ValueError:
+            pid = None
+        try:
+            if time.time() - os.path.getmtime(p) > OUTPUT_KEEP_SECONDS and not (pid and pid_alive(pid)):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def ticket_read(tid):
+    """The agent has read a finished ticket's result (`ticket status` or `ticket log`): its log may go soon."""
+    try:
+        if not os.path.exists(ticket_file(tid, "read")):
+            write_bytes_safe(ticket_file(tid, "read"))
+    except (OSError, ValueError):
+        pass
+
+
+def ticket_job_running(tid, t=None):
+    """True while a ticket's job may still run or its result is still being written: it is waiting or running, or
+    it lost its runner while its job lives on (or the ticket can't be read)."""
+    t = t or read_ticket(tid)
+    if not t:                                           # no ticket left: nothing can write; unreadable: kept
+        return os.path.exists(ticket_file(tid, "json"))
+    t = ticket_check(t)
+    if t.get("state") in TICKET_LIVE:
+        return True
+    return bool(t.get("job_pid")) and t.get("state") == "lost" and t.get("host") in (None, socket.gethostname()) \
+        and not proc_gone(t["job_pid"], t.get("job_pid_start"))
+
+
+def prune_ticket_logs():
+    """A finished ticket's output (ID.log and its kept part ID.log.1) is removed OUTPUT_READ_SECONDS after its
+    agent read the result, and in any case OUTPUT_KEEP_SECONDS after it was last written. Never while its job runs,
+    waits or could still write. Only names, times and the ticket's state are looked at, never the output itself."""
+    try:
+        names = os.listdir(path("tickets"))
+    except OSError:
+        return
+    now_t = time.time()
+    for n in names:
+        if not (n.endswith(".log") or n.endswith(".log.1")):
+            continue
+        tid = n.split(".")[0]
+        p = os.path.join(path("tickets"), n)
+        try:
+            if not TICKET_RE.match(tid):
+                continue
+            age = now_t - os.path.getmtime(p)
+            try:
+                read_age = now_t - os.path.getmtime(ticket_file(tid, "read"))
+            except OSError:
+                read_age = None
+            if (age > OUTPUT_KEEP_SECONDS or read_age is not None and read_age > OUTPUT_READ_SECONDS) and \
+                    not ticket_job_running(tid):
+                os.remove(p)
+        except (OSError, ValueError):
+            pass
 
 
 def prune_tickets():
@@ -15057,6 +15181,8 @@ def prune_tickets():
         write_bytes_safe(stamp)
     except OSError:
         pass
+    prune_out_files()
+    prune_ticket_logs()
     state = {}
     try:
         for n in os.listdir(path("tickets")):
@@ -15668,10 +15794,18 @@ def ticket_command(a, cfg):
             say("there is no ticket %s. Next: check the id (`studio_lock ticket list`)." % a.id, state="unknown")
             return 2
         say_ticket(d)
+        if d["state"] not in TICKET_LIVE and not d.get("job_running"):
+            ticket_read(a.id)                           # its output goes 15 minutes from now (prune_ticket_logs)
         return ticket_exit(d)
     if a.action == "log":
         text = log_bytes(a.id).decode("utf-8", "replace")
         if not os.path.exists(ticket_file(a.id, "log")):
+            if os.path.exists(ticket_file(a.id, "json")) and not ticket_job_running(a.id) and (
+                    os.path.exists(ticket_file(a.id, "read")) or ticket_head_state(a.id)):
+                say("ticket %s's output is gone: a finished job's output is kept 15 minutes after its result was "
+                    "read and a day at most (it may hold what the job printed). `studio_lock ticket status %s` "
+                    "still says how it ended." % (a.id, a.id), state="log_removed")
+                return 2
             say("there is no log for ticket %s yet. Next: `studio_lock ticket status %s`." % (a.id, a.id),
                 state="no_log")
             return 2
@@ -15680,6 +15814,8 @@ def ticket_command(a, cfg):
             print("(the last 200 of %d lines; --all for everything)" % len(lines))
             lines = lines[-200:]
         print("\n".join(alias_text(x) if "studio_lock" in x else x for x in lines))   # Studio Lock's own lines
+        if not ticket_job_running(a.id):
+            ticket_read(a.id)
         return 0
     t = read_ticket(a.id)
     me = getattr(a, "owner", None) or infer_owner()
@@ -16214,7 +16350,7 @@ def service_pass(cfg):
 
 
 SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg, service=True)), ("cleanup", lambda cfg: leftovers_now(cfg)),
-                 ("rest_heat", lambda cfg: heat_rest_tick(cfg))]
+                 ("rest_heat", lambda cfg: heat_rest_tick(cfg)), ("outputs", lambda cfg: prune_tickets())]
 
 
 def service_env_trusted(env_file, env):
@@ -26706,9 +26842,11 @@ def _bench_priority(up):
 
 
 def _bench_lower(pid):
-    """POSIX: a "with" mock at lower priority (nice 5), as `run` starts a job."""
+    """POSIX: a "with" mock 5 steps lower in priority than it started (it inherits the bench's), as `run` starts a job
+    (os.nice(5) in the job's process). Never an absolute nice 5: from a bench started at -10 (a macOS runner) that is
+    15 steps, more than a job gets."""
     try:
-        os.setpriority(os.PRIO_PROCESS, pid, 5)
+        os.setpriority(os.PRIO_PROCESS, pid, min(19, os.getpriority(os.PRIO_PROCESS, pid) + 5))
     except (OSError, AttributeError):
         pass
 
@@ -28573,9 +28711,13 @@ def main(argv=None):
             text, s = status_text(cfg)
             print(json.dumps(s, indent=1) if a.json else text)
             m = s["machine"]
-            room = (s["booked"]["cores"] + TYPES["other"][0] <= m["budget_cores"]       # v3's rule, plus v4's: the
-                    and s["booked"]["memory_gb"] + TYPES["other"][1] <= m["budget_memory_gb"]   # memory share is hard
-                    and not [w for w in s["waiting"] if w.get("lane") != "overnight"])   # jobs waiting now (not
+            free = s["live"]["free_memory_gb"]
+            if m.get("rules") == "v4":                  # v4: cores are soft; a job needs only the measured memory
+                room = free is None or free - TYPES["other"][1] >= m["floor_gb"]          # above the floor
+            else:                                       # v3's rule, plus v4's: the memory share is hard
+                room = (s["booked"]["cores"] + TYPES["other"][0] <= m["budget_cores"]
+                        and s["booked"]["memory_gb"] + TYPES["other"][1] <= m["budget_memory_gb"])
+            room = room and not [w for w in s["waiting"] if w.get("lane") != "overnight"]   # jobs waiting now (not
             if any(k in cfg for k in ("observe", "observe_until")) and not a.json:     # the overnight lane): no room
                 print("studio_lock: note: config.json's observe settings are ignored now; only your own "
                       "`studio_lock observe ...` typed in your terminal counts.", file=sys.stderr)
@@ -29231,7 +29373,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
       <div class="split"><span class="gpu" id="gpu" data-tip="Whether a job has booked the graphics card right now."><i></i><span>Graphics card free</span></span><span class="heat" id="heat" hidden data-tip="How hot this computer runs now, as Windows reports it. Studio Lock only watches it: heat never decides whether a job runs or waits."></span><button type="button" class="linkish" id="heat-more" hidden data-tip="What heat costs your work, by job type, on the Insights tab.">Heat and output</button><span class="drive" id="drive" hidden data-tip="Free space on the drive Studio Lock's folder is on. Studio Lock starts no job that would fill it past its floor."></span></div>
       <div class="rail-row"><div class="lab">Cores<small id="cores-sub"></small></div><div class="rail" id="rail-cpu" role="img" aria-label="" data-tip="Each color is the cores one project's running jobs booked. The yellow line is how busy the processor really is."></div><div class="val" id="cpu-val" data-tip="Cores booked by running jobs, and how busy the processor is now."></div></div>
       <div class="rail-row"><div class="lab">Memory<small id="mem-sub"></small></div><div class="rail" id="rail-mem" role="img" aria-label="" data-tip="Each color is the memory one project's running jobs booked. The yellow line is the memory really in use. The light striped end is the floor no job may take."></div><div class="val" id="mem-val" data-tip="Memory booked by running jobs, and how much is free now."></div></div>
-      <div class="legend"><span data-tip="Studio Lock keeps no cores or memory aside for you. It runs every agent job at lower priority, so your own apps get the processor first."><b class="you"></b>You come first: agent jobs run at lower priority</span><span><b class="l"></b>Actually in use right now</span><span id="floor-key" hidden data-tip="No job may start if it would leave less memory free than this, so the computer never runs out."><b class="k"></b>Floor: memory no job may take</span><span>Each color is one project's booked share</span></div>
+      <div class="legend"><span id="you-key" data-tip="Studio Lock keeps no cores or memory aside for you. It runs every agent job at lower priority, so your own apps get the processor first."><b class="you"></b><span>You come first: agent jobs run at lower priority</span></span><span><b class="l"></b>Actually in use right now</span><span id="floor-key" hidden data-tip="No job may start if it would leave less memory free than this, so the computer never runs out."><b class="k"></b>Floor: memory no job may take</span><span>Each color is one project's booked share</span></div>
       <div class="notice" id="held" hidden></div>
     </section>
     <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which project and AI, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tiles" id="running"></ul></section>
@@ -29483,6 +29625,10 @@ function renderOverview(s) {
   rail($("rail-cpu"), m.cores, byOwner("cpu"), liveCores, coreWord, 0);
   rail($("rail-mem"), m.memory_gb, byOwner("memory_gb"), liveMem, gb, m.floor_gb || 0);
   $("floor-key").hidden = !m.floor_gb;
+  if (m.rules && m.rules !== "v4") {   /* Studio Lock 3's rules (STUDIO_LOCK_V4_OWNERS): a share is kept for you */
+    $("you-key").lastChild.textContent = "Set aside for you: " + coreWord(m.keep_cores) + ", " + gb(m.keep_memory_gb) + (m.rules === "mixed" ? " (Studio Lock 3's rules for most agents)" : " (Studio Lock 3's rules)");
+    $("you-key").dataset.tip = "STUDIO_LOCK_V4_OWNERS gives agents Studio Lock 3's rules: a share of the cores and memory is kept aside for you.";
+  }
   $("cores-sub").textContent = m.cores + " in all";
   $("mem-sub").textContent = gb(m.memory_gb) + " in all";
   $("cpu-val").replaceChildren(b.cores + " booked", el("small", null, s.live.cpu_percent == null ? "" : Math.round(s.live.cpu_percent) + "% busy now"));
