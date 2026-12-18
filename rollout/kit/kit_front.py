@@ -457,7 +457,7 @@ KIT_CAUSES = (("Karim paused", "paused"), ("Karim is using", "person_using"), ("
                                                                   "person_using"),
               ("the whole computer is held by", "v2_whole_hold"), ("the graphics card is taken", "gpu_slot"),
               ("the graphics card is busy outside", "gpu_busy_outside"),
-              ("the computer is busy right now", "live_cpu"))
+              ("the computer is busy right now", "live_cpu"), ("waiting for memory", "live_memory"))
 
 
 def kit_wait_log():

@@ -211,6 +211,16 @@ class Words(unittest.TestCase):
         self.assertNotIn("owner", r)
         self.assertNotIn("type", r)
 
+    def test_a_memory_wait_is_logged_as_live_memory(self):
+        """Studio Lock 4's memory wait ("waiting for memory: ...") gets v3's code, never "other"."""
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_OWNER": "B7 BASE"}):
+            r = self.sl.kit_row("busy", {"owner": "B7 BASE", "job": "x", "type": "test", "resources": [],
+                                         "why": "waiting for memory: starting now would leave 1.2 GB of memory free, "
+                                                "below the 6.4 GB floor (10% of 64 GB or 4 GB, the larger); 9.6 GB "
+                                                "is free now, this job may use 8.0 GB",
+                                         "waiting_on_purpose": False})
+        self.assertEqual(r["cause"], "live_memory")
+
     def test_a_job_never_inherits_what_the_kit_block_filled_in(self):
         with mock.patch.dict(os.environ, {"STUDIO_DIR": self.dir, "STUDIO_LOCK_OWNER": "mine"}, clear=False):
             for k in ("STUDIO_LOCK_BOARD", "STUDIO_LOCK_HOME", "STUDIO_LOCK_HISTORY", "STUDIO_LOCK_KIT_ADDED"):
