@@ -17,7 +17,9 @@ reach you privately. Every report is credited in the changelog unless you ask us
   and commands it keeps are redacted (tokens, passwords and keys become `***`), and everything it shows on the
   dashboard or sends to a phone is redacted the same way.
 - **Your files are yours.** Its folder and files are readable by your user only (folders 0700, files 0600 on macOS
-  and Linux; your own profile folder on Windows).
+  and Linux; your own profile folder on Windows). That includes job-names.key, the random key that tags a job name whose secret
+  was hidden (so two such jobs stay apart): on Windows it is protected like person.key, by your profile folder's own
+  permissions, with no extra access list.
 
 ## Who may do what
 
@@ -43,6 +45,14 @@ The limit: a program running as you that sets out to get around this (one that r
 terminal it drives itself) could. This keeps honest agents honest and makes every change visible in the audit log
 (audit.jsonl beside the board); it is not a wall against hostile software running as you. The same goes for the
 Studio Lock box: a program that drives your mouse could click Yes.
+
+## Dashboard integrations
+
+Studio Lock runs no integration code. Dashboards read it: `report`, the two report files the background service
+keeps fresh in Studio Lock's own folder (report.json and report.prom, at a fixed place nobody can redirect, replaced
+in one go so a link planted there is never followed, private to your user), and the dashboard's `/api/report` and
+`/metrics` (with the page's key). All of them carry the same redacted report. Sending the report somewhere else is
+the person's own scheduled task, outside Studio Lock (INTEGRATE.md).
 
 ## The dashboard
 

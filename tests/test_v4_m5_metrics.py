@@ -273,7 +273,8 @@ class ScrubHome(unittest.TestCase):
             self.assertEqual(f("tool /home/someone"), "tool ~")
 
     def test_the_exports_owner_field_is_scrubbed_too(self):
-        self.assertIn("scrub_home(str(r.get(\"owner\")", open(sl.__file__, encoding="utf-8").read())
+        self.assertIn("scrub_home(clip(r.get(\"owner\")", open(sl.__file__, encoding="utf-8").read())   # (redacted
+        #                                                                     before it is cut to 60 characters)
 
 
 class ProjectNames(unittest.TestCase):

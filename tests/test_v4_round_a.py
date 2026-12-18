@@ -521,9 +521,9 @@ class Secrets(Base):
         for text in ("a" * 16000, "ab-" * 6000, "--" + "token" * 4000, "x-" * 9000 + "key"):
             sl.redact(text)
         self.assertLess(time.time() - t0, 1.0)
-        code, out = self.cli("claim", "--owner", "a", "--job", "j" * 5000, "--minutes", "1", "--pid",
-                             str(os.getpid()), "--mem", "1")
-        self.assertEqual(code, 0, out)
+        code, out = self.cli("claim", "--owner", "a", "--job", "j " * 2500, "--minutes", "1", "--pid",
+                             str(os.getpid()), "--mem", "1")       # (words: one unbroken 5000-letter run is now
+        self.assertEqual(code, 0, out)                              # redacted before it is cut, as a token would be)
         self.assertEqual(len(self.read_board()["holds"][0]["job"]), sl.JOB_MAX)
 
     @unittest.skipIf(os.name == "nt", "POSIX file modes")

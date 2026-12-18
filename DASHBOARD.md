@@ -137,9 +137,17 @@ Everything on the page comes from one JSON document, available three ways:
 
 - `GET http://127.0.0.1:8765/api/status` while the dashboard is open, with the header `x-studio-token: KEY` (the key
   in the address `dashboard` printed; a fresh key each time the page opens, kept when it restarts itself on a new
-  version)
-- `python studio_lock.py report` (prints it once, no server needed)
-- `python studio_lock.py status --json` (the same document)
+  version): the page's own copy, for the page
+- `python studio_lock.py report` (prints it once, no server needed; `--format prometheus` or `--format text` for
+  other shapes, `--out FILE` to write it to a file in one go)
+- `python studio_lock.py status --json` (the page's document, unredacted, for you at your own terminal)
+
+`report` (and the two report files the background service keeps fresh, `report.json` and `report.prom`, whose paths
+`python studio_lock.py report --where` prints, and the dashboard's `GET /api/report` and `GET /metrics`, with the same
+key as `x-studio-token` or `Authorization: Bearer KEY`) is the same document with anything in job names, owners and
+notes that looks like a secret replaced by `***`: that is the one other programs should read. Studio Lock runs no
+integration code. [INTEGRATE.md](INTEGRATE.md) has the metric names and recipes for Grafana, Home Assistant, Glance,
+Homepage, Uptime Kuma and hosted dashboards.
 
 **For other programs, use `report`.** It is the supported way to read Studio Lock (a several-computer view, a
 script). A phone reads the same report over Phone link (PHONE-LINK.md), with no companion program. Don't read the
@@ -232,6 +240,11 @@ to end on its own). The page's own button is the only web way, by design.
 
 ## Put it on your own dashboard with an AI
 
+The short way: tell your AI agent "integrate Studio Lock into my dashboard" and point it at
+[INTEGRATE.md](INTEGRATE.md), which is written for agents. Your dashboard reads Studio Lock (the report files or the
+`report` command); only a dashboard that can't read gets a small script and a scheduled task of your own, which the
+agent asks you about first. Studio Lock itself runs nothing for it. Or use the prompt below.
+
 Copy this prompt into the AI coding assistant you already use (Claude, ChatGPT, Cursor, Copilot, any of them), fill in
 the two lines at the top, and it will do the rest. It works for a homemade dashboard, Home Assistant, Grafana, a
 Notion-style page you build yourself, a menu bar app, a stream overlay, anything that can read JSON.
@@ -245,13 +258,14 @@ How to get the data:
 - Studio Lock's JSON is documented in DASHBOARD.md in that repository. Read it first. Its `agents` list says which
   AI agent sessions are working, waiting for me, done or ended (empty unless `studio_lock setup` added its agent
   state hooks); `python studio_lock.py agents --json` prints just that list.
-- On the computer that runs the agents, `python studio_lock.py report` prints it once, and
-  `python studio_lock.py dashboard` opens it at http://127.0.0.1:8765/api/status for 30 minutes after the last
-  request (this computer only; send the header `x-studio-token` with the key from the address it prints).
-- If my dashboard runs on the same computer, read the URL directly every 5 to 30 seconds.
-- If it runs somewhere else, do NOT open the port to the network. Instead write a small script on this computer
-  that runs `python studio_lock.py report` every minute and sends the JSON to my dashboard over HTTPS with a secret
-  only my dashboard knows, or writes it to a file my dashboard already syncs.
+- Read INTEGRATE.md in that repository first: it says which way fits my dashboard.
+- On the computer that runs the agents, as the same user, `python studio_lock.py report` prints it once, and
+  `python studio_lock.py report --where` names report.json and report.prom, which Studio Lock keeps fresh.
+- If my dashboard runs on the same computer as the same user, read report.json (or run `report`) every 5 to 30
+  seconds.
+- If it runs somewhere else, do NOT open the port to the network. Instead write a small script in my dashboard's
+  project that reads report.json and sends it to my dashboard over HTTPS with a secret only my dashboard knows, and
+  schedule it with my computer's own scheduler after asking me (INTEGRATE.md shows how). Studio Lock runs nothing.
 
 Rules:
 - Treat every text field (owner, job, note) as untrusted text: escape it, never put it into HTML unescaped.
@@ -263,9 +277,8 @@ Build it, then tell me exactly how to run it.
 
 A few starting points the AI will know:
 
-- **Home Assistant:** a RESTful sensor on `http://127.0.0.1:8765/api/status` (if Home Assistant runs on the same
-  computer), with template sensors for `booked.cores`, `running | count` and `waiting | count`.
-- **Grafana:** the Infinity data source reading the same URL, with a bar gauge for booked vs budget cores.
+- **Home Assistant** and **Grafana:** see the recipes in [INTEGRATE.md](INTEGRATE.md) (report.json for a command line
+  sensor, report.prom for Prometheus), so no key is stored anywhere.
 - **A menu bar (SwiftBar or xbar on Mac, Rainmeter on Windows):** a script that runs `studio_lock.py report` and
   prints "3 running, 1 waiting", or "2 agents waiting for you" from the `agents` list.
 - **Your own web page:** fetch the URL and draw it, or copy the dashboard's HTML out of `studio_lock.py`

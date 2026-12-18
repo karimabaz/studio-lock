@@ -270,7 +270,7 @@ class ReportForPrograms(Base):
     def report(self):
         code, out = self.cli("report")
         self.assertEqual(code, 0, out)
-        return json.loads(out)
+        return json.loads(out[:out.rindex("}") + 1])   # (cli gives standard error after it: a no-board-yet note)
 
     def test_the_report_has_a_schema_and_a_lasting_machine_id(self):
         a, b = self.report(), self.report()

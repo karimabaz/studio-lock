@@ -804,7 +804,7 @@ class SetupAndUndoMore(SetupBase):
                   "redis://:tok0015xyz@host:6379": "tok0015xyz", "OPENAI_KEY=tok0016xyz": "tok0016xyz",
                   "https://discord.com/api/webhooks/1/tok0017xyz": "tok0017xyz",
                   "sshpass -p tok0009xyz ssh h": "tok0009xyz",
-                  "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA0010\n-----END OPENSSH PRIVATE KEY-----": "nNzaA0010",
+                  "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nb3BlbnNzaA0010\n-----END OPENSSH PRIVATE KEY-----": "nNzaA0010",
                   'token: "tok0011xyz"': "tok0011xyz"}
         for text, secret in shapes.items():
             self.assertNotIn(secret, sl.setup_redact(text), text)

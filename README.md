@@ -134,7 +134,8 @@ python studio_lock.py release --owner agent-1      ...and done
 python studio_lock.py dashboard --open             the live page
 python studio_lock.py mode using --hours 2         only light jobs for two hours (paused, normal)
 python studio_lock.py history                      who used what, waits, measured costs
-python studio_lock.py report                       everything as JSON
+python studio_lock.py report                       everything as JSON (--format prometheus|text, --out FILE)
+python studio_lock.py report --where               where report.json and report.prom are, for dashboards (INTEGRATE.md)
 python studio_lock.py heat                         heat and fan readings (Windows for now); watch-only
 python studio_lock.py bench                        with and without Studio Lock on this computer: a result card to share (BENCH.md)
 python studio_lock.py phone pair                   Phone link: show a code for your phone to scan (list, forget, off)

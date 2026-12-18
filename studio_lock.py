@@ -22,7 +22,7 @@ One file, standard library only, Python 3.8 or newer, Windows, macOS and Linux. 
   python studio_lock.py status [--json]   |   sweep [--json]   (what was left running; report only)
   python studio_lock.py dashboard [--port 8765] [--open]       the live page, on this computer only
   python studio_lock.py mode using|paused|normal [--hours H]   the person at the computer comes first
-  python studio_lock.py report                                 the status as JSON, for any other dashboard
+  python studio_lock.py report [--format json|prometheus|text] [--out FILE | --where]   for any other dashboard
   python studio_lock.py phone pair|on|off|list|forget|serve    Phone link (off until you pair a phone; PHONE-LINK.md)
   python studio_lock.py history [--days 14]   |   selftest   |   detect [--write]   |   add NAME   |   remove NAME
   python studio_lock.py down RESOURCE --why TEXT   |   up RESOURCE   |   reset-board   |   init
@@ -103,6 +103,17 @@ NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 # ---------------------------------------------------------------- places and small helpers
+
+NO_WINDOW = 0x08000000      # Windows' CREATE_NO_WINDOW
+
+
+def run_quiet(*args, **kw):
+    """subprocess.run, and on Windows with no console window: the service runs under pythonw, where every console
+    program it started (typeperf, nvidia-smi, taskkill, schtasks, a tool's own unload command) would flash one."""
+    if IS_WIN:
+        kw["creationflags"] = kw.get("creationflags", 0) | NO_WINDOW
+    return subprocess.run(*args, **kw)
+
 
 def home_dir():
     return os.path.abspath(os.path.expanduser(os.environ.get("STUDIO_LOCK_HOME") or "~/.studio-lock"))
@@ -446,12 +457,12 @@ def list_processes():
         if IS_WIN:
             ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
                   "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name) $($_.CommandLine)\" }")
-            out = subprocess.run([exe("powershell") or "powershell", "-NoProfile", "-Command", ps],
+            out = run_quiet([exe("powershell") or "powershell", "-NoProfile", "-Command", ps],
                                  capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=20).stdout
             rows = [line.split("\t", 2) for line in out.splitlines()]
         else:
-            out = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True,
+            out = run_quiet(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=20).stdout
             rows = [line.strip().split(None, 2) for line in out.splitlines()]
     except (OSError, subprocess.TimeoutExpired):
@@ -696,7 +707,7 @@ def adb_devices():
     if not shutil.which("adb"):
         return []
     try:
-        out = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True, timeout=30).stdout
+        out = run_quiet(["adb", "devices", "-l"], capture_output=True, text=True, timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
     return parse_adb(out)
@@ -715,7 +726,7 @@ def parse_adb(out):
 def emulator_avd(serial):
     """A running Android emulator's AVD name (its stable name, unlike its port), or ""."""
     try:
-        out = subprocess.run(["adb", "-s", serial, "emu", "avd", "name"], capture_output=True, text=True,
+        out = run_quiet(["adb", "-s", serial, "emu", "avd", "name"], capture_output=True, text=True,
                              timeout=10).stdout.splitlines()
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -737,7 +748,7 @@ def simulators():
     if sys.platform != "darwin" or not shutil.which("xcrun"):
         return []
     try:
-        out = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True,
+        out = run_quiet(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True,
                              timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -748,7 +759,7 @@ def ios_devices():
     if not shutil.which("idevice_id"):
         return []
     try:
-        out = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True, timeout=30).stdout
+        out = run_quiet(["idevice_id", "-l"], capture_output=True, text=True, timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
     return [line.strip() for line in out.splitlines() if line.strip()]
@@ -1030,7 +1041,7 @@ def _hw_linux():
 
 
 def _hw_json(cmd, timeout):
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    r = run_quiet(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     return json.loads(r.stdout or "{}")
 
 
@@ -1113,7 +1124,7 @@ def _hw_mac():
         tmp = path("devicectl.json")
         try:
             os.makedirs(home_dir(), exist_ok=True)
-            subprocess.run([xcrun, "devicectl", "list", "devices", "--json-output", tmp], capture_output=True,
+            run_quiet([xcrun, "devicectl", "list", "devices", "--json-output", tmp], capture_output=True,
                            timeout=15)
             with open(tmp, encoding="utf-8") as f:
                 phones = parse_devicectl(json.load(f))
@@ -1286,7 +1297,7 @@ def _hw_windows():
         rows = _win_pnp_rows()
     except Exception as e:                                  # the slower built-in tool still works
         log_event("hardware_fallback", why="%s: %s" % (type(e).__name__, e))
-        r = subprocess.run([exe("pnputil") or "pnputil", "/enum-devices", "/connected"], capture_output=True,
+        r = run_quiet([exe("pnputil") or "pnputil", "/enum-devices", "/connected"], capture_output=True,
                            text=True, encoding="utf-8", errors="replace", timeout=20)
         rows = parse_pnputil(r.stdout)
     return classify_pnp(rows)
@@ -1621,10 +1632,10 @@ def _mem():
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"     # full paths: works even with a bare PATH
             vm_stat = shutil.which("vm_stat") or "/usr/bin/vm_stat"
             if not _MAC_MEMSIZE:                        # the size never changes while running: asked once
-                _MAC_MEMSIZE.append(int(subprocess.run([sysctl, "-n", "hw.memsize"], capture_output=True, text=True,
+                _MAC_MEMSIZE.append(int(run_quiet([sysctl, "-n", "hw.memsize"], capture_output=True, text=True,
                                                        timeout=5).stdout.strip()) / 2 ** 30)
             total = _MAC_MEMSIZE[0]
-            vm = subprocess.run([vm_stat], capture_output=True, text=True, timeout=5).stdout
+            vm = run_quiet([vm_stat], capture_output=True, text=True, timeout=5).stdout
             page = int(re.search(r"page size of (\d+)", vm).group(1))
             pages = sum(int(re.search(r"%s:\s+(\d+)" % k, vm).group(1)) for k in
                         ("Pages free", "Pages inactive", "Pages speculative"))
@@ -1770,7 +1781,7 @@ def mem_state():
                 out["pressure_num"] = "the commit limit is %.0f%% full" % (100 * used)
         elif sys.platform == "darwin":
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
-            level = subprocess.run([sysctl, "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True,
+            level = run_quiet([sysctl, "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True,
                                    text=True, timeout=5).stdout.strip()
             out["pressure"] = {"1": "normal", "2": "warning", "4": "critical"}.get(level)
         else:
@@ -1855,7 +1866,7 @@ def gpu_percent():
                     return round(min(100.0, sum(got.values())), 1)
             except Exception:
                 pass                                    # typeperf, as before
-            out = subprocess.run([exe("typeperf") or "typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage",
+            out = run_quiet([exe("typeperf") or "typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage",
                                   "-sc", "2"],
                                  capture_output=True, text=True, timeout=8).stdout.splitlines()
             rows = [line for line in out if line.startswith('"') and not line.startswith('"(PDH')]
@@ -2918,7 +2929,7 @@ def _mac_start(pid):
         if n == 0 and ctypes.get_errno() == 3:          # ESRCH: no such process
             return None
     try:
-        out = subprocess.run([shutil.which("ps") or "/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
+        out = run_quiet([shutil.which("ps") or "/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
                              capture_output=True, text=True, timeout=5, env=dict(os.environ, LC_ALL="C")).stdout
         t = datetime.datetime.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y")
         return int(time.mktime(t.timetuple())) * 1000000
@@ -3408,7 +3419,7 @@ def _ask_mac(text, seconds):
               'if gave up of r then return "no"', 'return button returned of r', "end run"]
     argv = [osa] + [x for line in script for x in ("-e", line)] + [text]
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=seconds + 15)
+        p = run_quiet(argv, capture_output=True, text=True, timeout=seconds + 15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if p.returncode == 0:
@@ -3432,7 +3443,7 @@ def _ask_linux(text, seconds, clock=time.monotonic):
         return None
     start = clock()
     try:
-        p = subprocess.run([z, "--question", "--title", "Studio Lock", "--text", text, "--ok-label", "Switch",
+        p = run_quiet([z, "--question", "--title", "Studio Lock", "--text", text, "--ok-label", "Switch",
                             "--cancel-label", "Cancel", "--default-cancel", "--no-markup", "--timeout",
                             str(int(seconds))], capture_output=True, text=True, timeout=seconds + 15)
     except (OSError, subprocess.TimeoutExpired):
@@ -3777,7 +3788,8 @@ def mark_sleep(row, slept):
 # ---------------------------------------------------------------- what a job costs
 
 def job_key(job):
-    return re.sub(r"\s+", " ", re.sub(r"[0-9a-f]{7,40}|\d+(\.\d+)*", "#", str(job).lower())).strip()[:80]
+    body, tag = _tag_split(job)                         # the tag survives the cut: it is the job's identity
+    return re.sub(r"\s+", " ", re.sub(r"[0-9a-f]{7,40}|\d+(\.\d+)*", "#", body.lower())).strip()[:80] + tag
 
 
 def learned_cost(owner, task_type, job):
@@ -3817,9 +3829,16 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 5             # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+STATS_VERSION = 10            # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
 #                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
-#                               5: the learned memory of graphics jobs is folded again (spill is never added to it)
+#                               5 to 7 meant different things on two branches (the graphics spill fold on one, the
+#                               redaction of "-" pieces and long runs on the other), so 8 covers both: the learned
+#                               memory of graphics jobs folded without spill, and one rule for pieces joined by "-"
+#                               and long runs everywhere; 9: learning keys redact more (KEY=x, a value after a
+#                               secret's name, quoted values, one 16+ piece mixing letters and digits, %XX decoded)
+#                               and names cut to JOB_MAX carry a tag; 10: values after " = " and " : ", keys split by
+#                               "\" in the long-string rule, %XX decoded after redaction, and the tool rules
+#                               (ConvertTo-SecureString, gh secret set, openssl, zip, 7z, kubectl --from-literal)
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
@@ -4548,6 +4567,28 @@ def by_whom():
 AGENT_FIELD_MAX = 40
 
 
+MODEL_NAME = re.compile(r"^(?:[A-Za-z0-9][\w.-]{0,38}/)?(?:[a-z]{2,12}\.){0,2}"
+                        r"(?:claude|gpt|o[134]|chatgpt|gemini|gemma|llama|codellama|qwen|qwq|mistral|mixtral|"
+                        r"codestral|devstral|magistral|deepseek|phi|grok|command|kimi|glm|sonar|nova|opus|sonnet|"
+                        r"haiku|granite|olmo|nemotron|starcoder|yi|minimax)(?=[-.:_@\d]|$)[a-z0-9.:_@-]{0,36}$", re.I)
+#   a model's own name (claude-opus-4-5, gemini-2.5-pro-preview-06-05, Qwen/Qwen3-Coder-480B-A35B-Instruct,
+#   claude-haiku-4-5@20251001, anthropic.claude-sonnet-4-5-20250929-v1:0): a family name, then a separator or a digit
+#   right away ("yikes-horse-..." and "phial-cork-..." are not models), and groups that read like a model's
+MODEL_GROUP = re.compile(r"^(?:\d+|[a-z]+|[A-Z][a-z]+|[A-Z]{1,5}|[A-Za-z][a-z]{2,}\d+[a-z]?|[A-Za-z]\d+[A-Za-z]?"
+                         r"|\d+[A-Za-z]{1,2}\d*[A-Za-z]?|[A-Za-z]{2,4}\d{1,2})$")
+#   12345678 (a date), opus, Maverick, AWQ, qwen2, starcoder2, o1, a3b, r1, 70b, 4o, 128k, 8x7b, FP8, fp8; a word in
+#   mixed case (QxKzWvTrPm) is not one
+
+
+def _model_group(g):
+    """One group of a model's name between "-" and "_": 12 characters or fewer, read like a model's (a word, a number,
+    a size, a version) and digits-only or not generated-looking (_random_part), except the short size forms a35b and
+    480b, which are hex to _random_part. "Zx81" and "Kq92" (a code in groups) read like none of them."""
+    if len(g) > 12 or not MODEL_GROUP.match(g) or (g.isdigit() and len(g) > 8):
+        return False
+    return g.isdigit() or not _random_part(g) or bool(re.match(r"^(?:[A-Za-z]\d+[A-Za-z]|\d+[A-Za-z])$", g))
+
+
 def agent_value(v, lower=False):
     """A short field (a version, a model, an effort level) safe for the history: line breaks and tabs become spaces,
     control and format characters (Unicode Cc and Cf) are dropped before secrets are redacted (so a hidden character
@@ -4557,7 +4598,8 @@ def agent_value(v, lower=False):
         return None
     s = "".join(" " if ch.isspace() else ch for ch in str(v)[:200])
     s = "".join(ch for ch in s if unicodedata.category(ch) not in ("Cc", "Cf"))
-    s = " ".join(redact(s, names=True).split())[:AGENT_FIELD_MAX].strip()
+    s = " ".join(redact(s, names=True, pieces="model" if MODEL_NAME.match(s.strip()) else True).split())
+    s = s[:AGENT_FIELD_MAX].strip()
     return (s.lower() if lower else s) or None
 
 
@@ -4657,7 +4699,7 @@ def _run_version(argv, f):
     except subprocess.TimeoutExpired:
         try:
             if IS_WIN:
-                subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
+                run_quiet([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
                                capture_output=True, timeout=15, creationflags=0x08000000)
             else:
                 import signal
@@ -5736,7 +5778,7 @@ def proc_table():
                 text = ("%s %s" % (exe, _win_cmdline(pid))).strip() if low in WIN_FULL_TEXT else exe
                 t[pid] = [ppid, None, _win_rss(pid) if daemon_name(text) else None, text]
         elif sys.platform == "darwin":
-            out = subprocess.run([shutil.which("ps") or "/bin/ps", "-Ao", "pid=,ppid=,pgid=,rss=,time=,args="],
+            out = run_quiet([shutil.which("ps") or "/bin/ps", "-Ao", "pid=,ppid=,pgid=,rss=,time=,args="],
                                  capture_output=True, text=True,
                                  encoding="utf-8", errors="replace", timeout=10).stdout
             for line in out.splitlines():
@@ -6060,7 +6102,7 @@ def tcp_info(pids):
             return out
         if sys.platform == "darwin":
             lsof = shutil.which("lsof") or "/usr/sbin/lsof"
-            got = subprocess.run([lsof, "-nP", "-a", "-p", ",".join(str(p) for p in sorted(pids)), "-iTCP",
+            got = run_quiet([lsof, "-nP", "-a", "-p", ",".join(str(p) for p in sorted(pids)), "-iTCP",
                                   "-sTCP:LISTEN,ESTABLISHED", "-FpnT"], capture_output=True, text=True,
                                  timeout=10).stdout
             p = name = None
@@ -6119,7 +6161,7 @@ def conn_on_ports(ports):
         if IS_WIN:
             return any(st == 5 and port in ports for st, port, _ in _win_tcp_rows())
         if sys.platform == "darwin":
-            got = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED",
+            got = run_quiet([shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED",
                                   "-Fn"], capture_output=True, text=True, timeout=10).stdout
             return any(x[:1] == "n" and "->" in x and x[1:].split("->")[0].rsplit(":", 1)[-1] in {str(p) for p in ports}
                        for x in got.split("\n"))
@@ -6191,7 +6233,7 @@ def marked(pids, token, unread=None):
     if sys.platform == "darwin":
         for i in range(0, len(pids), 200):              # only these pids: never every process's environment
             try:
-                text = subprocess.run([shutil.which("ps") or "/bin/ps", "-E", "-ww", "-o", "pid=,command=", "-p",
+                text = run_quiet([shutil.which("ps") or "/bin/ps", "-E", "-ww", "-o", "pid=,command=", "-p",
                                        ",".join(map(str, pids[i:i + 200]))], capture_output=True, text=True,
                                       encoding="utf-8", errors="replace", timeout=10).stdout
             except (OSError, subprocess.TimeoutExpired):
@@ -6352,7 +6394,7 @@ def _stop_tree(tree):
     signaled = list(alive)
     if IS_WIN and alive:                                # politely: taskkill without /F asks each to close
         try:
-            subprocess.run([exe("taskkill") or "taskkill"] + [x for p in alive for x in ("/PID", str(p))],
+            run_quiet([exe("taskkill") or "taskkill"] + [x for p in alive for x in ("/PID", str(p))],
                            capture_output=True,
                            timeout=15)
         except (OSError, subprocess.TimeoutExpired):
@@ -6945,7 +6987,7 @@ def week(days=7):
 def _week(days, rows=None):
     owners, down = {}, 0.0
     for r in (read_history(days=days) if rows is None else rows):
-        o = owners.setdefault(str(r.get("owner") or "?")[:60], {"jobs": 0, "hours": 0.0, "waited_minutes": 0.0,
+        o = owners.setdefault(clip(r.get("owner") or "?", 60), {"jobs": 0, "hours": 0.0, "waited_minutes": 0.0,
                                                                 "ran_long": 0, "failed": 0, "stuck": 0})
         k = r.get("kind")
         if k == "released":
@@ -6965,11 +7007,12 @@ def _week(days, rows=None):
     return {"days": days, "owners": owners, "down_minutes": round(down)}
 
 
-def snapshot(cfg, offers=False):
-    """Everything the dashboard shows, as plain JSON. The schema is in DASHBOARD.md."""
+def snapshot(cfg, offers=False, quick=False):
+    """Everything the dashboard shows, as plain JSON. The schema is in DASHBOARD.md. quick (the service's report
+    files): no new processor sample and no graphics probe; readings come from counters and caches only."""
     b = board_now()
     m, (cpu, mem, gpu) = machine(cfg), booked(b)
-    lv = live(with_gpu=True)
+    lv = quick_live() if quick else live(with_gpu=True)
     t = now()
     pr = load_priorities()
     beside = pr["data"].get("stuck_beside_minutes")
@@ -7011,7 +7054,19 @@ def snapshot(cfg, offers=False):
                                     "ai": ai_fields(h.get("agent_info"), h.get("owner"))["ai"]}
                         if h else None})
     ds, ident = disk_state(), machine_identity(cfg)
-    gfx = gpu_cards() if any(h.get("gpu") for h in b["holds"]) or gpu else {"cards": [], "unified": None}
+    stale = False
+    if any(h.get("gpu") for h in b["holds"]) or gpu:
+        if not quick:
+            gfx = gpu_cards()
+        elif _GPU.get("v") is not None and abs(time.time() - float(_GPU.get("t") or 0)) < 75:
+            gfx = _GPU["v"]                             # a reading from the last minute (the service reads one)
+        else:                                           # none recent: no cards rather than wrong numbers, but
+            gfx, stale = {"cards": [], "unified": (_GPU.get("v") or {}).get("unified")}, True   # what kind it is
+    else:
+        gfx = None
+    gfx = gfx or {"cards": [], "unified": None}
+    if stale:
+        gfx = dict(gfx, graphics_stale=True)            # the cards are left out: no reading from the last minute
     gfx = dict(gfx, cards=[dict({k: (round(v, 1) if isinstance(v, float) else v) for k, v in c_.items()
                                  if k in ("id", "name", "total_gb", "used_gb", "apu", "spill_gb")},
                                 booked_gb=round(sum(float(h.get("gpu_gb") or 0) for h in b["holds"]
@@ -7223,7 +7278,7 @@ def metrics_compute(rows, by="owner"):
     def key(r):
         if by in AGENT_GROUPINGS:
             return agent_group(r, by) if r.get("owner") else "?"
-        return str((r.get("project") if by == "project" and r.get("project") else r.get("owner")) or "?")[:60]
+        return clip((r.get("project") if by == "project" and r.get("project") else r.get("owner")) or "?", 60)
 
     def each(r):
         k = key(r)
@@ -7375,9 +7430,9 @@ def export_month(month, out=None):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
     rows = shown_rows([r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)])
     m = metrics_compute(rows, "owner")
-    jobs = [{"owner": scrub_home(str(r.get("owner") or "?")[:60]),        # rows as shown (shown_rows)
+    jobs = [{"owner": scrub_home(clip(r.get("owner") or "?", 60)),          # rows as shown (shown_rows)
              "project": scrub_home(r.get("project")),
-             "job": scrub_home(redact(r.get("job"), names=True))[:80],
+             "job": scrub_home(clip(r.get("job"), 80, names=True)),
              "type": r.get("type"), "resources": [str(x)[:60] for x in (r.get("resources") or [])][:10],
              "minutes_run": _num(r.get("held_minutes")), "outcome": r.get("outcome"), "cpu": _num(r.get("cpu")),
              "memory_gb": _num(r.get("mem_gb")), "peak_cores": _measured(r, "peak_cores"),
@@ -7642,7 +7697,9 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     undo_rec = {}                                       # this page's last switch, for its Undo (never in a file)
 
     def keyed(headers):
-        ok = hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
+        auth = str(headers.get("authorization") or "")     # x-studio-token, or Authorization: Bearer KEY
+        got = str(headers.get("x-studio-token") or (auth[7:].strip() if auth[:7].lower() == "bearer " else ""))
+        ok = hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8"))
         if ok and touch:
             touch(headers.get("x-studio-session"))
         return ok
@@ -7710,7 +7767,18 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(200, page.replace("__SETTINGS__", json.dumps(dashboard_settings())).replace(
                     "__SESSION__", sid).replace("__CHECK__", check or ""), "text/html; charset=utf-8")
             if not keyed(self.headers):
-                return self.send(403, '{"error":"send the x-studio-token header (the key in the printed address)"}')
+                return self.send(403, '{"error":"send the x-studio-token header, or Authorization: Bearer KEY (the '
+                                      'key in the printed address)"}')
+            if route in ("/metrics", "/api/report"):    # for other programs: the shared (redacted) report
+                if self.headers.get("origin") not in (None, "") and self.headers.get("origin") not in origin_ok:
+                    return self.send(403, '{"error":"not from another website"}')
+                try:
+                    s = shared_report(load_config(cfg_path))
+                except BoardError as e:
+                    return self.send(503, json.dumps({"error": str(e)}))
+                if route == "/api/report":
+                    return self.send(200, json.dumps(s))
+                return self.send(200, report_prometheus(s), "text/plain; version=0.0.4; charset=utf-8")
             if route == "/api/alive":                   # the page's keep-alive while its tab is in the background
                 return self.send(200, json.dumps({"ok": True, "pid": os.getpid(), "grant": sessions.any_grant()}))
             if route == "/api/status":
@@ -8466,7 +8534,7 @@ def stop_page_process(pid):
     """Ends one of Studio Lock's own page processes (checked by page_process_ok first)."""
     try:
         if IS_WIN:
-            subprocess.run([exe("taskkill") or "taskkill", "/F", "/PID", str(int(pid))], capture_output=True,
+            run_quiet([exe("taskkill") or "taskkill", "/F", "/PID", str(int(pid))], capture_output=True,
                            timeout=20)
         else:
             import signal
@@ -9018,7 +9086,7 @@ def _win_shortcut(action, p, target=None, args=None, style=7):
         return None
     env = dict(detached_env(), SL_CS=WIN_LINK_CS, SL_LNK=p, SL_TARGET=target or "", SL_ARGS=args or "",
                SL_DIR=os.path.dirname(target or "") or "", SL_STYLE=str(int(style)), TEMP=tmp, TMP=tmp)
-    r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=120,
+    r = run_quiet([shell, "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=120,
                        env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     out = (r.stdout or b"").decode("utf-8", "replace").lstrip("\ufeff")
     if action == "write":
@@ -9468,7 +9536,7 @@ def windows_path(p):
     if w:
         return w
     try:
-        r = subprocess.run(["wslpath", "-w", p], capture_output=True, text=True, timeout=10)
+        r = run_quiet(["wslpath", "-w", p], capture_output=True, text=True, timeout=10)
         return r.stdout.strip() or None if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -9529,7 +9597,7 @@ def with_option(argv, name, value):
 
 def wsl_args(argv):
     """Folders on the command line, as Windows paths."""
-    for name in ("--config", "--history"):
+    for name in ("--config", "--history", "--out"):
         v = option(argv, name)
         if v and v.startswith("/"):
             argv = with_option(argv, name, windows_path(v) or v)
@@ -10111,9 +10179,9 @@ def cmd_fingerprint(cmd):
         for i, x in enumerate([str(x) for x in cmd[:12]]):
             if "://" in x:                              # a URL: only its scheme and host (a webhook or signed URL
                 m = re.match(r"^([a-z][a-z0-9+.-]*://)(?:[^/@\s]*@)?([^/\s?#]*)", x, re.I)   # keeps its secret in
-                x = (m.group(1) + m.group(2)) if m else "***"                                  # the path)
-            elif i:
-                x = redact(x, names=True)               # a secret inside one word, before it is cut to its last part
+                x = redact(m.group(1) + m.group(2), names=True) if m else "***"               # the path)
+            else:                                       # redacted first, then cut and masked: the fingerprint can
+                x = redact(x, names=True)               # never keep what redaction would hide
             if i == 0 or "/" in x or "\\" in x:
                 x = os.path.basename(x.rstrip("/\\")) or x
             if i == 0:
@@ -10440,7 +10508,7 @@ def _idle_seconds():
             return ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
         return None
     if sys.platform == "darwin":
-        out = subprocess.run([shutil.which("ioreg") or "/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
+        out = run_quiet([shutil.which("ioreg") or "/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
                              capture_output=True, text=True, timeout=5).stdout
         m = re.search(r'"HIDIdleTime" = (\d+)', out)
         return int(m.group(1)) / 1e9 if m else None
@@ -10448,12 +10516,12 @@ def _idle_seconds():
     if not lc:
         return None
     best = None
-    for line in subprocess.run([lc, "list-sessions", "--no-legend"], capture_output=True, text=True,
+    for line in run_quiet([lc, "list-sessions", "--no-legend"], capture_output=True, text=True,
                                timeout=5).stdout.splitlines():
         f = line.split()
         if len(f) < 2 or not f[1].isdigit() or int(f[1]) != os.getuid():
             continue
-        p = dict(x.split("=", 1) for x in subprocess.run(
+        p = dict(x.split("=", 1) for x in run_quiet(
             [lc, "show-session", f[0], "-p", "Type", "-p", "IdleHint", "-p", "IdleSinceHint"], capture_output=True,
             text=True, timeout=5).stdout.splitlines() if "=" in x)
         since = int(p.get("IdleSinceHint") or 0)
@@ -10723,14 +10791,15 @@ def sweep(as_json=False):
         orphan = ppid in (0, 1) or ppid not in t
         d = daemon_name(text)
         if d:
-            found.append({"kind": "daemon", "pid": pid, "what": text[:100], "memory_gb": rss and round(rss, 1),
+            found.append({"kind": "daemon", "pid": pid, "what": clip(text, 100), "memory_gb": rss and round(rss, 1),
                           "note": "a shared %s daemon; it is meant to stay between jobs" % d})
         elif orphan and (agent_in(text) or LEFTOVER_RE.search(text.lower())):
-            found.append({"kind": "orphan", "pid": pid, "what": text[:100], "memory_gb": rss and round(rss, 1),
+            found.append({"kind": "orphan", "pid": pid, "what": clip(text, 100), "memory_gb": rss and round(rss, 1),
                           "note": "its parent is gone; if no agent needs it, stop it yourself"})
     for x in leftovers_now():
         found.append({"kind": "leftover", "pid": x["pid"], "what": "%s (left by %s %r)" % (
-            x.get("program"), shown_owner(x.get("owner")), x.get("job")), "memory_gb": None,
+            redact(x.get("program")), redact(shown_owner(x.get("owner"))), redact(x.get("job"), names=True)),
+            "memory_gb": None,
             "note": "waiting to see if idle (idle %.0f min); Studio Lock stops it once idle long enough" %
                     float(x.get("idle_minutes") or 0)})
     locks = [board_path() + ".lock"] + [os.path.join(home_dir(), "locks", f) for f in
@@ -10766,7 +10835,7 @@ def sweep(as_json=False):
         return 0
     print("Studio Lock sweep (report only; nothing was stopped or deleted)")
     for f in found:
-        print("  %-7s %-7s %-60s %s" % (f["kind"], f["pid"] or "", f["what"][:60],
+        print("  %-7s %-7s %-60s %s" % (f["kind"], f["pid"] or "", clip(f["what"], 60),
                                         ("%.1f GB, " % f["memory_gb"] if f["memory_gb"] else "") + f["note"]))
     if not found:
         print("  nothing left behind")
@@ -10789,10 +10858,14 @@ def say(text, **data):
     sys.stdout.flush()
 
 
+SECRET_VALUE = r"""(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'|\*\*\*(?=[\s,;)}\]"']|$)|[^\s&]+)"""   # a quoted value whole,
+#                                                     a value already hidden (with what follows it kept), or a word
+SECRET_SEP = r"""['"]?(?:\s*[=:]\s*|\s+)"""   # between a name and its value: '--token' 'abc', API_KEY = x, a : b
 SECRET_RES = [re.compile(x[5:]) if x.startswith("(?-i)") else re.compile(x, re.I) for x in (   # every repeat is
     #                                                     bounded: linear time on any text; (?-i): case counts
     #                                                     the one list for job names, logs, the dashboard and setup
     r"()-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----",
+    r"(-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----).*",     # a private key pasted in, cut short: everything after its header
     r"(\"(?:[^\"\n]{0,80}(?:token|secret|passw|api[_-]?key|apikey|credential|authori[sz]ation|bearer|cookie|"
     r"private[_-]?key|access[_-]?key|session[_-]?(?:id|key|token|secret))[^\"\n]{0,80}|[^\"\n]{0,80}[_-](?:key|pass)"
     r"|pass|passphrase|session|sessionid)\"\s*:\s*)\"(?:[^\"\\\n]|\\.){1,4000}\"",   # "OPENAI_KEY": "...", "pass": "..."
@@ -10803,16 +10876,17 @@ SECRET_RES = [re.compile(x[5:]) if x.startswith("(?-i)") else re.compile(x, re.I
     r"(bearer\s+)[^\s\"']+", r"(://)[^/\s:@\"']{0,200}:[^/\s@\"']+(?=@)",
     r"((?<![\w-])basic\s+)(?=[^\s\"']*[0-9+/=!@#$%^&*])[^\s\"']{8,}",   # basic dXNlcjpwdw== (never "basic usage")
     r"(?-i)((?<![\w-])(?:[A-Z0-9]+_){0,8}[A-Z0-9]*(?:TOKEN|SECRET|PASSWORD|PASSPHRASE|PASSWD|KEY|CREDENTIALS?|PWD)"
-    r"(?:_[A-Z0-9]+){0,8}\s+)(?![-$%])[^\s\"']+",     # setx DB_PASSWORD X, set -x HF_TOKEN X: an ALL_CAPS name
+    r"(?:_[A-Z0-9]+){0,8}\s+)(?![-$%=:])[^\s\"']+",     # setx DB_PASSWORD X, set -x HF_TOKEN X: an ALL_CAPS name
     r"(?-i)((?<![\w./-])(?:[a-z0-9]+_){1,8}[a-z0-9]*(?:token|secret|password|passphrase|passwd|key|credentials?)"
     r"(?:_[a-z0-9]+){0,8}\s+|(?<![\w./-])(?:token|secret|password|passphrase|key|credentials?)(?:_[a-z0-9]+){1,8}"
-    r"\s+)(?![-$%])[^\s\"']+",                        # aws_secret_access_key X, hf_token X: a snake_case name
+    r"\s+)(?![-$%=:])[^\s\"']+",                        # aws_secret_access_key X, hf_token X: a snake_case name
     r"((?<!\S)-U\s+[^\s%\"']+%)[^\s\"']+", r"((?<!\S)-u\s+[^\s,:\"']+,)[^\s\"']+",   # smbclient -U u%pw; lftp -u u,pw
     r"((?<![\w-])(?:set-)?cookie\s*:\s*)[^\"'\n]+",
-    r"((?<![\w-])(?:--?pass(?:phrase|word)?(?:[=:]\s*|\s+)|(?:[a-z0-9]+_){0,8}pass(?:word|phrase)?=))[^\s&\"']+",
-    r"((?<![\w-])--?pw(?:[=:]\s*|\s+))[^\s&\"']+",
+    r"((?<![\w-])(?:--?pass(?:phrase|word)?(?:\s*[=:]\s*|\s+)|(?:[a-z0-9]+_){0,8}pass(?:word|phrase)?=))"
+    r"(?![=:])[^\s&\"']+",                              # --password = x: the value, never the "="
+    r"((?<![\w-])--?pw(?:\s*[=:]\s*|\s+))(?![=:])[^\s&\"']+",
     r"((?<![\w-])--?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth(?!or)|credential|"
-    r"private[_-]?key|key|otp(?![a-z]))[\w-]{0,40}(?:[=:]\s*|\s+)[\"']?)[^\s&\"',]+",   # a flag: --token X, --otp X
+    r"private[_-]?key|key|otp(?![a-z]))[\w-]{0,40}(?:\s*[=:]\s*|\s+)[\"']?)(?![=:])[^\s&\"',]+",   # a flag: --token X
     r"((?:^|(?<=[\s,;{(?&\"':/]))[\w.-]{0,40}?(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|auth(?!or)|"
     r"credential|private[_-]?key|[_-]key)[\w.-]{0,40}[\"']?\s*[:=]\s*[\"']?(?:(?:basic|bearer|token|digest)\s+)?)"
     r"[^\s\"',;&]{2,}",                                    # an assignment: API_KEY=X, x-auth-token: X, _authToken=X
@@ -10823,7 +10897,40 @@ SECRET_RES = [re.compile(x[5:]) if x.startswith("(?-i)") else re.compile(x, re.I
     r"()\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|hf|npm)[-_][\w#-]{8,}",
     r"()\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}", r"()https://hooks\.slack\.com/services/[\w/]+",
     r"()https://(?:[\w-]+\.)?discord(?:app)?\.com/api/webhooks/[\w/-]+",
-    r"()[\w+/=#.-]{32,}")]
+
+    #                                                     (from the integrations review: quoted values whole)
+    r"((?<![\w-])(?:--?pass(?:phrase|word)?" + SECRET_SEP + r"|(?:[a-z0-9]+_)*pass(?:word|phrase)?\s*=\s*))" +
+    SECRET_VALUE,                                    # -pass, --passphrase X, DB_PASS=X (never python's `pass`)
+    r"((?<![\w-])--?pw" + SECRET_SEP + ")" + SECRET_VALUE,
+    r"((?<![\w-])--?(?:t?otp|mfa)[\w-]{0,20}" + SECRET_SEP + ")" + SECRET_VALUE,   # --otp 123456, --mfa-code X
+    r"((?<![\w-])--?[\w-]{0,40}?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth(?!or)|credential|"
+    r"private[_-]?key)[\w-]{0,40}" + SECRET_SEP + ")"
+    r"(?!(?:set|list|ls|get|delete|remove|rm|generic|tls|docker-registry)(?:\s|$))" + SECRET_VALUE,   # a flag
+    r"((?<![\w-])--?[\w-]{0,40}key" + SECRET_SEP + ")" + SECRET_VALUE,   # --key, --access-key, --sse-c-key
+    r"(?-i)((?<![\w-])[\w-]{0,40}?[a-z0-9]Key\s*=\s*)" + SECRET_VALUE,   # AccountKey=x, apiKey = x (never monkey=)
+    r"((?<![\w-])(?:[a-z0-9]+_)*(?:session(?:_?id)?|cookie|signature|sig)\s*=\s*)" + SECRET_VALUE,   # SESSION_ID=x
+    r"((?:https?|wss?)://)[^/\s:@]{1,200}@",            # a token alone before @ in an address
+    r"()\beyJ[\w-]{4,}\.[\w-]{4,}\.[\w-]*",             # a JWT, whatever the length of its parts
+    r"""(?-i)("(?:[\w-]{0,40}?(?:[Pp]assphrase|PASSPHRASE|[a-z0-9]Key|[_-](?:[Kk]ey|KEY|[Oo]tp|OTP))|[Kk]ey|KEY|"""
+    r"""[Oo]tp|OTP)"\s*:\s*)""" + SECRET_VALUE,   # JSON: "key": "x", "accountKey": "x" (never "sessionTimeout")
+    r"((?<![\w-])ConvertTo-SecureString\s+(?:-String\s+)?)" + SECRET_VALUE,   # PowerShell: the plain text given
+    r"(SetEnvironmentVariable\s*\(\s*['\"][^'\"\n]{0,80}(?:password|passphrase|token|secret|key|credential)"
+    r"[^'\"\n]{0,80}['\"]\s*,\s*)" + SECRET_VALUE,  # [Environment]::SetEnvironmentVariable('DB_PASSWORD','x')
+    r"((?<![\w-])--from-literal(?:=|\s+)[^=\s]{1,100}=)" + SECRET_VALUE,   # kubectl --from-literal=name=x
+    r"()[\w+/\\=#.-]{32,}")]
+SECRET_NAME_ARG = re.compile(                               # a secret's name with no "=": its value is the next word
+    r"((?<![\w-])(?:(?:[A-Z0-9]+_)*[A-Z0-9]*(?:TOKEN|SECRET|PASSWORD|PASSPHRASE|KEY|CREDENTIAL)S?(?:_[A-Z0-9]+)*"
+    r"|(?:[a-z0-9]+_)+(?:token|secret|password|passphrase|key|credential)s?(?:_[a-z0-9]+)*"
+    r"|(?:token|secret|password|passphrase|key|credential)s?(?:_[a-z0-9]+)+)['\"]?(?:\s*[=:]\s*|\s+))(?=[^\s*=:-])"
+    + SECRET_VALUE)
+
+
+def hide_values_after_secret_names(text):
+    """The value right after an ALL_CAPS or snake_case name that holds TOKEN, SECRET, PASSWORD, PASSPHRASE, KEY or
+    CREDENTIAL, with a space, "=" or ":" between them (setx DB_PASSWORD x, set -x DB_TOKEN x, aws configure set
+    aws_secret_access_key x, $env:DB_PASSWORD = 'x'), becomes ***. Lowercase prose ("sort key order") is not a name
+    and stays as it is. The one home of this rule: a copy elsewhere merges into this one."""
+    return SECRET_NAME_ARG.sub(r"\1***", text)
 MYSQL_RE = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb\w*)(?![\w-])", re.I)
 MYSQL_PASSWORD_RE = re.compile(r"((?<!\S)-p)(?=[^\s*])\S+")      # mysql -pPASSWORD (the password glued on)
 SSHPASS_RE = re.compile(r"(?<![\w-])sshpass(?![\w-])", re.I)
@@ -10833,26 +10940,112 @@ TOOL_SECRET_FLAGS = [(re.compile(t, re.I), re.compile(f)) for t, f in (   # flag
     (r"(?<![\w-])(?:docker|podman|helm)(?![\w-])", r"((?<![\w-])login\b[^&|;]*?\s-p\s*)(?=[^\s*])\S+"),
     (r"(?<![\w-])redis-cli(?![\w-])", r"((?<!\S)-a\s+)(?=[^\s*])\S+"),
     (r"(?<![\w-])ssh-keygen(?![\w-])", r"((?<!\S)-[NP]\s+)(?=[^\s*])\S+"),
-    (r"(?<![\w-])gh\s+secret\s+set\b", r"((?<!\S)(?:--body|-b)(?:\s+|=))(?=[^\s*])\S+"))]
+    (r"(?<![\w-])smbclient(?![\w-])", r"((?<!\S)(?:-U\s*|--user(?:\s+|=))[^\s%]*%)(?=[^\s*])\S+"),   # -U user%pw
+    (r"(?<![\w-])lftp(?![\w-])", r"((?<!\S)(?:-u|--user)(?:\s+|=)[^\s,]*,)(?=[^\s*])\S+"),   # -u user,pw
+    (r"(?<![\w-])gh\s+secret\s+set\b", r"((?<!\S)(?:--body|-b)(?:\s+|=))(?=[^\s*])\S+"),
+    (r"(?<![\w-])gh(?![\w-])", r"((?<![\w-])secret\s+set\b[^&|;]*?\s(?:--body|-b)(?:\s+|=))(?=[^\s*])"
+                                r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|\S+)"),   # gh secret set NAME --body x
+    (r"(?<![\w-])openssl(?![\w-])", r"((?<!\S)-k\s+)(?=[^\s*])\S+"),                  # openssl enc -k x
+    (r"(?<![\w-])openssl(?![\w-])", r"((?<!\S)-pass(?:in|out)?\s+pass:)(?=[^\s*])\S+"),   # -pass pass:x
+    (r"(?<![\w-])(?:zip|unzip)(?![\w-])", r"((?<!\S)-P\s*)(?=[^\s*])\S+"),             # zip -P x
+    (r"(?<![\w-])(?:7z|7za|7zr|rar|unrar)(?![\w-])", r"((?<!\S)-p)(?=[^\s*])\S+"))]   # 7z a -px
 REDACT_MAX = 2000
 JOB_MAX = 200
 
 
-NAME_BREAKS = re.compile(r"[._/\\-]")
-NAME_PART = re.compile(r"^(?:[a-z0-9#]*|[A-Za-z][a-z0-9#]*(?:[A-Z][a-z0-9#]+)*|[A-Z]{1,12}[0-9]{0,4}|[^\W\d_]+)$")
+NAME_BREAKS = re.compile(r"[._/]")
+PATH_BREAKS = re.compile(r"[-._/\\]")
+NAME_PART = re.compile(r"^(?:[a-z0-9#-]*|[A-Za-z][a-z0-9#]*(?:[A-Z][a-z0-9#]+)*|[A-Z]{1,12}[0-9]{0,4}|[^\W\d_]+)$")
 #                         lowercase words, a ClassName or camelCase name, a short all-caps name (a user's JDOE), or a
 #                         word in another script (Zoë, 李)
 
 
+def _random_part(x):
+    """A part of a name that looks generated rather than written: 6 or more digits alone, hex of 4 or more mixing
+    digits and letters (a hash, a UUID piece), 8 or more characters with 3 or more digits, or one with 2 or more
+    digits and 3 or more capitals (a mixed-case key)."""
+    digits, letters = len(re.findall(r"\d", x)), len(re.findall(r"[A-Za-z]", x))
+    if re.match(r"^[A-Z]?[a-z]{2,}[0-9]{1,4}$", x):    # a word with a version (Python313, qwen3): written by
+        return False                                    # hand (live-fixes: a Python path stays readable)
+    if digits >= 6 and not letters:
+        return True
+    if not digits or not letters:
+        return False
+    if len(x) >= 4 and re.match(r"^[0-9a-fA-F]+$", x):
+        return True
+    return (len(x) >= 8 and digits >= 3) or (digits >= 2 and len(re.findall(r"[A-Z]", x)) >= 3)
+
+
+PIECE = re.compile(r"[^/\\.:=@\s]+")     # a piece of text between / \ . : = @ and spaces
+ALNUM_RUN = re.compile(r"[A-Za-z0-9]{24,}")
+
+
+def _piece(m):
+    """One piece, hidden whole when it looks like a secret, whatever surrounds it (bare, in a path, after a dot, in
+    an address without a scheme, before a file's extension): 4 or more groups joined by "-" (a passphrase, a recovery
+    code, a key in groups, a UUID); 2 or 3 groups that look generated or mix letters and digits over 16 or more
+    characters; one piece with no "-" of 16 or more characters that mixes letters and digits or looks generated (a
+    key between dots), unless it holds "_" (an identifier such as test_v4_flow); or any letters-and-digits run of 24
+    or more. Readability loses to secrets here: a job's tag keeps its identity."""
+    w = m.group(0)
+    if "*" in w:
+        return w
+    groups = [g for g in w.split("-") if g]
+    if len(groups) >= 4 or ALNUM_RUN.search(w):
+        return "***"
+    if len(groups) in (2, 3) and all(re.match(r"^[A-Z]?[a-z]{2,}[0-9]{0,4}$", g) for g in groups):
+        return w                                        # words, each with at most a version: Python313-arm64
+    if len(groups) in (2, 3):
+        joined = "".join(groups)
+        if _random_part(joined) or (len(joined) >= 16 and re.search(r"[A-Za-z]", joined)
+                                    and re.search(r"\d", joined)):
+            return "***"
+    if len(groups) == 1 and len(w) >= 16 and "_" not in w and (
+            _random_part(w) or (re.search(r"[A-Za-z]", w) and re.search(r"\d", w))):
+        return "***"
+    return w
+
+
+def _model_piece(m):
+    """A piece of a model's own name (agent_value): kept when every group between "-" and "_" reads like a model's
+    (_model_group), hidden whole otherwise. The 24-character run rule is always on. 4 or more groups of digits with
+    nothing but a family name before them (gpt-1234-5678-9012-3456), 4 or more groups mixing letters and digits
+    (claude-a1b-c2d-e3f-g4h), more than one word with a number on it (phi-Abcdefgh1-Abcdefgh2), and 4 or more
+    groups with no digit at all (claude-plain-words-in-a-row) are a code, not a model's version, size and
+    date. The long-string rule does not run on a model's name: these pieces were each checked whole instead."""
+    w = m.group(0)
+    if "*" in w:
+        return w
+    groups = [g for g in re.split(r"[-_]", w) if g]
+    digits = [g.isdigit() for g in groups]
+    mixed = sum(1 for g in groups if re.search(r"\d", g) and re.search(r"[A-Za-z]", g))
+    worded = sum(1 for g in groups if re.match(r"^[A-Za-z][a-z]{2,}\d", g))      # qwen3, starcoder2: once at most
+    if (ALNUM_RUN.search(w) or not all(_model_group(g) for g in groups) or mixed >= 4 or worded > 1
+            or (sum(digits) >= 4 and all(digits[1:])) or (len(groups) >= 4 and not any(map(re.compile(r"\d").search,
+                                                                                            groups)))):
+        return "***"
+    return w
+
+
 def _long(m, names):
     """The long-string rule. With `names` (fingerprints and learning keys), a file or class name such as
-    test_payment_gateway_v#.py or com.b7collective.ReaderTest is kept when each of its parts between ".", "_" and
-    "/" is shorter than the rule's 32 characters and reads like a name (lowercase words, or a ClassName), so
-    different test files don't all become ***. A key broken up by "/" or "." (wJalrXUtnFEMI/K7MDENG/bPxRfiCY...)
+    test_payment_gateway_v#.py or com.b7collective.ReaderTest is kept when each of its parts between ".", "_" and "/"
+    (and "-", in a path or dotted name) is shorter than the rule's 32 characters, reads like a name (lowercase words,
+    or a ClassName) and doesn't look generated (_random_part: a hash, a UUID piece, a mixed-case key), so different
+    test files don't all become ***. Secrets win over readability: a run joined only by "-" (a passphrase, a recovery
+    code, a key in groups) and anything with "//" (an address) stay ***; a job's tag (job_name) keeps its identity. A key broken up by "/" or "." (wJalrXUtnFEMI/K7MDENG/bPxRfiCY...)
     mixes cases and digits inside its parts: still ***."""
     w = m.group(0)
-    if names and NAME_BREAKS.search(w) and all(len(x) < 32 and NAME_PART.match(x) for x in NAME_BREAKS.split(w)):
-        return w
+    if not names or "//" in w:                          # an address: its path may hold the secret
+        return "***"
+    if "." in w or "/" in w or "\\" in w:             # a path or a dotted name: its "-" parts are checked too
+        parts = PATH_BREAKS.split(w)
+    elif "_" in w:
+        parts = NAME_BREAKS.split(w)
+    else:
+        return "***"                                    # a dash-only run (a passphrase, a recovery code): ***
+    if all(len(x) < 32 and NAME_PART.match(x) and not _random_part(x) for x in parts):
+        return w                                        # a test file, a class, a path: readable; a key or hash: ***
     return "***"
 
 
@@ -10863,19 +11056,174 @@ def _hide(m):
                                  "***") + ("@" if rest.endswith("@") else "")
 
 
-def redact(text, names=False, limit=REDACT_MAX):
-    """Text with anything that looks like a secret replaced by ***: Studio Lock's one set of rules, for job names,
-    logs, the dashboard, a phone and setup's diffs alike. A token after "Bearer" or an Authorization header, a
-    password in a URL, the value of a secret-named flag, assignment or JSON key, mysql's -pPASSWORD, sshpass's -p
-    PASSWORD, well-known key prefixes (sk-, ghp_, hf_, npm_, AIza, AKIA), JWTs, webhook URLs, private key blocks, and
-    any long unbroken string (with `names`, not a file, path or class name: see _long). Prose stays as it is ("the
-    token limit", "author: ..."). Text is cut to `limit` first (None: never), so this stays fast."""
+TAIL_RUN = re.compile(r"[\w+/\\=#.-]+$")
+
+
+JOB_TAG = re.compile(r" \[~[a-z]{6}\]$")                # a job's tag, always last: " [~abcdef]"
+_TAG_KEY = {"told": False, "id": None, "key": None}
+
+
+def _key_file_id(p):
+    """The identity of the file at a path (path, device, inode, size, change and modify times), or None. Always from
+    os.stat of the path: on Windows os.fstat of an open file can fill these in differently."""
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (p, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
+
+
+def _key_file_bytes(p):
+    """The bytes of a key file, stripped, and the identity of the file they came from: None when the file changed
+    while it was read (then nothing is kept in memory)."""
+    before = _key_file_id(p)
+    with open(p, "rb") as f:
+        got = f.read(4096).strip()
+    return got, (before if before is not None and _key_file_id(p) == before else None)
+
+
+def _tag_split(text):
+    """(the text before a job's tag, the tag with its space) or (text, "")."""
     text = str(text or "")
-    if limit is not None:
-        text = text[:limit]
+    m = JOB_TAG.search(text)
+    return (text[:m.start()], m.group(0)) if m else (text, "")
+
+
+def _job_tag_key():
+    """A random key beside the board, private (0600; on Windows, the person's own profile folder), shared by every
+    Studio Lock 4 that uses this board. Made in one go (a temporary file linked into place, never over one already
+    there), read again briefly while another process is making it, and made again if it is damaged: read once more
+    just before it is moved aside, and moved only if it still holds the same damaged bytes (this narrows, but can't
+    close, the moment in which another process could write a good key in its place). Kept in memory while the file
+    stays the same file (same path, device, inode, size and times; a new one is read). None, said once
+    in the history, when it can't be had (then names that redaction changed carry no tag)."""
+    p = person_path("job-names.key")
+    if _TAG_KEY["key"] and _TAG_KEY["id"] is not None and _key_file_id(p) == _TAG_KEY["id"]:
+        return _TAG_KEY["key"]
+    ok = re.compile(rb"^[0-9a-f]{64}$")
+    for attempt in range(40):
+        try:
+            got, ident = _key_file_bytes(p)
+            if ok.match(got):
+                if ident is not None:
+                    _TAG_KEY.update(key=got, id=ident)
+                return got
+            if attempt < 10:
+                time.sleep(0.02)                        # another process may be writing it right now
+                continue
+            again, _ = _key_file_bytes(p)
+            if again != got:                            # it changed while we looked: read it afresh
+                continue
+            aside = p + ".damaged.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+            try:                                        # damaged: moved aside to a fresh name; the next pass makes
+                os.rename(p, aside)                     # a new one with place() (never over a key another process
+                log_event("job_key_remade", why="job-names.key was damaged")   # made meanwhile) and returns what
+            except OSError:                             # is on disk then
+                pass
+            continue
+        except FileNotFoundError:
+            pass
+        except OSError:
+            break
+        tmp = None
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            tmp = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                f.write(secrets.token_hex(32).encode("ascii"))
+            place(tmp, p)                               # never over a key another process just made
+        except FileExistsError:
+            pass
+        except OSError:
+            break
+        finally:
+            if tmp:
+                _remove_quiet(tmp)
+    if not _TAG_KEY["told"]:
+        _TAG_KEY["told"] = True
+        log_event("job_key_missing", why="job-names.key can't be made or read; job names carry no tag")
+    return None
+
+
+def job_tag(raw):
+    """The tag for a job's raw text: " [~abcdef]", made with the private key (letters only, never the text)."""
+    key = _job_tag_key()
+    if not key:
+        return ""
+    import hmac
+    d = hmac.new(key, str(raw).encode("utf-8", "replace"), "sha256").digest()
+    return " [~" + "".join("abcdefghijklmnopqrstuvwxyz"[b % 26] for b in d[:6]) + "]"
+
+
+def job_name(raw, shown=None):
+    """A job name as Studio Lock stores and shows it: redacted, then cut to JOB_MAX. When redaction changed the raw
+    text, a tag made from it with a private key is added at the end (" [~abcdef]", letters only, never the text), so
+    two different jobs whose names redact alike ("--token A" and "--token B") stay two jobs in the line, the history
+    and what Studio Lock learns. `shown`: the name to show when it isn't the raw text itself (run's default, the
+    command's fingerprint). A name that already is one (a ticket's, handed on) comes back unchanged."""
+    raw = str(raw or "")
+    body, tag = _tag_split(raw)
+    if tag and shown is None and clip(body, JOB_MAX, names=True) == body:
+        return raw                                      # already a job name: unchanged
+    given = shown is not None
+    shown = clip(raw if shown is None else shown, JOB_MAX, names=True)
+    hid = (len(raw) > JOB_MAX or redact(raw, names=True) != raw or shown.count("*") > raw.count("*")
+           or redact(shown, names=True) != shown or (not given and shown != raw[:JOB_MAX]))
+    if not raw or not hid:
+        return shown                                    # nothing was hidden or cut: no tag
+    tag = job_tag(raw)                                  # a name cut to JOB_MAX is tagged too: two long names that
+    return clip(shown + tag, JOB_MAX, names=True) if tag else shown   # share their start stay two jobs
+
+
+def clip(text, most, names=False):
+    """Text cut to `most` characters for showing or storing, redacted first: a secret is never cut short of the long-
+    string rule (a 36-character token cut to 31 would look like a name). A job's tag survives the cut."""
+    body, tag = _tag_split(redact(text, names=names))
+    return body[:max(0, most - len(tag))] + tag if tag else body[:most]
+
+
+PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
+
+
+def _percent_decoded(text):
+    """The text with each %XX that stands for a printable ASCII character decoded, once (https%3A%2F%2Fuser%3Apw%40h,
+    --token%3Dabc). Other %XX (%03d in a file pattern, bytes of a longer character) stay as they are."""
+    return PERCENT.sub(lambda m: chr(int(m.group(1), 16)) if 0x20 <= int(m.group(1), 16) < 0x7f else m.group(0), text)
+
+
+def redact(text, names=False, pieces=True, limit=REDACT_MAX):
+    """A job name with anything that looks like a secret replaced by ***: a token after "Bearer", a password in a
+    URL, the value after a token, key or password flag or name, mysql's -pPASSWORD, sshpass's -p PASSWORD, well-known
+    key prefixes, pieces that look generated, and any long unbroken string (with `names`, not a file or class name: see
+    _long). The redacted text, when it holds %XX, is read decoded once as well: when the decoded text has something
+    more to hide, it is what comes back, redacted (what was hidden before decoding stays hidden). Long text is cut
+    first, so this stays fast (`limit`: how long; None: never cut, for setup's diffs). `pieces`: False skips the piece
+    rule, "model" reads pieces as a model's own name (agent_value). Studio Lock's one set of rules, for job names,
+    logs, the dashboard, a phone and setup's diffs alike; prose stays as it is ("the token limit", "author: ...")."""
+    full, tag = _tag_split(text)
+    if tag:                                             # a job's tag is never taken for a secret
+        return redact(full, names=names, pieces=pieces, limit=limit) + tag
+    out = _redact_plain(full, names, pieces, limit)
+    if "%" in out:                                      # decoded after redaction: what is hidden stays hidden
+        dec = _percent_decoded(out)
+        if dec != out:
+            got = _redact_plain(dec, names, pieces, limit)
+            if got != dec:                              # an encoded secret: the decoded text, redacted
+                return got
+    return out
+
+
+def _redact_plain(full, names, pieces, limit=REDACT_MAX):
+    text = full if limit is None else full[:limit]
+    if limit is not None and len(full) > limit:                          # a run of token characters cut off here may be part of a secret
+        text = TAIL_RUN.sub("***", text)
     for rx in SECRET_RES[:-1]:
         text = rx.sub(_hide, text)
-    text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
+    text = hide_values_after_secret_names(text)
+    if pieces:                                          # pieces first: a path keeps its other parts readable
+        text = PIECE.sub(_model_piece if pieces == "model" else _piece, text)
+    if pieces != "model":                               # a model's name: each of its pieces was checked whole
+        text = SECRET_RES[-1].sub(lambda m: _long(m, names), text)
     if MYSQL_RE.search(text):
         text = MYSQL_PASSWORD_RE.sub(r"\1***", text)
     if SSHPASS_RE.search(text):
@@ -10893,7 +11241,8 @@ def zero_flags(a, command):
     if not a.task_type:                                 # v3 callers who name the job keep v3's default type
         a.task_type = infer_type(command) if v4_owner(a.owner) or not (a.job or a.minutes) else "other"
     if not a.job:                                       # the fingerprint itself stays exact (it matches the kit's)
-        a.job = redact(cmd_key or " ".join(command)[:80], names=bool(cmd_key))
+        raw = " ".join(str(x) for x in command)     # the tag comes from the command itself, not its fingerprint
+        a.job = job_name(raw, shown=cmd_key if cmd_key else clip(raw, 80))
     if a.minutes is None:
         got = learned_v4(a.owner, a.task_type, a.job, cmd_key) if v4_owner(a.owner) else None
         if not got:
@@ -12345,13 +12694,14 @@ def parse_ready_by(text):
 def ticket_command(a, cfg):
     if a.action == "list":
         if getattr(a, "json", False):
-            print(json.dumps(alias_doc([{x: t.get(x) for x in ("id", "state", "owner", "job", "created")}
-                                        for t in (ticket_check(t) for t in all_tickets()[-30:])]), indent=1))
+            print(json.dumps([dict({x: t.get(x) for x in ("id", "state", "created")},
+                                   owner=redact(shown_owner(t.get("owner"))), job=redact(t.get("job"), names=True))
+                              for t in (ticket_check(t) for t in all_tickets()[-30:])], indent=1))
             return 0
         for t in all_tickets()[-30:]:
             t = ticket_check(t)
-            print("%s  %-8s %-20s %-30s %s" % (t["id"], t["state"], str(shown_owner(t.get("owner")))[:20],
-                                               str(t.get("job"))[:30],
+            print("%s  %-8s %-20s %-30s %s" % (t["id"], t["state"], clip(shown_owner(t.get("owner")), 20),
+                                               clip(t.get("job"), 30, names=True),
                                                (t.get("created") or "")[:16]))
         return 0
     if not a.id:
@@ -12574,7 +12924,7 @@ def mcp_call(name, args):
                                              and 0 < mins <= MAX_HOLD_MINUTES):
                     raise ValueError("minutes is a number from 1 to %d" % MAX_HOLD_MINUTES)
                 a = argparse.Namespace(origin="mcp", owner=args.get("owner") or os.environ.get("STUDIO_LOCK_OWNER"),
-                                       job=(args.get("job") or "")[:JOB_MAX] or None, minutes=mins,
+                                       job=job_name(args.get("job") or "") or None, minutes=mins,
                                        task_type=args.get("type") if args.get("type") in TYPES else None,
                                        resources=res, cpu=None, mem=None, gpu=False,
                                        priority=lvl, overnight=bool(args.get("overnight")), pausable=False,
@@ -13061,7 +13411,7 @@ def service_run_commands(cmds):
     bad = []
     for c in cmds:
         try:
-            p = subprocess.run(c, capture_output=True, text=True, timeout=60)
+            p = run_quiet(c, capture_output=True, text=True, timeout=60)
             if p.returncode != 0 and c[1:2] not in (["bootout"], ["/End"]):    # not running yet is fine
                 bad.append("%s: %s" % (" ".join(c[:3]), (p.stderr or p.stdout).strip()[:200]))
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -13114,11 +13464,11 @@ def win_task_query():
     registered, or TASK_UNKNOWN. schtasks' error text is in the system's language, so "not registered" is decided by
     a second, successful query that lists every task by name and doesn't have it; any other failure is unknown."""
     try:
-        p = subprocess.run(["schtasks", "/Query", "/TN", SERVICE_TASK, "/XML"], capture_output=True, text=True,
+        p = run_quiet(["schtasks", "/Query", "/TN", SERVICE_TASK, "/XML"], capture_output=True, text=True,
                            errors="replace", timeout=20)
         if p.returncode == 0 and (p.stdout or "").strip():
             return p.stdout
-        every = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+        every = run_quiet(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True,
                                errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         return TASK_UNKNOWN
@@ -13150,6 +13500,423 @@ def _task_action(xml):
 
 def _win_task_exists():
     return win_task_query() is not None                 # registered, or unknown: never "missing" on a failure
+
+
+# ================================================================ Studio Lock 4: dashboard integrations
+# Studio Lock itself never makes a network call and runs no integration code. A dashboard reads Studio Lock: `report`
+# (JSON, or --format prometheus or text; --out FILE once), the two report files the background service keeps fresh in
+# Studio Lock's own home (report.json and report.prom: `report --where`), and the local dashboard's /api/report and
+# /metrics (this computer only, with the page's key). A dashboard that can only receive gets a small script and a
+# scheduled task of the person's own, outside Studio Lock (INTEGRATE.md, written for AI agents).
+# What is shared is `shared_report`: the report with anything in job names, owners, notes and reasons that looks like
+# a secret replaced by ***. Never the history, person.key, a job's output or the dashboard's key.
+
+REPORT_TEXT_KEYS = ("owner", "note", "why", "down", "paused_why", "priority", "ignored")
+REPORT_NAME_KEYS = ("job", "text", "offers")    # job names: file and class names are kept, as everywhere else
+
+
+def _merge_counts(a, b):
+    out = dict(a)
+    for k, v in b.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(out.get(k), (int, float)):
+            out[k] = round(out[k] + v, 1) if isinstance(out[k] + v, float) else out[k] + v
+        else:
+            out.setdefault(k, v)
+    return out
+
+
+def _redacted(v, key=None):
+    if isinstance(v, dict):
+        if key == "owners":                             # two owners hidden to the same text: one row, added up
+            out = {}
+            for k, x in v.items():
+                k2, x2 = redact(k), _redacted(x)
+                out[k2] = _merge_counts(out[k2], x2) if isinstance(out.get(k2), dict) and isinstance(x2, dict) \
+                    else x2
+            return out
+        return {k: _redacted(x, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_redacted(x, key) for x in v]
+    if isinstance(v, str) and key in REPORT_NAME_KEYS:
+        return redact(v, names=True)
+    if isinstance(v, str) and key in REPORT_TEXT_KEYS:
+        return redact(v)
+    return v
+
+
+def shared_report(cfg, quick=False):
+    """The report every other program gets (`report`, the report files, /api/report, /metrics): the dashboard's JSON, with
+    free text that looks like a secret (a token in a job name someone typed) replaced by ***."""
+    return _redacted(alias_doc(snapshot(cfg, quick=quick)))   # owners shown with their aliases, as on the page
+
+
+METRICS = collections.OrderedDict([   # the Prometheus names: stable (renaming one is a breaking change, as in the JSON)
+    ("studio_lock_info", "Always 1. Labels: machine_name, host and Studio Lock's version."),
+    ("studio_lock_report_time_seconds", "When this report was made (Unix time): alert when it gets old."),
+    ("studio_lock_cores_total", "Processor cores on this computer."),
+    ("studio_lock_cores_kept", "Cores always kept free for the person."),
+    ("studio_lock_cores_budget", "Cores agents can book (total minus kept)."),
+    ("studio_lock_cores_booked", "Cores booked by running jobs."),
+    ("studio_lock_cores_free", "Cores still free to book (budget minus booked, never below 0)."),
+    ("studio_lock_memory_total_bytes", "Memory on this computer."),
+    ("studio_lock_memory_kept_bytes", "Memory always kept free for the person."),
+    ("studio_lock_memory_budget_bytes", "Memory agents can book."),
+    ("studio_lock_memory_booked_bytes", "Memory booked by running jobs."),
+    ("studio_lock_memory_free_bytes", "Memory still free to book (budget minus booked, never below 0)."),
+    ("studio_lock_memory_available_bytes", "Memory the system reports available right now (missing when unknown)."),
+    ("studio_lock_cpu_percent", "Processor use right now, 0 to 100 (missing when unknown)."),
+    ("studio_lock_gpu_booked", "1 when a running job has booked the graphics card."),
+    ("studio_lock_jobs_running", "Jobs running now."),
+    ("studio_lock_jobs_waiting", "Jobs waiting in line."),
+    ("studio_lock_jobs_paused", "Jobs the memory guard has paused (they resume by themselves)."),
+    ("studio_lock_wait_longest_seconds", "How long the job waiting longest has waited (0 when none waits)."),
+    ("studio_lock_mode", "The person's switch: 1 for the current mode (normal, using or paused), 0 for the others."),
+    ("studio_lock_guard_mode", "The memory guard's setting: 1 for the current one (auto, ask or off)."),
+    ("studio_lock_guard_level", "Memory as the guard sees it: 1 for the current level (normal, tight or critical)."),
+    ("studio_lock_lockdown", "1 while the person has broken the glass (nothing new starts until they restore)."),
+    ("studio_lock_service_running", "1 while Studio Lock's background service runs."),
+    ("studio_lock_device_busy", "1 while a job holds this device or tool (label device)."),
+    ("studio_lock_device_down", "1 while this device or tool is marked broken (label device)."),
+])
+
+CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _flat(v):
+    """Text on one line: control characters (a newline in a job name) become spaces, so a name can't add a line."""
+    return CONTROL_RE.sub(" ", str(v))
+
+
+def _prom_label(v):
+    return _flat(v).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _prom_value(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int):
+        return str(v)
+    v = float(v)
+    return str(int(v)) if v.is_integer() and abs(v) < 2 ** 53 else repr(v)
+
+
+def report_prometheus(s):
+    """The report in Prometheus's text format (version 0.0.4): gauges named in METRICS, each with a machine label (the
+    report's lasting machine.id), so several computers sit side by side."""
+    mid = (s.get("machine") or {}).get("id") or ""
+    rows = collections.OrderedDict((n, []) for n in METRICS)
+
+    def g(name, value, **labels):
+        if value is None:
+            return
+        lab = ",".join('%s="%s"' % (k, _prom_label(v)) for k, v in [("machine", mid)] + sorted(labels.items()))
+        rows[name].append("%s{%s} %s" % (name, lab, _prom_value(value)))
+    m, bk, lv = s.get("machine") or {}, s.get("booked") or {}, s.get("live") or {}
+    gb = 2 ** 30
+    g("studio_lock_info", 1, machine_name=m.get("name") or "", host=s.get("host") or "",
+      version=s.get("studio_lock") or "")
+    t = parse_time(s.get("time"))
+    g("studio_lock_report_time_seconds", round(t.timestamp(), 3) if t else None)
+    g("studio_lock_cores_total", m.get("cores"))
+    g("studio_lock_cores_kept", m.get("keep_cores"))
+    g("studio_lock_cores_budget", m.get("budget_cores"))
+    g("studio_lock_cores_booked", bk.get("cores", 0))
+    g("studio_lock_cores_free", max(0, (m.get("budget_cores") or 0) - (bk.get("cores") or 0)))
+    for k, name in (("memory_gb", "total"), ("keep_memory_gb", "kept"), ("budget_memory_gb", "budget")):
+        g("studio_lock_memory_%s_bytes" % name, int(float(m[k]) * gb) if m.get(k) is not None else None)
+    g("studio_lock_memory_booked_bytes", int(float(bk.get("memory_gb") or 0) * gb))
+    g("studio_lock_memory_free_bytes", int(max(0.0, float(m.get("budget_memory_gb") or 0)
+                                              - float(bk.get("memory_gb") or 0)) * gb))
+    g("studio_lock_memory_available_bytes", int(float(lv["free_memory_gb"]) * gb)
+      if lv.get("free_memory_gb") is not None else None)
+    g("studio_lock_cpu_percent", lv.get("cpu_percent"))
+    g("studio_lock_gpu_booked", bool(bk.get("gpu")))
+    waiting = s.get("waiting") or []
+    g("studio_lock_jobs_running", len(s.get("running") or []))
+    g("studio_lock_jobs_waiting", len(waiting))
+    g("studio_lock_jobs_paused", len((s.get("guard") or {}).get("paused") or []))
+    g("studio_lock_wait_longest_seconds", int(round(max([float(w.get("minutes") or 0) for w in waiting] or [0]) * 60)))
+    mode = (s.get("mode") or {}).get("mode") or "normal"
+    for x in ("normal", "using", "paused"):
+        g("studio_lock_mode", x == mode, mode=x)
+    guard = s.get("guard") or {}
+    for x in ("auto", "ask", "off"):
+        g("studio_lock_guard_mode", guard.get("mode") == x, mode=x)
+    level = guard.get("level") if guard.get("level") in ("tight", "critical") else "normal"
+    for x in ("normal", "tight", "critical"):
+        g("studio_lock_guard_level", level == x, level=x)
+    g("studio_lock_lockdown", bool(s.get("lockdown")))
+    g("studio_lock_service_running", bool((s.get("service") or {}).get("running")))
+    for d in s.get("resources") or []:
+        g("studio_lock_device_busy", bool(d.get("held_by")), device=d.get("name") or "")
+    for d in s.get("resources") or []:
+        g("studio_lock_device_down", bool(d.get("down")), device=d.get("name") or "")
+    out = []
+    for name, lines in rows.items():
+        if lines:
+            out += ["# HELP %s %s" % (name, METRICS[name]), "# TYPE %s gauge" % name] + lines
+    return "\n".join(out) + "\n"
+
+
+def report_text(s):
+    """A few plain lines, for a menu bar, a status line or a chat message. Names are flattened to one line each."""
+    m, bk = s.get("machine") or {}, s.get("booked") or {}
+    run, wait = s.get("running") or [], s.get("waiting") or []
+    f = _flat
+    lines = ["Studio Lock %s on %s at %s: mode %s%s" % (
+        f(s.get("studio_lock")), f(m.get("name") or s.get("host")), local_text(s.get("time")),
+        f((s.get("mode") or {}).get("mode")), "; LOCKDOWN (the glass is broken)" if s.get("lockdown") else ""),
+        "booked %s of %s cores and %.1f of %.1f GB, graphics %s" % (
+            bk.get("cores"), m.get("budget_cores"), float(bk.get("memory_gb") or 0),
+            float(m.get("budget_memory_gb") or 0), "booked" if bk.get("gpu") else "free"),
+        "running %d%s" % (len(run), "".join("; %s: %s (%s cores, %s GB, %s min)" % (
+            f(h.get("owner")), f(h.get("job")), h.get("cpu"), h.get("memory_gb"), h.get("minutes")) for h in run)),
+        "waiting %d%s" % (len(wait), "".join("; %s: %s (%s min)" % (
+            f(q.get("owner")), f(q.get("job")), q.get("minutes")) for q in wait))]
+    busy = ["%s (%s)" % (f(d.get("name")), f((d.get("held_by") or {}).get("owner"))) for d in s.get("resources") or []
+            if d.get("held_by")]
+    down = [f(d.get("name")) for d in s.get("resources") or [] if d.get("down")]
+    if busy:
+        lines.append("devices in use: " + ", ".join(busy))
+    if down:
+        lines.append("devices down: " + ", ".join(down))
+    return "\n".join(lines) + "\n"
+
+
+def report_as(s, fmt="json"):
+    if fmt == "prometheus":
+        return report_prometheus(s)
+    if fmt == "text":
+        return report_text(s)
+    return json.dumps(s, indent=1) + "\n"
+
+
+def studio_lock_files():
+    """Studio Lock's own files that can live outside its home (STUDIO_LOCK_CONFIG, STUDIO_LOCK_HISTORY, the kit's owner
+    file), as real paths: `report --out` never writes over one."""
+    cp = config_path()
+    got = {cp, os.path.join(os.path.dirname(cp), "catalog.json"), history_path(), history_path() + ".1", board_path(),
+           board_path() + ".lock"} | set(mode_files())
+    return {os.path.normcase(os.path.realpath(p)) for p in got if p}
+
+
+def _same_stat_file(st, p):
+    try:
+        o = os.stat(p)
+        return (o.st_dev, o.st_ino) == (st.st_dev, st.st_ino) and bool(st.st_ino)
+    except OSError:
+        return False
+
+
+DIR_FD_OK = not IS_WIN and os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd
+
+
+def write_out(dest, text):
+    """`report --out FILE`: write a report file once, in one go (a temporary file beside it, then a rename), so a reader
+    never sees half of it. Never inside Studio Lock's own folder and never over one of its files. The folder is
+    resolved through links first; on Mac and Linux it is then opened once and everything happens inside that open
+    folder, so it can't be swapped for another between the check and the write (on Windows the check and the write
+    are by name, a small race the person's own programs could use). The file gets the permissions the person's own
+    shell would give it (their umask), so a collector running as another user can read it when the umask allows."""
+    dest = os.path.abspath(os.path.expanduser(dest))
+    folder, name = os.path.realpath(os.path.dirname(dest)), os.path.basename(dest)
+    dest = os.path.join(folder, name)
+    if not name or name in (".", ".."):
+        raise OSError("name a file, not a folder")
+    if not os.path.isdir(folder):
+        raise OSError("the folder %s doesn't exist" % folder)
+    if _in_home(dest) or os.path.normcase(os.path.realpath(dest)) in studio_lock_files():
+        raise OSError("%s is in Studio Lock's own folder, or is one of its files; write it somewhere else" % dest)
+    tmp = name + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    by_fd = DIR_FD_OK
+    dfd, created = None, False
+    try:
+        if by_fd:
+            dfd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            here = os.fstat(dfd)
+            mine = {os.path.realpath(d) for d in (home_dir(), os.path.dirname(board_path()))}
+            if any(_same_stat_file(here, d) for d in mine) or any(
+                    _same_stat_file(here, os.path.join(d, x)) for d in mine if os.path.isdir(d)
+                    for x in os.listdir(d) if os.path.isdir(os.path.join(d, x))):
+                raise OSError("%s is in Studio Lock's own folder; write it somewhere else" % folder)
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                    raise OSError("%s is there and isn't an ordinary file" % dest)
+                if stat.S_ISREG(st.st_mode) and any(_same_stat_file(st, f) for f in studio_lock_files()):
+                    raise OSError("%s is one of Studio Lock's own files; write it somewhere else" % dest)
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, flags, 0o600, dir_fd=dfd)
+        else:
+            if os.path.lexists(dest) and not os.path.isfile(dest):
+                raise OSError("%s is there and isn't an ordinary file" % dest)
+            fd = os.open(os.path.join(folder, tmp), flags, 0o600)
+        created = True                                  # only a file this call made is ever removed
+        with os.fdopen(fd, "wb") as f:
+            if not IS_WIN:
+                os.fchmod(f.fileno(), 0o666 & ~_UMASK.get("job", 0o022))
+            f.write(text.encode("utf-8"))
+        if by_fd:
+            os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)    # POSIX: replaces in one step; a link at the
+            #                                                             name is replaced, never followed
+        else:
+            replace_retry(os.path.join(folder, tmp), dest)
+        created = False
+    except FileExistsError:
+        raise OSError("something is already at %s, where the temporary file goes; it was left alone" %
+                      os.path.join(folder, tmp))
+    finally:
+        if created:
+            try:
+                os.unlink(tmp, dir_fd=dfd) if dfd is not None else os.unlink(os.path.join(folder, tmp))
+            except OSError:
+                pass
+        if dfd is not None:
+            os.close(dfd)
+
+
+REPORT_FORMATS = ("json", "prometheus", "text")
+
+
+def _in_home(p):
+    """Is p inside Studio Lock's own folders (its home, or where the person's files are)?"""
+    p = os.path.normcase(os.path.realpath(p))
+    for d in {home_dir(), os.path.dirname(person_path("x"))}:
+        d = os.path.normcase(os.path.realpath(d))
+        if p == d or p.startswith(d.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+# The background service keeps two report files fresh in Studio Lock's own home: report.json (the same redacted JSON
+# as `report` and /api/report) and report.prom (the Prometheus text). Their place is fixed (never a path anyone
+# chooses), they are rewritten when the report changed (checked every 10 seconds; the live readings alone at most once
+# a minute, from counters and caches: no new sample, no graphics probe), in one
+# go (a temporary file, then a rename, so a link planted there is replaced, never followed), and they are private to
+# this user like every other file of Studio Lock's. Dashboards and the person's own scripts read them; Studio Lock runs
+# nothing for them.
+REPORT_FILES_SECONDS = 10
+REPORT_FILES_LIVE_SECONDS = 60     # the live numbers alone (processor, memory, disk) are written at most this often
+REPORT_FILES_STEADY = ("time", "live", "disk")     # left out when deciding whether the report changed
+JOB_CLOCK = ("minutes", "late_minutes", "likely_stuck", "score", "priority", "parts")   # and these of each job
+GPU_EVERY_SECONDS = 60      # while a job has the graphics card, the service reads the cards this often
+_REPORT_FILES = {"t": 0.0, "last": None, "written": 0.0, "thread": None, "told": 0.0, "cpu": None}
+
+
+def quick_live():
+    """The live readings for the report files, from counters only: processor use since the last refresh (no one-second
+    sample, nothing written), memory free now, no graphics probe."""
+    a, cpu = _cpu_times(), None
+    prev, _REPORT_FILES["cpu"] = _REPORT_FILES.get("cpu"), a
+    if a and prev and a[1] > prev[1] and a[0] >= prev[0]:
+        cpu = round(max(0.0, min(100.0, 100.0 * (1 - (a[0] - prev[0]) / (a[1] - prev[1])))), 1)
+    elif a is None and sys.platform == "darwin":
+        try:
+            cpu = round(min(100.0, 100.0 * os.getloadavg()[0] / (os.cpu_count() or 1)), 1)
+        except OSError:
+            cpu = None
+    if cpu is None:
+        r = recent_reading()
+        cpu = r["cpu"] if r else None
+    avail = _mem()[1]
+    return {"cpu": cpu, "avail_gb": round(avail, 1) if avail else None, "gpu": None}
+
+
+def report_files():
+    """The two report files' paths: (report.json, report.prom)."""
+    return path("report.json"), path("report.prom")
+
+
+def _write_private(dest, text):
+    """Write a file of Studio Lock's own in one go: a new private temporary file beside it (never opened through a
+    link), then a rename over dest, which replaces whatever is there (a link included) and never follows it."""
+    tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    created = False
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        created = True                                  # something planted at the temporary name is left alone
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode("utf-8"))
+        replace_retry(tmp, dest)
+        created = False
+    except FileExistsError:
+        raise OSError("something is already at %s, where the temporary file goes; it was left alone" % tmp)
+    finally:
+        if created:
+            _remove_quiet(tmp)
+
+
+def refresh_report_files(cfg=None, force=False):
+    """Write report.json and report.prom when the report changed since the last write: who runs and waits, devices,
+    the switch and the rest (its time and the live readings aside, which are written at most once a minute). True
+    when they were written."""
+    st = _REPORT_FILES
+    s = shared_report(cfg or load_config(config_path()), quick=True)
+    same = {k: v for k, v in s.items() if k not in REPORT_FILES_STEADY}
+    for k in ("running", "waiting"):                    # how long each has run or waited moves every minute
+        same[k] = [{x: y for x, y in j.items() if x not in JOB_CLOCK} for j in same.get(k) or []]
+    g = same.get("graphics") or {}
+    same["graphics"] = dict(g, cards=[{x: y for x, y in c.items() if x != "used_gb"} for c in g.get("cards") or []])
+    if not force and same == st["last"] and abs(time.time() - st["written"]) < REPORT_FILES_LIVE_SECONDS and \
+            all(os.path.isfile(p) and not os.path.islink(p) for p in report_files()):
+        return False
+    os.makedirs(home_dir(), exist_ok=True)
+    rj, rp = report_files()
+    _write_private(rj, json.dumps(s, indent=1) + "\n")
+    _write_private(rp, report_prometheus(s))
+    st["last"], st["written"] = same, time.time()
+    return True
+
+
+def graphics_for_report_files():
+    """While a job has the graphics card, read the cards at most once a minute, so the report files show them."""
+    if abs(time.time() - float(_GPU.get("t") or 0)) < GPU_EVERY_SECONDS:
+        return
+    b = _read_json(board_path(), {}) or {}
+    if any(isinstance(h, dict) and h.get("gpu") for h in b.get("holds") or []):
+        gpu_cards(fresh=True)
+
+
+def report_files_tick(cfg=None):
+    """From the service's loop each second: at most every 10 seconds, refresh the report files in a thread of their
+    own (a reading can take a second or two), never two at once, so the service's turns and the memory guard never
+    wait for it."""
+    st = _REPORT_FILES
+    t = st["thread"]
+    if (t is not None and t.is_alive()) or abs(time.time() - st["t"]) < REPORT_FILES_SECONDS:
+        return
+    st["t"] = time.time()
+
+    def work():
+        try:
+            graphics_for_report_files()
+            refresh_report_files(cfg)
+        except Exception as e:                          # never the service's trouble; said once an hour
+            if abs(time.time() - st["told"]) > 3600:
+                st["told"] = time.time()
+                log_event("service_error", task="report files", why="%s: %s" % (type(e).__name__, e))
+    st["thread"] = threading.Thread(target=work, daemon=True, name="studio-lock-report-files")
+    st["thread"].start()
+
+
+SERVICE_TASKS.append(("report files", report_files_tick))
+
+
+def old_integrations_notice():
+    """An integrations.json from an earlier development build: never read for anything, never run. Said once."""
+    old = person_path("integrations.json")
+    mark = person_path("integrations-notice")
+    if os.path.lexists(old) and not os.path.lexists(mark):
+        try:
+            os.close(os.open(mark, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except OSError:
+            return
+        print("studio_lock: note: %s is from an earlier build and is no longer used (Studio Lock runs no integration "
+              "code). Dashboards read the report files instead: `studio_lock report --where`, and INTEGRATE.md."
+              % old, file=sys.stderr)
 
 
 # ================================================================ Studio Lock 4, milestone 4b: the open tool catalog
@@ -13356,7 +14123,7 @@ def nvidia_smi(*args):
             answers = json.load(f)
         got = answers.get(args[0]) if args else None
         return (0, got) if isinstance(got, str) else (2, "")
-    r = subprocess.run([exe("nvidia-smi") or "nvidia-smi"] + list(args), capture_output=True, text=True,
+    r = run_quiet([exe("nvidia-smi") or "nvidia-smi"] + list(args), capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=10)
     return r.returncode, r.stdout or ""
 
@@ -13425,7 +14192,7 @@ def native_arch():
                 if f(k.GetCurrentProcess(), ctypes.byref(proc), ctypes.byref(nat)):
                     machine = {0xAA64: "arm64", 0x8664: "x64", 0x014C: "x86"}.get(nat.value, machine)
         elif sys.platform == "darwin" and py == "x64":
-            r = subprocess.run([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "sysctl.proc_translated"],
+            r = run_quiet([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "sysctl.proc_translated"],
                                capture_output=True, text=True, timeout=5)
             machine = "arm64" if r.stdout.strip() == "1" else machine       # Rosetta
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
@@ -14269,7 +15036,7 @@ def disk_items(roots=(), unused_days=30):
         end = time.time() + SCAN_SECONDS
         try:
             git = exe("git")
-            got = subprocess.run([git, "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
+            got = run_quiet([git, "-C", root, "worktree", "list", "--porcelain"], capture_output=True,
                                  text=True, encoding="utf-8", errors="replace",     # Git prints paths in UTF-8
                                  timeout=10).stdout or "" if git else ""
         except (OSError, subprocess.TimeoutExpired):
@@ -14396,7 +15163,7 @@ def make_ok():
         if sys.platform == "darwin" and p.startswith("/usr/bin/"):
             continue                                    # Apple's GNU make 3.81 (running it may offer an installer)
         try:
-            out = subprocess.run([p, "--version"], capture_output=True, text=True, timeout=10).stdout
+            out = run_quiet([p, "--version"], capture_output=True, text=True, timeout=10).stdout
         except (OSError, subprocess.TimeoutExpired):
             ok = False
             break
@@ -14753,7 +15520,7 @@ def guard_memory():
         if IS_WIN:
             ms["low"] = _win_low_memory()
         elif sys.platform == "darwin":
-            out = subprocess.run([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "vm.swapusage"],
+            out = run_quiet([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "vm.swapusage"],
                                  capture_output=True, text=True, timeout=5).stdout
             m = re.search(r"used = ([\d.]+)([MG])", out)
             ms["swap_gb"] = float(m.group(1)) / (1024 if m.group(2) == "M" else 1) if m else None
@@ -14924,10 +15691,10 @@ def notify(text):
     text = alias_text(text)                             # shown: folder aliases put in once
     try:
         if sys.platform == "darwin":
-            subprocess.run(["osascript", "-e", 'display notification "%s" with title "Studio Lock"' %
+            run_quiet(["osascript", "-e", 'display notification "%s" with title "Studio Lock"' %
                             text.replace('"', "'").replace("\\", "")], capture_output=True, timeout=5)
         elif not IS_WIN and shutil.which("notify-send"):
-            subprocess.run(["notify-send", "Studio Lock", text], capture_output=True, timeout=5)
+            run_quiet(["notify-send", "Studio Lock", text], capture_output=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
@@ -14959,14 +15726,14 @@ def _relief(t, b, st, obs, tnow):
         try:
             models, free0 = [None], avail_mb()[0]
             if ls and not obs:                          # observe-only runs nothing, not even the list
-                out = subprocess.run([exe(ls[0]) or ls[0]] + ls[1:], capture_output=True, text=True,
+                out = run_quiet([exe(ls[0]) or ls[0]] + ls[1:], capture_output=True, text=True,
                                      timeout=20).stdout.splitlines()[1:]
                 models = [x.split()[0] for x in out if x.split()]
             for m in models:
                 cmd = [x.replace("{model}", m) if m else x for x in stop]
                 text = "unload %s's idle model%s (%s) to free memory" % (name, " " + m if m else "s", " ".join(cmd))
                 if not obs:
-                    subprocess.run([exe(cmd[0]) or cmd[0]] + cmd[1:], capture_output=True, timeout=60)
+                    run_quiet([exe(cmd[0]) or cmd[0]] + cmd[1:], capture_output=True, timeout=60)
                 audit("relief", text, done=not obs)
                 free1 = avail_mb()[0]
                 log_event("guard_relief", tool=name, model=m, done=not obs, **(
@@ -17193,7 +17960,15 @@ clipboard, or port-3000 (a network port). You may mark your own job --priority l
 person is away) or --ready-by 17:00. High and Urgent priorities are set only by the person. Add --json for one JSON
 object per Studio Lock line.
 When you know them, say which tool, model and effort level you are, so the person can compare agents on real
-numbers: --agent codex --model gpt-5 --effort high (or STUDIO_LOCK_AGENT, STUDIO_LOCK_MODEL, STUDIO_LOCK_EFFORT)."""
+numbers: --agent codex --model gpt-5 --effort high (or STUDIO_LOCK_AGENT, STUDIO_LOCK_MODEL, STUDIO_LOCK_EFFORT).
+
+Integrating with a dashboard ("put Studio Lock on my dashboard"): read INTEGRATE.md first (beside this file, or
+https://github.com/karimabaz/studio-lock/blob/main/INTEGRATE.md). Studio Lock runs no integration code: dashboards
+read it. `report` prints it (JSON, or --format prometheus or text); `report --where` names report.json and report.prom,
+which the background service keeps fresh. A dashboard that can only receive gets a small script you write in the
+person's project and a scheduled task of the person's own (systemd timer, launchd, Task Scheduler, cron), outside
+Studio Lock. Never write into Studio Lock's own folder, never open the dashboard's port to the network, never store or
+print its key."""
 
 
 # ---------------------------------------------------------------- commands
@@ -20305,7 +21080,7 @@ def bench_processor():
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
                 return str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip() or None
         if sys.platform == "darwin":
-            out = subprocess.run([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+            out = run_quiet([shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
                                  capture_output=True, text=True, timeout=5).stdout.strip()
             return out or None
         with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
@@ -21727,7 +22502,7 @@ def main(argv=None):
                        "configured device, desktop (mouse and keyboard), clipboard, or port-NNNN (a network port)")
         p.add_argument("--owner", default=os.environ.get("STUDIO_LOCK_OWNER"),
                        help="who is asking" + (" (default: STUDIO_LOCK_OWNER, else agent@folder)" if zero else ""))
-        p.add_argument("--job", required=not zero, type=lambda x: x[:JOB_MAX], help="a few words on what the job "
+        p.add_argument("--job", required=not zero, type=job_name, help="a few words on what the job "
                        "is (at most %d characters)" % JOB_MAX + (" (default: the command)" if zero else ""))
         p.add_argument("--minutes", type=float, required=not zero, help="your honest estimate" + (
             " (default: learned from past runs, else the type's usual)" if zero else ""))
@@ -21884,7 +22659,18 @@ def main(argv=None):
     md = sub.add_parser("mode", help="the person at the computer: using, paused or normal")
     md.add_argument("mode", choices=["using", "paused", "normal"])
     md.add_argument("--hours", type=float, help="end by itself after this long")
-    sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md)")
+    rp = sub.add_parser("report", help="the status as JSON (schema in DASHBOARD.md), or Prometheus or plain text, "
+                        "printed or written to a file once; --where: the report files the service keeps fresh "
+                        "(INTEGRATE.md)")
+    rp.add_argument("--format", choices=REPORT_FORMATS, default="json",
+                    help="json (default), prometheus (text exposition: metric names in INTEGRATE.md) or text")
+    rp.add_argument("--out", help="write it to this file once, in one go (a temporary file, then a rename) instead of "
+                    "printing it, so a reader never sees half of it")
+    rp.add_argument("--where", action="store_true", help="print where report.json and report.prom are: the background "
+                    "service keeps them fresh (when the report changed, checked every 10 seconds; the live numbers "
+                    "at least once a minute)")
+    sub.add_parser("integrate").add_argument("rest", nargs=argparse.REMAINDER)   # removed: says so, and where to
+    #                                                                                   look instead
     ph = sub.add_parser("phone", help="Phone link: Studio Lock on your phone, on your own network (off until you "
                         "pair one; pairing is confirmed at your terminal)", formatter_class=raw, description=(
                             "pair [--port N] [--host IP]  turn Phone link on and show a QR code to scan (once, 10 "
@@ -21996,6 +22782,8 @@ def main(argv=None):
             a.ready_by = parse_ready_by(a.ready_by)
         except ValueError as e:
             ap.error(str(e))
+    if a.cmd in ("status", "report", "service", "dashboard", "integrate"):
+        old_integrations_notice()
     if a.cmd == "_runner":
         return runner_main(a.id, command)
     if a.cmd == "_relief":
@@ -22151,9 +22939,40 @@ def main(argv=None):
             o = set_mode(a.mode, a.hours)
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
             return 0
-        if a.cmd == "report":
-            print(json.dumps(alias_doc(snapshot(cfg)), indent=1))
+        if a.cmd == "report" and a.where:
+            text = "\n".join(report_files()) + "\n"
+            try:
+                text.encode(sys.stdout.encoding or "utf-8")
+                sys.stdout.write(text)
+            except (UnicodeEncodeError, LookupError):     # a path this console's code page can't show: written as
+                sys.stdout.flush()                          # UTF-8 bytes, never with "?" in it (useless as a path)
+                sys.stdout.buffer.write(text.encode("utf-8"))
+                sys.stdout.buffer.flush()
+            if not service_alive():
+                print("studio_lock: note: the background service keeps these fresh and it isn't running now (the "
+                      "person starts it once with `studio_lock service install`); until then they may be missing or "
+                      "old (each says when it was made).", file=sys.stderr)
             return 0
+        if a.cmd == "report":
+            if not os.path.exists(board_path()):
+                print("studio_lock: note: no board here yet (%s), so this report shows no jobs. If the agents run as "
+                      "another user or with another STUDIO_LOCK_HOME, read it as they do (INTEGRATE.md)." %
+                      board_path(), file=sys.stderr)
+            text = report_as(shared_report(cfg), a.format)
+            if a.out:
+                try:
+                    write_out(a.out, text)
+                except OSError as e:
+                    print("studio_lock: the report wasn't written: %s" % e, file=sys.stderr)
+                    return 1
+                return 0
+            sys.stdout.write(text)
+            return 0
+        if a.cmd == "integrate":
+            print("studio_lock: `integrate` was removed: Studio Lock runs no integration code. Dashboards read "
+                  "`studio_lock report` or the report files the service keeps fresh (`studio_lock report --where`); "
+                  "see INTEGRATE.md.")
+            return 2
         if a.cmd == "phone":
             return phone_command(a, cp)
         if a.cmd == "compare":
@@ -22495,7 +23314,7 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 
 <section class="card phone" aria-labelledby="h-phone"><div><h2 id="h-phone" data-tip="See Studio Lock in B7 Launcher on your phone, on your own network. Off until you pair a phone.">Phone link</h2><p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p></div><button type="button" id="pair" data-tip="Turn on Phone link and show a code to scan. You confirm by typing a word in the terminal of a dashboard started with --foreground, or run phone pair there.">Pair a phone</button><canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p id="phone-step" aria-live="polite"></p><button type="button" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></section>
 
-<footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>Raw data: /api/status (send the x-studio-token header)</span><span>Plug it into any dashboard: see DASHBOARD.md</span></footer>
+<footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>For other programs: /api/report and /metrics (send the x-studio-token header)</span><span>Plug it into any dashboard: see INTEGRATE.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="modebar" id="mode-bar" role="status" aria-live="polite" hidden><span id="mode-bar-text"></span><button type="button" id="mode-undo" hidden data-tip="Put back the mode that was on before this switch. Open for one minute.">Undo</button></div>
 <div id="tips" hidden></div>

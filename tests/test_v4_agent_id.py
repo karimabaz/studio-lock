@@ -179,7 +179,7 @@ class Reported(unittest.TestCase):
 
     def test_values_are_redacted_filtered_and_short(self):
         i = self.info(model="opus\x07\u200b\u202e-4\n5", effort="very high " * 10,
-                      agent="sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789")
+                      agent=("sk-" + "ant-api03-" + "abcdefghijklmnopqrstuvwxyz0123456789"))
         self.assertEqual(i["model"], "opus-4 5")
         self.assertTrue(i["effort"].startswith("very high") and len(i["effort"]) <= sl.AGENT_FIELD_MAX, i)
         self.assertNotIn("abcdefghij", json.dumps(i))
@@ -381,7 +381,7 @@ class Dashboard(Rows):
         self.assertEqual(sl.ai_fields(None, "claude@app")["ai"], "Claude Code")
         self.assertEqual(sl.ai_fields({"agent": "gemini", "model": "gemini-3-pro"})["ai"], "Gemini CLI \u00b7 gemini-3-pro")
         self.assertEqual(sl.ai_fields({"model": "o3"}, "web-app")["ai"], "AI unknown \u00b7 o3")
-        self.assertEqual(sl.ai_fields({"agent": "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"})["ai"], "***")
+        self.assertEqual(sl.ai_fields({"agent": ("sk-" + "ant-api03-" + "abcdefghijklmnopqrstuvwxyz0123456789")})["ai"], "***")
 
     def test_the_why_view_names_the_ai(self):
         self.cli("claim", "--owner", "Crescent Lands", "--job", "build", "--minutes", "5", "--pid",
