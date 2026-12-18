@@ -510,3 +510,117 @@ class Insights(IntakeBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixes(IntakeBase):
+    """The independent review of 58b867d: S3, N1, N2, N9 and the insights wording."""
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+
+    def test_a_model_path_never_reaches_the_network(self):
+        """S3: \\\\host\\share, //host/share, \\\\.\\pipe\\x and links out to them are refused before any stat."""
+        d = tempfile.mkdtemp(prefix="sl-model-", dir=self.home)
+        f1 = os.path.join(d, "a.gguf")
+        with open(f1, "wb") as f:
+            f.truncate(2 ** 30)
+        links = {}
+        for name, to in (("ok", f1), ("rel", "a.gguf"), ("share", "//host/share/m.gguf"),
+                         ("shared_dir", "//host/share"), ("pipe", "\\\\.\\pipe\\x")):
+            links[name] = os.path.join(d, name)
+            os.symlink(to, links[name])
+        seen, real_stat, real_lstat = [], os.stat, os.lstat
+
+        def spy(real):
+            def go(p, *a, **k):
+                seen.append(str(p))
+                return real(p, *a, **k)
+            return go
+        with mock.patch.object(sl.os, "stat", spy(real_stat)), mock.patch.object(sl.os, "lstat", spy(real_lstat)):
+            for p in ("//host/share/m.gguf", "\\\\host\\share\\m.gguf", "\\\\.\\pipe\\x", "\\\\?\\UNC\\h\\s\\m",
+                      links["share"], links["pipe"], os.path.join(links["shared_dir"], "m.gguf")):
+                self.assertIsNone(sl.model_size_gb(p), p)
+            self.assertAlmostEqual(sl.model_size_gb(links["ok"]), 1.0, places=3)
+            self.assertAlmostEqual(sl.model_size_gb(links["rel"]), 1.0, places=3)
+        self.assertFalse([p for p in seen if p.startswith(("//", "\\\\"))], seen)   # never looked at, not even once
+        got, notes = sl.intake_from(Fields.ns(self, model_file=["//host/share/m.gguf", f1]))
+        self.assertEqual((got["model_files"], got["model_missing"]), (1, 1))
+        self.assertIn("not a local path", notes[0])
+        loop = os.path.join(d, "loop")                  # a link to itself: refused, never a hang
+        os.symlink(loop, loop)
+        self.assertIsNone(sl.model_size_gb(loop))
+        folder = os.path.join(d, "hf")                  # a link to a folder inside a model folder isn't walked
+        os.makedirs(folder)
+        with open(os.path.join(folder, "w.safetensors"), "wb") as f:
+            f.truncate(2 ** 29)
+        os.symlink(d, os.path.join(folder, "up"))
+        self.assertAlmostEqual(sl.model_size_gb(folder), 0.5, places=3)
+
+    def test_on_windows_only_drive_letter_paths_on_local_drives(self):
+        with mock.patch.object(sl, "IS_WIN", True):
+            for p in ("\\\\.\\pipe\\x", "\\\\server\\share\\m", "//server/share/m", "relative\\m.gguf", "C:m.gguf",
+                      "\\m.gguf", "/m.gguf", ""):
+                self.assertTrue(sl._network_path(p), p)
+            import ctypes
+
+            class K:
+                kind = 3
+
+                def GetDriveTypeW(self, root):
+                    return self.kind
+            k = K()
+            with mock.patch.object(ctypes, "windll", mock.Mock(kernel32=k), create=True):
+                self.assertFalse(sl._network_path("C:\\models\\m.gguf"))
+                k.kind = 4                              # a mapped network drive
+                self.assertTrue(sl._network_path("Z:\\models\\m.gguf"))
+
+    def test_the_study_rerun_writes_nothing_and_keeps_its_own_plan(self):
+        """N2: the study's second look never writes planner_fallback rows or replaces the real plan."""
+        b = {"queue": [], "holds": []}
+        args = (b, ("me", "export"), "other", {"cpu": 2, "mem_gb": 2, "gpu": False}, [], 10, False,
+                sl.Knowledge(), {"budget_cores": 12, "budget_memory_gb": 48.0})
+        sl._FALLBACK.clear()
+        with mock.patch.object(sl, "fingerprint", mock.Mock(side_effect=RuntimeError("boom"))):
+            self.assertIsNone(sl.planner_refusal(*args, study=True))
+            self.assertEqual(self.rows("planner_fallback"), [])
+            self.assertIsNone(sl.planner_refusal(*args))
+        self.assertEqual(len(self.rows("planner_fallback")), 1)
+        self.assertIsNot(sl._PLAN_STUDY, sl._PLAN)
+        with open(sl.__file__, encoding="utf-8") as f:
+            self.assertIn("alt = arbiter(b, routed=True, study=True)", f.read())
+
+    def test_would_rows_are_kept_once_per_wait_across_processes(self):
+        """N1: the last write is stamped on the board's queue entry, so another process doesn't write it again."""
+        entry = {"owner": "a", "job": "build", "wait_id": "w1"}
+        stamp = {}
+        sl._WOULD.clear()
+        sl.intake_would("start", entry, "x", q=None, stamp=stamp)
+        self.assertEqual(len(self.rows("intake_would")), 1)
+        self.assertIn("intake_would:start", stamp["intake_logged"])
+        q = dict(entry, **stamp)                        # the board's entry as saved
+        sl._WOULD.clear()                               # another process: nothing in its memory
+        sl.intake_would("start", entry, "x", q=q, stamp={})
+        self.assertEqual(len(self.rows("intake_would")), 1)
+        sl.intake_would("wait", entry, "x", q=q, stamp={})          # another kind of would is its own
+        self.assertEqual(len(self.rows("intake_would")), 2)
+        old = dict(q, intake_logged={"intake_would:start": sl.iso(sl.now() - datetime.timedelta(minutes=
+                                                                                                sl.INTAKE_WOULD_MINUTES + 1))})
+        sl._WOULD.clear()
+        sl.intake_would("start", entry, "x", q=old, stamp={})
+        self.assertEqual(len(self.rows("intake_would")), 3)
+
+    def test_commit_percent_has_one_decimal(self):
+        """N9."""
+        self.assertIn("(90.9%, over the 85% mark)", sl.commit_numbers(
+            {"commit_used_gb": 58.2, "commit_limit_gb": 64.0}, 85))
+
+    def test_the_insights_command_never_says_bypass(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            sl.insights(1)
+        out = buf.getvalue()
+        self.assertIn("heavy load outside Studio Lock's measured jobs (includes claims and the agents' own tools)",
+                      out)
+        self.assertNotIn("bypass", out.lower())

@@ -4661,11 +4661,14 @@ def planner_knowledge():
         return Knowledge()
 
 
-def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=None, me_entry=None, dur_of=None):
+def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=None, me_entry=None, dur_of=None,
+                    study=False):
     """Why the planner lets a waiting job go first, or None (start now). `weigh(entry)` multiplies a job's weight by
     its priority level (Studio Lock 4, milestone 3). `dur_of(entry)`: a job's expected minutes when it knows them (the
-    Intake's), else None (the planner's own)."""
+    Intake's), else None (the planner's own). `study`: the study's second look (what the Intake's routing would have
+    done while it is off): its own plan cache, and it writes nothing (no planner_fallback rows in the study's data)."""
     t0 = time.perf_counter()
+    cache = _PLAN_STUDY if study else _PLAN
     try:
         def entry(i, owner, job, kind, cost, res, stated, waited, on_purpose, q=None):
             fp = fingerprint(owner, kind, job)
@@ -4697,16 +4700,17 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
                                   for r in running], key=str),
                           [m.get(x) for x in ("budget_cores", "budget_memory_gb", "encoders", "beside")], board_path()],
                          default=str)
-        if _PLAN.get("key") == key and 0 <= time.time() - _PLAN["t"] < PLAN_REUSE_SECONDS:
+        if cache.get("key") == key and 0 <= time.time() - cache["t"] < PLAN_REUSE_SECONDS:
             ids = {w["id"]: w for w in waiting}
-            order, sched = [ids[i] for i in _PLAN["order"]], _PLAN["sched"]
+            order, sched = [ids[i] for i in cache["order"]], cache["sched"]
         else:
             order, sched, _ = best_order(waiting, running, m)
             took = time.perf_counter() - t0
             if took > PLANNER_BUDGET_SECONDS:
-                planner_fallback(me, "the plan took %.0f ms" % (took * 1000))
+                if not study:
+                    planner_fallback(me, "the plan took %.0f ms" % (took * 1000))
                 return None
-            _PLAN.update(key=key, t=time.time(), order=[w["id"] for w in order], sched=sched)
+            cache.update(key=key, t=time.time(), order=[w["id"] for w in order], sched=sched)
         if sched.get("me", (0.0, 0.0))[0] < 0.5:
             return None
         first = next((w for w in order if w["id"] != "me" and sched[w["id"]][0] < 0.5), None)
@@ -4718,12 +4722,14 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
         return "letting %s (%r) start first%s; yours starts in about %s (Studio Lock 4 planner)" % (
             first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
     except Exception as e:
-        planner_fallback(me, "%s: %s" % (type(e).__name__, e))
+        if not study:
+            planner_fallback(me, "%s: %s" % (type(e).__name__, e))
         return None
 
 
 PLAN_REUSE_SECONDS = 10         # the same waiting and running jobs (to the minute) reuse this process's plan this long
 _PLAN = {}
+_PLAN_STUDY = {}                # the study's second look keeps its own plan (never thrashes the real one)
 _FALLBACK = {}
 
 
@@ -5349,8 +5355,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                         entry["mem_gb"] = c2["mem_gb"]
                     else:
                         intake_would("flex", dict(entry, wait_id=wait_id_for(owner, job, first, extra.get("ticket"))),
-                                     "it would start now %d cores wide, %.1f GB" % fx, width=fx[0],
-                                     mem_gb=round(fx[1], 2))
+                                     "it would start now %d cores wide, %.1f GB" % fx, q=q, stamp=entry,
+                                     width=fx[0], mem_gb=round(fx[1], 2))
             budget0 = m["budget_cores"]
             m = dict(m, budget_cores=10 ** 6)           # the planner, too, treats cores as soft
             m = live_memory_m(m, lv, b, me)             # and memory as the live room, never a sum of bookings
@@ -5362,7 +5368,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         m0 = m
         if not why and night:
             why = overnight_refusal(b, pres, lv, mode)
-        def arbiter(bb, routed=None):
+        def arbiter(bb, routed=None, study=False):
             # One arbiter decides who goes first, never two that could disagree and hold each other up: in Auto the
             # planner (its weights carry the levels), in My order the person's line. `routed`: the Intake's routing
             # (its weights and the whole-project hold); by default as the setting says.
@@ -5375,12 +5381,13 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 w = planner_refusal(bb, me, task_type, c, names, minutes, blocked, k, m,
                                     weigh=(lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]] * intake_factor(e, st))
                                     if routed else (lambda e: LEVEL_WEIGHT[level_of(e, pr)[0]]), me_entry=entry,
-                                    dur_of=intake_minutes if routed else None)
+                                    dur_of=intake_minutes if routed else None, study=study)
             else:
                 w = rank_refusal(bb, entry, m, k, pr, pres, lv, mode, hours) if v4 else None
             u = urgent_refusal(bb, entry, m, pr) if v4 and not w else None
             if u and observing(cfg, pr):                # observe-only: written down (once in a while), not held
-                audit_once("hold", "would hold %s's %r: %s" % (owner, job, u))
+                if not study:
+                    audit_once("hold", "would hold %s's %r: %s" % (owner, job, u))
                 u = None
             w = w or u
             if not w and v4 and routed and auto:        # the person's own order (My order) is never held
@@ -5410,11 +5417,11 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 wid = wait_id_for(owner, job, first, extra.get("ticket"))
                 if routing:
                     if why and why.startswith("holding new long starts"):
-                        intake_would("hold", dict(entry, wait_id=wid), why, kind="intake_did")
+                        intake_would("hold", dict(entry, wait_id=wid), why, kind="intake_did", q=q, stamp=entry)
                 else:                                   # the study: what the Intake's routing would have done
                     saved = dict(PLAN_NOTE)
                     try:
-                        alt = arbiter(b, routed=True)
+                        alt = arbiter(b, routed=True, study=True)
                     except Exception as e:
                         alt = why
                         log_event("intake_skipped", why="%s: %s" % (type(e).__name__, e))
@@ -5422,7 +5429,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                     PLAN_NOTE.update(saved)
                     if (alt is None) != (why is None):
                         intake_would("start" if alt is None else "hold" if alt.startswith("holding new long starts")
-                                     else "wait", dict(entry, wait_id=wid), alt or why)
+                                     else "wait", dict(entry, wait_id=wid), alt or why, q=q, stamp=entry)
         try:
             LAST_ROOM.update(**{"for": (owner, job), "fields": room_snapshot(b, lv, budget0, c, wait_id)})
         except Exception:
@@ -8282,12 +8289,21 @@ def dashboard_command():
     return ("%s %s" % (py, q), "") if q else ("%s %s" % (py, name), "Run it from the Studio Lock folder.")
 
 
+DASH_REMOTE_MAX_CONN = 32       # the phone page's connections at once (a phone's browser opens a few)
 DASH_REMOTE_GET = ("/", "/index.html", "/api/status", "/api/history", "/api/why", "/api/log", "/api/details",
                    "/api/insights", "/api/cleanup", "/api/settings", "/api/alive", "/api/web/me")
 DASH_REMOTE_POST = ("/api/mode", "/api/order", "/api/web/pair", "/api/web/forget")
-PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe page shows a code. A phone that scans it in the next 5 "
-                      "minutes can watch this computer and reorder the line, over your private Tailscale network."
-                      "\n\nIf you didn't just click Open on your phone on the Studio Lock page, click No.")
+PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe Studio Lock page that asked shows the words \"%s\". Click "
+                      "Yes only if the page you just clicked Open on your phone on shows these same two words.\n\n"
+                      "The page then shows a code. A phone that scans it in the next 5 minutes can watch this computer "
+                      "and reorder the line, over your private Tailscale network.\n\nIf you didn't just click Open on "
+                      "your phone, or the words differ, click No.")
+
+
+def phone_web_words(v):
+    """The two words a page showed while it asked (PAIR_TAG_WORDS, as Phone link's pairing names its page), or None."""
+    w = v.split() if isinstance(v, str) else []
+    return "%s %s" % tuple(w) if len(w) == 2 and w[0] in PAIR_TAG_WORDS[0] and w[1] in PAIR_TAG_WORDS[1] else None
 
 
 def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, touch=None, remote=None,
@@ -8347,10 +8363,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     def peer_ok(ip):
         if remote is None or _loopback_for_tests and ip == "127.0.0.1":
             return True
-        import ipaddress
-        a = _phone_addr(ip)
-        return a is not None and any(a.version == n.version and a in n for n in map(
-            ipaddress.ip_network, PHONE_TAILSCALE))
+        return phone_web_peer_ok(ip)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 15                                    # a client that stops sending is let go
@@ -8581,7 +8594,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if remote is not None:
                 return self.remote_post(body)
             if self.path == "/api/phone/web":           # "Open on your phone": the person says yes first
-                return self.send(*self.web_pair())
+                return self.send(*self.web_pair(body))
             if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
                 gone = body.get("device") if isinstance(body, dict) else None
                 if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
@@ -8651,18 +8664,22 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return self.send(200, json.dumps(dict(mode_now(), undo=ticket, undo_seconds=MODE_UNDO_SECONDS,
                                                   was=before["mode"])))
 
-        def web_pair(self):
+        def web_pair(self, body=None):
             """A pairing code for a phone's browser, only on a private overlay network, and only with the person's
-            yes: a page they proved at the reorder console, or a Studio Lock box on their own screen. The link and
-            its QR code go only to the page that asked, in this answer."""
+            yes: a page they proved at the reorder console, or a Studio Lock box on their own screen that names the
+            two words the asking page shows (so a box another program opened doesn't match the person's page). The
+            link and its QR code go only to the page that asked, in this answer."""
             addrs = phone_web_addresses()
             if not addrs:
                 return 409, json.dumps({"error": "no_private_network", "text": PHONE_WEB_SETUP})
             by = "the person, on a page they proved at the reorder console"
             if not may_reorder(self.headers):
+                words = phone_web_words((body or {}).get("words") if isinstance(body, dict) else None)
+                if words is None:
+                    return 400, '{"error":"words","text":"the page sends the two words it shows"}'
                 if ScreenAsk.cooling():
                     return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
-                said = ask_person_on_screen(PHONE_WEB_QUESTION)
+                said = ask_person_on_screen(PHONE_WEB_QUESTION % words)
                 if said == "asking":
                     return 409, '{"error":"asking","text":"already asking on the screen"}'
                 if said is None:
@@ -8706,9 +8723,29 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 set_mode(before["mode"], by="dashboard, undo", until=before["until"])
             return 200, json.dumps(dict(mode_now(), undo=None))
 
+    conns = threading.BoundedSemaphore(DASH_REMOTE_MAX_CONN) if remote is not None else None
+
     class Server(http.server.ThreadingHTTPServer):
         allow_reuse_address = not IS_WIN                # Windows: no other program may bind the page's port too
         address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+
+        def process_request(self, request, client_address):
+            if conns is not None and not conns.acquire(blocking=False):
+                self.shutdown_request(request)          # the phone page: at most DASH_REMOTE_MAX_CONN at once
+                return
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                if conns is not None:
+                    conns.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                if conns is not None:
+                    conns.release()
 
         def server_bind(self):                          # skips the name lookup that takes ~30 s on some Macs
             if IS_WIN and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -11336,19 +11373,98 @@ def pausable_flag(a):
     a.pausable = True
 
 
+MODEL_LINK_HOPS = 8
+
+
+def _is_link(st):
+    """A symbolic link, or on Windows any reparse point (a junction, a mount point, a cloud placeholder)."""
+    import stat as _st
+    return _st.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _network_path(p):
+    r"""A path that names another computer or a device rather than a local file: \\host\share, //host/share,
+    \\.\pipe\x, \\?\UNC\..., and on Windows anything but an absolute drive-letter path (C:\...) on a drive
+    that isn't a mapped network drive. Decided from the text alone (and Windows' drive type), before any stat:
+    opening such a path would itself go out over the network."""
+    if not isinstance(p, str) or not p or "\0" in p or p.startswith(("\\\\", "//", "\\/", "/\\")):
+        return True
+    if IS_WIN:
+        if not re.match(r"^[A-Za-z]:[\\/]", p):
+            return True
+        try:
+            import ctypes
+            kind = ctypes.windll.kernel32.GetDriveTypeW(p[0] + ":\\")
+        except Exception:
+            return True
+        return kind in (0, 1, 4)                        # unknown, no such drive, a network drive
+    return False
+
+
+def model_path_local(p):
+    """The model path with every link in it resolved to a local path, or None: a network or device path (see
+    _network_path), a link that leads to one, more than MODEL_LINK_HOPS links, or a path that doesn't exist. Each
+    part is looked at with lstat (never following a link), and a link's target is read (readlink, which reads the
+    link itself) and checked again before anything is opened through it."""
+    for _ in range(MODEL_LINK_HOPS + 1):
+        if _network_path(p):
+            return None
+        p = os.path.normpath(os.path.abspath(p))
+        drive, rest = os.path.splitdrive(p)
+        parts = [x for x in re.split("[%s]+" % re.escape(os.sep + (os.altsep or "")), rest) if x]
+        cur, hop = drive + os.sep, None
+        for i, part in enumerate(parts):
+            nxt = os.path.join(cur, part)
+            try:
+                st = os.lstat(nxt)
+            except (OSError, ValueError):
+                return None
+            if _is_link(st):
+                try:
+                    to = os.readlink(nxt)
+                except (OSError, ValueError):
+                    return None
+                if re.match(r"^\\\\\?\\[A-Za-z]:\\", to):         # \\?\C:\... (a junction's own form)
+                    to = to[4:]
+                hop = os.path.join(os.path.join(cur, to), *parts[i + 1:])   # (an absolute target replaces cur)
+                break               # checked again, from its text, before anything is looked at through it
+            cur = nxt
+        if hop is None:
+            return p
+        p = hop
+    return None
+
+
+def _network_path_anywhere(p):
+    """For the note only: does the path itself name a network or device path (from its text)?"""
+    return isinstance(p, str) and p.startswith(("\\\\", "//", "\\/", "/\\"))
+
+
 def model_size_gb(p):
     """The size on disk of a model file, or of the files in a model folder (at most MODEL_DIR_ENTRIES_MAX), in GB;
-    None when the path doesn't exist. Only sizes are read (stat), never a file's contents; links are not followed
-    into folders."""
+    None when the path doesn't exist or isn't local (model_path_local: never a network share, a pipe or a link out to
+    one, so reading a size never goes out over the network). Only sizes are read (lstat), never a file's contents;
+    links are never followed inside a folder."""
+    q = model_path_local(p)
+    if q is None:
+        return None
     try:
-        st = os.stat(p)
+        st = os.lstat(q)
     except (OSError, ValueError, TypeError):
         return None
     import stat as _st
     if not _st.S_ISDIR(st.st_mode):
         return st.st_size / 2 ** 30
     total, n = 0, 0
-    for root, dirs, files in os.walk(p):
+    for root, dirs, files in os.walk(q):
+        keep = []
+        for d in dirs:                                  # a junction or link to a folder is never walked into
+            try:
+                if not _is_link(os.lstat(os.path.join(root, d))):
+                    keep.append(d)
+            except OSError:
+                pass
+        dirs[:] = keep
         for f in files:
             n += 1
             if n > MODEL_DIR_ENTRIES_MAX:
@@ -11379,10 +11495,14 @@ def intake_from(a):
     if files:
         total, found, missing = 0.0, 0, 0
         for i, f in enumerate(files[:MODEL_FILES_MAX]):
-            gb = model_size_gb(os.path.expanduser(f))
+            f = os.path.expanduser(f)
+            gb = model_size_gb(f)
             if gb is None:
                 missing += 1
-                notes.append("model file %d of %d was not found, so it is left out (only its size would be read)" % (
+                notes.append(("model file %d of %d is not a local path (a network share or a link to one), so it is "
+                              "left out: Studio Lock never reads anything over the network" if model_path_local(f)
+                              is None and _network_path_anywhere(f) else
+                              "model file %d of %d was not found, so it is left out (only its size would be read)") % (
                     i + 1, len(files)))
             else:
                 total, found = total + gb, found + 1
@@ -11794,13 +11914,24 @@ def intake_flex(owner, task_type, job, cmd_key, form, c, m):
 _WOULD = {}
 
 
-def intake_would(what, entry, why, kind="intake_would", **more):
+def intake_would(what, entry, why, kind="intake_would", q=None, stamp=None, **more):
     """Write down what the Intake's routing would have done (it is off), once per wait and kind in
     INTAKE_WOULD_MINUTES: an "intake_would" row with what (start, wait, hold, flex or pause_other). kind
-    "intake_did": what it did (it is on), for the same counts."""
+    "intake_did": what it did (it is on), for the same counts. Across processes the last write is stamped on the
+    board's queue entry (`q`, the wait's entry as the board has it; `stamp`, the entry about to be saved), the way the
+    shown reason is kept, so many agents' processes asking about one wait write one row."""
     key = (history_path(), kind, what, wait_key(entry) if isinstance(entry, dict) else str(entry))
     if 0 <= time.time() - _WOULD.get(key, -1e9) < INTAKE_WOULD_MINUTES * 60:
         return
+    mark = "%s:%s" % (kind, what)
+    last = ((q or {}).get("intake_logged") or {}).get(mark) if isinstance(q, dict) else None
+    ago = minutes_since(last) if isinstance(last, str) else None
+    if ago is not None and 0 <= ago < INTAKE_WOULD_MINUTES:
+        return
+    if isinstance(stamp, dict):
+        logged = dict(((q or {}).get("intake_logged") or {}) if isinstance(q, dict) else {})
+        logged[mark] = iso()
+        stamp["intake_logged"] = logged
     _WOULD[key] = time.time()
     while len(_WOULD) > 256:
         _WOULD.pop(next(iter(_WOULD)))
@@ -17764,8 +17895,9 @@ def insights(days=14, as_json=False):
         na(m["avail_gb_mean"]), na(m["avail_gb_lowest"]), pct(m["booked_memory_used_share"])))
     print("  waits: %d jobs waited %.0f min in all; by cause: %s" % (w["waited_jobs"], w["minutes"], ", ".join(
         "%s %.0f min" % (k, v["minutes"]) for k, v in w["by_cause"].items()) or "none"))
-    print("  load from outside Studio Lock: %s of heavy processor time (bypass rate), %s of all busy time; AI "
-          "runtimes: %s" % (pct(o["bypass_rate"]), pct(o["outside_share"]), ", ".join(
+    print("  heavy load outside Studio Lock's measured jobs (includes claims and the agents' own tools): %s of heavy "
+          "processor time; all load outside them: %s of busy time; AI runtimes: %s" % (
+              pct(o["bypass_rate"]), pct(o["outside_share"]), ", ".join(
               "%s %.1f core-hours" % kv for kv in o["ai_runtime_core_hours"].items()) or "none seen"))
     print("  repeat work (information only): %d commands run again on the same commit, %d extra runs, %.0f min; "
           "%d of them passed twice or more" % (rp["groups"], rp["repeat_runs"], rp["repeat_minutes"],
@@ -19710,13 +19842,13 @@ def guard_memory():
 
 def commit_numbers(ms, mark):
     """The measured numbers behind a commit-limit reason (every wait names them): ": 58.2 GB of a 64.0 GB commit
-    limit used (91%, over the 85% mark)", or "" when the reading has none. Never "; " (reasons are joined by it)."""
+    limit used (90.9%, over the 85% mark)", or "" when the reading has none. Never "; " (reasons are joined by it)."""
     used, lim = _num(ms.get("commit_used_gb")), _num(ms.get("commit_limit_gb"))
     if used is None and lim and _num(ms.get("commit_free_gb")) is not None:
         used = max(0.0, lim - ms["commit_free_gb"])
     if used is None or not lim:
         return ""
-    return ": %.1f GB of a %.1f GB commit limit used (%.0f%%, over the %d%% mark)" % (used, lim, 100 * used / lim,
+    return ": %.1f GB of a %.1f GB commit limit used (%.1f%%, over the %d%% mark)" % (used, lim, 100 * used / lim,
                                                                                      mark)
 
 
@@ -21871,11 +22003,42 @@ def phone_paired_line(name, device_id):
 # same dashboard and may reorder the line and ask for less (I'm using it, Pause new jobs), like a Phone link phone;
 # giving agents more room, Undo of a switch and Break the glass stay at the computer.
 
-def phone_web_addr_ok(addr, tailscale=None):
+def phone_web_ts4():
+    """This computer's Tailscale IPv4 address, or None: the source address of the route to Tailscale's own resolver
+    (100.100.100.100), and only when it differs from the source of the default route (192.0.2.1). On a carrier or
+    hotspot that hands out 100.64.0.0/10 itself, the two are the same address (no tunnel): then None, and only the
+    fd7a address is used. Route lookups only (a UDP socket's connect() picks a route; no packet leaves). Tests:
+    STUDIO_LOCK_FAKE_PHONE_ROUTES "default=A,tailscale=B", or else the fake address list's first IPv4 address is the
+    default route's and its first 100.64.0.0/10 address the Tailscale route's."""
+    import ipaddress
+    v4 = ipaddress.ip_network(PHONE_TAILSCALE[0])
+    fake, routes = pinned_reading("STUDIO_LOCK_FAKE_PHONE_ROUTES"), {}
+    if fake is not None:
+        routes = dict(x.split("=", 1) for x in fake.split(",") if "=" in x)
+    elif pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS") is not None:
+        fours = [a for a in map(_phone_addr, _local_addresses()) if a is not None and a.version == 4]
+        routes = {"default": str(fours[0]) if fours else None,
+                  "tailscale": next((str(a) for a in fours if a in v4), None)}
+    else:
+        for name, target in (("default", "192.0.2.1"), ("tailscale", "100.100.100.100")):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect((target, 9))
+                    routes[name] = s.getsockname()[0]
+            except OSError:
+                routes[name] = None
+    ts, dflt = _phone_addr(routes.get("tailscale")), _phone_addr(routes.get("default"))
+    if ts is None or ts.version != 4 or ts not in v4 or ts == dflt:
+        return None
+    return str(ts)
+
+
+def phone_web_addr_ok(addr, tailscale=None, ts4=None):
     """May the phone page listen on (and answer) this address? Only a private overlay network's own address:
-    Tailscale's IPv6 range always (no internet provider hands it out), and its IPv4 range 100.64.0.0/10 only when this
-    computer runs Tailscale (internet providers share that range between customers too). Never 0.0.0.0 or ::, a
-    loopback, link-local, home network or public address."""
+    Tailscale's IPv6 range always (no internet provider hands it out), and an IPv4 address in 100.64.0.0/10 only when
+    this computer runs Tailscale and it is the address Tailscale's own route uses, not the default route's
+    (phone_web_ts4: internet providers share that range between customers too). Never 0.0.0.0 or ::, a loopback,
+    link-local, home network or public address. `ts4`: the Tailscale IPv4 address when already known."""
     import ipaddress
     a = _phone_addr(addr)
     if a is None or a.is_unspecified or a.is_loopback or a.is_link_local or a.is_multicast:
@@ -21883,20 +22046,42 @@ def phone_web_addr_ok(addr, tailscale=None):
     v4, v6 = (ipaddress.ip_network(x) for x in PHONE_TAILSCALE)
     if a.version == 6:
         return a in v6
-    return a in v4 and bool(tailscale_here() if tailscale is None else tailscale)
+    if a not in v4 or not (tailscale_here() if tailscale is None else tailscale):
+        return False
+    return str(a) == (phone_web_ts4() if ts4 is None else ts4)
 
 
 def phone_web_addresses():
     """This computer's own addresses on a private overlay network, IPv4 first, or [] when there is none. Found from
     the system's address list and route lookups only: no packet is sent, no admin rights, no tailscale command."""
-    ts, seen, out = tailscale_here(), set(), []
+    ts, ts4, seen, out = tailscale_here(), phone_web_ts4() or "", set(), []
     for x in _local_addresses():
         a = _phone_addr(x)
-        if a is None or a in seen or not phone_web_addr_ok(str(a), ts):
+        if a is None or a in seen or not phone_web_addr_ok(str(a), ts, ts4):
             continue
         seen.add(a)
         out.append(a)
     return [str(a) for a in sorted(out, key=lambda a: a.version)][:4]
+
+
+_OWN_ADDRS = {}
+
+
+def phone_web_peer_ok(ip):
+    """May this source address talk to the phone page? Only another device on the overlay network: an address in
+    Tailscale's ranges that is not one of this computer's own (a program on this computer reaching the overlay
+    address would come from one of them; it could pair itself with a code meant for the person's phone). This
+    computer's addresses are looked up again at most every 5 seconds."""
+    import ipaddress
+    a = _phone_addr(ip)
+    if a is None or not any(a.version == n.version and a in n for n in map(ipaddress.ip_network, PHONE_TAILSCALE)):
+        return False
+    t = time.monotonic()
+    if _OWN_ADDRS.get("fake") != pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS") or \
+            not 0 <= t - _OWN_ADDRS.get("t", -1e9) < 5:
+        own = {x for x in map(_phone_addr, _local_addresses()) if x is not None}
+        _OWN_ADDRS.update(t=t, own=own, fake=pinned_reading("STUDIO_LOCK_FAKE_PHONE_ADDRS"))
+    return a not in _OWN_ADDRS["own"]
 
 
 def phone_web_hostport(addr, port=PHONE_WEB_PORT):
@@ -27129,7 +27314,7 @@ class BenchBooking:
             os.environ["STUDIO_LOCK_CORES"] = str(int(cores))
         if memory_gb:
             os.environ["STUDIO_LOCK_MEMORY_GB"] = "%.3f" % float(memory_gb)
-        for d in (_PLAN, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
+        for d in (_PLAN, _PLAN_STUDY, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
             d.clear()
         _BENCH.update(on=True, presence="active" if present else "away")
         write_json(os.path.join(self.dir, "config.json"), {"auto_detect": False, "service_autostart": False,
@@ -27170,7 +27355,7 @@ class BenchBooking:
             if k.startswith("STUDIO_LOCK"):
                 del os.environ[k]
         os.environ.update(self.saved)
-        for d in (_PLAN, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
+        for d in (_PLAN, _PLAN_STUDY, _FALLBACK, LAST_ROOM, PLAN_NOTE, _STATS, _READING):
             d.clear()
         shutil.rmtree(self.dir, ignore_errors=True)     # the bench's own temporary folder
 
@@ -29161,6 +29346,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 <script>
 "use strict";
 const TOKEN = "__TOKEN__", SESSION = "__SESSION__", CHECK = "__CHECK__";   /* this page's own session and check code: in memory only */
+const PAIR_WORDS = [["blue", "green", "orange", "purple", "red", "yellow", "silver", "gold"], ["fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"]];   /* PAIR_TAG_WORDS */
 const VIEWS = { overview: "Overview", insights: "Insights", recommendations: "Recommendations", history: "History" };
 const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock could change in its own rules, ranked, each with the size it measured.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
 const FLOOR = ["overview", "running", "line"];   /* what runs and who waits can never be hidden */
@@ -29759,10 +29945,13 @@ function webDone(text) {
   $("web-msg").textContent = text; $("web-open").disabled = false;
 }
 $("web-open").addEventListener("click", async () => {
-  const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.reorder);
-  $("web-open").disabled = true; m.replaceChildren(proven ? "Making a code..." : "Confirm on your screen: a Studio Lock box is asking.");
+  const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.reorder), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
+  const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
+  $("web-open").disabled = true;
+  if (proven) m.replaceChildren("Making a code...");
+  else m.replaceChildren("Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words ", el("strong", null, words), ".");
   try {
-    const r = await post("/api/phone/web", {}), d = await r.json().catch(() => ({}));
+    const r = await post("/api/phone/web", { words }), d = await r.json().catch(() => ({}));
     if (!r.ok) {
       $("web-open").disabled = false;
       if (d.error === "no_private_network") { m.replaceChildren(d.text || ""); return; }

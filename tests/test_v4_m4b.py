@@ -338,12 +338,12 @@ class GuardOnlyWhenItHelps(Jobs):
         with mock.patch.object(sl, "IS_WIN", True):
             level, why = sl.pressure_level(ms, {}, time.time())
             self.assertEqual(level, "tight")
-            for part in ("the commit limit is nearly full", "58.2 GB", "64.0 GB", "91%", "85%"):
+            for part in ("the commit limit is nearly full", "58.2 GB", "64.0 GB", "90.9%", "85%"):
                 self.assertIn(part, why)
             crit = dict(ms, pressure="critical", commit_used_gb=62.0, commit_free_gb=2.0)
             level, cwhy = sl.pressure_level(crit, {}, time.time())
             self.assertEqual(level, "critical")
-            for part in (sl.COMMIT_WHY, "62.0 GB", "64.0 GB", "97%", "95%"):
+            for part in (sl.COMMIT_WHY, "62.0 GB", "64.0 GB", "96.9%", "95%"):
                 self.assertIn(part, cwhy)
             _, plain = sl.pressure_level({"pressure": "warning", "commit_free_gb": 6.0, "commit_limit_gb": 64.0},
                                          {}, time.time())

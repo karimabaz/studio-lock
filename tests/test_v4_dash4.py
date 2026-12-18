@@ -232,7 +232,7 @@ class LocalServer(Home):
             self.assertEqual((code, json.loads(body)["error"]), (409, "no_private_network"))
             self.assertIn("Tailscale", json.loads(body)["text"])
         with mock.patch.dict(os.environ, OVERLAY):
-            code, body, _ = self.post("/api/phone/web", {})              # tests never open a box: no way to ask
+            code, body, _ = self.post("/api/phone/web", {"words": "blue owl"})   # tests never open a box
             self.assertEqual((code, json.loads(body)["error"]), (403, "person"))
             self.assertIsNone(sl.load_phones()["data"]["web_pairing"])
             self.person["on"] = True                                     # the person's own proven page
@@ -245,21 +245,70 @@ class LocalServer(Home):
             self.assertTrue(view["code"]["open"])
             self.assertNotIn(d["link"].split("#p=")[1], json.dumps(view))    # the code only in that one answer
 
+    def test_the_box_names_the_two_words_the_asking_page_shows(self):
+        """Review S2: a box another program opened shows other words than the person's page."""
+        asked = []
+        with mock.patch.dict(os.environ, OVERLAY), mock.patch.object(
+                sl, "ask_person_on_screen", lambda text: asked.append(text) or False):
+            for bad in ({}, {"words": "blue"}, {"words": "owl blue"}, {"words": "blue owl x"}, {"words": 7}):
+                code, body, _ = self.post("/api/phone/web", bad)
+                self.assertEqual((code, json.loads(body)["error"]), (400, "words"), bad)
+            self.assertEqual(asked, [])                                  # no box without the page's words
+            code, body, _ = self.post("/api/phone/web", {"words": "silver crane"})
+            self.assertEqual((code, json.loads(body)["error"]), (403, "no"))
+        self.assertEqual(len(asked), 1)
+        self.assertIn('"silver crane"', asked[0])
+        self.assertIn("same two words", asked[0])
+        page = sl.DASHBOARD_HTML                                         # the page's own list is Phone link's
+        line = next(x for x in page.splitlines() if x.startswith("const PAIR_WORDS = "))
+        self.assertEqual(json.loads(line.split(" = ", 1)[1].split(";")[0]), [list(x) for x in sl.PAIR_TAG_WORDS])
+        self.assertIn("post(\"/api/phone/web\", { words })", page)
+
 
 class PhoneWebAddresses(Home):
     def test_only_overlay_addresses_ever(self):
         for a in ("0.0.0.0", "::", "127.0.0.1", "::1", "192.168.1.20", "10.0.0.7", "8.8.8.8", "fe80::1",
                   "2001:4860::8888", "fc00::5", "100.63.255.255", "nonsense"):
-            self.assertFalse(sl.phone_web_addr_ok(a, tailscale=True), a)
+            self.assertFalse(sl.phone_web_addr_ok(a, tailscale=True, ts4=a), a)
         self.assertTrue(sl.phone_web_addr_ok("fd7a:115c:a1e0::5", tailscale=False))
-        self.assertTrue(sl.phone_web_addr_ok(TS, tailscale=True))
-        self.assertFalse(sl.phone_web_addr_ok(TS, tailscale=False))        # a provider's shared range otherwise
+        self.assertTrue(sl.phone_web_addr_ok(TS, tailscale=True, ts4=TS))
+        self.assertFalse(sl.phone_web_addr_ok(TS, tailscale=False, ts4=TS))   # a provider's shared range otherwise
+        self.assertFalse(sl.phone_web_addr_ok(TS, tailscale=True, ts4=""))    # not Tailscale's own route
+        self.assertFalse(sl.phone_web_addr_ok("100.70.1.2", tailscale=True, ts4=TS))
         with mock.patch.dict(os.environ, OVERLAY):
             self.assertEqual(sl.phone_web_addresses(), [TS, "fd7a:115c:a1e0::5"])
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_PHONE_ADDRS": "192.168.1.20,%s" % TS}):
             self.assertEqual(sl.phone_web_addresses(), [])                # no Tailscale sign: 100.64/10 isn't trusted
         with mock.patch.dict(os.environ, NONE):
             self.assertEqual(sl.phone_web_addresses(), [])
+
+    def test_a_carriers_100_64_address_is_never_used(self):
+        """Review S1: with Tailscale's IPv6 address present, a 100.64/10 address counts only as the source of the route
+        to Tailscale's resolver, and only when it isn't the default route's source too (a carrier or hotspot)."""
+        hotspot = {"STUDIO_LOCK_FAKE_PHONE_ADDRS": "100.70.1.2,fd7a:115c:a1e0::5"}
+        with mock.patch.dict(os.environ, hotspot):                       # the 100.x address is the default route's
+            self.assertIsNone(sl.phone_web_ts4())
+            self.assertEqual(sl.phone_web_addresses(), ["fd7a:115c:a1e0::5"])
+        both = {"STUDIO_LOCK_FAKE_PHONE_ADDRS": "192.168.1.20,100.70.1.2,%s,fd7a:115c:a1e0::5" % TS,
+                "STUDIO_LOCK_FAKE_PHONE_ROUTES": "default=100.70.1.2,tailscale=100.70.1.2"}
+        with mock.patch.dict(os.environ, both):                          # no tunnel for 100.100.100.100
+            self.assertEqual(sl.phone_web_addresses(), ["fd7a:115c:a1e0::5"])
+        with mock.patch.dict(os.environ, dict(both, STUDIO_LOCK_FAKE_PHONE_ROUTES="default=192.168.1.20,tailscale=" + TS)):
+            self.assertEqual(sl.phone_web_addresses(), [TS, "fd7a:115c:a1e0::5"])   # the other 100.x is left out
+            self.assertFalse(sl.phone_web_addr_ok("100.70.1.2"))
+            with self.assertRaises(ValueError):
+                sl.dashboard_server(sl.config_path(), free_port(), TOKEN, {"on": False}, remote={"addr": "100.70.1.2"})
+
+    def test_this_computers_own_addresses_never_talk_to_the_phone_page(self):
+        """Review S2: a program on this computer reaching the overlay address comes from one of its own addresses."""
+        with mock.patch.dict(os.environ, OVERLAY):
+            sl._OWN_ADDRS.clear()
+            self.assertFalse(sl.phone_web_peer_ok(TS))
+            self.assertFalse(sl.phone_web_peer_ok("fd7a:115c:a1e0::5"))
+            self.assertFalse(sl.phone_web_peer_ok("192.168.1.20"))
+            self.assertFalse(sl.phone_web_peer_ok("8.8.8.8"))
+            self.assertTrue(sl.phone_web_peer_ok("100.101.102.200"))   # another device on the overlay network
+            self.assertTrue(sl.phone_web_peer_ok("fd7a:115c:a1e0::77"))
 
     def test_the_server_refuses_to_listen_anywhere_else(self):
         for a in ("0.0.0.0", "::", "192.168.1.20", "127.0.0.1", "8.8.8.8"):
@@ -334,6 +383,39 @@ class RemotePage(Home):
             self.assertIn(self.call(route)[0], (403, 404), route)
         self.assertEqual(self.call("/", host="127.0.0.1:%d" % self.port)[0], 403)     # another name for it
         self.assertEqual(self.call("/", host="evil.example:%d" % self.port)[0], 403)
+
+    def test_the_phone_page_takes_a_bounded_number_of_connections(self):
+        """Review N3: the phone page's listener holds at most DASH_REMOTE_MAX_CONN connections at once."""
+        import socket
+        self.assertEqual(sl.DASH_REMOTE_MAX_CONN, 32)
+        port = free_port()
+        with mock.patch.object(sl, "DASH_REMOTE_MAX_CONN", 2):
+            srv = sl.dashboard_server(sl.config_path(), port, TOKEN, {"on": False}, remote={"addr": TS},
+                                      _loopback_for_tests=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        idle = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]   # two that send nothing
+        import time
+        time.sleep(0.5)
+        try:
+            try:
+                got = http(port, "/", host="%s:%d" % (TS, port))[0]
+            except Exception:
+                got = None                                           # closed at once: no answer at all
+            self.assertIsNone(got)
+        finally:
+            for c in idle:
+                c.close()
+        for _ in range(50):
+            time.sleep(0.1)
+            try:
+                if http(port, "/", host="%s:%d" % (TS, port))[0] == 200:
+                    break
+            except Exception:
+                pass
+        else:
+            self.fail("the listener didn't take connections again")
 
     def test_a_pairing_code_works_once_and_expires(self):
         wp, key = self.pair()

@@ -100,16 +100,21 @@ to scan appears only after that.
 "Open on your phone" shows the same dashboard in a phone's browser. In short:
 
 - **Only a private overlay network.** Studio Lock looks for this computer's own Tailscale address (an address in
-  `fd7a:115c:a1e0::/48`, or in `100.64.0.0/10` when the computer shows Tailscale's interface or IPv6 address; found
-  from the system's own address list and route lookups, with no admin rights, no `tailscale` command and no packet
-  sent). It listens on that address only (port 47824), never on 0.0.0.0, `::`, a home network or Wi-Fi address,
+  `fd7a:115c:a1e0::/48`, or in `100.64.0.0/10` only when the computer shows Tailscale's interface or IPv6 address and
+  that address is the source of the route to Tailscale's own resolver, 100.100.100.100, and not also the default
+  route's source, so a carrier's or hotspot's 100.x address is never used; found from the system's own address list
+  and route lookups, with no admin rights, no `tailscale` command and no packet sent). It listens on that address
+  only (port 47824, at most 32 connections at once), never on 0.0.0.0, `::`, a home network or Wi-Fi address,
   loopback or a public address; the code refuses any other address before binding, and refuses requests whose source
-  isn't in Tailscale's ranges or whose Host isn't that address (DNS rebinding). With no such address it opens nothing,
+  isn't in Tailscale's ranges, is one of this computer's own addresses (a program on this computer), or whose Host
+  isn't that address (DNS rebinding). With no such address it opens nothing,
   and the button explains Tailscale's one-time setup instead of offering an unencrypted link. Tailscale (WireGuard)
   encrypts the way between phone and computer; the page itself is plain HTTP inside that tunnel.
 - **Only while wanted.** The listener opens when a pairing code is open or a phone is paired, and closes when neither
   is true. It is run by the dashboard page, the background service and `phone web`, whichever binds first.
-- **Pairing.** The code needs your yes (above), goes only to the page that asked, in that one answer, and sits after
+- **Pairing.** The code needs your yes (above): the page that asked shows two words, and the Studio Lock box on your
+  screen names the same two words, so a box another program opened doesn't match your page. The code goes only to the
+  page that asked, in that one answer, and sits after
   the link's `#`, which a browser never sends to any server or log. It is 8 bytes of id and a 32-byte secret derived
   from person.key, works once, expires after 5 minutes, and a newer code replaces an older one. A phone that scans a
   used code is told so; the computer's page shows "Paired: NAME, just now" with a Remove button.
