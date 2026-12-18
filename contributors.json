@@ -1,0 +1,21 @@
+{
+  "_how": "Add a person at the end of the list, then run: python tools/contributor_rack.py",
+  "contributors": [
+    {
+      "name": "ghostfix-pm",
+      "handle": "@ghostfix-pm on GitHub",
+      "link": "https://github.com/ghostfix-pm",
+      "kind": "bugs",
+      "for": "Found six bugs in Studio Lock 3",
+      "added": "2026-12"
+    },
+    {
+      "name": "Kyle Kane",
+      "handle": "@kylekane on X",
+      "link": "https://x.com/kylekane",
+      "kind": "idea",
+      "for": "Heat and fan readings for every job",
+      "added": "2026-12"
+    }
+  ]
+}
