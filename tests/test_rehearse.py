@@ -16,6 +16,8 @@ REHEARSE = os.path.join(HERE, "..", "tools", "rehearse.py")
 class Rehearsal(unittest.TestCase):
     def rehearse(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("STUDIO_", "PHONE_LOCK"))}
+        env["PYTHONIOENCODING"] = "utf-8"       # read back as UTF-8: the result's path may hold any letters (on
+                                                # Windows a pipe is the code page, which writes "?" for them)
         p = subprocess.run([sys.executable, REHEARSE, "--no-board"] + list(args), capture_output=True,
                            encoding="utf-8", errors="replace", env=env, timeout=2400, stdin=subprocess.DEVNULL)
         out = p.stdout + p.stderr
