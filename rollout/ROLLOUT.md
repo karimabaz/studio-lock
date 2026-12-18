@@ -88,6 +88,8 @@ form), `kit/test_studio_lock.py` (the kit block's tests), `kit/test_studio_lock_
 and a section 6 note plus a change line in `kit/BUILD-GUIDE.md`. To make the kit file again from a newer Studio Lock 4:
 `python rollout/kit/make_kit_file.py --out kit/studio_lock.py` (add `--owners "*"` for every chat). It is
 byte-reproducible: the same studio_lock.py and kit_front.py always give the same file.
+The kit build starts with the AI Intake Form's routing off until 2027-01-01 (local date, Karim's measurement study), then
+turns it back on by itself; the person's own `intake-routing on|off` or private config wins over the date.
 
 ### The rehearsal (CI only)
 

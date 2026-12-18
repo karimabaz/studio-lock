@@ -9,6 +9,8 @@ shared one computer every day. The "Why" under each version is the story behind 
 
 **Why (measuring):** Karim's two-week study of how Studio Lock can raise the machine's output: "Whatever data is gathered needs to be structured and efficient. And we need to make it easy for other people to do the same thing if they download it."
 
+- **Memory guard reasons name their numbers (Dec 18, 2026):** a wait for the commit limit now says how much is used, the limit and the mark that triggered it ("58.2 GB of a 64.0 GB commit limit used (91%, over the 85% mark)"), in the wait's reason and in the guard's own rows. Found live: 125 waits in one morning that said only "the commit limit is nearly full".
+
 - **The dashboard's switch asks first, and switches back without the terminal (Dec 18, 2026):** every mode button opens a confirm on the page first (Cancel is the default). Going back to "Share it" no longer needs a typed command: a Studio Lock box opens on your own screen (No is the default) and only Yes there switches; the page's key alone still never gives agents more room. One box at a time, a one-minute pause after a No, and no answer in 2 minutes is a No. Where no box can open, the page shows the command as before. After a switch from the page, Undo puts back the mode that was on before, for one minute. The history says "dashboard, confirmed on screen". Break the glass, restore, Phone link and the command line are unchanged.
 
 **Why (switch back):** Karim clicked "I'm using it" by accident and couldn't switch back from the page: "make it confirm before switching" and "make it so I don't have to do some terminal nonsense to switch between modes".

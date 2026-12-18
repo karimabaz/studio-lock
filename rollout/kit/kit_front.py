@@ -662,6 +662,58 @@ def revert_check():
     return 1
 
 
+# The measurement study (Karim, Dec 18): admission and scheduling stay as they are until the study ends, so on this
+# install the AI Intake Form's routing starts off and goes back to Studio Lock 4's default (on) by itself on
+# KIT_INTAKE_STUDY_ENDS (this computer's local date); nobody has to run a command. The person's own choice wins over
+# the date either way: their signed `studio_lock intake-routing on|off`, or "intake_routing" in their private config.
+# The shared config (agents can write it) never turns routing on during the study.
+KIT_INTAKE_STUDY_ENDS = datetime.date(2027, 1, 1)
+_KIT_PRIVATE_INTAKE = {}
+_v4_intake_routing_on = intake_routing_on
+
+
+def kit_intake_study(today=None):
+    """True until the study's end date (local), then False for good."""
+    return (today or now().date()) < KIT_INTAKE_STUDY_ENDS
+
+
+def kit_person_intake(cfg=None, pr=None):
+    """The person's own choice about the Intake's routing: True (on), False (off), or None (they made none)."""
+    try:
+        v = ((pr or load_priorities())["data"].get("settings") or {}).get("intake_routing")
+        if v in ("on", "off"):
+            return v == "on"
+    except Exception:
+        pass
+    if cfg is not None and cfg.get("intake_routing") is False:
+        return False
+    try:                                                # their private config, read as written (never the shared one)
+        pp = private_config_path() if private_ready() else None
+        st = os.stat(pp) if pp and os.path.isfile(pp) else None
+        key = (pp, st.st_mtime_ns, st.st_size) if st else None
+    except Exception:
+        key = None
+    if key is None:
+        return None
+    if _KIT_PRIVATE_INTAKE.get("key") != key:
+        try:
+            got = raw_config(key[0]).get("intake_routing")
+        except (SystemExit, Exception):
+            got = None
+        _KIT_PRIVATE_INTAKE.update(key=key, v=got if isinstance(got, bool) else None)
+    return _KIT_PRIVATE_INTAKE.get("v")
+
+
+def intake_routing_on(cfg=None, pr=None):
+    """Studio Lock 4's answer, except that while the study runs and the person made no choice, routing is off."""
+    person = kit_person_intake(cfg, pr)
+    if person is not None:
+        return person
+    if kit_intake_study():
+        return False
+    return _v4_intake_routing_on(cfg, pr)
+
+
 def kit_main(original):
     """Run Studio Lock 4 on the kit's command line. A restart onto a changed file keeps the kit's own words, so a
     revert to the kit's v3 file is never handed a command line only Studio Lock 4 knows."""

@@ -1938,9 +1938,13 @@ def usable_cores():
     return max(1, min(n, lim) if lim else n)
 
 
+COMMIT_TIGHT_PCT = 85           # Windows: the commit limit this full is "warning" (the guard holds new starts)
+COMMIT_CRITICAL_PCT = 95        # and this full "critical"
+
+
 def mem_state():
     """Memory as the system sees it, never a sum of process sizes: {"total_gb", "avail_gb", "pressure",
-    "commit_free_gb"}. Pressure is the system's own smoothed signal (normal, warning, critical or None): Linux
+    "commit_free_gb"} (and on Windows "commit_used_gb" and "commit_limit_gb", for the guard's reasons). Pressure is the system's own smoothed signal (normal, warning, critical or None): Linux
     /proc/pressure/memory (10-second averages), the macOS memory pressure level, and on Windows how full the commit
     limit is (when it fills, programs fail to get memory however much the screen says is free)."""
     total, avail = _mem()
@@ -1950,8 +1954,11 @@ def mem_state():
             m = _win_memstatus()
             if m and m.ullTotalPageFile:
                 out["commit_free_gb"] = m.ullAvailPageFile / 2 ** 30
+                out["commit_limit_gb"] = m.ullTotalPageFile / 2 ** 30
+                out["commit_used_gb"] = (m.ullTotalPageFile - m.ullAvailPageFile) / 2 ** 30
                 used = 1 - m.ullAvailPageFile / m.ullTotalPageFile
-                out["pressure"] = "critical" if used > 0.95 else "warning" if used > 0.85 else "normal"
+                out["pressure"] = ("critical" if used > COMMIT_CRITICAL_PCT / 100 else "warning"
+                                   if used > COMMIT_TIGHT_PCT / 100 else "normal")
                 out["pressure_num"] = "the commit limit is %.0f%% full" % (100 * used)
         elif sys.platform == "darwin":
             sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
@@ -19263,6 +19270,7 @@ GUARD_RESUME_GAP_SECONDS = 20
 GUARD_EFFECT_SECONDS = 45       # after a pause, the next waits this long: paging a paused job out takes a while
 RUNAWAY_PROCS = 200
 COMMIT_WHY = "the system's commit limit is almost full"
+COMMIT_TIGHT_WHY = "the commit limit is nearly full"
 RELIEF_MINUTES = 10
 RELIEF_QUIET_SECONDS = 30       # a model server counts as idle after this long with almost no processor use
 _RELIEF = {}
@@ -19285,9 +19293,10 @@ def guard_memory():
     fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")      # tests: "...,avail=2,total=64,pressure=critical,swap=3"
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
-        return {"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
-                "pressure": d.get("pressure"), "swap_gb": float(d["swap"]) if "swap" in d else None,
-                "low": d.get("low") == "1"}
+        return dict({"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
+                     "pressure": d.get("pressure"), "swap_gb": float(d["swap"]) if "swap" in d else None,
+                     "low": d.get("low") == "1"}, **{k + "_gb": float(d[k]) for k in ("commit_free", "commit_used",
+                                                                                      "commit_limit") if k in d})
     ms = dict(mem_state(), swap_gb=None, low=False)
     try:
         if IS_WIN:
@@ -19309,15 +19318,35 @@ def guard_memory():
     return ms
 
 
+def commit_numbers(ms, mark):
+    """The measured numbers behind a commit-limit reason (every wait names them): ": 58.2 GB of a 64.0 GB commit
+    limit used (91%, over the 85% mark)", or "" when the reading has none. Never "; " (reasons are joined by it)."""
+    used, lim = _num(ms.get("commit_used_gb")), _num(ms.get("commit_limit_gb"))
+    if used is None and lim and _num(ms.get("commit_free_gb")) is not None:
+        used = max(0.0, lim - ms["commit_free_gb"])
+    if used is None or not lim:
+        return ""
+    return ": %.1f GB of a %.1f GB commit limit used (%.0f%%, over the %d%% mark)" % (used, lim, 100 * used / lim,
+                                                                                     mark)
+
+
+def commit_why(why):
+    """Is this one reason (or every reason of a "; " joined list) about the commit limit alone?"""
+    parts = [x for x in (why or "").split("; ") if x]
+    return bool(parts) and all(x.startswith((COMMIT_WHY, COMMIT_TIGHT_WHY)) for x in parts)
+
+
 def pressure_level(ms, st, tnow):
     """("normal" | "tight" | "critical", why or None). Swap growth counts too: the pressure level alone has been
     seen to stay "normal" while a Mac swapped itself to a standstill."""
     crit, tight = [], []
     commit = IS_WIN and ms.get("commit_free_gb") is not None    # Windows' pressure is how full the commit limit is
     if ms.get("pressure") == "critical":
-        crit.append(COMMIT_WHY if commit else "the system reports critical memory pressure")
+        crit.append(COMMIT_WHY + commit_numbers(ms, COMMIT_CRITICAL_PCT) if commit else
+                    "the system reports critical memory pressure")
     elif ms.get("pressure") == "warning":
-        tight.append("the commit limit is nearly full" if commit else "the system reports memory pressure")
+        tight.append(COMMIT_TIGHT_WHY + commit_numbers(ms, COMMIT_TIGHT_PCT) if commit else
+                     "the system reports memory pressure")
     if ms.get("low"):
         crit.append("Windows reports low memory")
     tot, av = ms.get("total_gb"), ms.get("avail_gb")
@@ -19334,7 +19363,7 @@ def pressure_level(ms, st, tnow):
             crit.append("swap grew %.1f GB in a minute" % grew)
         elif grew >= 0.25:
             tight.append("swap grew %.1f GB in a minute" % grew)
-    crit.sort(key=lambda w: w == COMMIT_WHY)            # commit last: alone it only holds new starts (pausing a job
+    crit.sort(key=commit_why)                           # commit last: alone it only holds new starts (pausing a job
     return ("critical" if crit else "tight" if tight else "normal"), "; ".join(crit or tight) or None   # never
     #                                                     lowers the commit charge)
 
@@ -19663,7 +19692,7 @@ def _guard_tick(force, startup, cfg, own=False):
                   **({"helped": mb > before} if mb is not None and before is not None else {}))
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
     waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
-    commit_only = (why or "") in (COMMIT_WHY, "the commit limit is nearly full")   # pausing never lowers commit
+    commit_only = commit_why(why)                       # pausing never lowers commit
     if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (
             fast and level != "normal" and not commit_only)):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
