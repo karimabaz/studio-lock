@@ -80,6 +80,12 @@ so you can see who has what.
 4. Give each agent the rules below, with its own owner name.
 </details>
 
+**Version 4: a hook, so agents can't forget.** `python studio_lock.py setup` also installs a route hook for Claude
+Code, Codex, Antigravity, Hermes Agent and OpenClaw. Before an agent runs a heavy command (a build, a test suite, a
+render, a local AI model), the tool's own hook sends it through Studio Lock, even if the agent forgot its instructions
+after a long session. Light commands pass untouched, nothing is ever blocked for good, your own permission rules still
+apply, and `setup --undo` takes it all out. What each tool gets, and what it can't do: [docs/HOOKS.md](docs/HOOKS.md).
+
 ## The rules to give your agents
 
 Put these in each agent's instructions file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, or whatever it reads at the start of

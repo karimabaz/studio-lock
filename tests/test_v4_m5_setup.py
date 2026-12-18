@@ -443,7 +443,7 @@ class SetupAndUndo(SetupBase):
         def two(fmt):
             rows = real(fmt)
             extra = json.loads(json.dumps(rows[0][1]))
-            extra["hooks"][0]["command"] = extra["hooks"][0]["command"].replace("claude-pre-tool-use",
+            extra["hooks"][0]["command"] = extra["hooks"][0]["command"].replace("claude-route",      
                                                                                 "claude-state")
             return rows + [("PreToolUse", extra)]
         with mock.patch.object(sl, "_hook_entries", two):

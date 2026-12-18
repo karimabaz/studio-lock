@@ -122,15 +122,19 @@ or remove a definition that isn't Studio Lock's.
 `<!-- studio-lock:setup begin ... -->` and `<!-- studio-lock:setup end -->`. Skill files carry
 `managed-by: studio-lock:setup` in their metadata, and rules files carry a marker comment.
 
-## The hooks, and why they never block
+## The hooks, and why they never stop work for good
 
-Hooks are added only where a tool documents a hook that can add a note for the agent without deciding anything:
+Hooks are added where a tool documents a hook that runs before a shell command, or one that reports state without
+deciding anything. The route hook is described in full in [docs/HOOKS.md](HOOKS.md):
 
 | Tool | Event | What Studio Lock's hook does |
 |---|---|---|
-| Claude Code | `PreToolUse` (matcher `Bash`), timeout 5 s | If the command looks heavy (a build, test suite, render or local AI model) and doesn't already go through Studio Lock, it returns `additionalContext` suggesting `studio_lock run`. It never returns a `permissionDecision` and never changes the command. |
-| Claude Code | `SessionEnd`, timeout 1 s | Clears bookings whose processes are gone and places in line whose runners died (as any Studio Lock command does). It stops nothing. |
-| Codex | `PreToolUse` (matcher `^Bash$`), `SessionEnd` | The same. Codex runs a new hook only after the person reviews it in `/hooks`. |
+| Claude Code | `PreToolUse` (matcher `Bash`), timeout 5 s | The route hook: a heavy command (a build, test suite, render or local AI model) that doesn't already go through Studio Lock comes back as `studio_lock run -- <command>` (`updatedInput`, with no `permissionDecision`, so the person's permission rules and prompts still apply), with a short note for the agent. A command line it can't take apart is stopped once with the exact command to use; the same command asked again goes through. Light commands pass untouched. |
+| Claude Code | `SessionEnd`, timeout 1 s | Starts, as a detached process, the usual tidy-up: clears bookings whose processes are gone and places in line whose runners died (as any Studio Lock command does). It stops nothing, and the hook itself returns in about 45 ms. |
+| Codex | `PreToolUse` (matcher `^Bash$`), `SessionEnd` | The same (Codex takes a rewrite only with `permissionDecision: "allow"`). Codex runs a new or changed hook only after the person reviews it in `/hooks`. |
+| Antigravity | `PreToolUse` (matcher `^run_command$`) in `~/.gemini/config/hooks.json`, timeout 5 s | The route hook, answering with `overwrite` (`CommandLine`) and no decision. |
+| Hermes | `pre_tool_call` (matcher `^terminal$`) in `~/.hermes/config.yaml`, timeout 10 s | The route hook, answering `{"action": "modify"}`; only for Hermes's local terminal backend. Hermes asks the person once before it runs a new shell hook. |
+| OpenClaw | `before_tool_call` (matcher `exec`) in a plugin setup writes to `~/.openclaw/studio-lock` | The route hook, for commands that run on this computer's Gateway. The person links and enables the plugin (`openclaw plugins install --link`, `openclaw plugins enable studio-lock`). |
 | Cursor | `sessionStart`, timeout 5 s | Returns `additional_context` with the short guide (Cursor keeps user rules in its settings, not in a file). |
 | Claude Code, Codex, Cursor | agent state events (below), timeout 2 s or less | Writes the session's state (working, needs you, done, ended) and prints nothing, without loading studio_lock.py. Left out with `--no-agent-state`. |
 
@@ -148,6 +152,11 @@ Every hook is fail-open:
   hook compiles the file (about 0.2 seconds), well within the timeouts.
 - `hook_main` waits at most 2 seconds for its input and catches every error.
 - The agent state hooks use a smaller loader of their own ("Agent state" below) that doesn't load studio_lock.py.
+- The route hook's command is `PYTHON -I -S -c "CODE" "STUDIO_LOCK_PY" TOOL-route studio-lock:setup`. Its loader reads
+  studio_lock.py and runs only the route section of it (about 0.05 seconds for a light command), and the same command
+  works for every later version, so Codex and Hermes never ask the person to trust it again. Missing, older or broken
+  studio_lock.py: exit 0, nothing printed. Setup replaces an earlier setup's `claude-pre-tool-use` or
+  `codex-pre-tool-use` entry with it where it stands.
 - Python's path goes without quotes only when it holds just letters, digits and `_ . / : ~ + -` (on Windows, its short
   8.3 form is tried first), and then the same line runs in sh, bash, dash, Git Bash, cmd and PowerShell. Off Windows,
   any other path (a space, an apostrophe, a parenthesis, `&`, `;`, `|`, `<`, `*`, a backslash) is put in double
@@ -158,8 +167,8 @@ Every hook is fail-open:
   doesn't document what an empty or Claude-shaped answer does, and an unexpected answer can block.
 - Hooks are only ever written at the user level. A project's `.claude/settings.json` is also read by Copilot CLI,
   whose `preToolUse` command hooks deny the tool call when the hook crashes (for example, when Python is missing).
-- No hook for Copilot CLI (its `preToolUse` fails closed), Antigravity (its `PreToolUse` returns only decisions, with no
-  context field), OpenCode (its hooks are JavaScript plugins), Cline or Amp. Instructions and skills cover them.
+- No hook for Copilot CLI (its `preToolUse` fails closed), OpenCode (its hooks are JavaScript plugins), Cline or Amp.
+  Instructions and skills cover them (instructions only: the agent may still forget).
 
 ## Agent state: working, needs you, done, ended
 
@@ -266,7 +275,7 @@ Notes on each:
   next event (the next tool call, or the end of the turn): Claude Code has no event for "approved", and
   `PostToolUse` would come only after the approved tool finished. `PermissionRequest` isn't used: it is a decision
   event.
-- The existing `PreToolUse` hook stays as it was (only `Bash`, for the heavy-command note); the state hook is a second
+- The route hook's `PreToolUse` entry stays as it is (only `Bash`); the state hook is a second
   entry, for every tool (`*`), so `--no-agent-state` and undo handle it on its own and the `Bash` entry keeps its
   exact text.
 - **Codex can't report "needs you".** Its only event for an approval is `PermissionRequest`, a decision hook whose
@@ -313,6 +322,7 @@ User level is the default. `--project DIR` also adds the project's files (last t
 | Codex | `$CODEX_HOME/hooks.json` (skipped if `config.toml` has a `[hooks]` table) | hooks (marked entries) | `~/.codex`, `%USERPROFILE%\.codex` | [learn.chatgpt.com/docs/hooks](https://learn.chatgpt.com/docs/hooks.md) | 2026-12-16 |
 | Antigravity | `~/.gemini/config/rules/studio-lock.md` (`trigger: always_on`) | rules file (made) | `%USERPROFILE%\.gemini\config` on Windows | [antigravity.google/docs/customization-discovery](https://antigravity.google/docs/customization-discovery/), [rules](https://www.antigravity.google/docs/ide/rules) | 2026-12-16 |
 | Antigravity | `~/.agents/skills/studio-lock/SKILL.md` | skill (shared) | same | [antigravity.google/docs/customization-discovery](https://antigravity.google/docs/customization-discovery/) | 2026-12-16 |
+| Antigravity | `~/.gemini/config/hooks.json` | route hook (a hook named `studio-lock`) | `%USERPROFILE%\.gemini\config` on Windows | [antigravity.google/docs/hooks](https://antigravity.google/docs/hooks) | 2026-12-18 |
 | Cursor | `~/.agents/skills/studio-lock/SKILL.md` | skill (shared) | same | [cursor.com/docs/skills](https://docs.grok.com/build/agents-window/skills.md) (cursor.com now redirects there) | 2026-12-16 |
 | Cursor | `~/.cursor/hooks.json` | `sessionStart` hook (marked entry) | same | [cursor.com/docs/hooks](https://docs.grok.com/build/agents-window/hooks.md), [third-party hooks](https://docs.grok.com/build/agents-window/reference/third-party-hooks.md) | 2026-12-16 |
 | Copilot CLI | `$COPILOT_HOME/copilot-instructions.md` | marked block | `~/.copilot` by default | [docs.github.com: add custom instructions](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions) | 2026-12-16 |
@@ -323,6 +333,10 @@ User level is the default. `--project DIR` also adds the project's files (last t
 | Cline | `~/Documents/Cline/Rules/studio-lock.md` | rules file (made) | `Documents\Cline\Rules` on Windows | [docs.cline.bot/customization/cline-rules](https://docs.cline.bot/customization/cline-rules.md) | 2026-12-16 |
 | Amp | `~/.config/amp/AGENTS.md` | marked block | `$HOME/.config/amp` | [ampcode.com/docs/customize/agents-md](https://ampcode.com/docs/customize/agents-md) | 2026-12-16 |
 | Amp | `~/.agents/skills/studio-lock/SKILL.md` | skill (shared) | same | [ampcode.com/manual/agent-skills](https://ampcode.com/manual/agent-skills.md) | 2026-12-16 |
+| OpenClaw | `~/.openclaw/skills/studio-lock/SKILL.md` | skill (made; instructions only) | `$OPENCLAW_STATE_DIR` if set | [docs.openclaw.ai/tools/skills](https://docs.openclaw.ai/tools/skills.md) | 2026-12-18 |
+| OpenClaw | `~/.openclaw/studio-lock/` (`package.json`, `openclaw.plugin.json`, `index.ts`) | route hook plugin (made; the person links and enables it) | same | [docs.openclaw.ai/plugins/hooks](https://docs.openclaw.ai/plugins/hooks.md), [tool policy](https://docs.openclaw.ai/plugins/hooks/tool-policy.md) | 2026-12-18 |
+| Hermes | `~/.hermes/skills/studio-lock/SKILL.md` | skill (made; instructions only) | `$HERMES_HOME` if set | [hermes-agent.nousresearch.com: skills](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills) | 2026-12-18 |
+| Hermes | `~/.hermes/config.yaml` | route hook (marked lines under `hooks: pre_tool_call:`) | same | [hermes-agent.nousresearch.com: hooks](https://hermes-agent.nousresearch.com/docs/user-guide/features/hooks) | 2026-12-18 |
 
 A shared file (`~/.agents/skills/studio-lock/SKILL.md`) is removed only when the last tool that uses it is undone.
 
@@ -476,7 +490,8 @@ spelling of the same check is `version` and `--for pc status`.)
 - **OpenClaw**: `integrations/openclaw/studio-lock/SKILL.md` follows OpenClaw's skill format
   ([docs.openclaw.ai/tools/creating-skills](https://docs.openclaw.ai/tools/creating-skills.md), checked 2026-12-16).
   Its single-line `metadata` asks for `python3`, `python` or `py` on PATH. To use it, copy the folder into an OpenClaw
-  skills folder (for example `~/.openclaw/workspace/skills/`). Setup doesn't install it.
+  skills folder (for example `~/.openclaw/workspace/skills/`). `studio_lock setup --tool openclaw` now writes setup's
+  own skill to `~/.openclaw/skills/studio-lock/` and the route hook plugin (docs/HOOKS.md).
 - **Orca**: `integrations/orca/orca-plugin.draft.json` is a draft, not at the repository root on purpose. Its fields
   follow Orca's manifest reference ([plugin-manifest.md](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-manifest.md)
   and [orca.dev/plugins/add](https://orca.dev/plugins/add), checked 2026-12-16). Orca reserves the `skills`,

@@ -11001,10 +11001,712 @@ def nap(seconds, deadline):
 # learned, else the type's default.
 
 TYPE_MINUTES = {"build": 15, "test": 10, "capture": 5, "render": 30, "ai": 20, "install": 3, "other": 15}
+
+# studio-lock:route begin
+# The route hook: before an agent tool runs a shell command, a heavy one (a build, a test suite, a render, a local AI
+# model) is sent through `studio_lock run -- <command>`, so jobs take turns even when the agent forgot its
+# instructions. This section is ordinary module code, and it is also the whole hook: the route hook command
+# (setup_route_command) reads studio_lock.py, takes only the text between the two marker lines around this section,
+# and runs it. A light command passes in about 20 ms, without loading the rest of the file, and the hook command itself
+# never changes between versions (Codex trusts a hook by its hash; Hermes asks once per command). So: standard modules
+# only, and nothing from outside this section. Never blocks for good, never decides a permission (the tool's own
+# rules and prompts apply to the routed command), and reads only the command (never the prompt, chat, transcript,
+# tokens or tool output, though some tools send them). Any error: the command passes as it is (fail open), and only
+# the error's type and line go to STUDIO_LOCK_HOME/hook-errors.log. docs/HOOKS.md has each tool's format and sources.
+import hashlib, json, os, re, sys, time
+
 TEST_TOOLS = {"pytest", "jest", "vitest", "mocha", "unittest", "ctest", "phpunit", "rspec", "nextest"}
-BUILD_TOOLS = {"gradle", "gradlew", "xcodebuild", "msbuild", "make", "ninja", "cmake", "tsc", "webpack", "rollup"}
+BUILD_TOOLS = {"gradle", "gradlew", "xcodebuild", "msbuild", "make", "ninja", "cmake", "tsc", "webpack", "rollup", "mvn",
+               "mvnw"}
 AI_TOOLS = {"ollama", "comfy", "comfyui", "lms", "llama-server", "llama-cli"}
 RENDER_TOOLS = {"blender", "ffmpeg"}
+SETUP_LIGHT = {"git", "ls", "cat", "echo", "printf", "grep", "rg", "cd", "pwd", "mkdir", "rm", "cp", "mv", "head",
+               "tail", "sed", "awk", "find", "which", "where", "touch", "chmod", "diff", "wc", "sort", "jq", "curl",
+               "wget", "gh", "code", "open", "start", "explorer", "less", "more", "type", "dir", "tree", "stat", "file",
+               "du", "df", "ps", "kill", "pkill", "killall", "sleep", "test", "[", "[[", "true", "false", "export",
+               "unset", "basename", "dirname", "realpath", "readlink", "ln", "tee", "cut", "tr", "uniq", "printenv"}
+# The built-in catalog's programs (one word each) whose category makes a command heavy (TYPE_OF_CATEGORY): what
+# infer_type finds through tools() for a command's first word. A name ending in * stands for any name that starts so.
+# tests/test_v4_hooks.py keeps this equal to the catalog.
+ROUTE_CATALOG = {
+    "ollama": "ai", "lms": "ai", "lm-studio": "ai", "lmstudio": "ai", "llama-server": "ai", "llama-cli": "ai",
+    "vllm": "ai", "mlx_lm.server": "ai", "mlx_lm.generate": "ai", "mlx_lm": "ai", "koboldcpp*": "ai",
+    "text-generation-webui": "ai", "jan": "ai", "gpt4all": "ai", "local-ai": "ai", "localai": "ai",
+    "comfyui": "ai", "comfy": "ai", "stable-diffusion-webui": "ai", "stable-diffusion-webui-forge": "ai",
+    "invokeai-web": "ai", "invokeai": "ai", "fooocus": "ai", "sdnext": "ai", "whisper-cli": "ai",
+    "whisper-server": "ai", "faster-whisper": "ai", "whisper-ctranslate2": "ai", "kokoro": "ai", "kokoro-tts": "ai",
+    "chatterbox": "ai", "tts": "ai", "tts-server": "ai", "piper": "ai", "rvc": "ai", "audiocraft": "ai",
+    "musicgen": "ai", "blender": "render", "trellis": "render", "hunyuan3d*": "render", "triposr": "render",
+    "ffmpeg": "render", "handbrakecli": "render", "handbrake": "render", "ghb": "render", "resolve": "render",
+    "obs": "render", "obs64": "render"}
+ROUTE_SKIP = ("sudo", "time", "nice", "env", "exec", "command")     # looked past to find what a command runs
+# words that start shell grammar the hook doesn't take apart (a compound command, a function, a builtin that runs
+# text as code): a heavy command among them is never rewritten in place
+ROUTE_RESERVED = {"if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+                  "function", "select", "{", "}", "!", "eval", "source", ".", "builtin", "coproc", "alias", "trap"}
+ROUTE_REDIRECT = re.compile(r"^[0-9]*(?:<|>|>>|&>|&>>|>&|<&|>\||<>)$")     # an operator alone: its target follows
+ROUTE_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+ROUTE_PLAIN = re.compile(r"^[A-Za-z0-9_./:\\+~=,-]+$")                     # a word no shell reads specially
+ROUTE_SEEN_SECONDS = 1800       # a command the hook stopped once goes through as it is if asked again within this
+ROUTE_MAX_CHARS = 20000         # longer commands pass untouched
+ROUTE_TOOLS = ("claude", "codex", "antigravity", "openclaw", "hermes")
+ROUTE_SESSION_END = ("claude-session-end", "codex-session-end")   # the tidy-up hooks, run here too (route_session_end)
+ROUTE_RUN = " run --to-stderr -- "      # Studio Lock's own lines go to standard error: the job's output stays its own
+ROUTE_STEPS = "exit 75 means busy: read the reason it prints, do other work, then run the same command again later"
+
+
+def words(cmd):
+    """The command's words, lowercase, paths and program extensions stripped; `sh -c "..."` strings split too."""
+    out = []
+    for x in cmd[:16]:
+        for w in str(x).split():
+            w = os.path.basename(w.rstrip("/\\")) or w
+            out.append(re.sub(r"\.(exe|bat|cmd|ps1|sh|js|mjs|cjs|py)$", "", w.lower()))
+    return out
+
+
+def route_kind(toks):
+    """The kind of heavy work (test, build, ai, render) one simple command does, or None: the same rules as
+    infer_type, with the built-in catalog. A command that names Studio Lock is never heavy here (already routed)."""
+    toks = [str(t) for t in toks]
+    if any(re.search(r"studio[_-]lock", t, re.I) for t in toks):
+        return None
+    while toks and (re.match(r"^\w+=", toks[0]) or toks[0] in ROUTE_SKIP):
+        toks = toks[1:]
+    w = words(toks)
+    if not w or w[0] in SETUP_LIGHT:
+        return None
+    s = set(w)
+    if s & TEST_TOOLS or any(re.match(r"^:?([\w.-]+:)*test", x) for x in w[1:]):
+        return "test"
+    if s & BUILD_TOOLS or any(x == "build" or x.startswith(("build:", "assemble", "bundle")) for x in w[1:]):
+        return "build"
+    if s & AI_TOOLS or any(x.startswith("llama") for x in w):
+        return "ai"
+    if s & RENDER_TOOLS:
+        return "render"
+    first = re.sub(r"\.(exe|app|x86_64|sh)$", "", w[0])
+    if first in ROUTE_CATALOG:
+        return ROUTE_CATALOG[first]
+    return next((k for p, k in ROUTE_CATALOG.items() if p.endswith("*") and first.startswith(p[:-1])), None)
+
+
+def route_split(text):
+    """A POSIX shell command line as [segment], each [(word, start, end, redirect)] (the word unquoted; start and end
+    its place in text; redirect: it holds an unquoted < or >), split at ; & && | || |& and line breaks. None when
+    it holds anything this doesn't take apart for sure: an unclosed quote, ( ), $( ), backticks, a here-document,
+    <( ) or a comment."""
+    segs, toks = [], []
+    buf, start, redir = None, 0, False
+    i, n = 0, len(text)
+
+    def flush(end):
+        nonlocal buf, redir
+        if buf is not None:
+            toks.append(("".join(buf), start, end, redir))
+        buf, redir = None, False
+
+    def cut(end):
+        nonlocal toks
+        flush(end)
+        segs.append(toks)
+        toks = []
+
+    def begin(at):
+        nonlocal buf, start
+        if buf is None:
+            buf, start = [], at
+    while i < n:
+        c = text[i]
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return None
+            begin(i)
+            buf.append(text[i + 1:j])
+            i = j + 1
+        elif c == '"':
+            begin(i)
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] == "\\" and j + 1 < n:
+                    buf.append(text[j + 1] if text[j + 1] in '"\\$`' else text[j:j + 2])
+                    j += 2
+                    continue
+                if text[j] == "`" or text.startswith("$(", j):
+                    return None
+                buf.append(text[j])
+                j += 1
+            if j >= n:
+                return None
+            i = j + 1
+        elif c == "\\":
+            if i + 1 >= n:
+                return None
+            if text[i + 1] != "\n":                     # a backslash and a line break: the line goes on
+                begin(i)
+                buf.append(text[i + 1])
+            i += 2
+        elif c in " \t\r":
+            flush(i)
+            i += 1
+        elif c in ";\n":
+            cut(i)
+            i += 1
+        elif c == "&":
+            if text.startswith("&&", i):
+                cut(i)
+                i += 2
+            elif text.startswith("&>", i) or (buf is not None and text[i - 1] in "<>"):
+                begin(i)
+                buf.append(c)
+                redir = True
+                i += 1
+            else:
+                cut(i)
+                i += 1
+        elif c == "|":
+            if text.startswith("||", i) or text.startswith("|&", i):
+                cut(i)
+                i += 2
+            elif buf is not None and text[i - 1] == ">":
+                buf.append(c)
+                i += 1
+            else:
+                cut(i)
+                i += 1
+        elif c in "<>":
+            if text.startswith("<<", i) or text.startswith("<(", i) or text.startswith(">(", i):
+                return None
+            begin(i)
+            buf.append(c)
+            redir = True
+            i += 1
+        elif c in "`()" or (c == "$" and text.startswith("$(", i)) or (c == "#" and buf is None):
+            return None
+        else:
+            begin(i)
+            buf.append(c)
+            i += 1
+    cut(n)
+    return segs
+
+
+def route_segment(text, toks):
+    """(kind or None, where `studio_lock run --` goes in, or None if it can't go in this segment) for one segment."""
+    clean, skip = [], False
+    for k, (w, s, e, r) in enumerate(toks):
+        if skip:
+            skip = False
+            continue
+        if r:
+            skip = bool(ROUTE_REDIRECT.match(text[s:e]))
+            continue
+        clean.append(w)
+    kind = route_kind(clean)
+    if not kind:
+        return None, None
+    k = 0
+    while k < len(toks) and ROUTE_ASSIGN.match(text[toks[k][1]:toks[k][2]]):
+        k += 1
+    if k >= len(toks) or toks[k][3] or toks[k][0] in ROUTE_RESERVED:
+        return kind, None
+    if toks[k][0] in ("time", "exec", "command"):       # a shell keyword or builtin: Studio Lock goes after it
+        k += 1
+        while k < len(toks) and toks[k][0].startswith("-") and toks[k][0] != "--":
+            k += 1
+        if k >= len(toks) or toks[k][3] or toks[k][0] in ROUTE_RESERVED or toks[k][0] == "--":
+            return kind, None
+    return kind, toks[k][1]
+
+
+def route_plan(command, posix, how):
+    """{"do": "pass" | "rewrite" | "block", "kind", "command" (the rewritten one), "say" (the exact command to suggest
+    when it can't be rewritten)}. posix: the tool's shell is sh, bash or zsh, so the line is taken apart and each heavy
+    part gets `studio_lock run --` in place; otherwise (PowerShell, cmd) only a single plain command is rewritten."""
+    out = {"do": "pass", "kind": None, "command": None, "say": None, "parts": []}
+    if not isinstance(command, str) or not command.strip() or len(command) > ROUTE_MAX_CHARS or re.search(
+            r"studio[_-]lock", command, re.I):
+        return out
+    segs = route_split(command)
+    if segs is None:                                    # shell grammar the hook doesn't take apart: only words
+        bare = route_bare(command)                      # outside quotes and here-documents count
+        kinds = [route_kind(part.split()) for part in re.split(r"&&|\|\||[;|&\n()`{}]|\$\(", bare)]
+        kind = next((k for k in kinds if k), None)
+        if kind:
+            out.update(do="block", kind=kind, parts=[command.strip()],
+                       say=(how + ROUTE_RUN + "bash -c " + route_quote(command)) if posix and how else None)
+        return out
+    found = [(route_segment(command, toks), toks) for toks in segs if toks]
+    heavy = [(k, at, toks) for (k, at), toks in found if k]
+    if not heavy:
+        return out
+    out["kind"] = heavy[0][0]
+    out["parts"] = [command[at if at is not None else toks[0][1]:toks[-1][2]] for _, at, toks in heavy]
+    if not how:
+        out["do"] = "block"
+        return out
+    if posix:
+        if all(at is not None for _, at, _ in heavy):
+            new = command
+            for _, at, _ in sorted(heavy, key=lambda x: -x[1]):
+                new = new[:at] + how + ROUTE_RUN + new[at:]
+            out.update(do="rewrite", command=new)
+        else:
+            out.update(do="block", say=how + ROUTE_RUN + "bash -c " + route_quote(command))
+        return out
+    if len([t for t in segs if t]) == 1 and heavy[0][1] is not None and route_plain(command):
+        at = heavy[0][1]
+        out.update(do="rewrite", command=command[:at] + how + ROUTE_RUN + command[at:])
+    else:
+        toks = heavy[0][2]
+        part = command[toks[0][1]:toks[-1][2]]
+        out.update(do="block", say=(how + ROUTE_RUN + part) if route_plain(part) else None)
+    return out
+
+
+def route_bare(text):
+    """text with every quoted string as Q and every here-document's body taken out: what is left is shell code, not
+    data (a commit message, a file written with cat <<EOF), so a heavy-looking word in data never stops a command."""
+    out, i, n, ends = [], 0, len(text), []
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            out.append(" ")
+            i += 2
+        elif c in "'\"":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if c == '"' and text[j] == "\\" else 1
+            out.append(" Q ")
+            i = j + 1
+        elif text.startswith("<<", i) and not text.startswith("<<<", i):
+            m = re.match(r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w-]*)\1", text[i:])
+            if m:
+                ends.append(m.group(2))
+                i += m.end()
+            else:
+                i += 2
+            out.append(" ")
+        elif c == "\n" and ends:
+            lines = text[i + 1:].split("\n")
+            k = 0
+            while ends and k < len(lines):
+                if lines[k].strip("\t ") == ends[0]:
+                    ends.pop(0)
+                k += 1
+            i += 1 + sum(len(x) + 1 for x in lines[:k])
+            out.append("\n")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def route_plain(text):
+    """True if PowerShell and cmd read this command line as sh does: plain words and simple quotes, nothing they
+    treat specially ($ ` % ^ ! @ & | ; < > ( ) { } or a line break)."""
+    t = text.strip()
+    if not t or re.search(r"[$`%^!@&|;<>(){}\r\n]", t) or ROUTE_ASSIGN.match(t):
+        return False
+    return re.match(r"""^(?:[^"'\s]+|"[^"]*"|'[^']*'|\s+)+$""", t) is not None
+
+
+def route_quote(text):
+    """text as one sh word."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def route_exe():
+    """The Python this hook runs in, as the hook command named it (Windows' short form stays short)."""
+    first = (getattr(sys, "orig_argv", None) or [None])[0]
+    exe = first if first and os.path.isabs(first) and os.path.isfile(first) else sys.executable
+    return exe.replace("\\", "/") if os.name == "nt" else exe
+
+
+def route_how(script, posix):
+    """How the routed command starts Studio Lock (this Python, studio_lock.py), quoted for the tool's shell, or None
+    when a path can't be written safely there."""
+    exe, script = route_exe(), script.replace("\\", "/") if os.name == "nt" else script
+    parts = []
+    for k, x in enumerate((exe, script)):
+        if not x or re.search(r"[\x00-\x1f\x7f\"$`!%]", x):
+            return None
+        if ROUTE_PLAIN.match(x):
+            parts.append(x)
+        elif posix:
+            parts.append(route_quote(x))
+        elif k == 0 or "'" in x:                       # PowerShell and cmd can't start a command with quotes
+            return None
+        else:
+            parts.append('"%s"' % x)
+    return " ".join(parts)
+
+
+def route_command_of(tool, data):
+    """(the shell command, the whole tool input to keep) from a tool's hook input, or (None, None) when the call isn't
+    a shell command that runs on this computer."""
+    if tool in ("claude", "codex"):
+        ti = data.get("tool_input")
+        if data.get("hook_event_name") == "PreToolUse" and data.get("tool_name") == "Bash" and isinstance(ti, dict):
+            return ti.get("command"), ti
+    elif tool == "antigravity":
+        call = data.get("toolCall")
+        if data.get("hookEventName") == "PreToolUse" and isinstance(call, dict) and call.get("name") == "run_command":
+            args = call.get("args")
+            if isinstance(args, dict):
+                return args.get("CommandLine"), args
+    elif tool == "hermes":
+        ti = data.get("tool_input")
+        if data.get("hook_event_name") == "pre_tool_call" and data.get("tool_name") == "terminal" and isinstance(
+                ti, dict) and os.environ.get("TERMINAL_ENV", "local").strip().lower() in ("", "local"):
+            return ti.get("command"), ti                # another backend (docker, ssh, modal...): not this computer
+    elif tool == "openclaw":                            # from Studio Lock's own OpenClaw plugin (it checks the host)
+        if data.get("tool") == "exec":
+            return data.get("command"), {}
+    return None, None
+
+
+def route_note(kind, done):
+    if done:
+        return ("Studio Lock ran this heavy command (a %s) through `studio_lock run` so jobs on this shared computer "
+                "take turns; its output and exit code are the command's own, and %s." % (kind, ROUTE_STEPS))
+    return ("Studio Lock: this computer is shared by several AI agents, and this looks like a heavy command (a %s). "
+            "Run heavy commands through `studio_lock run -- <command>` so jobs take turns (%s). Nothing was blocked "
+            "or changed." % (kind, ROUTE_STEPS))
+
+
+def route_stop_text(plan):
+    if plan["say"]:
+        return ("Studio Lock: this computer is shared by several AI agents, and this heavy command (a %s) can't be "
+                "routed by the hook as it is written. Run it through Studio Lock so jobs take turns: %s (%s). "
+                "If you run the same command again unchanged, it goes through as it is." % (
+                    plan["kind"], plan["say"], ROUTE_STEPS))
+    return ("Studio Lock: this computer is shared by several AI agents, and this heavy command (a %s) can't be routed "
+            "by the hook as it is written. Run the heavy step as its own command through Studio Lock: studio_lock "
+            "run -- <command> (%s). If you run the same command again unchanged, it goes through as it is." % (
+                plan["kind"], ROUTE_STEPS))
+
+
+def route_home():
+    return os.path.abspath(os.path.expanduser(os.environ.get("STUDIO_LOCK_HOME") or "~/.studio-lock"))
+
+
+def route_seen(command, cwd, now=None, tool=""):
+    """True if the hook already stopped this command (from this tool, in this folder) within ROUTE_SEEN_SECONDS: it
+    goes through this time. Otherwise it is noted and False. Only a hash is kept. Where nothing can be noted (no Studio Lock home yet,
+    or it can't be written), True: the hook never stops a command it can't let through next time."""
+    now = time.time() if now is None else now
+    home = route_home()
+    p = os.path.join(home, "hook-route-seen.json")
+    key = hashlib.sha256(("%s\0%s\0%s" % (tool, cwd or "", command)).encode("utf-8", "replace")).hexdigest()[:24]
+    try:
+        if not os.path.isdir(home) or os.path.islink(p):
+            return True
+        try:
+            with open(p, encoding="utf-8") as f:
+                seen = json.load(f) if os.path.getsize(p) < 65536 else {}
+        except (OSError, ValueError):
+            seen = {}
+        seen = {k: v for k, v in (seen.items() if isinstance(seen, dict) else []) if isinstance(v, (int, float))
+                and 0 <= now - v < ROUTE_SEEN_SECONDS}
+        if key in seen:
+            return True
+        seen[key] = int(now)
+        if len(seen) > 200:
+            seen = dict(sorted(seen.items(), key=lambda kv: -kv[1])[:200])
+        route_write(p, json.dumps(seen))
+        return False
+    except Exception:
+        return True
+
+
+def route_error(event, e):
+    """Notes an error quietly: its type and line only, never the hook's input. Never raises."""
+    try:
+        home = route_home()
+        if not os.path.isdir(home):
+            return
+        p = os.path.join(home, "hook-errors.log")
+        tb, line = getattr(e, "__traceback__", None), 0
+        while tb is not None:
+            line, tb = tb.tb_lineno, tb.tb_next
+        row = "%s %s %s line %d\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), re.sub(r"[^\w:-]", "", str(event))[:40],
+                                     type(e).__name__, line)
+        if os.path.islink(p):
+            return
+        old = ""
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                old = f.read(65536)
+        route_write(p, (old[-16384:].split("\n", 1)[-1] if len(old) > 32768 else old) + row)
+    except Exception:
+        pass
+
+
+def route_write(p, text):
+    """Writes p in one step, never through a link (the folder is shared: an agent could plant one): a fresh file
+    made with O_EXCL and O_NOFOLLOW, then renamed over p (a rename replaces a link, never follows it)."""
+    tmp = "%s.%d.%s.tmp" % (p, os.getpid(), os.urandom(3).hex())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)   # safe-write
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:     # safe-write: the O_EXCL file above
+            f.write(text)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def route_answer(tool, plan, keep, note=None):
+    """The hook's answer in the tool's own format (None: no answer, the command passes as it is)."""
+    if plan["do"] == "rewrite":
+        new = dict(keep or {})
+        if tool in ("claude", "codex"):
+            new["command"] = plan["command"]
+            out = {"hookEventName": "PreToolUse", "updatedInput": new, "additionalContext": route_note(plan["kind"],
+                                                                                                        True)}
+            if tool == "codex":                         # Codex takes a rewrite only with "allow" (its approvals stay)
+                out["permissionDecision"] = "allow"
+            return {"hookSpecificOutput": out}
+        if tool == "antigravity":                       # no decision: Antigravity's own permission checks apply
+            return {"overwrite": {"CommandLine": plan["command"]}}
+        if tool == "hermes":
+            return {"action": "modify", "args": {"command": plan["command"]}}
+        return {"command": plan["command"]}
+    if plan["do"] == "block":
+        why = route_stop_text(plan)
+        if tool in ("claude", "codex"):
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": why}}
+        if tool == "antigravity":
+            return {"decision": "deny", "reason": why}
+        if tool == "hermes":
+            return {"action": "block", "message": why}
+        return {"block": why}
+    if note and tool in ("claude", "codex"):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}}
+    return None
+
+
+def route_decide(tool, data, script, env=None, now=None):
+    """The answer (or None) for one hook call: route_command_of, route_plan, then the rules that keep the hook from
+    ever stopping work for good: STUDIO_LOCK_HOOK=off passes everything, =note only adds a note where the tool takes
+    one, and a command the hook already stopped once goes through as it is."""
+    env = os.environ if env is None else env
+    mode = (env.get("STUDIO_LOCK_HOOK") or "route").strip().lower()
+    if mode in ("off", "0", "no", "false"):
+        return None
+    command, keep = route_command_of(tool, data)
+    if not isinstance(command, str):
+        return None
+    posix = tool == "claude" or os.name != "nt"         # Claude Code's Bash tool is bash (Git Bash on Windows)
+    plan = route_plan(command, posix, route_how(script, posix))
+    if plan["do"] == "pass":
+        return None
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    if route_person_rule(tool, plan["parts"], cwd):
+        return None                                     # the person's own rule decides this command, as written
+    if mode == "note":
+        return route_answer(tool, dict(plan, do="pass"), keep, route_note(plan["kind"], False))
+    if plan["do"] == "block":
+        if route_seen(command, cwd, now, tool):
+            return route_answer(tool, dict(plan, do="pass"), keep, route_note(plan["kind"], False))
+    return route_answer(tool, plan, keep)
+
+
+ROUTE_WRAPPERS = ("timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "noglob", "xargs")
+
+
+def route_person_rule(tool, parts, cwd):
+    """True if the person has a rule that stops or questions one of these commands as written: a deny or ask Bash rule
+    in Claude Code's settings, a forbidden or prompt prefix_rule in Codex's rules. Then the hook steps aside, so the
+    rule still meets the command the agent wrote (a routed command would start with Python, and the rule wouldn't
+    match it). A rule file that can't be read counts as such a rule. Only these settings are read."""
+    if tool not in ("claude", "codex") or not parts:
+        return False
+    try:
+        if tool == "claude":
+            rules = route_claude_rules(cwd)
+            return any(route_claude_match(r, x) for r in rules for x in parts)
+        rules = route_codex_rules(cwd)
+        return any(r is None or route_codex_match(r, x) for r in rules for x in parts)
+    except Exception:
+        return True
+
+
+def route_claude_rules(cwd):
+    """The deny and ask Bash rules (their text inside Bash(...), or "*" for a bare Bash) from Claude Code's user,
+    project, local-project and managed settings. A settings file that can't be read gives "*"."""
+    home = os.path.abspath(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
+    files = [os.path.join(home, "settings.json"), "/etc/claude-code/managed-settings.json",
+             "/Library/Application Support/ClaudeCode/managed-settings.json",
+             "C:/Program Files/ClaudeCode/managed-settings.json"]
+    if cwd:
+        files += [os.path.join(cwd, ".claude", "settings.json"), os.path.join(cwd, ".claude", "settings.local.json")]
+    out = []
+    for p in files:
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8-sig") as f:
+                perms = (json.load(f) or {}).get("permissions") or {}
+            for key in ("deny", "ask"):
+                for r in perms.get(key) or []:
+                    if isinstance(r, str) and (r.strip() == "Bash" or r.strip().startswith("Bash(")):
+                        out.append(r.strip()[5:-1] if r.strip().endswith(")") else "*")
+        except Exception:
+            out.append("*")
+    return out
+
+
+def route_strip(text):
+    """A command's text without leading variable assignments and the wrappers Claude Code looks past."""
+    ws = text.split()
+    while ws and (ROUTE_ASSIGN.match(ws[0]) or ws[0] in ROUTE_WRAPPERS):
+        w = ws.pop(0)
+        if w == "timeout" and ws and re.match(r"^[\d.]+[smhd]?$", ws[0]):
+            ws.pop(0)
+        while ws and ws[0].startswith("-") and w not in ("command", "builtin"):
+            ws.pop(0)
+    return " ".join(ws)
+
+
+def route_claude_match(rule, text):
+    """True if a Claude Code Bash rule (the text inside Bash(...)) matches this command: * for any text, a legacy
+    trailing :* for a prefix, and Claude Code's wrappers and assignments looked past."""
+    rule = rule.strip()
+    if rule in ("", "*"):
+        return True
+    for t in {text.strip(), route_strip(text)}:
+        if rule.endswith(":*") and (t == rule[:-2] or t.startswith(rule[:-2] + " ")):
+            return True
+        rx = "^" + ".*".join(re.escape(x) for x in rule.split("*")) + "$"
+        if re.match(rx, t, re.S) or (rule.endswith(" *") and t == rule[:-2]):
+            return True
+    return False
+
+
+def route_codex_rules(cwd):
+    """Codex's forbidden and prompt prefix rules ([alternatives for each word]) from the user's and the project's
+    rules folders; None for a rule (or a file) that can't be read."""
+    import ast
+    dirs = [os.path.join(os.path.abspath(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")), "rules")]
+    if cwd:
+        dirs.append(os.path.join(cwd, ".codex", "rules"))
+    out = []
+    for d in dirs:
+        try:
+            names = sorted(n for n in os.listdir(d) if n.endswith(".rules"))
+        except OSError:
+            continue
+        for n in names:
+            try:
+                with open(os.path.join(d, n), encoding="utf-8") as f:
+                    text = f.read(1 << 20)
+            except OSError:
+                out.append(None)
+                continue
+            for m in re.finditer(r"prefix_rule\s*\(", text):
+                body, depth, j = "", 0, m.end() - 1
+                for j in range(m.end() - 1, len(text)):
+                    depth += {"(": 1, ")": -1}.get(text[j], 0)
+                    if depth == 0:
+                        break
+                body = text[m.end():j]
+                dm = re.search(r"decision\s*=\s*[\"']([a-z]+)[\"']", body)
+                if not dm or dm.group(1) not in ("forbidden", "prompt"):
+                    continue
+                pm = re.search(r"pattern\s*=\s*(\[.*?\])\s*(?:,\s*\w+\s*=|,?\s*$)", body, re.S)
+                try:
+                    pat = ast.literal_eval(pm.group(1)) if pm else None
+                    out.append([x if isinstance(x, list) else [x] for x in pat] if isinstance(pat, list) and pat
+                               else None)
+                except Exception:
+                    out.append(None)
+    return out
+
+
+def route_codex_match(rule, text):
+    words = text.split()
+    for t in (words, route_strip(text).split()):
+        if len(t) >= len(rule) and all(t[i] in [str(a) for a in alts] for i, alts in enumerate(rule)):
+            return True
+    return False
+
+
+def route_session_end(script, event):
+    """A session ended: Studio Lock's usual tidy-up (bookings whose processes are gone, places in line whose runners
+    died; it stops nothing) runs as its own process, detached, so the hook returns at once instead of loading the
+    whole of studio_lock.py inside the tool's 1-second limit. Nothing of the hook's input is passed on."""
+    import subprocess
+    if not script or not os.path.isfile(script):
+        return
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        kw["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000   # detached, own group, no window
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen([sys.executable, "-I", script, "hook", event + "-now", "studio-lock:setup"], **kw)
+
+
+def route_read(seconds=2.0):
+    """Standard input as text (at most 4 MB kept; the rest is read and dropped so the tool's write never fails), read
+    for at most `seconds`."""
+    import threading
+    box = {}
+
+    def read():
+        try:
+            data = sys.stdin.buffer.read(1 << 22)
+            while sys.stdin.buffer.read(1 << 16):
+                pass
+            box["data"] = data.decode("utf-8", "replace")
+        except Exception:
+            box.setdefault("data", "")
+    t = threading.Thread(target=read, daemon=True)
+    t.start()
+    t.join(seconds)
+    return box.get("data") or ""
+
+
+def route_main(argv, script=None):
+    """`EVENT [mark]` from the route hook command (argv[0] is TOOL-route). Writes the answer, if any, and returns the
+    exit code: 0, or 1 where Cursor runs Claude Code's hooks (Cursor reads 1 as "logged, the action proceeds")."""
+    event = argv[0] if argv else ""
+    tool = event[:-len("-route")] if event.endswith("-route") else ""
+    cursor = False
+    try:
+        if event in ROUTE_SESSION_END:
+            route_read(1.0)                             # read and dropped: the tool's write never fails
+            route_session_end(script or (sys.argv[1] if len(sys.argv) > 1 else ""), event)
+            return 0
+        if tool not in ROUTE_TOOLS:
+            return 0
+        raw = route_read()
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        cursor = tool == "claude" and ("cursor_version" in data or bool(
+            os.environ.get("CURSOR_VERSION") and not os.environ.get("CLAUDECODE")))
+        if cursor:
+            return 1
+        out = route_decide(tool, data, script or (sys.argv[1] if len(sys.argv) > 1 else ""))
+        if out is not None:
+            sys.stdout.write(json.dumps(out) + "\n")
+            sys.stdout.flush()
+        return 0
+    except BaseException as e:
+        route_error(event, e)
+        return 1 if cursor else 0
+# studio-lock:route end
+
+
 DAEMON_TOOLS = {"gradle", "gradlew", "kotlinc", "adb", "ollama", "docker", "docker-compose", "podman", "emulator",
                 "dotnet", "msbuild", "sccache"}
 # Which agent ran a command, from what the agent tools themselves set in the shell commands they run. Only markers a
@@ -11095,16 +11797,6 @@ def cmd_fingerprint(cmd):
         return redact(("%s: %s" % (os.path.basename(os.getcwd()).lower(), " ".join(parts)))[:240], names=True)
     except Exception:
         return None
-
-
-def words(cmd):
-    """The command's words, lowercase, paths and program extensions stripped; `sh -c "..."` strings split too."""
-    out = []
-    for x in cmd[:16]:
-        for w in str(x).split():
-            w = os.path.basename(w.rstrip("/\\")) or w
-            out.append(re.sub(r"\.(exe|bat|cmd|ps1|sh|js|mjs|cjs|py)$", "", w.lower()))
-    return out
 
 
 def infer_type(cmd):
@@ -13313,18 +14005,19 @@ def sweep(as_json=False):
 
 # ================================================================ Studio Lock 4: output for agents, and `run`
 
-OUT = {"json": False}
+OUT = {"json": False, "stderr": False}
 
 
 def say(text, **data):
     """One line for the agent. Every line says what to do next. With --json: one JSON object per line. Owners and
     reasons show folder aliases (owner_aliases)."""
     text, data = alias_text(text), alias_doc(data)
+    out = sys.stderr if OUT.get("stderr") else sys.stdout   # `run --to-stderr`: the job's output stays its own
     if OUT["json"]:
-        print(json.dumps(dict({"studio_lock": __version__, "message": text}, **data)))
+        print(json.dumps(dict({"studio_lock": __version__, "message": text}, **data)), file=out)
     else:
-        print("studio_lock: " + text)
-    sys.stdout.flush()
+        print("studio_lock: " + text, file=out)
+    out.flush()
 
 
 SECRET_VALUE = r"""(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'|\*\*\*(?=[\s,;)}\]"']|$)|[^\s&]+)"""   # a quoted value whole,
@@ -22906,17 +23599,15 @@ def _stdout_gone():
 # anyone's text, and nothing is ever put back from it.
 
 SETUP_MARK = "studio-lock:setup"              # in every hook command, block marker and skill file Studio Lock adds
-SETUP_TOOLS = ("claude", "codex", "antigravity", "cursor", "copilot", "opencode", "cline", "amp")
+SETUP_TOOLS = ("claude", "codex", "antigravity", "cursor", "copilot", "opencode", "cline", "amp", "openclaw", "hermes")
 SETUP_ALIASES = {"claude-code": "claude", "copilot-cli": "copilot", "github-copilot": "copilot", "codex-cli": "codex",
-                 "gemini-antigravity": "antigravity", "ampcode": "amp"}
+                 "gemini-antigravity": "antigravity", "ampcode": "amp", "hermes-agent": "hermes", "agy": "antigravity"}
 SETUP_BLOCK_BEGIN = ("<!-- %s begin: added by `studio_lock setup`; `studio_lock setup --undo` removes it -->" %
                      SETUP_MARK)
 SETUP_BLOCK_END = "<!-- %s end -->" % SETUP_MARK
 SETUP_HOW_GENERIC = "python3 /path/to/studio_lock.py"   # the repo copies; setup writes the real path
-SETUP_LIGHT = {"git", "ls", "cat", "echo", "printf", "grep", "rg", "cd", "pwd", "mkdir", "rm", "cp", "mv", "head",
-               "tail", "sed", "awk", "find", "which", "where", "touch", "chmod", "diff", "wc", "sort", "jq", "curl",
-               "wget", "gh", "code", "open", "start", "explorer", "less", "more", "type", "dir", "tree", "stat", "file"}
-SETUP_WHOLE = ("skill", "rule", "antigravity-rule")     # whole files of Studio Lock's own
+SETUP_WHOLE = ("skill", "rule", "antigravity-rule", "openclaw-package", "openclaw-manifest",
+               "openclaw-index")                        # whole files of Studio Lock's own
 
 SETUP_GUIDE = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
 (builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
@@ -23176,7 +23867,9 @@ def setup_skill_text(how=None):
 
 
 def setup_whole_text(fmt, how=None, guide=None):
-    """The whole text of a file of Studio Lock's own (skill, rule, antigravity-rule)."""
+    """The whole text of a file of Studio Lock's own (skill, rule, antigravity-rule, the OpenClaw plugin's files)."""
+    if fmt.startswith("openclaw-"):
+        return openclaw_text(fmt)
     g = guide if guide is not None else setup_guide(how)
     tpl = {"skill": SETUP_SKILL, "antigravity-rule": SETUP_ANTIGRAVITY_RULE, "rule": SETUP_RULE_FILE}[fmt]
     return tpl.format(mark=SETUP_MARK, guide=g)
@@ -23190,6 +23883,8 @@ def setup_is_template(fmt, text):
     """True if text (a whole file of Studio Lock's own, or a block from its begin marker through its end marker) is
     exactly one of setup's templates, from any build (today's guide or the earlier one), with any Studio Lock path in
     it. Line endings don't matter."""
+    if fmt.startswith("openclaw-"):
+        return openclaw_is_template(fmt, text)
     if fmt not in _TEMPLATES:
         rows = []
         for guide in (SETUP_GUIDE, SETUP_GUIDE_V3, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
@@ -23285,6 +23980,38 @@ def setup_hook_command(event):
                                        SETUP_MARK)
 
 
+# The route hook's command (docs/HOOKS.md): PYTHON -I -S -c ROUTE_HOOK_CODE "STUDIO_LOCK_PY" TOOL-route
+# studio-lock:setup. The code reads studio_lock.py, runs only its route section (between the route marker lines, named
+# here in two parts so this text never matches them) and calls route_main, so a light command passes in about 20 ms.
+# It never changes between versions: Codex trusts a hook by its hash and Hermes asks once per command, so a new
+# Studio Lock never makes the person trust it again. Fail-open as SETUP_HOOK_CODE: a missing, older (no route
+# section) or broken studio_lock.py, or any exception, ends in exit 0 with nothing written; the only other exit is 1,
+# which route_main asks for where Cursor runs Claude Code's hooks. Written without double quotes, $, backticks, % or !
+# (the same command line works in sh, bash, cmd, PowerShell and Hermes's own split).
+ROUTE_HOOK_CODE = ("exec('import sys\\nsys.dont_write_bytecode=1\\nc=0\\ntry:\\n p=sys.argv[1]\\n f=open(p,\\'rb\\')\\n"
+                   " t=f.read()\\n f.close()\\n a=t.index(b\\'# studio-lock:\\'+b\\'route begin\\')\\n"
+                   " b=t.index(b\\'# studio-lock:\\'+b\\'route end\\',a)\\n g=dict(__name__=\\'studio_lock_route\\')\\n"
+                   " exec(compile(t[a:b],p,\\'exec\\'),g)\\n c=g[\\'route_main\\'](sys.argv[2:],p)\\nexcept BaseException:\\n"
+                   " c=0\\nsys.exit(1 if c==1 else 0)')")
+ROUTE_OLD_HOOK_CODES = ()       # an older build's route loader text, so setup and undo still know it
+ROUTE_EVENTS = {"claude-pre-tool-use": "claude-route", "codex-pre-tool-use": "codex-route"}   # older names: same hook
+
+
+def setup_route_command(event):
+    """The route hook's command: PYTHON -I -S -c ROUTE_HOOK_CODE "STUDIO_LOCK_PY" EVENT studio-lock:setup. Quoting
+    and refusals follow setup_hook_command."""
+    exe, script = _slashes(_short_path(_real_exe())), _slashes(_real_script())
+    for p in (exe, script):
+        why = setup_path_problem(p)
+        if why:
+            raise ValueError("%s; move Python or studio_lock.py to a plain folder and run setup again" % why)
+    if IS_WIN and not _shell_safe(exe):
+        raise ValueError("Python's path (%s) needs quotes even in its short form, and a command that starts with a "
+                         "quote isn't safe in cmd; install Python in a folder without spaces to get the hooks" % exe)
+    return '%s -I -S -c "%s" %s %s %s' % (exe if _shell_safe(exe) else _dq(exe), ROUTE_HOOK_CODE, _dq(script), event,
+                                          SETUP_MARK)
+
+
 # ---- where each tool reads things (docs/SETUP.md has the source of each path)
 
 def _u(*parts):
@@ -23315,6 +24042,8 @@ def setup_detect():
         "opencode": ([_u(".config", "opencode")], ["opencode"]),
         "cline": ([_u(".cline"), _u("Documents", "Cline")], ["cline"]),
         "amp": ([_u(".config", "amp")], ["amp"]),
+        "openclaw": ([_openclaw_home()], ["openclaw"]),
+        "hermes": ([_hermes_home()], ["hermes"]),
     }
     found = {}
     for tool, (dirs, progs) in signs.items():
@@ -23358,7 +24087,8 @@ def setup_sandbox_roots(check=True):
                ("the Python that runs it", _real_exe())]
     guarded += [("an agent tool's settings", x) for x in (
         _u(".claude"), _u(".agents"), _u(".cline"), _u("Documents", "Cline"), _codex_home(), _u(".gemini"),
-        _u(".cursor"), _copilot_home(), _u(".config", "opencode"), _u(".config", "amp"))]
+        _u(".cursor"), _copilot_home(), _u(".config", "opencode"), _u(".config", "amp"), _openclaw_home(),
+        _hermes_home())]
     if not IS_WIN:                                      # Windows keeps the task itself in Task Scheduler
         try:
             guarded.append(("the background service's definition", os.path.dirname(service_plan("x")["file"])))
@@ -23418,6 +24148,14 @@ def setup_targets(tools, project=None, every=False):
             add(os.path.join(ch, "hooks.json"), "codex-hooks", ["codex"])
     if "antigravity" in t:
         add(_u(".gemini", "config", "rules", "studio-lock.md"), "antigravity-rule", ["antigravity"])
+        add(_antigravity_hooks_file(), "antigravity-hooks", ["antigravity"])
+    if "openclaw" in t:
+        add(os.path.join(_openclaw_home(), "skills", "studio-lock", "SKILL.md"), "skill", ["openclaw"])
+        for fmt, name in OPENCLAW_FILES:
+            add(os.path.join(_openclaw_plugin_dir(), name), fmt, ["openclaw"])
+    if "hermes" in t:
+        add(os.path.join(_hermes_home(), "skills", "studio-lock", "SKILL.md"), "skill", ["hermes"])
+        add(os.path.join(_hermes_home(), "config.yaml"), "hermes-yaml", ["hermes"])
     if "cursor" in t:
         add(_u(".cursor", "hooks.json"), "cursor-hooks", ["cursor"])
     if "copilot" in t:
@@ -24083,10 +24821,11 @@ def setup_hook_role(command):
     if not isinstance(command, str):
         return None
     codes = (SETUP_HOOK_CODE,) + tuple(SETUP_OLD_HOOK_CODES) + (AGENT_STATE_HOOK_CODE,) + tuple(
-        AGENT_STATE_OLD_HOOK_CODES)
+        AGENT_STATE_OLD_HOOK_CODES) + (ROUTE_HOOK_CODE,) + tuple(ROUTE_OLD_HOOK_CODES)
     if codes not in _SHAPES:
         mark = re.escape(SETUP_MARK)
         state = (AGENT_STATE_HOOK_CODE,) + tuple(AGENT_STATE_OLD_HOOK_CODES)
+        route = (ROUTE_HOOK_CODE,) + tuple(ROUTE_OLD_HOOK_CODES)
         _SHAPES.clear()
         # a program or path: quoted without a quote, $, backtick or control character; or bare without any of those,
         # a space, or ' ; & | < > ( ); matched to the end (\\Z, so no trailing line break slips through)
@@ -24095,8 +24834,10 @@ def setup_hook_role(command):
         _SHAPES[codes] = [                              # the agent state hook: its own loader, Studio Lock's home
             re.compile(r'^%s -I -S -c "(?:%s)" %s (agent-state:[a-z]+:[a-z]+) %s \d+(?:\.\d+)?\Z' % (
                 tok, "|".join(re.escape(c) for c in state), tok, mark)),
+            re.compile(r'^%s -I -S -c "(?:%s)" %s ([a-z][a-z0-9-]*) %s\Z' % (   # the route hook
+                tok, "|".join(re.escape(c) for c in route), qtok, mark)),
             re.compile(r'^%s -I -c "(?:%s)" %s ([a-z][a-z0-9-]*) %s(?: \d+(?:\.\d+)?)?\Z' % (
-                tok, "|".join(re.escape(c) for c in codes), qtok, mark)),
+                tok, "|".join(re.escape(c) for c in codes if c not in route and c not in state), qtok, mark)),
             re.compile(r'^%s -I -c "import os,sys,runpy;p=\'[^\'\x00-\x1f\x7f]*\';os\.path\.isfile\(p\) or '
                        r'sys\.exit\(0\);sys\.argv=\[p,\'hook\',\'([a-z][a-z0-9-]*)\',\'%s\'\];'
                        r'runpy\.run_path\(p,run_name=\'__main__\'\)"\Z' % (qtok, mark))]
@@ -24124,10 +24865,16 @@ def _all_ours(item):
                            all(_ours(h) for h in item["hooks"]))
 
 
+def _role(command):
+    """The hook name of a command setup generates, an older name as today's (claude-pre-tool-use is claude-route)."""
+    r = setup_hook_role(command)
+    return ROUTE_EVENTS.get(r, r)
+
+
 def _roles(item):
-    """The hook names (claude-pre-tool-use, ...) of Studio Lock's handlers in an entry."""
+    """The hook names (claude-route, ...) of Studio Lock's handlers in an entry."""
     hs = [item] if _ours(item) else (item.get("hooks") or []) if isinstance(item, dict) else []
-    return set(setup_hook_role(h.get("command")) for h in hs if _ours(h))
+    return set(_role(h.get("command")) for h in hs if _ours(h))
 
 
 def _hook_entries(fmt, agent_state=True):
@@ -24135,14 +24882,14 @@ def _hook_entries(fmt, agent_state=True):
     marked entry, after Studio Lock's others, so --no-agent-state and undo handle them like any other)."""
     if fmt == "claude-hooks":
         out = [("PreToolUse", {"matcher": "Bash", "hooks": [
-                   {"type": "command", "command": setup_hook_command("claude-pre-tool-use"), "timeout": 5}]}),
+                   {"type": "command", "command": setup_route_command("claude-route"), "timeout": 5}]}),
                ("SessionEnd", {"hooks": [
-                   {"type": "command", "command": setup_hook_command("claude-session-end"), "timeout": 1}]})]
+                   {"type": "command", "command": setup_route_command("claude-session-end"), "timeout": 1}]})]
     elif fmt == "codex-hooks":
         out = [("PreToolUse", {"matcher": "^Bash$", "hooks": [
-                   {"type": "command", "command": setup_hook_command("codex-pre-tool-use"), "timeout": 5}]}),
+                   {"type": "command", "command": setup_route_command("codex-route"), "timeout": 5}]}),
                ("SessionEnd", {"hooks": [
-                   {"type": "command", "command": setup_hook_command("codex-session-end"), "timeout": 1}]})]
+                   {"type": "command", "command": setup_route_command("codex-session-end"), "timeout": 1}]})]
     elif fmt == "cursor-hooks":
         out = [("sessionStart", {"command": setup_hook_command("cursor-session-start"), "timeout": 5})]
     else:
@@ -24238,7 +24985,7 @@ def setup_json_prune(text, fmt, agent_state=True, created_before=()):
             for i, (_, item) in enumerate(lst.items):
                 v = _jtext_value(text, item)
                 hs = [v] if _ours(v) else v["hooks"] if _has_ours(v) else []
-                bad = [k for k, h in enumerate(hs) if _ours(h) and (event, setup_hook_role(h["command"])) not in wanted]
+                bad = [k for k, h in enumerate(hs) if _ours(h) and (event, _role(h["command"])) not in wanted]
                 if not bad:
                     continue
                 if _ours(v) or len(bad) == len(hs) and set(v) <= {"matcher", "hooks"}:   # a group with other
@@ -24598,8 +25345,36 @@ def setup_new_text(p, fmt, old, agent_state=True, created_before=()):
         return r
     if fmt == "claude-hooks-only":
         fmt = "claude-hooks"
+    if fmt == "antigravity-hooks":
+        if old is not None and old.strip("\ufeff \t\r\n") == "" and old:
+            r["note"] = "it holds only blank space; delete it to let setup make it"
+            return r
+        try:
+            new, spans, created = antigravity_json_add(old if old else "{}\n")
+        except ValueError as e:
+            r["note"] = ("Studio Lock won't rewrite it (%s). To add the hook yourself, see docs/HOOKS.md" % str(e)[:120])
+            return r
+        if spans or old is None:
+            r.update(new=new, spans=spans, created=created, refreshed="replaced Studio Lock's older hook" if any(
+                len(x) > 2 for x in spans) else None)
+        return r
+    if fmt == "hermes-yaml":
+        try:
+            new, spans = hermes_yaml_add(old or "")
+        except ValueError as e:
+            r["note"] = ("Studio Lock won't rewrite it (%s). To add the hook yourself, put these lines in it "
+                         "(docs/HOOKS.md):\n%s" % (str(e)[:120], hermes_manual_lines()))
+            return r
+        if spans:
+            r.update(new=new, spans=spans, refreshed="replaced Studio Lock's older hook" if any(
+                len(x) > 2 for x in spans) else None)
+        return r
     if fmt in SETUP_WHOLE:
-        want = setup_whole_text(fmt)
+        try:
+            want = setup_whole_text(fmt)
+        except ValueError as e:
+            r["note"] = str(e)
+            return r
         if old is None:
             r["new"] = want
         elif old.replace("\r\n", "\n") == want:
@@ -24675,6 +25450,444 @@ def _setup_write(p, data):
         except OSError:
             pass
         raise
+
+
+# ---- the route hook in Antigravity, Hermes and OpenClaw (docs/HOOKS.md has each format and its source)
+
+def _antigravity_hooks_file():
+    return _u(".gemini", "config", "hooks.json")
+
+
+def _hermes_home():
+    return os.path.abspath(os.path.expanduser(os.environ.get("HERMES_HOME") or "~/.hermes"))
+
+
+def _openclaw_home():
+    return os.path.abspath(os.path.expanduser(os.environ.get("OPENCLAW_STATE_DIR") or "~/.openclaw"))
+
+
+def _openclaw_plugin_dir():
+    return os.path.join(_openclaw_home(), "studio-lock")
+
+
+# Antigravity's hooks.json maps a hook's name to its events (antigravity.google/docs/hooks). Studio Lock's is named
+# studio-lock and holds one PreToolUse entry for run_command; anything else under that name is someone else's.
+ANTIGRAVITY_HOOK = "studio-lock"
+
+
+def antigravity_entry():
+    return {"PreToolUse": [{"matcher": "^run_command$", "hooks": [
+        {"type": "command", "command": setup_route_command("antigravity-route"), "timeout": 5}]}]}
+
+
+def _antigravity_ours(v):
+    """True if v is wholly Studio Lock's hook definition: one PreToolUse entry whose one handler is a command setup
+    generates (any build, any path)."""
+    if not isinstance(v, dict) or set(v) != {"PreToolUse"} or not isinstance(v["PreToolUse"], list):
+        return False
+    lst = v["PreToolUse"]
+    return len(lst) == 1 and _all_ours(lst[0]) and isinstance(lst[0].get("hooks"), list) and len(lst[0]["hooks"]) == 1
+
+
+def antigravity_json_add(text):
+    """(new text, changes, keys created): Studio Lock's hook added as the last member of the file's object, or an
+    older one of Studio Lock's replaced where it stands. Raises ValueError for a file it won't change."""
+    root = setup_jparse(text)
+    if root.kind != "obj":
+        raise ValueError("it isn't a JSON object")
+    want = antigravity_entry()
+    cur = _jget(root, ANTIGRAVITY_HOOK)
+    if cur is None:
+        off, ins = _jinsert(text, root, want, ANTIGRAVITY_HOOK)
+        return text[:off] + ins + text[off:], [[off, ins]], [ANTIGRAVITY_HOOK]
+    v = _jtext_value(text, cur)
+    if v == want:
+        return text, [], []
+    if not _antigravity_ours(v):
+        raise ValueError("its hook named %r isn't Studio Lock's own (or was edited)" % ANTIGRAVITY_HOOK)
+    nl = "\r\n" if "\r\n" in text else "\n"
+    new = _jrender(want, _jline_indent(text, cur.start), _junit(text), nl, "\n" in text[cur.start:cur.end])
+    return text[:cur.start] + new + text[cur.end:], [[cur.start, new, "replaced PreToolUse"]], []
+
+
+def antigravity_json_remove(text, keep_inner=False):
+    """The text without Studio Lock's hook (only when it is wholly Studio Lock's), cut out as text."""
+    root = setup_jparse(text)
+    if root.kind != "obj":
+        raise ValueError("it isn't a JSON object")
+    cur = _jget(root, ANTIGRAVITY_HOOK)
+    if cur is None or not _antigravity_ours(_jtext_value(text, cur)):
+        return text
+    return _jcut_item(text, root, root.index[ANTIGRAVITY_HOOK], keep_inner)
+
+
+# Hermes's shell hooks: a `hooks:` block in config.yaml (hermes-agent.nousresearch.com/docs/user-guide/features/hooks).
+# YAML has no reader in Python's standard library, so setup edits it as lines, and only in shapes it can prove:
+# no `hooks:` key yet (the block goes at the end), a `hooks:` mapping without pre_tool_call, or one whose pre_tool_call
+# is a list of entries (Studio Lock's entry goes last). Studio Lock's lines sit between its own begin and end comment
+# lines, which undo takes out exactly. Anything else (tabs in indentation, more than one document, flow style such as
+# `hooks: {}`, anchors on those keys, a top-level line that isn't a plain `key:`) is left alone with a note, and the
+# person is shown the lines to add. Where PyYAML happens to be installed, the result is also read back with it.
+HERMES_BEGIN = "# %s begin: added by `studio_lock setup`; `studio_lock setup --undo` removes it" % SETUP_MARK
+HERMES_END = "# %s end" % SETUP_MARK
+_YAML_KEY = re.compile(r"""^(?:([A-Za-z_][\w.-]*)|"([^"\\]*)"|'([^']*)')[ \t]*:(?:[ \t]+(.*))?$""")
+
+
+def _yaml_quote(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+def hermes_item(ind):
+    """Studio Lock's pre_tool_call entry, its dash at `ind` spaces."""
+    pad = " " * ind
+    return [pad + "- matcher: '^terminal$'", pad + "  command: " + _yaml_quote(setup_route_command("hermes-route")),
+            pad + "  timeout: 10"]
+
+
+def _yaml_indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def _yaml_content(line):
+    """True for a line that holds YAML (not blank, not only a comment)."""
+    t = line.strip()
+    return bool(t) and not t.startswith("#")
+
+
+def _yaml_value(rest):
+    """The value after `key:` without a trailing comment ('' when there is none)."""
+    rest = (rest or "").strip()
+    if rest.startswith("#"):
+        return ""
+    return re.sub(r"[ \t]+#.*$", "", rest) if not rest.startswith(("'", '"')) else rest
+
+
+def _yaml_key(line):
+    m = _YAML_KEY.match(line.strip())
+    if not m:
+        return None, None
+    return (m.group(1) or m.group(2) or m.group(3) or ""), _yaml_value(m.group(4))
+
+
+def _hermes_block_span(lines):
+    """(first, last) line indexes of Studio Lock's block, (first, None) without its end, or None."""
+    a = next((i for i, x in enumerate(lines) if x.strip() == HERMES_BEGIN), None)
+    if a is None:
+        return None
+    b = next((i for i in range(a + 1, len(lines)) if lines[i].strip() == HERMES_END), None)
+    return a, b
+
+
+def _hermes_block_ours(body):
+    """True if the lines between the markers are exactly one of setup's three shapes, with a command setup generates
+    (any build, any path): the whole hooks block, a pre_tool_call key with Studio Lock's entry, or the entry alone."""
+    if not body:
+        return False
+    base = _yaml_indent(body[0])
+    rel = [x[base:] if x[:base].strip() == "" else None for x in body]
+    if None in rel:
+        return False
+    if rel[:2] == ["hooks:", "  pre_tool_call:"]:
+        rest, ind = rel[2:], 4
+    elif rel[:1] == ["pre_tool_call:"]:
+        rest, ind = rel[1:], 2
+    else:
+        rest, ind = rel, 0
+    if len(rest) != 3:
+        return False
+    pad = " " * ind
+    if rest[0] != pad + "- matcher: '^terminal$'" or rest[2] != pad + "  timeout: 10" or not rest[1].startswith(
+            pad + "  command: '") or not rest[1].endswith("'"):
+        return False
+    cmd = rest[1][len(pad + "  command: '"):-1]
+    if re.search(r"(?<!')'(?!')", cmd.replace("''", "")):
+        return False
+    return setup_hook_role(cmd.replace("''", "'")) == "hermes-route"
+
+
+def _hermes_check(text):
+    """Raises ValueError when the file has YAML that setup won't take apart as lines."""
+    for i, line in enumerate(text.split("\n")):
+        line = line.rstrip("\r")
+        if re.match(r"^ *\t", line):
+            raise ValueError("line %d is indented with a tab" % (i + 1))
+        if line.rstrip() in ("---", "...") and i > 0:
+            raise ValueError("it holds more than one YAML document")
+        if line.startswith("%"):
+            raise ValueError("it starts with a YAML directive")
+        if _yaml_content(line) and not line.startswith(" ") and line.rstrip() != "---" and _yaml_key(line)[0] is None:
+            raise ValueError("line %d isn't a plain `key:` line" % (i + 1))
+
+
+def hermes_yaml_add(text):
+    """(new text, changes): Studio Lock's pre_tool_call entry added to config.yaml's hooks, or an older one of
+    Studio Lock's replaced where it stands. Raises ValueError for a file it won't change."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    _hermes_check(text)
+    lines = text.split(nl)
+    span = _hermes_block_span(lines)
+    if span:
+        a, b = span
+        if b is None:
+            raise ValueError("Studio Lock's lines there lost their end marker")
+        body = lines[a + 1:b]
+        if not _hermes_block_ours(body):
+            raise ValueError("Studio Lock's lines there were edited by someone")
+        base = _yaml_indent(body[0])
+        rel = [x[base:] for x in body]
+        ind = 4 if rel[0] == "hooks:" else 2 if rel[0] == "pre_tool_call:" else 0
+        want = rel[:len(rel) - 3] + hermes_item(ind)
+        want = [" " * base + x for x in want]
+        if want == body:
+            return text, []
+        lines[a + 1:b] = want
+        new = nl.join(lines)
+        return _hermes_verify(text, new), [[0, new, "replaced pre_tool_call"]]
+    tops = [(i, _yaml_key(x)) for i, x in enumerate(lines) if _yaml_content(x) and not x.startswith(" ")]
+    hooks = [(i, kv) for i, kv in tops if kv[0] == "hooks"]
+    if len(hooks) > 1:
+        raise ValueError("it has more than one top-level hooks key")
+    if not hooks:
+        add = [HERMES_BEGIN, "hooks:", "  pre_tool_call:"] + hermes_item(4) + [HERMES_END]
+        body = text
+        if body and not body.endswith(nl):
+            body += nl
+        if body.strip("\ufeff \t\r\n"):
+            body += nl                                  # a blank line before Studio Lock's block
+        new = body + nl.join(add) + nl
+        return _hermes_verify(text, new), [[len(body), nl.join(add) + nl]]
+    h, (_, value) = hooks[0]
+    if value:
+        raise ValueError("its hooks key has a value on the same line (%s), which setup doesn't edit" % value[:20])
+    end = next((i for i, _ in tops if i > h), len(lines))
+    kids = [i for i in range(h + 1, end) if _yaml_content(lines[i])]
+    for i in kids:                                      # plain `key: value` lines (in lists too) and nothing else
+        k, v = _yaml_key(re.sub(r"^\s*-\s+", "", lines[i]))
+        if k is None or (v and v[0] in "|>&*!{["):
+            raise ValueError("line %d in its hooks block isn't a plain `key: value` line" % (i + 1))
+    if not kids:
+        ci, at = 2, h + 1
+        add = [" " * ci + HERMES_BEGIN, " " * ci + "pre_tool_call:"] + hermes_item(ci + 2) + [" " * ci + HERMES_END]
+    else:
+        ci = _yaml_indent(lines[kids[0]])
+        if any(_yaml_indent(lines[i]) < ci for i in kids):
+            raise ValueError("its hooks block is indented unevenly")
+        if lines[kids[0]].lstrip().startswith("-"):
+            raise ValueError("its hooks is a list, not a mapping")
+        keys = [(i, _yaml_key(lines[i])) for i in kids if _yaml_indent(lines[i]) == ci and not lines[i].lstrip()
+                .startswith("-")]                   # a dash at the key's own indent: a list under the key above
+        if any(k is None for _, (k, _) in keys):
+            raise ValueError("its hooks block has a line that isn't a plain `key:` line")
+        ptc = [(i, v) for i, (k, v) in keys if k == "pre_tool_call"]
+        if len(ptc) > 1:
+            raise ValueError("its hooks block names pre_tool_call twice")
+        if not ptc:
+            at = kids[-1] + 1
+            add = [" " * ci + HERMES_BEGIN, " " * ci + "pre_tool_call:"] + hermes_item(ci + 2) + [
+                " " * ci + HERMES_END]
+        else:
+            p, v = ptc[0]
+            if v:
+                raise ValueError("its pre_tool_call has a value on the same line (%s), which setup doesn't edit" %
+                                 v[:20])
+            nxt = next((i for i, _ in keys if i > p), end)
+            sub = [i for i in range(p + 1, nxt) if _yaml_content(lines[i])]
+            sub = [i for i in sub if _yaml_indent(lines[i]) > ci or lines[i].lstrip().startswith("-")]
+            if not sub:
+                si, at = ci + 2, p + 1
+            else:
+                si = _yaml_indent(lines[sub[0]])
+                if not lines[sub[0]].lstrip().startswith("- ") or any(
+                        _yaml_indent(lines[i]) < si or (_yaml_indent(lines[i]) == si and not lines[i].lstrip()
+                                                        .startswith("-")) for i in sub):
+                    raise ValueError("its pre_tool_call isn't a plain list of entries")
+                at = sub[-1] + 1
+            add = [" " * si + HERMES_BEGIN] + hermes_item(si) + [" " * si + HERMES_END]
+    lines[at:at] = add
+    new = nl.join(lines)
+    if not text:
+        new += nl
+    return _hermes_verify(text, new), [[0, nl.join(add)]]
+
+
+def _hermes_verify(old, new):
+    """new, after a check with PyYAML where it happens to be installed: both read, and they differ only in hooks'
+    pre_tool_call having Studio Lock's entry (last). Raises ValueError otherwise. Without PyYAML: new as it is."""
+    try:
+        import yaml
+    except Exception:
+        return new
+    try:
+        a = yaml.safe_load(old) if old.strip() else None
+        b = yaml.safe_load(new)
+    except Exception as e:
+        raise ValueError("YAML reads it differently than setup expects (%s)" % type(e).__name__)
+    a = {} if a is None else a
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        raise ValueError("its top level isn't a mapping")
+    ha, hb = a.get("hooks") or {}, b.get("hooks")
+    if not isinstance(ha, dict) or not isinstance(hb, dict):
+        raise ValueError("its hooks isn't a mapping")
+    pa, pb = list(ha.get("pre_tool_call") or []), hb.get("pre_tool_call")
+    pa = [x for x in pa if not (isinstance(x, dict) and setup_hook_role(x.get("command")) == "hermes-route")]
+    ok = isinstance(pb, list) and pb and isinstance(pb[-1], dict) and setup_hook_role(pb[-1].get("command")) == \
+        "hermes-route" and pb[:-1] == pa and {k: v for k, v in hb.items() if k != "pre_tool_call"} == {
+            k: v for k, v in ha.items() if k != "pre_tool_call"} and {k: v for k, v in b.items() if k != "hooks"} == {
+            k: v for k, v in a.items() if k != "hooks"}
+    if not ok:
+        raise ValueError("YAML reads the result differently than setup expects")
+    return new
+
+
+def hermes_yaml_remove(text, lead=False):
+    """The text without Studio Lock's lines (only an unedited block): the begin line through the end line; with lead,
+    also the blank line setup put before a block it added at the end. Raises ValueError for an edited block."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(nl)
+    span = _hermes_block_span(lines)
+    if span is None:
+        return text
+    a, b = span
+    if b is None:
+        raise ValueError("Studio Lock's lines lost their end marker, so Studio Lock won't guess where they end; take "
+                         "them out yourself (from the line with %s begin)" % SETUP_MARK)
+    if not _hermes_block_ours(lines[a + 1:b]):
+        raise ValueError("Studio Lock's lines were edited by someone, so they were left as they are")
+    if lead and a > 0 and not lines[a - 1].strip():
+        a -= 1
+    del lines[a:b + 1]
+    return nl.join(lines)
+
+
+def hermes_manual_lines():
+    """What to add by hand when setup leaves config.yaml alone."""
+    return "\n".join(["hooks:", "  pre_tool_call:"] + hermes_item(4))
+
+
+# OpenClaw: a native plugin of three files of Studio Lock's own (docs.openclaw.ai/plugins/hooks,
+# docs.openclaw.ai/plugins/hooks/tool-policy). Its before_tool_call hook hands an exec command to the route hook (the
+# same ROUTE_HOOK_CODE, run with Python) and rewrites or stops it as told. Setup writes the files; linking and
+# enabling the plugin is OpenClaw's own step (`openclaw plugins install --link`, `openclaw plugins enable`), which
+# the person runs: OpenClaw's config is JSON5, which setup never edits.
+OPENCLAW_PLUGIN_ID = "studio-lock"
+OPENCLAW_FILES = (("openclaw-package", "package.json"), ("openclaw-manifest", "openclaw.plugin.json"),
+                  ("openclaw-index", "index.ts"))
+_OC_PY, _OC_SCRIPT = "OCPYSLOT7Q", "OCSCRIPTSLOT7Q"
+
+OPENCLAW_PACKAGE = """{
+  "name": "studio-lock-openclaw",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Studio Lock's route hook for OpenClaw (MARK: added by `studio_lock setup`; `studio_lock setup --undo` removes it).",
+  "openclaw": {
+    "extensions": ["./index.ts"]
+  }
+}
+"""
+
+OPENCLAW_MANIFEST = """{
+  "id": "studio-lock",
+  "name": "Studio Lock",
+  "description": "Runs heavy exec commands (builds, test suites, renders, local AI models) through Studio Lock so the AI agents sharing this computer take turns (MARK: added by `studio_lock setup`; `studio_lock setup --undo` removes it).",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false
+  }
+}
+"""
+
+OPENCLAW_INDEX = """// MARK: added by `studio_lock setup`; `studio_lock setup --undo` removes this file.
+// Studio Lock's route hook for OpenClaw. Before the exec tool runs a command on this computer (the Gateway host), it
+// asks Studio Lock whether the command is heavy (a build, a test suite, a render, a local AI model). A heavy one runs
+// through `studio_lock run`, so the AI agents sharing this computer take turns. Only the command is sent, and only to
+// Studio Lock on this computer. Commands for a sandbox or another node pass untouched, and anything that goes wrong
+// lets the command run as it is. OpenClaw's own approvals still apply to the command that runs.
+import { execFile } from "node:child_process";
+import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+
+const PYTHON = PYSLOT;
+const STUDIO_LOCK = SCRIPTSLOT;
+const CODE = CODESLOT;
+
+function ask(command: string): Promise<any> {
+  return new Promise((resolve) => {
+    try {
+      const child = execFile(PYTHON, ["-I", "-S", "-c", CODE, STUDIO_LOCK, "openclaw-route", "MARK"],
+        { timeout: 4000, windowsHide: true, maxBuffer: 1 << 20 }, (error, stdout) => {
+          if (error) {
+            resolve(null);
+            return;
+          }
+          try {
+            resolve(JSON.parse(String(stdout).trim() || "null"));
+          } catch {
+            resolve(null);
+          }
+        });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(JSON.stringify({ tool: "exec", command }));
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export default definePluginEntry({
+  id: "studio-lock",
+  name: "Studio Lock",
+  description: "Runs heavy exec commands through Studio Lock so the AI agents sharing this computer take turns.",
+  register(api) {
+    api.on("before_tool_call", async (event) => {
+      try {
+        const params = event && event.params;
+        if (!params || typeof params.command !== "string") return;
+        if (params.node || (params.host && params.host !== "auto" && params.host !== "gateway")) return;
+        const answer = await ask(params.command);
+        if (answer && typeof answer.command === "string") return { params: { ...params, command: answer.command } };
+        if (answer && typeof answer.block === "string") return { block: true, blockReason: answer.block };
+      } catch {}
+      return;
+    }, { matcher: ["exec"] });
+  },
+});
+"""
+
+
+def openclaw_text(fmt, py=None, script=None):
+    """The whole text of one of the plugin's files. index.ts names this Python (Windows: its short form) and
+    studio_lock.py by their real paths."""
+    if fmt == "openclaw-package":
+        return OPENCLAW_PACKAGE.replace("MARK", SETUP_MARK)
+    if fmt == "openclaw-manifest":
+        return OPENCLAW_MANIFEST.replace("MARK", SETUP_MARK)
+    py = _slashes(_short_path(_real_exe())) if py is None else py
+    script = _slashes(_real_script()) if script is None else script
+    for p in (py, script):
+        why = setup_path_problem(p)
+        if why:
+            raise ValueError("%s; move Python or studio_lock.py to a plain folder and run setup again" % why)
+    return (OPENCLAW_INDEX.replace("MARK", SETUP_MARK).replace("PYSLOT", json.dumps(py)).replace(
+        "SCRIPTSLOT", json.dumps(script)).replace("CODESLOT", json.dumps(ROUTE_HOOK_CODE)))
+
+
+def openclaw_is_template(fmt, text):
+    """True if text is exactly the plugin file of that kind, from today's build (any Python or studio_lock.py path;
+    line endings don't matter)."""
+    t = (text or "").replace("\r\n", "\n")
+    if fmt != "openclaw-index":
+        return t == openclaw_text(fmt)
+    key = ("oc", ROUTE_HOOK_CODE)
+    if key not in _TEMPLATES:
+        tpl = openclaw_text(fmt, _OC_PY, _OC_SCRIPT)
+        rx = re.escape(tpl)
+        for slot in (_OC_PY, _OC_SCRIPT):
+            rx = rx.replace(re.escape(json.dumps(slot)), r'"[^"\\\n]*"')
+        _TEMPLATES[key] = re.compile("^" + rx + "$")
+    return bool(_TEMPLATES[key].match(t))
 
 
 # ---- the manifest
@@ -25199,7 +26412,9 @@ def _setup_command(tools=None, project=None, dry_run=False, yes=False, undo=Fals
     print("To take it back: studio_lock setup --undo%s (it removes only Studio Lock's own text from these files)." % (
         (" --project %s" % project) if project else ""), file=out)
     if any(p == os.path.join(_codex_home(), "hooks.json") for p in done):
-        print("Codex runs a new hook only once you review it: type /hooks in Codex.", file=out)
+        print("Codex runs a new or changed hook only once you review it: type /hooks in Codex and trust Studio Lock's.",
+              file=out)
+    print(setup_route_words(done, chosen), end="", file=out)
     made = [("Codex" if fmt == "codex-toml" else "Claude Code") for p, fmt, _, _, _, r in changes if p in done and (
         fmt == "codex-toml" or fmt == "claude-hooks" and any(str(h).startswith("json:sandbox.filesystem.allowWrite:")
                                                              for h in r.get("created") or ()))]
@@ -25217,6 +26432,33 @@ def _setup_command(tools=None, project=None, dry_run=False, yes=False, undo=Fals
     print("No MCP server is needed: agents run jobs from their own shell, inside their sandbox. (A local MCP server "
           "runs outside an agent's sandbox, so setup never adds one.)", file=out)
     return 0
+
+
+def setup_route_words(done, chosen):
+    """What setup says about the route hook for the tools it set up (a line or more each, or ""): what is real, and
+    what the person still does by hand."""
+    lines = []
+    files = {"claude": _u(".claude", "settings.json"), "codex": os.path.join(_codex_home(), "hooks.json"),
+             "antigravity": _antigravity_hooks_file(), "hermes": os.path.join(_hermes_home(), "config.yaml")}
+    route = [t for t in ("claude", "codex", "antigravity", "hermes") if t in chosen and files[t] in done]
+    if route:
+        lines.append("Route hook (%s): before a heavy command runs (a build, a test suite, a render, a local AI "
+                     "model), the tool's own hook sends it through `studio_lock run`; light commands pass untouched. "
+                     "STUDIO_LOCK_HOOK=note in the tool's environment makes it only remind, =off turns it off "
+                     "(docs/HOOKS.md)." % ", ".join(route))
+    if "antigravity" in chosen and _antigravity_hooks_file() in done:
+        lines.append("Antigravity: check the hook with /hooks in the Antigravity CLI, or ... > Customizations > Hooks "
+                     "in the IDE.")
+    if "hermes" in chosen and os.path.join(_hermes_home(), "config.yaml") in done:
+        lines.append("Hermes asks once before it runs a new shell hook: approve Studio Lock's pre_tool_call hook at "
+                     "the prompt the next time you start Hermes (or start it once with --accept-hooks).")
+    if "openclaw" in chosen:
+        lines.append("OpenClaw: the route hook is a plugin, which OpenClaw turns on itself (setup doesn't edit "
+                     "openclaw.json, which is JSON5). Run: openclaw plugins install --link %s --force, then: openclaw "
+                     "plugins enable %s. Until then OpenClaw has the skill only (instructions only: the agent may "
+                     "still forget). Commands OpenClaw runs in a sandbox or on another node are never routed." % (
+                         _openclaw_plugin_dir(), OPENCLAW_PLUGIN_ID))
+    return "".join(x + "\n" for x in lines)
 
 
 _SVC_SLOT = ("SVCPYSLOT7Q", "SVCSCRIPTSLOT7Q", "SVCENVSLOT7Q")
@@ -25360,6 +26602,34 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
         if out != text and not out.strip("\ufeff \t\r\n") and before == _sha(b""):
             return "", True, None
         return out, exact, None
+    if fmt == "antigravity-hooks":
+        try:
+            options = [antigravity_json_remove(text, k) for k in (False, True)]
+        except ValueError as e:
+            return text, False, ("Studio Lock won't rewrite it (%s); take out the hook named %s yourself" % (
+                e, ANTIGRAVITY_HOOK)) if SETUP_MARK in text else None
+        if options[0] == text and SETUP_MARK in text:
+            return text, False, ("its hook named %s was edited by someone, so it was left as it is" %
+                                 ANTIGRAVITY_HOOK)
+        for o in options:
+            if before is not None and o != text and _sha(o.encode("utf-8")) == before:
+                return o, True, None
+        if before == _sha(b"") and options[0] != text and setup_left_empty(fmt, options[0]):
+            return "", True, None
+        return options[0], False, None
+    if fmt == "hermes-yaml":
+        try:
+            options = [hermes_yaml_remove(text, lead) for lead in (True, False)]
+        except ValueError as e:
+            return text, False, str(e)
+        nl = "\r\n" if "\r\n" in text else "\n"
+        options += [o[:-len(nl)] for o in options if o.endswith(nl)]   # setup's line break after the last line
+        for o in options:
+            if before is not None and o != text and _sha(o.encode("utf-8")) == before:
+                return o, True, None
+        if before == _sha(b"") and options[0] != text and not options[0].strip("\ufeff \t\r\n"):
+            return "", True, None
+        return options[0], False, None
     if fmt in SETUP_WHOLE:
         if setup_is_template(fmt, text):
             return "", before is None or before == _sha(b""), None
@@ -25397,14 +26667,15 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
     return (options[0] if hinted else options[3]), False, None
 
 
-SETUP_EMPTY = {"block": "", "codex-toml": "", "claude-hooks": "{}\n", "codex-hooks": "{}\n", "cursor-hooks": "{}\n"}
+SETUP_EMPTY = {"block": "", "codex-toml": "", "claude-hooks": "{}\n", "codex-hooks": "{}\n", "cursor-hooks": "{}\n",
+               "antigravity-hooks": "{}\n", "hermes-yaml": ""}
 #                 what a file setup makes from nothing holds once Studio Lock's text is out of it
 
 
 def setup_left_empty(fmt, text):
     """True if nothing but blank space (Markdown), or an empty object (JSON; a Cursor file's "version": 1 aside),
     is left."""
-    if fmt in ("block", "codex-toml") or fmt in SETUP_WHOLE:
+    if fmt in ("block", "codex-toml", "hermes-yaml") or fmt in SETUP_WHOLE:
         return not text.strip("\ufeff \t\r\n")
     try:
         root = setup_jparse(text)
@@ -25439,7 +26710,8 @@ def _setup_root(p, project=None):
     """The folder of p's tool (its config folder, or a project's .agents or .claude): empty folders up to and
     including it may go once setup's file there is removed; never above it."""
     roots = [_u(".claude"), _u(".agents"), _u(".cline"), _u("Documents", "Cline"), _codex_home(),
-             _u(".gemini"), _u(".cursor"), _copilot_home(), _u(".config", "opencode"), _u(".config", "amp")]
+             _u(".gemini"), _u(".cursor"), _copilot_home(), _u(".config", "opencode"), _u(".config", "amp"),
+             _openclaw_home(), _hermes_home()]
     if project:
         d = os.path.abspath(os.path.expanduser(project))
         roots += [os.path.join(d, ".agents"), os.path.join(d, ".claude")]
@@ -25659,6 +26931,9 @@ def setup_undo(chosen, dry_run=False, yes=False, out=None, project=None, service
           file=out)
     for p, what in done:
         print("  %s: %s" % (_shown(p), what), file=out)
+    if any(os.path.dirname(p) == _openclaw_plugin_dir() for p, _ in done):
+        print("If you linked Studio Lock's OpenClaw plugin, also run: openclaw plugins uninstall %s" %
+              OPENCLAW_PLUGIN_ID, file=out)
     kept = [p for p in _SETUP_KEPT_EMPTY if p in [d for d, _ in done]]
     if kept:
         print("These files now hold only an empty starter and stay (Studio Lock can't prove it made them, or they "
@@ -26314,21 +27589,9 @@ def _hook_input(seconds=2.0):
 
 
 def setup_heavy(command):
-    """The kind of a heavy command (test, build, ai, render) that doesn't go through Studio Lock, or None."""
-    if not isinstance(command, str) or re.search(r"studio[_-]lock", command, re.I):
-        return None
-    for seg in re.split(r"&&|\|\||[;|\n]", command[:4000]):
-        toks = seg.strip().split()
-        while toks and (re.match(r"^\w+=", toks[0]) or toks[0] in ("sudo", "time", "nice", "env", "exec", "command")):
-            toks = toks[1:]
-        if not toks:
-            continue
-        if (words(toks[:1]) or [""])[0] in SETUP_LIGHT:
-            continue
-        kind = infer_type(toks)
-        if kind in ("test", "build", "ai", "render"):
-            return kind
-    return None
+    """The kind of a heavy command (test, build, ai, render) that doesn't go through Studio Lock, or None: the route
+    hook's own reading of a command line (route_plan)."""
+    return route_plan(command, True, "studio_lock")["kind"]
 
 
 def hook_main(argv):
@@ -26365,8 +27628,8 @@ def hook_main(argv):
                                                                     "additionalContext": note}}) + "\n")
                 sys.stdout.flush()
             return 0
-        if event in ("claude-session-end", "codex-session-end"):
-            hook_session_end()
+        if event in ("claude-session-end", "codex-session-end", "claude-session-end-now", "codex-session-end-now"):
+            hook_session_end()                          # -now: the detached run route_session_end starts
             return 0
         if event == "cursor-session-start":
             sys.stdout.write(json.dumps({"additional_context": setup_guide()}) + "\n")
@@ -28369,6 +29632,8 @@ def main(argv=None):
                        "same command again later (or add --wait MINUTES, or --ticket). Any other exit code is the "
                        "command's own.")
     job_args(r, zero=True)
+    r.add_argument("--to-stderr", action="store_true", help="Studio Lock's own lines go to standard error, so the "
+                   "command's standard output is only its own (the route hook adds this; docs/HOOKS.md)")
     r.add_argument("--ticket", action="store_true", help="if it must wait, return at once (exit 75) with a ticket; "
                    "the job then runs by itself when its turn comes. Don't run it again; use `ticket status`")
     sr = sub.add_parser("start", help="queue a command and return at once with a ticket (exit 0)",
@@ -28611,6 +29876,7 @@ def main(argv=None):
         p_.allow_abbrev = False
     a = ap.parse_args(argv)
     OUT["json"] = bool(getattr(a, "json", False)) and a.cmd in ("run", "claim", "release", "start", "ticket")
+    OUT["stderr"] = bool(getattr(a, "to_stderr", False)) and a.cmd == "run"
     if getattr(a, "priority", None) in ("high", "urgent"):
         ap.error("--priority %s: an agent may set only low or normal. High and Urgent are the person's, with "
                  "`studio_lock priority set job NAME %s` in their own terminal" % (a.priority, a.priority))
