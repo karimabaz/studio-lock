@@ -30,7 +30,12 @@ the computer stays usable. Below, `studio_lock` stands for `python3 /path/to/stu
   PATH` (a local AI model the job loads, repeatable; only its size on disk is read), `--blocking none|step|project`
   (what waits on this job: nothing, your next step, or all your work in this project; it is checked, so say project
   only when you will start nothing else there meanwhile), `--flex WIDTH` (it may run that many cores wide to start
-  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`.
+  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`. For run size, also
+  `--scope file|module|package|suite`, `--tests N` (tests or targets asked for) and `--timeout MIN` (your own time
+  limit): information only, never used to order jobs, and Studio Lock never stops a job at its --timeout.
+- `studio_lock insights --run-size [--project P]` shows which run sizes (minutes, peak memory, scope, tests) passed
+  most often on this machine, per project and tool: information for sizing your own test and build runs, never a
+  rule.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
