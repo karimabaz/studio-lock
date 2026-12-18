@@ -440,6 +440,7 @@ class Command(Base):
         self.assertEqual((d["missing"], d["watch_only"]), ({}, True))
 
     def test_the_report_carries_live_heat_and_asks_the_card_only_when_booked(self):
+        self.board(holds=[])                            # a board, so `report` adds no note on stderr (integrations)
         code, out = self.cli("report", env={"STUDIO_LOCK_FAKE_HEAT": HOT})
         heat = json.loads(out)["live"]["heat"]
         self.assertEqual(heat["zone_c"], 71.0)

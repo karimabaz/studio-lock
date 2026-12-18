@@ -3,6 +3,7 @@ GB10, RTX Spark's N1X), Windows on Arm and x64 Python under emulation, Linux con
 systems without a systemd user manager, Windows Home, Apple Silicon desktops, and names and paths in any language.
 Run: python -m unittest discover tests. Each test uses a throwaway folder; nvidia-smi's answers are pinned from what
 NVIDIA documents for these machines and from real machines' output shape."""
+import datetime
 import json
 import math
 import os
@@ -137,6 +138,10 @@ class NvidiaSharedMemory(Base):
         ok, h = sl.try_book(cfg, "a", "chat", 5, os.getpid(), "ai", [], c, "run")
         self.assertTrue(ok, h)
         self.assertTrue(h.get("gpu_shared"))
+        b = sl.load_board()                                             # it has run its first minutes (job_fresh)
+        for x in b["holds"]:
+            x["started"] = sl.iso(sl.now() - datetime.timedelta(minutes=3))
+        sl.write_json(sl.board_path(), b)
         c2 = sl.job_cost(cfg, "b", "ai", "voice", [], gpu=True)
         ok, h2 = sl.try_book(cfg, "b", "voice", 5, os.getpid(), "ai", [], c2, "run")
         self.assertTrue(ok, h2)                                         # a second graphics job shares it too

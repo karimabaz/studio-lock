@@ -297,7 +297,8 @@ class OwnerGate(Base):
         t = lambda sec: studio_lock.iso(studio_lock.now() - datetime.timedelta(seconds=sec))
         b = {"version": 3, "down": {}, "holds": [
             {"id": "r1", "owner": "running", "job": "build", "type": "build", "resources": [], "cpu": 6, "mem_gb": 30,
-             "gpu": False, "started": t(0), "expected_minutes": 5, "pid": os.getpid(), "host": socket.gethostname()}],
+             "gpu": False, "started": t(180), "expected_minutes": 5, "pid": os.getpid(),   # past its first minutes
+             "host": socket.gethostname()}],
             "queue": [{"owner": "x", "job": "quick check", "type": "test", "resources": [], "cpu": 6, "mem_gb": 10,
                        "gpu": False, "since": t(60), "seen": t(seen_seconds_ago), "expected_minutes": 2,
                        "waiting_on_purpose": True}]}
