@@ -130,7 +130,7 @@ deciding anything. The route hook is described in full in [docs/HOOKS.md](HOOKS.
 | Tool | Event | What Studio Lock's hook does |
 |---|---|---|
 | Claude Code | `PreToolUse` (matcher `Bash`), timeout 5 s | The route hook: a heavy command (a build, test suite, render or local AI model) that doesn't already go through Studio Lock comes back as `studio_lock run -- <command>` (`updatedInput`, with no `permissionDecision`, so the person's permission rules and prompts still apply), with a short note for the agent. A command line it can't take apart is stopped once with the exact command to use; the same command asked again goes through. Light commands pass untouched. |
-| Claude Code | `SessionEnd`, timeout 1 s | Clears bookings whose processes are gone and places in line whose runners died (as any Studio Lock command does). It stops nothing. |
+| Claude Code | `SessionEnd`, timeout 1 s | Starts, as a detached process, the usual tidy-up: clears bookings whose processes are gone and places in line whose runners died (as any Studio Lock command does). It stops nothing, and the hook itself returns in about 45 ms. |
 | Codex | `PreToolUse` (matcher `^Bash$`), `SessionEnd` | The same (Codex takes a rewrite only with `permissionDecision: "allow"`). Codex runs a new or changed hook only after the person reviews it in `/hooks`. |
 | Antigravity | `PreToolUse` (matcher `^run_command$`) in `~/.gemini/config/hooks.json`, timeout 5 s | The route hook, answering with `overwrite` (`CommandLine`) and no decision. |
 | Hermes | `pre_tool_call` (matcher `^terminal$`) in `~/.hermes/config.yaml`, timeout 10 s | The route hook, answering `{"action": "modify"}`; only for Hermes's local terminal backend. Hermes asks the person once before it runs a new shell hook. |

@@ -11009,7 +11009,8 @@ TYPE_MINUTES = {"build": 15, "test": 10, "capture": 5, "render": 30, "ai": 20, "
 import hashlib, json, os, re, sys, time
 
 TEST_TOOLS = {"pytest", "jest", "vitest", "mocha", "unittest", "ctest", "phpunit", "rspec", "nextest"}
-BUILD_TOOLS = {"gradle", "gradlew", "xcodebuild", "msbuild", "make", "ninja", "cmake", "tsc", "webpack", "rollup"}
+BUILD_TOOLS = {"gradle", "gradlew", "xcodebuild", "msbuild", "make", "ninja", "cmake", "tsc", "webpack", "rollup", "mvn",
+               "mvnw"}
 AI_TOOLS = {"ollama", "comfy", "comfyui", "lms", "llama-server", "llama-cli"}
 RENDER_TOOLS = {"blender", "ffmpeg"}
 SETUP_LIGHT = {"git", "ls", "cat", "echo", "printf", "grep", "rg", "cd", "pwd", "mkdir", "rm", "cp", "mv", "head",
@@ -11042,6 +11043,7 @@ ROUTE_PLAIN = re.compile(r"^[A-Za-z0-9_./:\\+~=,-]+$")                     # a w
 ROUTE_SEEN_SECONDS = 1800       # a command the hook stopped once goes through as it is if asked again within this
 ROUTE_MAX_CHARS = 20000         # longer commands pass untouched
 ROUTE_TOOLS = ("claude", "codex", "antigravity", "openclaw", "hermes")
+ROUTE_SESSION_END = ("claude-session-end", "codex-session-end")   # the tidy-up hooks, run here too (route_session_end)
 ROUTE_RUN = " run --to-stderr -- "      # Studio Lock's own lines go to standard error: the job's output stays its own
 ROUTE_STEPS = "exit 75 means busy: read the reason it prints, do other work, then run the same command again later"
 
@@ -11629,6 +11631,21 @@ def route_codex_match(rule, text):
     return False
 
 
+def route_session_end(script, event):
+    """A session ended: Studio Lock's usual tidy-up (bookings whose processes are gone, places in line whose runners
+    died; it stops nothing) runs as its own process, detached, so the hook returns at once instead of loading the
+    whole of studio_lock.py inside the tool's 1-second limit. Nothing of the hook's input is passed on."""
+    import subprocess
+    if not script or not os.path.isfile(script):
+        return
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        kw["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000   # detached, own group, no window
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen([sys.executable, "-I", script, "hook", event + "-now", "studio-lock:setup"], **kw)
+
+
 def route_read(seconds=2.0):
     """Standard input as text (at most 4 MB kept; the rest is read and dropped so the tool's write never fails), read
     for at most `seconds`."""
@@ -11656,6 +11673,10 @@ def route_main(argv, script=None):
     tool = event[:-len("-route")] if event.endswith("-route") else ""
     cursor = False
     try:
+        if event in ROUTE_SESSION_END:
+            route_read(1.0)                             # read and dropped: the tool's write never fails
+            route_session_end(script or (sys.argv[1] if len(sys.argv) > 1 else ""), event)
+            return 0
         if tool not in ROUTE_TOOLS:
             return 0
         raw = route_read()
@@ -24769,12 +24790,12 @@ def _hook_entries(fmt, agent_state=True):
         out = [("PreToolUse", {"matcher": "Bash", "hooks": [
                    {"type": "command", "command": setup_route_command("claude-route"), "timeout": 5}]}),
                ("SessionEnd", {"hooks": [
-                   {"type": "command", "command": setup_hook_command("claude-session-end"), "timeout": 1}]})]
+                   {"type": "command", "command": setup_route_command("claude-session-end"), "timeout": 1}]})]
     elif fmt == "codex-hooks":
         out = [("PreToolUse", {"matcher": "^Bash$", "hooks": [
                    {"type": "command", "command": setup_route_command("codex-route"), "timeout": 5}]}),
                ("SessionEnd", {"hooks": [
-                   {"type": "command", "command": setup_hook_command("codex-session-end"), "timeout": 1}]})]
+                   {"type": "command", "command": setup_route_command("codex-session-end"), "timeout": 1}]})]
     elif fmt == "cursor-hooks":
         out = [("sessionStart", {"command": setup_hook_command("cursor-session-start"), "timeout": 5})]
     else:
@@ -27513,8 +27534,8 @@ def hook_main(argv):
                                                                     "additionalContext": note}}) + "\n")
                 sys.stdout.flush()
             return 0
-        if event in ("claude-session-end", "codex-session-end"):
-            hook_session_end()
+        if event in ("claude-session-end", "codex-session-end", "claude-session-end-now", "codex-session-end-now"):
+            hook_session_end()                          # -now: the detached run route_session_end starts
             return 0
         if event == "cursor-session-start":
             sys.stdout.write(json.dumps({"additional_context": setup_guide()}) + "\n")

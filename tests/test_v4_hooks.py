@@ -74,7 +74,7 @@ class Recognition(Base):
         for cmd in ("ls -la", "git status", "git commit -m 'fix the build test'", "cat test.log", "echo test",
                     "python3 -c \"print(1)\"", "npm install", "pip install torch", "cd build", "mkdir -p build",
                     "rm -rf build", "du -sh build", "test -d build && echo yes", "grep -r pytest .", "",
-                    "node server.js", "npm run lint"):
+                    "node server.js", "npm run lint", "emulator -avd Pixel_8", "adb install app.apk"):
             self.assertEqual(self.plan(cmd)["do"], "pass", cmd)
 
     def test_heavy_commands_are_rewritten_in_place(self):
@@ -87,6 +87,8 @@ class Recognition(Base):
             "npx playwright test --grep \"log in\"": "%s run --to-stderr -- npx playwright test --grep \"log in\"",
             "ffmpeg -i a.mp4 -c:v libx264 b.mp4": "%s run --to-stderr -- ffmpeg -i a.mp4 -c:v libx264 b.mp4",
             "ollama run llama3": "%s run --to-stderr -- ollama run llama3",
+            "mvn -q package": "%s run --to-stderr -- mvn -q package",
+            "./mvnw verify": "%s run --to-stderr -- ./mvnw verify",
             "cd app && CI=1 npm test 2>&1 | tail -5": "cd app && CI=1 %s run --to-stderr -- npm test 2>&1 | tail -5",
             "npm run build && npm test": "%s run --to-stderr -- npm run build && %s run --to-stderr -- npm test",
             "time -p make -j8": "time -p %s run --to-stderr -- make -j8",
@@ -352,6 +354,21 @@ class HookCommand(Base):
             self.assertEqual(p.stdout, "")
             self.assertIn("studio_lock: ", p.stderr)
 
+    def test_session_end_returns_fast_and_tidies_in_the_background(self):
+        data = {"hook_event_name": "SessionEnd", "session_id": "s", "reason": "exit"}
+        for event in ("claude-session-end", "codex-session-end"):
+            cmd = sl.setup_route_command(event)
+            self.assertEqual(sl.setup_hook_role(cmd), event)
+            with mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": self.sl_home}):
+                code, out, took = self.run_hook(event, data, command=cmd)
+            self.assertEqual((code, out), (0, ""), event)
+            self.assertLess(took, 0.9, event)           # the tools give SessionEnd 1 second
+        p = subprocess.run([sys.executable, "-I", sl.SCRIPT_FILE, "hook", "claude-session-end-now", sl.SETUP_MARK],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertEqual((p.returncode, p.stdout), (0, ""))   # the detached run itself
+        s = json.loads(json.dumps(sl._hook_entries("claude-hooks", False)))
+        self.assertIn("-I -S -c", [x for e, x in s if e == "SessionEnd"][0]["hooks"][0]["command"])
+
     def test_light_commands_are_fast(self):
         data = with_command(CLAUDE, "ls -la")
         self.run_hook("claude-route", data)
@@ -379,7 +396,7 @@ class HookCommand(Base):
         imports = set(re.findall(r"^\s*import ([\w, ]+)", section, re.M))
         for line in imports:
             for mod in line.split(","):
-                self.assertIn(mod.strip(), ("ast", "hashlib", "json", "os", "re", "sys", "time", "threading"))
+                self.assertIn(mod.strip(), ("ast", "hashlib", "json", "os", "re", "subprocess", "sys", "time", "threading"))
         self.assertTrue(names)
 
     def test_fails_open_with_a_missing_old_half_or_broken_studio_lock(self):

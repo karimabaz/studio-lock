@@ -42,7 +42,7 @@ The same rules `studio_lock run` uses to name a job's type (`infer_type`), appli
 
 - **test**: pytest, jest, vitest, mocha, unittest, ctest, phpunit, rspec, nextest, or a `test` word after the program
   (`npm test`, `cargo test`, `go test`, `npx playwright test`, `dotnet test`).
-- **build**: gradle, gradlew, xcodebuild, msbuild, make, ninja, cmake, tsc, webpack, rollup, or a `build`, `assemble`
+- **build**: gradle, gradlew, mvn, mvnw, xcodebuild, msbuild, make, ninja, cmake, tsc, webpack, rollup, or a `build`, `assemble`
   or `bundle` word after the program (`npm run build`, `cargo build`, `./gradlew assembleDebug`, `docker build`).
 - **ai**: ollama, ComfyUI, LM Studio, llama.cpp, and the catalog's local model, image and speech programs (vLLM,
   mlx_lm, whisper, Kokoro, Piper and others).
@@ -53,9 +53,9 @@ others in `SETUP_LIGHT`. A command that already names Studio Lock is never touch
 `catalog.json` are not routed by the hook (it reads only the built-in catalog, so it never has to load the rest of
 Studio Lock); `studio_lock run` still recognizes them.
 
-Not recognized as heavy today: launching a phone emulator (`emulator -avd ...`), `adb install`, `mvn`, and other
-programs outside these lists. Studio Lock already counts a booted emulator as heavy load on the machine; routing its
-launch through `run` would hold a booking for as long as the emulator stays open.
+Not routed by the hook: launching a phone emulator (`emulator -avd ...`) and `adb install`. They belong to named-device
+booking (signing out a phone or an emulator by name), a separate item; until then they run as written. Other
+programs outside these lists aren't routed either.
 
 ## How a command line is rewritten
 
@@ -82,20 +82,33 @@ command is rewritten (no `$`, `%`, `@`, `&`, `|`, `;`, `<`, `>`, parentheses or 
 once with the heavy part as its own command to run through Studio Lock. If Python's path has a space even in its
 short form, the hook can't write a command PowerShell and cmd will run, so it stops once and says what to do.
 
+## Checked how
+
+Each tool's part was checked against that tool's current documentation (and, for Codex and Hermes, its source code)
+and tested with stand-ins: hook input copied from the docs, the real hook command run the way each tool runs it, and
+the OpenClaw plugin run under Node with a stand-in for OpenClaw's SDK. None of it has been run live inside Claude Code,
+Codex, Antigravity, Hermes or OpenClaw yet.
+
 ## Claude Code
 
 - **Installed:** a `PreToolUse` entry (matcher `Bash`, timeout 5 s) in `~/.claude/settings.json`, beside Studio
-  Lock's other hooks. An earlier setup's `claude-pre-tool-use` entry (which only added a note) is replaced where it
+  Lock's other hooks. The `SessionEnd` hook (timeout 1 s) uses the same fast command: it starts Studio Lock's usual
+  tidy-up (bookings whose processes are gone) as a detached process and returns in about 45 ms (it took about 450 ms
+  when it loaded the whole file). Codex gets the same `SessionEnd` hook. An earlier setup's `claude-pre-tool-use` entry (which only added a note) is replaced where it
   stands.
 - **Answer:** `hookSpecificOutput.updatedInput` (the whole tool input, with only `command` changed) and
   `additionalContext`, and no `permissionDecision`. A stop is `permissionDecision: "deny"` with the reason.
 - **Can:** rewrite any Bash call the agent makes. **Can't:** see PowerShell tool calls (only `Bash` is matched).
   Inside Cursor, which also runs `~/.claude/settings.json` hooks, the hook does nothing (exit 1, "logged, the action
   proceeds").
-- **Mind:** Claude Code matches permission rules against the routed command. An `allow` rule written for the bare
-  command (`Bash(npm test *)`) no longer covers it, so in Manual mode a routed command may ask for permission where it
-  didn't before. In auto mode, Claude Code's page says a settings hook may change Bash calls; if auto mode denies a
-  changed call, Claude can send it again. Deny and ask rules: see "Steps aside" above.
+- **More permission prompts in Manual mode.** Claude Code matches permission rules against the routed command, and a
+  routed command starts with Python, not with the program the agent named. So an `allow` rule written for the bare
+  command (`Bash(npm test *)`) no longer covers it, and in Manual mode the routed command asks for permission where the
+  bare one didn't. Two ways out: add allow rules for the routed form (for example
+  `Bash(/usr/bin/python3 /home/you/studio-lock/studio_lock.py run --to-stderr -- npm test *)`, with your own paths), or
+  set `STUDIO_LOCK_HOOK=note` so the hook only reminds the agent and the command runs as written. In auto mode,
+  Claude Code's page says a settings hook may change Bash calls; if auto mode denies a changed call, Claude can send it
+  again. Deny and ask rules: see "Steps aside" above.
 - **Undo:** `studio_lock setup --undo --tool claude`.
 - **Sources:** [code.claude.com/docs/en/hooks](https://code.claude.com/docs/en/hooks) ("PreToolUse decision
   control", "PreToolUse updatedInput in auto mode"), [permissions](https://code.claude.com/docs/en/permissions),
@@ -111,6 +124,9 @@ short form, the hook can't write a command PowerShell and cmd will run, so it st
   studio_lock.py).
 - **Answer:** `permissionDecision: "allow"` with `updatedInput` (Codex accepts a rewrite only this way) and
   `additionalContext`. A stop is `permissionDecision: "deny"` with the reason.
+- **"allow" may still prompt:** Codex's docs don't say whether this `allow` skips its approvals. In its source it
+  carries only the rewrite, and approvals stay a separate step, so the routed command may still prompt under your own
+  approval settings and rules. This is unverified: it hasn't been run live.
 - **Can:** rewrite shell and unified exec calls (both match `Bash`). **Can't:** see `write_stdin` input to a command
   already running.
 - **Undo:** `studio_lock setup --undo --tool codex`.
