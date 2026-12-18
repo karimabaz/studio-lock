@@ -20,7 +20,7 @@ os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings coun
 
 def audit_rows(home):
     try:
-        with open(os.path.join(home, "audit.jsonl"), encoding="utf-8") as f:
+        with open(os.path.join(home + "-private", "audit.jsonl"), encoding="utf-8") as f:
             return [json.loads(x) for x in f]
     except OSError:
         return []
@@ -108,7 +108,7 @@ class Catalog(Base):
         self.assertEqual("VECLIB_MAXIMUM_THREADS" in sl.width_vars(), sys.platform == "darwin")
 
     def test_a_catalog_file_beside_the_config_extends_it_safely(self):
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [
             {"name": "mytool", "friendly": "My Tool", "category": "llm", "programs": ["mytool"], "ports": [7001],
              "knobs": ["MYTOOL_THREADS", "PATH", "LD_PRELOAD"], "list": ["mytool", "ps"],
              "unload": ["rm", "-rf", "x"]},
@@ -461,7 +461,7 @@ class RevertCheck(Base):
         self.assertIn("nothing to do", out)
         sl.write_json(os.path.join(self.home, "paused.json"), {"items": [{"hold": "h9", "owner": "a", "job": "j",
                                                                           "kind": "memory", "procs": [[1, 1, None]]}]})
-        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso()})
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso()})
         code, out = self.cli("revert-check", env=env)
         self.assertEqual(code, 1, out)
         self.assertIn("guard resume h9", out)
@@ -643,7 +643,7 @@ class Disk(Base):
         sl.write_json(os.path.join(man, "8b"), {"layers": [{"size": 4 * 2 ** 30}, {"size": 1000}]})
         old = time.time() - 40 * 86400
         os.utime(os.path.join(man, "8b"), (old, old))
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [{"name": "ollama", "models": [models]}]})
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [{"name": "ollama", "models": [models]}]})
         sl._TOOLS.clear()
         self.addCleanup(sl._TOOLS.clear)
         home = mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home})   # models: inside home

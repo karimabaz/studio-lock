@@ -27,6 +27,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-m2-")
         self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(shutil.rmtree, self.home + "-private", True)   # its private folder
         self.env = dict(os.environ, STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_CORES="16", STUDIO_LOCK_MEMORY_GB="64",
                         STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", PATH="", STUDIO_LOCK_WSL_FORWARD="0")
         for k in ["STUDIO_LOCK_CONFIG", "STUDIO_LOCK_OWNER", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_V4_OWNERS",

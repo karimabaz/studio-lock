@@ -31,6 +31,7 @@ import argparse
 import collections
 import datetime
 import errno
+import hashlib
 import json
 import math
 import os
@@ -239,8 +240,8 @@ def place(tmp, dest):
     except OSError:           # a file system without hard links
         with open(tmp, encoding="utf-8") as f:
             data = f.read()
-        fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY)   # safe-write: a new file (O_EXCL)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:   # safe-write: the O_EXCL file above
             f.write(data)
         os.remove(tmp)
 
@@ -257,15 +258,100 @@ def replace_retry(tmp, dest):
             time.sleep(0.05)
 
 
+# ---- writing in the shared folder: agents in a sandbox may write there, so a file or a folder may have been swapped
+# for a link (history.jsonl -> ~/.bashrc). Nothing Studio Lock writes there ever follows one: whole files are written
+# to a new temporary file and renamed into place (a rename replaces a link, never its target), appends open with
+# O_NOFOLLOW (Windows: no reparse point, the same file before and after opening) onto a regular file with one name,
+# and no folder on the way from a shared root may be a link or a junction. Every write-mode open in this file carries
+# a "safe-write" note saying which of these it is (tests/test_v4_sandboxes.py checks).
+
+def _link_like(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)   # a link, a junction
+
+
+def shared_roots():
+    """The shared folders agents may write: Studio Lock's home and the board's and history's folders."""
+    return [home_dir(), os.path.dirname(os.path.abspath(board_path())), os.path.dirname(os.path.abspath(history_path()))]
+
+
+def shared_dirs_ok(p):
+    """True unless a folder between a shared root and p (the root included) is a link or a junction. Paths are
+    compared as written, never through links."""
+    d = os.path.normcase(os.path.abspath(os.path.dirname(os.path.abspath(p))))
+    for r in shared_roots():
+        r = os.path.normcase(os.path.abspath(r))
+        if d != r and not d.startswith(r.rstrip(os.sep) + os.sep):
+            continue
+        parts = [r] + [x for x in d[len(r):].split(os.sep) if x]
+        cur = parts[0]
+        for i, x in enumerate(parts):
+            cur = cur if i == 0 else os.path.join(cur, x)
+            try:
+                if _link_like(os.lstat(cur)):
+                    return False
+            except FileNotFoundError:
+                break
+            except OSError:
+                return False
+    return True
+
+
+def _refuse(p, why):
+    raise OSError(errno.ELOOP, "Studio Lock won't write %s: %s" % (p, why), p)
+
+
+def safe_append_fd(p, opener=None):
+    """A file descriptor appending to p, a regular file with one name, never through a link (see the notes above).
+    opener: how to open it once checked (append_fd's shared append on Windows)."""
+    if not shared_dirs_ok(p):
+        _refuse(p, "a folder on the way is a link")
+    try:
+        pre = os.lstat(p)
+    except FileNotFoundError:
+        pre = None
+    if pre is not None and (_link_like(pre) or not stat.S_ISREG(pre.st_mode) or pre.st_nlink != 1):
+        _refuse(p, "it is a link or not a plain file")
+    fd = opener(p) if opener else os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) |
+                                         getattr(os, "O_BINARY", 0), 0o600)   # safe-write: checked append
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (hasattr(os, "getuid") and st.st_uid != os.getuid()) \
+                or (pre is not None and (st.st_ino, st.st_dev) != (pre.st_ino, pre.st_dev)):
+            _refuse(p, "it changed into something else while it was opened")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def write_bytes_safe(dest, data=b""):
+    """A whole file written in one go (a new temporary file, then a rename), never through a link; a stamp is
+    write_bytes_safe(p)."""
+    if not shared_dirs_ok(dest):
+        _refuse(dest, "a folder on the way is a link")
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600),
+                       "wb") as f:                      # safe-write: a new file (O_EXCL), renamed into place
+            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        replace_retry(tmp, dest)
+    except BaseException:
+        _remove_quiet(tmp)
+        raise
+
+
 def write_json(dest, data, readable=False):
     """Write a JSON file in one go (a temporary file, then a rename). Compact, except a file the person edits by hand
-    (the config: `readable`)."""
+    (the config: `readable`). Never through a link (see the notes above)."""
+    if not shared_dirs_ok(dest):
+        _refuse(dest, "a folder on the way is a link")
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp = dest + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
     text = json.dumps(data, indent=1) if readable else json.dumps(data, separators=(",", ":"))
     try:
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-            f.write(text)                               # this user's alone (0600)
+            f.write(text)                               # this user's alone (0600); safe-write: new file, renamed
         replace_retry(tmp, dest)
     except BaseException:
         try:
@@ -319,8 +405,7 @@ def sweep_tmp():
             except OSError:
                 pass
     try:
-        with open(mark, "w"):
-            pass
+        write_bytes_safe(mark)
     except OSError:
         pass
     return n
@@ -354,15 +439,14 @@ HISTORY_SCHEMA = 1     # every history row says which row shape it has; readers 
 def log_event(kind, **row):
     """One line in the shared history. Logging never breaks the lock."""
     row = {k: neutral(v) if k in REASON_KEYS else v for k, v in row.items()}
-    row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__, "schema": HISTORY_SCHEMA},
-               **row)
+    row = dict({"time": iso(), "kind": kind, "host": socket.gethostname(), "v": __version__, "schema": HISTORY_SCHEMA,
+                "split": 1}, **row)           # split: a build with the private folder (setup looks for older ones)
     if row.get("owner") is not None:                    # the kit's spelling, so its weekly summary counts v4 jobs
         row.setdefault("app", row["owner"])
         row.setdefault("resource", "pc")
     try:
         os.makedirs(home_dir(), exist_ok=True)
-        with os.fdopen(os.open(history_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a",
-                       encoding="utf-8") as f:
+        with os.fdopen(safe_append_fd(history_path()), "a", encoding="utf-8") as f:   # never through a link
             f.write(json.dumps(row) + "\n")
         if not os.environ.get("STUDIO_LOCK_HISTORY") and os.path.getsize(history_path()) > HISTORY_ROTATE_BYTES:
             rotate_history()                            # never another tool's history (the kit's): it isn't ours
@@ -440,10 +524,99 @@ def raw_config(p):
     return data
 
 
+CONFIG_GATES = ("legacy_pc_sheet",)     # a sheet that must be free before any job starts: on in either config counts
+
+
+def private_config_path():
+    return os.path.join(private_dir(), "config.json")
+
+
 def load_config(p):
+    """The config. Agents may write the shared config (and point --config or STUDIO_LOCK_CONFIG anywhere), so what
+    loosens a limit counts only from the person's config in the private folder: the shared one may only make the
+    computer look smaller (cores, memory_gb), keep more for the person (keep_cores, keep_memory_gb) and add sheets
+    that must be free (legacy_pc_sheet, a resource's legacy_sheet). Everything else (devices, notes) comes from it as
+    before."""
     cfg = json.loads(json.dumps(DEFAULTS))
     cfg.update(raw_config(p))
+    priv = None
+    try:
+        pp = private_config_path() if private_ready() else None
+    except PrivateUnsafe:
+        raise
+    except Exception:
+        pp = None
+    if pp and os.path.normcase(os.path.abspath(p)) != os.path.normcase(os.path.abspath(pp)):
+        try:
+            priv = raw_config(pp) if os.path.isfile(pp) else {}
+        except SystemExit:
+            priv = {}                                   # a broken private config: the defaults, never the shared one
+    if priv is not None:
+        cfg["_person_machine"] = dict(priv.get("machine") or {})
+        for k in CONFIG_GATES:
+            if priv.get(k):
+                cfg[k] = priv[k]
+        defaults = {"STUCK": STUCK_MINUTES, "LEFTOVER": LEFTOVER_IDLE_MINUTES, "TICKET_WAIT": TICKET_WAIT_SECONDS}
+        for k, (way, default) in CONFIG_LIMITS.items():
+            shared_v = cfg.pop(k, None)
+            if default is None and way != "on" and priv.get(k) is None:
+                cfg[k] = None
+                if k == "encoders" and shared_v is not None:
+                    cfg[k] = encoder_cap(None, shared_v)   # fewer than the cards' engines, or the engines
+                else:
+                    cfg["_shared_" + k] = shared_v
+                continue
+            cfg[k] = config_limit(way, shared_v, priv.get(k), defaults.get(default))
+        cfg["resources"] = config_resources(cfg.get("resources") or {}, priv.get("resources") or {})
     return cfg
+
+
+# What each limit means for the person: "min" (a smaller value holds agents back more: fewer encoders at once,
+# leftovers stopped sooner, shorter waits), "max" (a larger one does: more disk kept free, a job counted stuck later,
+# so others start beside it later), "on" (true holds them back: worker counts sized to the share). The shared config may only move a limit that way from the person's value (the private
+# config), or from the default when the person set none.
+CONFIG_LIMITS = {"encoders": ("min", None), "disk_floor_gb": ("max", None), "stuck_minutes": ("max", "STUCK"),
+                 "leftover_idle_minutes": ("min", "LEFTOVER"), "ticket_wait_seconds": ("min", "TICKET_WAIT"),
+                 "width": ("on", None)}
+# encoders and disk_floor_gb have no fixed default (the cards' engines, 5% of the drive): with no value of the
+# person's, a shared value is kept apart ("_shared_" + the name) and counts only where it is tighter (encoder_cap,
+# disk_floor).
+
+
+def config_limit(way, shared, person, default):
+    """One limit: the person's value (or the default) moved only the tighter way by the shared value."""
+    def num(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0 else None
+    if way == "on":
+        if person is False:
+            return False                                # only the person turns a sizing off
+        return None if person is None else person
+    base, got = num(person), num(shared)
+    base = base if base is not None else default
+    if got is None or base is None:
+        return base
+    return min(base, got) if way == "min" else max(base, got)
+
+
+def config_resources(shared, person):
+    """Devices and tools, as the shared config lists them (found devices are added and forgotten there). For each,
+    the person's config and Studio Lock's own catalog keep their gpu mark, the words that find its processes and
+    the person's sheet: the shared config may add a mark or words, never take one away."""
+    out = {}
+    builtin = {c["name"]: c for c in CATALOG}
+    for name in shared:                                 # the list itself is the shared one (found devices come and
+        s_, p_, c_ = dict(shared.get(name) or {}), dict(person.get(name) or {}), builtin.get(name) or {}   # go)
+        r = s_
+        if p_.get("legacy_sheet"):
+            r["legacy_sheet"] = p_["legacy_sheet"]      # the person's sheet can't be swapped for another
+        if p_.get("gpu") or c_.get("gpu") or s_.get("gpu"):
+            r["gpu"] = True
+        words = [w for src in (c_.get("processes"), p_.get("processes"), s_.get("processes")) for w in (src or [])
+                 if isinstance(w, str)]
+        if words:
+            r["processes"] = sorted(set(words), key=words.index)
+        out[name] = r
+    return out
 
 
 def list_processes():
@@ -1319,7 +1492,7 @@ def _hw_lock():
     for _ in range(2):
         try:
             os.makedirs(home_dir(), exist_ok=True)
-            os.close(os.open(lp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            os.close(os.open(lp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))   # safe-write: O_EXCL
             return True
         except FileExistsError:
             try:
@@ -1500,8 +1673,7 @@ def detect_due(cp, who=""):
         pass
     try:
         os.makedirs(home_dir(), exist_ok=True)
-        with open(stamp, "w", encoding="utf-8") as f:
-            f.write(cp)
+        write_bytes_safe(stamp, cp)
     except OSError:
         pass
     return True
@@ -2798,7 +2970,8 @@ def _machine_id_new(p):
     tmp = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
+                       encoding="utf-8") as f:          # safe-write: a new file (O_EXCL), linked into place
             json.dump({"id": nid, "created": iso()}, f)
         try:
             os.link(tmp, p)                             # fails if another process made it first: theirs wins
@@ -2832,15 +3005,26 @@ def machine(cfg, v4=False, present=False):
     so the processor is never left idle while jobs want it. `present` (the person is at the computer) only adds the
     "would make it unresponsive" processor check for new heavy starts (busy_cpu); running jobs are never touched."""
     m = cfg.get("machine") or {}
-    cores = int(os.environ.get("STUDIO_LOCK_CORES") or m.get("cores") or usable_cores())
-    mem = float(os.environ.get("STUDIO_LOCK_MEMORY_GB") or m.get("memory_gb") or _mem()[0] or 8)
+    pm = cfg.get("_person_machine")                     # the person's config: present once the private folder is
+    if pm is None:                                      # older layout, or the person's own config itself
+        pm, m = m, {}
+    cores = int(os.environ.get("STUDIO_LOCK_CORES") or pm.get("cores") or usable_cores())
+    mem = float(os.environ.get("STUDIO_LOCK_MEMORY_GB") or pm.get("memory_gb") or _mem()[0] or 8)
+    if m.get("cores"):                                  # the shared config only ever makes it smaller
+        cores = min(cores, int(m["cores"]))
+    if m.get("memory_gb"):
+        mem = min(mem, float(m["memory_gb"]))
     if v4:
         floor = memory_floor(mem)
         return {"cores": cores, "memory_gb": round(mem, 1), "keep_cores": 0, "keep_memory_gb": floor,
                 "budget_cores": cores, "budget_memory_gb": max(1.0, round(mem - floor, 1)), "floor_gb": floor,
                 "busy_cpu": PRESENT_BUSY_CPU if present else None, "present": bool(present)}
-    keep_c = int(m.get("keep_cores", max(1, round(cores * 0.25))))
-    keep_m = float(m.get("keep_memory_gb", max(4.0, round(mem * 0.25))))
+    keep_c = int(pm.get("keep_cores", max(1, round(cores * 0.25))))
+    keep_m = float(pm.get("keep_memory_gb", max(4.0, round(mem * 0.25))))
+    if "keep_cores" in m:                               # and only ever keeps more for the person
+        keep_c = max(keep_c, int(m["keep_cores"]))
+    if "keep_memory_gb" in m:
+        keep_m = max(keep_m, float(m["keep_memory_gb"]))
     return {"cores": cores, "memory_gb": round(mem, 1), "keep_cores": keep_c, "keep_memory_gb": keep_m,
             "budget_cores": max(1, cores - keep_c), "budget_memory_gb": max(1.0, round(mem - keep_m, 1)),
             "busy_cpu": BUSY_CPU, "present": False}
@@ -2976,7 +3160,7 @@ class BoardLock:
         m, deadline = self.path + ".break", time.time() + wait
         while True:
             try:
-                os.close(os.open(m, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                os.close(os.open(m, os.O_CREAT | os.O_EXCL | os.O_WRONLY))   # safe-write: O_EXCL
                 return m
             except FileExistsError:
                 try:
@@ -3038,7 +3222,8 @@ class BoardLock:
         while True:
             tmp = self.path + ".new.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
             try:
-                with open(tmp, "w", encoding="utf-8") as f:
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
+                               encoding="utf-8") as f:   # safe-write: a new file (O_EXCL)
                     f.write(self.token)
                 place(tmp, self.path)
                 _HELD[(self.path, threading.get_ident())] = self.token
@@ -3241,11 +3426,15 @@ MODE_RANK = {"normal": 0, "using": 1, "paused": 2}
 
 
 def mode_files():
-    """Where the person's switch lives: mode.json, plus the internal kit's studio_owner.json (the file
-    STUDIO_LOCK_OWNER_FILE names), so the kit, its admin board and Studio Lock 4 share one switch. The kit's file is
-    remembered beside the board when the person runs one of their own confirmed commands from a shell that has the
-    variable, so a later command from a shell without it (break the glass, restore) still reaches the kit."""
-    return [path("mode.json")] + [p for p in [owner_file()] if p]
+    """Where the person's switch lives: mode.json in the private folder; the shared mode.json in the home (agents may
+    write it, so like every file here it only ever counts when it is stricter: see mode_now); and the internal kit's
+    studio_owner.json (the file STUDIO_LOCK_OWNER_FILE names), so the kit, its admin board and Studio Lock 4 share one
+    switch. The kit's file is remembered in the private folder when the person runs one of their own confirmed
+    commands from a shell that has the variable, so a later command from a shell without it (break the glass,
+    restore) still reaches the kit."""
+    own = path("mode.json")
+    first = private_file("mode.json", own)
+    return [first] + [p for p in [own if own != first else None, owner_file()] if p]
 
 
 def _owner_file_ok(p):
@@ -3257,7 +3446,7 @@ def _owner_file_ok(p):
 def owner_file():
     """The kit's owner file: STUDIO_LOCK_OWNER_FILE, else the one remembered beside the board, else the service's."""
     env = os.environ.get("STUDIO_LOCK_OWNER_FILE")
-    senv = (_read_json(path("service-env.json"), {}) or {}).get("env")
+    senv = (_read_json(service_env_file(), {}) or {}).get("env")
     got = env or (_read_json(person_path("owner-file.json"), {}) or {}).get("path") or (
         senv.get("STUDIO_LOCK_OWNER_FILE") if isinstance(senv, dict) else None)
     return got if isinstance(got, str) and _owner_file_ok(got) else None
@@ -3314,7 +3503,7 @@ def _dashboard_key_kept():
         return ""
     _DASH_KEY_SLOT[:] = [was]                           # a later restart hands over under the same name: on Windows
                                                         # the first starter restarts with this name again
-    p = path("dashboard.key.%s" % was)
+    p = private_file("dashboard.key.%s" % was, path("dashboard.key.%s" % was))
     d = _read_json(p) or {}
     key = str(d.get("key") or "") if isinstance(d, dict) else ""
     last = d.get("last") if isinstance(d, dict) else None
@@ -3500,7 +3689,7 @@ class ScreenAsk:
         for _ in range(2):
             try:
                 os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)   # safe-write: O_EXCL
             except FileExistsError:
                 if not ScreenAsk.stale(p):
                     return None
@@ -3508,7 +3697,7 @@ class ScreenAsk:
                 continue
             except OSError:
                 return None
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:   # safe-write: the O_EXCL file above
                 json.dump({"pid": os.getpid(), "ticket": ticket, "until": time.time() + MODE_ASK_SECONDS + 30}, f)
             return ticket
         return None
@@ -3601,8 +3790,8 @@ class mode_lock:
         while True:
             try:
                 os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)   # safe-write: O_EXCL
+                with os.fdopen(fd, "w", encoding="utf-8") as f:   # safe-write: the O_EXCL file above
                     json.dump({"pid": os.getpid(), "ticket": ticket, "at": time.time()}, f)
                 self.mine = ticket
                 break
@@ -3647,7 +3836,10 @@ def _set_mode(mode, hours=None, by="command line", failed=None, until=None):
         try:
             if i == 0:
                 os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as f:
+            if not shared_dirs_ok(p):
+                _refuse(p, "a folder on the way is a link")
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
+                           encoding="utf-8") as f:       # safe-write: a new file (O_EXCL), renamed into place
                 json.dump(o, f)
             replace_retry(tmp, p)
         except OSError as e:
@@ -4037,7 +4229,7 @@ def rotate_history():
     hp = history_path()
     flag = hp + ".rotating"
     try:
-        os.close(os.open(flag, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        os.close(os.open(flag, os.O_CREAT | os.O_EXCL | os.O_WRONLY))   # safe-write: O_EXCL
     except OSError:
         try:
             if time.time() - os.path.getmtime(flag) > 120:
@@ -6626,7 +6818,7 @@ def _out_file(name):
         except OSError:
             pass
     p = os.path.join(d, "%d-%s.%s" % (os.getpid(), uuid.uuid4().hex[:8], name))
-    return p, os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+    return p, os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")   # safe-write: O_EXCL
 
 
 def job_env(token=None, width=None):
@@ -7601,7 +7793,7 @@ def dashboard_settings_check(d):
 
 def dashboard_settings():
     """Kept per computer, in a private file in Studio Lock's home (never synced anywhere)."""
-    return dashboard_settings_check(_read_json(path("dashboard-settings.json"), None)) or \
+    return dashboard_settings_check(_read_json(private_file("dashboard-settings.json", path("dashboard-settings.json")), None)) or \
         json.loads(json.dumps(DASH_DEFAULT))
 
 
@@ -7838,7 +8030,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 if got is None:
                     return self.send(400, '{"error":"views, cards, density and theme only, from the known choices"}')
                 try:
-                    write_json(path("dashboard-settings.json"), got)
+                    write_json(private_file("dashboard-settings.json", path("dashboard-settings.json")), got)
                 except OSError as e:
                     return self.send(507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)}))
                 return self.send(200, json.dumps(got))
@@ -7963,7 +8155,7 @@ def dashboard(cfg_path, port, open_browser):
                 server.shutdown()
                 server.server_close()
                 slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
-                keep = path("dashboard.key.%s" % slot)          # in a private file, never the environment
+                keep = private_file("dashboard.key.%s" % slot, path("dashboard.key.%s" % slot))   # never the environment
                 write_json(keep, {"key": token})        # (other programs can read an environment)
                 phone.close()                           # a pairing's QR code lives only in this process
                 restart(drop=("--open",), STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
@@ -8145,7 +8337,7 @@ def open_log(p, limit=DASH_LOG_MAX):
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) |
-                     getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0), 0o600)
+                     getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0), 0o600)   # safe-write: checked append
     except OSError:
         return None
     try:
@@ -9170,8 +9362,8 @@ def shortcut_write(plan, write=None):
         os.makedirs(os.path.dirname(f), exist_ok=True)
         tmp = os.path.join(os.path.dirname(f), ".%s.%s.tmp" % (os.path.basename(f), uuid.uuid4().hex))
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        try:   # safe-write: O_EXCL and O_NOFOLLOW, a fresh name
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:   # safe-write: the O_EXCL file above
                 fh.write(text)
             os.chmod(tmp, mode)
             os.replace(tmp, f)
@@ -9372,7 +9564,7 @@ def private_files():
     d = home_dir()
     try:
         if os.path.normcase(d) == os.path.normcase(os.path.abspath(os.path.expanduser("~/.studio-lock"))) and \
-                os.stat(d).st_uid == os.getuid() and os.stat(d).st_mode & 0o077:
+                not os.path.islink(d) and os.stat(d).st_uid == os.getuid() and os.stat(d).st_mode & 0o077:
             os.chmod(d, 0o700)
     except (OSError, AttributeError):
         pass
@@ -9443,17 +9635,20 @@ SCRIPT_FILE = os.path.abspath(__file__)
 # Studio Lock starts itself again (a ticket's runner, the memory guard's helper, a restart on a changed file, the
 # service, the Windows side from WSL) through this one line rather than by path: Python then reuses this file's
 # compiled copy instead of compiling all of it again, about 110 ms and 30 MB less per process. The compiled copy is
-# kept in Studio Lock's own home (pycache), never beside the file: the file often sits in someone's project folder,
-# and Studio Lock leaves nothing in it. The
-# current folder is dropped from sys.path before anything is imported and the file's own folder goes first, so the
+# kept in Studio Lock's private folder (pycache; none until that folder exists), never beside the file (it often sits
+# in someone's project folder, and Studio Lock leaves nothing in it) and never in the shared folder agents may write
+# (the service and hooks load it, outside every sandbox), and none for a board folder that sits directly on a drive.
+# The current folder is dropped from sys.path before anything is imported and the file's own folder goes first, so the
 # module name can only be this file; if it resolves to anything else (or the file isn't named like a module), the
 # file runs by path as before. The interpreter's own flags (-X utf8) are kept for a later restart.
 SELF_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.')]; "
              "import os, runpy, importlib.util; p = os.path.abspath(sys.argv[1]); d, f = os.path.split(p); "
              "h = os.path.abspath(os.path.expanduser(os.environ.get('STUDIO_LOCK_HOME') or '~/.studio-lock')); "
-             "[os.makedirs(x, 0o700, exist_ok=True) for x in (h, os.path.join(h, 'pycache'))] if not getattr(sys, "
-             "'pycache_prefix', None) and os.path.isdir(os.path.dirname(h)) else None; "
-             "sys.pycache_prefix = getattr(sys, 'pycache_prefix', None) or os.path.join(h, 'pycache'); "
+             "q = os.path.dirname(os.path.abspath(os.environ.get('STUDIO_LOCK_BOARD') or os.path.join(h, 'board.json'"
+             "))); r, t = os.path.split(q); q = os.path.join(r, t + '-private') if t else os.path.join(q, "
+             "'.studio-lock-private'); sys.pycache_prefix = os.path.join(q, 'pycache') if os.path.isdir(q) and not "
+             "os.path.islink(q) and os.path.dirname(r) != r else None; "
+             "sys.dont_write_bytecode = sys.dont_write_bytecode or not sys.pycache_prefix; "
              "m = f[:-3] if f.endswith('.py') and f[:-3].isidentifier() else None; sys.path.insert(0, d); "
              "s = importlib.util.find_spec(m) if m else None; same = bool(s and s.origin and "
              "os.path.normcase(os.path.realpath(s.origin)) == os.path.normcase(os.path.realpath(p))); "
@@ -9461,6 +9656,12 @@ SELF_BOOT = ("import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.
              "sys.orig_argv = (o[:o.index('-c')] if '-c' in o else [sys.executable]) + sys.argv; "
              "runpy.run_module(m, run_name='__main__', alter_sys=True) if same else "
              "runpy.run_path(p, run_name='__main__')")
+
+
+def boot_cache_dir():
+    """Where the boot line keeps the compiled copy of this file: the private folder's pycache. Never the shared
+    folder: a compiled copy planted there would run in the service and in hooks, outside every agent's sandbox."""
+    return os.path.join(private_dir(), "pycache")
 
 
 def compile_for_boot():
@@ -9472,10 +9673,15 @@ def compile_for_boot():
     try:
         import importlib.util
         import py_compile
-        if getattr(sys, "pycache_prefix", None) is None:
-            for d in (home_dir(), path("pycache")):    # in the home, this user's alone like the rest
-                os.makedirs(d, 0o700, exist_ok=True)
-            sys.pycache_prefix = path("pycache")        # the same place the boot line uses
+        got = getattr(sys, "pycache_prefix", None)
+        if got and any(_inside(got, r) for r in (home_dir(), os.path.dirname(os.path.abspath(board_path())))):
+            sys.pycache_prefix = got = None             # inherited into a shared folder: never kept or loaded there
+        if got is None:
+            os.makedirs(home_dir(), 0o700, exist_ok=True)   # this user's alone, made before anything else in it
+            if not private_ready():                     # only ever in the private folder: the service and hooks
+                return                                  # load it, outside every agent's sandbox
+            os.makedirs(boot_cache_dir(), 0o700, exist_ok=True)
+            sys.pycache_prefix = boot_cache_dir()       # the same place the boot line uses
         cfile = importlib.util.cache_from_source(SCRIPT_FILE)
         with open(SCRIPT_FILE, "rb") as f:
             want = importlib.util.source_hash(f.read())
@@ -9965,7 +10171,7 @@ def lean_start(argv):
     if not (name.endswith(".py") and name[:-3].isidentifier()):
         return
     try:
-        if sys.dont_write_bytecode and not os.path.isdir(path("pycache")):
+        if sys.dont_write_bytecode and not os.path.isdir(boot_cache_dir()):
             return                                      # no compiled copy is kept: nothing to gain
         o = list(sys.orig_argv)
         flags = o[1:len(o) - len(sys.argv)]
@@ -10025,8 +10231,7 @@ def _handback():
         pid, start, nonce = me.split(":")
         if int(pid) != os.getppid() or str(pid_start(int(pid))) != start or not re.match(r"^[0-9a-f]{16}$", nonce):
             return                                      # its starter is gone (or a stray value): restart as usual
-        with open(path("handback-" + nonce), "w"):
-            pass
+        write_bytes_safe(path("handback-" + nonce))
     except (ValueError, OSError):
         return
     sys.stdout.flush()
@@ -11130,7 +11335,7 @@ def _job_tag_key():
             os.makedirs(os.path.dirname(p), exist_ok=True)
             tmp = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
             with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-                f.write(secrets.token_hex(32).encode("ascii"))
+                f.write(secrets.token_hex(32).encode("ascii"))   # safe-write: O_EXCL, linked into place
             place(tmp, p)                               # never over a key another process just made
         except FileExistsError:
             pass
@@ -11474,9 +11679,418 @@ def _canon(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+# ---- the private folder: the person's own files, kept out of the folder agents may write
+# An agent in a sandbox (Codex, Claude Code) may write only the folders the sandbox allows, so setup adds Studio Lock's
+# shared folder (the board, tickets, history) to that list. The person's own files can't live there: the key that signs
+# their settings, their priorities, the lockdown, Phone link, the mode they set, the service's settings and the
+# compiled copy of this file that the service and hooks load (all read by processes outside any sandbox). They live in
+# the private folder: the board's folder with "-private" added (~/.studio-lock-private for ~/.studio-lock; the kit's
+# C:\B7Dev-private for C:\B7Dev), a sibling, never inside the shared folder, and found from the board's place, so an
+# agent can't choose a private folder of its own for the same board. Until it exists (an older Studio Lock made these
+# files), they are read where they were; the first Studio Lock process that can make it moves them in, once.
+
+PRIVATE_FILES = ("person.key", "priorities.json", "lockdown.json", "owner-file.json", "phones.json",
+                 "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json")   # they were beside the board
+PRIVATE_HOME_FILES = ("dashboard-settings.json", "service-env.json", "service-task.xml")   # they were in the home
+PRIVATE_COPIED = ("mode.json", "config.json", "catalog.json")   # copied: the shared ones stay, and count only where
+#                                                                  they are stricter (mode_now, load_config, tools)
+SPLIT_MARK = "studio-lock-private-folder-1"   # in this file's text: a Studio Lock 4 build without it is older
+_PRIVATE_TRIED = set()
+_PRIVATE_LOCK = threading.Lock()
+_PRIVATE_DRY = []           # a dry run: the private folder isn't made, and its paths are shown as they would be
+_PRIVATE_SAFE = {}          # private folder -> (time checked, why it isn't safe or None)
+
+
+class PrivateUnsafe(Exception):
+    """The private folder is there but isn't safe (a link, someone else's, writable by others): nothing that
+    depends on the person's files goes on. Not an OSError, so no "can't read it, use the default" path swallows it."""
+
+
+_WSEC = {}
+
+
+def _win_sec():
+    """advapi32, kernel32, shell32 and ole32 (own handles, so their argument types are set here and nowhere else),
+    with every argument and result typed: a pointer is passed whole, never cut to 32 bits."""
+    if _WSEC:
+        return _WSEC
+    import ctypes
+    from ctypes import wintypes as w
+    a = ctypes.WinDLL("advapi32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    sh = ctypes.WinDLL("shell32")
+    ole = ctypes.WinDLL("ole32")
+    P, PP = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    for fn, args, res in (
+            (k.GetCurrentProcess, [], w.HANDLE), (k.CloseHandle, [w.HANDLE], w.BOOL), (k.LocalFree, [P], P),
+            (k.CreateDirectoryW, [w.LPCWSTR, P], w.BOOL),
+            (a.OpenProcessToken, [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)], w.BOOL),
+            (a.GetTokenInformation, [w.HANDLE, ctypes.c_int, P, w.DWORD, ctypes.POINTER(w.DWORD)], w.BOOL),
+            (a.ConvertSidToStringSidW, [P, ctypes.POINTER(w.LPWSTR)], w.BOOL),
+            (a.GetNamedSecurityInfoW, [w.LPCWSTR, ctypes.c_int, w.DWORD, PP, PP, PP, PP, PP], w.DWORD),
+            (a.GetAce, [P, w.DWORD, PP], w.BOOL),
+            (a.ConvertStringSecurityDescriptorToSecurityDescriptorW, [w.LPCWSTR, w.DWORD, PP, P], w.BOOL),
+            (sh.SHGetKnownFolderPath, [P, w.DWORD, w.HANDLE, ctypes.POINTER(w.LPWSTR)], ctypes.c_long),
+            (ole.CoTaskMemFree, [P], None)):
+        fn.argtypes, fn.restype = args, res
+    _WSEC.update(ctypes=ctypes, w=w, a=a, k=k, sh=sh, ole=ole)
+    return _WSEC
+
+
+def _win_known_folder(guid):
+    """Windows: a known folder's path from the system itself (never from an environment variable), or None."""
+    try:
+        x = _win_sec()
+        ctypes, w = x["ctypes"], x["w"]
+        g = uuid.UUID(guid).bytes_le
+        buf = ctypes.create_string_buffer(g, 16)
+        out = w.LPWSTR()
+        if x["sh"].SHGetKnownFolderPath(ctypes.cast(buf, ctypes.c_void_p), 0, None, ctypes.byref(out)) != 0:
+            return None
+        try:
+            return out.value
+        finally:
+            x["ole"].CoTaskMemFree(ctypes.cast(out, ctypes.c_void_p))
+    except Exception:
+        return None
+
+
+def private_dir():
+    r"""The person's private folder, found from the board's place (so an agent can't choose one of its own for the
+    same board): the board's folder with "-private" added, beside it (~/.studio-lock-private). On Windows, when that
+    would sit directly on a drive (the kit's C:\B7Dev), where every signed-in user may make and change folders, it
+    is in the person's own profile instead: Local AppData\Studio Lock\private\<folder>-<8 hex of its path>."""
+    return private_dir_for(board_path())
+
+
+def private_dir_for(board_file):
+    """private_dir for the board at board_file (the bench watches every board it knows, and each one's files)."""
+    d = os.path.dirname(os.path.abspath(board_file))
+    head, tail = os.path.split(d)
+    if IS_WIN and (not tail or os.path.splitdrive(head)[1] in ("\\", "/", "")):
+        base = _win_known_folder("F1B32785-6FBA-4FCF-9D55-7B8E7F157091")   # FOLDERID_LocalAppData
+        if not base:                                    # never a folder on the drive itself instead
+            raise PrivateUnsafe("Windows didn't say where this user's Local AppData folder is, and the board's folder "
+                                "%s sits directly on a drive, where any signed-in user may make folders; Studio Lock "
+                                "won't keep the person's files there" % d)
+        key = hashlib.sha1(os.path.normcase(d).encode("utf-8")).hexdigest()[:8]
+        return os.path.join(base, "Studio Lock", "private", "%s-%s" % (tail or "drive", key))
+    return os.path.join(head, tail + "-private") if tail else os.path.join(d, ".studio-lock-private")
+
+
+def _win_sid_text(psid):
+    """A SID (a pointer) as text, or None."""
+    x = _win_sec()
+    ctypes = x["ctypes"]
+    s = x["w"].LPWSTR()
+    if not x["a"].ConvertSidToStringSidW(ctypes.c_void_p(psid) if isinstance(psid, int) else psid,
+                                         ctypes.byref(s)):
+        return None
+    try:
+        return s.value
+    finally:
+        x["k"].LocalFree(ctypes.cast(s, ctypes.c_void_p))
+
+
+def _win_user_sid():
+    """Windows: this process's user SID as text (S-1-5-21-...), or None."""
+    try:
+        x = _win_sec()
+        ctypes, w, a, k = x["ctypes"], x["w"], x["a"], x["k"]
+        tok = w.HANDLE()
+        if not a.OpenProcessToken(k.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):   # TOKEN_QUERY
+            return None
+        try:
+            n = w.DWORD()
+            a.GetTokenInformation(tok, 1, None, 0, ctypes.byref(n))                # TokenUser
+            buf = ctypes.create_string_buffer(n.value)
+            if not a.GetTokenInformation(tok, 1, ctypes.cast(buf, ctypes.c_void_p), n, ctypes.byref(n)):
+                return None
+            return _win_sid_text(ctypes.c_void_p.from_buffer(buf).value)
+        finally:
+            k.CloseHandle(tok)
+    except Exception:
+        return None
+
+
+WIN_TRUSTED_SIDS = ("S-1-5-18", "S-1-5-32-544")      # SYSTEM, Administrators
+WIN_WRITE_BITS = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
+
+
+def _win_folder_problem(p):
+    """Windows: why the folder's owner or access list lets someone else in, or None. Its owner must be this user (or
+    Administrators), and no allow entry may give anyone but this user, SYSTEM or Administrators a way to write."""
+    try:
+        x = _win_sec()
+        ctypes, w, a = x["ctypes"], x["w"], x["a"]
+        owner, dacl, sd = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        if a.GetNamedSecurityInfoW(p, 1, 0x1 | 0x4, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+                                   ctypes.byref(sd)) != 0:                     # SE_FILE_OBJECT; OWNER, DACL
+            return "its access list can't be read"
+        try:
+            me = _win_user_sid()
+            who = _win_sid_text(owner.value)
+            if not me or who not in (me,) + WIN_TRUSTED_SIDS[1:]:
+                return "it belongs to someone else (%s)" % who
+            if not dacl.value:
+                return "it has no access list (everyone may write it)"
+
+            class ACL(ctypes.Structure):
+                _fields_ = [("rev", ctypes.c_ubyte), ("pad", ctypes.c_ubyte), ("size", w.WORD),
+                            ("count", w.WORD), ("pad2", w.WORD)]
+
+            class ACE(ctypes.Structure):
+                _fields_ = [("type", ctypes.c_ubyte), ("flags", ctypes.c_ubyte), ("size", w.WORD),
+                            ("mask", w.DWORD), ("sid", w.DWORD)]
+            acl = ACL.from_address(dacl.value)
+            for i in range(acl.count):
+                ace = ctypes.c_void_p()
+                if not a.GetAce(dacl, i, ctypes.byref(ace)):
+                    return "its access list can't be read"
+                e = ACE.from_address(ace.value)
+                off = win_ace_sid_offset(ctypes.string_at(ace.value, e.size))
+                if off is None:
+                    continue
+                sid = _win_sid_text(ace.value + off)
+                if sid not in (me,) + WIN_TRUSTED_SIDS:
+                    return "%s may write it" % sid
+            return None
+        finally:
+            x["k"].LocalFree(sd)
+    except Exception as e:
+        return "its access list can't be read (%s: %s)" % (type(e).__name__, e)
+
+
+def win_ace_sid_offset(raw):
+    """For one Windows access entry (its bytes): where its SID starts, if it is an allow entry that applies to the
+    folder itself and lets someone write; else None. Plain and callback allow entries (types 0 and 9) hold the SID
+    right after the mask; object allow entries (5 and 11) hold flags, then up to two GUIDs, then the SID."""
+    if len(raw) < 8:
+        return None
+    kind, flags, mask = raw[0], raw[1], int.from_bytes(raw[4:8], "little")
+    if kind not in (0, 5, 9, 11) or flags & 0x8 or not mask & WIN_WRITE_BITS:    # 0x8: inherit only
+        return None
+    if kind in (0, 9):
+        return 8
+    if len(raw) < 12:
+        return None
+    of = int.from_bytes(raw[8:12], "little")
+    return 12 + 16 * (of & 1) + 16 * ((of >> 1) & 1)
+
+
+def private_problem(pd=None):
+    """Why the private folder can't be trusted, or None: it must be a real folder (never a link or a junction),
+    belong to this user and be writable by no one else (POSIX: owner and mode; Windows: owner and access list)."""
+    pd = pd or private_dir()
+    try:
+        st = os.lstat(pd)
+    except OSError:
+        return "it can't be read"
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:   # a link, a junction
+        return "it is a link"
+    if not stat.S_ISDIR(st.st_mode):
+        return "it isn't a folder"
+    if os.name == "nt":                                 # the real system (tests may stand in for Windows elsewhere)
+        return _win_folder_problem(pd)
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return "it belongs to another user"
+    if st.st_mode & 0o022:
+        return "others may write it (mode %o)" % stat.S_IMODE(st.st_mode)
+    return None
+
+
+def private_safe(pd):
+    """Checks the private folder (at most every 2 seconds per process); raises PrivateUnsafe if it isn't safe."""
+    t, why = _PRIVATE_SAFE.get(pd, (0.0, None))
+    if not 0 <= time.time() - t < 2:
+        why = private_problem(pd)
+        _PRIVATE_SAFE[pd] = (time.time(), why)
+    if why:
+        raise PrivateUnsafe("Studio Lock's private folder %s isn't safe: %s. Nothing that depends on the person's "
+                            "own settings goes on until it is fixed (remove it, and the next command from your own "
+                            "terminal makes it again)." % (pd, why))
+
+
+def private_ready():
+    """True when the private folder exists and is safe (made now, with the person's files moved in, if this process
+    can). A folder that is there but not safe raises PrivateUnsafe: never a fallback to the shared folder."""
+    pd = private_dir()
+    if not os.path.lexists(pd):
+        with _PRIVATE_LOCK:                             # another thread of this process waits for the move
+            if pd not in _PRIVATE_TRIED and not _PRIVATE_DRY:
+                _PRIVATE_TRIED.add(pd)
+                try:
+                    migrate_private()
+                except Exception as e:                  # never fatal: the files stay where they were
+                    log_event("private_folder_failed", why="%s: %s" % (type(e).__name__, e))
+    if not os.path.lexists(pd):
+        return False
+    private_safe(pd)
+    return True
+
+
+def private_peek(name, before):
+    """Like private_file, without making the private folder (for a plan that is only shown or compared)."""
+    return os.path.join(private_dir(), name) if _PRIVATE_DRY or os.path.isdir(private_dir()) else before
+
+
+def private_file(name, before):
+    """name in the private folder once it exists, else where an older Studio Lock kept it (`before`)."""
+    return os.path.join(private_dir(), name) if _PRIVATE_DRY or private_ready() else before
+
+
+def _read_plain(p, limit=None):
+    """A regular file's bytes (never through a link), or None."""
+    limit = READ_MAX_BYTES if limit is None else limit
+    try:
+        if os.path.islink(p) or not os.path.isfile(p):
+            return None
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+                return None
+            return f.read()
+    except OSError:
+        return None
+
+
+def make_private_folder(p):
+    """Makes a folder only this user can use: 0700 off Windows; on Windows with a protected access list (this user,
+    SYSTEM and Administrators, nothing inherited from the drive or the folder above), set as it is made."""
+    if os.name != "nt":
+        os.mkdir(p, 0o700)
+        return
+    x = _win_sec()
+    ctypes, w = x["ctypes"], x["w"]
+    me = _win_user_sid()
+    if not me:
+        raise OSError("this user's id can't be read, so a private folder can't be made")
+    sddl = "O:%sD:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" % (me, me)
+    sd = ctypes.c_void_p()
+    if not x["a"].ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+        raise OSError("a private access list can't be made (error %d)" % ctypes.get_last_error())
+
+    class SA(ctypes.Structure):
+        _fields_ = [("n", w.DWORD), ("sd", ctypes.c_void_p), ("inherit", w.BOOL)]
+    try:
+        sa = SA(ctypes.sizeof(SA), sd, False)
+        if not x["k"].CreateDirectoryW(p, ctypes.addressof(sa)):
+            raise OSError(ctypes.get_last_error(), "the private folder can't be made", p)
+    finally:
+        x["k"].LocalFree(sd)
+
+
+def migrate_private():
+    """Make the private folder and move the person's files in, once. The folder is built under a temporary name and
+    renamed into place in one step, so every process sees either the old places (folder missing) or the new folder
+    with every file in it. Files are copied first; an old copy is removed only after the rename and only if it is
+    still exactly what was copied. The guard's allow flags on the board become guard-allow.json. The old compiled
+    copy in the shared folder (pycache) is removed: an older boot line would load it outside every sandbox."""
+    pd = private_dir()
+    if os.path.lexists(pd):
+        return False
+    os.makedirs(os.path.dirname(pd), exist_ok=True)     # Windows: Local AppData\Studio Lock\private
+    bd = os.path.dirname(os.path.abspath(board_path()))
+    moves = [(os.path.join(bd, n), n) for n in PRIVATE_FILES] + [(path(n), n) for n in PRIVATE_HOME_FILES]
+    copies = [(path(n), n) for n in PRIVATE_COPIED]
+    tmp = "%s.new.%d.%s" % (pd, os.getpid(), uuid.uuid4().hex[:6])
+    make_private_folder(tmp)
+    why = private_problem(tmp)
+    if why:                                             # made, yet not private: never used
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise OSError("the new private folder isn't private: %s" % why)
+    got = []
+    try:
+        allow = sorted(h["id"] for h in load_board()["holds"] if h.get("guard_allow") and h.get("id"))
+    except Exception:
+        allow = []
+    try:
+        for src, n in moves + copies:
+            data = _read_plain(src)
+            if n == "guard-allow.json" and allow:
+                old = (json.loads(data.decode("utf-8")) if data else {}).get("holds") if data else None
+                data = json.dumps({"holds": sorted(set(allow) | set(x for x in old or [] if isinstance(x, str)))
+                                   }).encode("utf-8")
+            if data is None:
+                continue
+            with os.fdopen(os.open(os.path.join(tmp, n), os.O_WRONLY | os.O_CREAT | os.O_EXCL |   # safe-write
+                                   getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
+                f.write(data)
+            got.append((src, n, data))
+        with os.fdopen(os.open(os.path.join(tmp, "made"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
+                       encoding="utf-8") as f:          # safe-write: O_EXCL in the new private folder
+            f.write(iso())
+        rec = _read_plain(os.path.join(path("setup"), "manifest.json"))
+        if rec is not None:                             # setup's record comes along (a copy: the old one is left)
+            os.mkdir(os.path.join(tmp, "setup"), 0o700)
+            with os.fdopen(os.open(os.path.join(tmp, "setup", "manifest.json"), os.O_WRONLY | os.O_CREAT |
+                                   os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as f:   # safe-write: O_EXCL
+                f.write(rec)
+        if allow and "guard-allow.json" not in [n for _, n, _ in got]:
+            with os.fdopen(os.open(os.path.join(tmp, "guard-allow.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL |  # safe-write
+                                   getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
+                f.write(json.dumps({"holds": allow}).encode("utf-8"))
+        os.rename(tmp, pd)
+    except (OSError, ValueError, AttributeError):
+        shutil.rmtree(tmp, ignore_errors=True)
+        return False
+    for src, n, data in got:
+        if n not in PRIVATE_COPIED and _read_plain(src) == data:   # unchanged since it was copied: it goes
+            _remove_quiet(src)
+    if allow:
+        try:
+            with BoardLock():
+                b = load_board()
+                for h in b["holds"]:
+                    h.pop("guard_allow", None)
+                save_board(b)
+        except (BoardError, OSError):
+            pass
+    remove_old_pycache()
+    moved = [n for _, n, _ in got if n not in PRIVATE_COPIED]
+    if moved or allow:
+        log_event("private_folder", moved=moved or None, guard_allow=len(allow) or None)
+    return True
+
+
+def remove_old_pycache():
+    """Removes the compiled copies an older Studio Lock kept in the shared folder (<home>/pycache): only .pyc files,
+    then the empty folders. True when none is left."""
+    d = path("pycache")
+    if not os.path.lexists(d):
+        return True
+    if os.path.islink(d):
+        _remove_quiet(d)
+        return not os.path.lexists(d)
+    for root, dirs, files in os.walk(d, topdown=False):
+        for f in files:
+            _remove_quiet(os.path.join(root, f))
+        for x in dirs:
+            try:
+                os.rmdir(os.path.join(root, x))
+            except OSError:
+                pass
+    try:
+        os.rmdir(d)
+    except OSError:
+        pass
+    return not os.path.lexists(d)
+
+
+def guard_allowed():
+    """The bookings the person said the memory guard may never pause (`guard allow`)."""
+    got = (_read_json(person_path("guard-allow.json"), {}) or {}).get("holds")
+    return set(x for x in got if isinstance(x, str)) if isinstance(got, list) else set()
+
+
 def person_path(name):
-    """The person's files sit beside the board, so pointing STUDIO_LOCK_HOME somewhere new doesn't give an agent a
-    settings file of its own for the same board."""
+    """The person's files: in the private folder (see private_dir) once it exists; before that, beside the board, as
+    an older Studio Lock kept them. Either way they follow the board, so pointing STUDIO_LOCK_HOME somewhere new
+    doesn't give an agent a settings file of its own for the same board. Other names (the guard's state, which jobs'
+    own guards write) stay beside the board, in the shared folder."""
+    if name in PRIVATE_FILES and private_ready():
+        return os.path.join(private_dir(), name)
     return os.path.join(os.path.dirname(os.path.abspath(board_path())), name)
 
 
@@ -11490,12 +12104,27 @@ def person_key(create=False):
             return None
     os.makedirs(os.path.dirname(p), exist_ok=True)
     try:
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as f:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # safe-write: O_EXCL
+        with os.fdopen(fd, "wb") as f:                  # safe-write: the O_EXCL file above
             f.write(secrets.token_hex(32).encode("ascii"))
     except FileExistsError:
         pass
     return person_key()
+
+
+def person_key_hidden():
+    """True when person.key is there but this process may not read it (a sandbox's read rule), in a private folder
+    that is safe: what is in that folder can only have been written outside every sandbox."""
+    p = person_path("person.key")
+    if not private_ready() or not os.path.lexists(p):
+        return False
+    try:
+        with open(p, "rb") as f:
+            return not f.read().strip()                 # a sandbox may show an empty file in its place
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def load_priorities():
@@ -11512,6 +12141,9 @@ def load_priorities():
     if isinstance(data, dict) and key and hmac.compare_digest(
             str(raw.get("sig")), hmac.new(key, _canon(data), "sha256").hexdigest()):
         return {"data": data, "ignored": None}
+    if isinstance(data, dict) and key is None and person_key_hidden():
+        return {"data": data, "ignored": None}           # a sandbox hides person.key (Claude Code's denyRead): the
+    #                                                      file is the person's anyway, in a folder no sandbox writes
     return {"data": {}, "ignored": "priorities.json was changed outside Studio Lock, so it is ignored (Auto, no "
                                    "settings of yours). Set them again with `studio_lock priority` in your own "
                                    "terminal."}
@@ -11598,7 +12230,7 @@ def _ask_tty(prompt, seconds, tty, check_terminal, stop=None):
     """A line typed at this terminal within `seconds` (in the foreground, with check_terminal), or None; also None
     as soon as `stop` (an Event) is set."""
     import select
-    fd = os.open(tty, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    fd = os.open(tty, os.O_RDWR | getattr(os, "O_NOCTTY", 0))   # safe-write: the terminal, not a file
     try:
         if check_terminal and (not os.isatty(fd) or os.tcgetpgrp(fd) != os.getpgrp()):
             return None
@@ -12010,6 +12642,8 @@ def ticket_file(tid, ext="json"):
         raise ValueError("%r is not a ticket id (they look like t1a2b3c4d)" % tid)
     d = path("tickets")
     os.makedirs(d, exist_ok=True)
+    if not shared_dirs_ok(os.path.join(d, "x")):        # tickets/ (or the home) turned into a link: never used
+        _refuse(d, "it or a folder above it is a link")
     if not IS_WIN:
         try:
             os.chmod(d, 0o700)
@@ -12125,8 +12759,7 @@ def prune_tickets():
     except OSError:
         pass
     try:
-        with open(stamp, "w"):
-            pass
+        write_bytes_safe(stamp)
     except OSError:
         pass
     state = {}
@@ -12254,7 +12887,11 @@ def append_fd(p):
     on POSIX; on Windows a handle with only append access (there O_APPEND is emulated per process, so a ticket's job
     and its runner would overwrite each other's lines)."""
     if not IS_WIN:
-        return os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        return safe_append_fd(p)
+    return safe_append_fd(p, _win_append_fd)
+
+
+def _win_append_fd(p):
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -12262,7 +12899,8 @@ def append_fd(p):
     k.CreateFileW.restype = wintypes.HANDLE
     k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
                               wintypes.DWORD, wintypes.HANDLE]
-    h = k.CreateFileW(p, 0x0004 | 0x0080 | 0x00100000, 0x7, None, 4, 0x80, None)   # append, attributes, sync; open
+    h = k.CreateFileW(p, 0x0004 | 0x0080 | 0x00100000, 0x7, None, 4, 0x80 | 0x00200000, None)   # safe-write: append
+    #                                     only, never through a reparse point (FILE_FLAG_OPEN_REPARSE_POINT; checked)
     if not h or h == wintypes.HANDLE(-1).value:
         raise OSError("can't open %s for appending (error %d)" % (p, ctypes.get_last_error()))
     return msvcrt.open_osfhandle(h, os.O_APPEND | os.O_WRONLY)
@@ -12552,12 +13190,20 @@ def cap_log(p, most=TICKET_LOG_MAX, keep=TICKET_LOG_KEEP):
     try:
         if not p or os.path.getsize(p) <= most:
             return False
-        with open(p, "rb") as f:
-            f.seek(-keep, 2)
-            tail = f.read()
-        with open(p + ".1", "wb") as f:
-            f.write(tail)
-        os.truncate(p, 0)
+        fd = safe_append_fd(p)                          # never a link (a log turned into ~/.bashrc stays alone)
+        try:
+            rd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+            try:
+                if (os.fstat(rd).st_ino, os.fstat(rd).st_dev) != (os.fstat(fd).st_ino, os.fstat(fd).st_dev):
+                    return False
+                os.lseek(rd, -keep, 2)
+                tail = os.read(rd, keep)
+            finally:
+                os.close(rd)
+            write_bytes_safe(p + ".1", tail)
+            os.ftruncate(fd, 0)
+        finally:
+            os.close(fd)
         return True
     except OSError:
         return False
@@ -12601,8 +13247,7 @@ def ticket_status(tid, wait=0.0, cap=TICKET_WAIT_SECONDS):
     while ticket_check(t).get("state") in TICKET_LIVE and time.time() < end:
         if time.time() - touched > 30:                  # an agent waits on it: it ranks a little higher
             try:
-                with open(ticket_file(tid, "waiting"), "w"):
-                    pass
+                write_bytes_safe(ticket_file(tid, "waiting"))
             except OSError:
                 pass
             touched = time.time()
@@ -12660,8 +13305,7 @@ def ticket_cancel(tid):
                    "you must" % t.get("job_pid"))
     if t["state"] != "waiting":
         return t, "it is already %s" % t["state"]
-    with open(ticket_file(tid, "cancel"), "w"):
-        pass
+    write_bytes_safe(ticket_file(tid, "cancel"))
     end = time.time() + 15
     while time.time() < end:
         t = ticket_check(read_ticket(tid) or t)
@@ -13047,7 +13691,7 @@ def observe_until(cfg=None, pr=None):
         return iso(t)
     try:
         os.makedirs(home_dir(), exist_ok=True)
-        os.close(os.open(path("observe-ended-%s" % _sig(iso(t))), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        os.close(os.open(path("observe-ended-%s" % _sig(iso(t))), os.O_CREAT | os.O_EXCL | os.O_WRONLY))   # safe-write
         audit("observe", "observe-only ended as planned (%s); Studio Lock now acts by itself" % iso(t), until=iso(t))
         log_event("observe_ended", until=iso(t))
     except OSError:
@@ -13060,20 +13704,25 @@ def audit(action, text, done=True, **row):
     row = {k: (redact(neutral(v) if k in REASON_KEYS else v) if isinstance(v, str) else v) for k, v in row.items()
            if v is not None}
     row = dict({"time": iso(), "action": action, "done": bool(done), "what": redact(neutral(text))}, **row)
-    try:
-        p = person_path("audit.jsonl")
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        if os.path.exists(p) and os.path.getsize(p) > AUDIT_ROTATE_BYTES:
-            try:
-                with BoardLock(p + ".lock", wait=2):     # two processes never rotate it twice (losing the first)
-                    if os.path.getsize(p) > AUDIT_ROTATE_BYTES:
-                        replace_retry(p, p + ".1")
-            except (BoardError, OSError):
-                pass
-        with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
-    except OSError:
-        pass
+    own = person_path("audit.jsonl")
+    shared = os.path.join(os.path.dirname(os.path.abspath(board_path())), "audit.jsonl")
+    for p in [own] + ([shared] if shared != own else []):   # an agent in a sandbox can't write the private folder:
+        try:                                                  # its line goes beside the board, where it was before
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            if os.path.exists(p) and os.path.getsize(p) > AUDIT_ROTATE_BYTES:
+                try:
+                    with BoardLock(p + ".lock", wait=2):     # two processes never rotate it twice (losing the first)
+                        if os.path.getsize(p) > AUDIT_ROTATE_BYTES:
+                            replace_retry(p, p + ".1")
+                except (BoardError, OSError):
+                    pass
+            if os.path.islink(p):
+                continue                                     # never through a link
+            with os.fdopen(safe_append_fd(p), "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+            return
+        except OSError:
+            continue
 
 
 def audit_once(action, text, minutes=10):
@@ -13176,7 +13825,7 @@ def service_alive(d=None):
 def _beat(started):
     me = os.getpid()
     write_json(path("service.json"), {"pid": me, "start": pid_start(me), "host": socket.gethostname(), "beat": iso(),
-                                      "started": started, "v": __version__})
+                                      "started": started, "v": __version__, "split": 1})
 
 
 def service_pass(cfg):
@@ -13201,16 +13850,48 @@ def service_pass(cfg):
             ticket_note(t, got)
 
 
-SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg)), ("cleanup", lambda cfg: leftovers_now(cfg)),
+SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg, service=True)), ("cleanup", lambda cfg: leftovers_now(cfg)),
                  ("rest_heat", lambda cfg: heat_rest_tick(cfg))]
 
 
+def service_env_trusted(env_file, env):
+    """True if the service may take its settings from env_file: the file must be in the private folder of the board
+    those settings name (no sandbox may write there), never in a shared folder (Studio Lock's home or the board's,
+    history's or config's folder, before or after the settings)."""
+    def shared():
+        return [home_dir(), os.path.dirname(os.path.abspath(board_path())),
+                os.path.dirname(os.path.abspath(history_path())), os.path.dirname(os.path.abspath(config_path()))]
+    before = shared()
+    keep = {k: os.environ.get(k) for k in SERVICE_ENV}
+    try:
+        os.environ.update(env)
+        after, pd = shared(), private_dir()
+    finally:
+        for k, v in keep.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    d = os.path.dirname(os.path.abspath(env_file))
+    if any(_inside(d, r) for r in before + after):
+        return False
+    return os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.realpath(pd)) and not \
+        private_problem(pd)
+
+
 def service_run(env_file=None, seconds=None):
-    """`service run`: the loop, in the foreground. One per computer and user; a second one exits at once."""
+    """`service run`: the loop, in the foreground. One per computer and user; a second one exits at once. Its
+    settings file counts only from the private folder (see service_env_trusted)."""
     if env_file:
         env = (_read_json(env_file, {}) or {}).get("env")
-        os.environ.update({k: str(v) for k, v in (env if isinstance(env, dict) else {}).items()
-                           if k in SERVICE_ENV and isinstance(v, str)})
+        env = {k: str(v) for k, v in (env if isinstance(env, dict) else {}).items()
+               if k in SERVICE_ENV and isinstance(v, str)}
+        if service_env_trusted(env_file, env):
+            os.environ.update(env)
+        else:
+            log_event("service_env_ignored", why="its settings file isn't in the private folder")
+            print("studio_lock: the service's settings file %s isn't in Studio Lock's private folder, so it was "
+                  "ignored (`studio_lock setup` or `service install` puts it there)." % env_file, flush=True)
     started, was = iso(), os.environ.get("STUDIO_LOCK_SERVICE_PID", "")
     _streams_ok(path("service.log"))
     try:
@@ -13225,7 +13906,7 @@ def service_run(env_file=None, seconds=None):
         print("studio_lock: the service couldn't start (%s). Run it again in a moment." % e)
         return 1
     log_event("service", action="started", pid=os.getpid())
-    guard_tick(force=True, startup=True)                # a crash never leaves a job paused that needn't be
+    guard_tick(force=True, startup=True, service=True)  # a crash never leaves a job paused that needn't be
     phone = PhoneHost(None, "service").start()          # opens nothing while Phone link is off
     page = ServicePage()                                # opens the dashboard's port only when it is asked for
     page.resume(was)
@@ -13310,7 +13991,7 @@ def service_plan(env_file, py=None, script=None):
   <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions>
 </Task>
 """ % (_xml(user), _xml(user), _xml(args[0]), _xml(subprocess.list2cmdline(args[1:])))
-        f = path("service-task.xml")
+        f = private_peek("service-task.xml", path("service-task.xml"))
         return {"file": f, "text": text, "encoding": "utf-16", "where": "a Scheduled Task named %r" % SERVICE_TASK,
                 "command": args[0], "arguments": subprocess.list2cmdline(args[1:]),
                 "install": [["schtasks", "/Create", "/TN", SERVICE_TASK, "/XML", f, "/F"],
@@ -13349,7 +14030,7 @@ def service_plan(env_file, py=None, script=None):
 
 
 def service_command(a):
-    env_file = path("service-env.json")
+    env_file = service_env_file()
     if a.action == "run":
         return service_run(a.env_file, a.seconds)
     why = service_unavailable() if a.action == "install" and not a.dry_run else None
@@ -13419,12 +14100,21 @@ def service_run_commands(cmds):
     return bad
 
 
+def service_env_file():
+    """The service's settings (the STUDIO_LOCK_* variables it runs with): in the private folder, since the service
+    runs outside every agent's sandbox. An older Studio Lock kept them in the home."""
+    return private_file("service-env.json", path("service-env.json"))
+
+
 def service_install(plan, env_file):
     """Writes the service's definition and registers it with the system; the problems, if any."""
     write_json(env_file, {"env": {k: os.environ[k] for k in SERVICE_ENV if os.environ.get(k)}})
+    for old in (path("service-env.json"), path("service-task.xml")):    # an older Studio Lock's, in the shared folder
+        if os.path.normcase(os.path.abspath(old)) not in (os.path.normcase(os.path.abspath(env_file)),
+                                                          os.path.normcase(os.path.abspath(plan["file"]))):
+            _remove_quiet(old)
     os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
-    with open(plan["file"], "w", encoding=plan.get("encoding", "utf-8")) as f:
-        f.write(plan["text"])
+    write_bytes_safe(plan["file"], plan["text"].encode(plan.get("encoding", "utf-8")))
     return service_run_commands(plan["install"])
 
 
@@ -13752,9 +14442,9 @@ def write_out(dest, text):
         else:
             if os.path.lexists(dest) and not os.path.isfile(dest):
                 raise OSError("%s is there and isn't an ordinary file" % dest)
-            fd = os.open(os.path.join(folder, tmp), flags, 0o600)
+            fd = os.open(os.path.join(folder, tmp), flags, 0o600)   # safe-write: O_EXCL in the checked folder
         created = True                                  # only a file this call made is ever removed
-        with os.fdopen(fd, "wb") as f:
+        with os.fdopen(fd, "wb") as f:   # safe-write: the O_EXCL file above
             if not IS_WIN:
                 os.fchmod(f.fileno(), 0o666 & ~_UMASK.get("job", 0o022))
             f.write(text.encode("utf-8"))
@@ -13836,9 +14526,9 @@ def _write_private(dest, text):
     created = False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)   # safe-write: O_EXCL and O_NOFOLLOW, a fresh name
         created = True                                  # something planted at the temporary name is left alone
-        with os.fdopen(fd, "wb") as f:
+        with os.fdopen(fd, "wb") as f:   # safe-write: the O_EXCL file above
             f.write(text.encode("utf-8"))
         replace_retry(tmp, dest)
         created = False
@@ -13911,7 +14601,7 @@ def old_integrations_notice():
     mark = person_path("integrations-notice")
     if os.path.lexists(old) and not os.path.lexists(mark):
         try:
-            os.close(os.open(mark, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            os.close(os.open(mark, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))   # safe-write: O_EXCL
         except OSError:
             return
         print("studio_lock: note: %s is from an earlier build and is no longer used (Studio Lock runs no integration "
@@ -13998,11 +14688,13 @@ CATALOG_COMMANDS = ("list", "unload", "stop", "remove")
 
 
 def tools():
-    """The catalog: the built-in table plus catalog.json beside the config. Read again when that file changes; a bad
+    """The catalog: the built-in table plus the person's catalog.json (in the private folder once it exists; before
+    that, beside the config). Agents may write the shared folder, and the catalog decides what counts as a tool, its
+    ports, models and width knobs, so a catalog.json there is never read. Read again when that file changes; a bad
     entry is skipped (and the history says why), never fatal. catalog.json may add tools and give names, categories,
     programs, ports, models and width knobs; commands (list, unload, stop, remove) come only from the built-in table,
     and a built-in tool that has one keeps its own programs, so no file can make Studio Lock run something else."""
-    cp = os.path.join(os.path.dirname(os.path.abspath(config_path())), "catalog.json")
+    cp = private_peek("catalog.json", os.path.join(os.path.dirname(os.path.abspath(config_path())), "catalog.json"))
     try:
         key = (cp, os.path.getmtime(cp))
     except OSError:
@@ -14593,12 +15285,17 @@ def encoder_auto(a, command):
         a.resources = list(a.resources or []) + ["encoder"]
 
 
-def encoder_cap(given=None):
-    """How many jobs may use a video encoder at once: "encoders" in the config, else the engines readable, else 1."""
+def encoder_cap(given=None, shared=None):
+    """How many jobs may use a video encoder at once: "encoders" in the config, else the engines readable, else 1.
+    shared: a shared config's value when the person set none: it counts only when it is fewer."""
     try:
-        return max(1, int(given))
+        got = max(1, int(given))
     except (TypeError, ValueError):
-        return max(1, gpu_cards().get("encoders") or 1)
+        got = max(1, gpu_cards().get("encoders") or 1)
+    try:
+        return min(got, max(1, int(shared)))
+    except (TypeError, ValueError):
+        return got
 
 
 def one_at_a_time(names, m=None):
@@ -14651,11 +15348,16 @@ def disk_state(where=None):
 
 def disk_floor(cfg, ds):
     """The free space that always stays: disk_floor_gb in the config, else 5% of the drive, at least 5 GB and at
-    most 20 GB (5% of a big drive would hold back far more than any job needs)."""
+    most 20 GB (5% of a big drive would hold back far more than any job needs). A shared config's value counts only
+    when it keeps more (see load_config)."""
     try:
-        return float(cfg["disk_floor_gb"])
+        got = float(cfg["disk_floor_gb"])
     except (KeyError, TypeError, ValueError):
-        return min(max(DISK_FLOOR[0], DISK_FLOOR[1] * ds["total_gb"]), DISK_FLOOR[2])
+        got = min(max(DISK_FLOOR[0], DISK_FLOOR[1] * ds["total_gb"]), DISK_FLOOR[2])
+    try:
+        return max(got, float(cfg.get("_shared_disk_floor_gb")))
+    except (TypeError, ValueError):
+        return got
 
 
 def disk_refusal(cfg, b, c, where=None):
@@ -15211,7 +15913,7 @@ def jobserver_lease(cores):
             if not stat.S_ISFIFO(s.st_mode) or s.st_uid != os.getuid():
                 return None
             r = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-            w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)   # safe-write: checked above (a FIFO, this user's)
             d = _read_json(path("jobserver.json"), {}) or {}
             holders = [x for x in d.get("holders") or [] if not proc_gone(x[0], x[1])]
             if not holders:                             # nobody holds it: start the pool full
@@ -15742,18 +16444,35 @@ def _relief(t, b, st, obs, tnow):
             log_event("guard_relief", tool=name, why="%s: %s" % (type(e).__name__, e))
 
 
-def guard_tick(force=False, startup=False, cfg=None):
+_GUARD_OWN = {}      # the service's own last look (in its memory: a file agents may write never holds it back)
+
+
+def guard_tick(force=False, startup=False, cfg=None, service=False):
     """One look by the memory guard (at most every 2 seconds, by whichever Studio Lock process gets there first).
-    Returns its state, or None when another process is looking right now or something went wrong."""
+    Returns its state, or None when another process is looking right now or something went wrong. The service
+    (service=True) keeps its own pace in memory and looks even while the shared guard.lock is held: a fresh time or
+    a held lock in the shared folder, which agents may write, never stops the service's guard."""
+    if service:
+        if not force and 0 <= time.time() - _GUARD_OWN.get("t", 0.0) < GUARD_TICK_SECONDS:
+            return None
+        _GUARD_OWN["t"] = time.time()
+        force = True
     if not force:                                       # looked at a moment ago: no lock, no file written
         st = _read_json(person_path("guard.json"), {}) or {}
         if 0 <= time.time() - (_num(st.get("t")) or 0.0) < GUARD_TICK_SECONDS:
             return st
     try:
-        with BoardLock(person_path("guard.lock"), wait=1):
-            st, marks = _guard_tick(force, startup, cfg)
-    except BoardError:
-        return None
+        try:
+            with BoardLock(person_path("guard.lock"), wait=1):
+                st, marks = _guard_tick(force, startup, cfg, own=service)
+        except BoardError:
+            if not service:
+                return None
+            log_event("guard_lock_busy", why="the service looked without the shared lock")
+            st, marks = _guard_tick(force, startup, cfg, own=True)
+        if service:
+            _GUARD_OWN["st"] = dict(st or {})
+            _GUARD_OWN["paused"] = [x for x in paused_items() if x.get("procs")]
     except Exception as e:                              # the guard never breaks a booking or a job
         log_event("guard_skipped", why="%s: %s" % (type(e).__name__, e))
         return None
@@ -15763,9 +16482,11 @@ def guard_tick(force=False, startup=False, cfg=None):
     return st
 
 
-def _guard_tick(force, startup, cfg):
+def _guard_tick(force, startup, cfg, own=False):
+    """One look. own (the service): its state (the pressure bucket, job trees, the times) and the jobs it paused
+    are kept in its memory; the shared guard.json and paused.json, which agents may write, are only hints to it."""
     tnow, host = time.time(), socket.gethostname()
-    st = _read_json(person_path("guard.json"), {}) or {}
+    st = dict(_GUARD_OWN["st"]) if own and _GUARD_OWN.get("st") else (_read_json(person_path("guard.json"), {}) or {})
     if not force and 0 <= tnow - (_num(st.get("t")) or 0.0) < GUARD_TICK_SECONDS:   # clock set back: stale
         return st, []
     pr = load_priorities()
@@ -15773,7 +16494,7 @@ def _guard_tick(force, startup, cfg):
     dt = min(10.0, max(0.0, tnow - (_num(st.get("t")) or 0.0))) if st.get("t") else 0.0
     gm = guard_memory()
     level, why = pressure_level(gm, st, tnow)
-    if _num(gm.get("avail_gb")) is not None:            # the spike margin's readings (memory_fall): 20 s, a few bytes
+    if _num((gm or {}).get("avail_gb")) is not None:    # the spike margin's readings (memory_fall): 20 s, a few bytes
         st["avail"] = [x for x in st.get("avail") or [] if isinstance(x, list) and len(x) == 2 and
                        _num(x[0]) is not None and 0 <= tnow - x[0] <= MEM_FALL_SECONDS][-15:] + [
             [round(tnow, 2), round(gm["avail_gb"], 3)]]
@@ -15797,6 +16518,10 @@ def _guard_tick(force, startup, cfg):
     d = _read_json(pp)
     lost = d is None and os.path.exists(pp)             # cut off mid-write or damaged: rebuilt below, never emptied
     d = d or {}
+    if own and _GUARD_OWN.get("paused"):               # what the service itself paused stays known to it
+        have = {(x.get("hold"), x.get("kind")) for x in paused_items(d)}
+        d = dict(d, items=paused_items(d) + [x for x in _GUARD_OWN["paused"] if (x.get("hold"), x.get("kind"))
+                                              not in have])
     items = [x for x in paused_items(d) if x.get("procs")]
     t = proc_table() if holds or items or level != "normal" or lost else {}
     if lost and t:                                      # the bookings still say what is paused: those jobs' processes
@@ -15871,7 +16596,7 @@ def _guard_tick(force, startup, cfg):
     if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (
             fast and level != "normal" and not commit_only)):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
-                 if h["id"] not in paused and not h.get("guard_allow")]                  # job that grows
+                 if h["id"] not in paused and h["id"] not in guard_allowed()]            # job that grows
         if cands:
             def rank(h):
                 r = growth(h["id"])[0]
@@ -16060,13 +16785,9 @@ def guard_command(a):
             d["items"] = [i for i in d["items"] if i is not item]
             write_json(person_path("paused.json"), d)
     mark_paused([(x, None)])
-    if a.action == "allow":
-        with BoardLock():
-            b = load_board()
-            for h in b["holds"]:
-                if h.get("id") == x["hold"]:
-                    h["guard_allow"] = True
-            save_board(b)
+    if a.action == "allow":                             # the person's word: kept in the private folder, never on
+        live = {h.get("id") for h in load_board()["holds"]}     # the board, where any agent could write it
+        write_json(person_path("guard-allow.json"), {"holds": sorted((guard_allowed() & live) | {x["hold"]})})
     audit("guard", "%s %s's %r" % (a.action, x["owner"], x["job"]), by="the person", ticket=x.get("ticket"))
     print("studio_lock: done: %s %s's %r." % ({"resume": "resumed", "stop": "stopped", "allow": "resumed (never "
                                                                                               "paused again)"}[
@@ -16337,7 +17058,7 @@ def revert_check():
     """`revert-check`: exactly what to do before swapping back to Studio Lock 3 (v3 can't undo what only Studio Lock 4
     does). Exit 0 when nothing is left to do."""
     todo = []
-    plan = service_plan(path("service-env.json"))
+    plan = service_plan(service_env_file())
     if os.path.exists(plan["file"]) or IS_WIN and _win_task_exists():
         todo.append("the background service is installed: `studio_lock service uninstall` (left installed, a running "
                     "one stops by itself within seconds of the swap, and at each login it exits at once on Studio "
@@ -18036,11 +18757,31 @@ the computer stays usable. Below, `studio_lock` stands for `{how}`.
   command twice while its ticket waits or runs.
 - `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
 - `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
-  makes and how to undo it (`studio_lock setup --undo`).
+  makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
+  --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
+- Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
+  `studio_lock setup` and start a new session; never run the job some other way to get around it.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
 another agent's job or get around a busy answer: those belong to the person at this computer."""
+
+SETUP_GUIDE_V2 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
+(builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
+the computer stays usable. Below, `studio_lock` stands for `{how}`.
+
+- `studio_lock run -- <command>` runs the command when there is room, with its own output and exit code. Exit 75
+  means busy: read the reason it prints, do other work, then run the same command again later.
+- `studio_lock start -- <command>` returns at once with a ticket, and the job runs by itself when its turn comes.
+  Then `studio_lock ticket status <ticket> --wait 40` (exit 75: not finished yet, ask again). Never start the same
+  command twice while its ticket waits or runs.
+- `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
+- `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
+  makes and how to undo it (`studio_lock setup --undo`).
+
+Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
+Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
+another agent's job or get around a busy answer: those belong to the person at this computer."""   # setup's text of Dec 16 and 17, 2026 (recognized and refreshed)
 
 SETUP_GUIDE_V1 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
 (builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
@@ -18252,7 +18993,7 @@ def setup_is_template(fmt, text):
     it. Line endings don't matter."""
     if fmt not in _TEMPLATES:
         rows = []
-        for guide in (SETUP_GUIDE, SETUP_GUIDE_V1):
+        for guide in (SETUP_GUIDE, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
             g = guide.format(how=_HOW_SLOT)
             if fmt == "block":
                 t = "\n".join([SETUP_BLOCK_BEGIN] + ("## Studio Lock: this computer is shared\n\n" + g).split("\n") +
@@ -18284,10 +19025,11 @@ def _block_span(text):
 # hooks. Never 2 (read as "block" by Claude Code, Codex and Cursor) and never a traceback (code that ends the process
 # itself, os._exit, is beyond any loader in the same process; Studio Lock has none on this path). `-I` keeps the project
 # folder the agent works in from planting a module.
-# (the hook's name is spelled in two parts there, so the command holds it only once, as its argument)
-SETUP_HOOK_CODE = ("exec('import sys,os\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
-                   " s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n s.loader.exec_module(m)\\n"
-                   " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n"
+# (the hook's name is spelled in two parts there, so the command holds it only once, as its argument; and it writes
+# nothing beside studio_lock.py: no __pycache__ there)
+SETUP_HOOK_CODE = ("exec('import sys,os\\nsys.dont_write_bytecode=1\\ntry:\\n import importlib.util as u\\n"
+                   " p=sys.argv[1]\\n s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n"
+                   " s.loader.exec_module(m)\\n c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n"
                    " c=1 if sys.argv[2:3]==[\\'claude-\\'+\\'pre-tool-use\\'] and os.environ.get(\\'CURSOR_VERSION\\')"
                    " and not os.environ.get(\\'CLAUDECODE\\') else 0\\nsys.exit(1 if c==1 else 0)')")
 
@@ -18389,6 +19131,55 @@ def _inside(p, root):
     return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
 
 
+_SANDBOX_ROOTS = []         # this run's shared folders for the agents' sandboxes (see setup_sandbox_roots)
+
+
+def setup_sandbox_roots(check=True):
+    """([the folders an agent's sandbox must be able to write for Studio Lock to book], why none, or None). They are
+    the shared folder only: Studio Lock's home and the folders of the board, the history, the config and the kit's
+    owner file (the kit's C:\\B7Dev). Refused (no folder is added, and setup says why) when one of them is the home
+    folder or a whole drive, or holds the private folder, studio_lock.py or the Python that runs it, an agent tool's
+    own settings folder, the service's definition, or a folder on PATH: a sandboxed agent could then change what runs
+    outside its sandbox (Claude Code's sandbox page warns about PATH and shell startup files)."""
+    cands = [home_dir(), os.path.dirname(os.path.abspath(board_path())),
+             os.path.dirname(os.path.abspath(history_path())), os.path.dirname(os.path.abspath(config_path()))]
+    of = owner_file()
+    if of:
+        cands.append(os.path.dirname(os.path.abspath(of)))
+    roots = []
+    for c in cands:
+        c = os.path.abspath(c)
+        if any(_inside(c, r) for r in roots):
+            continue
+        roots = [r for r in roots if not _inside(r, c)] + [c]
+    if not check:
+        return roots, None
+    home = os.path.expanduser("~")
+    guarded = [("Studio Lock's private folder", private_dir()), ("studio_lock.py", _real_script()),
+               ("the Python that runs it", _real_exe())]
+    guarded += [("an agent tool's settings", x) for x in (
+        _u(".claude"), _u(".agents"), _u(".cline"), _u("Documents", "Cline"), _codex_home(), _u(".gemini"),
+        _u(".cursor"), _copilot_home(), _u(".config", "opencode"), _u(".config", "amp"))]
+    if not IS_WIN:                                      # Windows keeps the task itself in Task Scheduler
+        try:
+            guarded.append(("the background service's definition", os.path.dirname(service_plan("x")["file"])))
+        except Exception:
+            pass
+    guarded += [("a folder on PATH", d) for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
+    for r in roots:
+        why = setup_path_problem(r)
+        if why:
+            return [], why
+        if _inside(home, r) or os.path.dirname(r) == r:
+            return [], ("Studio Lock's shared folder would be %s, which is your whole home folder or a drive; point "
+                        "STUDIO_LOCK_HOME (and the board and history) at a folder of their own" % r)
+        for what, g in guarded:
+            if g and _inside(g, r):
+                return [], ("%s (%s) is inside %s, the folder agents' sandboxes would be able to write; move one of "
+                            "them so that folder holds only Studio Lock's shared files" % (what, g, r))
+    return roots, None
+
+
 def setup_targets(tools, project=None, every=False):
     """([(path, format, [tools])], notes) for the chosen tools: user-level files, plus the project's own files with
     `project`. format: skill, rule, antigravity-rule (whole files of ours), block (a marked block in a shared Markdown
@@ -18420,6 +19211,7 @@ def setup_targets(tools, project=None, every=False):
         else:
             add(over if os.path.isfile(over) and os.path.getsize(over) else os.path.join(ch, "AGENTS.md"), "block",
                 ["codex"])
+        add(os.path.join(ch, "config.toml"), "codex-toml", ["codex"])
         if not every and _codex_toml_has_hooks(os.path.join(ch, "config.toml")):
             notes.append("codex: config.toml already has a [hooks] table, and Codex warns when one folder uses both "
                          "hooks.json and [hooks], so no hooks were added (the skill and AGENTS.md block still are)")
@@ -18480,6 +19272,407 @@ def _codex_toml_has_hooks(p):
             return any(re.match(r"^\s*\[\[?\s*hooks(\s*\]|\.)", line) for line in f)
     except OSError:
         return False
+
+
+# ---- Codex's config.toml as text: Studio Lock's shared folder in the sandbox's writable folders, and back out
+# Codex runs an agent's commands in a sandbox that may write only the workspace and the folders its config allows
+# (docs/SETUP.md cites the pages). Setup adds Studio Lock's shared folder there and nothing else: never sandbox_mode,
+# the approval policy, default_permissions or any other key. A small scanner finds the statements (tables, keys,
+# multi-line strings and arrays) so an edit is an insertion and an undo a cut, byte for byte.
+
+SETUP_TOML_MARK = "# %s: `studio_lock setup --undo` removes this line" % SETUP_MARK
+
+
+def _toml_eol(text, i):
+    """The index just past the end of the line at i (past its line break)."""
+    j = text.find("\n", i)
+    return len(text) if j < 0 else j + 1
+
+
+def _toml_string(text, i):
+    """(end, value) of the TOML string at i, or raises ValueError."""
+    for q in ('"""', "'''"):
+        if text.startswith(q, i):
+            j = i + 3
+            while True:
+                k = text.find(q, j)
+                if k < 0:
+                    raise ValueError("a multi-line string never ends")
+                if q == '"""':
+                    b = 0
+                    while text[k - 1 - b] == "\\" and k - 1 - b >= j:
+                        b += 1
+                    if b % 2:
+                        j = k + 1
+                        continue
+                while text.startswith(q[0], k + 3):     # up to two quotes may end the string itself
+                    k += 1
+                return k + 3, None
+    q = text[i]
+    j = i + 1
+    while j < len(text) and text[j] != q and text[j] not in "\r\n":
+        j += 2 if q == '"' and text[j] == "\\" else 1
+    if j >= len(text) or text[j] != q:
+        raise ValueError("a string never ends on its line")
+    raw = text[i:j + 1]
+    if q == "'":
+        return j + 1, raw[1:-1]
+    try:
+        return j + 1, json.loads(raw)
+    except ValueError:
+        return j + 1, None                              # an escape JSON doesn't share (\U, \e): unknown value
+
+
+def _toml_key(text, i, stop):
+    """(end, [parts]) of a dotted key at i, up to a character in stop."""
+    parts = []
+    while True:
+        while i < len(text) and text[i] in " \t":
+            i += 1
+        if i < len(text) and text[i] in "\"'":
+            i, v = _toml_string(text, i)
+            if v is None:
+                raise ValueError("a key Studio Lock can't read")
+            parts.append(v)
+        else:
+            m = re.compile(r"[A-Za-z0-9_-]+").match(text, i)
+            if not m:
+                raise ValueError("a key Studio Lock can't read")
+            parts.append(m.group(0))
+            i = m.end()
+        while i < len(text) and text[i] in " \t":
+            i += 1
+        if i < len(text) and text[i] == ".":
+            i += 1
+            continue
+        if i < len(text) and text[i] in stop:
+            return i, parts
+        raise ValueError("a key Studio Lock can't read")
+
+
+def _toml_value_end(text, i):
+    """The index just past the value at i (strings, arrays and inline tables across lines, comments inside)."""
+    depth = 0
+    while i < len(text):
+        c = text[i]
+        if c in "\"'":
+            i = _toml_string(text, i)[0]
+            continue
+        if c == "#":
+            if depth == 0:
+                return i
+            i = _toml_eol(text, i)
+            continue
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+        elif c in "\r\n" and depth == 0:
+            return i
+        i += 1
+    if depth:
+        raise ValueError("a list or table never ends")
+    return i
+
+
+def toml_statements(text):
+    """[{"kind": "table"|"array-table"|"key", "start", "end" (past its line break), "path" (the table's or the
+    key's full name), "key" (the key's own parts), "value": (start, end)}] for every statement, in order. Raises
+    ValueError for text Studio Lock can't read, so nothing ambiguous is ever rewritten."""
+    out, i, table = [], 0, []
+    if text.startswith("\ufeff"):
+        i = 1
+    while i < len(text):
+        j = i
+        while j < len(text) and text[j] in " \t":
+            j += 1
+        if j >= len(text):
+            break
+        c = text[j]
+        if c in "\r\n" or c == "#":
+            i = _toml_eol(text, j)
+            continue
+        if c == "[":
+            arr = text.startswith("[[", j)
+            k, parts = _toml_key(text, j + (2 if arr else 1), "]")
+            if arr and not text.startswith("]]", k):
+                raise ValueError("a [[table]] header Studio Lock can't read")
+            k += 2 if arr else 1
+            rest = text[k:_toml_eol(text, k)].strip()
+            if rest and not rest.startswith("#"):
+                raise ValueError("something after a [table] header")
+            table = parts
+            end = _toml_eol(text, k)
+            out.append({"kind": "array-table" if arr else "table", "start": i, "end": end, "path": tuple(parts),
+                        "key": tuple(parts), "value": None})
+            i = end
+            continue
+        k, parts = _toml_key(text, j, "=")
+        v0 = k + 1
+        while v0 < len(text) and text[v0] in " \t":
+            v0 += 1
+        v1 = _toml_value_end(text, v0)
+        while v1 > v0 and text[v1 - 1] in " \t":
+            v1 -= 1
+        rest = text[v1:_toml_eol(text, v1)].strip()
+        if rest and not rest.startswith("#"):
+            raise ValueError("something after a value")
+        end = _toml_eol(text, v1)
+        out.append({"kind": "key", "start": i, "end": end, "path": tuple(table + parts), "key": tuple(parts),
+                    "value": (v0, v1)})
+        i = end
+    return out
+
+
+def toml_array(text, a, b):
+    """{"items": [(start, end, value)], "open", "close", "trailing": (end of a final comma, or None)} for the array
+    of plain strings between a and b, or None (not an array of strings)."""
+    if text[a:a + 1] != "[" or text[b - 1:b] != "]":
+        return None
+    items, i, trailing = [], a + 1, None
+    while True:
+        while i < b - 1 and (text[i] in " \t\r\n" or text[i] == "#"):
+            i = _toml_eol(text, i) if text[i] == "#" else i + 1
+        if i >= b - 1:
+            break
+        if text[i] not in "\"'" or text.startswith('"""', i) or text.startswith("'''", i):
+            return None
+        e, v = _toml_string(text, i)
+        if v is None:
+            return None
+        items.append((i, e, v))
+        i = e
+        while i < b - 1 and (text[i] in " \t\r\n" or text[i] == "#"):
+            i = _toml_eol(text, i) if text[i] == "#" else i + 1
+        if i < b - 1 and text[i] == ",":
+            trailing = i + 1
+            i += 1
+            continue
+        trailing = None
+        if i < b - 1:
+            return None
+        break
+    if trailing is not None and not items:
+        return None
+    return {"items": items, "open": a, "close": b - 1, "trailing": trailing}
+
+
+def toml_str(p):
+    """A path as a TOML string: a literal string ('...', no escapes: Windows paths read as written) unless it holds
+    an apostrophe or a control character."""
+    if "'" not in p and not any(ord(c) < 32 or c == "\x7f" for c in p):
+        return "'%s'" % p
+    return json.dumps(p, ensure_ascii=False)
+
+
+def _same_path(a, b):
+    try:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(a))) == os.path.normcase(os.path.abspath(b))
+    except (TypeError, ValueError):
+        return False
+
+
+def codex_style(text):
+    """("classic", None), ("profile", name) or ("builtin", name): which of Codex's two sandbox settings this config
+    uses. Codex's permissions page: the older settings count whenever sandbox_mode appears in a loaded config file,
+    and profiles don't combine with them. With neither set, Codex's pages don't say which applies; the older table is
+    used (it takes effect whenever the sandbox runs in workspace-write)."""
+    sts = toml_statements(text)
+    if any(s["kind"] == "key" and s["path"][-1:] == ("sandbox_mode",) for s in sts):
+        return "classic", None
+    for s in sts:
+        if s["kind"] == "key" and s["path"] == ("default_permissions",):
+            _, v = _toml_string(text, s["value"][0]) if text[s["value"][0]:s["value"][0] + 1] in "\"'" else (0, None)
+            if not isinstance(v, str) or not v:
+                raise ValueError("default_permissions isn't a plain name")
+            return ("builtin" if v.startswith(":") else "profile"), v
+    return "classic", None
+
+
+def codex_windows_sandbox(text):
+    """The value of windows.sandbox (mxc, elevated, unelevated), or None."""
+    try:
+        for s in toml_statements(text):
+            if s["kind"] == "key" and s["path"] == ("windows", "sandbox"):
+                v = _toml_string(text, s["value"][0])[1] if text[s["value"][0]:s["value"][0] + 1] in "\"'" else None
+                return v if isinstance(v, str) else None
+    except ValueError:
+        pass
+    return None
+
+
+def _toml_nl(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _toml_append(text, lines):
+    """(offset, inserted text) that adds lines at the end of the file, after one blank line."""
+    nl = _toml_nl(text)
+    body = nl.join(lines) + nl
+    if not text:
+        return 0, body
+    return len(text), (nl if text.endswith("\n") else nl + nl) + body
+
+
+def _toml_table_name(parts):
+    return ".".join(x if re.match(r"^[A-Za-z0-9_-]+$", x) else toml_str(x) for x in parts)
+
+
+def _toml_after_header(text, head, line):
+    """(offset, inserted text) that puts line right under a [table] header."""
+    nl = _toml_nl(text)
+    if head["end"] == len(text) and not text.endswith("\n"):
+        return len(text), nl + line + nl
+    return head["end"], line + nl
+
+
+def codex_toml_add(text, roots):
+    """(new text, changes, hints, note): Studio Lock's shared folders added to the sandbox's writable folders in the
+    style this config uses, and nothing else. hints name what was added ("codex-root:PATH" for a folder put into a
+    list that was already there; lines setup writes carry SETUP_TOML_MARK), so undo cuts exactly that. note: why
+    nothing was changed, or None."""
+    text = text or ""
+    style, name = codex_style(text)
+    hints, changes = [], []
+    if style == "builtin":
+        if name == ":danger-full-access":
+            return text, [], [], None                   # every folder is writable already
+        return text, [], [], ("its default_permissions is Codex's built-in %s, which Studio Lock won't change; to "
+                              "let Codex's sandbox book jobs, use a profile of your own that extends it, with %s = "
+                              "\"write\" under its [permissions.NAME.filesystem] (see docs/SETUP.md)" % (
+                                  name, " and ".join(toml_str(r) for r in roots)))
+    sts0 = toml_statements(text)
+    if style == "profile" and not any(st["path"][:2] == ("permissions", name) for st in sts0):
+        return text, [], [], ("its default_permissions names the profile %r, which isn't defined in it, so Studio Lock "
+                              "won't make one; define it, or add %s = \"write\" to its filesystem table yourself" % (
+                                  name, " and ".join(toml_str(r) for r in roots)))
+    if style == "classic":
+        top = [st for st in sts0 if st["kind"] == "key" and st["path"] == ("sandbox_mode",)]
+        mode = _toml_string(text, top[0]["value"][0])[1] if top and text[top[0]["value"][0]:top[0]["value"][0] + 1] \
+            in "\"'" else None
+        if mode in ("read-only", "danger-full-access"):
+            return text, [], [], ("its sandbox_mode is %s, so nothing was added (%s)" % (
+                mode, "commands may write nothing; Studio Lock can't book from inside it" if mode == "read-only"
+                else "every folder is writable already"))
+    table = ("permissions", name, "filesystem") if style == "profile" else ("sandbox_workspace_write",)
+    shown = _toml_table_name(table)
+    for r in roots:
+        sts = toml_statements(text)
+        heads = [s for s in sts if s["kind"] in ("table", "array-table") and s["path"][:len(table)] == table]
+        other = [s for s in sts if s["kind"] == "key" and (
+            s["path"] == table[:len(s["path"])] or (s["path"][:len(table)] == table and
+                                                   len(s["key"]) > len(s["path"]) - len(table)))]
+        if other or len(heads) > 1 or any(s["kind"] == "array-table" or s["path"] != table for s in heads):
+            return text, [], [], ("its %s is written in a form Studio Lock won't edit (a dotted key, an inline "
+                                  "table or a table that appears twice); add %s there yourself (see "
+                                  "docs/SETUP.md)" % (shown, toml_str(r)))
+        if style == "profile":
+            mine = [s for s in sts if s["kind"] == "key" and len(s["path"]) == len(table) + 1 and
+                    s["path"][:len(table)] == table]
+            if any(_same_path(s["path"][-1], r) for s in mine):
+                continue                                # listed already (write, read or deny: the person's choice)
+            line = "%s = \"write\"  %s" % (toml_str(r), SETUP_TOML_MARK)
+            if heads:
+                off, ins = _toml_after_header(text, heads[0], line)
+            else:
+                off, ins = _toml_append(text, ["[%s]  %s" % (shown, SETUP_TOML_MARK), line])
+        else:
+            wr = [s for s in sts if s["kind"] == "key" and s["path"] == table + ("writable_roots",)]
+            line = "writable_roots = [%s]  %s" % (toml_str(r), SETUP_TOML_MARK)
+            if not heads:
+                off, ins = _toml_append(text, ["[%s]  %s" % (shown, SETUP_TOML_MARK), line])
+            elif not wr:
+                off, ins = _toml_after_header(text, heads[0], line)
+            else:
+                arr = toml_array(text, *wr[0]["value"])
+                if arr is None:
+                    return text, [], [], ("its writable_roots isn't a plain list of paths, so Studio Lock won't edit "
+                                          "it; add %s yourself" % toml_str(r))
+                if any(_same_path(v, r) for _, _, v in arr["items"]):
+                    continue
+                if not arr["items"]:
+                    off, ins = arr["open"] + 1, toml_str(r)
+                elif arr["trailing"] is not None:
+                    off, ins = arr["trailing"], " %s," % toml_str(r)
+                else:
+                    off, ins = arr["items"][-1][1], ", %s" % toml_str(r)
+                hints.append("codex-root:%s" % r)
+        text = text[:off] + ins + text[off:]
+        changes.append([off, ins])
+    toml_statements(text)                               # what was written still reads
+    return text, changes, hints, None
+
+
+def _toml_cut_root(text, r):
+    """text without the folder r that setup put into an existing writable_roots list, in one of the three shapes
+    setup writes (["r"], [..., "r"] and [..., "r",]); unchanged if it isn't there in that shape."""
+    try:
+        sts = toml_statements(text)
+    except ValueError:
+        return text
+    for s in sts:
+        if s["kind"] != "key" or s["key"] != ("writable_roots",) or SETUP_TOML_MARK in text[s["start"]:s["end"]]:
+            continue
+        arr = toml_array(text, *s["value"])
+        if not arr or not arr["items"]:
+            continue
+        a, b, v = arr["items"][-1]
+        if text[a:b] != toml_str(r):
+            continue
+        if len(arr["items"]) == 1 and arr["trailing"] is None and a == arr["open"] + 1 and \
+                not text[b:arr["close"]].strip(" \t"):     # ["r"], ["r" ], from [] or [ ]: what was inside stays
+            return text[:a] + text[b:]
+        if text[a - 2:a] == ", " and arr["trailing"] is None:
+            return text[:a - 2] + text[b:]
+        if text[a - 1:a] == " " and arr["trailing"] == b + 1:
+            return text[:a - 1] + text[b + 1:]
+    return text
+
+
+def codex_toml_remove(text, hints=(), before=None):
+    """(text without what setup added, exact): Studio Lock's marked lines (a marked [table] header only while every
+    key under it is setup's, with the blank line setup put before it), and each folder the hints say setup put into a
+    writable_roots list that was already there. exact: the result has the hash from before setup; a final line break
+    setup added is taken back only then."""
+    out = text
+    try:
+        ours = setup_sandbox_roots(check=False)[0]
+    except Exception:
+        ours = []
+    for h in reversed(list(hints or ())):               # the last one added is the last in its list
+        if isinstance(h, str) and h.startswith("codex-root:") and any(_same_path(h[11:], r) for r in ours):
+            out = _toml_cut_root(out, h[len("codex-root:"):])   # a hint, and Studio Lock's own folder: both
+    try:
+        sts = toml_statements(out)
+    except ValueError:
+        sts = []
+    cuts = []
+    for i, s in enumerate(sts):
+        if SETUP_TOML_MARK not in out[s["start"]:s["end"]]:
+            continue
+        if s["kind"] == "table":
+            under = []
+            for t in sts[i + 1:]:
+                if t["kind"] != "key":
+                    break
+                under.append(t)
+            if any(SETUP_TOML_MARK not in out[t["start"]:t["end"]] for t in under):
+                continue                                # someone's own keys came to live under it: it stays
+            a = s["start"]
+            for nl in ("\r\n", "\n"):
+                if out[:a].endswith(nl + nl):
+                    a -= len(nl)
+                    break
+            cuts.append((a, s["end"]))
+        else:
+            cuts.append((s["start"], s["end"]))
+    for a, b in sorted(cuts, reverse=True):
+        out = out[:a] + out[b:]
+    options = [out] + ([out[:-2] if out.endswith("\r\n") else out[:-1]] if out.endswith("\n") else [])
+    for o in options:
+        if before is not None and _sha(o.encode("utf-8")) == before:
+            return o, True
+    return out, False
 
 
 # ---- JSON as text: a small parser that keeps where everything is, so an edit is an insertion and an undo a cut
@@ -18667,10 +19860,20 @@ def _jcut_item(text, node, idx, keep_inner=False):
 
 
 # loader codes of earlier builds that differ from SETUP_HOOK_CODE: 60ec5cf's (before its except branch answered 1 for
-# Cursor's run of claude-pre-tool-use)
+# Cursor's run of claude-pre-tool-use; to Dec 17), the live build's of Dec 18 (Cursor's answer, still writing
+# __pycache__) and the sandboxes branch's (no __pycache__, before Cursor's answer)
 SETUP_OLD_HOOK_CODES = ("exec('import sys\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
                         " s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n s.loader.exec_module(m)\\n"
-                        " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n c=0\\nsys.exit(1 if c==1 else 0)')",)
+                        " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n c=0\\nsys.exit(1 if c==1 else 0)')",
+                        "exec('import sys,os\\ntry:\\n import importlib.util as u\\n p=sys.argv[1]\\n"
+                        " s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n s.loader.exec_module(m)\\n"
+                        " c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n"
+                        " c=1 if sys.argv[2:3]==[\\'claude-\\'+\\'pre-tool-use\\'] and os.environ.get(\\'CURSOR_VERSION\\')"
+                        " and not os.environ.get(\\'CLAUDECODE\\') else 0\\nsys.exit(1 if c==1 else 0)')",
+                        "exec('import sys\\nsys.dont_write_bytecode=1\\ntry:\\n import importlib.util as u\\n"
+                        " p=sys.argv[1]\\n s=u.spec_from_file_location(p,p)\\n m=u.module_from_spec(s)\\n"
+                        " s.loader.exec_module(m)\\n c=m.hook_main(sys.argv[2:])\\nexcept BaseException:\\n c=0\\n"
+                        "sys.exit(1 if c==1 else 0)')")
 _SHAPES = {}
 
 
@@ -18901,8 +20104,147 @@ def setup_json_remove(text, created=(), tidy=True, keep_inner=False):
                 and ver is not None and _jtext_value(text, ver) == 1:   # setup's version, and no hooks left use it
             cut = _jcut_item(text, root, root.index["version"], keep_inner)
         if cut is None:
+            cut = _sandbox_cut(text, root, created, tidy, emptied, keep_inner)
+        if cut is None:
             return text
         text = cut
+
+
+def claude_deny_rule(p):
+    """The Claude Code permission rule that keeps its file tools (Edit, Write, NotebookEdit) out of folder p: an
+    absolute path is written //path, and Windows paths in POSIX form (C: and a folder become //c/folder)."""
+    p = os.path.abspath(p)
+    drive, rest = os.path.splitdrive(p)
+    if drive:
+        p = "/" + drive.rstrip(":").lower() + rest.replace("\\", "/")
+    return "Edit(/%s/**)" % p.rstrip("/")
+
+
+def setup_claude_entries():
+    """[(list key as a tuple of names, value)] that setup puts into ~/.claude/settings.json for the sandboxes: the
+    shared folders in sandbox.filesystem.allowWrite, the private folder in sandbox.filesystem.denyWrite (Claude Code's
+    sandbox runs on macOS, Linux and WSL2 only), and a permissions.deny rule that keeps Claude Code's own file tools,
+    which run outside its sandbox, out of the private folder (every system)."""
+    out = []
+    if not IS_WIN:
+        out += [(("sandbox", "filesystem", "allowWrite"), r) for r in _SANDBOX_ROOTS]
+        out += [(("sandbox", "filesystem", "denyWrite"), d) for d in claude_deny_folders()]
+        out.append((("sandbox", "filesystem", "denyRead"), os.path.join(private_dir(), "person.key")))
+    out += [(("permissions", "deny"), claude_deny_rule(d)) for d in claude_deny_folders()]
+    return out
+
+
+def claude_deny_folders():
+    """The folders no Claude Code tool may write: the private folder, and the folders holding studio_lock.py and the
+    Python that runs it (hooks and the service run them outside every sandbox)."""
+    out = []
+    for d in (private_dir(), os.path.dirname(_real_script()), os.path.dirname(_real_exe())):
+        if not any(_same_path(d, x) for x in out):
+            out.append(d)
+    return out
+
+
+def _json_owned(key, value):
+    """True if value in the list at key is Studio Lock's own as things are now: one of its shared folders, its
+    private folder, or the rule for that folder. A hint alone never takes anything else out."""
+    try:
+        if key == ("sandbox", "filesystem", "allowWrite"):
+            return any(_same_path(value, r) for r in setup_sandbox_roots(check=False)[0])
+        if key == ("sandbox", "filesystem", "denyWrite"):
+            return any(_same_path(value, d) for d in claude_deny_folders())
+        if key == ("sandbox", "filesystem", "denyRead"):
+            return _same_path(value, os.path.join(private_dir(), "person.key"))
+        if key == ("permissions", "deny"):
+            return value in [claude_deny_rule(d) for d in claude_deny_folders()]
+    except Exception:
+        return False
+    return False
+
+
+def _json_hints(created):
+    """{key tuple: [values]} from the hints ("json:sandbox.filesystem.allowWrite:PATH"; an earlier build's
+    "allowWrite:PATH" means the same)."""
+    out = {}
+    for h in created or ():
+        if not isinstance(h, str):
+            continue
+        if h.startswith("allowWrite:"):
+            h = "json:sandbox.filesystem.allowWrite:" + h[len("allowWrite:"):]
+        if h.startswith("json:") and h.count(":") >= 2:
+            k, v = h[5:].split(":", 1)
+            out.setdefault(tuple(k.split(".")), []).append(v)
+    return out
+
+
+def _sandbox_cut(text, root, created, tidy, emptied, keep_inner=False):
+    """One cut in Claude Code's settings of what setup added for the sandboxes: a value the hints say setup added and
+    that is Studio Lock's own now (see _json_owned), or a key emptied by such a cut (with tidy, as for the hooks).
+    None when there is nothing to cut."""
+    added = _json_hints(created)
+
+    def goes(key):
+        return key in emptied and tidy and (tidy != "created" or key in created)
+    for key in (("sandbox", "filesystem", "allowWrite"), ("sandbox", "filesystem", "denyWrite"),
+                ("sandbox", "filesystem", "denyRead"), ("permissions", "deny")):
+        chain, node = [root], root
+        for k in key:
+            node = _jget(node, k) if node is not None and node.kind == "obj" else None
+            chain.append(node)
+        lst = chain[-1]
+        name = ".".join(key)
+        for i, (_, item) in enumerate(lst.items if lst is not None and lst.kind == "arr" else []):
+            v = _jtext_value(text, item) if item.kind == "str" else None
+            if v is not None and v in added.get(key, []) and _json_owned(key, v):
+                if len(lst.items) == 1:
+                    emptied.add(name)
+                return _jcut_item(text, lst, i, keep_inner)
+        for depth in range(len(key), 0, -1):            # an emptied list, then the objects it leaves empty
+            node, parent = chain[depth], chain[depth - 1]
+            dotted = ".".join(key[:depth])
+            if node is not None and parent is not None and node.kind in ("arr", "obj") and not node.items and \
+                    goes(dotted):
+                if [x for x in parent.keys if x != key[depth - 1]] == [] and depth > 1:
+                    emptied.add(".".join(key[:depth - 1]))
+                return _jcut_item(text, parent, parent.index[key[depth - 1]], keep_inner)
+    return None
+
+
+def setup_sandbox_json_add(text, entries):
+    """(new text, changes, hints): the entries (setup_claude_entries) added to Claude Code's settings.json, each into
+    its list (made as needed), as insertions; nothing else changes. hints: the keys made, and
+    "json:KEY:VALUE" for each value added, so undo cuts exactly those. A value already listed stays as it is (the
+    person's). Older callers may pass plain folders: they go into sandbox.filesystem.allowWrite."""
+    spans, created = [], []
+    entries = [e if isinstance(e, tuple) else (("sandbox", "filesystem", "allowWrite"), e) for e in entries]
+
+    def put(node, value, key=None):
+        nonlocal text
+        off, ins = _jinsert(text, node, value, key)
+        text = text[:off] + ins + text[off:]
+        spans.append([off, ins])
+    for key, value in entries:
+        node = setup_jparse(text)
+        for d, k in enumerate(key):
+            nxt = _jget(node, k)
+            if nxt is None:
+                rest = [value]
+                for kk in reversed(key[d + 1:]):
+                    rest = {kk: rest}
+                put(node, rest, k)
+                created += [".".join(key[:x]) for x in range(d + 1, len(key) + 1)]
+                break
+            want = "arr" if d == len(key) - 1 else "obj"
+            if nxt.kind != want:
+                raise ValueError("its %s isn't %s" % (".".join(key[:d + 1]), "a list" if want == "arr" else
+                                                      "an object"))
+            node = nxt
+        else:
+            vals = _jtext_value(text, node)
+            if any(v == value or isinstance(v, str) and key[0] == "sandbox" and _same_path(v, value) for v in vals):
+                continue
+            put(node, value)
+        created.append("json:%s:%s" % (".".join(key), value))
+    return text, spans, created
 
 
 # ---- Markdown blocks
@@ -19026,6 +20368,37 @@ def setup_new_text(p, fmt, old, agent_state=True, created_before=()):
     "refreshed": what was brought up to date, or None}. Studio Lock's own text from an older build, or with another
     studio_lock.py path, is replaced where it stands."""
     r = {"new": None, "created": [], "note": None, "refreshed": None, "spans": [], "eol": "", "lead": ""}
+    if fmt == "codex-toml":
+        if not _SANDBOX_ROOTS:
+            return r
+        try:
+            new, spans, hints, note = codex_toml_add(old or "", _SANDBOX_ROOTS)
+        except ValueError as e:
+            r["note"] = ("Studio Lock won't rewrite it (%s); to let Codex's sandbox book jobs, add %s to its "
+                         "writable folders yourself (docs/SETUP.md)" % (str(e)[:100], ", ".join(_SANDBOX_ROOTS)))
+            return r
+        if note:
+            r["note"] = note
+        elif spans:
+            r.update(new=new, spans=spans, created=hints)
+        return r
+    if fmt == "claude-hooks" and _SANDBOX_ROOTS:
+        r = setup_new_text(p, "claude-hooks-only", old)
+        if r["note"]:
+            return r
+        base = r["new"] if r["new"] is not None else (old if old and old.strip("\ufeff \t\r\n") else "{}\n")
+        try:
+            new, spans, hints = setup_sandbox_json_add(base, setup_claude_entries())
+        except ValueError as e:
+            r["note"] = ("its sandbox settings can't be read (%s), so Studio Lock's folder wasn't added to "
+                         "sandbox.filesystem.allowWrite; add %s there yourself" % (str(e)[:100],
+                                                                                 ", ".join(_SANDBOX_ROOTS)))
+            return r
+        if spans:
+            r.update(new=new, spans=r["spans"] + spans, created=list(r["created"]) + hints)
+        return r
+    if fmt == "claude-hooks-only":
+        fmt = "claude-hooks"
     if fmt in SETUP_WHOLE:
         want = setup_whole_text(fmt)
         if old is None:
@@ -19089,7 +20462,7 @@ def _setup_write(p, data):
     os.makedirs(os.path.dirname(p), exist_ok=True)
     tmp = p + ".studio-lock.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
     try:
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:   # safe-write: O_EXCL
             f.write(data)
         try:
             os.chmod(tmp, stat.S_IMODE(os.stat(p).st_mode))
@@ -19108,7 +20481,9 @@ def _setup_write(p, data):
 # ---- the manifest
 
 def setup_dir():
-    return path("setup")
+    """Setup's record: in the private folder once it exists (no sandbox may write it, so a planted hint can't steer
+    undo); an older Studio Lock kept it in the home (the move brings it over)."""
+    return private_peek("setup", path("setup")) if not _PRIVATE_DRY else path("setup")
 
 
 def setup_manifest():
@@ -19228,6 +20603,194 @@ def _setup_key(p):
 
 # ---- the commands
 
+def setup_old_builds():
+    """Reasons an older Studio Lock 4 build (one from before the private folder, which reads the person's files from
+    the shared folder) could still run, or []: then no folder may become writable to sandboxes, since an agent could
+    forge that build's settings there. Looks at the installed service, the history's rows from the last day before
+    the private folder was made, running Studio Lock processes that use this board and the old compiled copy."""
+    why = []
+    try:
+        plan = service_plan(service_env_file())
+        state = setup_service_state(plan)
+    except Exception:
+        state = "unknown"
+    if state in ("stale", "unknown"):
+        why.append("the installed background service is %s (it may run an older Studio Lock, or read its settings "
+                   "from the shared folder); setup brings it up to date now, then run setup again" % (
+                       "an older definition" if state == "stale" else "one Studio Lock can't read right now"))
+    made = private_made_time()                          # rows from before the private folder: the swap's own
+    old = [r for r in read_history(days=1, tail_bytes=2_000_000) if str(r.get("v") or "").startswith("4") and
+           not r.get("split") and (parse_time(r.get("time")) or now()) < made]   # day (later rows may be an
+    if old:                                             # agent's; a build still running shows below)
+        last = parse_time(old[-1].get("time")) or now()
+        why.append("an older Studio Lock 4 build wrote to this board's history before the switch to this one (%s, "
+                   "%s); one could still be in use for a day. Wait until %s, make sure every copy of studio_lock.py "
+                   "the agents, hooks and services use is this one, then run setup again" % (
+                       old[-1].get("owner") or old[-1].get("kind"), local_text(old[-1].get("time")),
+                       local_text(iso(last + datetime.timedelta(days=1)))))
+    for pid, _, text in list_processes():
+        for f in _process_scripts(text):
+            if os.path.normcase(os.path.realpath(f)) == os.path.normcase(SCRIPT_FILE) or \
+                    not process_uses_this_board(pid):
+                continue
+            body = _read_plain(f) or b""
+            if V4_MARK in body and SPLIT_MARK.encode() not in body:
+                why.append("process %d runs an older Studio Lock 4 build (%s); stop it (a dashboard, a service) and use "
+                           "this file" % (pid, f))
+    if not remove_old_pycache():
+        why.append("the old compiled copy %s can't be removed (an older boot line would load it outside every "
+                   "sandbox); remove it" % path("pycache"))
+    return why
+
+
+def private_made_time():
+    """When the private folder was made (its own note, else the folder's time), or now."""
+    pd = private_dir()
+    got = _read_plain(os.path.join(pd, "made"))
+    t = parse_time(got.decode("utf-8", "replace").strip()) if got else None
+    if t is None:
+        try:
+            t = datetime.datetime.fromtimestamp(os.stat(pd).st_ctime).astimezone()
+        except OSError:
+            t = now()
+    return t
+
+
+def process_uses_this_board(pid):
+    """False only when the process's environment can be read and names another board (or another home); a process
+    whose environment can't be read counts as using this one."""
+    env = {}
+    try:
+        if IS_WIN:
+            text = _win_environ(pid)
+        else:
+            with open("/proc/%d/environ" % int(pid), "rb") as f:
+                text = f.read().decode("utf-8", "replace")
+        if not text:
+            return True
+        for x in text.replace("\0", "\n").split("\n"):
+            k, _, v = x.partition("=")
+            if k.startswith("STUDIO_LOCK_") or k in ("HOME", "USERPROFILE"):
+                env[k] = v
+    except (OSError, ValueError, AttributeError):
+        return True
+    home = os.path.abspath(os.path.expanduser(env.get("STUDIO_LOCK_HOME") or "~/.studio-lock")) if \
+        env.get("STUDIO_LOCK_HOME") else os.path.join(env.get("HOME") or env.get("USERPROFILE") or
+                                                      os.path.expanduser("~"), ".studio-lock")
+    board = env.get("STUDIO_LOCK_BOARD") or os.path.join(home, "board.json")
+    return _same_path(board, board_path())
+
+
+def _process_scripts(text):
+    """The Studio Lock files (studio_lock*.py, any folder, spaces allowed) a process's command line names."""
+    out = []
+    for m in re.finditer(r"studio[_-]lock[^\s/\\\"']*\.py", text, re.I):
+        for i in range(m.start() - 1, -1, -1):
+            if text[i] in "/\\" and (i == 0 or text[i - 1] in " \"'=:" or (i >= 2 and text[i - 1] == ":" and
+                                                                     text[i - 2].isalpha())):
+                start = i - 2 if i >= 2 and text[i - 1] == ":" else i
+                if os.path.isfile(text[start:m.end()]):
+                    out.append(text[start:m.end()])
+                    break
+    return out
+
+
+def _git_tree(p):
+    """The git work tree p sits in, or None."""
+    d = os.path.dirname(os.path.abspath(p))
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+
+
+def _codex_projects():
+    """The folders Codex's config.toml lists under [projects."..."] (Codex's trusted workspaces), or []."""
+    try:
+        with open(os.path.join(_codex_home(), "config.toml"), encoding="utf-8") as f:
+            text = f.read()
+        return sorted(set(st["path"][1] for st in toml_statements(text)
+                          if st["kind"] == "table" and len(st["path"]) == 2 and st["path"][0] == "projects"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return []
+
+
+def setup_script_place():
+    """Why studio_lock.py or its Python sits where an agent may change it (a git work tree, a Codex workspace, the
+    folder setup runs in), or None. Hooks and the service run them outside every sandbox."""
+    here = os.path.normcase(os.path.realpath(os.getcwd()))
+    home = os.path.normcase(os.path.realpath(os.path.expanduser("~")))
+    for what, p in (("studio_lock.py", _real_script()), ("the Python that runs it", _real_exe())):
+        tree = _git_tree(p)
+        if tree:
+            return "%s (%s) is inside a git work tree (%s)" % (what, p, tree)
+        for w in _codex_projects():
+            if _inside(p, os.path.expanduser(w)):
+                return "%s (%s) is inside a Codex workspace (%s)" % (what, p, w)
+        if here != home and _inside(p, here):
+            return "%s (%s) is inside the folder this command runs in, where agents work" % (what, p)
+    return None
+
+
+def setup_sandbox_prepare(chosen, dry_run):
+    """Readies this run's shared folders for the agents' sandboxes (_SANDBOX_ROOTS): the private folder is made first
+    (the person's files move out of the shared folder before any sandbox may write it) and every shared folder exists
+    (Claude Code's sandbox needs a folder to exist before it is listed, on Linux and WSL2). Nothing is added while an
+    older build could run (setup_old_builds) or while studio_lock.py sits where agents work. Returns notes."""
+    _SANDBOX_ROOTS[:] = []
+    if not {"codex", "claude"} & set(chosen):
+        return []
+    roots, why = setup_sandbox_roots()
+    if why:
+        return ["no folder was added to the agents' sandboxes: %s" % why]
+    pd, here = private_dir(), os.getcwd()
+    for w in _codex_projects() + ([here] if os.path.normcase(os.path.realpath(here)) != os.path.normcase(
+            os.path.realpath(os.path.expanduser("~"))) else []):
+        if _inside(pd, os.path.expanduser(w)):
+            return ["no folder was added to the agents' sandboxes: Studio Lock's private folder (%s) is inside %s, "
+                    "a folder agents work in and their sandboxes may write; point STUDIO_LOCK_HOME (and the board) "
+                    "outside every project" % (pd, w)]
+    where = setup_script_place()
+    if where:
+        return ["no folder was added to the agents' sandboxes: %s. Hooks and the service run it outside every "
+                "sandbox, so copy studio_lock.py to a folder outside every project (such as ~/studio-lock) and run "
+                "setup from that copy" % where]
+    if not dry_run:
+        try:
+            for r in roots:
+                os.makedirs(r, exist_ok=True)
+        except OSError as e:
+            return ["no folder was added to the agents' sandboxes: %s can't be made (%s)" % (r, e)]
+        try:
+            ok = private_ready()
+        except PrivateUnsafe as e:
+            return ["no folder was added to the agents' sandboxes: %s" % e]
+        if not ok:
+            return ["no folder was added to the agents' sandboxes: Studio Lock's private folder (%s) couldn't be "
+                    "made, and the person's own files must leave the shared folder first" % private_dir()]
+    old = setup_old_builds()
+    if old:
+        return ["no folder was added to the agents' sandboxes yet: %s" % "; ".join(old)]
+    _SANDBOX_ROOTS[:] = roots
+    notes = []
+    if "codex" in chosen and IS_WIN:
+        try:
+            with open(os.path.join(_codex_home(), "config.toml"), encoding="utf-8") as f:
+                mode = codex_windows_sandbox(f.read())
+        except (OSError, UnicodeDecodeError):
+            mode = None
+        if mode == "elevated":
+            notes.append("codex: its Windows sandbox is \"elevated\", which runs commands as a separate, lower-"
+                         "privilege Windows user. Codex's pages don't say whether that user may write the folders "
+                         "in writable_roots or which home folder it sees, so Studio Lock inside Codex may not reach "
+                         "this board (not verified). If `studio_lock status` inside Codex shows none of the jobs "
+                         "other agents run, use Codex's default Windows sandbox (MXC) or the unelevated one")
+    return notes
+
+
 def setup_tools_from(names):
     out = []
     for n in names or []:
@@ -19268,6 +20831,17 @@ def _made_dirs(p):
 
 def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None, service=True,
                   agent_state=True):
+    """`setup`: see docs/SETUP.md. A dry run writes nothing anywhere (not even the private folder)."""
+    _PRIVATE_DRY[:] = [True] if dry_run else []
+    try:
+        return _setup_command(tools, project, dry_run, yes, undo, out, service, agent_state)
+    finally:
+        _PRIVATE_DRY[:] = []
+        _SANDBOX_ROOTS[:] = []
+
+
+def _setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False, out=None, service=True,
+                   agent_state=True):
     out = out or sys.stdout
     try:
         chosen = setup_tools_from(tools)
@@ -19293,6 +20867,7 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     except (ValueError, OSError) as e:
         print("studio_lock setup: %s" % e, file=out)
         return 2
+    notes += setup_sandbox_prepare(chosen, dry_run)
     _SETUP_BAD_HINTS[:] = []
     setup_manifest()
     bad = setup_bad_hint_note()
@@ -19403,7 +20978,9 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
     finally:
         lock.__exit__(None, None, None)
     if any(fmt.endswith("hooks") for p, fmt, _, _, _, _ in changes if p in done):
-        setup_compile()
+        was = getattr(sys, "pycache_prefix", None)
+        compile_for_boot()                              # the service's compiled copy, in the private folder only
+        sys.pycache_prefix = was                        # this process goes on as it was
     audit("setup", "set up Studio Lock for %s: %d file%s changed" % (", ".join(chosen), len(done),
                                                                       "" if len(done) == 1 else "s"), files=done)
     svc = setup_service()[1] if service else "Background service: skipped (--no-service)."
@@ -19424,9 +21001,22 @@ def setup_command(tools=None, project=None, dry_run=False, yes=False, undo=False
         (" --project %s" % project) if project else ""), file=out)
     if any(p == os.path.join(_codex_home(), "hooks.json") for p in done):
         print("Codex runs a new hook only once you review it: type /hooks in Codex.", file=out)
-    print("An MCP server is optional (the skill and instructions cover these tools). If a tool needs one, add a "
-          "stdio server named studio-lock in its own MCP settings: command %s, arguments %s mcp." % (
-              _real_exe(), _real_script()), file=out)
+    made = [("Codex" if fmt == "codex-toml" else "Claude Code") for p, fmt, _, _, _, r in changes if p in done and (
+        fmt == "codex-toml" or fmt == "claude-hooks" and any(str(h).startswith("json:sandbox.filesystem.allowWrite:")
+                                                             for h in r.get("created") or ()))]
+    if made:
+        print("Sandboxes that may now write Studio Lock's shared folder%s (%s): %s. The person's own files are in %s: "
+              "not among the folders setup added, and outside every Codex project and the current folder%s." % (
+                  "" if len(_SANDBOX_ROOTS) == 1 else "s", ", ".join(sorted(set(made))), ", ".join(_SANDBOX_ROOTS),
+                  private_dir(), "; Claude Code's sandbox and file tools are told never to write it" if
+                  "Claude Code" in made else ""), file=out)
+    elif _SANDBOX_ROOTS:
+        print("No sandbox setting was changed (see the notes above).", file=out)
+    print("Check it from a new agent session: studio_lock --version, then studio_lock status, then studio_lock run -- "
+          "%s -c \"print('ok')\" (each should work inside the agent's sandbox)." % (
+              "python" if IS_WIN else "python3"), file=out)
+    print("No MCP server is needed: agents run jobs from their own shell, inside their sandbox. (A local MCP server "
+          "runs outside an agent's sandbox, so setup never adds one.)", file=out)
     return 0
 
 
@@ -19482,10 +21072,10 @@ def setup_service(dry_run=False):
     if why:
         return "unavailable", ("Background service: not installed: %s. Everything works without it (tickets' runners "
                                "ask for their own turns)." % why)
-    why = service_check(path("service-env.json"))
+    why = service_check(service_env_file())
     if why:
         return "refused", "Background service: %s." % why
-    plan = service_plan(path("service-env.json"))
+    plan = service_plan(service_env_file())
     state = setup_service_state(plan)
     if state == "unknown":
         return state, ("Background service: whether Studio Lock's task is registered can't be told right now "
@@ -19499,7 +21089,7 @@ def setup_service(dry_run=False):
         return state, "Background service: would be %s (%s), running %s %s at login." % (
             "installed" if state == "missing" else "brought up to date", plan["where"], _real_exe(), _real_script())
     made = _made_dirs(plan["file"])
-    bad = service_install(plan, path("service-env.json"))
+    bad = service_install(plan, service_env_file())
     try:
         with setup_manifest_lock():
             m = setup_manifest()
@@ -19519,7 +21109,7 @@ def setup_service(dry_run=False):
 
 def setup_service_undo(dry_run=False):
     """Removes the background service if its definition is exactly Studio Lock's: a message, or None."""
-    plan = service_plan(path("service-env.json"))
+    plan = service_plan(service_env_file())
     state = setup_service_state(plan)
     if state == "missing":
         return None
@@ -19562,6 +21152,15 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
     (with the line break after it and the blank line setup put before it), a whole file that is exactly a template
     (then the text left is ""). exact: the result has the hash from before setup. why kept: a reason to leave the file
     alone (an edited block, a block without its end, JSON that can't be read), else None."""
+    hinted = created
+    if fmt == "codex-toml":
+        try:
+            out, exact = codex_toml_remove(text, created, before)
+        except ValueError:
+            out, exact = text, False
+        if out != text and not out.strip("\ufeff \t\r\n") and before == _sha(b""):
+            return "", True, None
+        return out, exact, None
     if fmt in SETUP_WHOLE:
         if setup_is_template(fmt, text):
             return "", before is None or before == _sha(b""), None
@@ -19585,8 +21184,8 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
                 return o, True, None
         return options[0], False, None
     try:
-        options = [setup_json_remove(text, created, tidy="created"), setup_json_remove(text, tidy=False),
-                   setup_json_remove(text, tidy="events"), setup_json_remove(text)]
+        options = [setup_json_remove(text, created, tidy="created"), setup_json_remove(text, created, tidy=False),
+                   setup_json_remove(text, created, tidy="events"), setup_json_remove(text, created)]
         options += [setup_json_remove(text, created, tidy=t, keep_inner=True) for t in ("created", False, "events")]
     except ValueError as e:
         return text, False, ("Studio Lock won't rewrite it (%s); take out the hooks with %s in their command "
@@ -19596,17 +21195,17 @@ def setup_strip(fmt, text, before=None, made=False, created=()):
             return o, True, None
     if before == _sha(b"") and options[3] != text and setup_left_empty(fmt, options[3]):
         return "", True, None                           # it was an empty file
-    return (options[0] if created else options[3]), False, None
+    return (options[0] if hinted else options[3]), False, None
 
 
-SETUP_EMPTY = {"block": "", "claude-hooks": "{}\n", "codex-hooks": "{}\n", "cursor-hooks": "{}\n"}
+SETUP_EMPTY = {"block": "", "codex-toml": "", "claude-hooks": "{}\n", "codex-hooks": "{}\n", "cursor-hooks": "{}\n"}
 #                 what a file setup makes from nothing holds once Studio Lock's text is out of it
 
 
 def setup_left_empty(fmt, text):
     """True if nothing but blank space (Markdown), or an empty object (JSON; a Cursor file's "version": 1 aside),
     is left."""
-    if fmt == "block" or fmt in SETUP_WHOLE:
+    if fmt in ("block", "codex-toml") or fmt in SETUP_WHOLE:
         return not text.strip("\ufeff \t\r\n")
     try:
         root = setup_jparse(text)
@@ -19698,18 +21297,6 @@ def setup_still_used(tool, rows, m, shared):
             if t and SETUP_MARK in t:
                 return True
     return tool in ((m["files"].get(_setup_key(shared)) or {}).get("tools") or [])
-
-
-def setup_compile():
-    """Compiles studio_lock.py for the hooks, with a copy that Python checks against the file's own hash (not its
-    time) each time a hook loads it, so an edited file is never run stale. A failure here only makes hooks slower."""
-    try:
-        import importlib.util
-        import py_compile
-        py_compile.compile(SCRIPT_FILE, cfile=importlib.util.cache_from_source(SCRIPT_FILE), doraise=True,
-                           invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
-    except Exception:
-        pass
 
 
 def setup_undo_file(p, fmt, hint):
@@ -20062,8 +21649,10 @@ def write_state(home, where, agent, state, name, sid, t):
     dp, _ = at(where, fname)
     rkw = {'src_dir_fd': where, 'dst_dir_fd': where} if isinstance(where, int) else {}
     fd = os.open(tp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, **kw)
+    # safe-write: O_EXCL and O_NOFOLLOW, a fresh name
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            # safe-write: the O_EXCL file above (comment lines are left out of the hook's command)
             f.write(json.dumps(rec, separators=(',', ':')))
         for i in range(20):
             try:
@@ -20977,15 +22566,24 @@ def bench_sources():
         return os.path.normcase(os.path.abspath(os.path.expanduser(x)))
     default = os.path.abspath(os.path.expanduser("~/.studio-lock"))
     boards, configs = [board_path()], [config_path()]
+
+    def private_of(board_file):                         # where that board's person files are (sandboxes), or None
+        try:
+            return private_dir_for(os.path.abspath(os.path.expanduser(board_file)))
+        except (PrivateUnsafe, OSError, ValueError):
+            return None
     for h in (home_dir(), default):
         boards.append(os.path.join(h, "board.json"))
         configs.append(os.path.join(h, "config.json"))
-        env = (_read_json(os.path.join(h, "service-env.json"), {}) or {}).get("env")
-        if isinstance(env, dict):
-            sh = env.get("STUDIO_LOCK_HOME") if isinstance(env.get("STUDIO_LOCK_HOME"), str) else h
-            b, c = env.get("STUDIO_LOCK_BOARD"), env.get("STUDIO_LOCK_CONFIG")
-            boards.append(b if isinstance(b, str) and b else os.path.join(sh, "board.json"))
-            configs.append(c if isinstance(c, str) and c else os.path.join(sh, "config.json"))
+        places = [os.path.join(h, "service-env.json")] + [os.path.join(x, "service-env.json") for x in (
+            private_of(os.path.join(h, "board.json")), private_of(board_path()) if h == home_dir() else None) if x]
+        for envf in places:                             # an older home, or the private folder it moved to
+            env = (_read_json(envf, {}) or {}).get("env")
+            if isinstance(env, dict):
+                sh = env.get("STUDIO_LOCK_HOME") if isinstance(env.get("STUDIO_LOCK_HOME"), str) else h
+                b, c = env.get("STUDIO_LOCK_BOARD"), env.get("STUDIO_LOCK_CONFIG")
+                boards.append(b if isinstance(b, str) and b else os.path.join(sh, "board.json"))
+                configs.append(c if isinstance(c, str) and c else os.path.join(sh, "config.json"))
     out = {"boards": [], "sheets": [], "lockdowns": []}
     seen = set()
     for b in boards:
@@ -20994,6 +22592,9 @@ def bench_sources():
             out["boards"].append(os.path.abspath(os.path.expanduser(b)))
             out["lockdowns"].append(os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(b))),
                                                  "lockdown.json"))
+            pd = private_of(b)                          # the lockdown moved to the private folder (sandboxes)
+            if pd and os.path.join(pd, "lockdown.json") not in out["lockdowns"]:
+                out["lockdowns"].append(os.path.join(pd, "lockdown.json"))
     for c in configs:
         try:
             sheet = raw_config(c).get("legacy_pc_sheet") if os.path.exists(c) else None
@@ -22141,13 +23742,15 @@ def bench_save(res, stamp=None):
     os.makedirs(d, exist_ok=True)
     base = os.path.join(d, "bench-%s" % stamp)
     n = 2
-    while os.path.exists(base + ".json"):
+    while os.path.lexists(base + ".json") or os.path.lexists(base + ".html"):
         base = os.path.join(d, "bench-%s-%d" % (stamp, n))
         n += 1
     res["files"] = {"results": base + ".json", "card": base + ".html"}
     write_json(base + ".json", res, readable=True)
-    with open(base + ".html", "w", encoding="utf-8") as f:
-        f.write(bench_card(res))
+    fd = os.open(base + ".html", os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) |
+                 getattr(os, "O_BINARY", 0), 0o600)    # safe-write: O_EXCL and O_NOFOLLOW, a fresh name
+    with os.fdopen(fd, "wb") as f:                      # safe-write: the O_EXCL file above
+        f.write(bench_card(res).encode("utf-8"))
     return res["files"]
 
 
@@ -22462,6 +24065,16 @@ def main_quiet_pipe():
         code = main()
         sys.stdout.flush()
         return code
+    except PrivateUnsafe as e:
+        print("studio_lock: %s" % e, file=sys.stderr)
+        return 1
+    except PermissionError as e:                        # an agent's sandbox keeps it out of the person's own files
+        if not (e.filename and _inside(str(e.filename), private_dir())):
+            raise
+        print("studio_lock: not changed: %s is the person's own (Studio Lock's private folder), and this command "
+              "can't write it from here (an agent's sandbox, or another user). Ask the person to run it in their own "
+              "terminal." % e.filename, file=sys.stderr)
+        return 1
     except OSError as e:                                # Windows says EINVAL where others say the pipe broke
         if not isinstance(e, BrokenPipeError) and not (e.errno in (errno.EPIPE, errno.EINVAL) and _stdout_gone()):
             raise

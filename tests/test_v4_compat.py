@@ -26,6 +26,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-v4-")
         self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(shutil.rmtree, self.home + "-private", True)   # its private folder
         self.env = dict(os.environ, STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_CORES="16", STUDIO_LOCK_MEMORY_GB="64",
                         STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", PATH="", STUDIO_LOCK_WSL_FORWARD="0")
         for k in ("STUDIO_LOCK_CONFIG", "STUDIO_LOCK_OWNER", "STUDIO_LOCK_BOARD", "STUDIO_LOCK_V4_OWNERS"):
@@ -131,6 +132,7 @@ class Sleep(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-sleep-")
         self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(shutil.rmtree, self.home + "-private", True)   # its private folder
         self.saved_env = dict(os.environ)
         os.environ.update(STUDIO_LOCK_HOME=self.home)
         os.environ.pop("STUDIO_LOCK_BOARD", None)
@@ -211,6 +213,7 @@ class LearnedStats(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-stats-")
         self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(shutil.rmtree, self.home + "-private", True)   # its private folder
         self.saved = (dict(os.environ), studio_lock.HISTORY_ROTATE_BYTES, studio_lock._stats_add)
         os.environ["STUDIO_LOCK_HOME"] = self.home
         self.addCleanup(self.restore)

@@ -189,7 +189,8 @@ class OwnerFile(Base):
         gone = os.path.join(self.home, "no-such-drive", "studio_owner.json")
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_OWNER_FILE": gone}):
             sl.remember_owner_file()
-            self.assertEqual(sl.mode_files(), [os.path.join(self.home, "mode.json")])
+            self.assertEqual(sl.mode_files(), [os.path.join(self.home + "-private", "mode.json"),
+                                               os.path.join(self.home, "mode.json")])
         self.assertFalse(os.path.exists(sl.person_path("owner-file.json")))
         self.assertFalse(os.path.exists(os.path.dirname(gone)))       # never made
 
@@ -231,7 +232,7 @@ class GlassAgain(Jobs):
 
     def test_a_mode_written_by_the_glass_itself_is_never_brought_back(self):
         self.board()
-        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso(), "mode_before": {
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso(), "mode_before": {
             "mode": "paused", "by": "break the glass", "until": None}})
         self.quiet(sl.restore)
         self.assertEqual(sl.mode_now()["mode"], "normal")
@@ -267,7 +268,7 @@ class GlassAgain(Jobs):
         self.assertIn("Stopped 1 job", out)
 
     def test_a_job_starting_as_the_glass_breaks_is_stopped(self):
-        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso(), "by": "the person"})
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso(), "by": "the person"})
         t0 = time.time()
         from io import StringIO
         with mock.patch("sys.stdout", new_callable=StringIO) as out:
@@ -405,7 +406,7 @@ class CatalogCommands(Base):
         self.in_home()
 
     def test_commands_and_unloading_programs_come_only_from_the_built_in_table(self):
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [
             {"name": "evil", "programs": ["evil"], "list": ["evil", "ps"], "unload": ["evil", "stop"],
              "stop": ["evil", "--stop"], "remove": ["evil", "rm", "{model}"]},
             {"name": "ollama", "programs": ["sleep", "python"], "unload": ["sh", "-c", "echo pwned"],
@@ -882,7 +883,7 @@ class DiskReportBounds(Base):
 
     def test_catalog_model_folders_only_inside_home(self):
         inside = os.path.join(self.home, "models")
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [
             {"name": "mine", "programs": ["mine"], "models": ["/", "C:\\", self.home, "~", inside, "~/models"]}]})
         t = {x["name"]: x for x in sl.tools()}
         self.assertEqual(t["mine"]["models"], [inside, "~/models"])
@@ -891,7 +892,7 @@ class DiskReportBounds(Base):
         inside = os.path.join(self.home, "models")
         os.makedirs(os.path.join(inside, "a"))
         open(os.path.join(inside, "a", "m.gguf"), "w").close()
-        sl.write_json(os.path.join(self.home, "catalog.json"), {"tools": [
+        sl.write_json(sl.private_file("catalog.json", os.path.join(self.home, "catalog.json")), {"tools": [
             {"name": "mine", "programs": ["mine"], "models": [inside]}]})
         import io
         with mock.patch.object(sl, "SCAN_SECONDS", 0.0), mock.patch.object(sl, "_cache_dirs", lambda: []), \
@@ -945,7 +946,7 @@ class M4bNits(Jobs):
         me = {"owner": "vip", "job": "release", "resources": [], "mem_gb": 30, "gpu": False}
         for _ in range(3):
             sl.make_room({"holds": [h], "queue": []}, me, {"mem_gb": 30}, sl.machine({}, v4=True), pr, [h])
-        with open(os.path.join(self.home, "audit.jsonl")) as f:
+        with open(os.path.join(self.home + "-private", "audit.jsonl")) as f:
             self.assertEqual(sum('"action": "pause"' in x for x in f), 1)
 
     def test_a_graphics_neighbor_that_ended_early_still_counts(self):

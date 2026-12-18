@@ -194,6 +194,7 @@ class Background(Base, Http):
                            text=True, timeout=60, env=dict(self.env, CLAUDECODE="1"))
         self.assertEqual(json.loads(p.stdout), [403] * 8, p.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.home, "priorities.json")))
+        self.assertFalse(os.path.exists(sl.person_path("priorities.json")))   # nor in the private folder
 
     def test_the_page_closes_by_itself_after_no_visit(self):
         code, out = self.cli("dashboard", "--port", str(self.port), env={"STUDIO_LOCK_DASH_IDLE": "3"}, timeout=60)

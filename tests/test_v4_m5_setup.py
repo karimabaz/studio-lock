@@ -1,6 +1,7 @@
 """Studio Lock 4, milestone 5b: `setup` and `setup --undo` for AI agent tools, and the hooks they add. Run: python -m
 unittest discover tests. Every test runs with HOME, USERPROFILE and APPDATA pointing at a throwaway folder, so nothing
 is written to the real home; the person's typed word is stood in for with a patch, as in the other tests."""
+import hashlib
 import io
 import json
 import os
@@ -20,6 +21,8 @@ from test_v4_m3 import SCRIPT, sl  # noqa: E402
 sl._real_risk = sl.setup_path_risk                                              # SetupBase stubs it
 sl._real_path_risk = sl._path_risk
 sl._real_win_task_query = sl.win_task_query
+sl._real_script_place = sl.setup_script_place
+sl._real_sandbox_prepare = sl.setup_sandbox_prepare
 
 TOOL_VARS = [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "GEMINI_", "CURSOR_", "OPENCODE", "COPILOT_"))]
 
@@ -78,10 +81,12 @@ class SetupBase(unittest.TestCase):
         for name, value in (("_which", lambda n: None), ("agent_programs", lambda prog: []),   # no claude here
                             ("setup_interactive", lambda: False),
                             ("setup_path_risk", lambda *a, **k: None), ("service_unavailable", lambda: None),
+                            ("setup_script_place", lambda: None), ("list_processes", lambda: []),
+                            ("setup_sandbox_prepare", self.no_sandboxes),
                             ("service_run_commands", self.no_system_commands), ("_path_risk", lambda p: None),
                             ("win_task_query", self.registered_task),
                             ("setup_shortcut", self.fake_shortcut), ("setup_shortcut_undo", self.fake_shortcut_undo),
-                            ("_win_task_exists", lambda: os.path.exists(sl.path("service-task.xml")))):
+                            ("_win_task_exists", lambda: os.path.exists(self.task_xml()))):
             p = mock.patch.object(sl, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -96,10 +101,17 @@ class SetupBase(unittest.TestCase):
         self.shortcut_calls = getattr(self, "shortcut_calls", []) + [("undo", dry_run, list(made))]
         return "Studio Lock shortcuts: removed (test)."
 
+    def no_sandboxes(self, chosen, dry_run):
+        """These tests are about hooks, blocks and skills: no sandbox entries (tests/test_v4_sandboxes.py has those)."""
+        sl._SANDBOX_ROOTS[:] = []
+        return []
+
+    def task_xml(self):
+        return sl.private_file("service-task.xml", sl.path("service-task.xml"))
     def registered_task(self):
         """Windows: the task as the system would hold it (the XML that setup wrote, in these tests), or None."""
         try:
-            with open(sl.path("service-task.xml"), encoding="utf-16") as f:
+            with open(self.task_xml(), encoding="utf-16") as f:
                 return f.read()
         except OSError:
             return None
@@ -510,7 +522,7 @@ class SetupAndUndo(SetupBase):
 
 class Service(SetupBase):
     def plan(self):
-        return sl.service_plan(sl.path("service-env.json"))
+        return sl.service_plan(sl.service_env_file())
 
     def test_setup_installs_the_service_and_undo_removes_it(self):
         before = tree_home(self.home)
@@ -839,6 +851,9 @@ class SetupAndUndoMore(SetupBase):
             shutil.rmtree(self.home)
             os.makedirs(self.home)
             shutil.rmtree(self.sl_home, True)
+            if hasattr(sl, "private_dir"):
+                shutil.rmtree(sl.private_dir(), True)           # each older build starts before the private folder
+                sl._PRIVATE_TRIED.discard(sl.private_dir())     # (and the first command makes it again)
             self.write(self.h(".claude", "settings.json"), '{\n  "model": "x"\n}\n')
             self.write(self.h(".config", "amp", "AGENTS.md"), "# Mine, no final line break")
             self.write(self.h(".codex", "AGENTS.md"), "\ufeff# Notes\r\nNo final line break")
@@ -964,15 +979,28 @@ class SetupAndUndoMore(SetupBase):
         self.assertIn(sl._setup_key(p), sl.setup_manifest()["files"])
         self.assertIn(sl.SETUP_BLOCK_BEGIN, self.read(p))
 
-    def test_hooks_load_a_hash_checked_compiled_copy(self):
+    def test_the_service_loads_a_hash_checked_compiled_copy_from_the_private_folder_only(self):
         import importlib.util
+        beside = os.path.dirname(importlib.util.cache_from_source(sl.SCRIPT_FILE))
+
+        def look():
+            if not os.path.isdir(beside):
+                return None
+            out = {}
+            for n in os.listdir(beside):
+                with open(os.path.join(beside, n), "rb") as f:
+                    out[n] = hashlib.sha256(f.read()).hexdigest()
+            return out
+        had = look()
         self.run_setup(tools=["claude"], yes=True)
-        pyc = importlib.util.cache_from_source(sl.SCRIPT_FILE)
-        if not os.access(os.path.dirname(pyc), os.W_OK):
-            self.skipTest("the folder beside studio_lock.py can't be written here")
-        with open(pyc, "rb") as f:
-            head = f.read(8)
-        self.assertEqual(int.from_bytes(head[4:8], "little"), 3)               # hash-based, checked on every load
+        self.assertEqual(look(), had)                                           # nothing written beside it
+        if hasattr(sl, "boot_cache_dir"):
+            found = [os.path.join(r, f) for r, _, fs in os.walk(sl.boot_cache_dir()) for f in fs
+                     if f.startswith("studio_lock.")]
+            self.assertTrue(found)
+            with open(found[0], "rb") as f:
+                head = f.read(8)
+            self.assertEqual(int.from_bytes(head[4:8], "little"), 3)           # hash-based, checked on every load
 
     def test_files_it_cant_read_safely_are_left_alone(self):
         jsonc = '{\n  // a comment\n  "hooks": {}\n}\n'
@@ -1240,7 +1268,7 @@ class ReReview(SetupBase):
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl.subprocess, "run", run), \
                 mock.patch.object(sl, "win_task_query", sl._real_win_task_query):
             self.assertIs(sl.win_task_query(), sl.TASK_UNKNOWN)
-            plan = sl.service_plan(sl.path("service-env.json"))
+            plan = sl.service_plan(sl.service_env_file())
             self.assertEqual(sl.setup_service_state(plan), "unknown")
             state, msg = sl.setup_service()
         self.assertEqual(state, "unknown")

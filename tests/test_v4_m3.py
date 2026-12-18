@@ -29,9 +29,17 @@ def ago(minutes):
 
 
 class Base(unittest.TestCase):
+    def private(self, name):
+        """A path in this home's private folder, made as Studio Lock makes it (for this user alone) if missing."""
+        d = self.home + "-private"
+        if not os.path.isdir(d):
+            sl.make_private_folder(d)
+        return os.path.join(d, name)
+
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="studio-lock-m3-")
         self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(shutil.rmtree, self.home + "-private", True)   # its private folder
         self.env = dict(os.environ, STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_CORES="16", STUDIO_LOCK_MEMORY_GB="64",
                         STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", STUDIO_LOCK_WSL_FORWARD="0",
                         STUDIO_LOCK_V4_OWNERS="*")
@@ -327,7 +335,7 @@ class Tickets(Base):
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_BOARD": os.path.join(other, "board.json")}), \
                 mock.patch.object(sl, "parent_agent", lambda: None):
             sl.save_priorities({"mode": "my-order"})
-        self.assertTrue(os.path.exists(os.path.join(other, "priorities.json")))   # beside the board it rules
+        self.assertTrue(os.path.exists(os.path.join(other + "-private", "priorities.json")))   # follows the board
 
     def test_a_ticket_booking_carries_its_jobs_pid(self):
         code, out = self.cli("start", "--owner", "a", "--", *self.py("import time; time.sleep(4)"))
@@ -449,14 +457,14 @@ class Priorities(Base):
         self.assertIn("not changed", out)
         code, out = self.cli("priority", "set", "owner", "me", "urgent", env={"CLAUDECODE": "1"})
         self.assertIn("looks like an agent's shell: the variable CLAUDECODE is set here (CLAUDECODE=1)", out)
-        self.assertFalse(os.path.exists(os.path.join(self.home, "priorities.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home + "-private", "priorities.json")))
 
     def test_a_hand_edited_file_is_ignored(self):
         self.in_home()
         with mock.patch.object(sl, "parent_agent", lambda: None):
             sl.save_priorities({"owners": {"a": "low"}})
         self.assertEqual(sl.load_priorities()["data"], {"owners": {"a": "low"}})
-        p = os.path.join(self.home, "priorities.json")
+        p = os.path.join(self.home + "-private", "priorities.json")
         with open(p) as f:
             d = json.load(f)
         d["data"]["owners"]["a"] = "urgent"
@@ -466,7 +474,7 @@ class Priorities(Base):
         self.assertEqual(pr["data"], {})
         self.assertIn("changed outside Studio Lock", pr["ignored"])
         if os.name != "nt":
-            self.assertEqual(os.stat(os.path.join(self.home, "person.key")).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(os.path.join(self.home + "-private", "person.key")).st_mode & 0o777, 0o600)
 
     @unittest.skipIf(os.name == "nt", "a POSIX terminal")
     def test_the_person_confirms_at_the_terminal(self):
@@ -488,7 +496,8 @@ class Priorities(Base):
         for answer, ok in ((None, True), ("wrong", False)):
             th = threading.Thread(target=person, args=(answer,), daemon=True)
             th.start()
-            with mock.patch.object(sl, "agent_here", lambda: None):
+            with mock.patch.object(sl, "agent_here", lambda: None), \
+                    mock.patch.dict(os.environ, {"STUDIO_LOCK_HOME": self.home}):   # its audit line: this home
                 got = sl.person_confirms("owner x becomes high", tty=name, seconds=10, check_terminal=False)
             th.join(5)
             self.assertEqual(got[0], ok, got)

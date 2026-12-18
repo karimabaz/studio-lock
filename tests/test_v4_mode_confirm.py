@@ -101,7 +101,7 @@ class Loosen(ModeConfirm):
             self.assertEqual(json.load(f)["by"], "dashboard, confirmed on screen")
         self.assertTrue(any(o.get("by") == "dashboard, confirmed on screen" for o in self.modes_logged()),
                         self.modes_logged())
-        with open(os.path.join(self.home, "audit.jsonl"), encoding="utf-8") as f:
+        with open(sl.person_path("audit.jsonl"), encoding="utf-8") as f:   # the private folder (sandboxes)
             self.assertIn("dashboard, confirmed on screen", f.read())
 
     def test_only_a_real_yes_switches(self):

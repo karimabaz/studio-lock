@@ -161,7 +161,7 @@ class OffByDefault(PhoneBase):
         h = sl.PhoneHost(None, "test")
         self.assertFalse(h.refresh())
         self.assertEqual(h.listening, [])
-        self.assertFalse(os.path.exists(os.path.join(self.home, "phones.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home + "-private", "phones.json")))
         self.assertEqual(sl.phone_summary(), {"on": False, "phones": 0})
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", self.port), timeout=2).close()
@@ -173,7 +173,7 @@ class OffByDefault(PhoneBase):
         #                                                         standard error: report's no-board-yet note)
 
     def test_a_phones_file_written_by_hand_is_ignored(self):
-        with open(os.path.join(self.home, "phones.json"), "w") as f:
+        with open(sl.person_path("phones.json"), "w") as f:
             json.dump({"data": {"on": True, "port": self.port, "devices": [{"id": "a" * 32, "name": "x"}]},
                        "sig": "0" * 64}, f)
         st = sl.load_phones()
@@ -287,7 +287,7 @@ class Pairing(PhoneBase):
         self.assertEqual(r["report"]["machine"]["id"], sl.machine_identity()["id"])
         self.assertEqual(r["report"]["phone"], {"on": True, "phones": 1})
         d.close()
-        raw = open(os.path.join(self.home, "phones.json")).read()
+        raw = open(os.path.join(self.home + "-private", "phones.json")).read()
         self.assertNotIn(got["key"], raw)                           # no secret is stored: they derive from person.key
         self.assertNotIn(b64(sl.phone_pairing_secret(pa2)), raw)
 
@@ -756,7 +756,7 @@ class Revocation(PhoneBase):
 
     def test_a_new_person_key_unpairs_every_phone(self):
         h, ident, key = self.paired()
-        os.remove(os.path.join(self.home, "person.key"))
+        os.remove(os.path.join(self.home + "-private", "person.key"))
         self.assertTrue(self.until(lambda: not h.listening))
         self.assertTrue(self.refused(self.port, ident, key))
 

@@ -139,7 +139,7 @@ class Resume(Base):
 class GlassFailOpen(Base):
     """Review 3: while the glass is broken, no fail-open branch starts a job (a broken config, Studio Lock's error)."""
     def test_a_broken_config_never_runs_a_job_in_lockdown(self):
-        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso()})
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso()})
         with open(os.path.join(self.home, "config.json"), "w") as f:
             f.write("{not json")
         marker = os.path.join(self.home, "ran")
@@ -147,14 +147,14 @@ class GlassFailOpen(Base):
         self.assertEqual(code, 75, out)
         self.assertIn("broke the glass", out)
         self.assertFalse(os.path.exists(marker))
-        os.remove(os.path.join(self.home, "lockdown.json"))
+        os.remove(os.path.join(self.home + "-private", "lockdown.json"))
         code, out = self.cli("run", "--", *self.py("open(%r, 'w').close()" % marker))
         self.assertEqual(code, 0, out)                  # without the lockdown it still fails open
         self.assertIn("ran unbooked", out)
 
     def test_studio_locks_own_error_never_runs_a_job_in_lockdown(self):
         self.in_home()
-        sl.write_json(os.path.join(self.home, "lockdown.json"), {"since": sl.iso()})
+        sl.write_json(self.private("lockdown.json"), {"since": sl.iso()})
         a = mock.Mock(owner="a", job="j", minutes=1.0, task_type="other", resources=[], cpu=None, mem=None,
                       gpu=False, wait=0, ticket=False)
         with mock.patch.object(sl, "claim", side_effect=RuntimeError("boom")), \
@@ -368,6 +368,7 @@ class SelfLaunch(Base):
         return json.loads(r.stdout)
 
     def test_the_right_file_with_cached_bytecode(self):
+        self.private("x")                                    # the compiled copy is kept only in the private folder
         for n in ("runpy.py", "json.py", "importlib.py", "probe_mod.py"):     # planted in the caller's folder
             with open(os.path.join(self.cwd, n), "w") as f:
                 f.write("raise SystemExit('planted %s ran')\n" % n)
@@ -375,9 +376,10 @@ class SelfLaunch(Base):
         got = self.run_boot(sl.self_command(["a", "--", "b"], script=p))
         self.assertEqual(os.path.realpath(got["file"]), os.path.realpath(p))
         self.assertEqual(got["argv"][1:], ["a", "--", "b"])
-        kept = [x for _, _, fs in os.walk(os.path.join(self.home, "pycache")) for x in fs]
+        kept = [x for _, _, fs in os.walk(os.path.join(self.home + "-private", "pycache")) for x in fs]
         self.assertTrue(any(x.startswith("probe_mod.") for x in kept), kept)   # bytecode kept for next time, in
-        self.assertFalse(os.path.isdir(os.path.join(os.path.dirname(p), "__pycache__")))   # the home, never beside
+        self.assertFalse(os.path.isdir(os.path.join(os.path.dirname(p), "__pycache__")))   # private, never beside
+        self.assertFalse(os.path.isdir(os.path.join(self.home, "pycache")))     # never in the shared folder
         self.assertEqual(self.run_boot(sl.self_command(["c"], script=p))["argv"][1:], ["c"])
 
     def test_a_file_not_named_like_a_module_runs_by_path(self):
