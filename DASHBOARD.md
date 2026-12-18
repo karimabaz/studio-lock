@@ -208,7 +208,10 @@ for a folder (docs/SETUP.md). To notice changes, watch Studio Lock's home folder
 is a file there), then run `report` once.
 
 The example below is the 3.0.0 shape; version 4 adds fields (schema, machine id and name, graphics, disk, guard,
-lockdown, observe, phone, presence, priorities, service, settings, tickets, agents). `phone` is `{"on": false,
+lockdown, observe, phone, presence, priorities, service, settings, tickets, agents). `machine.rules` says which rules
+agents get: `"v4"` (the default: `keep_cores` is 0, `keep_memory_gb` is the memory floor, also in `floor_gb`, and
+the budget is the rest), `"v3"` (`STUDIO_LOCK_V4_OWNERS=none`: the 3.0.0 shares below) or `"mixed"` (a list of owners
+in `machine.v4_owners` gets v4's; the shares shown are v3's, which everyone else gets). `phone` is `{"on": false,
 "phones": 0}`: whether Phone link is on and how many phones are paired, never their names or keys. The full version 4
 reference comes with the version 4 release.
 

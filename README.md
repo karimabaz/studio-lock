@@ -170,8 +170,9 @@ uses about 30 MB less. Nothing to set up.
 ```
 
 - `machine`: you can set `cores` and `memory_gb` if detection gets them wrong. `keep_cores` and `keep_memory_gb` are
-  Studio Lock 3's shares, used only by version 3 rules (the internal kit); Studio Lock 4 keeps no cores aside and keeps
-  a memory floor of 10% of the memory or 4 GB, the larger, measured live.
+  Studio Lock 3's shares, used only by version 3 rules (`STUDIO_LOCK_V4_OWNERS=none`, see docs/ROLLOUT.md); Studio
+  Lock 4, the default, keeps no cores aside and keeps a memory floor of 10% of the memory or 4 GB, the larger,
+  measured live.
 - `resources`: things only one job can use at a time. `processes` are words in a program's name or command line, so a
   copy started without Studio Lock still counts as busy. `"gpu": true` means a job that uses it also takes the
   graphics card.

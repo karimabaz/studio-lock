@@ -1,6 +1,7 @@
 """Studio Lock 3 tests. Run: python -m unittest discover tests
 Each test runs the real command line against a throwaway folder, with the machine's size and load pinned so results
-don't depend on the computer running the tests."""
+don't depend on the computer running the tests. Studio Lock 4's rules are the default since 4.0.0-beta.1; these tests
+keep Studio Lock 3's rules on with STUDIO_LOCK_V4_OWNERS=none, the documented way back (docs/ROLLOUT.md)."""
 import json
 import os
 import socket
@@ -25,7 +26,8 @@ class StudioLock(unittest.TestCase):
         self.addCleanup(__import__("shutil").rmtree, self.home, True)
         self.addCleanup(__import__("shutil").rmtree, self.home + "-private", True)   # its private folder
         self.env = dict(os.environ, STUDIO_LOCK_HOME=self.home, STUDIO_LOCK_CORES="16", STUDIO_LOCK_MEMORY_GB="64",
-                        STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", PATH="")  # no adb, no detection noise
+                        STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0", PATH="",  # no adb, no detection noise
+                        STUDIO_LOCK_V4_OWNERS="none")                            # Studio Lock 3's rules
         self.env.pop("STUDIO_LOCK_CONFIG", None)
         self.env.pop("STUDIO_LOCK_OWNER", None)
         with open(os.path.join(self.home, "config.json"), "w") as f:

@@ -485,7 +485,7 @@ class BreakGlass(Jobs):
         self.assertEqual(self.ticket("t0000abd1")["state"], "stopped")
         self.assertEqual(sl.mode_now()["mode"], "paused")  # what v3 and the kit honor
         code, out = self.cli("claim", "--owner", "x", "--job", "y", "--minutes", "1", "--pid", str(os.getpid()),
-                             "--mem", "1", env={"STUDIO_LOCK_V4_OWNERS": ""})
+                             "--mem", "1", env={"STUDIO_LOCK_V4_OWNERS": "none"})   # v3's rules
         self.assertEqual(code, 75, out)
         self.assertIn("broke the glass", out)
         code, out = self.cli("start", "--owner", "x", "--", *self.py("pass"))
