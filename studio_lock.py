@@ -18047,6 +18047,16 @@ def _run_size_runs(rows, released, by_hour, floor_gb=None):
         x["gap"] = max(0.0, (x["start"] - p) / 60) if p is not None else None
         if x["cmd_key"]:
             last[(x["project"], x["cmd_key"])] = x["end"]
+    per = {}
+    for x in out:                                       # the loop sign: many short runs on one commit
+        x["loop"] = False
+        if x["commit"]:
+            per.setdefault((x["project"], x["commit"]), []).append(x)
+    for v in per.values():
+        g = [max(0.0, (b["start"] - a["end"]) / 60) for a, b in zip(v, v[1:])]
+        if len(v) >= LOOP_RUNS and g and quantile(g, 0.5) <= LOOP_GAP_MINUTES:
+            for x in v:
+                x["loop"] = True
     return out
 
 
@@ -18080,7 +18090,13 @@ def _run_band_stats(runs):
            "failure_signs": {s: sum(1 for x in fails if s in x["signs"]) for s in RUN_SIGNS},
            "first_runs": len(first), "first_pass_rate": ratio(sum(1 for x in first if x["ok"]), len(first)),
            "rerun_pass_rate": ratio(sum(1 for x in again if x["ok"]), len(again)),
-           "median_gap_minutes": round(quantile(gaps, 0.5), 1) if gaps else None}
+           "median_gap_minutes": round(quantile(gaps, 0.5), 1) if gaps else None,
+           "loop_runs": sum(1 for x in runs if x.get("loop"))}
+    tested = [x for x in runs if x["tests"]]
+    t_hrs = sum(x["minutes"] for x in tested) / 60
+    out["runs_with_tests"] = len(tested)
+    out["tests_passed_per_machine_hour"] = round(sum(x["tests"] for x in tested if x["ok"]) / t_hrs, 1) \
+        if tested and t_hrs > 0 else None
     by = {c: _lite_stats([x for x in runs if x["context"] == c]) for c in ("quiet", "busy")}
     out["by_start"] = {c: v for c, v in by.items() if v["runs"]}
     return out
@@ -18096,36 +18112,55 @@ def _run_bands(runs, dim):
     return collections.OrderedDict((k, _run_band_stats(v)) for k, v in got.items() if v)
 
 
-def _sweet_spot(bands):
-    """The band with the most passing runs per machine hour among those with RUN_SIZE_MIN_RUNS runs, when at least
-    RUN_SIZE_MIN_BANDS bands have that many; else "not enough runs yet". What this machine measured, not a rule."""
+def _sweet_spot(runs, dim):
+    """The band that wasted the least machine time, among bands with RUN_SIZE_MIN_RUNS runs, when at least
+    RUN_SIZE_MIN_BANDS bands have that many; else "not enough runs yet". Runs that were part of a loop (LOOP_RUNS or
+    more on one commit, LOOP_GAP_MINUTES apart or less) are left out first, so a tiny looping band can't win. Ranked by
+    tests in passing runs per machine hour when agents gave --tests for at least half the runs of every band compared,
+    else by the share of the band's machine time that ended in a pass, the pass rate breaking ties. Passing runs per
+    machine hour is shown, never ranked by: it favors the shortest runs by construction. What this machine measured,
+    not a rule."""
+    looped = sum(1 for x in runs if x.get("loop") and _band_of(RUN_DIMS[dim][0], x[RUN_DIMS[dim][1]]))
+    bands = _run_bands([x for x in runs if not x.get("loop")], dim)
+    left = (" %d %s part of a loop (%d or more runs on one commit, %d min apart or less) %s left out." % (
+        looped, "run that was" if looped == 1 else "runs that were", LOOP_RUNS, LOOP_GAP_MINUTES,
+        "was" if looped == 1 else "were")) if looped else ""
     ok = [(k, v) for k, v in bands.items() if v["runs"] >= RUN_SIZE_MIN_RUNS]
     if len(ok) < RUN_SIZE_MIN_BANDS:
         most = max([v["runs"] for v in bands.values()] or [0])
-        return {"band": None, "text": "not enough runs yet (needs %d or more runs in at least %d bands; the fullest "
-                                      "band has %d)" % (RUN_SIZE_MIN_RUNS, RUN_SIZE_MIN_BANDS, most)}
-    ok.sort(key=lambda kv: (-(kv[1]["passing_runs_per_machine_hour"] or 0), -(kv[1]["pass_rate"] or 0)))
+        return {"band": None, "ranked_by": None, "loop_runs_left_out": looped,
+                "text": "not enough runs yet (needs %d or more runs in at least %d bands; the fullest band has %d)."
+                        % (RUN_SIZE_MIN_RUNS, RUN_SIZE_MIN_BANDS, most) + left}
+    by_tests = all(v["runs_with_tests"] >= v["runs"] / 2 and v["tests_passed_per_machine_hour"] is not None
+                   for _, v in ok)
+    rank = "tests_passed_per_machine_hour" if by_tests else "passing_time_share"
+    ok.sort(key=lambda kv: (-(kv[1][rank] or 0), -(kv[1]["pass_rate"] or 0)))
     (k, v), (k2, v2) = ok[0], ok[1]
     pct = lambda x: "%d%%" % round(100 * (x or 0))                  # noqa: E731
-    return {"band": k, "runs": v["runs"], "pass_rate": v["pass_rate"],
-            "passing_runs_per_machine_hour": v["passing_runs_per_machine_hour"],
-            "text": "%s: %.1f passing runs per machine hour, %s passed (%d of %d runs), %s of its machine time in "
-                    "runs that passed; next, %s: %.1f per hour, %s passed (%d runs). What this machine measured, not "
-                    "a rule." % (RUN_BAND_WORDS[k], v["passing_runs_per_machine_hour"] or 0, pct(v["pass_rate"]),
-                                 v["passed"], v["runs"], pct(v["passing_time_share"]), RUN_BAND_WORDS[k2],
-                                 v2["passing_runs_per_machine_hour"] or 0, pct(v2["pass_rate"]), v2["runs"])}
+    lead = (lambda w: "%.0f tests in passing runs per machine hour" % (w["tests_passed_per_machine_hour"] or 0)) \
+        if by_tests else (lambda w: "%s of its machine time ended in a pass" % pct(w["passing_time_share"]))
+    return {"band": k, "ranked_by": rank, "runs": v["runs"], "pass_rate": v["pass_rate"],
+            "passing_time_share": v["passing_time_share"],
+            "tests_passed_per_machine_hour": v["tests_passed_per_machine_hour"],
+            "passing_runs_per_machine_hour": v["passing_runs_per_machine_hour"], "loop_runs_left_out": looped,
+            "text": "%s: %s, %s passed (%d of %d runs; %.1f passing runs per machine hour); next, %s: %s, %s passed "
+                    "(%d runs).%s What this machine measured, not a rule." % (
+                        RUN_BAND_WORDS[k], lead(v), pct(v["pass_rate"]), v["passed"], v["runs"],
+                        v["passing_runs_per_machine_hour"] or 0, RUN_BAND_WORDS[k2], lead(v2), pct(v2["pass_rate"]),
+                        v2["runs"], left)}
 
 
 def _sweet_spot_over_time(runs, dim, cut):
     """The sweet spot of the recent window (runs that ended at or after `cut`), with the older one under "before" when
     the older runs have one and it is a different band."""
-    now_ = _sweet_spot(_run_bands([x for x in runs if x["end"] >= cut], dim))
-    old = _sweet_spot(_run_bands([x for x in runs if x["end"] < cut], dim))
+    now_ = _sweet_spot([x for x in runs if x["end"] >= cut], dim)
+    old = _sweet_spot([x for x in runs if x["end"] < cut], dim)
     if old["band"] and old["band"] != now_["band"]:
-        now_["before"] = {"band": old["band"], "pass_rate": old["pass_rate"],
-                          "passing_runs_per_machine_hour": old["passing_runs_per_machine_hour"]}
-        now_["text"] += " Before the last %d days it was %s (%.1f passing runs per machine hour)." % (
-            RUN_SIZE_RECENT_DAYS, RUN_BAND_WORDS[old["band"]], old["passing_runs_per_machine_hour"] or 0)
+        now_["before"] = {k: old[k] for k in ("band", "ranked_by", "pass_rate", "passing_time_share",
+                                              "tests_passed_per_machine_hour", "passing_runs_per_machine_hour")}
+        now_["text"] += " Before the last %d days it was %s (%s passed, %s of its machine time in passing runs)." % (
+            RUN_SIZE_RECENT_DAYS, RUN_BAND_WORDS[old["band"]], "%d%%" % round(100 * (old["pass_rate"] or 0)),
+            "%d%%" % round(100 * (old["passing_time_share"] or 0)))
     return now_
 
 

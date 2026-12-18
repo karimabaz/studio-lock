@@ -138,26 +138,69 @@ class Signs(unittest.TestCase):
 
 
 class SweetSpot(unittest.TestCase):
-    def rows(self, short, long_, t0=T0, every=300):
+    def rows(self, short, long_, t0=T0, every=300, short_ok=lambda i: True, long_ok=lambda i: i % 3 != 0,
+             short_tests=None, long_tests=None):
         out, t = [], t0
         for i in range(short):
-            out.append(run(t, 2, peak=2))
+            sf = {"tests": short_tests} if short_tests else None
+            out.append(run(t, 2, ok=short_ok(i), peak=2, commit="s%06d" % i, **({"size_form": sf} if sf else {})))
             t += every
         for i in range(long_):
-            out.append(run(t, 30, ok=i % 3 != 0, peak=9))
+            sf = {"tests": long_tests} if long_tests else None
+            out.append(run(t, 30, ok=long_ok(i), peak=9, commit="l%06d" % i, **({"size_form": sf} if sf else {})))
             t += every
         return out
 
-    def test_enough_runs_in_two_bands_names_the_band_with_the_most_passing_runs_per_hour(self):
+    def test_the_band_that_wastes_the_least_machine_time_wins(self):
         rs = compute(self.rows(20, 20))["run_size"]
         s = rs["groups"][0]["sweet_spot"]["length"]
-        self.assertEqual((s["band"], s["runs"], s["pass_rate"], s["passing_runs_per_machine_hour"]),
-                         ("1_to_5_min", 20, 1.0, 30.0))
-        self.assertIn("1 to 5 min: 30.0 passing runs per machine hour, 100% passed (20 of 20 runs)", s["text"])
+        self.assertEqual((s["band"], s["ranked_by"], s["runs"], s["pass_rate"], s["passing_time_share"],
+                          s["passing_runs_per_machine_hour"]), ("1_to_5_min", "passing_time_share", 20, 1.0, 1.0, 30.0))
+        self.assertIn("1 to 5 min: 100% of its machine time ended in a pass, 100% passed (20 of 20 runs; 30.0 "
+                      "passing runs per machine hour)", s["text"])
         self.assertIn("next, 20 to 40 min", s["text"])
         self.assertIn("not a rule", s["text"])
         self.assertNotIn("before", s)
         self.assertEqual(rs["groups"][0]["sweet_spot"]["memory"]["band"], "1_to_4_gb")
+
+    def test_many_quick_passes_dont_beat_a_bigger_size_that_wastes_less(self):
+        rows = self.rows(20, 20, short_ok=lambda i: i % 2 == 0, long_ok=lambda i: i != 0)
+        s = compute(rows)["run_size"]["groups"][0]["sweet_spot"]["length"]
+        b = compute(rows)["run_size"]["by_length"]
+        self.assertGreater(b["1_to_5_min"]["passing_runs_per_machine_hour"],
+                           b["20_to_40_min"]["passing_runs_per_machine_hour"])   # the old ranking's pick...
+        self.assertEqual(s["band"], "20_to_40_min")                               # ...isn't the sweet spot
+        self.assertEqual(s["passing_time_share"], 0.95)
+
+    def test_with_test_counts_it_ranks_tests_in_passing_runs_per_machine_hour(self):
+        rows = self.rows(20, 20, long_ok=lambda i: i % 2 == 0, short_tests=5, long_tests=400)
+        rs = compute(rows)["run_size"]
+        s = rs["groups"][0]["sweet_spot"]["length"]
+        self.assertEqual((s["band"], s["ranked_by"]), ("20_to_40_min", "tests_passed_per_machine_hour"))
+        self.assertEqual(s["tests_passed_per_machine_hour"], 400.0)               # 10 passes x 400 tests / 10 hours
+        self.assertEqual(rs["by_length"]["1_to_5_min"]["tests_passed_per_machine_hour"], 150.0)
+        self.assertIn("400 tests in passing runs per machine hour", s["text"])
+        few = self.rows(20, 20, long_ok=lambda i: i % 2 == 0, long_tests=400)     # one band without counts
+        self.assertEqual(compute(few)["run_size"]["groups"][0]["sweet_spot"]["length"]["ranked_by"],
+                         "passing_time_share")
+
+    def test_a_tiny_looping_band_cant_win(self):
+        rows, t = [], T0
+        for i in range(40):                             # one commit, run every 30 s: a loop
+            rows.append(run(t, 0.5, commit="loop000000"))
+            t += 60
+        for i in range(20):
+            rows.append(run(t, 10, ok=i % 5 != 0, commit="m%06d" % i))
+            t += 900
+        for i in range(20):
+            rows.append(run(t, 30, ok=i % 3 != 0, commit="l%06d" % i))
+            t += 2000
+        rs = compute(rows)["run_size"]
+        self.assertEqual(rs["by_length"]["under_1_min"]["loop_runs"], 40)
+        s = rs["groups"][0]["sweet_spot"]["length"]
+        self.assertEqual((s["band"], s["loop_runs_left_out"]), ("5_to_20_min", 40))
+        self.assertIn("40 runs that were part of a loop (5 or more runs on one commit, 5 min apart or less) were "
+                      "left out", s["text"])
 
     def test_not_enough_runs_yet(self):
         for short, long_ in ((19, 40), (40, 19), (60, 0)):
@@ -169,8 +212,8 @@ class SweetSpot(unittest.TestCase):
         old_t = END.timestamp() - 20 * 86400
         older = []
         for i in range(20):
-            older.append(run(old_t + i * 300, 2, ok=False, peak=2))   # back then, short runs kept failing
-            older.append(run(old_t + 7000 + i * 300, 30, peak=9))
+            older.append(run(old_t + i * 300, 2, ok=False, peak=2, commit="os%05d" % i))   # back then, short runs
+            older.append(run(old_t + 7000 + i * 300, 30, peak=9, commit="ol%05d" % i))     # kept failing
         recent = self.rows(20, 20)
         rs = compute(recent, run_rows=older + recent)["run_size"]
         s = rs["groups"][0]["sweet_spot"]["length"]
@@ -433,7 +476,8 @@ class Texts(unittest.TestCase):
         self.assertIn("schema 2", doc)
         for f in ("run_size", "failed_then_passed_rate", "stayed_failed_rate", "passing_runs_per_machine_hour",
                   "failure_sign_share", "sweet_spot", "by_start", "first_pass_rate", "rerun_pass_rate",
-                  "median_gap_minutes", "loop_commits", "trends", "context", "size_form", "ended_by", "end_signal",
+                  "median_gap_minutes", "loop_commits", "ranked_by", "tests_passed_per_machine_hour", "loop_runs",
+                  "loop_runs_left_out", "runs_with_tests", "trends", "context", "size_form", "ended_by", "end_signal",
                   "mem_free_min_gb", "pressure_level_max", "commit_pct_max", "paging_per_s", "start_busy_pct",
                   "start_free_gb", "run_size_failures_under_memory_pressure", "by_scope", "by_tests"):
             self.assertIn(f, doc)
