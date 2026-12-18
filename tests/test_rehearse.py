@@ -30,8 +30,9 @@ class Rehearsal(unittest.TestCase):
             result = {}
         if "no Studio Lock 3 file" in out:
             self.skipTest("Studio Lock 3.0.0 is not in this checkout's git history")
-        self.assertEqual(p.returncode, 0, out[-6000:])
-        self.assertTrue(result.get("ok"), out[-6000:])
+        failed = "\n".join(x for x in out.splitlines() if x.lstrip().startswith("FAIL") and "FAILED" not in x)
+        self.assertEqual(p.returncode, 0, "failed checks:\n%s\n\n%s" % (failed, out[-6000:]))   # the failed
+        self.assertTrue(result.get("ok"), "failed checks:\n%s\n\n%s" % (failed, out[-6000:]))   # rows first
         self.assertGreaterEqual(len(result["rows"]), 70)               # both gates
         return result
 
