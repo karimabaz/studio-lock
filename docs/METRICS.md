@@ -19,7 +19,8 @@ All of it is watch-only. No booking, wait, pause, turn or priority ever reads th
 ## Repeating the study on your own computer
 
 1. Let Studio Lock's background service run (`studio_lock setup` installs it), or keep the dashboard open. Either
-   one takes the machine's look once a minute. Without them there are history rows but no machine rollup.
+   one takes the machine's look once a minute. Without them, any job running under `run` takes it instead, so the
+   rollup covers the hours when jobs ran (`hours_sampled` says how many).
 2. Work as usual for a week or two. `machine-hours.jsonl` grows by about 0.6 KB an hour.
 3. `studio_lock insights` (plain text) or `studio_lock insights --days 14 --json` (the document below).
 4. To share: `studio_lock export --month 2026-12` writes one redacted file (whole days, no hours, no secrets) that
@@ -108,7 +109,7 @@ person (`mode`, presence) are never counted by any metric.
 
 ## Machine rollup (`machine-hours.jsonl`, schema 1)
 
-**How it is taken.** About once a minute, the background service (or the dashboard page when no service runs) starts
+**How it is taken.** About once a minute, the background service (or the dashboard page, or a job running under `run`, when no service runs) starts
 one look in a thread of its own (`machine_tick`). Only one look runs at a time on the computer (`machine.lock`, taken
 without waiting; a process that finds it held skips that minute). Each look reads, cheapest first: the processor's
 counters, memory, the drive, the board, the history rows added since the last look, the process list, and graphics.

@@ -248,6 +248,12 @@ class Rollup(Base):
         for fn in (sl.claim, sl.try_book, sl.release, sl._guard_tick, sl.guard_tick):   # never in a booking's way
             self.assertNotRegex(inspect.getsource(fn), r"machine_(tick|sample|readings|fold)")
 
+    def test_jobs_sample_the_rollup_when_no_service_runs(self):
+        with mock.patch.object(sl, "machine_tick", side_effect=RuntimeError("no thread")):
+            sl.machine_tick_quiet({})                    # never raises into a job's loop
+        src = open(sl.SCRIPT_FILE, encoding="utf-8").read()
+        self.assertIn("machine_tick_quiet(cfg_now)", src)  # a running job's watch
+
     def test_off_in_the_config(self):
         self.assertFalse(sl.machine_tick({"machine_rollup": False}))
         self.assertIsNone(sl._MACHINE["thread"])

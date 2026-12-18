@@ -7023,6 +7023,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                 cap_log(log)                            # a ticket's log never fills the disk
             if v4 and info.get("hold"):
                 guard_tick()
+                machine_tick_quiet(cfg_now)
                 x = paused_item(info["hold"])
                 if bool(x) != bool(info.get("paused_now")):
                     info["paused_now"], info["paused"] = bool(x), info.get("paused") or bool(x)
@@ -16125,6 +16126,16 @@ def machine_tick(cfg=None):
 
 
 SERVICE_TASKS.append(("machine", machine_tick))
+
+
+def machine_tick_quiet(cfg=None):
+    """machine_tick from a job's own loops (a running job's watch, a waiting job's retries), for computers with no
+    service and no page open: the rollup is sampled whenever any job runs (never from a booking's own steps).
+    Watch-only; never raises."""
+    try:
+        machine_tick(cfg)
+    except Exception:
+        pass
 
 
 def machine_hours(days=14, now_=None, with_current=True):
