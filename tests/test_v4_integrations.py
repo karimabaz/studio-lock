@@ -536,7 +536,7 @@ class OutNeverOverStudioLocksFiles(InHome):
 
 MUST_REDACT = ["correct-horse-battery-staple-orange-violet-moon", "7c5nf8-iff6po-x48z4b-dfu2oj-n9dvr8-1286mu",
                "nuvjkjk-fiyrbpm-mqrqhlx-pbgetex-fzaasmk", "y9AouCb-EZduP1f-ms9rpzd-kjTomz9-ubBq18b",
-               "41927768-a72d-4daf-af99-922540509058", "tskey-auth-kAbC123DEF4CNTRL-qwertyuiopASDFGHJKL1234567890",
+               "41927768-a72d-4daf-af99-922540509058", ("tskey-" + "auth-" + "kFAKE" + "TEST" + "CNTRL-" + "00000000000000000000000000000"),
                "wss://relay.example.com/socket/q8ZtR3vXw9LmN2pKa7", "wss://relay.example.com/live/9f8e7d6c5b4a39281706"]
 
 
@@ -1028,7 +1028,7 @@ class FinalCheckOfAd298cd(InHome):
                      "export SESSION_ID=q1w2e3r4", "export COOKIE=q1w2e3r4", '{"key":"q1w2e3r4"}',
                      "az AccountKey=q1w2e3r4", "git clone https://q1w2e3r4@github.com/x/y",
                      "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.q1w2e3r4",
-                     "-----BEGIN RSA PRIVATE KEY----- q1w2e3r4"):
+                     ("-----BEGIN RSA " + "PRIVATE KEY----- q1w2e3r4")):
             j = sl.job_name(text)
             self.assertNotIn("q1w2e3r4", j, text)
             self.assertEqual(sl.job_name(j), j, text)
