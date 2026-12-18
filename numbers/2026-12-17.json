@@ -1,0 +1,247 @@
+{
+ "schema": 1,
+ "what": "Studio Lock by B7: one studio PC shared by several AI coding agents. Daily totals only.",
+ "period": {
+  "from": "2026-12-15",
+  "to": "2026-12-17",
+  "days": 3
+ },
+ "generated": "2026-12-18",
+ "machine": {
+  "model": "GMKtec EVO-X2 mini PC",
+  "processor": "AMD Ryzen AI Max+ 395 (16 cores, 32 threads)",
+  "graphics": "Radeon 8060S (built in, shares system memory)",
+  "memory": "64 GB LPDDR5X, about 55.6 GB visible to Windows",
+  "os": "Windows 11"
+ },
+ "daily": [
+  {
+   "date": "2026-12-15",
+   "jobs_finished": 181,
+   "exit_ok": 111,
+   "exit_nonzero": 67,
+   "stopped": 3,
+   "core_hours": 21.0,
+   "job_hours": 12.1,
+   "graphics_jobs": 1,
+   "phone_jobs": 32,
+   "by_task_type": {
+    "build": 8,
+    "capture": 26,
+    "other": 2,
+    "render": 1,
+    "test": 144
+   },
+   "by_app_kind": {
+    "game": 69,
+    "professional": 112
+   },
+   "by_ai_tool": {
+    "not reported": 181
+   },
+   "by_studio_lock_version": {
+    "3": 60,
+    "not reported": 121
+   },
+   "waits": 50,
+   "wait_minutes": 1763.8,
+   "waits_by_cause": {
+    "device": 1,
+    "memory": 8,
+    "other": 28,
+    "turn_order": 13
+   },
+   "wait_minutes_by_cause": {
+    "device": 76.2,
+    "memory": 150.5,
+    "other": 763.9,
+    "turn_order": 773.2
+   },
+   "memory_guard_events": 0
+  },
+  {
+   "date": "2026-12-16",
+   "jobs_finished": 436,
+   "exit_ok": 217,
+   "exit_nonzero": 217,
+   "stopped": 2,
+   "core_hours": 83.2,
+   "job_hours": 44.1,
+   "graphics_jobs": 15,
+   "phone_jobs": 57,
+   "by_task_type": {
+    "ai": 3,
+    "build": 49,
+    "capture": 3,
+    "install": 4,
+    "other": 1,
+    "render": 8,
+    "test": 368
+   },
+   "by_app_kind": {
+    "game": 75,
+    "professional": 361
+   },
+   "by_ai_tool": {
+    "not reported": 436
+   },
+   "by_studio_lock_version": {
+    "3": 283,
+    "4": 153
+   },
+   "waits": 20,
+   "wait_minutes": 234.0,
+   "waits_by_cause": {
+    "device": 1,
+    "graphics": 1,
+    "memory": 15,
+    "processor": 1,
+    "turn_order": 2
+   },
+   "wait_minutes_by_cause": {
+    "device": 5.1,
+    "graphics": 0.1,
+    "memory": 128.1,
+    "processor": 0.6,
+    "turn_order": 100.1
+   },
+   "memory_guard_events": 0
+  },
+  {
+   "date": "2026-12-17",
+   "jobs_finished": 470,
+   "exit_ok": 246,
+   "exit_nonzero": 224,
+   "stopped": 0,
+   "core_hours": 193.6,
+   "job_hours": 62.8,
+   "graphics_jobs": 8,
+   "phone_jobs": 72,
+   "by_task_type": {
+    "ai": 7,
+    "build": 34,
+    "capture": 28,
+    "install": 5,
+    "other": 13,
+    "render": 1,
+    "test": 382
+   },
+   "by_app_kind": {
+    "game": 83,
+    "not reported": 9,
+    "professional": 378
+   },
+   "by_ai_tool": {
+    "Antigravity": 228,
+    "Codex": 113,
+    "not reported": 129
+   },
+   "by_studio_lock_version": {
+    "4": 470
+   },
+   "waits": 69,
+   "wait_minutes": 1112.0,
+   "waits_by_cause": {
+    "device": 9,
+    "graphics": 2,
+    "memory": 37,
+    "other": 2,
+    "person_at_computer": 5,
+    "processor": 6,
+    "turn_order": 8
+   },
+   "wait_minutes_by_cause": {
+    "device": 124.4,
+    "graphics": 5.0,
+    "memory": 639.5,
+    "other": 16.4,
+    "person_at_computer": 6.6,
+    "processor": 40.3,
+    "turn_order": 279.8
+   },
+   "memory_guard_events": 79
+  }
+ ],
+ "projects": [
+  {
+   "project": "Maple Falcon",
+   "jobs_finished": 40,
+   "core_hours": 117.5,
+   "job_hours": 30.4,
+   "wait_minutes": 421.9,
+   "peak_memory_gb": 9.4
+  },
+  {
+   "project": "Fern Sparrow",
+   "jobs_finished": 159,
+   "core_hours": 94.3,
+   "job_hours": 19.0,
+   "wait_minutes": 308.1,
+   "peak_memory_gb": 6.5
+  },
+  {
+   "project": "Ember Wren",
+   "jobs_finished": 290,
+   "core_hours": 36.9,
+   "job_hours": 17.6,
+   "wait_minutes": 255.4,
+   "peak_memory_gb": 18.6
+  },
+  {
+   "project": "Sage Otter",
+   "jobs_finished": 157,
+   "core_hours": 19.8,
+   "job_hours": 8.1,
+   "wait_minutes": 759.4,
+   "peak_memory_gb": 3.4
+  },
+  {
+   "project": "Onyx Stoat",
+   "jobs_finished": 214,
+   "core_hours": 18.8,
+   "job_hours": 14.5,
+   "wait_minutes": 281.8,
+   "peak_memory_gb": 5.0
+  },
+  {
+   "project": "Sage Falcon",
+   "jobs_finished": 63,
+   "core_hours": 4.6,
+   "job_hours": 21.0,
+   "wait_minutes": 176.9,
+   "peak_memory_gb": 5.6
+  },
+  {
+   "project": "Fern Seal",
+   "jobs_finished": 143,
+   "core_hours": 2.8,
+   "job_hours": 6.1,
+   "wait_minutes": 649.4,
+   "peak_memory_gb": 4.0
+  },
+  {
+   "project": "Meadow Puffin",
+   "jobs_finished": 19,
+   "core_hours": 2.5,
+   "job_hours": 1.6,
+   "wait_minutes": 21.0,
+   "peak_memory_gb": 6.4
+  },
+  {
+   "project": "Cobalt Vole",
+   "jobs_finished": 2,
+   "core_hours": 0.5,
+   "job_hours": 0.7,
+   "wait_minutes": 235.9,
+   "peak_memory_gb": 13.2
+  }
+ ],
+ "notes": [
+  "Project names are random stand-ins; the same project keeps the same name from week to week.",
+  "exit_nonzero means the job's command ended with an error code (for example a test run that found a failing test). It is the agents' work, not a Studio Lock result.",
+  "core_hours is processor time used by jobs; job_hours is how long jobs ran, end to end.",
+  "Waits count jobs that waited before starting, by Studio Lock's reason, in fixed categories.",
+  "One machine, real work, not a lab test. Heat readings are left out until the chip temperature is confirmed.",
+  "This first file covers Dec 15 to 17, 2026, the days Studio Lock 4 has been in use. On Dec 17 three fixes went live (6:04 pm, 6:17 pm and 8:32 pm Eastern): before them, Studio Lock 4 sometimes held jobs back while memory was free."
+ ]
+}
