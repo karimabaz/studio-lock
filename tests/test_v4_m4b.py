@@ -425,7 +425,8 @@ class KitAndWslInBreakGlass(Base):
             from io import StringIO
             with mock.patch("sys.stdout", new_callable=StringIO) as out:
                 sl.break_glass()
-        self.assertIn("running inside WSL, not stopped", out.getvalue())
+        self.assertIn("1 WSL job: its booking ended; the job itself keeps running in WSL until you stop it there",
+                      out.getvalue())
         self.assertIn("tests in wsl", out.getvalue())
         os.remove(sl.person_path("lockdown.json"))
 

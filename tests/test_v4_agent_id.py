@@ -6,6 +6,7 @@ import argparse
 import datetime
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -432,14 +433,14 @@ class ReviewFixes(unittest.TestCase):
     def test_1_person_checks_fail_closed_in_an_editor_terminal(self):
         self.assertIsNone(self.under(self.EDITOR, 10, sl.parent_agent))          # labeling: nobody
         self.assertEqual(self.under(self.EDITOR, 10, sl.by_whom), "agent")       # the person's checks: refuse
-        self.assertEqual(self.under(self.EDITOR, 10, sl.agent_here), "antigravity")
+        self.assertEqual(self.under(self.EDITOR, 10, sl.agent_here)[0], "antigravity")
         ok, why = self.under(self.EDITOR, 10, lambda: sl.person_confirms("x", check_terminal=False))
         self.assertFalse(ok)
-        self.assertIn("outside", why)                                            # says where to go instead
+        self.assertIn("Open a new terminal yourself", why)                       # says where to go instead
 
     def test_1_the_walk_goes_on_past_an_editor(self):
         self.assertEqual(self.under(self.NESTED, 10, sl.parent_agent), "aider")
-        self.assertIn(self.under(self.NESTED, 10, sl.agent_here), ("aider", "antigravity"))
+        self.assertIn(self.under(self.NESTED, 10, sl.agent_here)[0], ("aider", "antigravity"))
 
     def test_1_a_plain_terminal_is_still_the_person(self):
         rows = [(10, 9, "-bash"), (9, 8, "/usr/libexec/gnome-terminal-server"), (8, 1, "/sbin/init")]
@@ -558,7 +559,8 @@ class ReviewFixes(unittest.TestCase):
     def test_7_forwarded_values_keep_their_source(self):
         a = argparse.Namespace(report_agent="codex", report_model="gpt-5", report_effort=None,
                                report_version="0.99.0", report_src="agent:env,model:reported,agent_version:env")
-        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1"), clear=True), \
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", STUDIO_LOCK_FROM_WSL="1"),
+                             clear=True), \
                 mock.patch.object(sl, "parent_agent", lambda: None):
             i = sl.agent_info("Crescent Lands", own=True, a=a)
         self.assertEqual(i, {"agent": "codex", "agent_version": "0.99.0", "model": "gpt-5",
@@ -576,6 +578,315 @@ class ReviewFixes(unittest.TestCase):
             self.assertEqual(sl.env_agent({"GOOSE_TERMINAL": "1", "AGENT": "goose"}), "goose")
             self.assertEqual(sl.env_agent({"AGENT": "goose"}), "goose")
         self.assertEqual(sl.ai_fields({"agent": "goose"})["ai"], "Goose")
+
+
+
+class FollowUps(Base):
+    """Follow-ups after afb7d11: each failing first."""
+
+    def test_f1_the_refusal_names_the_cause(self):
+        with mock.patch.dict(os.environ, clean(AGENT="1"), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: None):
+            name, why = sl.agent_here()
+            self.assertIn("the variable AGENT is set here (AGENT=1)", why)
+            ok, msg = sl.person_confirms("x", check_terminal=False)
+            self.assertFalse(ok)
+            self.assertIn("looks like an agent's shell: the variable AGENT is set here (AGENT=1)", msg)
+            self.assertIn("Only the person at this computer changes priorities", msg)
+            self.assertIn("Open a new terminal yourself", msg)
+            self.assertIn("not from an agent or a window an agent opened", msg)
+        with mock.patch.dict(os.environ, clean(), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: "antigravity"):
+            name, why = sl.agent_here()
+            self.assertEqual(name, "antigravity")
+            self.assertIn("an agent program (antigravity) is among this command's parent processes", why)
+            self.assertIn("an editor's built-in terminal counts as its agent's", why)
+        with mock.patch.dict(os.environ, clean(), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: None):
+            self.assertIsNone(sl.agent_here())
+
+    def forwarded(self, env, parent=None):
+        a = argparse.Namespace(report_agent="claude", report_model="opus", report_effort=None,
+                               report_version="2.1.1", report_src="agent:env,model:reported,agent_version:env")
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", **env), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: parent):
+            return sl.agent_info("x", own=True, a=a)
+
+    def test_f2_forwarded_sources_only_from_wsl_forwarding(self):
+        i = self.forwarded({})
+        self.assertEqual(i["agent_src"]["agent"], "reported")            # anyone can pass the flag: a report
+        self.assertNotIn("agent_version", i)
+        i = self.forwarded({"STUDIO_LOCK_FROM_WSL": "1"})
+        self.assertEqual((i["agent"], i["agent_src"]["agent"], i["agent_version"]), ("claude", "env", "2.1.1"))
+        i = self.forwarded({"STUDIO_LOCK_FROM_WSL": "1", "CODEX_THREAD_ID": "019a"})   # local detection wins
+        self.assertEqual((i["agent"], i["agent_src"]["agent"], i["agent_reported"]), ("codex", "env", "claude"))
+
+    def test_f3_windows_parent_paths_come_from_the_image_name(self):
+        t = {10: [9, None, None, "claude.exe"], 9: [8, None, None, "x.exe"], 8: [1, None, None, "y.exe"]}
+        images = {10: "C:\\Users\\k\\.local\\bin\\claude.exe", 9: "\\\\?\\GLOBALROOT\\claude.exe",
+                  8: "\\\\server\\share\\claude.exe"}
+        with mock.patch.object(sl, "_PROC_DIRECT", False), mock.patch.object(sl, "IS_WIN", True), \
+                mock.patch.object(sl, "proc_table", lambda: t), mock.patch.object(sl.os, "getppid", lambda: 10), \
+                mock.patch.object(sl, "full_command", lambda pid: "C:\\evil\\claude.exe --x"), \
+                mock.patch.object(sl, "_win_image", lambda pid: images.get(pid)):
+            self.assertEqual(sl._parent_programs(), ["C:\\Users\\k\\.local\\bin\\claude.exe"])
+
+    @unittest.skipIf(os.name == "nt", "a symbolic link needs special rights on Windows")
+    def test_f4_the_version_output_file_is_never_a_planted_link(self):
+        self.in_home()
+        victim = os.path.join(self.home, "victim.txt")
+        with open(victim, "w") as f:
+            f.write("keep me")
+        os.symlink(victim, os.path.join(self.home, "agent_version.%d.out" % os.getpid()))
+        prog = os.path.join(self.home, "fakeclaude")
+        with open(prog, "w") as f:
+            f.write("#!/bin/sh\necho 9.9.9\n")
+        os.chmod(prog, 0o755)
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_NO_AGENT_VERSION": ""}), \
+                mock.patch.object(sl, "agent_exe", lambda p, parents=None: prog):
+            os.environ.pop("STUDIO_LOCK_NO_AGENT_VERSION", None)
+            self.assertEqual(sl.agent_version("claude"), ("9.9.9", "self"))
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep me")
+        left = [n for n in os.listdir(self.home) if n.startswith("agent_version") and n.endswith(".out")]
+        self.assertEqual(left, ["agent_version.%d.out" % os.getpid()])  # ours is gone; the planted link stays
+
+    def test_f5_the_agent_is_read_before_the_tickets_lock(self):
+        self.in_home()
+        held, seen, real = [], [], sl.BoardLock
+
+        class Spy:
+            def __init__(self, *a, **k):
+                self.lock = real(*a, **k)
+
+            def __enter__(self):
+                got = self.lock.__enter__()
+                held.append(1)
+                return got
+
+            def __exit__(self, *e):
+                held.pop()
+                return self.lock.__exit__(*e)
+
+        def info(*a, **k):
+            seen.append(bool(held))
+            return {"agent": "codex"}
+        a = argparse.Namespace(owner="o", job="j", minutes=5, task_type="other", resources=[], cpu=None, mem=None,
+                               gpu=False, priority=None, overnight=False, pausable=False, ready_by=None, origin=None)
+        old = os.getcwd()
+        os.chdir(self.cwd)
+        self.addCleanup(os.chdir, old)
+        with mock.patch.object(sl, "BoardLock", Spy), mock.patch.object(sl, "agent_info", info), \
+                mock.patch.object(sl, "spawn_runner", lambda t, c: None), \
+                mock.patch.object(sl, "say", lambda *x, **k: None):
+            t = sl.start_ticket(sl.load_config(sl.config_path()), a, [sys.executable, "-c", "pass"], None)
+        self.assertEqual(t["agent_info"], {"agent": "codex"})
+        self.assertTrue(seen)
+        self.assertEqual(seen, [False] * len(seen))
+
+    def test_f6_an_unknown_name_before_the_at_is_no_agent(self):
+        for owner in ("karim@base", "agent-1@app", "me@home", "web@site"):
+            self.assertIsNone(sl.owner_agent(owner), owner)
+            self.assertIsNone(sl.agent_of(owner), owner)
+        self.assertEqual(sl.owner_agent("codex-2@app"), "codex")
+        self.assertEqual(sl.owner_agent("claude@app"), "claude")
+
+
+
+class FinalCheck(Base):
+    """The final check of 88e9164: each finding failing first."""
+
+    def why(self, **env):
+        with mock.patch.dict(os.environ, clean(**env), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: None):
+            return sl.agent_here()[1]
+
+    def test_c1_a_variable_value_shows_only_when_harmless(self):
+        import secrets
+        for v in ("hunter2pass", "k" + secrets.token_urlsafe(6), "019a7c"):
+            w = self.why(AGENT=v)
+            self.assertNotIn(v, w)
+            self.assertIn("the variable AGENT is set here (value hidden)", w)
+        self.assertIn("(AGENT=1)", self.why(AGENT="1"))
+        self.assertIn("(AGENT=true)", self.why(AGENT="true"))
+        self.assertIn("(AGENT=goose)", self.why(AGENT="goose"))
+        self.assertIn("(AI_AGENT=claude-code_2.1.3_agent)", self.why(AI_AGENT="claude-code_2.1.3_agent"))
+        self.assertIn("CODEX_SANDBOX is set here (value hidden)", self.why(CODEX_SANDBOX="seatbelt"))
+        self.assertIn("(OPENCLAW_SHELL=", self.why(OPENCLAW_SHELL="2"))
+
+    def test_c2_the_wsl_side_sends_the_agent_as_one_set(self):
+        head = ["run", "--owner", "o", "--job", "j", "--minutes", "5", "--agent", "claude", "--agent-src",
+                "agent:env,model:env"]
+        with mock.patch.dict(os.environ, clean(CODEX_THREAD_ID="019a", STUDIO_LOCK_NO_AGENT_VERSION="1",
+                                                STUDIO_LOCK_HOME=self.home), clear=True), \
+                mock.patch.object(sl, "parent_agent", lambda: None):
+            got = sl._wsl_head(head, ["true"])
+        self.assertEqual(sl.option(got, "--agent"), "codex")
+        self.assertEqual(sl.option(got, "--agent-src"), "agent:env")
+        self.assertEqual(sl.option(got, "--agent-reported"), "claude")
+        self.assertEqual(got.count("--agent-src"), 1)
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", STUDIO_LOCK_HOME=self.home),
+                             clear=True), mock.patch.object(sl, "parent_agent", lambda: None):
+            got = sl._wsl_head(["run", "--owner", "o", "--agent-src", "agent:env"], ["true"])
+        self.assertIsNone(sl.option(got, "--agent-src"))                     # the caller's own is never sent
+        a = argparse.Namespace(report_agent="codex", report_model=None, report_effort=None, report_version=None,
+                               report_src="agent:env", report_reported="claude")
+        with mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", STUDIO_LOCK_FROM_WSL="1"),
+                             clear=True), mock.patch.object(sl, "parent_agent", lambda: None):
+            i = sl.agent_info("o", own=True, a=a)
+        self.assertEqual((i["agent"], i["agent_src"]["agent"], i["agent_reported"]), ("codex", "env", "claude"))
+
+    def stand_in(self):
+        p = subprocess.Popen([sys.executable, "-c", sl.WSL_STAND_IN], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p, int(p.stdout.readline())
+
+    def test_c3_only_a_real_stand_in_makes_a_stand_in_booking(self):
+        code, out = self.cli("claim", "--owner", "o", "--job", "j", "--minutes", "5", "--pid", str(os.getpid()),
+                             "--agent", "codex", "--agent-src", "agent:env", env={"STUDIO_LOCK_FROM_WSL": "1"})
+        self.assertEqual(code, 0, out)
+        h = self.read_board()["holds"][0]
+        self.assertFalse(h.get("stand_in"))                                  # an agent's own process: not WSL's
+        self.assertNotEqual(h["agent_info"]["agent_src"]["agent"], "env")   # the forwarded source isn't taken
+        self.cli("release", "--owner", "o")
+        p, pid = self.stand_in()
+        code, out = self.cli("claim", "--owner", "w", "--job", "j", "--minutes", "5", "--pid", str(pid),
+                             env={"STUDIO_LOCK_FROM_WSL": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIs(self.read_board()["holds"][0].get("stand_in"), True)
+
+    def child(self, *argv):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"] + list(argv))
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def test_c3_break_the_glass_ends_stand_in_bookings_but_stops_no_process(self):
+        stand, pid = self.stand_in()
+        victim = self.child("notes: print(os.getpid(), flush=True) then sys.stdin.read()")   # merely contains it
+        time.sleep(0.3)
+        self.board(holds=[self.hold(4, id="w1", owner="wsl-agent", job="tests in wsl", via="run", stand_in=True,
+                                    pid=pid),
+                          self.hold(4, id="w2", owner="planted", job="fake", via="claim", stand_in=True,
+                                    pid=victim.pid)])
+        self.in_home()
+        from io import StringIO
+        with mock.patch.object(sl, "person_confirms", lambda what, **k: (True, None)), \
+                mock.patch("sys.stdout", new_callable=StringIO) as out:
+            sl.break_glass()
+        self.addCleanup(lambda: os.path.exists(sl.person_path("lockdown.json")) and
+                        os.remove(sl.person_path("lockdown.json")))
+        self.assertEqual(self.read_board()["holds"], [])                    # no booking outlives the glass
+        time.sleep(1)
+        self.assertIsNone(stand.poll())                                      # never a process: only bookings
+        self.assertIsNone(victim.poll())
+        self.assertIn("2 WSL jobs: their bookings ended; the jobs themselves keep running in WSL until you stop "
+                      "them there", out.getvalue())
+        self.assertIn("tests in wsl", out.getvalue())
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f]
+        rel = {r["hold"] for r in rows if r["kind"] == "released"}
+        self.assertEqual(rel & {"w1", "w2"}, {"w1", "w2"})
+        with open(sl.person_path("audit.jsonl"), encoding="utf-8") as f:
+            audits = [json.loads(x) for x in f]
+        wsl = [a for a in audits if a["action"] == "break-glass-wsl"]
+        self.assertEqual(sorted((a["owner"], a["job"], a["pid"]) for a in wsl),
+                         sorted([("planted", "fake", victim.pid), ("wsl-agent", "tests in wsl", pid)]))
+
+    def test_c4_the_refusal_says_only_the_person_once(self):
+        self.assertEqual(self.cli("mode", "paused")[0], 0)                   # tightening needs no check
+        code, out = self.cli("mode", "normal", env={"CLAUDECODE": "1"})
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out.count("Only the person at this computer"), 1, out)
+
+    def test_c5_old_version_output_files_are_swept(self):
+        self.in_home()
+        old, new = (os.path.join(self.home, "agent_version.%s.out" % x) for x in ("old1", "new1"))
+        for f in (old, new):
+            open(f, "w").close()
+        when = time.time() - 2 * 86400
+        os.utime(old, (when, when))
+        os.environ.pop("STUDIO_LOCK_NO_AGENT_VERSION", None)
+        with mock.patch.object(sl, "agent_exe", lambda prog, parents=None: "/x/claude"), \
+                mock.patch.object(sl, "_run_version", lambda argv, f: "1.2.3"):
+            self.assertEqual(sl.agent_version("claude"), ("1.2.3", "self"))
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(new))
+
+
+
+class StandInStrict(Base):
+    """The final check of 35af0e1: each finding failing first."""
+    why, stand_in, child = FinalCheck.why, FinalCheck.stand_in, FinalCheck.child
+
+    def test_s1_a_stand_in_is_its_exact_command(self):
+        victim = self.child("notes: print(os.getpid(), flush=True) then sys.stdin.read()")
+        time.sleep(0.3)
+        self.assertFalse(sl.is_stand_in(victim.pid))
+        both = subprocess.Popen([sys.executable, "-c", sl.WSL_STAND_IN, "extra"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (both.kill(), both.wait()))
+        self.assertFalse(sl.is_stand_in(int(both.stdout.readline())))   # one word more: not it
+        p, pid = self.stand_in()
+        self.assertTrue(sl.is_stand_in(pid))
+        aw = subprocess.Popen([sys.executable, "-c", sl.WSL_STAND_IN_AWAKE], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (aw.kill(), aw.wait()))
+        self.assertTrue(sl.is_stand_in(int(aw.stdout.readline())))
+
+    def test_s1_a_trusted_stand_in_keeps_its_start_and_command(self):
+        p, pid = self.stand_in()
+        code, out = self.cli("claim", "--owner", "w", "--job", "j", "--minutes", "5", "--pid", str(pid),
+                             env={"STUDIO_LOCK_FROM_WSL": "1", "STUDIO_LOCK_VIA": "run"})
+        self.assertEqual(code, 0, out)
+        h = self.read_board()["holds"][0]
+        self.assertIs(h["stand_in"], True)
+        self.assertTrue(h.get("stand_in_sig"))
+        self.in_home()
+        self.assertTrue(sl.release_ok(h))                                   # the WSL side releases it
+        self.assertFalse(sl.release_ok(dict(h, stand_in_sig="0" * 12)))     # another command now: not trusted
+
+    def test_s2_s3_only_plain_harmless_values_show(self):
+        tag = "".join(chr(0xE0000 + ord(c)) for c in "hunter2secret")
+        for v in ("claude-sk-ant-api03-abcdef", "claude sk-ant-abc", "x_1.0hunter2secretpass_agent",
+                  "123456789012", "claude" + tag, "claude\x1b]0;pwn\x07", "claude-code_x.y_agent"):
+            w = self.why(AI_AGENT=v)
+            self.assertIn("(value hidden)", w, v)
+            self.assertNotIn("hunter2", w)
+        for v in ("Claude Code", "claude-code_2.1.3_agent", "goose", "1", "42"):
+            self.assertIn("(AI_AGENT=%s)" % v, self.why(AI_AGENT=v))
+
+    def test_s4_no_abbreviated_flags(self):
+        code, out = self.cli("status", "--js")
+        self.assertEqual(code, 2, out)
+        with mock.patch.object(sl, "parent_agent", lambda: None), \
+                mock.patch.object(sl, "parent_any_agent", lambda: None), \
+                mock.patch.dict(os.environ, clean(STUDIO_LOCK_NO_AGENT_VERSION="1", STUDIO_LOCK_HOME=self.home),
+                                clear=True):
+            got = sl._wsl_head(["run", "--owner", "o", "--job", "j", "--minutes", "5", "--agent-sr",
+                                "agent_version:env", "--agent-v", "9.9", "--agent-re=x"], ["true"])
+            self.assertFalse([x for x in got if x.startswith(("--agent-s", "--agent-v", "--agent-r"))], got)
+            with mock.patch.object(sl, "zero_flags", mock.Mock(side_effect=RuntimeError("boom"))):
+                got = sl._wsl_head_safe(["run", "--owner", "o", "--agent-src", "agent:env", "--agent-version",
+                                         "1", "--agent", "codex"], ["true"])
+            self.assertEqual([x for x in got if x.startswith("--agent")], [])
+
+    def test_s6_an_unproven_stand_in_is_logged_and_its_hold_id_releases_it(self):
+        victim = self.child()
+        code, out = self.cli("claim", "--owner", "w", "--job", "j", "--minutes", "5", "--pid", str(victim.pid),
+                             env={"STUDIO_LOCK_FROM_WSL": "1", "STUDIO_LOCK_VIA": "run"})
+        self.assertEqual(code, 0, out)
+        h = self.read_board()["holds"][0]
+        self.assertFalse(h.get("stand_in"))
+        with open(os.path.join(self.home, "history.jsonl"), encoding="utf-8") as f:
+            self.assertIn("wsl_stand_in_unproven", [json.loads(x)["kind"] for x in f])
+        code, out = self.cli("release", "--owner", "w")
+        self.assertEqual(len(self.read_board()["holds"]), 1, out)          # not without its hold id
+        code, out = self.cli("release", "--owner", "w", "--hold", h["id"])
+        self.assertEqual(self.read_board()["holds"], [], out)               # the hold id is the proof
 
 
 if __name__ == "__main__":

@@ -504,6 +504,8 @@ def _win_api():
                                                  ctypes.POINTER(ctypes.c_size_t)], wintypes.BOOL),
                           (k.OpenJobObjectW, [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR], H),
                           (k.IsProcessInJob, [H, H, ctypes.POINTER(wintypes.BOOL)], wintypes.BOOL),
+                          (k.QueryFullProcessImageNameW, [H, wintypes.DWORD, wintypes.LPWSTR,
+                                                          ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
                           (nt.NtQueryInformationProcess, [H, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
                                                           ctypes.POINTER(wintypes.ULONG)], ctypes.c_long)):
         fn.argtypes, fn.restype = args, res
@@ -527,6 +529,21 @@ def _win_cmdline(pid):
             return ""
         u = w["USTR"].from_buffer(buf)
         return ctypes.wstring_at(u.Buffer, u.Length // 2) if u.Buffer else ""
+    finally:
+        k.CloseHandle(h)
+
+
+def _win_image(pid):
+    """A process's program file, its full Win32 path (QueryFullProcessImageNameW), or ""."""
+    w = _win_api()
+    ctypes, k = w["ctypes"], w["k"]
+    h = k.OpenProcess(0x1000, False, pid)               # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        size = w["wintypes"].DWORD(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        return buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
     finally:
         k.CloseHandle(h)
 
@@ -4491,7 +4508,7 @@ def owner_agent(owner):
     for n in AGENT_NAMES_LONGEST:                       # codex-2@app, claude-review@app
         if head.startswith(n + "-"):
             return AGENT_PROGRAM_NAMES.get(n, n)
-    return head[:30]
+    return None                                         # karim@base names a person, not an agent
 
 
 _DETECTED = {}
@@ -4567,7 +4584,7 @@ def _parent_programs(levels=8):
     """The full paths of this process's parent programs, nearest first (best effort; [] when unknown)."""
     out = []
     try:
-        if sys.platform.startswith("linux"):
+        if _PROC_DIRECT:
             pid = os.getppid()
             for _ in range(levels):
                 if pid <= 1:
@@ -4583,10 +4600,9 @@ def _parent_programs(levels=8):
             for _ in range(levels):
                 if pid not in t or pid <= 0:
                     break
-                words = (full_command(pid) or "").strip()
-                first = words[1:].split('"', 1)[0] if words.startswith('"') else words.split(" ", 1)[0]
-                if first:
-                    out.append(first)
+                image = _win_image(pid) or ""             # the program file itself, never its command line
+                if image and not image.startswith("\\\\"):  # \\?\ and \\server\ paths are not taken
+                    out.append(image)
                 pid = t[pid][0]
     except (OSError, ValueError, IndexError):
         pass
@@ -4601,7 +4617,7 @@ def agent_exe(prog, parents=None):
     for p in (_parent_programs() if parents is None else parents):
         base, ext = os.path.splitext(os.path.basename(p))
         if base.lower() == prog and (ext.lower() in exts or not IS_WIN and not ext) and os.path.isabs(p) \
-                and os.path.isfile(p):
+                and not p.startswith("\\\\") and os.path.isfile(p):
             return p
     try:
         here = os.path.normcase(os.path.realpath(os.getcwd()))
@@ -4617,36 +4633,51 @@ def agent_exe(prog, parents=None):
     return None
 
 
-def _run_version(argv, out):
-    """Run argv with its output to the file `out` (not a pipe a grandchild could hold open), at most
+def _run_version(argv, f):
+    """Run argv with its output to the open file `f` (not a pipe a grandchild could hold open), at most
     AGENT_VERSION_SECONDS; on a timeout the whole process tree is ended. The output's text, or None."""
-    with open(out, "w", encoding="utf-8") as f:
-        kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        if IS_WIN:
-            kw["creationflags"] = 0x08000000 | 0x00000200   # no window; its own process group
-        else:
-            kw["start_new_session"] = True
-        p = subprocess.Popen(argv, **kw)
+    kw = dict(stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if IS_WIN:
+        kw["creationflags"] = 0x08000000 | 0x00000200   # no window; its own process group
+    else:
+        kw["start_new_session"] = True
+    p = subprocess.Popen(argv, **kw)
+    try:
+        p.wait(timeout=AGENT_VERSION_SECONDS)
+    except subprocess.TimeoutExpired:
         try:
-            p.wait(timeout=AGENT_VERSION_SECONDS)
-        except subprocess.TimeoutExpired:
-            try:
-                if IS_WIN:
-                    subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
-                                   capture_output=True, timeout=15, creationflags=0x08000000)
-                else:
-                    import signal
-                    os.killpg(p.pid, signal.SIGKILL)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            try:
-                p.kill()
-                p.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            return None
-    with open(out, encoding="utf-8", errors="replace") as f:
-        return f.read(4000)
+            if IS_WIN:
+                subprocess.run([exe("taskkill") or "taskkill", "/F", "/T", "/PID", str(p.pid)],
+                               capture_output=True, timeout=15, creationflags=0x08000000)
+            else:
+                import signal
+                os.killpg(p.pid, signal.SIGKILL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            p.kill()
+            p.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+    f.seek(0)
+    return f.read(4000).decode("utf-8", "replace")
+
+
+def sweep_version_files(days=1):
+    """Remove --version output files older than a day that a failed removal left behind (Windows can refuse while
+    a process still holds one). Only Studio Lock's own names in its own home."""
+    try:
+        for n in os.listdir(home_dir()):
+            p = os.path.join(home_dir(), n)
+            if n.startswith("agent_version.") and n.endswith(".out") and not os.path.islink(p) and \
+                    time.time() - os.path.getmtime(p) > days * 86400:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def agent_version(agent):
@@ -4678,18 +4709,23 @@ def agent_version(agent):
         except OSError:
             return None, None
         found, prog_path = None, agent_exe(prog)
+        sweep_version_files()
         if prog_path:
-            out = path("agent_version.%d.out" % os.getpid())
-            try:
-                text = _run_version((list(prog_path) if isinstance(prog_path, list) else [prog_path]) +
-                                    ["--version"], out)
+            import tempfile
+            out = None
+            try:                                        # a new file of our own (0600, never an existing name or link)
+                fd, out = tempfile.mkstemp(prefix="agent_version.", suffix=".out", dir=home_dir())
+                with os.fdopen(fd, "w+b") as f:
+                    text = _run_version((list(prog_path) if isinstance(prog_path, list) else [prog_path]) +
+                                        ["--version"], f)
                 m = re.search(r"\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.]+)?", text or "")
                 found = m.group(0) if m else None
             except (OSError, subprocess.SubprocessError, ValueError):
                 found = None
             finally:
                 try:
-                    os.remove(out)
+                    if out:
+                        os.remove(out)
                 except OSError:
                     pass
         if found:
@@ -4699,6 +4735,9 @@ def agent_version(agent):
             except OSError:
                 pass
     return (agent_value(seen[agent]), "self") if seen.get(agent) else (None, None)
+
+
+FORWARDED = {}          # {"wsl": True} while a claim forwarded from Studio Lock on the WSL side is handled
 
 
 def _forwarded_src(text):
@@ -4732,13 +4771,19 @@ def agent_info(owner, own=False, a=None):
                (agent_value(os.environ.get("STUDIO_LOCK_" + k.upper())) if own else None)
                for k in ("agent", "model", "effort")}
         said = agent_name(rep["agent"]) or (agent_value(rep["agent"], lower=True) if rep["agent"] else None)
-        fwd = _forwarded_src(getattr(a, "report_src", None) if a is not None else None)
-        if fwd:                                         # told by Studio Lock on the WSL side: as it was there
+        fwd = _forwarded_src(getattr(a, "report_src", None) if a is not None else None) if (
+            os.environ.get("STUDIO_LOCK_FROM_WSL") or FORWARDED.get("wsl")) else {}
+        local = detected_agent()[0] if fwd and own else None
+        if fwd and (not local or local == said):        # told by Studio Lock on the WSL side: as it was there
             out = {"agent": said}
             for k, v in (("agent", said), ("agent_version", agent_value(getattr(a, "report_version", None))),
                          ("model", rep["model"]), ("effort", rep["effort"])):
                 if v:
                     out[k], src[k] = v, fwd.get(k, "reported")
+            other = agent_name(getattr(a, "report_reported", None)) or agent_value(
+                getattr(a, "report_reported", None), lower=True)
+            if other and other != out.get("agent"):
+                out["agent_reported"] = other
             if src:
                 out["agent_src"] = src
             return out
@@ -5017,6 +5062,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 "project": project, "wait_id": wait_id}
         hold.update(cores, queued=queued_at(entry))     # its [name] stays the same once it runs
         hold.update({x: v for x, v in extra.items() if x in ("ticket", "lane", "level", "ready_by", "stand_in",
+                                                             "stand_in_sig", "wsl_unproven",
                                                              "pausable", "runner_pid", "runner_start", "origin",
                                                              "agent_info")})
         if cmd_key:
@@ -5105,10 +5151,14 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
         nap(min(WAIT_STEP_SECONDS, max(1, deadline - time.time())), deadline)
 
 
-def release_ok(h):
+def release_ok(h, hold_id=None):
     """May this process release the booking? A gated owner's run or ticket booking whose job still runs is released
-    only by its own run (the process that booked it), so one agent can't free another's room while its job runs."""
-    if h.get("via") not in ("run", "ticket") or h.get("stand_in") or not v4_owner(h.get("owner")) or hold_stale(h):
+    only by its own run (the process that booked it), so one agent can't free another's room while its job runs. A
+    WSL job's booking is held by its stand-in: released from the WSL side when the stand-in is proven, or, when it
+    couldn't be proven, with the booking's own id (--hold), which only the side that made it was told."""
+    if h.get("stand_in") and stand_in_ok(h) or h.get("wsl_unproven") and hold_id and hold_id == h.get("id"):
+        return True
+    if h.get("via") not in ("run", "ticket") or not v4_owner(h.get("owner")) or hold_stale(h):
         return True
     return os.getpid() in {int(x) for x in (h.get("pid"), h.get("runner_pid")) if str(x or "").isdigit()}
 
@@ -5125,8 +5175,8 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
                 elif not everything:
                     claims = [h for h in mine if h.get("via") == "claim"]
                     mine = sorted(claims or mine, key=lambda h: h["started"])[-1:]
-                held = [h for h in mine if not release_ok(h)]
-                mine = [h for h in mine if release_ok(h)]
+                held = [h for h in mine if not release_ok(h, hold_id)]
+                mine = [h for h in mine if release_ok(h, hold_id)]
                 gone = {h["id"] for h in mine}
                 b["holds"] = [h for h in b["holds"] if h["id"] not in gone]
                 tidy(b)
@@ -9510,6 +9560,92 @@ def _stand_in(py, stdin, awake=False):
     return p, int(line)
 
 
+def _mac_argv(pid):
+    """A Mac process's exact argument list (sysctl KERN_PROCARGS2), or None."""
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    argmax, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    if libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) != 0:
+        return None                                     # CTL_KERN, KERN_ARGMAX
+    buf, size = ctypes.create_string_buffer(argmax.value), ctypes.c_size_t(argmax.value)
+    if libc.sysctl((ctypes.c_int * 3)(1, 49, int(pid)), 3, buf, ctypes.byref(size), None, 0) != 0:
+        return None                                     # CTL_KERN, KERN_PROCARGS2: argc, the program, its words
+    data = buf.raw[:size.value]
+    argc, rest = int.from_bytes(data[:4], sys.byteorder), data[4:]
+    end = rest.find(b"\0")
+    if end < 0:
+        return None
+    words = rest[end:].lstrip(b"\0").split(b"\0")
+    return [w.decode("utf-8", "replace") for w in words[:argc]] if len(words) >= argc else None
+
+
+def _win_argv(text):
+    """A Windows command line split the way Windows itself splits it (CommandLineToArgvW), or None."""
+    import ctypes
+    from ctypes import wintypes
+    shell, k = ctypes.WinDLL("shell32"), ctypes.WinDLL("kernel32")
+    shell.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    k.LocalFree.argtypes, k.LocalFree.restype = [ctypes.c_void_p], ctypes.c_void_p
+    n = ctypes.c_int(0)
+    got = shell.CommandLineToArgvW(text, ctypes.byref(n))
+    if not got:
+        return None
+    try:
+        return [got[i] for i in range(n.value)]
+    finally:
+        k.LocalFree(ctypes.cast(got, ctypes.c_void_p))
+
+
+def process_argv(pid):
+    """A process's exact argument list, or None when it can't be read."""
+    try:
+        pid = int(pid)
+        if IS_WIN:
+            text = _win_cmdline(pid)
+            return _win_argv(text) if text else None
+        if sys.platform.startswith("linux"):
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                raw = f.read()
+            return [w.decode("utf-8", "replace") for w in raw.split(b"\0")[:-1]] if raw.endswith(b"\0") else None
+        if sys.platform == "darwin":
+            return _mac_argv(pid)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+PYTHON_IMAGE = re.compile(r"^python[0-9.]*[tw]?(\.exe)?$", re.I)
+
+
+def is_stand_in(pid, t=None):
+    """Whether process pid is a Studio Lock stand-in (the Windows process a WSL job's booking is held by): its
+    arguments are exactly [a Python program, "-c", one of the two stand-in scripts], compared word for word."""
+    argv = process_argv(pid)
+    return bool(argv) and len(argv) == 3 and bool(PYTHON_IMAGE.match(os.path.basename(argv[0].replace("\\", "/"))))\
+        and argv[1] == "-c" and argv[2] in (WSL_STAND_IN, WSL_STAND_IN_AWAKE)
+
+
+def stand_in_sig(pid):
+    """The fingerprint of a stand-in's exact arguments, kept with its booking."""
+    argv = process_argv(pid)
+    return _sig("\0".join(argv)) if argv else None
+
+
+def stand_in_ok(h):
+    """A booking is trusted as a WSL stand-in's only while its process is the same one that booked: the same start
+    time and the same exact command as at the claim."""
+    try:
+        pid = int(h.get("pid"))
+    except (TypeError, ValueError):
+        return False
+    return bool(h.get("stand_in") and h.get("stand_in_sig") and h.get("pid_start") is not None and
+                pid_start(pid) == h["pid_start"] and stand_in_sig(pid) == h["stand_in_sig"] and is_stand_in(pid))
+
+
 def _wsl_claim(py, script, argv):
     """`claim --pid P`: the stand-in lives while WSL process P does, so the booking ends with it."""
     watch = subprocess.Popen(["sh", "-c", 'while kill -0 "$0" 2>/dev/null; do sleep 2; done', option(argv, "--pid")],
@@ -9529,26 +9665,79 @@ def _wsl_claim(py, script, argv):
     return None if code in WSL_NOT_FOUND else code
 
 
-def _wsl_run(py, script, argv, i, ticket=False):
-    """`run`: booked on the Windows board (held by the stand-in), run and measured here, released there."""
-    end = argv.index("--")
-    head, command = argv[:end], argv[end + 1:]
-    try:                                                # zero flags: worked out here, where the command and folder are
+AGENT_SET_FLAGS = ("--agent", "--agent-version", "--agent-src", "--agent-reported")
+
+
+def without_option(argv, name):
+    """argv without --name and its value (every time it appears before any "--")."""
+    end = argv.index("--") if "--" in argv else len(argv)
+    out, skip = [], False
+    for i, x in enumerate(argv[:end]):
+        if skip:
+            skip = False
+        elif x == name:
+            skip = True
+        elif not x.startswith(name + "="):
+            out.append(x)
+    return out + argv[end:]
+
+
+def strip_agent_flags(head):
+    """head without any of AGENT_SET_FLAGS, also abbreviated (--agent-sr) or with =, and their values."""
+    end = head.index("--") if "--" in head else len(head)
+    out, skip = [], False
+    for x in head[:end]:
+        if skip:
+            skip = False
+            continue
+        n = x.split("=", 1)[0]
+        if n.startswith("--agen") and any(f.startswith(n) for f in AGENT_SET_FLAGS):
+            skip = "=" not in x
+            continue
+        out.append(x)
+    return out + head[end:]
+
+
+def _wsl_head_safe(head, command, a=None):
+    """_wsl_head, or, if working it out fails, the head with the agent flags taken out (never the caller's own)."""
+    try:
+        return _wsl_head(head, command, a)
+    except Exception as e:
+        log_event("wsl_forward_failed", why="zero flags: %s: %s" % (type(e).__name__, e))
+        return strip_agent_flags(head)
+
+
+def _wsl_head(head, command, a=None):
+    """The options a `run` sends to the Windows side, worked out here (WSL): zero flags, and the agent as one set
+    from this side's own detection (--agent, --agent-version, --agent-src, --agent-reported), never the caller's
+    --agent-src; a name the caller gave that differs goes as --agent-reported."""
+    if a is None:
         mins = option(head, "--minutes")
         a = argparse.Namespace(owner=option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER"),
                                job=option(head, "--job"), minutes=float(mins) if mins else None,
                                task_type=option(head, "--type"))
-        cmd_key = zero_flags(a, command)
-        who = agent_info(a.owner, own=True, a=argparse.Namespace(**{"report_" + k: option(head, "--" + k) for k in
-                                                                   ("agent", "model", "effort")}))
-        for name, value in (("--owner", a.owner), ("--job", a.job), ("--minutes", "%g" % a.minutes),
-                            ("--type", a.task_type), ("--cmd-key", cmd_key), ("--agent", who.get("agent")),
-                            ("--model", who.get("model")), ("--effort", who.get("effort")),
-                            ("--agent-version", who.get("agent_version")), ("--agent-src", agent_src_text(who))):
-            if value and option(head, name) is None:
-                head = with_option(head, name, value)
-    except Exception as e:
-        log_event("wsl_forward_failed", why="zero flags: %s: %s" % (type(e).__name__, e))
+    cmd_key = zero_flags(a, command)
+    who = agent_info(a.owner, own=True, a=argparse.Namespace(**{"report_" + k: option(head, "--" + k) for k in
+                                                               ("agent", "model", "effort")}))
+    head = strip_agent_flags(head)
+    for name, value in (("--agent", who.get("agent")), ("--agent-version", who.get("agent_version")),
+                        ("--agent-src", agent_src_text(who)), ("--agent-reported", who.get("agent_reported"))):
+        if value:
+            head = with_option(head, name, value)
+    for name, value in (("--owner", a.owner), ("--job", a.job), ("--minutes", "%g" % a.minutes if a.minutes else
+                                                                  None),
+                        ("--type", a.task_type), ("--cmd-key", cmd_key), ("--model", who.get("model")),
+                        ("--effort", who.get("effort"))):
+        if value and option(head, name) is None:
+            head = with_option(head, name, value)
+    return head
+
+
+def _wsl_run(py, script, argv, i, ticket=False):
+    """`run`: booked on the Windows board (held by the stand-in), run and measured here, released there."""
+    end = argv.index("--")
+    head, command = argv[:end], argv[end + 1:]
+    head = _wsl_head_safe(head, command)                # zero flags: worked out here, where the command and folder are
     owner = option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER") or ""
     stand, pid = _stand_in(py, subprocess.PIPE, awake=v4_owner(owner) and load_config(config_path()).get(
         "keep_awake", True))
@@ -10969,21 +11158,47 @@ def save_priorities(data):
     write_json(person_path("priorities.json"), {"data": data, "sig": hmac.new(key, _canon(data), "sha256").hexdigest()})
 
 
+def harmless_value(v):
+    """Whether a marker's value may be shown: plain printable text that redaction leaves as it is, and only a flag
+    (1, true, yes), a short number, a known agent's name, or Claude Code's claude-code_VERSION_agent form."""
+    if not v or len(v) > 40 or v != agent_value(v) or not all(32 <= ord(c) < 127 for c in v):
+        return False
+    if v.lower() in ("1", "true", "yes") or v.isdigit() and len(v) <= 6:
+        return True
+    m = AI_AGENT_FORM.match(v.lower())
+    if m:
+        return bool(agent_name(m.group(1))) and bool(re.fullmatch(r"\d+(\.\d+)+", m.group(2)))
+    return bool(agent_name(v))
+
+
 def agent_here():
-    """The agent this command runs inside (from its environment or its parent processes), or None. A marker that
-    names no agent (or a person's terminal an agent's editor marks) still counts: the person's checks fail closed."""
-    weak = next((a for k, a in AGENT_ENV if k in AGENT_WEAK_ENV and os.environ.get(k)), None)
-    return detected_agent()[0] or weak or parent_any_agent() or ("an agent" if any_agent_env() else None)
+    """(agent, why) when this command runs inside an agent, from its environment or its parent processes, else None.
+    `why` names the cause for the person. A marker that names no agent (or a person's terminal in an agent's editor)
+    still counts: the person's checks fail closed."""
+    env = os.environ
+    keys = ([k for k, _ in AGENT_ENV] + list(AGENT_NAMED_ENV) + list(AGENT_ANY_ENV) + list(AGENT_STRONG_CLAUDE))
+    k = next((k for k in keys if env.get(k)), None)
+    if k:
+        name = env_agent() or dict(AGENT_ENV).get(k) or agent_name(env.get(k)) or "an agent"
+        v = str(env[k])
+        return name, "the variable %s is set here (%s)" % (k, "%s=%s" % (k, v) if harmless_value(v) else
+                                                           "value hidden")
+    name = parent_agent_cached() or parent_any_agent()
+    if name:
+        return name, ("an agent program (%s) is among this command's parent processes; an editor's built-in "
+                      "terminal counts as its agent's" % name)
+    return None
 
 
 def person_confirms(what, tty="/dev/tty", seconds=60, check_terminal=True, does="changes priorities"):
     """(True, None) once the person typed the shown word at this computer's own terminal, else (False, why). `does`
     names what only the person may do, for the refusal."""
-    agent = agent_here()
-    if agent:
-        return False, ("this runs inside an agent (%s), and only the person at this computer %s. Run it in your own "
-                       "terminal, outside any agent or its editor (an editor's built-in terminal counts as the "
-                       "agent's)" % (agent, does))
+    here = agent_here()
+    if here:
+        return False, ("this looks like an agent's shell: %s. Only the person at this computer %s. Open a new "
+                       "terminal yourself (%s, not from an agent or a window an agent opened) and run it there" % (
+                           here[1], does, "Start menu or desktop" if IS_WIN else "from the Dock or Spotlight" if
+                           sys.platform == "darwin" else "from your desktop's menu"))
     if check_terminal and not (_tty(sys.stdin) and (not IS_WIN or _win_console_in())):
         return False, "it has to be typed in your own terminal (standard input isn't one)"
     word = secrets.choice(CONFIRM_WORDS)
@@ -11330,7 +11545,7 @@ IDLE_CORES = 0.02
 
 
 def note_activity(b):
-    due = [h for h in b["holds"] if h.get("host") in (None, socket.gethostname()) and not h.get("stand_in")
+    due = [h for h in b["holds"] if h.get("host") in (None, socket.gethostname()) and not stand_in_ok(h)
            and ((minutes_since((h.get("cpu_seen") or [0, None])[1]) or 99) >= 1)]
     if not due:
         return
@@ -11579,14 +11794,15 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
         say("BUSY, %s. Nothing was queued. Do other work; ask `studio_lock status` later." % why, state="busy",
             why=why, exit_code=BUSY)
         return None
+    who = agent_info(a.owner, own=True, a=a)            # before the lock: it may ask the agent's --version
     try:
         try:
             with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
-                return _start_ticket(cfg, a, command, cmd_key, busy_why)
+                return _start_ticket(cfg, a, command, cmd_key, busy_why, who)
         except BoardError as e:
             if e.kind == "disk":
                 raise OSError(errno.ENOSPC, str(e))
-            return _start_ticket(cfg, a, command, cmd_key, busy_why)
+            return _start_ticket(cfg, a, command, cmd_key, busy_why, who)
     except OSError as e:
         why = disk_full_text() if disk_full(e) else "its ticket can't be written (%s)" % e
         say("BUSY, %s. Nothing was queued. Next: run it with `studio_lock run -- ...`, or try again later." % why,
@@ -11598,7 +11814,7 @@ TICKETS_PER_OWNER = 8           # live (waiting or running) tickets one owner ma
 TICKETS_TOTAL = 64              # and everyone together: each is a process of its own
 
 
-def _start_ticket(cfg, a, command, cmd_key, busy_why):
+def _start_ticket(cfg, a, command, cmd_key, busy_why, who=None):
     cwd = os.getcwd()
     t = live_ticket(a.owner, command)
     if t:
@@ -11619,7 +11835,8 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why):
          "resources": names, "cpu": a.cpu, "mem": a.mem, "gpu": gpu, "minutes": a.minutes, "cmd_key": cmd_key,
          "command": redact(" ".join(str(x) for x in command))[:300], "command_hash": command_hash(command, cwd),
          "cwd": cwd, "level": getattr(a, "priority", None), "project": project_of(cwd),
-         "origin": getattr(a, "origin", None), "agent_info": agent_info(a.owner, own=True, a=a),
+         "origin": getattr(a, "origin", None),
+         "agent_info": who if who is not None else agent_info(a.owner, own=True, a=a),
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "created": iso(), "host": socket.gethostname(), "v": __version__}
@@ -11918,7 +12135,7 @@ def _ticket_wsl(t, plan, command):
     for flag, v in (("--cpu", t.get("cpu")), ("--mem", t.get("mem")), ("--priority", t.get("level")),
                     ("--ready-by", t.get("ready_by")), ("--agent", who.get("agent")), ("--model", who.get("model")),
                     ("--effort", who.get("effort")), ("--agent-version", who.get("agent_version")),
-                    ("--agent-src", agent_src_text(who))):
+                    ("--agent-src", agent_src_text(who)), ("--agent-reported", who.get("agent_reported"))):
         if v is not None:
             argv += [flag, str(v)]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
@@ -15189,15 +15406,17 @@ def break_glass():
         with BoardLock(wait=90):
             b = load_board()
             keep = []
-            for h in b["holds"]:                        # unreadable processes: the bookings stay, to be redone
-                (released if t and _glass_ours(h, host) else keep).append(h)
+            for h in b["holds"]:                        # our own jobs' bookings end only when the process list was
+                (released if t and _glass_ours(h, host) or h.get("stand_in") else keep).append(h)   # read (else they
+            # stay, to be redone); a WSL stand-in's booking always ends, and no process is ever stopped for it
             cleared, b["holds"], b["queue"] = len(b["queue"]), keep, []
             save_board(b)
     except BoardError:
         board_ok, keep = False, [h for h in b["holds"] if not (t and _glass_ours(h, host))]
         released = [h for h in b["holds"] if t and _glass_ours(h, host)]
     live = [tk for tk in all_tickets(live_only=True) if tk.get("host") in (None, host)]
-    tree, whose = _glass_targets(released or mine if t else [], live, t) if t else ({}, {})
+    tree, whose = _glass_targets([h for h in released or mine if not h.get("stand_in")] if t else [], live, t) \
+        if t else ({}, {})
     if t:
         items = paused_items()
         for x in items:                                 # a paused job is resumed first, so it can end cleanly
@@ -15233,17 +15452,32 @@ def break_glass():
               "(nothing new starts). Run `studio_lock break-glass` again in a moment.")
     if not board_ok:
         print("studio_lock: the board was busy; the stopped jobs' bookings free themselves as their processes end.")
+    wsl_ended = [h for h in released if h.get("stand_in")]
     for h in released:
-        log_event("released", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), outcome="stopped",
-                  why="break_glass", learn=False)
+        if h.get("stand_in"):                           # its booking ended; its job runs on in WSL
+            log_event("released", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), why="break_glass_wsl",
+                      learn=False)
+            audit("break-glass-wsl", "ended the booking of %s's %r, a job running in WSL (its stand-in, process "
+                  "%s, was not stopped)" % (h.get("owner"), h.get("job"), h.get("pid")), by="the person",
+                  owner=h.get("owner"), job=h.get("job"), pid=h.get("pid"))
+        else:
+            log_event("released", owner=h.get("owner"), job=h.get("job"), hold=h.get("id"), outcome="stopped",
+                      why="break_glass", learn=False)
     text = "broke the glass: stopped %d job%s (%s), cleared %d waiting, locked down until restore" % (
         len(stopped), "" if len(stopped) == 1 else "s", ", ".join("%s's %r" % (h.get("owner"), h.get("job"))
                                                                   for h in stopped[:8]) or "none", cleared)
     audit("break-glass", text, by="the person")
-    log_event("break_glass", stopped=len(stopped), signaled=len(signaled), released=len(released), cleared=cleared)
-    if wsl:
-        print("studio_lock: running inside WSL, not stopped (Studio Lock can't reach into WSL; nothing new starts "
-              "there either): %s." % ", ".join("%s's %r" % (h.get("owner"), h.get("job")) for h in wsl[:8]))
+    log_event("break_glass", stopped=len(stopped), signaled=len(signaled), released=len(released), cleared=cleared,
+              wsl_bookings_ended=len(wsl_ended))
+    if wsl_ended:
+        n = len(wsl_ended)
+        print("studio_lock: %d WSL job%s: %s; the job%s %s in WSL until you stop %s there: %s." % (
+            n, "" if n == 1 else "s", "its booking ended" if n == 1 else "their bookings ended",
+            "" if n == 1 else "s", "itself keeps running" if n == 1 else "themselves keep running",
+            "it" if n == 1 else "them", ", ".join("%s's %r" % (h.get("owner"), h.get("job")) for h in wsl_ended[:8])))
+    elif wsl:
+        print("studio_lock: running inside WSL and still booked (the board was busy): %s. Run `studio_lock "
+              "break-glass` again in a moment." % ", ".join("%s's %r" % (h.get("owner"), h.get("job")) for h in wsl[:8]))
     for p, e in failed:
         print("studio_lock: the switch in %s couldn't be written (%s); Studio Lock 4 is still locked down, but "
               "whatever reads only that file doesn't see the pause." % (p, e))
@@ -20679,7 +20913,7 @@ def main(argv=None):
     safe_output()
     private_files()
     raw = argparse.RawDescriptionHelpFormatter
-    ap = argparse.ArgumentParser(prog="studio_lock", formatter_class=raw, description=(
+    ap = argparse.ArgumentParser(prog="studio_lock", formatter_class=raw, allow_abbrev=False, description=(
         "Share one computer between many AI agents and the person using it: heavy jobs take turns by memory,\n"
         "graphics card and shared devices, the computer stays usable, and Studio Lock never stops a job by itself."), epilog=(
         "For agents (the whole guide: `studio_lock agent-help`):\n"
@@ -20733,6 +20967,7 @@ def main(argv=None):
                        "words (default: $STUDIO_LOCK_EFFORT)")
         p.add_argument("--agent-version", dest="report_version", help=argparse.SUPPRESS)   # WSL forwarding: the
         p.add_argument("--agent-src", dest="report_src", help=argparse.SUPPRESS)           # values' own sources
+        p.add_argument("--agent-reported", dest="report_reported", help=argparse.SUPPRESS)
     c = sub.add_parser("claim", help="book a share for a job started some other way")
     job_args(c)
     c.add_argument("--pid", type=int, required=True, help="the job's process id")
@@ -20955,6 +21190,8 @@ def main(argv=None):
     if "--" in argv:
         i = argv.index("--")
         argv, command = argv[:i], argv[i + 1:]
+    for p_ in sub.choices.values():                     # no abbreviations: --agent-sr is never --agent-src
+        p_.allow_abbrev = False
     a = ap.parse_args(argv)
     OUT["json"] = bool(getattr(a, "json", False)) and a.cmd in ("run", "claim", "release", "start", "ticket")
     if getattr(a, "priority", None) in ("high", "urgent"):
@@ -21055,7 +21292,14 @@ def main(argv=None):
             return 0 if room and s["mode"]["mode"] == "normal" else 1
         if a.cmd == "claim":
             via = "run" if os.environ.pop("STUDIO_LOCK_VIA", "") == "run" else "claim"   # a run from WSL
-            extra = dict(job_extra(a), stand_in=True if os.environ.pop("STUDIO_LOCK_FROM_WSL", "") else None)
+            said_wsl = os.environ.pop("STUDIO_LOCK_FROM_WSL", "")   # anyone can set the variable; only Studio
+            from_wsl = bool(said_wsl) and is_stand_in(a.pid)         # Lock's own stand-in makes it WSL's
+            if said_wsl and not from_wsl:
+                log_event("wsl_stand_in_unproven", owner=a.owner, job=a.job, pid=a.pid)
+            FORWARDED["wsl"] = from_wsl                  # a proven one's agent keeps the sources it had there
+            extra = dict(job_extra(a), stand_in=True if from_wsl else None,
+                         stand_in_sig=stand_in_sig(a.pid) if from_wsl else None,
+                         wsl_unproven=True if said_wsl and not from_wsl else None)
             h = claim(cfg, a.owner, a.job, a.minutes, a.pid, a.task_type, a.resources, a.cpu, a.mem, a.gpu, a.wait,
                       via=via, cmd_key=a.cmd_key, extra=extra)
             if not h:
@@ -21104,7 +21348,8 @@ def main(argv=None):
                 ok, why = person_confirms("mode becomes %s%s (agents may start more)" % (
                     a.mode, " for %g hours" % a.hours if a.hours and a.mode != "normal" else ""), does="loosens the mode")
                 if not ok:                              # tightening needs no check: anyone may ask for less
-                    print("studio_lock: not changed: %s. Only the person at this computer loosens the mode." % why)
+                    print("studio_lock: not changed: %s.%s" % (why, "" if "Only the person" in why else
+                                                               " Only the person at this computer loosens the mode."))
                     return 1
             o = set_mode(a.mode, a.hours)
             print("studio_lock: mode is %s%s" % (o["mode"], " until %s" % o["until"] if o["until"] else ""))
