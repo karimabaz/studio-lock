@@ -115,7 +115,7 @@ class EventsMapToStates(AgentStateBase):
         self.install()
         claude = self.settings("claude")
         self.assertEqual([m for m, c, t in entries(claude, "PreToolUse")], ["Bash", "*"])   # the old one stays first
-        self.assertIn("claude-pre-tool-use", entries(claude, "PreToolUse")[0][1])
+        self.assertIn("claude-route", entries(claude, "PreToolUse")[0][1])
         self.assertEqual(entries(claude, "Notification")[0][0],
                          "permission_prompt|elicitation_dialog|elicitation_url_dialog")   # idle is just "done"
         state_cmds = [c for e in claude["hooks"] for m, c, t in entries(claude, e) if "agent-state:" in c]
@@ -392,7 +392,7 @@ class OptInAndUndo(AgentStateBase):
         for tool in ("claude", "codex", "cursor"):
             text = json.dumps(self.settings(tool))
             self.assertNotIn("agent-state:", text)
-        self.assertIn("claude-pre-tool-use", json.dumps(self.settings("claude")))   # the rest of setup is there
+        self.assertIn("claude-route", json.dumps(self.settings("claude")))   # the rest of setup is there
         for ev in ("UserPromptSubmit", "Notification", "Stop", "StopFailure", "Interrupt"):
             self.assertNotIn(ev, self.settings("claude")["hooks"])
         code, out = self.run_setup(tools=["claude"], dry_run=True)                # later, with agent state: added
@@ -740,7 +740,7 @@ class Reconcile(AgentStateBase):
         for tool in ("claude", "codex", "cursor"):
             self.assertNotIn("agent-state:", json.dumps(self.settings(tool)), tool)
         s = self.settings("claude")
-        self.assertIn("claude-pre-tool-use", json.dumps(s))                   # setup's other hooks stay
+        self.assertIn("claude-route", json.dumps(s))                   # setup's other hooks stay
         self.assertEqual(s["hooks"]["Stop"], [{"hooks": [{"type": "command", "command": "echo mine"}]}])
         self.assertEqual(s["hooks"]["Interrupt"], [])                          # the person's own empty list stays
         self.assertNotIn("UserPromptSubmit", s["hooks"])                       # a list setup made goes
