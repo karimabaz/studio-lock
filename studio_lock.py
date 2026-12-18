@@ -3504,7 +3504,10 @@ def _dashboard_key_kept():
     _DASH_KEY_SLOT[:] = [was]                           # a later restart hands over under the same name: on Windows
                                                         # the first starter restarts with this name again
     p = private_file("dashboard.key.%s" % was, path("dashboard.key.%s" % was))
-    d = _read_json(p) or {}
+    home_copy = path("dashboard.key.%s" % was)      # where a page on an older version (or a background page before
+    d = _read_json(p) or (_read_json(home_copy) if os.path.abspath(home_copy) != os.path.abspath(p) else None) or {}
+    if os.path.abspath(home_copy) != os.path.abspath(p):  # Dec 18, 2026) left it: an open tab keeps its key
+        _remove_quiet(home_copy)
     key = str(d.get("key") or "") if isinstance(d, dict) else ""
     last = d.get("last") if isinstance(d, dict) else None
     if isinstance(last, (int, float)) and not isinstance(last, bool) and math.isfinite(last) and \
@@ -9053,7 +9056,7 @@ def dashboard_serve(cfg_path, port, launched=False):
             if changed:                                 # the same page on the new code: same address and key
                 page.close("restarting")
                 slot = _DASH_KEY_SLOT[0] if _DASH_KEY_SLOT else str(os.getpid())
-                keep = path("dashboard.key.%s" % slot)
+                keep = private_file("dashboard.key.%s" % slot, path("dashboard.key.%s" % slot))
                 write_json(keep, {"key": token, "last": page.last})
                 phone.close()
                 restart(STUDIO_LOCK_DASHBOARD_KEY_FROM=slot)
@@ -10630,10 +10633,10 @@ def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
     cores divided by the jobs running), then learned_v4's quantile and margin."""
     learn = learned_stats().get("learn", {})
     for key in learn_keys(owner, task_type, job, cmd_key):
-        rows = [r for r in learn.get(key, []) if r[0] is not None][-10:]
-        if len(rows) < 3:
-            continue
-        mems = [float(r[0]) * width / float((r[9] if len(r) > 9 and r[9] else None) or old_width) for r in rows]
+        rows = [r for r in learn.get(key, []) if r[0] is not None and len(r) > 9 and r[9]][-10:]
+        if len(rows) < 3:                               # only runs that recorded their width: a run without one may
+            continue                                    # have run narrower than today's divided width (Dec 18 review)
+        mems = [float(r[0]) * width / float(r[9]) for r in rows]
         return max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2)
     return None
 
