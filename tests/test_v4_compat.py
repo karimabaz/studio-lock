@@ -386,12 +386,12 @@ class OwnerGate(Base):
         self.assertIn("ValueError: boom", whys[0])
         self.assertIn("the plan took", whys[1])
 
-V3_REFS = ("v3.0.0", "107f2bb", "origin/main")   # Studio Lock 3.0.0, the last MIT version, is commit 107f2bb
+V3_REFS = ("107f2bb",)   # Studio Lock 3.0.0, the last MIT version: commit 107f2bb on main (the repo has no tags)
 
 
 def v3_source():
-    """Studio Lock 3.0.0 as released (the v3.0.0 tag, its commit 107f2bb, else origin/main), or None when git or the
-    history is missing. The commit stays right once v4 reaches main."""
+    """Studio Lock 3.0.0 as released (commit 107f2bb on main), or None when git or the history is missing. The commit
+    stays right once v4 reaches main."""
     for ref in V3_REFS:
         try:
             p = subprocess.run(["git", "-C", ROOT, "show", ref + ":studio_lock.py"], capture_output=True, timeout=30)

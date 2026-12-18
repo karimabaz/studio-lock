@@ -62,7 +62,7 @@ ROOT = os.path.abspath(os.path.join(HERE, ".."))
 LIVE_KIT = r"C:\B7 Collective\- Apps\BASE\studio_lock.py"
 LIVE_BOARD = r"C:\B7Dev\studio_board.json"
 LIVE_HISTORY = r"C:\B7Dev\studio_history.jsonl"
-V3_REFS = ("v3.0.0", "107f2bb", "origin/main")
+V3_REFS = ("107f2bb",)    # Studio Lock 3.0.0 on main (the repo has no tags; CI checks the commit is there)
 KIT_LAUNCHER = '''import os, runpy, sys
 APP = %r
 KIND = "professional"
@@ -443,14 +443,18 @@ class Rehearsal:
     def argv(self, side, app, words, script=None, launcher=False):
         """side "v3" or "v4"; words: (command, {option: value}, [the job's command])."""
         cmd, opts, command = words
+        res = opts.get("@res")                  # a device the job signs out (the kit's --for phone)
         script = script or (self.v3 if side == "v3" else self.v4)
         py = [sys.executable] + (["-I"] if self.kit else [])
         py = py + [self.launcher(app) if launcher else script]
         if self.kit:
-            args = ["--for", "pc", cmd]
+            args = ["--for", res or "pc", cmd]
         else:
-            args = [cmd] + (["--owner", app] if cmd in ("claim", "run", "release") else [])
+            args = [cmd] + ([res] if res and cmd in ("claim", "run") else []) + (
+                ["--owner", app] if cmd in ("claim", "run", "release") else [])
         for k, v in opts.items():
+            if k == "@res":
+                continue
             if v is True:
                 args.append(k)
             elif v is not None:
@@ -531,8 +535,8 @@ class Rehearsal:
         return self.cli(side, app, d, ("claim", {"--job": job or "rehearsal %s" % app, "--minutes": 30, "--pid": pid,
                                                  "--cpu": cpu, "--mem": mem}, None), **kw)
 
-    def release(self, side, app, d, hold=None, **kw):
-        return self.cli(side, app, d, ("release", {"--hold": hold}, None), **kw)
+    def release(self, side, app, d, hold=None, res=None, **kw):
+        return self.cli(side, app, d, ("release", {"--hold": hold, "@res": res}, None), **kw)
 
     @staticmethod
     def run_words(job, cpu, mem, command, wait=None, minutes=10):
@@ -720,10 +724,18 @@ class Rehearsal:
                    "job pid %s, booking %s, job alive %s" % (jpid, h and h.get("id"), alive(jpid)))
         c3, o3 = self.claim("v3", "Rehearsal X", d, 1, 20, keeper.pid)
         c4, o4 = self.claim("v4", "Rehearsal Y", d, 1, 20, keeper.pid)
-        ok, why = self.within_budget(d)
-        self.t.add(1, "...and its booking still counts for both: 20 GB more is busy on v3 and on v4",
-                   c3 == 75 and c4 == 75 and ok and self.hold_of(d, "Rehearsal Run") is not None,
-                   "v3 %s, v4 %s; %s; %s | %s" % (c3, c4, why, o3[-200:], o4[-200:]))
+        if self.gate == "all":                  # Studio Lock 4's rules for Rehearsal Y: memory as measured (the
+            if c4 == 0:                         # run's job counts at its booking while fresh), never the sum of
+                self.release("v4", "Rehearsal Y", d, booking(o4))   # bookings; the readings here say it is free
+            ok, why = self.within_budget(d)
+            self.t.add(1, "...and its booking still counts for v3 (20 GB more is busy); v4 goes by measured memory",
+                       c3 == 75 and c4 == 0 and ok and self.hold_of(d, "Rehearsal Run") is not None,
+                       "v3 %s, v4 %s; %s; %s | %s" % (c3, c4, why, o3[-200:], o4[-200:]))
+        else:
+            ok, why = self.within_budget(d)
+            self.t.add(1, "...and its booking still counts for both: 20 GB more is busy on v3 and on v4",
+                       c3 == 75 and c4 == 75 and ok and self.hold_of(d, "Rehearsal Run") is not None,
+                       "v3 %s, v4 %s; %s; %s | %s" % (c3, c4, why, o3[-200:], o4[-200:]))
         c3, o3 = self.claim("v3", "Rehearsal X", d, 1, 18, keeper.pid)
         self.t.add(1, "...while the 18 GB it left free still go to a v3 agent", c3 == 0, o3[-300:])
         self.release("v4", "Rehearsal X", d, booking(o3))
@@ -767,7 +779,8 @@ class Rehearsal:
                 e.pop(k, None)
             p3 = subprocess.run([sys.executable, "-I", self.v3, "report"], capture_output=True, text=True, env=e,
                                 cwd=d, timeout=120, stdin=subprocess.DEVNULL, errors="replace")
-            p4 = subprocess.run([sys.executable, "-I", self.v4, "report"], capture_output=True, text=True, env=e,
+            p4 = subprocess.run([sys.executable, "-I", self.v4, "report"], capture_output=True, text=True,
+                                env=dict(e, STUDIO_LOCK_V4_OWNERS="none"),   # v3's shares, as v3 counts them
                                 cwd=d, timeout=120, stdin=subprocess.DEVNULL, errors="replace")
             try:
                 b3 = json.loads(p3.stdout)["budget"]
@@ -788,10 +801,16 @@ class Rehearsal:
         keeper = self.placeholder()
         script = os.path.join(d, "studio_lock.py")
         shutil.copyfile(self.v4, script)
-        code, out = self.claim("v3", "Rehearsal Blocker", d, 1, self.budget_mem - 1, keeper.pid)
+        # The waiter must wait on both gates. On "BASE first" it gets the v3 rules, so a v3 booking of nearly all the
+        # memory holds it. On "every chat" it gets Studio Lock 4's rules, which go by measured memory (pinned free
+        # here) and never by the sum of bookings: the phone, signed out by a v3 agent, holds it instead.
+        dev = {"@res": "phone"} if self.gate == "all" else {}
+        code, out = self.cli("v3", "Rehearsal Blocker", d, ("claim", dict(
+            {"--job": "rehearsal Rehearsal Blocker", "--minutes": 30, "--pid": keeper.pid, "--cpu": 1,
+             "--mem": 1 if dev else self.budget_mem - 1}, **dev), None))
         blocker = booking(out)
-        waiter = self.popen("v4", "Rehearsal Waiter", d, self.run_words(
-            "waits its turn", 1, 4, [sys.executable, "-c", "print('JOB RAN')"], wait=3), script=script)
+        words = self.run_words("waits its turn", 1, 4, [sys.executable, "-c", "print('JOB RAN')"], wait=3)
+        waiter = self.popen("v4", "Rehearsal Waiter", d, (words[0], dict(words[1], **dev), words[2]), script=script)
         queued = wait_for(lambda: [q for q in self.board(d).get("queue", [])
                                    if (q.get("owner") or q.get("app")) == "Rehearsal Waiter"], 90)
         self.check_ports("a run waiting its turn")
@@ -804,7 +823,7 @@ class Rehearsal:
             f.write(text.replace(m.group(0), '__version__ = "%s"' % new, 1))
         os.replace(script + ".new", script)
         restarted = wait_for(lambda: [r for r in read_rows(self.history_file(d)) if r.get("kind") == "restarted"], 60)
-        self.release("v3", "Rehearsal Blocker", d, blocker)
+        self.release("v3", "Rehearsal Blocker", d, blocker, **({"res": "phone"} if dev else {}))
         try:
             waiter.wait(180)
         except subprocess.TimeoutExpired:
@@ -1195,6 +1214,11 @@ def guard_helper(sl, hold, counter, mode):
 # ---------------------------------------------------------------- main
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):    # a folder name the console's code page can't show never crashes it
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["--_helper"]:
         return helper(argv)

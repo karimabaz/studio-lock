@@ -227,7 +227,8 @@ class Safety(BenchBase):
             self.assertIn("didn't start", said)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                self.assertEqual(sl.bench_main(dry_run=True, cores=16, memory_gb=64), 0)
+                self.assertEqual(sl.bench_main(dry_run=True, cores=16, memory_gb=64,   # memory read the test's
+                                               readers=readers()), 0)                   # way: macOS starts vm_stat
             self.assertIn("nothing runs", out.getvalue())
             self.assertIn("9 mock jobs", out.getvalue())
         code, out = self.cli("bench", "--rounds", "1", "--quick")      # no terminal here: never starts

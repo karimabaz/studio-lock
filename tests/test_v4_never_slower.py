@@ -133,9 +133,11 @@ class NeverSlower(Base):
         os.environ.update(STUDIO_LOCK_V4_OWNERS="*", STUDIO_LOCK_MEMORY_GB="8")   # this computer's real memory
         cfg = sl.load_config(os.path.join(self.home, "config.json"))
         c = sl.job_cost(cfg, "a", "build", "x", [], cpu=8, mem=1.0)
+        roomy = {"total_gb": 8.0, "avail_gb": 6.0, "pressure": "normal", "commit_free_gb": None}   # memory isn't
         with mock.patch.object(sl, "presence", lambda b: {"state": "away", "why": "test"}), \
                 mock.patch.object(sl, "cpu_percent", side_effect=AssertionError("no processor sample when away")), \
-                mock.patch.object(sl, "recent_reading", lambda: None):
+                mock.patch.object(sl, "mem_state", lambda: dict(roomy)), \
+                mock.patch.object(sl, "recent_reading", lambda: None):   # the point (a 7 GB macOS runner has ~3 free)
             t0 = time.monotonic()
             ok, got = sl.try_book(cfg, "a", "x", 10, os.getpid(), "build", [], c, "claim")
         self.assertTrue(ok, got)

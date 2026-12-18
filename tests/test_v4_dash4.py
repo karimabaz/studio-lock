@@ -201,7 +201,7 @@ class LocalServer(Home):
                                                      "origin": "http://127.0.0.1:%d" % self.port})
 
     def test_export_sends_every_history_file_whole(self):
-        with open(sl.history_path() + ".1", "w") as f:
+        with open(sl.history_path() + ".1", "w", newline="\n") as f:   # as Studio Lock writes it, on Windows too
             f.write('{"kind":"old"}\n')
         self.rows([job(1, 5)])
         code, body, h = self.get("/api/export")

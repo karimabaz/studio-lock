@@ -26747,9 +26747,11 @@ def _bench_priority(up):
 
 
 def _bench_lower(pid):
-    """POSIX: a "with" mock at lower priority (nice 5), as `run` starts a job."""
+    """POSIX: a "with" mock 5 steps lower in priority than it started (it inherits the bench's), as `run` starts a job
+    (os.nice(5) in the job's process). Never an absolute nice 5: from a bench started at -10 (a macOS runner) that is
+    15 steps, more than a job gets."""
     try:
-        os.setpriority(os.PRIO_PROCESS, pid, 5)
+        os.setpriority(os.PRIO_PROCESS, pid, min(19, os.getpriority(os.PRIO_PROCESS, pid) + 5))
     except (OSError, AttributeError):
         pass
 

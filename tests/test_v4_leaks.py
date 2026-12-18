@@ -206,8 +206,12 @@ class LeanStart(Base):
         d, script = self.copy()                         # a fresh home: no compiled copy yet, as after an update
         p, (pp, args, rss, lean) = self.job(script)
         self.assertEqual(args.split()[1], "-c")
-        if rss.strip().isdigit():
-            self.assertLess(int(rss), 40000)            # compiled before the restart, not by the new process
+        p2, (pp2, args2, rss2, lean2) = self.job(script)   # the next start, from the compiled copy now kept
+        if rss.strip().isdigit() and rss2.strip().isdigit():
+            # Compiled before the restart, not by the new process: the first start is as small as the next one.
+            # Compiling the file from its text leaves about 30 MB behind, so 10 MB of slack tells the two apart on
+            # any computer (a resident size alone doesn't: about 26 MB on Linux, about 41 MB on a macOS runner).
+            self.assertLess(int(rss), int(rss2) + 10000, (rss, rss2))
 
     def test_a_new_home_is_this_users_alone(self):
         home = os.path.join(self.home, "fresh-home")

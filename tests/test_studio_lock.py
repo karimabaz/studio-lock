@@ -187,7 +187,9 @@ class StudioLock(unittest.TestCase):
         self.assertEqual(next(d for d in s["resources"] if d["name"] == "phone")["held_by"]["owner"], "a")
 
     def test_dashboard_is_local_and_the_switch_needs_its_page(self):
-        port = 18765 + os.getpid() % 1000
+        with socket.socket() as s:                      # a port nothing holds (another test's dashboard may still
+            s.bind(("127.0.0.1", 0))                    # hold one picked from this process's id)
+            port = s.getsockname()[1]
         out = tempfile.NamedTemporaryFile("w+", suffix=".log", dir=self.home, delete=False)
         out.close()
         with open(out.name, "w") as f:
@@ -207,7 +209,9 @@ class StudioLock(unittest.TestCase):
                     except OSError:
                         pass
                 time.sleep(0.1)
-            self.assertIn("The bench", page)
+            with open(out.name) as f:
+                printed = f.read()
+            self.assertIn("The bench", page, printed)
             for route, headers in (("/", {}), ("/?t=wrong", {}), ("/api/status", {}),
                                    ("/api/status", {"x-studio-token": "wrong"})):
                 with self.assertRaises(urllib.error.HTTPError):      # every route needs the key
