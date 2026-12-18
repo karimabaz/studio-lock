@@ -23,6 +23,11 @@ Windows, if `python` isn't found, try `py`).
   rules still work on version 4, and busy is still exit code 75. The busy reasons are worded differently: version 4
   names the measured numbers.
 - **Your switch.** "I'm using it" and "Pause new jobs" are written where Studio Lock 3 reads them too.
+- **The rules for who starts when.** Version 4's rules (the memory floor with nothing set aside, the memory guard's
+  pausing, the planner and the AI Intake Form's routing) are on for every agent as soon as the file is swapped. There
+  is nothing to turn on. To keep Studio Lock 3's rules while you try the rest of version 4, set
+  `STUDIO_LOCK_V4_OWNERS=none` for your user before step 2; [ROLLOUT.md](ROLLOUT.md) has the line for each system and
+  how to give version 4's rules to a few agents only.
 
 ## Before you start
 
@@ -51,37 +56,7 @@ Copy-Item -Recurse "$HOME\.studio-lock" C:\StudioLock-v3-backup\home-copy
 
 The copy of `.studio-lock` is only a safety net. Going back doesn't need it.
 
-## Step 2: turn on version 4's rules (this beta only)
-
-In this beta, version 4's new rules for who starts when (the memory floor with nothing set aside, the memory guard's
-pausing, the planner and the AI Intake Form's routing) apply only to the agents named in the environment variable
-`STUDIO_LOCK_V4_OWNERS`. Everyone else gets Studio Lock 3's rules from the version 4 file. To give every agent version
-4's rules, set it to `*` for your user:
-
-Mac (zsh, the default shell):
-
-```
-echo 'export STUDIO_LOCK_V4_OWNERS="*"' >> ~/.zshrc
-```
-
-Linux (bash):
-
-```
-echo 'export STUDIO_LOCK_V4_OWNERS="*"' >> ~/.bashrc
-```
-
-Windows:
-
-```
-[Environment]::SetEnvironmentVariable("STUDIO_LOCK_V4_OWNERS", "*", "User")
-```
-
-Then close and reopen your terminal and restart your agent tools. Check from a new terminal, and from inside each agent
-(ask it to run the same line): `echo $STUDIO_LOCK_V4_OWNERS` on Mac and Linux, `$env:STUDIO_LOCK_V4_OWNERS` in
-PowerShell. It should print `*`. An app you start from the Dock or a desktop menu may not read your shell's settings
-on Mac and Linux; if it prints nothing there, start that app from a terminal.
-
-## Step 3: swap in version 4
+## Step 2: swap in version 4
 
 Download into a new name first, then move it over the old file in one step, so no agent ever reads a half-written file.
 
@@ -102,7 +77,7 @@ Move-Item -Force C:\StudioLock\studio_lock.py.new C:\StudioLock\studio_lock.py
 Or download `studio_lock.py` from the [release page](https://github.com/karimabaz/studio-lock/releases/tag/v4.0.0-beta.1)
 and do the same two steps by hand.
 
-## Step 4: check it
+## Step 3: check it
 
 Mac and Linux (on Windows, `python C:\StudioLock\studio_lock.py` in place of `python3 ~/studio-lock/studio_lock.py`):
 
@@ -115,12 +90,14 @@ python3 ~/studio-lock/studio_lock.py selftest
 The version starts with `4.0.0`. `status` shows what runs and waits, including jobs Studio Lock 3 started. Keep the
 `selftest` output for your report.
 
-## Step 5 (optional): setup
+## Step 4 (optional): setup
 
-`setup` tells the agent tools on this computer about Studio Lock (a skill, instructions, hooks that never block),
-installs the background service for your login only (no administrator), and adds a "Studio Lock" shortcut. It shows
-every change first and prints how to undo it. Run it from your home folder, not from the folder that holds
-`studio_lock.py`, and after step 2, so the background service gets the setting too.
+`setup` tells the agent tools on this computer about Studio Lock (a skill, instructions, and for Claude Code, Codex,
+Antigravity, Hermes Agent and OpenClaw a route hook that sends their heavy commands through Studio Lock; see
+[HOOKS.md](HOOKS.md)), installs the background service for your login only (no administrator), and adds a "Studio
+Lock" shortcut. It shows every change first and prints how to undo it. Run it from your home folder, not from the
+folder that holds `studio_lock.py`. If you set `STUDIO_LOCK_V4_OWNERS`, set it before setup, so the background service
+gets the setting too.
 
 Mac and Linux:
 
@@ -191,24 +168,12 @@ Move-Item -Force C:\StudioLock\studio_lock.py.new C:\StudioLock\studio_lock.py
 
 No copy? Studio Lock 3.0.0, exactly as it is on the main branch today, is at
 `https://raw.githubusercontent.com/karimabaz/studio-lock/c72f99baae0a7effcd713e5f0c93a449b3ca6c1f/studio_lock.py`.
-Download it into `studio_lock.py.new` the same way as in step 3.
+Download it into `studio_lock.py.new` the same way as in step 2.
 
-### 4. Turn off version 4's rules
+### 4. If you set `STUDIO_LOCK_V4_OWNERS`
 
-Mac: delete the `STUDIO_LOCK_V4_OWNERS` line from `~/.zshrc`. Linux: delete it from `~/.bashrc`. For example:
-
-```
-sed -i.bak '/STUDIO_LOCK_V4_OWNERS/d' ~/.zshrc      Mac
-sed -i '/STUDIO_LOCK_V4_OWNERS/d' ~/.bashrc         Linux
-```
-
-Windows:
-
-```
-[Environment]::SetEnvironmentVariable("STUDIO_LOCK_V4_OWNERS", $null, "User")
-```
-
-Studio Lock 3 doesn't read it, so this only matters if you try version 4 again later.
+Studio Lock 3 doesn't read it, so you can leave it. If you set it to `none` and might try version 4 again, delete it
+then (see [ROLLOUT.md](ROLLOUT.md)), or version 4 will start on Studio Lock 3's rules.
 
 ### 5. Check it
 
@@ -244,7 +209,7 @@ files if you want nothing left.
 
 ## Trying version 4 again later
 
-Do steps 2 to 4 again. Then look at the mode in `status`. Version 4 keeps its own copy of your switch and obeys the
+Do steps 2 and 3 again. Then look at the mode in `status`. Version 4 keeps its own copy of your switch and obeys the
 stricter of its copy and Studio Lock 3's, so if you set "I'm using it" on version 4 and switched back to normal on
 Studio Lock 3, version 4 may still say `using` until that time runs out. To end it now, run this from your own
 terminal (not from an agent; only you may loosen the switch):

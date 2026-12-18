@@ -100,10 +100,12 @@ Macs aren't supported.
 - **A dashboard with four tabs** (Overview, Insights, Recommendations, History) on your own computer, and the same page
   in your phone's browser over your private Tailscale network if you want it.
 - **One-step setup** for the agent tools on your computer, with a clean undo, and `studio_lock insights` for what your
-  machine produced and why jobs waited.
+  machine produced and why jobs waited (`insights --run-size`: which sizes of test and build run passed most often).
+- **A route hook for Claude Code, Codex, Antigravity, Hermes Agent and OpenClaw** that sends their heavy commands
+  through Studio Lock even when an agent forgets its instructions ([docs/HOOKS.md](docs/HOOKS.md)).
 
-In this beta, the new rules for who starts when apply to the agents you turn them on for. It's one setting, and
-[docs/UPGRADE.md](docs/UPGRADE.md) shows it.
+Version 4's rules are on for every agent by default. `STUDIO_LOCK_V4_OWNERS=none` puts every agent back on Studio Lock
+3's rules with the same file ([docs/ROLLOUT.md](docs/ROLLOUT.md)).
 
 **Try it, and come back.** [docs/UPGRADE.md](docs/UPGRADE.md) shows how to move from Studio Lock 3 to the beta and back
 again, on Windows, macOS and Linux. Your Studio Lock 3 board and history stay where they are.

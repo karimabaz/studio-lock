@@ -17,7 +17,7 @@ One file, nothing to install beyond Python 3.8 or newer, no account, no telemetr
 ### Admission by measured memory, not by bookings
 
 Studio Lock 3 holds back a quarter of the cores and memory and admits jobs by adding up bookings. That held jobs back
-while memory sat free. With version 4's rules on, nothing is set aside:
+while memory sat free. Version 4's rules are on for every agent by default, and they set nothing aside:
 
 - **You come first: agent jobs run at lower priority** (below normal on Windows, nice 5 on Mac and Linux), so your own
   apps get the processor the moment they need it.
@@ -81,10 +81,34 @@ blends those answers with what similar jobs really used and keeps score of how c
 routing that acts on the answers is on by default; `studio_lock intake-routing off`, at your own terminal, turns it
 off, and then Studio Lock only records what it would have done.
 
+### The route hook, for five agent tools
+
+Instructions can be forgotten, for example after a long session is compacted; a hook runs every time. `studio_lock
+setup` now installs a hook for Claude Code, OpenAI Codex, Google Antigravity, Hermes Agent and OpenClaw that runs
+before the agent's shell command. A heavy command (a build, a test suite, a render, a local AI model, by the same
+rules `studio_lock run` uses) comes back as `studio_lock run --to-stderr -- <command>`; light commands pass untouched.
+A command line the hook can't take apart safely (a `for` loop, a subshell, `$( )`) is stopped once with the exact
+command to use, and goes through as it is if the agent sends it again. The hook never decides a permission, steps
+aside where your own Claude Code `deny` or `ask` rule or Codex `forbidden` or `prompt` rule matches the command, reads
+only the command, and lets the command run as it is if anything goes wrong. `STUDIO_LOCK_HOOK=note` or `=off` in the
+tool's environment turns it down. OpenClaw's hook is a plugin you link yourself with `openclaw plugins install
+--link` (setup never edits OpenClaw's config). Each tool's format, limits and sources are in
+[docs/HOOKS.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/docs/HOOKS.md).
+
+### Run size: which test and build runs pass on this machine
+
+`studio_lock insights --run-size [--project P]` (and a Run size card on the Insights tab) shows which sizes of test or
+build run passed most often on this computer, per project and tool: by run length and peak memory, and by scope and
+test count when agents give `--scope file|module|package|suite` and `--tests N`. It shows pass rates, failures that
+passed on a rerun of the same commit, timeouts, commits run over and over (the stuck-in-a-loop sign) and failures that
+came with something only Studio Lock could see, such as memory pressure. A "sweet spot" appears only once two bands
+each have 20 or more runs in the last 14 days. It is what this machine measured, never a rule: nothing orders or
+admits jobs by it, and Studio Lock never stops a job at an agent's own `--timeout`.
+
 ### Also new
 
 - **One-step setup with a clean undo.** `studio_lock setup` finds the agent tools on the computer, shows every change
-  as a diff, and prints how to undo it. It also lets Codex's sandbox and Claude Code's optional sandbox write Studio
+  as a diff, and prints how to undo it, the route hook included. It also lets Codex's sandbox and Claude Code's optional sandbox write Studio
   Lock's shared folder, while your own settings sit in a private folder that setup keeps out of every sandbox.
 - **Which agent ran it.** The history records which AI tool ran each job (Claude Code, Codex, Antigravity, Cursor,
   Gemini CLI, GitHub Copilot, OpenCode, Amp, Cline and others), so you can compare waits, run times and failures by
@@ -98,13 +122,14 @@ off, and then Studio Lock only records what it would have done.
 - **Phone link** for B7 Launcher on Android, off until you turn it on (needs Python 3.13 or newer). See
   [PHONE-LINK.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/PHONE-LINK.md).
 
-## Turn on version 4's rules
+## Version 4's rules are the default
 
-In this beta, version 4's rules for who starts when (the memory floor with nothing set aside, the memory guard's
-pausing, the planner and the Intake Form's routing) apply only to the agents named in the environment variable
-`STUDIO_LOCK_V4_OWNERS`. Set it to `*` for every agent before you run setup.
-[docs/UPGRADE.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/docs/UPGRADE.md), step 2, has the line for Mac, Linux and Windows. Without it, the version 4 file
-uses Studio Lock 3's rules for every agent, and everything else above still works.
+Every agent gets version 4's rules for who starts when (the memory floor with nothing set aside, the memory guard's
+pausing, the planner and the Intake Form's routing) as soon as the file is in place, and the first line of `status`
+says which rules agents get. To keep Studio Lock 3's rules with the version 4 file, set `STUDIO_LOCK_V4_OWNERS=none`
+where your agents and your terminal get their environment; everything else above still works. A comma separated list
+of owners gives version 4's rules to those agents only.
+[docs/ROLLOUT.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/docs/ROLLOUT.md) has the details.
 
 ## Install
 
@@ -117,8 +142,7 @@ keep working.
 1. Download `studio_lock.py` from this release into its own folder (for example `C:\StudioLock` on Windows or
    `~/studio-lock` on Mac or Linux). Use a copy in its own folder, not a git clone: setup won't add sandbox folders
    for a file that sits inside a git work tree or an agent's project.
-2. Turn on version 4's rules (above).
-3. From your home folder, run:
+2. From your home folder, run:
 
    ```
    python studio_lock.py setup --dry-run     show every change, write nothing
@@ -149,6 +173,9 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
   firewalls between the phone and the PC.
 - **NVIDIA DGX Spark and RTX Spark** are covered only by tests that feed Studio Lock their documented readings, not by
   real hardware.
+- **The route hook inside the real agent tools.** Each tool's part was checked against its current documentation (and,
+  for Codex and Hermes, its source code) and tested with stand-ins, but none of it has run live inside Claude Code,
+  Codex, Antigravity, Hermes or OpenClaw yet.
 
 ## Known limits
 
@@ -162,8 +189,8 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
 - **Intel Macs aren't supported.** On a Mac, version 4 needs Apple silicon.
 - **Claude Code has no sandbox on native Windows**, so there setup adds only deny rules for Studio Lock's private
   folders; they keep Claude Code's edit tools out but don't hold back a command it runs.
-- **`status` still prints Studio Lock 3's reserve** in its first line, even with version 4's rules on. Version 4's
-  rules don't use it; the dashboard shows the memory floor instead.
+- **The route hook leaves some things alone:** programs you add in `catalog.json` (`studio_lock run` still knows
+  them), launching a phone emulator and `adb install`, and, in OpenClaw, commands for a sandbox or another node.
 
 ## What to report, and how
 
@@ -186,8 +213,11 @@ anywhere, so read anything you paste first and share only what you're comfortabl
 - **The phone's browser view** listens only on this computer's private Tailscale address, only after you pair a phone
   or press the button, and every request needs that phone's own key. **Phone link** is off until you turn it on,
   answers only your own networks' addresses, and is encrypted with a key only your paired phone and your computer have.
-- **It never reads or stores agent tokens, API keys or model traffic.** Job names and commands it keeps are redacted
+- **It never reads or stores agent tokens, API keys or model traffic.** The route hook reads only the command, never
+  the prompt, chat or transcript some tools send along with it. Job names and commands it keeps are redacted
   (anything that looks like a token, password or key becomes `***`).
+- **A job's output doesn't linger.** What a job prints can hold a secret, so a finished ticket's output is removed 15
+  minutes after its agent reads the result, and a day after it was last written at most; never while the job runs.
 - **Your numbers stay on your computer.** `studio_lock export --month YYYY-MM` and `studio_lock bench --export` write
   a file on your own computer (the bench's share file leaves out your computer's name, your user name and your paths;
   the monthly export keeps owner and job names, redacted). Studio Lock never sends either one.
