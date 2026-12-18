@@ -15,9 +15,16 @@ sys.path.insert(0, HERE)
 from test_v4_m2 import Base, sl  # noqa: E402
 
 
+def running_since(minutes=10):
+    """A running job's start, past its first minutes (job_fresh, the release candidate's review: until then a job
+    counts at its booking even with a small first reading)."""
+    import datetime
+    return sl.iso(sl.now() - datetime.timedelta(minutes=minutes))
+
+
 def hold(i, mem, owner=None, job=None, **more):
     h = {"id": "h%d" % i, "owner": owner or "agent-%d" % i, "job": job or "job %d" % i, "type": "test",
-         "resources": [], "cpu": 0, "soft_cpu": 4, "mem_gb": mem, "gpu": False, "started": sl.iso(),
+         "resources": [], "cpu": 0, "soft_cpu": 4, "mem_gb": mem, "gpu": False, "started": running_since(),
          "expected_minutes": 60, "pid": os.getpid(), "pid_start": sl.pid_start(os.getpid()),
          "host": socket.gethostname(), "cost_source": "given", "via": "claim"}
     h.update(more)
@@ -27,7 +34,7 @@ def hold(i, mem, owner=None, job=None, **more):
 def fresh(i, mem, owner=None, job=None, **more):
     """A job that just started: no reading of its own yet. cpu_seen keeps note_activity from reading it in this
     test (it reads a booking at most once a minute), so the claim below sees it as it was a moment after start."""
-    return hold(i, mem, owner, job, cpu_seen=[0.0, sl.iso()], **more)
+    return hold(i, mem, owner, job, cpu_seen=[0.0, sl.iso()], **dict({"started": sl.iso()}, **more))
 
 
 LV = {"cpu": 10.0, "gpu": 0.0, "pressure": "normal", "commit_free_gb": None, "disk": {}}

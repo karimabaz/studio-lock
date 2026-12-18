@@ -2,6 +2,7 @@
 Each test uses a throwaway folder and pins the machine's size and load, so results don't depend on this computer."""
 import argparse
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -65,6 +66,15 @@ class Base(unittest.TestCase):
         except OSError:
             return []
         return [r for r in rows if kind is None or r.get("kind") == kind]
+
+    def age_holds(self, minutes=3):
+        """The running jobs on the board have run a while: past their first minutes, when a job counts at its booking
+        however small its first reading (job_fresh)."""
+        b = self.board()
+        for h in b["holds"]:
+            h["started"] = sl.iso(sl.now() - datetime.timedelta(minutes=minutes))
+        with open(os.path.join(self.home, "board.json"), "w", encoding="utf-8") as f:
+            json.dump(b, f)
 
     def in_home(self):
         """Point this process at the test folder (for calling functions directly)."""
@@ -242,6 +252,7 @@ class SoftProcessorHardMemory(Base):
 
     def test_memory_is_hard(self):
         self.assertEqual(self.claim("a", "export", "--cpu", "1", "--mem", "30", env=self.v4())[0], 0)
+        self.age_holds()
         code, out = self.claim("b", "big", "--cpu", "1", "--mem", "20",   # the 30 GB job now uses what it booked:
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=5,avail=10"))   # 10 GB measured free
         self.assertEqual(code, 75)
@@ -280,7 +291,7 @@ class FairTurns(Base):
         for env in ({"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=24"}, self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=24")):
             b = {"version": 3, "down": {}, "holds": [
                 {"id": "r1", "owner": "running", "job": "x", "type": "build", "resources": [], "cpu": 0, "mem_gb": 30,
-                 "gpu": False, "started": t(1), "expected_minutes": 60, "pid": os.getpid(),
+                 "gpu": False, "started": t(3), "expected_minutes": 60, "pid": os.getpid(),
                  "host": socket.gethostname()}], "queue": [
                 {"owner": o, "job": "build", "type": "build", "resources": [], "cpu": 6, "mem_gb": 10, "gpu": False,
                  "since": since, "seen": t(0), "expected_minutes": 10}
@@ -362,6 +373,7 @@ class SmallMachine(Base):
         self.assertEqual(sl.type_default("build", m)[1], 4.0)
         self.assertEqual(self.claim("a", "unit tests", "--type", "test",          # 7.5 GB free: 4.5 GB left
                                     env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=7.5"))[0], 0)
+        self.age_holds()
         os.remove(os.path.join(self.home, "guard.json"))                # (no recent fall: test_v4_never_slower)
         code, out = self.claim("b", "unit tests", "--type", "test",               # a took its 3 GB: 4.5 measured
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=4.5"))

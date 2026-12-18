@@ -98,7 +98,7 @@ class Base(unittest.TestCase):
         far less now, so Studio Lock 4 counts the rest of its peak as still to come: the measured stand-in for a big
         job taking its memory (never slower, Dec 17: a booking alone is never a reason to wait)."""
         return dict({"id": "big", "owner": "other", "job": "export", "type": "build", "resources": [], "cpu": 0,
-                     "mem_gb": mem, "gpu": False, "started": sl.iso(), "expected_minutes": 30, "pid": os.getpid(),
+                     "mem_gb": mem, "gpu": False, "started": ago(10), "expected_minutes": 30, "pid": os.getpid(),
                      "host": socket.gethostname(), "cost_source": "measured"}, **more)
 
     def ticket(self, tid):
@@ -567,6 +567,8 @@ class Overnight(Base):
         self.assertIn("one start every 10 minutes", out)
         b = self.read_board()
         b["queue"][0]["since"] = ago(45)                 # long waiting, but overnight: no fair turn over day jobs
+        for h in b["holds"]:
+            h["started"] = ago(5)                        # the nightly job is past its first minutes (job_fresh)
         sl.write_json(os.path.join(self.home, "board.json"), b)
         self.assertEqual(self.cli("claim", "--owner", "day", "--job", "d", "--minutes", "5", "--pid",
                                   str(os.getpid()), "--mem", "30")[0], 0)

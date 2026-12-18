@@ -17,9 +17,15 @@ sys.path.insert(0, HERE)
 from test_v4_m2 import Base, sl  # noqa: E402
 
 
+def running_since(minutes=10):
+    """A running job's start, past its first minutes (job_fresh: a job that just started counts at its booking)."""
+    import datetime
+    return sl.iso(sl.now() - datetime.timedelta(minutes=minutes))
+
+
 def hold(i, mem, owner=None, job=None, **more):
     h = {"id": "h%d" % i, "owner": owner or "agent-%d" % i, "job": job or "job %d" % i, "type": "test",
-         "resources": [], "cpu": 0, "soft_cpu": 4, "mem_gb": mem, "gpu": False, "started": sl.iso(),
+         "resources": [], "cpu": 0, "soft_cpu": 4, "mem_gb": mem, "gpu": False, "started": running_since(),
          "expected_minutes": 60, "pid": os.getpid(), "pid_start": sl.pid_start(os.getpid()),
          "host": socket.gethostname(), "cost_source": "given", "via": "claim"}
     h.update(more)
@@ -51,7 +57,9 @@ class NeverSlower(Base):
 
     def test_karims_board_of_dec_17_starts_both_tests(self):
         """Karim's PC, Dec 17, 2026, 16:46 to 16:56: 12 + 8 + 5.5 GB booked in a 32 GB budget, about 21 GB measured
-        free, and an 8 GB and a 9 GB test told "1.1 GB of 32 GB is free" for 10+ minutes. Both start now."""
+        free, and an 8 GB and a 9 GB test told "1.1 GB of 32 GB is free" for 10+ minutes. Both start now: the second
+        as soon as the first has run its first minutes (job_fresh, the release candidate's review: 21 GB free can't
+        hold both at their bookings above the floor until the first shows what it takes)."""
         self.config({"keep_cores": 4, "keep_memory_gb": 32})            # the old 32 GB budget on 64 GB
         self.in_home()
         self.put_board([hold(1, 12.0, "schoolopex", "ship:prep test"), hold(2, 8.0, "b7-launcher", "test"),
@@ -59,6 +67,14 @@ class NeverSlower(Base):
         env = self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=60,avail=21,commit=20,gpu=0")
         code, out = self.claim("doors-of-time", "hall test 1", "--type", "test", "--mem", "8", env=env)
         self.assertEqual(code, 0, out)
+        code, out = self.claim("doors-of-time", "hall test 2", "--type", "test", "--mem", "9", env=env)
+        self.assertEqual(code, 75, out)                                 # its first minutes: at its booking
+        self.assertIn("8.0 GB is counted for 1 job that just started (doors-of-time's 'hall test 1')", out)
+        self.assertNotIn("1.1 GB", out)
+        b = self.board()
+        for h in b["holds"]:
+            h["started"] = running_since(3)
+        self.put_board(b["holds"])
         code, out = self.claim("doors-of-time", "hall test 2", "--type", "test", "--mem", "9", env=env)
         self.assertEqual(code, 0, out)
         self.assertNotIn("1.1 GB", out)

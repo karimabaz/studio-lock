@@ -4021,7 +4021,7 @@ HISTORY_ROTATE_BYTES = 8_000_000
 STATS_KEYS = 3000             # at most this many jobs remembered per kind of stat; the least recent go first
 
 
-STATS_VERSION = 10            # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
+STATS_VERSION = 11            # 2: adds "learn" (costs by command fingerprint); 3: those keys are redacted; 4: file
 #                               and class names in them are kept (review 4), so a cache keyed the old way is rebuilt;
 #                               5 to 7 meant different things on two branches (the graphics spill fold on one, the
 #                               redaction of "-" pieces and long runs on the other), so 8 covers both: the learned
@@ -4031,6 +4031,8 @@ STATS_VERSION = 10            # 2: adds "learn" (costs by command fingerprint); 
 #                               and names cut to JOB_MAX carry a tag; 10: values after " = " and " : ", keys split by
 #                               "\" in the long-string rule, %XX decoded after redaction, and the tool rules
 #                               (ConvertTo-SecureString, gh secret set, openssl, zip, 7z, kubectl --from-literal)
+#                               11: each sample keeps the width its run had (index 9), so peaks are learned per
+#                               width; and one set of redaction rules from the merged branches (claude/v4-rc)
 LEARN_KEEP = 20               # samples kept per command, job or owner and type
 
 
@@ -4061,8 +4063,8 @@ def learn_keys(owner, task_type, job, cmd_key):
 
 def _learn_add(st, r):
     """One finished run as a sample [peak memory GB, cores, minutes, crowded, graphics peak, graphics memory GB, disk
-    growth GB (None when another job shared the disk meanwhile), clean timing, used several cards] under each of its
-    keys (samples
+    growth GB (None when another job shared the disk meanwhile), clean timing, used several cards, the width it was
+    sized to (None when not recorded)] under each of its keys (samples
     from before Studio Lock 4 M4b have only the first five).
     The memory is the whole tree's peak plus the shared daemons' growth when Studio Lock 4 measured them."""
     full = (_num(r.get("tree_peak_gb")) or 0.0) + (_num(r.get("daemon_mem_gb")) or 0.0)
@@ -4070,10 +4072,12 @@ def _learn_add(st, r):
     # gpu_spill_gb is never added: on Windows, the only place it is read, the job's peak (the job object's commit)
     # is expected to hold it already (WDDM backs graphics allocations with committed memory; the diag_ fields of
     # graphics jobs are there to confirm it on real machines).
+    width = _num(r.get("width"))                        # the cores the job was sized to (None: not recorded)
     sample = [mem, _num(r.get("peak_cores")) or _num(r.get("avg_cores")), _num(r.get("held_minutes")),
               r.get("crowded") if isinstance(r.get("crowded"), bool) else None, _num(r.get("gpu_max")) or 0.0,
               _num(r.get("gpu_mem_gb")), None if r.get("disk_shared") else _num(r.get("disk_gb")),
-              {"clean": True, "disturbed": False}.get(r.get("timing")), bool(r.get("gpu_multi"))]
+              {"clean": True, "disturbed": False}.get(r.get("timing")), bool(r.get("gpu_multi")),
+              int(width) if width and width >= 1 else None]
     for k in learn_keys(r.get("owner"), r.get("type"), r.get("job"), r.get("cmd_key")):
         _remember(st.setdefault("learn", {}), k, sample, LEARN_KEEP)
 
@@ -4367,16 +4371,25 @@ def memory_fall(avail_now):
     return round(max(0.0, max(xs) - avail_now), 2)
 
 
+def job_fresh(h):
+    """True while a running job counts at its booking (memory_fresh): for its first COMING_FRESH_MINUTES, unless its
+    reading (note_activity) has already reached half its booking. A first reading taken while the job is still small
+    no longer settles it early (the review of the release candidate, Dec 18, 2026): free memory doesn't show yet what
+    it is about to take. A job past its first minutes with no reading at all is not counted here, as before (the
+    memory guard watches it); the review's wording would count it at its booking until a reading comes: open."""
+    age = minutes_since(h.get("started"))
+    if age is None or age >= COMING_FRESH_MINUTES:
+        return False
+    now_gb = _num(h.get("mem_now_gb"))
+    return now_gb is None or now_gb < 0.5 * float(h.get("mem_gb") or 0)
+
+
 def memory_fresh(b, beside=None, me=None):
-    """Running jobs on this computer that just started: no reading of their own yet (note_activity) and started less
-    than COMING_FRESH_MINUTES ago. Each counts at its booking, whatever its cost came from, until its first reading:
-    free memory doesn't show what a job is about to take in its first moments. [(owner, job, GB)]."""
+    """Running jobs on this computer that just started (job_fresh). Each counts at its booking, whatever its cost
+    came from: free memory doesn't show what a job is about to take in its first moments. [(owner, job, GB)]."""
     host, out = socket.gethostname(), []
     for h in b["holds"]:
-        if h.get("host") not in (None, host) or h.get("mem_now_gb") is not None:
-            continue
-        age = minutes_since(h.get("started"))
-        if age is None or age >= COMING_FRESH_MINUTES:
+        if h.get("host") not in (None, host) or not job_fresh(h):
             continue
         gb = counted_mem(h, beside, me)
         if gb > 0.05:
@@ -4387,10 +4400,11 @@ def memory_fresh(b, beside=None, me=None):
 def memory_coming(b, beside=None, me=None):
     """Memory still to come from settled running jobs on this computer whose peak was MEASURED in earlier runs (never
     a default or an agent's guess, never a sum of bookings): their measured peak minus what their processes use now
-    (note_activity's reading). Jobs with no reading yet are memory_fresh's, not these. [(owner, job, GB)]."""
+    (note_activity's reading). Jobs that just started (job_fresh) are memory_fresh's, not these. [(owner, job, GB)]."""
     host, out = socket.gethostname(), []
     for h in b["holds"]:
-        if h.get("host") not in (None, host) or h.get("cost_source") != "measured" or h.get("mem_now_gb") is None:
+        if h.get("host") not in (None, host) or h.get("cost_source") != "measured" or h.get("mem_now_gb") is None \
+                or job_fresh(h):
             continue
         gb = counted_mem(h, beside, me) - float(h["mem_now_gb"])
         if gb > 0.05:
@@ -4414,8 +4428,8 @@ def memory_room(m, lv, b, beside=None, me=None):
     # Settled jobs: only the single largest is kept in hand, never the sum: running jobs reach their peaks at
     # different moments, so summing every job's remaining peak turned unused bookings back into a booking sum (Dec 17,
     # 2026: four 8 GB tests held back a 1 GB job with 25 GB measured free). The memory guard stays the safety net if
-    # two peak at once. Jobs that just started have shown nothing yet, so each counts at its booking (summed) until
-    # its first reading: four starting at once must not all be let in on the same free memory.
+    # two peak at once. Jobs that just started have shown little yet, so each counts at its booking (summed) while
+    # job_fresh says so: four starting at once must not all be let in on the same free memory.
     fresh_gb, settled_gb = sum(x[2] for x in fresh), max([x[2] for x in coming] or [0.0])
     gb = fresh_gb + settled_gb
     return {"avail_gb": round(avail, 2), "free_gb": round(float(lv["avail_gb"]), 2), "reclaim_gb": round(back, 2),
@@ -4448,10 +4462,14 @@ def room_words(r, need, waiting_gb=0.0):
         extra.append("free memory fell %.1f GB in the last %d s, so as much again is kept in hand" % (
             r["fall_gb"], MEM_FALL_SECONDS))
     if r.get("fresh"):
-        extra.append("%.1f GB is counted for %d job%s that just started (%s), at %s booking until %s first reading" % (
-            r["fresh_gb"], len(r["fresh"]), "" if len(r["fresh"]) == 1 else "s",
-            ", ".join("%s's %r" % (o, j) for o, j, _ in r["fresh"][:3]) + (", ..." if len(r["fresh"]) > 3 else ""),
-            "its" if len(r["fresh"]) == 1 else "their", "its" if len(r["fresh"]) == 1 else "their"))
+        one = len(r["fresh"]) == 1
+        extra.append("%.1f GB is counted for %d job%s that just started (%s), at %s booking until %s first reading "
+                     "and %s first %d minutes, or until %s reading reaches half %s booking" % (
+                         r["fresh_gb"], len(r["fresh"]), "" if one else "s",
+                         ", ".join("%s's %r" % (o, j) for o, j, _ in r["fresh"][:3]) +
+                         (", ..." if len(r["fresh"]) > 3 else ""), "its" if one else "their",
+                         "its" if one else "their", "its" if one else "their", COMING_FRESH_MINUTES,
+                         "its" if one else "their", "its" if one else "their"))
     if r["coming"]:
         o, j, gb = max(r["coming"], key=lambda x: x[2])
         extra.append("%.1f GB is kept in hand for the running job most likely to still grow toward its measured "
@@ -10605,6 +10623,21 @@ def learned_v4(owner, task_type, job, cmd_key, crowded=None):
     return None
 
 
+def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
+    """The job's learned memory peak if it ran `width` cores wide, or None: from the most specific match with 3 or
+    more runs (as learned_v4), each run's peak scaled by `width` over the width it ran at (its history row's
+    "width"; a run recorded without one is taken as run at `old_width`, the width the old rule gives it now: the
+    cores divided by the jobs running), then learned_v4's quantile and margin."""
+    learn = learned_stats().get("learn", {})
+    for key in learn_keys(owner, task_type, job, cmd_key):
+        rows = [r for r in learn.get(key, []) if r[0] is not None][-10:]
+        if len(rows) < 3:
+            continue
+        mems = [float(r[0]) * width / float((r[9] if len(r) > 9 and r[9] else None) or old_width) for r in rows]
+        return max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2)
+    return None
+
+
 def type_default(task_type, m):
     """A type's default (cores, memory GB, graphics), scaled down on machines with 16 GB or less."""
     cpu, mem, gpu = TYPES.get(task_type, TYPES["other"])
@@ -12416,7 +12449,7 @@ def run_command(cfg, a, command):
            h["id"], a.owner, wtext), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
         cpu=asked_cpu(h), mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"),
         width=w["set"] if w else None)
-    info = dict(run_info(a, h, cmd_key), cache_on=cache_redirect_on(cfg))
+    info = dict(run_info(a, h, cmd_key), cache_on=cache_redirect_on(cfg), width=width_ran(w))
     code, measured, outcome, t0 = None, None, "stopped", time.time()
     try:
         code, measured = run_watched(command, v4=v4, info=info, on_start=lambda pid: note_job(h["id"], pid, info.get("token")),
@@ -12487,6 +12520,8 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
                "evidence": "break the glass", "next": "don't run it again until they run `studio_lock restore`",
                "down": None}
     extra = {"why": hit["why_code"]} if hit else {}
+    if info.get("width"):
+        extra["width"] = info["width"]                  # the cores it was sized to: peaks are learned per width
     cr = info.get("cache_redirect")
     if cr:
         extra["cache_redirect"] = cr                    # the tools whose caches went inside the project
@@ -13933,8 +13968,8 @@ def run_ticket(tid, command):
                     x.update(job_pid=pid, job_pid_start=t["job_pid_start"], pid=pid, pid_start=t["job_pid_start"],
                              job_token=t["job_token"])
             save_board(b)
-    info, code, measured, outcome, t0 = dict(run_info(a, h, t.get("cmd_key")), cache_on=cache_redirect_on(cfg)), \
-        None, None, "stopped", time.time()
+    info, code, measured, outcome, t0 = dict(run_info(a, h, t.get("cmd_key")), cache_on=cache_redirect_on(cfg),
+                                             width=width_ran(w)), None, None, "stopped", time.time()
     out = os.fdopen(append_fd(ticket_file(tid, "log")), "ab")
     try:
         code, measured = run_watched(command, v4=v4, info=info, out=out, on_start=started,
@@ -17129,14 +17164,29 @@ def job_width(cfg, h, command=None):
     if setting("width", pr) != "on":
         return None
     m = machine(cfg, v4=True)
+    b = None
     try:                                                # this computer's running jobs (another's use its cores)
         host = socket.gethostname()
-        n = max(1, sum(1 for x in load_board()["holds"] if not x.get("paused") and x.get("host") in (None, host)))
+        b = load_board()
+        n = max(1, sum(1 for x in b["holds"] if not x.get("paused") and x.get("host") in (None, host)))
     except BoardError:
         n = 1
-    width = max(1, m["cores"] // n)                     # every core, spread over the jobs running now: none idle,
-    w = {"n": width, "of": m["cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,  # none kept
-         "vars": {k: str(width) for k in width_vars()}}
+    # Widths count the cores the old rule counted, m["cores"]: STUDIO_LOCK_CORES when set (the kit's physical count),
+    # else this process's logical processors (usable_cores). Full width and the divided width use that one count, so
+    # "every core" never means logical processors on one path and physical cores on the other.
+    divided = max(1, m["cores"] // n)                   # every core, spread over the jobs running now: none idle,
+    width, full_by_room = divided, False                # none kept
+    if n == 1:
+        width = m["cores"]                              # alone: every core
+    elif b is not None and divided < m["cores"]:
+        try:
+            full_by_room = width_room_fits(m, b, h, m["cores"], divided)
+        except Exception as e:                          # sizing never stops a job: the divided width then
+            log_event("width_room_skipped", why="%s: %s" % (type(e).__name__, e))
+        if full_by_room:
+            width = m["cores"]
+    w = {"n": width, "of": m["cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,
+         "full_by_room": full_by_room, "vars": {k: str(width) for k in width_vars()}}
     if h.get("gpu_pin"):                                # several cards: the job sees the one it booked
         w["vars"]["CUDA_VISIBLE_DEVICES"] = h["gpu_pin"]
     if "CARGO_BUILD_JOBS" in w["vars"] and cargo_sets_jobs():
@@ -17146,6 +17196,18 @@ def job_width(cfg, h, command=None):
         if lease:
             w["lease"], w["vars"]["MAKEFLAGS"] = lease, lease["flags"]
     return w
+
+
+def width_room_fits(m, b, h, width, old_width):
+    """True when the memory measured free now (memory_room, with this job's own booking left out) covers the job's
+    learned peak scaled to `width` (learned_peak_at). No learned peak, or no reading of free memory: False."""
+    need = learned_peak_at(h.get("owner"), h.get("type"), h.get("job"), h.get("cmd_key"), width, old_width)
+    if need is None:
+        return False
+    lv = live_v4(with_gpu=False, with_cpu=False)
+    others = dict(b, holds=[x for x in b["holds"] if x.get("id") != h.get("id")])
+    r = memory_room(m, lv, others, m.get("beside"), h)
+    return r is not None and r["room_gb"] >= need
 
 
 def width_text(w):
@@ -17158,9 +17220,16 @@ def width_text(w):
     if "MAKEFLAGS" in w["set"]:
         bits.append("MAKEFLAGS joins this computer's shared make jobserver (%d slots)" % (w["lease"]["tokens"] + 1))
     left = sorted(set(w["vars"]) - set(w["set"]))
-    return "%s %d of %d cores (%d job%s running): %s%s. Only defaults; your command line is untouched." % (
+    return "%s %d of %d cores (%d job%s running%s): %s%s. Only defaults; your command line is untouched." % (
         "would size it to" if w["observe"] else "sized to", w["n"], w["of"], w["jobs"], "" if w["jobs"] == 1 else "s",
+        "; the memory free now covers its learned peak at that width" if w.get("full_by_room") else "",
         "; ".join(bits) or "nothing to set", "; left as you set them: %s" % ", ".join(left) if left else "")
+
+
+def width_ran(w):
+    """The width a job ran at, for its history row (peaks are learned per width): the cores it was sized to when
+    Studio Lock set at least one of the width defaults, else None (observing, or every one was the caller's own)."""
+    return w["n"] if w and not w.get("observe") and w.get("set") else None
 
 
 def width_note(cfg, h, owner, job, command=None):
