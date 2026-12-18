@@ -179,10 +179,11 @@ def _kit_positionals(head, at):
 _v4_job_env = job_env
 
 
-def job_env(token=None, width=None):
+def job_env(token=None, width=None, cache=None):
     """Studio Lock 4's job environment, without the places this block filled in (a job never inherits them). A
-    ticket's runner is Studio Lock itself: it keeps them (and its compiled copy stays in Studio Lock 4's folder)."""
-    env = _v4_job_env(token, width)
+    ticket's runner is Studio Lock itself: it keeps them (and its compiled copy stays in Studio Lock 4's folder).
+    `cache`: the sandbox's moved cache folders, passed on as Studio Lock 4 takes them."""
+    env = _v4_job_env(token, width, cache=cache)
     if KIT_KEEP:
         return env
     for k in list(KIT_ADDED) + ["STUDIO_LOCK_KIT_ADDED"]:
