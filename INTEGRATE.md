@@ -31,8 +31,8 @@ of the person's own, outside Studio Lock.
   makes. **The key is new each time the dashboard starts**, so anything that stores it stops working at the next start.
   A tool that needs it keeps it only in a file readable only by the person (`chmod 600` on Mac and Linux, an ACL for
   the user alone on Windows), never in a shared config, a log or version control.
-  The page's own routes (`/api/status`, `/api/history`, `/api/why`, `/api/cleanup`, `/api/settings`) are unredacted
-  and for the page only: other programs never read them.
+  The page's own routes (`/api/status`, `/api/history`, `/api/insights`, `/api/why`, `/api/cleanup`,
+  `/api/settings`) are unredacted and for the page only: other programs never read them.
 
 ## Step 1: pick the way
 
@@ -317,8 +317,8 @@ Every metric is a gauge with a `machine` label (the report's `machine.id`). Thes
 - Never print or log the dashboard's key, `person.key` or the dashboard's own token, and never put one in a shared
   config or version control. Where a tool needs the dashboard's key or a token, keep it only in a file readable only
   by the person (`chmod 600`, or an ACL for the user alone on Windows).
-- Never point a widget or another program at the page's own routes (`/api/status`, `/api/history`, `/api/why`,
-  `/api/cleanup`, `/api/settings`: unredacted).
+- Never point a widget or another program at the page's own routes (`/api/status`, `/api/history`,
+  `/api/insights`, `/api/why`, `/api/cleanup`, `/api/settings`: unredacted).
 - Never make Studio Lock itself call out or run anything for a dashboard. It has no such command.
 - Never create a scheduled task without the person's yes, and never change the mode from a dashboard except through
   `python studio_lock.py mode`, and only if the person asks.
