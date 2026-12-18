@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Studio Lock 4 (in development): share one computer between many AI agents without slowing it to a crawl.
+"""Studio Lock 4 (4.0.0-beta.1, a pre-release): share one computer between many AI agents without slowing it to a crawl.
 
 Several agents (or people, or scripts) working on one machine share two kinds of things:
-  - The machine itself: processor cores, memory and the graphics card. Each job books its share and starts when its
-    share fits, so light jobs from different agents run side by side, and a share is always kept free for the person
-    using the computer. In Studio Lock 4 memory is hard (a job books its learned peak and starts only when that fits)
-    and the processor is soft (a job starts at low priority when the processor isn't busy).
+  - The machine itself: processor cores, memory and the graphics card. Each job books what it needs and starts when
+    starting it wouldn't hurt, so jobs from different agents run side by side. Nothing is kept aside: agent jobs run
+    at lower priority, so the person's own apps come first, and no job starts if it would leave less memory free than
+    the floor (10% of the memory or 4 GB, the larger). STUDIO_LOCK_V4_OWNERS=none gives every agent Studio Lock 3's
+    rules instead (a share kept free for the person, bookings summed against the rest).
   - Things only one job can use at a time: a phone plugged in for testing, a heavy app, a local AI server, a network
     port (port-3000), the mouse and keyboard (desktop), the clipboard. Each of those gets a sign-out slip.
 
@@ -29531,7 +29532,7 @@ function renderOverview(s) {
   rail($("rail-mem"), m.memory_gb, byOwner("memory_gb"), liveMem, gb, m.floor_gb || 0);
   $("floor-key").hidden = !m.floor_gb;
   if (m.rules && m.rules !== "v4") {   /* Studio Lock 3's rules (STUDIO_LOCK_V4_OWNERS): a share is kept for you */
-    $("you-key").lastChild.textContent = "Kept free for you: " + coreWord(m.keep_cores) + ", " + gb(m.keep_memory_gb) + (m.rules === "mixed" ? " (Studio Lock 3's rules for most agents)" : " (Studio Lock 3's rules)");
+    $("you-key").lastChild.textContent = "Set aside for you: " + coreWord(m.keep_cores) + ", " + gb(m.keep_memory_gb) + (m.rules === "mixed" ? " (Studio Lock 3's rules for most agents)" : " (Studio Lock 3's rules)");
     $("you-key").dataset.tip = "STUDIO_LOCK_V4_OWNERS gives agents Studio Lock 3's rules: a share of the cores and memory is kept aside for you.";
   }
   $("cores-sub").textContent = m.cores + " in all";

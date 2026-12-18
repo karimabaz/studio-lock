@@ -154,7 +154,8 @@ class EventsMapToStates(AgentStateBase):
 
     def test_report_agents_command_and_status(self):
         sl.agent_state_record("claude", "waiting", {"session_id": "s", "cwd": "/a/Web"})
-        env = dict(os.environ, STUDIO_LOCK_TESTING="1")
+        env = dict(os.environ, STUDIO_LOCK_TESTING="1", STUDIO_LOCK_MEMORY_GB="64",     # readings pinned: these
+                   STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0")                       # are about names, not room
         rep = json.loads(subprocess.run([sys.executable, SCRIPT, "report"], capture_output=True, text=True, env=env,
                                         timeout=120).stdout)
         self.assertEqual(rep["schema"], 1)
@@ -586,7 +587,8 @@ class Housekeeping(AgentStateBase):
         os.makedirs(self.sl_home, exist_ok=True)
         with open(os.path.join(self.sl_home, "config.json"), "w") as f:
             json.dump({"owner_aliases": {"secret-client": "client-a"}}, f)
-        env = dict(os.environ, STUDIO_LOCK_TESTING="1")
+        env = dict(os.environ, STUDIO_LOCK_TESTING="1", STUDIO_LOCK_MEMORY_GB="64",     # readings pinned: these
+                   STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0")                       # are about names, not room
         env.pop("STUDIO_LOCK_OWNER", None)
 
         def cli(*args):
@@ -626,7 +628,8 @@ class Housekeeping(AgentStateBase):
         os.makedirs(self.sl_home, exist_ok=True)
         with open(os.path.join(self.sl_home, "config.json"), "w") as f:
             json.dump({"owner_aliases": {"secret-client": "client-a", "other-client": "client-a"}}, f)
-        env = dict(os.environ, STUDIO_LOCK_TESTING="1")
+        env = dict(os.environ, STUDIO_LOCK_TESTING="1", STUDIO_LOCK_MEMORY_GB="64",     # readings pinned: these
+                   STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0")                       # are about names, not room
         env.pop("STUDIO_LOCK_OWNER", None)
         work = os.path.join(self.root, "Secret-Client")
         os.makedirs(work)
@@ -889,7 +892,8 @@ class PlantedFiles(AgentStateBase):                                       # revi
         t.join(10)
         self.assertIn("a", box, "agents_now hung on a planted file")
         self.assertEqual([a["owner"] for a in box["a"]], ["codex@real"])
-        env = dict(os.environ, STUDIO_LOCK_TESTING="1")
+        env = dict(os.environ, STUDIO_LOCK_TESTING="1", STUDIO_LOCK_MEMORY_GB="64",     # readings pinned: these
+                   STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0")                       # are about names, not room
         p = subprocess.run([sys.executable, SCRIPT, "agents", "--json"], capture_output=True, text=True, env=env,
                            timeout=60)
         self.assertEqual([a["owner"] for a in json.loads(p.stdout)["agents"]], ["codex@real"])
@@ -980,7 +984,8 @@ class AliasRule(AgentStateBase):
 
     def test_no_alias_is_ever_put_in_twice(self):                            # item 5
         self.aliases({"alpha": "beta", "beta": "gamma"})
-        env = dict(os.environ, STUDIO_LOCK_TESTING="1")
+        env = dict(os.environ, STUDIO_LOCK_TESTING="1", STUDIO_LOCK_MEMORY_GB="64",     # readings pinned: these
+                   STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,gpu=0")                       # are about names, not room
         env.pop("STUDIO_LOCK_OWNER", None)
 
         def cli(*args):
