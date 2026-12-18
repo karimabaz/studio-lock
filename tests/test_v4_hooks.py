@@ -225,7 +225,8 @@ class ToolFormats(Base):
             first = self.decide(tool, with_command(data, cmd))
             self.assertTrue(answers[tool](first), tool)
             why = json.dumps(first)
-            self.assertIn("bash -c", why)
+            if tool == "claude" or os.name != "nt":     # on Windows only Claude Code's shell is bash (route_decide)
+                self.assertIn("bash -c", why)
             self.assertIn("goes through as it is", why)
             again = self.decide(tool, with_command(data, cmd))                 # asked again: through, at most a note
             self.assertFalse(again and (set(again) & {"decision", "action", "block"} or
@@ -403,10 +404,12 @@ class HookCommand(Base):
         here = sl.SCRIPT_FILE.replace("\\", "/")
         with open(sl.SCRIPT_FILE, "rb") as f:
             whole = f.read()
-        bodies = {"half": whole[:whole.index(b"def route_main(")],      # cut inside the route section "no-section": b"print('v3')\n", "exit2": b"import sys\nsys.exit(2)\n",
+        bodies = {"half": whole[:whole.index(b"def route_main(")],      # cut inside the route section
+                  "no-section": b"print('v3')\n", "exit2": b"import sys\nsys.exit(2)\n",
                   "broken": whole.replace(b"def route_main(argv, script=None):", b"def route_main(argv, script=None):"
                                           b"\n    raise SystemExit(2)\n", 1),
-                  "syntax": whole.replace(b"# studio-lock:route begin\n", b"# studio-lock:route begin\n)(\n", 1)}
+                  "syntax": re.sub(rb"(# studio-lock:route begin\r?\n)", rb"\1)(\n", whole, count=1)}
+        self.assertNotEqual(bodies["syntax"], whole)    # a Windows checkout may have CRLF line endings
         for name, body in list(bodies.items()) + [("missing", None)]:
             p = os.path.join(self.root, name, "studio_lock.py")
             if body is not None:
