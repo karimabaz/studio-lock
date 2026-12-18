@@ -5,6 +5,9 @@ Studio Lock on a computer and ask it for less: "I'm using it", "Pause new jobs",
 line. This page is precise enough to build a client from. The server is `studio_lock.py` (class `PhoneHost`); its
 tests are `tests/test_v4_phone_link.py`.
 
+No app? "Open on your phone" on the dashboard (or `studio_lock phone web`) shows the same dashboard in a phone's own
+browser over your private Tailscale network, with no protocol to implement: see SECURITY.md, "A phone's browser".
+
 ## The promises
 
 - **Off by default.** While Phone link is off, Studio Lock opens no port and sends nothing. Only the person at the
