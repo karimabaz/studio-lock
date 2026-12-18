@@ -2,9 +2,9 @@
  "schema": 1,
  "what": "Studio Lock by B7: one studio PC shared by several AI coding agents. Daily totals only.",
  "period": {
-  "from": "2026-12-15",
+  "from": "2026-12-11",
   "to": "2026-12-17",
-  "days": 3
+  "days": 7
  },
  "generated": "2026-12-18",
  "machine": {
@@ -15,6 +15,26 @@
   "os": "Windows 11"
  },
  "daily": [
+  {
+   "date": "2026-12-14",
+   "jobs_finished": 0,
+   "exit_ok": 0,
+   "exit_nonzero": 0,
+   "stopped": 0,
+   "core_hours": 0.0,
+   "job_hours": 0.0,
+   "graphics_jobs": 0,
+   "phone_jobs": 0,
+   "by_task_type": {},
+   "by_app_kind": {},
+   "by_ai_tool": {},
+   "by_studio_lock_version": {},
+   "waits": 0,
+   "wait_minutes": 0.0,
+   "waits_by_cause": {},
+   "wait_minutes_by_cause": {},
+   "memory_guard_events": 0
+  },
   {
    "date": "2026-12-15",
    "jobs_finished": 181,
@@ -109,99 +129,99 @@
   },
   {
    "date": "2026-12-17",
-   "jobs_finished": 470,
-   "exit_ok": 246,
-   "exit_nonzero": 224,
+   "jobs_finished": 547,
+   "exit_ok": 291,
+   "exit_nonzero": 256,
    "stopped": 0,
-   "core_hours": 193.6,
-   "job_hours": 62.8,
-   "graphics_jobs": 8,
-   "phone_jobs": 72,
+   "core_hours": 207.1,
+   "job_hours": 69.2,
+   "graphics_jobs": 9,
+   "phone_jobs": 78,
    "by_task_type": {
-    "ai": 7,
-    "build": 34,
+    "ai": 8,
+    "build": 40,
     "capture": 28,
     "install": 5,
-    "other": 13,
+    "other": 22,
     "render": 1,
-    "test": 382
+    "test": 443
    },
    "by_app_kind": {
-    "game": 83,
-    "not reported": 9,
-    "professional": 378
+    "game": 90,
+    "not reported": 18,
+    "professional": 439
    },
    "by_ai_tool": {
-    "Antigravity": 228,
-    "Codex": 113,
+    "Antigravity": 269,
+    "Codex": 149,
     "not reported": 129
    },
    "by_studio_lock_version": {
-    "4": 470
+    "4": 547
    },
-   "waits": 69,
-   "wait_minutes": 1112.0,
+   "waits": 98,
+   "wait_minutes": 1309.2,
    "waits_by_cause": {
-    "device": 9,
+    "device": 11,
     "graphics": 2,
-    "memory": 37,
+    "memory": 61,
     "other": 2,
-    "person_at_computer": 5,
+    "person_at_computer": 7,
     "processor": 6,
-    "turn_order": 8
+    "turn_order": 9
    },
    "wait_minutes_by_cause": {
-    "device": 124.4,
+    "device": 158.6,
     "graphics": 5.0,
-    "memory": 639.5,
+    "memory": 799.0,
     "other": 16.4,
-    "person_at_computer": 6.6,
+    "person_at_computer": 8.1,
     "processor": 40.3,
-    "turn_order": 279.8
+    "turn_order": 281.8
    },
-   "memory_guard_events": 79
+   "memory_guard_events": 138
   }
  ],
  "projects": [
   {
    "project": "Maple Falcon",
-   "jobs_finished": 40,
-   "core_hours": 117.5,
-   "job_hours": 30.4,
-   "wait_minutes": 421.9,
+   "jobs_finished": 41,
+   "core_hours": 121.5,
+   "job_hours": 31.5,
+   "wait_minutes": 429.0,
    "peak_memory_gb": 9.4
   },
   {
    "project": "Fern Sparrow",
-   "jobs_finished": 159,
-   "core_hours": 94.3,
-   "job_hours": 19.0,
-   "wait_minutes": 308.1,
+   "jobs_finished": 195,
+   "core_hours": 96.5,
+   "job_hours": 20.4,
+   "wait_minutes": 407.9,
    "peak_memory_gb": 6.5
   },
   {
    "project": "Ember Wren",
-   "jobs_finished": 290,
-   "core_hours": 36.9,
-   "job_hours": 17.6,
-   "wait_minutes": 255.4,
+   "jobs_finished": 311,
+   "core_hours": 39.7,
+   "job_hours": 18.5,
+   "wait_minutes": 315.6,
    "peak_memory_gb": 18.6
   },
   {
-   "project": "Sage Otter",
-   "jobs_finished": 157,
-   "core_hours": 19.8,
-   "job_hours": 8.1,
-   "wait_minutes": 759.4,
-   "peak_memory_gb": 3.4
-  },
-  {
    "project": "Onyx Stoat",
-   "jobs_finished": 214,
-   "core_hours": 18.8,
-   "job_hours": 14.5,
+   "jobs_finished": 217,
+   "core_hours": 21.6,
+   "job_hours": 16.3,
    "wait_minutes": 281.8,
    "peak_memory_gb": 5.0
+  },
+  {
+   "project": "Sage Otter",
+   "jobs_finished": 166,
+   "core_hours": 20.6,
+   "job_hours": 8.8,
+   "wait_minutes": 784.5,
+   "peak_memory_gb": 3.4
   },
   {
    "project": "Sage Falcon",
@@ -212,20 +232,20 @@
    "peak_memory_gb": 5.6
   },
   {
-   "project": "Fern Seal",
-   "jobs_finished": 143,
-   "core_hours": 2.8,
-   "job_hours": 6.1,
-   "wait_minutes": 649.4,
-   "peak_memory_gb": 4.0
+   "project": "Meadow Puffin",
+   "jobs_finished": 21,
+   "core_hours": 3.4,
+   "job_hours": 2.1,
+   "wait_minutes": 22.0,
+   "peak_memory_gb": 6.5
   },
   {
-   "project": "Meadow Puffin",
-   "jobs_finished": 19,
-   "core_hours": 2.5,
-   "job_hours": 1.6,
-   "wait_minutes": 21.0,
-   "peak_memory_gb": 6.4
+   "project": "Fern Seal",
+   "jobs_finished": 148,
+   "core_hours": 2.8,
+   "job_hours": 6.1,
+   "wait_minutes": 653.4,
+   "peak_memory_gb": 4.0
   },
   {
    "project": "Cobalt Vole",
