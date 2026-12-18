@@ -3825,9 +3825,19 @@ class mode_lock:
         _MODE_LOCK.depth -= 1
         if _MODE_LOCK.depth == 0 and self.mine:
             p = path("mode.lock")
-            d = _read_json(p, None)
-            if isinstance(d, dict) and d.get("ticket") == self.mine:
-                _remove_quiet(p)
+            for _ in range(20):                         # Windows: a scanner may hold the new file open for a moment,
+                d = _read_json(p, None)                 # so reading or removing it fails; tried again for up to 1 s
+                if isinstance(d, dict) and d.get("ticket") != self.mine or d is None and not os.path.exists(p):
+                    break                               # gone, or another's now (ours was taken as stale)
+                if isinstance(d, dict):
+                    try:
+                        os.remove(p)
+                        break
+                    except FileNotFoundError:
+                        break
+                    except OSError:
+                        pass
+                time.sleep(0.05)
         return False
 
 
