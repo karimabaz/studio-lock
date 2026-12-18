@@ -7661,7 +7661,8 @@ def scrub_home(text):
 
 def export_month(month, out=None):
     """A redacted file of one month: the numbers above (combined and per owner) and one line per finished job
-    with its owner and its job name (secrets redacted). No times: nothing in it is a timeline of the person."""
+    with its owner and its job name (secrets redacted), plus the machine's daily totals. No hour of any day and no
+    commit: nothing in it is a timeline of the person."""
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month or ""):
         sys.exit("studio_lock: --month takes YYYY-MM, for example 2026-12")
     rows = shown_rows([r for r in read_history(tail_bytes=64_000_000) if str(r.get("time") or "").startswith(month)])
@@ -7687,7 +7688,7 @@ def export_month(month, out=None):
     doc.update(export_insights(month, rows))            # the machine's daily totals and the month's insights
     dest = out or path(os.path.join("exports", "studio-lock-%s.json" % month))
     write_json(dest, doc, readable=True)
-    print("studio_lock: wrote %s (%d jobs, owners and job names kept; no times, no secrets, nothing about the person)"
+    print("studio_lock: wrote %s (%d jobs, owners and job names kept; daily totals only, no secrets, nothing about the person)"
           % (dest, len(jobs)))
     return 0
 
@@ -7708,6 +7709,7 @@ def export_insights(month, rows):
     doc = insights_compute(rows, hours, days, end)
     for g in doc["repeat_work"]["top"]:
         g["cmd_key"] = scrub_home(g["cmd_key"])
+        g.pop("commit", None)                           # commits stay on this computer
     doc.pop("machine_days", None)
     return {"machine_days": machine_daily(hours), "insights": doc}
 
@@ -9076,7 +9078,10 @@ def dashboard_serve(cfg_path, port, launched=False):
             if IS_WIN and not 0 <= time.time() - _HEAT_REST.get("t", -1e12) < HEAT_REST_SECONDS:
                 heat_rest_tick(_cfg_quiet(cfg_path))      # the resting heat level (once a minute, never blocking)
             if not 0 <= time.time() - _MACHINE["t"] < MACHINE_SAMPLE_SECONDS:
-                machine_tick(_cfg_quiet(cfg_path))      # the machine rollup (once a minute, in a thread of its own)
+                try:
+                    machine_tick(_cfg_quiet(cfg_path))  # the machine rollup (once a minute, in a thread of its own)
+                except Exception:
+                    _MACHINE["t"] = time.time()         # watch-only: never ends the page
             if launched:
                 continue                                # a launch's page is never restarted
             try:
@@ -12446,12 +12451,14 @@ def repo_commit(where=None):
             if up == d:
                 return None
             d = up
-    except (OSError, ValueError, UnicodeDecodeError):
+    except Exception:                                   # a job always starts
         return None
     return None
 
 
 def _git_head(g):
+    if not os.path.isfile(os.path.join(g, "HEAD")):     # never a pipe or a device (it could block the job's start)
+        return None
     with open(os.path.join(g, "HEAD"), encoding="utf-8") as f:
         head = f.read(512).strip()
     if HEX_SHA.match(head):
@@ -15868,6 +15875,8 @@ def machine_readings(state, t, holds=None):
         if IS_WIN:
             inside |= set(_win_job_object_pids(h.get("job_token")))
             cpu = _win_job_cpu(h.get("job_token"))
+            if cpu is None and tree:                    # the job object could not be opened: its process tree
+                cpu = tree_cpu(table, tree)
         else:
             cpu = tree_cpu(table, tree) if tree else None
         if cpu is not None:
@@ -16060,7 +16069,10 @@ def _machine_append(line):
     with os.fdopen(safe_append_fd(hours), "a", encoding="utf-8") as f:   # never through a link
         f.write(json.dumps(line, separators=(",", ":")) + "\n")
     if os.path.getsize(hours) > MACHINE_ROTATE_BYTES:
-        os.replace(hours, hours + ".1")                 # one old file kept: the oldest months fall off
+        try:
+            os.replace(hours, hours + ".1")             # one old file kept: the oldest months fall off
+        except OSError:
+            pass                                        # a reader has it open (Windows): tried again at the next hour
 
 
 def machine_sample(now_=None, raw=None):
@@ -26468,7 +26480,7 @@ def main(argv=None):
                                          "computed here, sent nowhere)")
     ins.add_argument("--days", type=_count(int, "--days", 1), default=14)
     ins.add_argument("--json", action="store_true", help="one JSON document (\"schema\": 1, docs/METRICS.md)")
-    ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, no times, no secrets)")
+    ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, daily totals, no secrets)")
     ex.add_argument("--month", required=True, help="YYYY-MM")
     ex.add_argument("--out", help="where to write it (default: ~/.studio-lock/exports/)")
     ht = sub.add_parser("heat", help="heat and fan readings this computer gives (Windows for now), and what is "
