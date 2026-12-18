@@ -10,7 +10,7 @@ Thank you for helping. Bug reports, ideas and fixes are all welcome.
 4. **Keep the promises:**
    - Nothing is sent off the computer, and there is no telemetry.
    - Studio Lock never stops a running job on its own. The memory guard and the person's urgent work may only pause one (it resumes by itself), only the person stops jobs (break the glass), and a program a finished job left behind is stopped only once it sits idle.
-   - The person's kept share of the computer is never used.
+   - The person comes first: agent jobs run at lower priority, and no job starts if it would take what the person is promised (version 4's memory floor, or Studio Lock 3's reserve).
 5. **Write plainly.** Short sentences and everyday words in messages, docs and comments. No em dashes or en dashes.
 
 ## Reporting a bug

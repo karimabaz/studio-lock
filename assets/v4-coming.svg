@@ -1,26 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" role="img" aria-label="Studio Lock version 4 is in testing: three AI agents share one computer, a fourth job fits into the free space, and a share is kept free for you">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 490" role="img" aria-label="Studio Lock version 4 beta: your apps and three AI agents' jobs share one computer's memory side by side, measured live. A fourth job waits and says why: starting now would leave 3.0 GB of memory free, below the 6.4 GB floor that no job takes.">
+  <title>Studio Lock version 4 beta: jobs share measured memory, a waiting job says why, and a floor of memory no job takes</title>
   <defs>
     <radialGradient id="bg" cx="85%" cy="5%" r="110%"><stop offset="0" stop-color="#1B3541"/><stop offset=".5" stop-color="#13232B"/><stop offset="1" stop-color="#0C171C"/></radialGradient>
     <pattern id="h" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="10" height="10" fill="#22404B"/><rect width="5" height="10" fill="#3B5763"/></pattern>
     <style>text{font-family:"Segoe UI",-apple-system,"Helvetica Neue",Arial,sans-serif}</style>
   </defs>
-  <rect width="1200" height="430" rx="28" fill="url(#bg)"/>
-  <rect x="56" y="50" width="246" height="34" rx="17" fill="#ffffff" fill-opacity=".05" stroke="#2B4652"/>
+  <rect width="1200" height="490" rx="28" fill="url(#bg)"/>
+  <rect x="56" y="50" width="410" height="34" rx="17" fill="#ffffff" fill-opacity=".05" stroke="#2B4652"/>
   <circle cx="78" cy="67" r="5" fill="#F2B230"/>
-  <text x="92" y="73" font-size="16" font-weight="600" fill="#B9CBCA">Version 4 is in testing now</text>
+  <text x="92" y="73" font-size="16" font-weight="600" fill="#B9CBCA">Version 4 beta: Mac and Linux testers wanted</text>
   <text x="56" y="140" font-size="46" font-weight="700" fill="#ffffff" letter-spacing="-1.5">Let your AI agents share one computer</text>
-  <text x="56" y="194" font-size="46" font-weight="700" fill="#F2B230" letter-spacing="-1.5">without fighting over it.</text>
-  <text x="56" y="240" font-size="19" fill="#B9CBCA">It learns each job's real size, fits small jobs into the gaps, and keeps a share free for you.</text>
+  <text x="56" y="194" font-size="46" font-weight="700" fill="#F2B230" letter-spacing="-1.5">without fighting for RAM.</text>
+  <text x="56" y="240" font-size="19" fill="#B9CBCA">Jobs start on measured free memory, run at lower priority than your own apps, and say why they wait.</text>
   <g transform="translate(56 284)">
-    <text x="0" y="0" font-size="15" font-weight="600" fill="#EAF1F0">Memory</text>
-    <text x="1088" y="0" font-size="14" fill="#8FA7A8" text-anchor="end">21 GB booked · 9 GB free now</text>
+    <text x="0" y="0" font-size="15" font-weight="600" fill="#EAF1F0">Memory, measured live</text>
+    <text x="1088" y="0" font-size="14" fill="#8FA7A8" text-anchor="end">64 GB · 9 GB free now · floor 6.4 GB</text>
     <rect x="0" y="14" width="1088" height="52" rx="14" fill="#0F1F26" stroke="#213A44"/>
-    <rect x="6" y="20" width="276" height="40" rx="10" fill="#F2B230"/><text x="20" y="46" font-size="15" font-weight="700" fill="#10202A">Android build · Codex</text>
-    <rect x="288" y="20" width="196" height="40" rx="10" fill="#2BB3A9"/><text x="302" y="46" font-size="15" font-weight="700" fill="#10202A">Tests · Antigravity</text>
-    <rect x="490" y="20" width="236" height="40" rx="10" fill="#F07B5A"/><text x="504" y="46" font-size="15" font-weight="700" fill="#10202A">Voice model · Claude Code</text>
-    <rect x="732" y="20" width="160" height="40" rx="10" fill="#8FB8FF"/><text x="746" y="46" font-size="15" font-weight="700" fill="#10202A">Docs · fits now</text>
-    <rect x="898" y="20" width="184" height="40" rx="10" fill="url(#h)" stroke="#4A6774"/><text x="912" y="46" font-size="15" font-weight="700" fill="#EAF1F0">Kept free for you</text>
-    <rect x="485" y="4" width="4" height="12" rx="2" fill="#ffffff"/><rect x="485" y="64" width="4" height="12" rx="2" fill="#ffffff"/>
-    <text x="0" y="110" font-size="15" fill="#8FA7A8">No AI inside · nothing sent anywhere · never stops your jobs · free and open source</text>
+    <rect x="6" y="20" width="98" height="40" rx="10" fill="#5F7A84"/><text x="16" y="46" font-size="15" font-weight="700" fill="#10202A">Your apps</text>
+    <rect x="110" y="20" width="196" height="40" rx="10" fill="#F2B230"/><text x="122" y="46" font-size="15" font-weight="700" fill="#10202A">Android build · Codex</text>
+    <rect x="312" y="20" width="163" height="40" rx="10" fill="#2BB3A9"/><text x="324" y="46" font-size="15" font-weight="700" fill="#10202A">Tests · Cursor</text>
+    <rect x="481" y="20" width="441" height="40" rx="10" fill="#F07B5A"/><text x="495" y="46" font-size="15" font-weight="700" fill="#10202A">Voice model · Claude Code</text>
+    <rect x="977" y="20" width="105" height="40" rx="10" fill="url(#h)" stroke="#4A6774"/><text x="1070" y="46" font-size="15" font-weight="700" fill="#EAF1F0" text-anchor="end">Floor</text>
+    <rect x="928" y="17" width="98" height="46" rx="11" fill="none" stroke="#8FB8FF" stroke-width="2.5" stroke-dasharray="7 5"/>
+    <text x="1088" y="88" font-size="14" fill="#8FA7A8" text-anchor="end">Floor no job takes</text>
+    <rect x="0" y="104" width="1088" height="50" rx="14" fill="#ffffff" fill-opacity=".04" stroke="#2B4652"/>
+    <rect x="14" y="117" width="84" height="24" rx="12" fill="#8FB8FF"/><text x="56" y="134" font-size="13" font-weight="700" fill="#10202A" text-anchor="middle">WAITING</text>
+    <text x="112" y="135" font-size="16" fill="#B9CBCA"><tspan font-weight="700" fill="#EAF1F0">Render · Gemini CLI, 6 GB:</tspan> starting now would leave 3.0 GB of memory free, below the 6.4 GB floor</text>
+    <text x="0" y="196" font-size="15" fill="#8FA7A8">One Python file · no account · nothing sent anywhere · free and open source</text>
   </g>
 </svg>
