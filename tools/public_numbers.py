@@ -37,6 +37,12 @@ WAIT_CATEGORIES = [
     ("processor", r"processor|busy right now|cores|cpu"),
 ]
 
+# Notes a fair reader needs for any period that includes these days.
+DATED_NOTES = [
+    ("2026-12-17", "Studio Lock 4 went into use on Dec 15, 2026. On Dec 17 three fixes went live (6:04 pm, 6:17 pm "
+                   "and 8:32 pm Eastern): before them, Studio Lock 4 sometimes held jobs back while memory was free."),
+]
+
 TASK_TYPES = {"test", "build", "capture", "render", "ai", "install", "other"}
 APP_KINDS = {"professional", "game", "web"}
 AI_TOOLS = {"antigravity": "Antigravity", "codex": "Codex", "claude": "Claude Code", "claude-code": "Claude Code",
@@ -221,6 +227,9 @@ def main():
     rng = random.SystemRandom()
     doc = build(x.history, names, aliases, machine, x.days, to, rng)
     doc["notes"] += x.extra_note
+    for day, note in DATED_NOTES:
+        if doc["period"]["from"] <= day <= doc["period"]["to"] and note not in doc["notes"]:
+            doc["notes"].append(note)
     os.makedirs(os.path.dirname(os.path.abspath(x.names)), exist_ok=True)
     with open(x.names, "w", encoding="utf-8") as f:
         json.dump({"names": names}, f, indent=1, sort_keys=True)

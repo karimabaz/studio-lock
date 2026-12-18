@@ -242,6 +242,6 @@
   "core_hours is processor time used by jobs; job_hours is how long jobs ran, end to end.",
   "Waits count jobs that waited before starting, by Studio Lock's reason, in fixed categories.",
   "One machine, real work, not a lab test. Heat readings are left out until the chip temperature is confirmed.",
-  "This first file covers Dec 15 to 17, 2026, the days Studio Lock 4 has been in use. On Dec 17 three fixes went live (6:04 pm, 6:17 pm and 8:32 pm Eastern): before them, Studio Lock 4 sometimes held jobs back while memory was free."
+  "Studio Lock 4 went into use on Dec 15, 2026. On Dec 17 three fixes went live (6:04 pm, 6:17 pm and 8:32 pm Eastern): before them, Studio Lock 4 sometimes held jobs back while memory was free."
  ]
 }
