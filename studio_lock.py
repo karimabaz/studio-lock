@@ -8414,8 +8414,9 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             pass
 
         def drain(self):
-            """A refused POST's small body is read before the answer: closing a connection with unread data resets
-            it (on Windows the page then loses the answer, "connection aborted")."""
+            """A refused POST's body (up to 64 KB, so a "too big" one too) is read before the answer: closing a
+            connection with unread data resets it (on Windows the page then loses the answer, "connection aborted",
+            as a 7 KB body refused with 413 did in CI). A client that stops sending is let go after `timeout`."""
             if self.command != "POST" or getattr(self, "body_read", False):
                 return
             self.body_read = True
@@ -8423,7 +8424,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 n = int(self.headers.get("content-length") or 0)
             except ValueError:
                 return
-            if 0 < n <= 4096 and not self.headers.get("transfer-encoding"):
+            if 0 < n <= 65536 and not self.headers.get("transfer-encoding"):
                 try:
                     self.rfile.read(n)
                 except OSError:
