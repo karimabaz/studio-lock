@@ -25,7 +25,8 @@ yes, so nobody has to type anything else. Setup then applies the changes and pri
 undo it. When a person runs setup by hand at a real terminal, it asks file by file (`--yes` skips those questions).
 Undo may run from an agent too: it only takes out what Studio Lock itself put in, and prints what it did. Some things
 stay the person's alone and still ask for the typed word at the computer's own terminal: loosening the mode, Break the
-glass, Phone link pairing and dashboard integrations.
+glass, Phone link pairing and dashboard integrations. (The dashboard's switch may instead loosen the mode after a Yes
+in a Studio Lock box on the person's own screen.)
 
 **What is shown.** Every change is shown as a diff first. Anything that looks like a key is hidden as `***` in what
 is shown, by the same rules Studio Lock uses everywhere (job names, logs, the dashboard): every string under `env`,

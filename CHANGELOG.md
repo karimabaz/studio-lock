@@ -5,6 +5,10 @@ shared one computer every day. The "Why" under each version is the story behind 
 
 ## Unreleased: Studio Lock by B7
 
+- **The dashboard's switch asks first, and switches back without the terminal (Dec 18, 2026):** every mode button opens a confirm on the page first (Cancel is the default). Going back to "Share it" no longer needs a typed command: a Studio Lock box opens on your own screen (No is the default) and only Yes there switches; the page's key alone still never gives agents more room. One box at a time, a one-minute pause after a No, and no answer in 2 minutes is a No. Where no box can open, the page shows the command as before. After a switch from the page, Undo puts back the mode that was on before, for one minute. The history says "dashboard, confirmed on screen". Break the glass, restore, Phone link and the command line are unchanged.
+
+**Why (switch back):** Karim clicked "I'm using it" by accident and couldn't switch back from the page: "make it confirm before switching" and "make it so I don't have to do some terminal nonsense to switch between modes".
+
 - **Setup adds the shortcuts:** "Studio Lock" and "Studio Lock reorder" are added by setup (and removed by `setup --undo` when unchanged); `--no-service` skips them.
 - **License:** future versions are under the Apache License 2.0, which adds an explicit patent grant. Versions up to and including 3.0.0 (commit 107f2bb) stay under MIT. Still free and open source.
 - **Ownership:** B7 Collective LLC holds the copyright. The name and logo are B7 trademarks (see TRADEMARKS.md).

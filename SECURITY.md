@@ -29,6 +29,11 @@ normal command or by accident:
   `on`) asks for a word that Studio Lock shows on your own terminal and reads back from that terminal itself. It is
   refused inside an agent, when standard input isn't a terminal, and when the command isn't the terminal's foreground
   job.
+- The dashboard's switch may also give agents more room, but only after you click Yes in a Studio Lock box on your own
+  screen (a Windows message box, a macOS dialog, zenity on Linux), with No as the default, one box at a time, and a
+  one-minute pause after a No. The page's key alone never does it. The page's Undo may put back the looser mode that
+  was on before its own switch only within a minute, and only while the mode files still hold exactly what that switch
+  wrote.
 - Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`) is open to anyone.
 - Your settings (priorities.json) and Phone link's state (phones.json) are signed with person.key, a random key
   readable only by your user. A file edited by hand or by an agent's file tool is ignored, and `status` or
@@ -36,12 +41,14 @@ normal command or by accident:
 
 The limit: a program running as you that sets out to get around this (one that reads person.key, or types into a
 terminal it drives itself) could. This keeps honest agents honest and makes every change visible in the audit log
-(audit.jsonl beside the board); it is not a wall against hostile software running as you.
+(audit.jsonl beside the board); it is not a wall against hostile software running as you. The same goes for the
+Studio Lock box: a program that drives your mouse could click Yes.
 
 ## The dashboard
 
 It listens only on 127.0.0.1, refuses any other host name (DNS rebinding), needs a fresh random key on every request,
-checks the origin before any change, and sends a strict content security policy. The page can only ask for less.
+checks the origin before any change, and sends a strict content security policy. By itself the page can only ask for
+less; for more room it asks you in a Studio Lock box on your own screen.
 "Pair a phone" on the page only asks: the yes is typed in the terminal where the dashboard was started, and the code
 to scan appears only after that.
 

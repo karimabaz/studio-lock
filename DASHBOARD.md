@@ -54,9 +54,14 @@ them needs the same proof as reordering, below, and Now with Running and Waiting
   was paused or moved), newest first.
 - **Cleanup:** programs agents left running and, when you ask, space you could get back (build folders, caches,
   unused models). Pick items to see their own commands to run yourself. The page stops and deletes nothing.
-- **Your switch:** "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new starts; running jobs finish)
-  work from the page. Going back to "Share it" is typed in your own terminal (`studio_lock mode normal`), so no page or
-  agent can give agents more room. The page tells you the command.
+- **Your switch:** every switch asks first. "I'm using it" (only light jobs start) and "Pause new jobs" (nothing new
+  starts; running jobs finish) ask on the page, with Cancel as the default. Going back to "Share it" (or from "Pause
+  new jobs" to "I'm using it") gives agents more room, so the page's key alone is never enough: a Studio Lock box opens
+  on your own screen, with No as the default, and only Yes there switches. After a No (or no answer in 2 minutes) the
+  page can't ask again for a minute, and only one box opens at a time. Where no box can open (a background page on
+  Linux, which has no display, or a service with no desktop), the page shows the command to type in your own terminal
+  instead (`studio_lock mode normal`). After a switch from the page, Undo puts back the mode that was on before, for
+  one minute, as long as nothing else changed the mode since.
 - **Break the glass:** the big red button only shows the command to type in your own terminal
   (`python studio_lock.py break-glass`), with a copy button, and `restore` for later. The command then asks you to
   type a word back before anything changes. The page never does it itself, and a click never breaks the glass: a page

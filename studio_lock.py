@@ -3106,11 +3106,223 @@ def mode_loosens(mode, hours=None):
     return until is not None and (ends is None or until < ends)
 
 
-def set_mode(mode, hours=None, by="command line", failed=None):
+MODE_NAMES = {"normal": "Share it", "using": "I'm using it", "paused": "Pause new jobs"}
+MODE_ASK_SECONDS = 120          # a Studio Lock box on the person's screen counts as No after this long
+MODE_NO_SECONDS = 60            # after a No (or no answer), the page may not ask again for this long
+MODE_UNDO_SECONDS = 60          # how long the page's Undo stays open after a switch it made
+MODE_ASK_MARGIN = 10            # past the box's own time, the page's request is answered No whatever the box does
+
+
+def _mode_looser(a, b):
+    """Is mode state a ({"mode", "until"}) looser than b: a lower mode, or the same one ending sooner?"""
+    ra, rb = MODE_RANK.get(a.get("mode"), 0), MODE_RANK.get(b.get("mode"), 0)
+    if ra != rb or ra == 0:
+        return ra < rb
+    ea, eb = parse_time(a.get("until")), parse_time(b.get("until"))
+    return ea is not None and (eb is None or ea < eb)
+
+
+def mode_question(mode):
+    """The words of the Studio Lock box that asks the person to give agents more room, for the mode asked for."""
+    more = "Agents can start heavy jobs again." if mode == "normal" else "Agents can start light jobs again."
+    return ("Switch this computer %s %s?\n\n%s\n\nIf you didn't just ask for this on the Studio Lock page, click No."
+            % ("back to" if mode == "normal" else "to", MODE_NAMES.get(mode, mode), more))
+
+
+def _ask_windows(text, seconds):
+    """user32's message box, Yes or No with No the default, in front of other windows. None when this process has
+    no desktop the person can see (a service in session 0, a hidden window station) or the box can't open."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    sid = wintypes.DWORD()
+    if not kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(sid)) or sid.value == 0:
+        return None
+
+    class Flags(ctypes.Structure):
+        _fields_ = [("fInherit", wintypes.BOOL), ("fReserved", wintypes.BOOL), ("dwFlags", wintypes.DWORD)]
+    user32.GetProcessWindowStation.restype = wintypes.HANDLE
+    user32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                 ctypes.POINTER(wintypes.DWORD)]
+    ws, f, need = user32.GetProcessWindowStation(), Flags(), wintypes.DWORD()
+    if not ws or not user32.GetUserObjectInformationW(ws, 1, ctypes.byref(f), ctypes.sizeof(f), ctypes.byref(need)) \
+            or not f.dwFlags & 1:                       # UOI_FLAGS, WSF_VISIBLE
+        return None
+    # MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SYSTEMMODAL | MB_SETFOREGROUND | MB_TOPMOST
+    flags, title, ms = 0x4 | 0x20 | 0x100 | 0x1000 | 0x10000 | 0x40000, "Studio Lock", max(1, int(seconds * 1000))
+    timed = getattr(user32, "MessageBoxTimeoutW", None)
+    if timed is not None:                               # in user32 since Windows XP: closes itself, answer 32000
+        timed.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT, wintypes.WORD,
+                          wintypes.DWORD]
+        timed.restype = ctypes.c_int
+        got = timed(None, text, title, flags, 0, ms)
+    else:                                               # a plain box, answered No when the time is up
+        tid = kernel32.GetCurrentThreadId()
+        each = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def say_no(hwnd, _):
+            user32.PostMessageW(hwnd, 0x0111, 7, 0)     # WM_COMMAND, IDNO: a Yes or No box has no Close
+            return True
+        timer = threading.Timer(seconds, lambda: user32.EnumThreadWindows(tid, each(say_no), 0))
+        timer.daemon = True
+        timer.start()
+        user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+        try:
+            got = user32.MessageBoxW(None, text, title, flags)
+        finally:
+            timer.cancel()
+    return None if got == 0 else got == 6               # 0: the box couldn't open; 6: IDYES; anything else is No
+
+
+def _ask_mac(text, seconds):
+    osa = "/usr/bin/osascript"                          # the system's own, never one found on PATH
+    if not os.path.isfile(osa):
+        return None
+    script = ["on run argv",
+              'set r to display dialog (item 1 of argv) with title "Studio Lock" buttons {"Cancel", "Switch"} '
+              'default button "Cancel" cancel button "Cancel" with icon caution giving up after %d' % int(seconds),
+              'if gave up of r then return "no"', 'return button returned of r', "end run"]
+    argv = [osa] + [x for line in script for x in ("-e", line)] + [text]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=seconds + 15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode == 0:
+        return p.stdout.strip() == "Switch"
+    return False if "(-128)" in (p.stderr or "") else None   # -128: Cancel; anything else: no way to ask here
+
+
+def _ask_linux(text, seconds):
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return None                                     # a background page has none (Studio Lock builds its env)
+    z = next((p for p in ("/usr/bin/zenity", "/usr/local/bin/zenity", "/bin/zenity")
+              if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+    if z is None:
+        return None
+    try:
+        p = subprocess.run([z, "--question", "--title", "Studio Lock", "--text", text, "--ok-label", "Switch",
+                            "--cancel-label", "Cancel", "--default-cancel", "--no-markup", "--timeout",
+                            str(int(seconds))], capture_output=True, text=True, timeout=seconds + 15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {0: True, 1: False, 5: False}.get(p.returncode)   # 5: timed out; anything else: zenity failed
+
+
+def ask_on_screen(text, seconds):
+    """Ask the person at this computer, in a native box on their own screen: True only for Yes, False for No or no
+    answer in `seconds`, None when there is no way to ask here (then the page shows the terminal command). Tests
+    never open a real box."""
+    if os.environ.get("STUDIO_LOCK_TESTING") == "1":
+        return None
+    try:
+        if IS_WIN:
+            return _ask_windows(text, seconds)
+        if sys.platform == "darwin":
+            return _ask_mac(text, seconds)
+        if sys.platform.startswith("linux"):
+            return _ask_linux(text, seconds)
+    except Exception:                                   # the box is a convenience: trouble means the terminal way
+        return None
+    return None
+
+
+class ScreenAsk:
+    """One Studio Lock box at a time on this computer, for every dashboard process (a file made only if absent), and
+    a pause after a No so a page can't fill the screen with boxes."""
+    BUSY, COOL = "mode-ask.busy", "mode-ask.json"
+
+    @staticmethod
+    def cooling():
+        """Seconds left before the page may ask again (0: it may)."""
+        d = _read_json(path(ScreenAsk.COOL), {}) or {}
+        left = d.get("no_until", 0) - time.time() if isinstance(d, dict) and isinstance(
+            d.get("no_until"), (int, float)) and not isinstance(d.get("no_until"), bool) else 0
+        return max(0, min(MODE_NO_SECONDS, int(math.ceil(left))))
+
+    @staticmethod
+    def said_no():
+        try:
+            write_json(path(ScreenAsk.COOL), {"no_until": time.time() + MODE_NO_SECONDS})
+        except OSError:
+            pass
+
+    @staticmethod
+    def take():
+        """A ticket for this ask, or None while another box is open (one older than its time plus a margin is
+        stale: its process ended without tidying up)."""
+        p, ticket = path(ScreenAsk.BUSY), uuid.uuid4().hex
+        for _ in range(2):
+            try:
+                os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                d = _read_json(p, None)
+                till = d.get("until") if isinstance(d, dict) else None
+                age = time.time() - os.path.getmtime(p) if os.path.exists(p) else 0
+                stale = isinstance(till, (int, float)) and till < time.time() or \
+                    not isinstance(till, (int, float)) and age > 5
+                if not stale:
+                    return None
+                _remove_quiet(p)
+                continue
+            except OSError:
+                return None
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"pid": os.getpid(), "ticket": ticket, "until": time.time() + MODE_ASK_SECONDS + 30}, f)
+            return ticket
+        return None
+
+    @staticmethod
+    def give_back(ticket):
+        p = path(ScreenAsk.BUSY)
+        d = _read_json(p, None)
+        if isinstance(d, dict) and d.get("ticket") == ticket:
+            _remove_quiet(p)
+
+
+def ask_person_on_screen(text):
+    """ask_on_screen in a thread of its own, so the page's request always gets an answer: no answer after
+    MODE_ASK_SECONDS (and a margin) is a No, even if the box itself never closes. The box stays counted as open
+    until it really closes."""
+    ticket = ScreenAsk.take()
+    if ticket is None:
+        return "asking"
+    got, done = [None], threading.Event()
+
+    def run():
+        try:
+            got[0] = ask_on_screen(text, MODE_ASK_SECONDS)
+        except Exception:
+            got[0] = None
+        finally:
+            done.set()
+            ScreenAsk.give_back(ticket)
+    threading.Thread(target=run, daemon=True).start()
+    if not done.wait(MODE_ASK_SECONDS + MODE_ASK_MARGIN):
+        return False
+    return got[0]
+
+
+def mode_state_now():
+    """What mode files say now, as {"mode", "until"}: what an Undo restores."""
+    m = mode_now()
+    return {"mode": m.get("mode") or "normal", "until": m.get("until") if m.get("mode") != "normal" else None}
+
+
+def mode_files_hold(o):
+    """Does every mode file still hold exactly what one switch wrote (nobody changed the mode since)?"""
+    return all(_read_json(p, None) == o for p in mode_files())
+
+
+def set_mode(mode, hours=None, by="command line", failed=None, until=None):
     """Write the switch to every mode file. A file that can't be written (the kit's, on a drive that's gone) never
-    stops the others: it is added to `failed` (path, why) and the history, and the caller says so."""
+    stops the others: it is added to `failed` (path, why) and the history, and the caller says so. `until`: an end
+    time as written before (an Undo putting back the mode it replaced), in place of `hours`."""
     o = {"mode": mode, "set": iso(), "by": by,
          "until": iso(now() + datetime.timedelta(hours=hours)) if hours and mode != "normal" else None}
+    if until and mode != "normal":
+        o["until"] = until
     for i, p in enumerate(mode_files()):                # the kit's format: these four keys, compact JSON
         tmp = p + ".tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
         try:
@@ -7047,6 +7259,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
     phone = phone or _DASH_PHONE.get(port)
     sessions = sessions if sessions is not None else DashSessions()
+    undo_rec = {}                                       # this page's last switch, for its Undo (never in a file)
 
     def keyed(headers):
         ok = hmac.compare_digest(str(headers.get("x-studio-token") or "").encode("utf-8"), token.encode("utf-8"))
@@ -7191,15 +7404,62 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 code, got = dashboard_reorder(keys, moved)
                 return self.send(code, json.dumps(got))
             mode = body.get("mode") if isinstance(body, dict) else None
-            if mode not in ("normal", "using", "paused"):
+            if mode not in ("normal", "using", "paused") or not set(body) <= {"mode", "undo"}:
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
             if lockdown() and mode != "paused":
                 return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+            if "undo" in body:
+                return self.send(*self.undo(body.get("undo"), mode))
+            before, by = mode_state_now(), "dashboard"
             if mode_loosens(mode):                      # an agent can start this page and read its key, so the
-                return self.send(403, json.dumps({      # page may only ask for less, like any agent may
-                    "error": "loosen", "how": "studio_lock mode %s" % mode}))
-            set_mode(mode, by="dashboard")
-            return self.send(200, json.dumps(mode_now()))
+                if ScreenAsk.cooling():                 # page's key alone never gives agents more room: the
+                    return self.send(429, json.dumps({  # person says Yes in a box on their own screen, or types
+                        "error": "cooldown", "seconds": ScreenAsk.cooling()}))   # the command in their terminal
+                said = ask_person_on_screen(mode_question(mode))
+                if said == "asking":
+                    return self.send(409, '{"error":"asking","text":"already asking on the screen"}')
+                if said is None:
+                    return self.send(403, json.dumps({"error": "loosen", "how": "studio_lock mode %s" % mode}))
+                if said is not True:
+                    ScreenAsk.said_no()
+                    return self.send(403, '{"error":"no","text":"not switched: the box on the screen said no"}')
+                if mode_state_now() != before or lockdown():   # the Yes was for the mode the box asked about
+                    return self.send(409, '{"error":"changed","text":"the mode changed while asking"}')
+                by = "dashboard, confirmed on screen"
+            failed = []
+            o = set_mode(mode, by=by, failed=failed)
+            undo_rec.clear()
+            ticket = None
+            if not failed and before != mode_state_now():
+                ticket = secrets.token_urlsafe(18)      # only this request's page learns it
+                undo_rec.update(ticket=ticket, session=self.headers.get("x-studio-session"), at=time.monotonic(),
+                                before=before, wrote=o)
+            return self.send(200, json.dumps(dict(mode_now(), undo=ticket, undo_seconds=MODE_UNDO_SECONDS,
+                                                  was=before["mode"])))
+
+        def undo(self, ticket, mode):
+            """Puts back the mode in force just before this page's last switch. It may give agents more room
+            without the box only while nothing else changed the mode since (every mode file still holds exactly what
+            that switch wrote), within MODE_UNDO_SECONDS, from the page that switched, and never more room than they
+            had before it."""
+            rec = dict(undo_rec)
+            if not rec or not isinstance(ticket, str) or not hmac.compare_digest(
+                    ticket.encode("utf-8"), str(rec.get("ticket")).encode("utf-8")) or \
+                    rec.get("session") != self.headers.get("x-studio-session"):
+                return 404, '{"error":"undo","text":"nothing to undo"}'
+            if time.monotonic() - rec["at"] > MODE_UNDO_SECONDS:
+                undo_rec.clear()
+                return 410, '{"error":"undo","text":"too late to undo"}'
+            before = rec["before"]
+            target = {"mode": mode, "until": before["until"] if mode == before["mode"] else None}
+            if _mode_looser(target, before) or mode != before["mode"]:
+                return 403, '{"error":"undo","text":"Undo only puts back the mode that was on before"}'
+            if _mode_looser(target, mode_state_now()) and not mode_files_hold(rec["wrote"]):
+                undo_rec.clear()
+                return 409, '{"error":"undo","text":"the mode changed since: nothing undone"}'
+            undo_rec.clear()
+            set_mode(before["mode"], by="dashboard, undo", until=before["until"])
+            return 200, json.dumps(dict(mode_now(), undo=None))
 
     class Server(http.server.ThreadingHTTPServer):
         allow_reuse_address = not IS_WIN                # Windows: no other program may bind the page's port too
@@ -20377,6 +20637,10 @@ legend { font-weight: 750; padding: 0 6px; }
 footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 24px; }
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--paper); padding: 10px 18px; border-radius: 14px; font-size: 14px; opacity: 0; transition: opacity .3s; pointer-events: none; max-width: calc(100vw - 32px); }
 .toast.on { opacity: 1; }
+.modebar { position: fixed; z-index: 50; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; background: var(--ink); color: var(--paper); padding: 8px 8px 8px 18px; border-radius: 14px; font-size: 14px; font-weight: 600; box-shadow: 0 14px 30px -14px rgba(0, 0, 0, .6); max-width: calc(100vw - 32px); }
+.modebar:not(:has(button:not([hidden]))) { padding: 12px 18px; }
+.modebar button { border: 0; border-radius: 9px; padding: 6px 16px; min-height: 36px; background: var(--paper); color: var(--ink); font-weight: 750; cursor: pointer; }
+.modebar button:hover { background: var(--rail); }
 .phone { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 18px 28px; align-items: center; }
 .phone button { border: 0; background: var(--ink); color: var(--paper); padding: 9px 16px; border-radius: 999px; cursor: pointer; }
 .phone button:disabled { opacity: .5; cursor: default; }
@@ -20396,9 +20660,9 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
   </div>
   <span class="pulse" id="pulse" data-tip="Green and pulsing: fresh data every few seconds. Red: the last update is old, or the page closed after 30 minutes unused."><i></i><span id="updated">Live</span></span>
   <div class="modes" role="group" aria-label="The person at this computer">
-    <button type="button" data-mode="normal" aria-pressed="true" data-tip="Agents share this computer as usual. Switching back to this is typed in your own terminal; the page shows the command.">Share it</button>
-    <button type="button" data-mode="using" aria-pressed="false" data-tip="You are using the computer: only light jobs start. Running jobs keep going.">I'm using it</button>
-    <button type="button" data-mode="paused" aria-pressed="false" data-tip="Nothing new starts. Running jobs finish on their own.">Pause new jobs</button>
+    <button type="button" data-mode="normal" aria-pressed="true" data-tip="Agents share this computer as usual. Switching back to this asks you in a Studio Lock box on your own screen.">Share it</button>
+    <button type="button" data-mode="using" aria-pressed="false" data-tip="You are using the computer: only light jobs start. Running jobs keep going. The page asks before it switches.">I'm using it</button>
+    <button type="button" data-mode="paused" aria-pressed="false" data-tip="Nothing new starts. Running jobs finish on their own. The page asks before it switches.">Pause new jobs</button>
   </div>
   <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog" data-tip="Shows the command that stops every job Studio Lock started. Nothing happens from this button: you confirm by typing a word in your own terminal.">Break the glass</button>
 </header>
@@ -20450,7 +20714,14 @@ footer { margin-top: 28px; color: var(--soft); font-size: 13px; display: flex; f
 
 <footer><span>Studio Lock __VERSION__</span><span>Only this computer can open this page.</span><span>Raw data: /api/status (send the x-studio-token header)</span><span>Plug it into any dashboard: see DASHBOARD.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="modebar" id="mode-bar" role="status" aria-live="polite" hidden><span id="mode-bar-text"></span><button type="button" id="mode-undo" hidden data-tip="Put back the mode that was on before this switch. Open for one minute.">Undo</button></div>
 <div id="tips" hidden></div>
+
+<dialog id="switch" role="dialog" aria-modal="true" aria-labelledby="switch-h" aria-describedby="switch-p"><div class="in">
+  <h2 id="switch-h">Switch the mode?</h2>
+  <p id="switch-p"></p>
+  <div class="actions"><button type="button" class="btn" id="switch-cancel" autofocus data-tip="Keep the mode as it is.">Cancel</button><button type="button" class="btn primary" id="switch-go" data-tip="Switch to this mode now. You can undo it for one minute.">Switch</button></div>
+</div></dialog>
 
 <dialog class="danger" id="glass" aria-labelledby="glass-h"><div class="in">
   <h2 id="glass-h">Break the glass</h2>
@@ -20907,17 +21178,67 @@ $("prefs-form").addEventListener("submit", async (ev) => {
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
 });
 
-for (const btn of document.querySelectorAll(".modes button")) btn.addEventListener("click", async () => {
-  const mode = btn.dataset.mode;
+/* mode: every switch asks first. Asking for less: this page's own confirm. More room: a Studio Lock box on the
+   person's own screen asks (the page's key alone never gives agents more room), so the page doesn't ask twice. */
+const MODE_RANK = { normal: 0, using: 1, paused: 2 };
+const MODE_NAME = { normal: "Share it", using: "I'm using it", paused: "Pause new jobs" };
+const MODE_DOES = { normal: "Agents share this computer as usual and can start heavy jobs again.", using: "Only light jobs start while you use the computer, and running jobs keep going.", paused: "Nothing new starts, and running jobs finish on their own." };
+const MODE_DONE = { normal: "Agents share the computer again.", using: "Only light jobs start while you use it.", paused: "No new jobs start. Running jobs finish." };
+let switchTo = null, switchFrom = null, undoTicket = null, undoWas = null, undoTimer = null;
+function modeBar(text, undo) { $("mode-bar-text").textContent = text || ""; $("mode-undo").hidden = !undo; $("mode-bar").hidden = !text; }
+function hideModeBar() { clearTimeout(undoTimer); undoTicket = undoWas = null; modeBar("", false); }
+async function postMode(body) {
+  const r = await api("/api/mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  return { r, d: await r.json().catch(() => null) };
+}
+function modeRefused(r, d, mode) {
+  const e = d && d.error;
+  return e === "loosen" ? "No Studio Lock box can open on this screen. To give agents more room, type " + CMD + " mode " + mode + " in your own terminal."
+    : e === "no" ? "Not switched: the box on your screen said No, or got no answer."
+    : e === "asking" ? "A Studio Lock box is already asking on your screen. Answer it there."
+    : e === "cooldown" ? "Not switched: you said No a moment ago. Try again in " + d.seconds + " seconds."
+    : e === "changed" ? "Not switched: the mode changed while the box was asking. Try again."
+    : r.status === 409 ? "The glass is broken. Type " + CMD + " restore in your own terminal." : "That didn't work. Is Studio Lock still running?";
+}
+async function switchMode(mode, loosen) {
+  hideModeBar();
+  if (loosen) modeBar("Confirm on your screen: a Studio Lock box is asking.", false);
   try {
-    const r = await api("/api/mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode }) });
-    const why = r.ok ? null : await r.json().catch(() => null);
-    toast(r.ok ? { normal: "Agents share the computer again.", using: "Only light jobs start while you use it.", paused: "No new jobs start. Running jobs finish." }[mode]
-      : why && why.error === "loosen" ? "Only you can give agents more room: type " + CMD + " mode " + mode + " in your own terminal."
-      : r.status === 409 ? "The glass is broken. Type " + CMD + " restore in your own terminal." : "That didn't work. Is Studio Lock still running?");
-  } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
+    const { r, d } = await postMode({ mode });
+    if (!r.ok) { hideModeBar(); toast(modeRefused(r, d, mode)); }
+    else {
+      const was = d && d.was, ticket = d && d.undo;
+      modeBar((loosen ? "Switched to " + MODE_NAME[mode] + ", confirmed on your screen. " : "Switched to " + MODE_NAME[mode] + ". ") + MODE_DONE[mode], !!ticket);
+      undoTicket = ticket || null; undoWas = was || null;
+      undoTimer = setTimeout(hideModeBar, ticket ? Math.max(5, (d.undo_seconds || 60) - 2) * 1000 : 5000);
+    }
+  } catch (e) { hideModeBar(); toast("That didn't work. Is Studio Lock still running?"); }
+  tick();
+}
+for (const btn of document.querySelectorAll(".modes button")) btn.addEventListener("click", () => {
+  const mode = btn.dataset.mode, now = snap && snap.mode ? snap.mode.mode : null;
+  if (now === mode) { toast("Already on: " + MODE_NAME[mode] + "."); return; }
+  if (now && MODE_RANK[mode] < MODE_RANK[now]) { switchMode(mode, true); return; }   /* the box on the screen asks */
+  switchTo = mode; switchFrom = btn;
+  $("switch-h").textContent = "Switch to " + MODE_NAME[mode] + "?";
+  $("switch-p").textContent = MODE_DOES[mode];
+  $("switch").showModal();
+  $("switch-cancel").focus();
+});
+$("switch-cancel").addEventListener("click", () => $("switch").close());
+$("switch-go").addEventListener("click", () => { const mode = switchTo; switchTo = null; $("switch").close(); if (mode) switchMode(mode, false); });
+$("switch").addEventListener("close", () => { switchTo = null; if (switchFrom) switchFrom.focus(); switchFrom = null; });
+$("mode-undo").addEventListener("click", async () => {
+  const ticket = undoTicket, was = undoWas;
+  hideModeBar();
+  if (!ticket || !was) return;
+  try {
+    const { r, d } = await postMode({ mode: was, undo: ticket });
+    toast(r.ok ? "Undone: back to " + MODE_NAME[was] + "." : "Not undone: " + ((d && d.text) || "is Studio Lock still running?") + ".");
+  } catch (e) { toast("Not undone. Is Studio Lock still running?"); }
   tick();
 });
+/* end mode */
 function drawQr(rows) {
   const c = $("qr");
   if (!rows) { c.hidden = true; return; }
