@@ -416,12 +416,15 @@ class RoundAReview(PrivateFolder):
         os.makedirs(os.path.dirname(old))
         with open(old, "wb") as f:
             f.write(b"def v4_owner(x):\n    pass\n")
-        with mock.patch.object(sl, "list_processes", lambda: [(4242, 1, "python3 %s dashboard" % old)]):
+        # 4242 is no real process of ours, so its environment isn't read: on Windows, which ignores a process id's
+        # two lowest bits, the runner's own process 4240 could answer for it and name another board.
+        uses = mock.patch.object(sl, "process_uses_this_board", lambda pid: True)
+        with mock.patch.object(sl, "list_processes", lambda: [(4242, 1, "python3 %s dashboard" % old)]), uses:
             got = sl.setup_old_builds()
         self.assertTrue(any("process 4242" in w for w in got), got)
         with open(old, "ab") as f:
             f.write(sl.SPLIT_MARK.encode())
-        with mock.patch.object(sl, "list_processes", lambda: [(4242, 1, "python3 %s dashboard" % old)]):
+        with mock.patch.object(sl, "list_processes", lambda: [(4242, 1, "python3 %s dashboard" % old)]), uses:
             self.assertEqual(sl.setup_old_builds(), [])
 
     def test_2_the_old_compiled_copy_goes_and_a_planted_one_never_loads(self):
