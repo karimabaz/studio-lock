@@ -6226,6 +6226,96 @@ def job_tree(t, root):
     return tree & set(t)
 
 
+PRESSURE_LEVELS = {"normal": 0, "warning": 1, "critical": 2}   # a row's pressure_level_max
+START_READING_SECONDS = 120     # a processor reading this recent counts as the machine at a job's start
+PAGING_MAX_MS = 20              # a paging reading that takes longer than this is never taken again in this process
+_PAGING = {"off": False}
+
+
+def start_reading():
+    """{"start_busy_pct", "start_free_gb"}: the processor and memory reading admission last kept (readings.json),
+    when it is recent, or {}. Nothing new is read; watch-only (run size)."""
+    try:
+        r = _READING if _READING.get("t") else (_read_json(path("readings.json")) or {})
+        if r.get("host") not in (None, socket.gethostname()) or \
+                not 0 <= time.time() - (_num(r.get("t")) or -1e9) <= START_READING_SECONDS:
+            return {}
+        out = {}
+        if _num(r.get("cpu")) is not None:
+            out["start_busy_pct"] = round(float(r["cpu"]))
+        if _num(r.get("avail_gb")) is not None:
+            out["start_free_gb"] = round(float(r["avail_gb"]), 1)
+        return out
+    except Exception:
+        return {}
+
+
+def _paging_now():
+    """Pages read in from disk (and, on Linux, swapped in and out) so far, as a counter: Linux /proc/vmstat pswpin
+    and pswpout, macOS vm_stat's Pageins and Swapins. Windows uses a counter query instead (paging_begin)."""
+    if sys.platform == "darwin":
+        out = run_quiet(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=2).stdout
+        got = {k: int(v) for k, v in re.findall(r"^(Pageins|Swapins):\s+(\d+)", out, re.M)}
+        return float(sum(got.values())) if got else None
+    with open("/proc/vmstat") as f:
+        got = {a: int(b) for a, b in (line.split()[:2] for line in f if line.startswith(("pswpin ", "pswpout ")))}
+    return float(sum(got.values())) if got else None
+
+
+def paging_begin():
+    """A start mark for paging_end, or None. Cheap or never: a reading slower than PAGING_MAX_MS turns it off for
+    this process. Watch-only (run size); never raises."""
+    if _PAGING["off"]:
+        return None
+    t0 = time.perf_counter()
+    try:
+        if IS_WIN:
+            import ctypes
+            w = _pdh_api()
+            q, c = w["H"](), w["H"]()
+            if w["pdh"].PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
+                raise OSError("no query")
+            if w["pdh"].PdhAddEnglishCounterW(q, "\\Memory\\Pages Input/sec", 0, ctypes.byref(c)) != 0:
+                w["pdh"].PdhCloseQuery(q)
+                raise OSError("no counter")
+            w["pdh"].PdhCollectQueryData(q)
+            mark = ("win", q, c)
+        else:
+            v = _paging_now()
+            mark = ("count", v) if v is not None else None
+    except Exception:
+        mark = None
+    if mark is None or (time.perf_counter() - t0) * 1000 > PAGING_MAX_MS:
+        _PAGING["off"] = True
+        if mark and mark[0] == "win":
+            paging_end(mark, 1.0)
+        return None
+    return mark
+
+
+def paging_end(mark, seconds):
+    """Pages per second over the run since paging_begin (Windows: Memory\\Pages Input/sec averaged between the two
+    collections), or None. Never raises."""
+    if not mark:
+        return None
+    try:
+        if mark[0] == "win":
+            w = _pdh_api()
+            try:
+                w["pdh"].PdhCollectQueryData(mark[1])
+                got = _pdh_read(w, {"p": mark[2]}).get("p") or {}
+            finally:
+                w["pdh"].PdhCloseQuery(mark[1])
+            vals = [v for v in got.values() if isinstance(v, float) and v >= 0]
+            return vals[0] if vals else None
+        v = _paging_now()
+        if v is None or v < mark[1] or not seconds:
+            return None
+        return (v - mark[1]) / max(seconds, 1.0)
+    except Exception:
+        return None
+
+
 class Sampler:
     """Samples a running v4 job: the tree's memory (POSIX), the shared daemons' growth, memory emergencies, and every
     process the job started (pid and start time), so what it leaves running can be found later without putting the
@@ -6249,6 +6339,7 @@ class Sampler:
         self.heat_peak, self.heat_src = {}, set()       # heat and fan while it ran (watch-only, never decides)
         self.heat_on = True                             # "heat": false in the config: never read
         self.t0, self.tree_peak_at = time.time(), None  # when in the run the tree's memory peaked (the Intake)
+        self.mem_min, self.pressure_max, self.commit_pct_max = None, None, None   # the machine while it ran (run size)
         self.disk0 = self.disk_min = ds["free_gb"] if ds else None          # at any sample during the run
         self.vol = ds["vol"] if ds else None
         try:
@@ -6286,9 +6377,22 @@ class Sampler:
                                                    ms["avail_gb"] < max(0.5, 0.03 * ms["total_gb"]))
             self.low = self.low + 1 if bad else 0
             self.emergency = self.emergency or self.low >= 2          # sustained: two samples in a row
+            self.machine_note(ms)
         except Exception:
             pass
         self.heat_sample()                              # last, so heat never delays the memory check
+
+    def machine_note(self, ms):
+        """The machine while the job ran, from the reading sample() already took (run size, watch-only): the lowest
+        free memory, the worst pressure level and, on Windows, the fullest the commit limit got."""
+        if ms.get("avail_gb") is not None:
+            self.mem_min = ms["avail_gb"] if self.mem_min is None else min(self.mem_min, ms["avail_gb"])
+        lv = PRESSURE_LEVELS.get(ms.get("pressure"))
+        if lv is not None:
+            self.pressure_max = max(lv, self.pressure_max if self.pressure_max is not None else lv)
+        used, lim = _num(ms.get("commit_used_gb")), _num(ms.get("commit_limit_gb"))
+        if used is not None and lim:
+            self.commit_pct_max = max(100 * used / lim, self.commit_pct_max or 0.0)
 
     def gpu_sample(self, tree, every=6):
         """The job tree's graphics memory, every `every` samples (each 5 s): its peak, and which cards it used."""
@@ -7171,6 +7275,8 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             on_start(p.pid)
         except Exception:
             pass
+    at_start = start_reading() if v4 else None          # the machine as admission last read it (run size)
+    paging0 = paging_begin() if v4 else None
     if lockdown():                                      # the glass broke while it was starting: it ends now
         say("the person broke the glass just as this job started, so it was stopped. Don't run it again until they "
             "run `studio_lock restore`.", state="stopped")
@@ -7339,6 +7445,18 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             m["disk_gb"] = round(sampler.disk_grew(), 2)
             if sampler.disk_shared:
                 m["disk_shared"] = True
+    if sampler:                                         # the machine while it ran (run size; watch-only)
+        if sampler.mem_min is not None:
+            m["mem_free_min_gb"] = round(sampler.mem_min, 1)
+        if sampler.pressure_max is not None:
+            m["pressure_level_max"] = sampler.pressure_max
+        if sampler.commit_pct_max is not None:
+            m["commit_pct_max"] = round(sampler.commit_pct_max)
+    if at_start:
+        m.update(at_start)
+    rate = paging_end(paging0, wall)
+    if rate is not None:
+        m["paging_per_s"] = round(rate, 1)
     if info.get("paused"):
         m["paused_run"] = 1                             # its time and peak aren't its own: not learned from
     if rates:
@@ -7908,7 +8026,7 @@ def export_insights(month, rows):
     end = datetime.datetime(last.year, last.month, last.day, 12).astimezone()
     hours = [h for h in machine_hours(days + 2, now_=end.timestamp() + 43200) if str(h.get("hour")).startswith(month)]
     doc = insights_compute(rows, hours, days, end)
-    for g in doc["repeat_work"]["top"]:
+    for g in doc["repeat_work"]["top"] + doc["run_size"]["trends"]:
         g["cmd_key"] = scrub_home(g["cmd_key"])
         g.pop("commit", None)                           # commits stay on this computer
     doc.pop("machine_days", None)
@@ -10792,7 +10910,8 @@ FORWARDED_KEYS = frozenset((   # what run_watched measures, and nothing else, ma
     "daemon_mem_gb", "mem_emergency", "gpu_mem_gb", "gpu_spill_gb", "gpu_neighbor", "disk_gb", "paused_run",
     "peak_cores", "left_running", "gpu_avg", "gpu_max", "diag_commit_gb", "diag_daemon_growth_gb",
     "diag_working_set_gb", "diag_gpu_dedicated_gb", "diag_gpu_shared_gb", "zone_c_peak", "gpu_temp_c_peak",
-    "fan_rpm_peak", "throttle_pct_max", "freq_pct_min_throttled", "peak_at_s"))
+    "fan_rpm_peak", "throttle_pct_max", "freq_pct_min_throttled", "peak_at_s", "mem_free_min_gb",
+    "pressure_level_max", "commit_pct_max", "paging_per_s", "start_busy_pct", "start_free_gb"))
 FORWARDED_FLAGS = frozenset(("gpu_multi", "disk_shared"))   # passed on only as exactly true
 FORWARDED_MAX = 1e15            # a number past this is no measurement (and too big for a float to check)
 
@@ -12071,7 +12190,14 @@ INTAKE_FORM = ("mem_gb", "gpu_mem_gb", "minutes", "estimate", "model_files", "bl
                "ready_by", "agent", "model", "effort")
 INTAKE_FLAG = {"mem_gb": "--mem", "gpu_mem_gb": "--gpu-mem", "minutes": "--minutes", "estimate": "--estimate",
                "model_files": "--model-file", "blocking": "--blocking", "flex": "--flex", "pausable": "--pausable",
-               "ready_by": "--ready-by", "agent": "--agent", "model": "--model", "effort": "--effort"}
+               "ready_by": "--ready-by", "agent": "--agent", "model": "--model", "effort": "--effort",
+               "scope": "--scope", "tests": "--tests", "timeout_minutes": "--timeout"}
+# The size the agent chose (Dec 18, 2026; run size, watch-only): what part of the code it ran (--scope), how many
+# tests or targets it asked for (--tests), and its own time limit (--timeout, minutes). Recorded on the booking and
+# the finished run, read only by `insights`. No admission, order or width rule reads them, Studio Lock never stops a
+# job at its --timeout, and they are never listed as missing in the intake reply.
+INTAKE_SIZE_FORM = ("scope", "tests", "timeout_minutes")
+INTAKE_SCOPES = ("file", "module", "package", "suite")
 BLOCKING_WEIGHT = {"none": 1.0, "step": 3.0, "project": 5.0}   # step: as much as an agent waiting on purpose
 TRUST_PRIOR = (3.0, 1.0)        # held, broken: an AI with no record starts at 0.75
 TRUST_GOOD = 0.7                # "good trust": what a whole-project blocker needs to hold new long starts
@@ -12258,6 +12384,12 @@ def intake_from(a):
     for k, attr in (("agent", "report_agent"), ("model", "report_model"), ("effort", "report_effort")):
         if getattr(a, attr, None):
             d[k] = True                                 # the values are the agent fields, kept as before
+    if getattr(a, "scope", None) in INTAKE_SCOPES:
+        d["scope"] = a.scope
+    for k, attr, cast in (("tests", "tests", int), ("timeout_minutes", "timeout", float)):
+        v = _num(getattr(a, attr, None))
+        if v is not None and math.isfinite(v) and 0 < v <= 1e7:
+            d[k] = cast(v) if cast is int else round(v, 1)
     return d, notes
 
 
@@ -12265,7 +12397,8 @@ def intake_given(d):
     """The form's fields given, by their names in INTAKE_FORM."""
     d = d or {}
     return [k for k in INTAKE_FORM if (k == "model_files" and (d.get("model_files") or d.get("model_missing")))
-            or (k != "model_files" and d.get(k) not in (None, False))]
+            or (k != "model_files" and d.get(k) not in (None, False))] + [k for k in INTAKE_SIZE_FORM
+                                                                        if d.get(k) is not None]
 
 
 def intake_used(d):
@@ -12282,16 +12415,25 @@ def intake_say(a):
     if not intake_used(d) and not notes:
         return
     got = intake_given(d)
-    miss = [k for k in INTAKE_FORM if k not in got]
+    miss = [k for k in INTAKE_FORM if k not in got]     # the size fields are never "missing"
     say("intake: got %s; not given: %s (every field is optional; each one helps place this job)%s. Nothing to do." % (
         ", ".join(INTAKE_FLAG[k] for k in got) or "nothing", ", ".join(INTAKE_FLAG[k] for k in miss) or "nothing",
         "; " + "; ".join(notes) if notes else ""), state="intake", given=got, missing=miss, notes=notes or None)
 
 
+def size_form(d):
+    """The size fields the agent gave (INTAKE_SIZE_FORM), or None. Kept apart from the Intake entry on purpose: they go
+    on the ticket file and the finished run only, never on the line or a booking, so nothing that orders or admits
+    jobs can see them."""
+    out = {k: d[k] for k in INTAKE_SIZE_FORM if isinstance(d, dict) and d.get(k) is not None}
+    return out or None
+
+
 def intake_entry(d):
     """What a queue entry and a booking keep of the form: numbers and short words only."""
     keep = ("mem_gb", "gpu_mem_gb", "minutes", "estimate", "model_gb", "model_files", "model_missing", "blocking",
-            "flex", "pausable")
+            "flex", "pausable")                         # never the size fields: a form's presence changes
+    #                                                     the planner's minutes (intake_minutes), so they ride apart
     out = {k: d[k] for k in keep if isinstance(d, dict) and d.get(k) is not None}
     return out or None
 
@@ -14599,6 +14741,37 @@ def note_job_done(hold_id):
         pass
 
 
+TIMEOUT_SHARE = 0.95            # a run that ends at this share of its own --timeout or later counts as timed out
+TIMEOUT_EXIT_CODES = (124,)     # GNU timeout's own exit code
+
+
+def run_end_fields(code, outcome, wall_seconds, timeout_minutes):
+    """How a run ended, from its exit code and length alone (never its output), for run size: {"ended_by": exit,
+    signal, system_status, timeout or stopped} with "end_signal" (POSIX) or "end_status" (Windows NTSTATUS, hex).
+    The --timeout is the agent's own; Studio Lock never stops a job for it. Never raises."""
+    try:
+        out, c = {}, int(code) if code is not None else None
+        wall, lim = _num(wall_seconds), _num(timeout_minutes)
+        if outcome == "stopped":
+            out["ended_by"] = "stopped"
+        elif c not in (None, 0) and (c in TIMEOUT_EXIT_CODES or (lim and wall is not None and
+                                                                  wall >= TIMEOUT_SHARE * lim * 60)):
+            out["ended_by"] = "timeout"
+        elif c is not None and c < 0:
+            out["ended_by"] = "signal"
+        elif IS_WIN and c is not None and c >= 0xC0000000:
+            out["ended_by"] = "system_status"
+        elif c is not None:
+            out["ended_by"] = "exit"
+        if c is not None and c < 0:
+            out["end_signal"] = -c
+        if IS_WIN and c is not None and c >= 0xC0000000:
+            out["end_status"] = "0x%08X" % c
+        return out
+    except (TypeError, ValueError):
+        return {}
+
+
 def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
     """Explain, release and report. Nothing in here can change the job's exit code."""
     hit = None
@@ -14622,6 +14795,10 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
                "evidence": "break the glass", "next": "don't run it again until they run `studio_lock restore`",
                "down": None}
     extra = {"why": hit["why_code"]} if hit else {}
+    sf = size_form(getattr(a, "intake", None)) or getattr(a, "size_form", None)
+    extra.update(run_end_fields(code, outcome, (measured or {}).get("wall_seconds"), (sf or {}).get("timeout_minutes")))
+    if sf:
+        extra["size_form"] = sf                         # the size the agent chose (run size; information only)
     if info.get("width"):
         extra["width"] = info["width"]                  # the cores it was sized to: peaks are learned per width
     if info.get("commit"):
@@ -15965,6 +16142,7 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why, who=None):
          "lane": "overnight" if getattr(a, "overnight", False) else None, "ready_by": getattr(a, "ready_by", None),
          "pausable": bool(getattr(a, "overnight", False) or getattr(a, "pausable", False)),
          "intake": intake_entry(getattr(a, "intake", None)),
+         "size_form": size_form(getattr(a, "intake", None)),
          "pausable_no": True if getattr(a, "pausable", None) is False and not getattr(a, "overnight", False)
          else None,
          "created": iso(), "host": socket.gethostname(), "v": __version__}
@@ -16078,7 +16256,8 @@ def run_ticket(tid, command):
         save_ticket(t)
     cfg = load_config(config_path())
     a = argparse.Namespace(owner=t["owner"], job=t["job"], task_type=t["type"], minutes=float(t["minutes"]),
-                           resources=t["resources"], cpu=t.get("cpu"), mem=t.get("mem"), gpu=t.get("gpu"))
+                           resources=t["resources"], cpu=t.get("cpu"), mem=t.get("mem"), gpu=t.get("gpu"),
+                           size_form=t.get("size_form"))
     v4 = v4_owner(a.owner)
     c = job_cost(cfg, a.owner, a.task_type, a.job, a.resources, a.cpu, a.mem, a.gpu, t.get("cmd_key"), command,
                  intake=t.get("intake") or {}, ctx=intake_ctx(t, t.get("agent_info"), a.minutes, a.owner))
@@ -16277,9 +16456,11 @@ def _ticket_wsl(t, plan, command):
             argv += [flag, str(v)]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
         ["--pausable"] if t.get("pausable") else []) + (["--pausable", "no"] if t.get("pausable_no") else [])
-    form = t.get("intake") or {}                        # the Intake Form, as the Windows side reads it (model
+    form = dict(t.get("intake") or {}, **(t.get("size_form") or {}))   # the Intake Form, as the Windows side
+    #                                                     reads it (model
     for flag, k in (("--gpu-mem", "gpu_mem_gb"), ("--estimate", "estimate"), ("--blocking", "blocking"),  # files:
-                    ("--flex", "flex")):                                                                # by size)
+                    ("--flex", "flex"), ("--scope", "scope"), ("--tests", "tests"),                     # by size)
+                    ("--timeout", "timeout_minutes")):
         if form.get(k) is not None:
             argv += [flag, str(form[k])]
     return wsl_forward(argv + ["--"] + list(command), plan)
@@ -16680,7 +16861,12 @@ MCP_TOOLS = [
          "flex": {"type": "integer", "description": "the job may run this many cores wide (narrower) to start "
                   "sooner"},
          "pausable": {"type": "string", "enum": ["yes", "no"], "description": "yes: may be paused (never stopped) "
-                      "for the person's urgent work; no: the memory guard pauses another job first"}}}},
+                      "for the person's urgent work; no: the memory guard pauses another job first"},
+         "scope": {"type": "string", "enum": list(INTAKE_SCOPES), "description": "how much of the code this run "
+                   "covers (information only, for run size)"},
+         "tests": {"type": "integer", "description": "how many tests or targets the run asks for, if you know"},
+         "timeout_minutes": {"type": "number", "description": "your own time limit for this run, in minutes "
+                             "(information only: Studio Lock never stops a job for it)"}}}},
     {"name": "job_status", "description": "A ticket's state; waits up to wait_seconds (at most 40) for it to finish. "
      "When finished it includes the exit code and the last lines of output.",
      "inputSchema": {"type": "object", "required": ["ticket"], "properties": {
@@ -16695,14 +16881,16 @@ MCP_TOOLS = [
 def mcp_intake(args):
     """The start_job tool's Intake fields, checked, in the names the command line's flags use."""
     out = {}
-    for k, flag, low in (("mem_gb", "mem", 0.0), ("gpu_mem_gb", "gpu_mem", 0.0), ("flex", "flex", 1)):
+    for k, flag, low in (("mem_gb", "mem", 0.0), ("gpu_mem_gb", "gpu_mem", 0.0), ("flex", "flex", 1),
+                         ("tests", "tests", 1), ("timeout_minutes", "timeout", 0.1)):
         v = args.get(k)
         if v is None:
             continue
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < low or v > 1e6:
             raise ValueError("%s is a number of at least %s" % (k, low))
-        out[flag] = int(v) if k == "flex" else float(v)
-    for k, allowed in (("estimate", INTAKE_ESTIMATES), ("blocking", INTAKE_BLOCKING), ("pausable", ("yes", "no"))):
+        out[flag] = int(v) if k in ("flex", "tests") else float(v)
+    for k, allowed in (("estimate", INTAKE_ESTIMATES), ("blocking", INTAKE_BLOCKING), ("pausable", ("yes", "no")),
+                       ("scope", INTAKE_SCOPES)):
         if args.get(k) is not None:
             if args[k] not in allowed:
                 raise ValueError("%s is one of: %s" % (k, ", ".join(allowed)))
@@ -16725,7 +16913,7 @@ def mcp_call(name, args):
     with contextlib.redirect_stdout(buf):
         if name == "start_job":
             for k in ("owner", "job", "type", "cwd", "ready_by", "priority", "agent", "model", "effort", "estimate",
-                      "blocking", "pausable"):
+                      "blocking", "pausable", "scope"):
                 if args.get(k) is not None and not isinstance(args[k], str):
                     raise ValueError("%s is text" % k)
             form = mcp_intake(args)
@@ -16763,7 +16951,8 @@ def mcp_call(name, args):
                                        report_agent=args.get("agent"), report_model=args.get("model"),
                                        report_effort=args.get("effort"), gpu_mem=form.get("gpu_mem"),
                                        estimate=form.get("estimate"), model_file=form.get("model_file"),
-                                       blocking=form.get("blocking"), flex=form.get("flex"))
+                                       blocking=form.get("blocking"), flex=form.get("flex"),
+                                       scope=form.get("scope"), tests=form.get("tests"), timeout=form.get("timeout"))
                 pausable_flag(a)
                 a.intake, a.intake_notes = intake_from(a)
                 intake_say(a)
@@ -18383,7 +18572,7 @@ def machine_daily(hours):
 # files Studio Lock already keeps; nothing is sent anywhere. Agents own the quality and efficiency of their own work:
 # repeat work is shown as information, and nothing here ever changes what a job experiences.
 
-INSIGHTS_SCHEMA = 1
+INSIGHTS_SCHEMA = 2             # 2 (Dec 18, 2026): run_size
 OVERBOOK_RATIO = 2.0            # a run booked at least this many times the memory it peaked at...
 OVERBOOK_MIN_GB = 1.0           # ...and at least this much more, counts as booked far above its use
 
@@ -18516,8 +18705,476 @@ def insights_intake(rows):
             "did": {k: len(v) for k, v in sorted(did.items())}}
 
 
-def insights_compute(rows, hours, days, now_dt=None):
-    """The insights document (schema in docs/METRICS.md) from history rows and rollup hours of the same window."""
+# ---------------------------------------------------------------- insights: run size (information only)
+# Which sizes of test or build run pass most often on this machine, per project and tool, from the released rows
+# alone: their length, measured peak memory, outcome, how they ended (exit code, signal, the agent's own --timeout),
+# commit and command fingerprint, the size the agent said it chose (--scope, --tests), and what Studio Lock itself saw
+# while each run ran (lowest free memory, pressure, the commit limit, paging, guard pauses, the width it ran at, load
+# outside its jobs, the disturbed flag) or at its start (quiet or busy). It never reads a job's output or files, and
+# nothing here changes what a job experiences: no admission, order or width rule reads it. Agents see it with
+# `insights --run-size`; what they do with it is theirs.
+
+RUN_LENGTH_BANDS = (("under_1_min", 0.0, 1.0), ("1_to_5_min", 1.0, 5.0), ("5_to_20_min", 5.0, 20.0),
+                    ("20_to_40_min", 20.0, 40.0), ("40_min_plus", 40.0, None))
+RUN_MEMORY_BANDS = (("under_1_gb", 0.0, 1.0), ("1_to_4_gb", 1.0, 4.0), ("4_to_8_gb", 4.0, 8.0),
+                    ("8_gb_plus", 8.0, None))
+RUN_TESTS_BANDS = (("1_test", 1, 2), ("2_to_10_tests", 2, 11), ("11_to_100_tests", 11, 101),
+                   ("101_to_1000_tests", 101, 1001), ("1001_tests_plus", 1001, None))
+RUN_SCOPE_BANDS = tuple((x, None, None) for x in INTAKE_SCOPES)
+RUN_DIMS = {"length": (RUN_LENGTH_BANDS, "minutes"), "memory": (RUN_MEMORY_BANDS, "peak"),
+            "scope": (RUN_SCOPE_BANDS, "scope"), "tests": (RUN_TESTS_BANDS, "tests")}
+RUN_BAND_WORDS = {"under_1_min": "under 1 min", "1_to_5_min": "1 to 5 min", "5_to_20_min": "5 to 20 min",
+                  "20_to_40_min": "20 to 40 min", "40_min_plus": "40+ min", "under_1_gb": "under 1 GB",
+                  "1_to_4_gb": "1 to 4 GB", "4_to_8_gb": "4 to 8 GB", "8_gb_plus": "8+ GB", "1_test": "1 test",
+                  "2_to_10_tests": "2 to 10 tests", "11_to_100_tests": "11 to 100 tests",
+                  "101_to_1000_tests": "101 to 1000 tests", "1001_tests_plus": "1001+ tests", "file": "file scope",
+                  "module": "module scope", "package": "package scope", "suite": "suite scope"}
+RUN_SIZE_MIN_RUNS = 20          # a band counts toward a sweet spot with at least this many runs...
+RUN_SIZE_MIN_BANDS = 2          # ...and a sweet spot needs at least this many such bands to compare
+RUN_SIZE_RECENT_DAYS = 14       # the sweet spot is this window's; an older one is shown when it differs
+RUN_SIZE_REC_FAILURES = 3       # a recommendation needs at least this many failures with the sign in a band...
+RUN_SIZE_REC_SHARE = 0.5        # ...and at least this share of the band's failures
+RUN_CONTEXT_MIN = 5             # runs on a quiet and on a busy machine a context line needs, each
+RUN_BUSY_PCT = 50               # a start with the processor this busy or more is a busy machine...
+RUN_BUSY_FLOOR_TIMES = 2        # ...as is one with free memory under this many times the memory floor
+PAGING_SIGN_PER_S = 200         # pages a second over a run that count as paging (a sign)
+OUTSIDE_SIGN_CORES = 1.0        # heavy load outside Studio Lock's jobs, in cores on average over an hour, that counts
+LOOP_RUNS, LOOP_GAP_MINUTES = 5, 5   # a commit run this many times or more, this close together: the loop sign
+TREND_MIN_RUNS = 6              # passing runs of one fingerprint in the recent window before a trend is shown
+RUN_SIGNS = ("memory_pressure", "commit_limit", "paging", "guard_pause", "narrower", "outside_load", "disturbed")
+# A run's tool family. The names come from the route section's own lists (TEST_TOOLS, BUILD_TOOLS, and the wrappers
+# it looks past), so the hook and the run size insight never disagree on what a test or build tool is; each name is
+# its own family unless named below, and a few tools the route finds through the catalog are added.
+RUN_TOOL_ALIASES = {"gradlew": "gradle", "py.test": "pytest", "mvn": "maven", "mvnw": "maven"}
+RUN_TOOLS = dict({t: RUN_TOOL_ALIASES.get(t, t) for t in sorted(TEST_TOOLS | BUILD_TOOLS)},
+                 **{t: RUN_TOOL_ALIASES.get(t, t) for t in ("py.test", "playwright", "cargo", "go", "dotnet")})
+RUN_SCRIPT_TOOLS = {"npm": "npm scripts", "pnpm": "pnpm scripts", "yarn": "yarn scripts", "bun": "bun scripts"}
+RUN_WRAPPERS = ({"env", "time", "nice", "timeout", "npx", "pnpx", "bunx", "xvfb-run", "cross-env", "dotenv",
+                 "caffeinate"} | set(ROUTE_SKIP) | set(ROUTE_WRAPPERS))
+
+
+def run_tool_family(cmd_key):
+    """The tool family of a command fingerprint ("folder: program args", see cmd_fingerprint): one of RUN_TOOLS (the
+    route section's test and build tools, gradle and gradlew as gradle, mvn and mvnw as maven, plus playwright, cargo,
+    go and dotnet), "npm scripts" (and pnpm, yarn, bun), or "other". Read from the fingerprint's words only; no file is
+    opened."""
+    s = str(cmd_key or "")
+    s = s.split(": ", 1)[1] if ": " in s else s
+    w = [x.lower() for x in s.split()]
+    while w and (w[0] in RUN_WRAPPERS or ("=" in w[0] and not w[0].startswith("-")) or re.match(r"^[#.]+[smh]?$", w[0])
+                 or (w[0] in ("uv", "poetry", "pipenv", "hatch", "pdm") and len(w) > 1 and w[1] == "run")):
+        w = w[2:] if w[0] in ("uv", "poetry", "pipenv", "hatch", "pdm") else w[1:]
+    if not w:
+        return "other"
+    if re.match(r"^(python|py|pypy)[#.]*$", w[0]) and len(w) > 2 and w[1] == "-m":
+        w = w[2:]
+    w[0] = re.sub(r"\.(exe|bat|cmd|ps1|sh|js|mjs|cjs|py)$", "", re.split(r"[/\\]", w[0])[-1])
+    if w[0] in RUN_SCRIPT_TOOLS:
+        for x in w[1:4]:
+            if x in RUN_TOOLS:                          # npm exec jest, pnpm vitest, yarn playwright test
+                return RUN_TOOLS[x]
+        return RUN_SCRIPT_TOOLS[w[0]]
+    return RUN_TOOLS.get(w[0], "other")
+
+
+def _band_of(bands, v):
+    if v is None:
+        return None
+    for name, lo, hi in bands:
+        if lo is None:
+            if v == name:
+                return name
+        elif not isinstance(v, str) and v >= lo and (hi is None or v < hi):
+            return name
+    return None
+
+
+def _hours_over(by_hour, start, end):
+    return [by_hour[hk] for hk, _ in _split_by_hour(start, max(end, start + 1)) if hk in by_hour]
+
+
+def _run_size_runs(rows, released, by_hour, floor_gb=None):
+    """One record per finished run worth counting: its group, size, outcome, time effects, start context and the
+    signs Studio Lock saw while it ran."""
+    pauses = {}
+    for r in rows:
+        if r.get("kind") in ("guard_pause", "priority_pause") and r.get("hold"):
+            pauses.setdefault(r["hold"], []).append(_ts(r.get("time")))
+    oks, widths = {}, {}
+    for r in released:
+        if r.get("cmd_key") and _num(r.get("width")):
+            widths.setdefault((r.get("project"), r["cmd_key"]), []).append(float(r["width"]))
+        if r.get("outcome") == "ok" and r.get("cmd_key") and r.get("commit"):
+            oks.setdefault((r["cmd_key"], str(r["commit"])[:7]), []).append(_ts(r.get("time")))
+    usual = {k: quantile(v, 0.5) for k, v in widths.items() if len(v) >= 3}
+    out = []
+    for r in sorted(released, key=lambda r: _ts(r.get("time"))):
+        if str(r.get("why") or "").startswith("break_glass"):
+            continue                                    # the person stopped everything: no run's size made that
+        wall = _measured(r, "wall_seconds")
+        minutes = wall / 60 if wall is not None else _num(r.get("held_minutes"))
+        end = _ts(r.get("time"))
+        if minutes is None or minutes < 0 or not end:
+            continue
+        start, ok = end - minutes * 60, r.get("outcome") == "ok"
+        commit = str(r["commit"])[:7] if r.get("commit") else None
+        then = None
+        if not ok and r.get("cmd_key") and commit:
+            then = any(t > end for t in oks.get((r["cmd_key"], commit), ()))
+        sf = r.get("size_form") if isinstance(r.get("size_form"), dict) else {}
+        lim = _num(sf.get("timeout_minutes"))
+        timeout = r.get("ended_by") in ("timeout", "stopped") or r.get("outcome") == "stopped" or \
+            _num(r.get("exit_code")) in TIMEOUT_EXIT_CODES or bool(not ok and lim and minutes >= TIMEOUT_SHARE * lim)
+        hours = _hours_over(by_hour, start, end)
+        signs = set()
+        if not ok:
+            pr = _num(r.get("pressure_level_max"))
+            low = _num(r.get("mem_free_min_gb"))
+            if r.get("disturbed") == "memory" or (pr is not None and pr >= 1) or \
+                    (floor_gb and low is not None and low < floor_gb) or \
+                    any(((h.get("pressure") or {}).get("warning") or 0) + ((h.get("pressure") or {}).get("critical")
+                                                                           or 0) > 0 for h in hours):
+                signs.add("memory_pressure")
+            cp = _num(r.get("commit_pct_max"))
+            if (cp is not None and cp >= COMMIT_TIGHT_PCT) or any(
+                    _num((h.get("commit_used_gb") or [None] * 4)[-1]) is not None and
+                    _num((h.get("commit_limit_gb") or [None] * 4)[0]) and
+                    h["commit_used_gb"][-1] >= COMMIT_TIGHT_PCT / 100 * h["commit_limit_gb"][0] for h in hours):
+                signs.add("commit_limit")
+            if (_num(r.get("paging_per_s")) or 0) >= PAGING_SIGN_PER_S:
+                signs.add("paging")
+            if r.get("disturbed") == "paused" or any(start - 60 <= t <= end + 60
+                                                     for t in pauses.get(r.get("hold"), ())):
+                signs.add("guard_pause")
+            if r.get("disturbed") or r.get("timing") == "disturbed":
+                signs.add("disturbed")
+            if any((_num(h.get("seconds")) or 0) > 0 and (_num(h.get("outside_heavy_core_s")) or 0) / float(
+                    h["seconds"]) >= OUTSIDE_SIGN_CORES for h in hours):
+                signs.add("outside_load")
+            u = usual.get((r.get("project"), r.get("cmd_key")))
+            if u is not None and _num(r.get("width")) is not None and float(r["width"]) < u:
+                signs.add("narrower")
+        busy, free = _num(r.get("start_busy_pct")), _num(r.get("start_free_gb"))
+        h0 = by_hour.get(_hour_key(start)) or {}
+        if busy is None and (h0.get("cpu_busy_pct") or [None, None])[1] is not None:
+            busy = float(h0["cpu_busy_pct"][1])        # older rows: the rollup's hour of its start
+        if free is None and (h0.get("mem_avail_gb") or [None, None])[1] is not None:
+            free = float(h0["mem_avail_gb"][1])
+        ctx = None
+        if busy is not None or free is not None:
+            ctx = "busy" if (busy is not None and busy >= RUN_BUSY_PCT) or (
+                floor_gb and free is not None and free < RUN_BUSY_FLOOR_TIMES * floor_gb) else "quiet"
+        out.append({"project": clip(r.get("project") or "unknown", 60), "tool": run_tool_family(r.get("cmd_key")),
+                    "cmd_key": r.get("cmd_key"), "commit": commit, "start": start, "end": end, "minutes": minutes,
+                    "peak": _row_peak(r), "ok": ok, "then_passed": then, "timeout": timeout,
+                    "signal": r.get("ended_by") in ("signal", "system_status"), "signs": signs, "context": ctx,
+                    "scope": sf.get("scope") if sf.get("scope") in INTAKE_SCOPES else None,
+                    "tests": int(sf["tests"]) if _num(sf.get("tests")) else None})
+    seen, last = set(), {}
+    for x in out:                                       # time effects: first run on its commit, gap since the last
+        k = (x["cmd_key"], x["commit"])
+        x["first"] = None if not (x["cmd_key"] and x["commit"]) else k not in seen
+        seen.add(k)
+        p = last.get((x["project"], x["cmd_key"])) if x["cmd_key"] else None
+        x["gap"] = max(0.0, (x["start"] - p) / 60) if p is not None else None
+        if x["cmd_key"]:
+            last[(x["project"], x["cmd_key"])] = x["end"]
+    per = {}
+    for x in out:                                       # the loop sign: many short runs on one commit
+        x["loop"] = False
+        if x["commit"]:
+            per.setdefault((x["project"], x["commit"]), []).append(x)
+    for v in per.values():
+        g = [max(0.0, (b["start"] - a["end"]) / 60) for a, b in zip(v, v[1:])]
+        if len(v) >= LOOP_RUNS and g and quantile(g, 0.5) <= LOOP_GAP_MINUTES:
+            for x in v:
+                x["loop"] = True
+    return out
+
+
+def _lite_stats(runs):
+    ratio = lambda a, b: round(a / b, 3) if b else None             # noqa: E731
+    fails = [x for x in runs if not x["ok"]]
+    return {"runs": len(runs), "pass_rate": ratio(len(runs) - len(fails), len(runs)),
+            "timeouts": sum(1 for x in runs if x["timeout"]),
+            "failure_sign_share": ratio(sum(1 for x in fails if x["signs"]), len(fails))}
+
+
+def _run_band_stats(runs):
+    """The numbers of one size band (docs/METRICS.md, run_size)."""
+    ratio = lambda a, b: round(a / b, 3) if b else None             # noqa: E731
+    n, fails = len(runs), [x for x in runs if not x["ok"]]
+    passed = n - len(fails)
+    hrs = sum(x["minutes"] for x in runs) / 60
+    ok_hrs = sum(x["minutes"] for x in runs if x["ok"]) / 60
+    signed = [x for x in fails if x["signs"]]
+    first = [x for x in runs if x["first"] is True]
+    again = [x for x in runs if x["first"] is False]
+    gaps = [x["gap"] for x in runs if x["gap"] is not None]
+    out = {"runs": n, "passed": passed, "pass_rate": ratio(passed, n),
+           "failed_then_passed_rate": ratio(sum(1 for x in fails if x["then_passed"] is True), n),
+           "stayed_failed_rate": ratio(sum(1 for x in fails if x["then_passed"] is False), n),
+           "failed_no_commit": sum(1 for x in fails if x["then_passed"] is None),
+           "timeouts": sum(1 for x in runs if x["timeout"]), "signals": sum(1 for x in runs if x["signal"]),
+           "machine_hours": round(hrs, 2), "passing_runs_per_machine_hour": round(passed / hrs, 1) if hrs > 0 else None,
+           "passing_time_share": ratio(ok_hrs, hrs), "failures": len(fails), "failures_with_sign": len(signed),
+           "failure_sign_share": ratio(len(signed), len(fails)),
+           "failure_signs": {s: sum(1 for x in fails if s in x["signs"]) for s in RUN_SIGNS},
+           "first_runs": len(first), "first_pass_rate": ratio(sum(1 for x in first if x["ok"]), len(first)),
+           "rerun_pass_rate": ratio(sum(1 for x in again if x["ok"]), len(again)),
+           "median_gap_minutes": round(quantile(gaps, 0.5), 1) if gaps else None,
+           "loop_runs": sum(1 for x in runs if x.get("loop"))}
+    tested = [x for x in runs if x["tests"]]
+    t_hrs = sum(x["minutes"] for x in tested) / 60
+    out["runs_with_tests"] = len(tested)
+    out["tests_passed_per_machine_hour"] = round(sum(x["tests"] for x in tested if x["ok"]) / t_hrs, 1) \
+        if tested and t_hrs > 0 else None
+    by = {c: _lite_stats([x for x in runs if x["context"] == c]) for c in ("quiet", "busy")}
+    out["by_start"] = {c: v for c, v in by.items() if v["runs"]}
+    return out
+
+
+def _run_bands(runs, dim):
+    bands, key = RUN_DIMS[dim]
+    got = collections.OrderedDict((b[0], []) for b in bands)
+    for x in runs:
+        b = _band_of(bands, x[key])
+        if b:
+            got[b].append(x)
+    return collections.OrderedDict((k, _run_band_stats(v)) for k, v in got.items() if v)
+
+
+def _sweet_spot(runs, dim):
+    """The band that wasted the least machine time, among bands with RUN_SIZE_MIN_RUNS runs, when at least
+    RUN_SIZE_MIN_BANDS bands have that many; else "not enough runs yet". Runs that were part of a loop (LOOP_RUNS or
+    more on one commit, LOOP_GAP_MINUTES apart or less) are left out first, so a tiny looping band can't win. Ranked by
+    tests in passing runs per machine hour when agents gave --tests for at least half the runs of every band compared,
+    else by the share of the band's machine time that ended in a pass, the pass rate breaking ties. Passing runs per
+    machine hour is shown, never ranked by: it favors the shortest runs by construction. What this machine measured,
+    not a rule."""
+    looped = sum(1 for x in runs if x.get("loop") and _band_of(RUN_DIMS[dim][0], x[RUN_DIMS[dim][1]]))
+    bands = _run_bands([x for x in runs if not x.get("loop")], dim)
+    left = (" %d %s part of a loop (%d or more runs on one commit, %d min apart or less) %s left out." % (
+        looped, "run that was" if looped == 1 else "runs that were", LOOP_RUNS, LOOP_GAP_MINUTES,
+        "was" if looped == 1 else "were")) if looped else ""
+    ok = [(k, v) for k, v in bands.items() if v["runs"] >= RUN_SIZE_MIN_RUNS]
+    if len(ok) < RUN_SIZE_MIN_BANDS:
+        most = max([v["runs"] for v in bands.values()] or [0])
+        return {"band": None, "ranked_by": None, "loop_runs_left_out": looped,
+                "text": "not enough runs yet (needs %d or more runs in at least %d bands; the fullest band has %d)."
+                        % (RUN_SIZE_MIN_RUNS, RUN_SIZE_MIN_BANDS, most) + left}
+    by_tests = all(v["runs_with_tests"] >= v["runs"] / 2 and v["tests_passed_per_machine_hour"] is not None
+                   for _, v in ok)
+    rank = "tests_passed_per_machine_hour" if by_tests else "passing_time_share"
+    ok.sort(key=lambda kv: (-(kv[1][rank] or 0), -(kv[1]["pass_rate"] or 0)))
+    (k, v), (k2, v2) = ok[0], ok[1]
+    pct = lambda x: "%d%%" % round(100 * (x or 0))                  # noqa: E731
+    lead = (lambda w: "%.0f tests in passing runs per machine hour" % (w["tests_passed_per_machine_hour"] or 0)) \
+        if by_tests else (lambda w: "%s of its machine time ended in a pass" % pct(w["passing_time_share"]))
+    return {"band": k, "ranked_by": rank, "runs": v["runs"], "pass_rate": v["pass_rate"],
+            "passing_time_share": v["passing_time_share"],
+            "tests_passed_per_machine_hour": v["tests_passed_per_machine_hour"],
+            "passing_runs_per_machine_hour": v["passing_runs_per_machine_hour"], "loop_runs_left_out": looped,
+            "text": "%s: %s, %s passed (%d of %d runs; %.1f passing runs per machine hour); next, %s: %s, %s passed "
+                    "(%d runs).%s What this machine measured, not a rule." % (
+                        RUN_BAND_WORDS[k], lead(v), pct(v["pass_rate"]), v["passed"], v["runs"],
+                        v["passing_runs_per_machine_hour"] or 0, RUN_BAND_WORDS[k2], lead(v2), pct(v2["pass_rate"]),
+                        v2["runs"], left)}
+
+
+def _sweet_spot_over_time(runs, dim, cut):
+    """The sweet spot of the recent window (runs that ended at or after `cut`), with the older one under "before" when
+    the older runs have one and it is a different band."""
+    now_ = _sweet_spot([x for x in runs if x["end"] >= cut], dim)
+    old = _sweet_spot([x for x in runs if x["end"] < cut], dim)
+    if old["band"] and old["band"] != now_["band"]:
+        now_["before"] = {k: old[k] for k in ("band", "ranked_by", "pass_rate", "passing_time_share",
+                                              "tests_passed_per_machine_hour", "passing_runs_per_machine_hour")}
+        now_["text"] += " Before the last %d days it was %s (%s passed, %s of its machine time in passing runs)." % (
+            RUN_SIZE_RECENT_DAYS, RUN_BAND_WORDS[old["band"]], "%d%%" % round(100 * (old["pass_rate"] or 0)),
+            "%d%%" % round(100 * (old["passing_time_share"] or 0)))
+    return now_
+
+
+def _run_loops(runs):
+    """Per project: runs per distinct commit and the gap between runs on one commit (the "stuck in a loop" sign)."""
+    out = {}
+    for proj in sorted({x["project"] for x in runs}):
+        per = {}
+        for x in runs:
+            if x["project"] == proj and x["commit"]:
+                per.setdefault(x["commit"], []).append(x)
+        if not per:
+            continue
+        counts, gaps, loops = [len(v) for v in per.values()], [], 0
+        for v in per.values():
+            g = [max(0.0, (b["start"] - a["end"]) / 60) for a, b in zip(v, v[1:])]
+            gaps += g
+            if len(v) >= LOOP_RUNS and g and quantile(g, 0.5) <= LOOP_GAP_MINUTES:
+                loops += 1
+        out[proj] = {"commits": len(per), "runs_per_commit_median": round(quantile(counts, 0.5), 1),
+                     "runs_per_commit_max": max(counts),
+                     "gap_minutes_median": round(quantile(gaps, 0.5), 1) if gaps else None,
+                     "loop_commits": loops}
+    return out
+
+
+def _run_trends(runs, cut):
+    """Per fingerprint in the recent window: the median minutes of its earlier and its later half of passing runs
+    (is the suite growing?)."""
+    per = {}
+    for x in runs:
+        if x["ok"] and x["cmd_key"] and x["end"] >= cut:
+            per.setdefault((x["project"], x["cmd_key"]), []).append(x)
+    out = []
+    for (proj, ck), v in per.items():
+        if len(v) < TREND_MIN_RUNS:
+            continue
+        v = sorted(v, key=lambda x: x["end"])
+        a, b = [x["minutes"] for x in v[:len(v) // 2]], [x["minutes"] for x in v[len(v) // 2:]]
+        m1, m2 = quantile(a, 0.5), quantile(b, 0.5)
+        out.append({"project": proj, "cmd_key": ck, "runs": len(v), "first_half_median_minutes": round(m1, 2),
+                    "second_half_median_minutes": round(m2, 2),
+                    "change_pct": round(100 * (m2 - m1) / m1) if m1 > 0 else None})
+    out.sort(key=lambda x: (-abs(x["change_pct"] or 0), -x["runs"]))
+    return out[:15]
+
+
+def _run_context(runs):
+    """Lines where a band's failure rate on a busy machine at start differs from a quiet one, both with enough runs."""
+    out = []
+    for dim in ("memory", "length"):
+        bands, key = RUN_DIMS[dim]
+        for name, _, _ in bands:
+            g = [x for x in runs if _band_of(bands, x[key]) == name]
+            q, b = [x for x in g if x["context"] == "quiet"], [x for x in g if x["context"] == "busy"]
+            if len(q) < RUN_CONTEXT_MIN or len(b) < RUN_CONTEXT_MIN:
+                continue
+            fq, fb = sum(1 for x in q if not x["ok"]) / len(q), sum(1 for x in b if not x["ok"]) / len(b)
+            out.append({"dim": dim, "band": name, "quiet_runs": len(q), "busy_runs": len(b),
+                        "quiet_fail_rate": round(fq, 3), "busy_fail_rate": round(fb, 3),
+                        "text": "runs of %s failed %d%% of the time when the machine was busy at their start, %d%% "
+                                "when it was quiet (%d and %d runs)" % (RUN_BAND_WORDS[name], round(100 * fb),
+                                                                        round(100 * fq), len(b), len(q))})
+    return out
+
+
+RUN_SIZE_RECS = (   # (id, dimension, signs, what the runs had, what Studio Lock itself could do)
+    ("run_size_failures_under_memory_pressure", "memory", ("memory_pressure", "commit_limit", "paging"),
+     "had memory pressure, a nearly full commit limit or heavy paging during the run",
+     "Studio Lock could hold runs of this size until more memory is free, so they don't start into memory pressure."),
+    ("run_size_failures_after_guard_pause", "length", ("guard_pause",), "were paused by the memory guard",
+     "When the memory guard must pause a job, Studio Lock could pause one of another size first: runs of this length "
+     "often failed after a pause."),
+    ("run_size_failures_when_narrower", "length", ("narrower",), "ran narrower than their usual width",
+     "Studio Lock could wait for room to give runs of this length their usual width instead of starting them "
+     "narrower."),
+)
+
+
+def _run_size_recs(runs):
+    """Items for recommendations[]: only what Studio Lock controls, sized in machine minutes of the failed runs with
+    the sign (the minutes it touches)."""
+    recs = []
+    for rid, dim, signs, had, change in RUN_SIZE_RECS:
+        bands, key = RUN_DIMS[dim]
+        hit, mins = [], 0.0
+        for name, _, _ in bands:
+            fails = [x for x in runs if not x["ok"] and _band_of(bands, x[key]) == name]
+            with_sign = [x for x in fails if x["signs"] & set(signs)]
+            if len(with_sign) >= RUN_SIZE_REC_FAILURES and len(with_sign) >= RUN_SIZE_REC_SHARE * len(fails):
+                hit.append("in the %s band, %d of %d failures" % (RUN_BAND_WORDS[name], len(with_sign), len(fails)))
+                mins += sum(x["minutes"] for x in with_sign)
+        if hit:
+            recs.append({"id": rid, "minutes": round(mins, 1),
+                         "measure": "%s %s (%.0f min of machine time in those failed runs)" % ("; ".join(hit), had,
+                                                                                               mins),
+                         "change": change})
+    return recs
+
+
+def insights_run_size(rows, released, by_hour, now_t=None, floor_gb=None):
+    """The run_size section of the insights (docs/METRICS.md) and its recommendations[] items: (doc, recs)."""
+    runs = _run_size_runs(rows, released, by_hour, floor_gb)
+    cut = (now_t if now_t is not None else time.time()) - RUN_SIZE_RECENT_DAYS * 86400
+    groups = {}
+    for x in runs:
+        groups.setdefault((x["project"], x["tool"]), []).append(x)
+    out = []
+    for (proj, tool), g in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        e = {"project": proj, "tool": tool, "runs": len(g)}
+        for dim in RUN_DIMS:
+            b = _run_bands(g, dim)
+            if b or dim in ("length", "memory"):
+                e["by_" + dim] = b
+        e["sweet_spot"] = {d: _sweet_spot_over_time(g, d, cut) for d in ("length", "memory")}
+        out.append(e)
+    doc = {"runs": len(runs), "runs_without_memory": sum(1 for x in runs if x["peak"] is None),
+           "recent_days": RUN_SIZE_RECENT_DAYS, "mem_floor_gb": floor_gb}
+    for dim in RUN_DIMS:
+        b = _run_bands(runs, dim)
+        if b or dim in ("length", "memory"):
+            doc["by_" + dim] = b
+    doc.update(groups=out[:40], groups_total=len(out), loops=_run_loops(runs), trends=_run_trends(runs, cut),
+               context=_run_context(runs),
+               meaning="which run sizes passed most often on this machine, per project and tool; information only, "
+                       "what this machine measured, never a rule (the agents own their work)")
+    return doc, _run_size_recs(runs)
+
+
+def run_size_text(rs, project=None):
+    """`insights --run-size`: the run_size section, compact."""
+    pct = lambda v: "n/a" if v is None else "%d%%" % round(100 * v)   # noqa: E731
+    lines = []
+
+    def band_line(dim, k, v):
+        ctx = "; ".join("%s start %s passed of %d" % (c, pct(x["pass_rate"]), x["runs"])
+                        for c, x in v.get("by_start", {}).items())
+        return ("    %-6s %-15s %3d runs, %s passed (first on a commit %s, reruns %s), %s failed then passed on the "
+                "same commit, %s stayed failed, %d timeouts or stops, %s passing per machine hour; failures with a "
+                "sign Studio Lock saw: %d of %d%s%s"
+                % (dim, RUN_BAND_WORDS[k], v["runs"], pct(v["pass_rate"]), pct(v["first_pass_rate"]),
+                   pct(v["rerun_pass_rate"]), pct(v["failed_then_passed_rate"]), pct(v["stayed_failed_rate"]),
+                   v["timeouts"], "n/a" if v["passing_runs_per_machine_hour"] is None
+                   else "%.1f" % v["passing_runs_per_machine_hour"], v["failures_with_sign"], v["failures"],
+                   " (%s)" % ", ".join("%s %d" % (s.replace("_", " "), n) for s, n in v["failure_signs"].items() if n)
+                   if v["failures_with_sign"] else "", "; " + ctx if ctx else ""))
+    groups = [g for g in rs["groups"] if project is None or g["project"] == project]
+    for g in groups:
+        lines.append("  %s / %s: %d runs" % (g["project"], g["tool"], g["runs"]))
+        lines.append("    sweet spot by length (last %d days): %s" % (rs["recent_days"],
+                                                                   g["sweet_spot"]["length"]["text"]))
+        lines.append("    sweet spot by peak memory (last %d days): %s" % (rs["recent_days"],
+                                                                          g["sweet_spot"]["memory"]["text"]))
+        for dim in RUN_DIMS:
+            for k, v in (g.get("by_" + dim) or {}).items():
+                lines.append(band_line(dim, k, v))
+    if not groups:
+        lines.append("  no finished runs%s with a measured length in this window." % (
+            " for project %r" % project if project else ""))
+    for proj, v in sorted(rs.get("loops", {}).items()):
+        if project is None or proj == project:
+            lines.append("  %s: %d commits, %s runs per commit (median; most %d), %s min between runs on one commit "
+                         "(median); commits run %d+ times %d min apart or less: %d" % (
+                             proj, v["commits"], v["runs_per_commit_median"], v["runs_per_commit_max"],
+                             "n/a" if v["gap_minutes_median"] is None else v["gap_minutes_median"], LOOP_RUNS,
+                             LOOP_GAP_MINUTES, v["loop_commits"]))
+    for t in rs.get("trends", []):
+        if project is None or t["project"] == project:
+            lines.append("  trend %s: passing runs took %.1f min, then %.1f min (%s%%) over the last %d days" % (
+                t["cmd_key"], t["first_half_median_minutes"], t["second_half_median_minutes"],
+                "n/a" if t["change_pct"] is None else "%+d" % t["change_pct"], rs["recent_days"]))
+    if project is None:
+        for c in rs.get("context", []):
+            lines.append("  every project: " + c["text"])
+    return "\n".join(lines)
+
+
+def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb=None, run_hours=None):
+    """The insights document (schema in docs/METRICS.md) from history rows and rollup hours of the same window.
+    `run_rows` and `run_hours`: a longer history and rollup for run size (its sweet spot before the recent window),
+    else `rows` and `hours`;
+    `mem_floor_gb`: the memory the person keeps free (run size's busy start and low-memory sign)."""
     now_dt = now_dt or now()
     r1 = lambda x: round(x, 1)                                       # noqa: E731
     ratio = lambda a, b: round(a / b, 3) if b else None             # noqa: E731
@@ -18630,8 +19287,15 @@ def insights_compute(rows, hours, days, now_dt=None):
                   "meaning": "the same command on the same commit run more than once; information only (the agents "
                              "own their work)"}
 
+    # run size: which run sizes passed most often here (information; its recommendations are Studio Lock's own)
+    rr = [r for r in run_rows if isinstance(r, dict)] if run_rows is not None else rows
+    run_size_doc, run_size_recs = insights_run_size(rr, [r for r in rr if r.get("kind") == "released" and
+                                                         r.get("owner")],
+                                                    {h["hour"]: h for h in run_hours} if run_hours is not None
+                                                    else by_hour, now_dt.timestamp(), mem_floor_gb)
+
     # what Studio Lock could change, each sized from the data, biggest first
-    recs = []
+    recs = list(run_size_recs)
     if idle_mem[0] > 0:
         recs.append({"id": "memory_waits_with_idle_processor", "minutes": r1(idle_mem[0]),
                      "measure": "%d memory waits, %.0f min, while the processor had room" % (idle_mem[1], idle_mem[0]),
@@ -18695,18 +19359,39 @@ def insights_compute(rows, hours, days, now_dt=None):
             "from": first_day.isoformat(), "to": now_dt.date().isoformat(), "jobs_per_day": jobs_per_day,
             "jobs_finished": sum(d["finished"] for d in jobs_per_day), "capacity": capacity, "waits": waits_doc,
             "outside_load": outside_doc, "machine_days": machine_daily(hours), "repeat_work": repeat_doc,
-            "recommendations": recs, "notes": notes, "intake": insights_intake(rows)}
+            "run_size": run_size_doc, "recommendations": recs, "notes": notes, "intake": insights_intake(rows)}
 
 
 def insights_report(days=14):
-    """The insights for the last `days` days, from this computer's history and machine rollup."""
+    """The insights for the last `days` days, from this computer's history and machine rollup (run size also reads
+    back to twice its recent window, for its earlier sweet spot)."""
     days = max(1, min(366, int(days)))
-    rows = shown_rows(read_history(days=days, tail_bytes=64_000_000))
-    return insights_compute(rows, machine_hours(days), days)
+    back = max(days, 2 * RUN_SIZE_RECENT_DAYS)
+    every = shown_rows(read_history(days=back, tail_bytes=64_000_000))
+    since = now() - datetime.timedelta(days=days)
+    rows = [r for r in every if not isinstance(r, dict) or (parse_time(r.get("time")) or since) >= since]
+    try:
+        floor = _num(((load_config(config_path()) or {}).get("machine") or {}).get("keep_memory_gb"))
+    except Exception:
+        floor = None
+    every_hour = machine_hours(back)
+    hours = machine_hours(days) if back > days else every_hour
+    return insights_compute(rows, hours, days, run_rows=every, mem_floor_gb=floor, run_hours=every_hour)
 
 
-def insights(days=14, as_json=False):
+def insights(days=14, as_json=False, run_size=False, project=None):
     doc = insights_report(days)
+    if run_size:
+        rs = doc["run_size"]
+        if project is not None:
+            rs = dict(rs, groups=[g for g in rs["groups"] if g["project"] == project])
+        if as_json:
+            print(json.dumps(rs, indent=1))
+            return 0
+        print("Studio Lock run size, %s to %s: %d finished runs (what this machine measured; information, never a "
+              "rule)" % (doc["from"], doc["to"], rs["runs"]))
+        print(run_size_text(rs, project))
+        return 0
     if as_json:
         print(json.dumps(doc, indent=1))
         return 0
@@ -18731,6 +19416,10 @@ def insights(days=14, as_json=False):
     print("  repeat work (information only): %d commands run again on the same commit, %d extra runs, %.0f min; "
           "%d of them passed twice or more" % (rp["groups"], rp["repeat_runs"], rp["repeat_minutes"],
                                                rp["groups_passed_twice_or_more"]))
+    rs = doc["run_size"]
+    spots = sum(1 for g in rs["groups"] for x in g["sweet_spot"].values() if x["band"])
+    print("  run size (information only): %d finished runs in %d project and tool groups; %d with enough runs for a "
+          "sweet spot (`insights --run-size` shows them)" % (rs["runs"], rs["groups_total"], spots))
     it = doc.get("intake") or {}
     acc = (it.get("estimate_accuracy") or {}).get("by_layer") or {}
     if acc or it.get("would") or it.get("did"):
@@ -23520,6 +24209,9 @@ failure says how to rebuild once, and adding storeDir: .studio-lock/cache/pnpm/s
   python studio_lock.py ticket log <ticket>      the job's output    |    ticket cancel <ticket>   take it out of line
       (only its owner cancels it: add the same --owner you started it with, if you gave one)
   python studio_lock.py status                   what is running and waiting, and why
+  python studio_lock.py insights --run-size [--project P]
+      which run sizes (minutes, peak memory) passed most often on this machine, per project and tool: information
+      to size your own test or build runs, never a rule
 
 To set it up for the AI agent tools on this computer (once; the person only has to tell you "use Studio Lock"):
   python studio_lock.py setup        prints every change it makes and how to undo it (setup --undo)
@@ -23545,6 +24237,9 @@ what was missing.
   --pausable yes|no          yes: it may be paused (never stopped) for the person's urgent work; no: if memory runs
                              critically short, another job is paused first
   --ready-by HH:MM, --agent, --model, --effort   as above
+  --scope file|module|package|suite, --tests N, --timeout MIN   the size you chose for this run (how much of the
+                             code, how many tests or targets) and your own time limit: information for run size
+                             only; nothing is ordered by them and Studio Lock never stops a job at its --timeout
 Studio Lock learns from what really happens: your numbers are checked against the measured ones, per agent and
 project, and the person sees how close they came.
 
@@ -23630,11 +24325,44 @@ the computer stays usable. Below, `studio_lock` stands for `{how}`.
   PATH` (a local AI model the job loads, repeatable; only its size on disk is read), `--blocking none|step|project`
   (what waits on this job: nothing, your next step, or all your work in this project; it is checked, so say project
   only when you will start nothing else there meanwhile), `--flex WIDTH` (it may run that many cores wide to start
-  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`.
+  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`. For run size, also
+  `--scope file|module|package|suite`, `--tests N` (tests or targets asked for) and `--timeout MIN` (your own time
+  limit): information only, never used to order jobs, and Studio Lock never stops a job at its --timeout.
+- `studio_lock insights --run-size [--project P]` shows which run sizes (minutes, peak memory, scope, tests) passed
+  most often on this machine, per project and tool: information for sizing your own test and build runs, never a
+  rule.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
 another agent's job or get around a busy answer: those belong to the person at this computer."""
+
+SETUP_GUIDE_V4 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
+(builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
+the computer stays usable. Below, `studio_lock` stands for `{how}`.
+
+- `studio_lock run -- <command>` runs the command when there is room, with its own output and exit code. Exit 75
+  means busy: read the reason it prints, do other work, then run the same command again later.
+- `studio_lock start -- <command>` returns at once with a ticket, and the job runs by itself when its turn comes.
+  Then `studio_lock ticket status <ticket> --wait 40` (exit 75: not finished yet, ask again). Never start the same
+  command twice while its ticket waits or runs.
+- `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
+- `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
+  makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
+  --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
+- Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
+  `studio_lock setup` and start a new session; never run the job some other way to get around it.
+- The AI Intake Form: tell Studio Lock what you know when you ask for a turn. Every field is optional, a job is
+  never refused for leaving one out, and the reply names what was missing: `--mem GB` and `--gpu-mem GB` (memory the
+  job will use), `--minutes N`, `--estimate guess|measured` (are those numbers guesses or measured?), `--model-file
+  PATH` (a local AI model the job loads, repeatable; only its size on disk is read), `--blocking none|step|project`
+  (what waits on this job: nothing, your next step, or all your work in this project; it is checked, so say project
+  only when you will start nothing else there meanwhile), `--flex WIDTH` (it may run that many cores wide to start
+  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`.
+
+Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
+Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
+another agent's job or get around a busy answer: those belong to the person at this computer."""   # setup's text of Dec 18, 2026, with the AI Intake Form (recognized and refreshed)
+
 
 SETUP_GUIDE_V3 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
 (builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
@@ -23887,7 +24615,7 @@ def setup_is_template(fmt, text):
         return openclaw_is_template(fmt, text)
     if fmt not in _TEMPLATES:
         rows = []
-        for guide in (SETUP_GUIDE, SETUP_GUIDE_V3, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
+        for guide in (SETUP_GUIDE, SETUP_GUIDE_V4, SETUP_GUIDE_V3, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
             g = guide.format(how=_HOW_SLOT)
             if fmt == "block":
                 t = "\n".join([SETUP_BLOCK_BEGIN] + ("## Studio Lock: this computer is shared\n\n" + g).split("\n") +
@@ -29613,6 +30341,12 @@ def main(argv=None):
                        "work), step (your next step), project (all your work in this project)")
         p.add_argument("--flex", type=_count(int, "--flex", 1), metavar="WIDTH", help="the job may run this many "
                        "cores wide (narrower) to start sooner")
+        p.add_argument("--scope", choices=INTAKE_SCOPES, help="how much of the code this run covers, for run size "
+                       "(`insights --run-size`); information only")
+        p.add_argument("--tests", type=_count(int, "--tests", 1), metavar="N", help="how many tests or targets the "
+                       "run asks for, if you know; information only")
+        p.add_argument("--timeout", type=_count(float, "--timeout", 0.1), metavar="MIN", help="your own time limit "
+                       "for this run, in minutes; information only (Studio Lock never stops a job for it)")
         p.add_argument("--agent", dest="report_agent", metavar="TOOL", help="the agent tool you are (claude, codex, "
                        "antigravity...), for the person's comparisons (default: $STUDIO_LOCK_AGENT, else detected)")
         p.add_argument("--model", dest="report_model", help="the model you run on, if you know it (default: "
@@ -29799,7 +30533,10 @@ def main(argv=None):
                                          "Lock could change to raise output (from the history and the machine rollup; "
                                          "computed here, sent nowhere)")
     ins.add_argument("--days", type=_count(int, "--days", 1), default=14)
-    ins.add_argument("--json", action="store_true", help="one JSON document (\"schema\": 1, docs/METRICS.md)")
+    ins.add_argument("--json", action="store_true", help="one JSON document (\"schema\": 2, docs/METRICS.md)")
+    ins.add_argument("--run-size", action="store_true", help="only which run sizes (length, peak memory) passed most "
+                                                             "often on this machine, per project and tool")
+    ins.add_argument("--project", help="with --run-size: only this project")
     ex = sub.add_parser("export", help="a redacted file of one month (owners and job names, daily totals, no secrets)")
     ex.add_argument("--month", required=True, help="YYYY-MM")
     ex.add_argument("--out", help="where to write it (default: ~/.studio-lock/exports/)")
@@ -30095,7 +30832,7 @@ def main(argv=None):
         if a.cmd == "metrics":
             return metrics(a.days, a.json, a.by)
         if a.cmd == "insights":
-            return insights(a.days, a.json)
+            return insights(a.days, a.json, a.run_size, a.project)
         if a.cmd == "export":
             return export_month(a.month, a.out)
         if a.cmd == "selftest":
@@ -31549,6 +32286,22 @@ function renderInsights() {
       const rows = (rp.top || []).map((r) => Object.assign({}, r, { __shown: r.runs + " runs", __sub: mins(r.repeat_minutes) + " again" }));
       c.append(s2, bars(rows, (r) => r.cmd_key, (r) => r.repeat_minutes, (r) => "commit " + r.commit + ", passed " + r.passed + " of " + r.runs, () => "var(--o5)"));
     } else c.append(el("p", "empty", rp.runs_without_commit ? "Finished runs carry no commit yet, so repeat work can't be counted." : "No command ran twice on the same commit."));
+    grid.append(c);
+  }
+  /* run size: information only */
+  {
+    const rs = I.run_size || {}, c = card("Run size", "information only", "Which run lengths and memory sizes passed most often here, per project and tool. What this machine measured, never a rule.");
+    const gs = (rs.groups || []).slice(0, 10);
+    if (gs.length) {
+      const t = el("table", "ho-tab"), tb = el("tbody");
+      for (const g of gs) { const tr = el("tr"); tr.append(el("td", null, g.project + " / " + g.tool + " (" + g.runs + ")"), el("td", null, g.sweet_spot.length.text)); tb.append(tr); }
+      t.append(tb); c.append(t);
+      const foot = [];
+      for (const [p, v] of ents(rs.loops)) if (v.loop_commits) foot.push(p + ": " + v.loop_commits + " commits run 5+ times, 5 min apart or less.");
+      for (const x of (rs.trends || []).slice(0, 3)) foot.push(x.cmd_key + ": " + fmt1(x.first_half_median_minutes) + " then " + fmt1(x.second_half_median_minutes) + " min.");
+      for (const x of (rs.context || []).slice(0, 3)) foot.push(cap(x.text) + ".");
+      for (const f of foot.concat("Agents: studio_lock insights --run-size.")) c.append(el("p", "note", f));
+    } else c.append(el("p", "empty", "No finished runs with a measured length yet."));
     grid.append(c);
   }
   /* the AI Intake Form */

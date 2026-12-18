@@ -298,7 +298,7 @@ class Insights(Base):
     def test_insights_on_a_fixture(self):
         rows, hours = fixture()
         d = sl.insights_compute(rows, hours, 2, datetime.datetime(2026, 12, 18, 18).astimezone())
-        self.assertEqual(d["schema"], 1)
+        self.assertEqual(d["schema"], 2)
         self.assertEqual((d["from"], d["to"]), ("2026-12-17", "2026-12-18"))
         self.assertEqual([(x["day"], x["finished"], x["ok"], x["failed"]) for x in d["jobs_per_day"]],
                          [("2026-12-17", 2, 2, 0), ("2026-12-18", 1, 0, 1)])
@@ -340,7 +340,7 @@ class Insights(Base):
         code, out = self.cli("insights", "--days", "300", "--json")
         self.assertEqual(code, 0, out)
         d = json.loads(out)
-        self.assertEqual((d["schema"], d["days"], d["capacity"]["hours_sampled"]), (1, 300, 2.0))
+        self.assertEqual((d["schema"], d["days"], d["capacity"]["hours_sampled"]), (2, 300, 2.0))
         code, out = self.cli("insights")
         self.assertEqual(code, 0, out)
         self.assertIn("heavy load outside Studio Lock's measured jobs", out)
@@ -379,7 +379,7 @@ class Api(Base):
         code, body = self.get("/api/insights?days=3")
         self.assertEqual(code, 200, body)
         d = json.loads(body)
-        self.assertEqual((d["schema"], d["kind"], d["days"]), (1, "studio-lock-insights", 3))
+        self.assertEqual((d["schema"], d["kind"], d["days"]), (2, "studio-lock-insights", 3))
 
 
 class Export(Base):
@@ -404,7 +404,7 @@ class Export(Base):
         d = json.load(open(out, encoding="utf-8"))
         self.assertEqual(d["machine_days"][0]["busy_pct"], 25.0)
         self.assertEqual(d["machine_days"][0]["bypass_rate"], 0.5)
-        self.assertEqual(d["insights"]["schema"], 1)
+        self.assertEqual(d["insights"]["schema"], 2)
         self.assertEqual(d["insights"]["jobs_finished"], 1)
         self.assertNotIn("\"hour\"", json.dumps(d["machine_days"]))   # whole days only
         self.assertNotIn("abc1234", json.dumps(d))                        # commits stay on this computer

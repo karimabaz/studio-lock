@@ -9,6 +9,7 @@ leaves at all. Times are reduced to whole days. AI tool names and the machine's 
 
 With --rollup (Studio Lock's machine rollup, docs/METRICS.md), each day also gets three numbers from it, and only
 these: machine_busy_pct, outside_share and bypass_rate (load from outside Studio Lock), and machine_hours_sampled.
+Each day also counts finished jobs by run length band (runs_by_length_band, passed_by_length_band): counts only.
 
 The output format is described in numbers/README.md (schema 1).
 """
@@ -94,6 +95,22 @@ def r1(x):
     return round(float(x), 1)
 
 
+# Run length bands, as Studio Lock's insights name them (run_size): each day gets runs and passed per band, and
+# nothing else from run size (no project, tool or command).
+RUN_LENGTH_BANDS = (("under_1_min", 0.0, 1.0), ("1_to_5_min", 1.0, 5.0), ("5_to_20_min", 5.0, 20.0),
+                    ("20_to_40_min", 20.0, 40.0), ("40_min_plus", 40.0, None))
+
+
+def length_band(wall_seconds):
+    if not isinstance(wall_seconds, (int, float)) or isinstance(wall_seconds, bool) or wall_seconds < 0:
+        return None
+    m = wall_seconds / 60.0
+    for name, lo, hi in RUN_LENGTH_BANDS:
+        if m >= lo and (hi is None or m < hi):
+            return name
+    return None
+
+
 ROLLUP_FIELDS = ("machine_hours_sampled", "machine_busy_pct", "outside_share", "bypass_rate")   # the allow-list
 
 
@@ -156,7 +173,8 @@ def build(history, names, aliases, machine, days, today, rng, rollup=None):
         "by_task_type": collections.Counter(), "by_app_kind": collections.Counter(),
         "by_ai_tool": collections.Counter(), "by_studio_lock_version": collections.Counter(),
         "waits": 0, "wait_minutes": 0.0, "waits_by_cause": collections.Counter(),
-        "wait_minutes_by_cause": collections.Counter(), "memory_guard_events": 0})
+        "wait_minutes_by_cause": collections.Counter(), "memory_guard_events": 0,
+        "runs_by_length_band": collections.Counter(), "passed_by_length_band": collections.Counter()})
     per_project = collections.defaultdict(lambda: {"jobs_finished": 0, "core_hours": 0.0, "job_hours": 0.0,
                                                     "wait_minutes": 0.0, "peak_memory_gb": 0.0})
     last_why = {}
@@ -193,6 +211,11 @@ def build(history, names, aliases, machine, days, today, rng, rollup=None):
             p["core_hours"] += cs / 3600.0
         if isinstance(ws, (int, float)):
             p["job_hours"] += ws / 3600.0
+        band = length_band(ws)
+        if band:
+            p["runs_by_length_band"][band] += 1
+            if out == "ok":
+                p["passed_by_length_band"][band] += 1
         if r.get("gpu") is True:
             p["graphics_jobs"] += 1
         if r.get("resource") == "phone":
@@ -247,6 +270,8 @@ def build(history, names, aliases, machine, days, today, rng, rollup=None):
             "exit_nonzero means the job's command ended with an error code (for example a test run that found a "
             "failing test). It is the agents' work, not a Studio Lock result.",
             "core_hours is processor time used by jobs; job_hours is how long jobs ran, end to end.",
+            "runs_by_length_band and passed_by_length_band count finished jobs by how long they ran (under 1, 1 to 5, "
+            "5 to 20, 20 to 40, 40+ minutes) and how many of them ended without an error code.",
             "Waits count jobs that waited before starting, by Studio Lock's reason, in fixed categories.",
             "One machine, real work, not a lab test. Heat readings are left out until the chip temperature is "
             "confirmed.",
