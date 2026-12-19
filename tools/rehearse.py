@@ -90,8 +90,11 @@ GROWER = ('import os, sys, time\nf, cap = sys.argv[1], int(sys.argv[2])\nkeep, n
           'open(f + ".pid", "w").write(str(os.getpid()))\nend = time.time() + 600\n'
           'while not os.path.exists(f + ".stop") and time.time() < end:\n'
           '    n += 1\n    if len(keep) < cap and n % 2 == 0:\n        keep.append(bytes([n % 251 + 1]) * (16 << 20))\n'
-          '    open(f + ".tmp", "w").write(str(n))\n    os.replace(f + ".tmp", f)\n    time.sleep(0.1)\n'
+          '    open(f + ".tmp", "w").write(str(n))\n    try:\n        os.replace(f + ".tmp", f)\n'
+          '    except PermissionError:\n        pass\n    time.sleep(0.1)\n'
           'print("GROWER DONE", len(keep))\n')
+# (Windows refuses the rename while the rehearsal is reading the count: that tick's count is skipped, the next one
+# lands. CI, Dec 19, 2026, windows-11-arm: "Access is denied" ended the job.)
 PLACE_VARS = {"XDG_CONFIG_HOME", "TMPDIR", "TEMP", "TMP"}
 BOOKING = re.compile(r"booking ([0-9a-f]{6,})")
 
