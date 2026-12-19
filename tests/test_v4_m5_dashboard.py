@@ -89,7 +89,9 @@ class Views(Page):
         self.assertIn('const SETTINGS = {"views": ["overview", "insights", "recommendations", "history"]', page)
         self.assertNotIn("__SETTINGS__", page)
         self.assertNotIn("__COMMAND__", page)
-        self.assertLess(len(page.encode("utf-8")), 140000)   # four tabs and the phone page (Dec 18): about 130 KB
+        self.assertLess(len(page.encode("utf-8")), 180000)   # four tabs and the phone page (Dec 18): about 130 KB;
+        #                                                   one-click reorder, project priorities and the person's
+        #                                                   settings on the page (Dec 19): under 180 KB
         for ch in ("\u2014", "\u2013"):
             self.assertNotIn(ch, page)
         self.assertNotRegex(page, r"https?://(?!127\.0\.0\.1|localhost|www\.w3\.org/2000/svg)")   # no network
@@ -320,7 +322,7 @@ class Reorder(Page):
     def test_the_page_has_handles_and_buttons_for_everyone(self):
         page = self.page()
         for x in ('"grip"', "Move up", "Move down", "ArrowUp", "pointerdown", "prefers-reduced-motion",
-                  "Only you can reorder the line", "Let me reorder", "dashboard --open --reorder"):
+                  "Only you can; agents can't", "Let me reorder", "/api/reorder/ask", "Click Yes only if it shows"):
             self.assertIn(x, page)
 
 

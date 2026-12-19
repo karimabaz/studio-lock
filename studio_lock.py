@@ -3570,16 +3570,18 @@ def mode_question(mode):
 WIN_BOX_FLAGS = 0x4 | 0x20 | 0x100 | 0x40000
 
 
-def _ask_windows(text, seconds):
-    """user32's message box, Yes or No with No the default, in front of other windows. None when this process has
-    no desktop the person can see (a service in session 0, a hidden window station) or the box can't open."""
+def _win_screen():
+    """Windows: does this process have a desktop the person can see? Not in session 0 (services, and commands
+    started over SSH) and not on a hidden window station. Every page process Studio Lock starts in a person's login
+    (the Start menu shortcut's page, a background page, the service's Scheduled Task at logon, which runs with the
+    person's interactive token) inherits their session and its visible window station, so this is True there."""
     import ctypes
     from ctypes import wintypes
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     sid = wintypes.DWORD()
     if not kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(sid)) or sid.value == 0:
-        return None
+        return False
 
     class Flags(ctypes.Structure):
         _fields_ = [("fInherit", wintypes.BOOL), ("fReserved", wintypes.BOOL), ("dwFlags", wintypes.DWORD)]
@@ -3587,9 +3589,19 @@ def _ask_windows(text, seconds):
     user32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
                                                  ctypes.POINTER(wintypes.DWORD)]
     ws, f, need = user32.GetProcessWindowStation(), Flags(), wintypes.DWORD()
-    if not ws or not user32.GetUserObjectInformationW(ws, 1, ctypes.byref(f), ctypes.sizeof(f), ctypes.byref(need)) \
-            or not f.dwFlags & 1:                       # UOI_FLAGS, WSF_VISIBLE
+    return bool(ws and user32.GetUserObjectInformationW(ws, 1, ctypes.byref(f), ctypes.sizeof(f), ctypes.byref(
+        need)) and f.dwFlags & 1)                       # UOI_FLAGS, WSF_VISIBLE
+
+
+def _ask_windows(text, seconds):
+    """user32's message box, Yes or No with No the default, in front of other windows. None when this process has
+    no desktop the person can see (a service in session 0, a hidden window station) or the box can't open."""
+    import ctypes
+    from ctypes import wintypes
+    if not _win_screen():
         return None
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     flags, title, ms = WIN_BOX_FLAGS, "Studio Lock", max(1, int(seconds * 1000))
     timed = getattr(user32, "MessageBoxTimeoutW", None)
     if timed is not None:                               # in user32 since Windows XP: closes itself, answer 32000
@@ -3615,13 +3627,19 @@ def _ask_windows(text, seconds):
     return None if got == 0 else got == 6               # 0: the box couldn't open; 6: IDYES; anything else is No
 
 
-def _ask_mac(text, seconds):
+BOX_LABELS = ("Cancel", "Switch")       # the macOS and Linux box's buttons (No, Yes); Windows' box says No and Yes
+YES_NO_LABELS = ("No", "Yes")           # for a box whose words say "click No" (the reorder box)
+
+
+def _ask_mac(text, seconds, labels=BOX_LABELS):
     osa = "/usr/bin/osascript"                          # the system's own, never one found on PATH
     if not os.path.isfile(osa):
         return None
+    no, yes = labels                                    # Studio Lock's own constants, never a page's words
     script = ["on run argv",
-              'set r to display dialog (item 1 of argv) with title "Studio Lock" buttons {"Cancel", "Switch"} '
-              'default button "Cancel" cancel button "Cancel" with icon caution giving up after %d' % int(seconds),
+              'set r to display dialog (item 1 of argv) with title "Studio Lock" buttons {"%s", "%s"} '
+              'default button "%s" cancel button "%s" with icon caution giving up after %d' % (
+                  no, yes, no, no, int(seconds)),
               'if gave up of r then return "no"', 'return button returned of r', "end run"]
     argv = [osa] + [x for line in script for x in ("-e", line)] + [text]
     try:
@@ -3629,7 +3647,7 @@ def _ask_mac(text, seconds):
     except (OSError, subprocess.TimeoutExpired):
         return None
     if p.returncode == 0:
-        return p.stdout.strip() == "Switch"
+        return p.stdout.strip() == yes
     return False if "(-128)" in (p.stderr or "") else None   # -128: Cancel; anything else: no way to ask here
 
 
@@ -3639,19 +3657,109 @@ def _zenity():
                  if os.path.isfile(p) and os.access(p, os.X_OK)), None)
 
 
-def _ask_linux(text, seconds, clock=time.monotonic):
+LOGINCTL = ("/usr/bin/loginctl", "/bin/loginctl")
+SYSTEMCTL = ("/usr/bin/systemctl", "/bin/systemctl")
+LINUX_DISPLAY_RE = re.compile(r"^:[0-9]{1,4}(\.[0-9]{1,2})?$")     # this computer's own X display, never host:N
+LINUX_WAYLAND_RE = re.compile(r"^wayland-[0-9]{1,4}$")              # a socket's bare name in the runtime folder
+
+
+def _system_tool(names):
+    return next((p for p in names if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+def _props(text):
+    """KEY=VALUE lines (loginctl show-*, systemctl show-environment) as a dict."""
+    out = {}
+    for line in (text or "").splitlines():
+        k, eq, v = line.partition("=")
+        if eq and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            out[k] = v
+    return out
+
+
+def _linux_screen_env():
+    """Linux: the environment zenity needs to show a box on the person's own screen, for a process that has no
+    display of its own (every background page and the service: Studio Lock builds their environment and leaves the
+    caller's display out on purpose, so an agent's made-up display is never used). None when this user has no
+    graphical session at this computer (a headless machine, SSH only, a container): then the page offers the reorder
+    console instead.
+
+    Where it comes from: systemd-logind (the system's own loginctl, never one found on PATH) names this user's
+    graphical session, which must be local (not remote) and active; the display manager, not the user, tells logind
+    about it. The display's name comes from the user's systemd manager, where GNOME, KDE Plasma and other desktops
+    put DISPLAY, WAYLAND_DISPLAY and XAUTHORITY at login, else from logind's own record (X11) or the runtime
+    folder's first Wayland socket. Each value must be this computer's own (":0", "wayland-0", a file of this user's)."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "getuid"):
+        return None
+    lc = _system_tool(LOGINCTL)
+    if lc is None:
+        return None
+    uid = os.getuid()
+    run = "/run/user/%d" % uid
+    try:
+        st = os.stat(run)
+        if st.st_uid != uid or not os.path.isdir(run):
+            return None
+    except OSError:
+        return None
+    base = {"PATH": ":".join(SYSTEM_PATH), "HOME": os.path.expanduser("~"), "XDG_RUNTIME_DIR": run,
+            "LANG": os.environ.get("LANG") or "C.UTF-8"}
+    if os.path.exists(run + "/bus"):
+        base["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=%s/bus" % run
+
+    def ask(argv):
+        try:
+            p = run_quiet(argv, capture_output=True, text=True, timeout=5, env=base)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return {}
+        return _props(p.stdout) if p.returncode == 0 else {}
+    sess = ask([lc, "show-user", str(uid), "-p", "Display", "--no-pager"]).get("Display", "")
+    if not re.match(r"^[A-Za-z0-9_-]{1,32}$", sess):
+        return None
+    s = ask([lc, "show-session", sess, "-p", "Type", "-p", "Remote", "-p", "Active", "-p", "Display", "-p", "User",
+             "--no-pager"])
+    if s.get("Type") not in ("x11", "wayland", "mir") or s.get("Remote") != "no" or s.get("Active") != "yes" or \
+            s.get("User") not in (None, str(uid)):
+        return None
+    sc = _system_tool(SYSTEMCTL)
+    mgr = ask([sc, "--user", "show-environment", "--no-pager"]) if sc else {}
+    env = dict(base)
+    if LINUX_WAYLAND_RE.match(mgr.get("WAYLAND_DISPLAY", "")) and os.path.exists(run + "/" + mgr["WAYLAND_DISPLAY"]):
+        env["WAYLAND_DISPLAY"] = mgr["WAYLAND_DISPLAY"]
+    elif s.get("Type") == "wayland" and os.path.exists(run + "/wayland-0"):
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+    for d in (mgr.get("DISPLAY", ""), s.get("Display", "")):
+        if LINUX_DISPLAY_RE.match(d):
+            env["DISPLAY"] = d
+            break
+    xa = mgr.get("XAUTHORITY", "")
+    try:
+        if xa and os.path.isabs(xa) and os.path.isfile(xa) and os.stat(xa).st_uid == uid:
+            env["XAUTHORITY"] = xa
+    except OSError:
+        pass
+    return env if env.get("DISPLAY") or env.get("WAYLAND_DISPLAY") else None
+
+
+def _ask_linux(text, seconds, clock=time.monotonic, labels=BOX_LABELS):
     """zenity's question. Only exit 1 after a real dialog is a No: zenity also exits 1 when it can't open the display,
-    and that is "can't ask here" (the terminal command), never a No that pauses the page."""
+    and that is "can't ask here" (the terminal command), never a No that pauses the page. A process with no display
+    of its own (a background page: Studio Lock builds its env) uses the person's own graphical session, if there is
+    one at this computer (_linux_screen_env)."""
+    env = None                                          # this process's own display (the person's terminal)
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        return None                                     # a background page has none (Studio Lock builds its env)
+        env = _linux_screen_env()
+        if env is None:
+            return None
     z = _zenity()
     if z is None:
         return None
     start = clock()
     try:
-        p = run_quiet([z, "--question", "--title", "Studio Lock", "--text", text, "--ok-label", "Switch",
-                            "--cancel-label", "Cancel", "--default-cancel", "--no-markup", "--timeout",
-                            str(int(seconds))], capture_output=True, text=True, timeout=seconds + 15)
+        p = run_quiet([z, "--question", "--title", "Studio Lock", "--text", text, "--ok-label", labels[1],
+                       "--cancel-label", labels[0], "--default-cancel", "--no-markup", "--timeout",
+                       str(int(seconds))], capture_output=True, text=True, timeout=seconds + 15,
+                      **({"env": env} if env is not None else {}))
     except (OSError, subprocess.TimeoutExpired):
         return None
     err = (p.stderr or "").lower()
@@ -3660,22 +3768,52 @@ def _ask_linux(text, seconds, clock=time.monotonic):
     return {0: True, 1: False, 5: False}.get(p.returncode)   # 5: timed out; anything else: zenity failed
 
 
-def ask_on_screen(text, seconds):
+def ask_on_screen(text, seconds, labels=BOX_LABELS):
     """Ask the person at this computer, in a native box on their own screen: True only for Yes, False for No or no
     answer in `seconds`, None when there is no way to ask here (then the page shows the terminal command). Tests
-    never open a real box."""
+    never open a real box. `labels`: the macOS and Linux buttons (No, Yes)."""
     if os.environ.get("STUDIO_LOCK_TESTING") == "1":
         return None
     try:
         if IS_WIN:
             return _ask_windows(text, seconds)
         if sys.platform == "darwin":
-            return _ask_mac(text, seconds)
+            return _ask_mac(text, seconds, labels)
         if sys.platform.startswith("linux"):
-            return _ask_linux(text, seconds)
+            return _ask_linux(text, seconds, labels=labels)
     except Exception:                                   # the box is a convenience: trouble means the terminal way
         return None
     return None
+
+
+_SCREEN = {}
+
+
+def screen_can_ask():
+    """Could a Studio Lock page process started from here show the box on the person's own screen? Windows: this
+    process's session (its page processes inherit it). macOS: the system's osascript, outside an SSH login. Linux:
+    the person's local graphical session (_linux_screen_env) and zenity. False in tests (they never open a box) and
+    where there is no screen: there `dashboard --open --reorder` keeps its console, where the person types the page's
+    words. Kept for a minute."""
+    if os.environ.get("STUDIO_LOCK_TESTING") == "1":
+        return False
+    t = time.monotonic()
+    if _SCREEN and t - _SCREEN["t"] < 60:
+        return _SCREEN["ok"]
+    try:
+        if IS_WIN:
+            ok = _win_screen()
+        elif sys.platform == "darwin":
+            ok = os.path.isfile("/usr/bin/osascript") and not (os.environ.get("SSH_CONNECTION") or
+                                                               os.environ.get("SSH_TTY"))
+        elif sys.platform.startswith("linux"):
+            ok = _zenity() is not None and _linux_screen_env() is not None
+        else:
+            ok = False
+    except Exception:
+        ok = False
+    _SCREEN.update(t=t, ok=bool(ok))
+    return bool(ok)
 
 
 class ScreenAsk:
@@ -3743,10 +3881,10 @@ class ScreenAsk:
             _remove_quiet(p)
 
 
-def ask_person_on_screen(text):
+def ask_person_on_screen(text, labels=None):
     """ask_on_screen in a thread of its own, so the page's request always gets an answer: no answer after
     MODE_ASK_SECONDS (and a margin) is a No, even if the box itself never closes. The box stays counted as open
-    until it really closes."""
+    until it really closes. `labels`: the macOS and Linux buttons, when not Cancel and Switch."""
     ticket = ScreenAsk.take()
     if ticket is None:
         return "asking"
@@ -3754,7 +3892,8 @@ def ask_person_on_screen(text):
 
     def run():
         try:
-            got[0] = ask_on_screen(text, MODE_ASK_SECONDS)
+            got[0] = ask_on_screen(text, MODE_ASK_SECONDS, labels) if labels else ask_on_screen(
+                text, MODE_ASK_SECONDS)
         except Exception:
             got[0] = None
         finally:
@@ -8607,6 +8746,15 @@ PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe Studio Lock page that
                       "your phone, or the words differ, click No.")
 
 
+REORDER_QUESTION = ("Let this Studio Lock page reorder the line?\n\nThe Studio Lock page that asked shows the words "
+                    "\"%s\". Click Yes only if the page you just clicked on shows these same two words.\n\nYes lets "
+                    "that one page move waiting jobs in the line and save its settings, until you close or reload "
+                    "it. Agents can't.\n\nClick No if you didn't just click on the Studio "
+                    "Lock page, or the words differ.")
+REORDER_NO_SCREEN = ("No Studio Lock box can open on this computer's screen (no desktop session here, for example over "
+                     "SSH). To reorder, run this in your own terminal; it asks you to type the words its page shows:")
+
+
 def phone_web_words(v):
     """The two words a page showed while it asked (PAIR_TAG_WORDS, as Phone link's pairing names its page), or None."""
     w = v.split() if isinstance(v, str) else []
@@ -8879,13 +9027,14 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 if self.path not in DASH_REMOTE_POST or (self.path != "/api/web/pair" and not keyed(self.headers)):
                     return self.send(403, '{"error":"not_paired"}')
             elif self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
-                                   "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget") or \
-                    not keyed(self.headers):
+                                   "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget",
+                                   "/api/reorder/ask") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            if self.path in ("/api/settings", "/api/order") and not may_reorder(self.headers):  # the order and the
-                #                                         page's choices: the person's (Phone link asks itself)
-                return self.send(403, '{"error":"person","how":"open Studio Lock reorder (or run dashboard --open '
-                                      '--reorder in your own terminal)"}')
+            if self.path in ("/api/settings", "/api/order") and not may_reorder(self.headers):
+                #                        the order and the page's choices: the person's.
+                #                        The page asks with the box (/api/reorder/ask), then sends this again
+                return self.send(403, '{"error":"person","text":"Click Let me reorder (or make the change again) '
+                                      'and click Yes in the Studio Lock box on your screen."}')
             if self.headers.get("transfer-encoding"):   # one plain body with its length, nothing else
                 return self.send(400, '{"error":"send a content-length"}')
             try:
@@ -8903,6 +9052,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.remote_post(body)
             if self.path == "/api/phone/web":           # "Open on your phone": the person says yes first
                 return self.send(*self.web_pair(body))
+            if self.path == "/api/reorder/ask":         # "Let me reorder": the person says Yes in the box
+                return self.send(*self.reorder_ask(body))
             if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
                 gone = body.get("device") if isinstance(body, dict) else None
                 if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
@@ -9005,6 +9156,44 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return 200, json.dumps({"link": link, "address": addrs[0], "seconds": PHONE_WEB_PAIR_SECONDS,
                                     "qr": ["".join("1" if c else "0" for c in r) for r in qr_matrix(
                                         link.encode("utf-8"))]})
+
+        def reorder_ask(self, body):
+            """One click to reorder: the person's Yes in a Studio Lock box on their own screen that names the two
+            words this page shows (PAIR_TAG_WORDS, picked by the page at the click), as web_pair asks, so a box
+            another program opened doesn't match the person's page. The grant goes only to the session that asked,
+            only after Yes, and lasts while that page stays open (DashSessions.grant). One box at a time, a pause
+            after a No or no answer, and nothing while the glass is broken. Where no box can open (no desktop
+            session at this computer), the answer says so and names the reorder console, where the person types the
+            words its own page shows."""
+            sid = self.headers.get("x-studio-session")
+            if may_reorder(self.headers):
+                return 200, '{"granted":true}'
+            if not sessions.known(sid):
+                return 400, '{"error":"session","text":"Reload this page, then try again."}'
+            words = phone_web_words(body.get("words") if isinstance(body, dict) and set(body) <= {"words"} else None)
+            if words is None:
+                return 400, '{"error":"words","text":"the page sends the two words it shows"}'
+            if lockdown():
+                return 409, '{"error":"lockdown","text":"The glass is broken: run studio_lock restore in a terminal."}'
+            if ScreenAsk.cooling():
+                return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
+            said = ask_person_on_screen(REORDER_QUESTION % words, YES_NO_LABELS)
+            if said == "asking":
+                return 409, '{"error":"asking","text":"another Studio Lock box is already open on the screen"}'
+            if said is None:
+                return 403, json.dumps({"error": "no_screen", "text": REORDER_NO_SCREEN, "how": "%s dashboard "
+                                        "--open --reorder" % re.sub(r"^pythonw\b", "python", cmd)})
+            if said is not True:
+                ScreenAsk.said_no()
+                return 403, '{"error":"no","text":"the box on the screen said no"}'
+            if lockdown():                              # the glass broke while the box asked
+                return 409, '{"error":"lockdown","text":"The glass is broken: run studio_lock restore in a terminal."}'
+            if not sessions.grant(sid):                 # the page closed or was stopped meanwhile
+                return 409, '{"error":"session","text":"This page closed meanwhile. Reload it and try again."}'
+            audit("setting", "a dashboard page may reorder the line until it closes",
+                  by="the person, who clicked Yes in a Studio Lock box naming that page's words")
+            log_event("dashboard", action="reorder_granted", by="the person, confirmed on screen", port=port)
+            return 200, '{"granted":true}'
 
         def undo(self, ticket, mode):
             """Puts back the mode in force just before this page's last switch. It may give agents more room
@@ -9137,6 +9326,7 @@ DASH_WANT = "dashboard-want.json"           # the service is asked to open the p
 DASH_LOG = "dashboard.log"
 DASH_LOG_MAX = 1 << 20
 DASH_SESSIONS_MAX = 64
+DASH_BOX_GRANTS = 8             # page sessions that may reorder at once after a Yes in the box (newest kept)
 DASH_SESSIONS_PER_MINUTE = 30
 DASH_TYPE_SECONDS = 300
 SYSTEM_PATH = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
@@ -9536,7 +9726,7 @@ class DashSessions:
 
     def _revoke(self):
         for e in self.s.values():
-            e["grant"], e["check"] = False, None
+            e["grant"], e["check"], e["box"] = False, None, None
 
     def revoke(self):
         with self.lock:
@@ -9547,6 +9737,28 @@ class DashSessions:
         with self.lock:
             e = self.s.get(self._key(sid))
             return bool(e and e["grant"])
+
+    def known(self, sid):
+        """Is this a session this server gave a page (and not stopped)?"""
+        with self.lock:
+            return not self.stopped and self._key(sid) in self.s
+
+    def grant(self, sid):
+        """The person clicked Yes in the Studio Lock box that named the words this session's page showed: this one
+        session may reorder until its page closes (a reload is a new session, which asks again). At most
+        DASH_BOX_GRANTS sessions hold such a grant; a newer one takes the place of the oldest (most likely a tab
+        already closed). False when the session is unknown or the page was stopped."""
+        k = self._key(sid)
+        with self.lock:
+            e = self.s.get(k)
+            if self.stopped or e is None:
+                return False
+            e["grant"], e["box"], e["check"] = True, time.monotonic(), None
+            boxed = sorted((x for x in self.s.values() if x.get("box")), key=lambda x: x["box"])
+            for old in boxed[:max(0, len(boxed) - DASH_BOX_GRANTS)]:
+                old["grant"], old["box"] = False, None
+            self.s.move_to_end(k)
+            return True
 
     def any_grant(self):
         with self.lock:
@@ -9691,8 +9903,9 @@ def _open_browser(url, opener=None):
         return False
 
 
-def dashboard_launch(cfg_path, port, wait=25.0, opener=None):
-    """`dashboard --open`: a fresh page of this launch's own, opened in the browser with only its key."""
+def dashboard_launch(cfg_path, port, wait=25.0, opener=None, at=""):
+    """`dashboard --open`: a fresh page of this launch's own, opened in the browser with only its key. `at`: where
+    on the page ("#reorder": the line, with Let me reorder ready)."""
     if own_script() is None:
         print("studio_lock: the dashboard wasn't opened: %s isn't yours alone (owned by you, in a folder only you "
               "can change), so Studio Lock won't start it in the background." % SCRIPT_FILE)
@@ -9718,7 +9931,7 @@ def dashboard_launch(cfg_path, port, wait=25.0, opener=None):
         return 1
     write_json(path(DASH_LAUNCH), {"pages": keep + [rec]})
     url = "http://127.0.0.1:%d/?t=%s" % (port, key)
-    shown = _open_browser(url, opener)
+    shown = _open_browser(url + at, opener)
     print("Studio Lock dashboard: %s\n  (%s; only this computer can open it. It closes by itself after %d minutes "
           "unused. Nothing to keep open.)" % (url, "opened in your browser" if shown else
                                               "open this address in your browser", DASH_IDLE_SECONDS // 60))
@@ -9762,14 +9975,19 @@ REORDER_PROMPT = ("Type the two words shown on the Studio Lock page you just ope
 
 
 def dashboard_reorder_launch(cfg_path, port, opener=None, ask=None, hold=None):
-    """`dashboard --open --reorder` (the "Studio Lock reorder" shortcut): this console serves the page itself, opens
-    it in the browser and asks for the two words that page shows; only that page may then reorder, while this
-    console stays open. `ask` and `hold` stand in for the person's typing and for staying open (tests)."""
+    """`dashboard --open --reorder` (the "Studio Lock reorder" shortcut). Where a Studio Lock box can open on the
+    person's screen (screen_can_ask), it opens a fresh page as `dashboard --open` does, at the line: "Let me reorder"
+    there asks with the box, one click, nothing to type. Only where no box can open (no desktop session: a headless
+    machine, SSH) is it the reorder console of old: this console serves the page itself, opens it in the browser and
+    asks for the two words that page shows; only that page may then reorder, while this console stays open. `ask`
+    and `hold` stand in for the person's typing and for staying open (tests)."""
     agent = agent_here()
     if agent:
         print("studio_lock: not opened for reordering: this runs inside an agent (%s), and only the person at this "
               "computer reorders the line. Use the Studio Lock reorder shortcut, or run it in your own terminal." % agent)
         return 1
+    if ask is None and screen_can_ask():                # the page asks with the box itself
+        return dashboard_launch(cfg_path, port, opener=opener, at="#reorder")
     if ask is None and not (_tty(sys.stdin) and (not IS_WIN or _win_console_in())):
         print("studio_lock: not opened for reordering: it has to run in your own terminal (standard input isn't one).")
         return 1
@@ -31540,7 +31758,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
     <section class="card linecard" data-card="line" aria-labelledby="h-queue">
       <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><span class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line."></span></div>
       <p class="lede" id="queue-how">In the order they start, and why each one waits.</p>
-      <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Shows how to open a page that may reorder the line. Only you can, from your own Studio Lock reorder shortcut or terminal.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
+      <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Lets this page reorder the line. A Studio Lock box opens on your screen; click Yes there. Only you can; agents can't.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
       <ol class="line" id="queue"></ol>
     </section>
     <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev" data-tip="Devices and tools only one job can use at a time, and who holds each one.">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
@@ -31871,17 +32089,17 @@ function qrow(key) {
   qrows.set(key, li);
   return li;
 }
-function renumber() {
-  const items = [...$("queue").children], can = !!(snap && snap.dashboard && snap.dashboard.reorder);
+function renumber() {   /* this computer's page may always try: a move it may not make yet asks first (askReorder) */
+  const items = [...$("queue").children], can = !!(snap && snap.dashboard && (snap.dashboard.reorder || !REMOTE));
   items.forEach((li, i) => { li.children[1].textContent = "#" + (i + 1); li.children[0].disabled = !can; li.children[3].children[0].disabled = !can || !i; li.children[3].children[1].disabled = !can || i === items.length - 1; });
 }
 function renderQueue(s) {
   const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
   $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting, in the order they start" : "";
   $("order-mode").textContent = s.priorities.mode === "auto" ? "Auto" : "My order";
-  $("reorder-box").hidden = can || (!s.waiting.length && !CHECK);
+  $("reorder-box").hidden = can || REMOTE || (!s.waiting.length && !CHECK && !wantReorder);
   if (CHECK && !can && !$("reorder-step").textContent) showCheck();
-  $("queue-how").textContent = !s.waiting.length ? "Nobody waits. New jobs start right away when there is room." : !can ? "In the order they start, and why each one waits. Only you can reorder the line: see Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
+  $("queue-how").textContent = !s.waiting.length ? "Nobody waits. New jobs start right away when there is room." : !can && REMOTE ? "In the order they start, and why each one waits." : !can ? "In the order they start, and why each one waits. To reorder, drag a job by its handle or use its arrows: the first time, a Studio Lock box on your screen asks you to click Yes." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
   if (drag || busy) return;
   if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting.")); return; }
   const keep = new Set(s.waiting.map((j) => j.name));
@@ -31942,31 +32160,61 @@ function send(moved) {   /* one request after the person stops moving things */
   busy = true; clearTimeout(sendT); send.moved = moved;
   sendT = setTimeout(async () => { await order([...$("queue").children].map((li) => li.dataset.key), send.moved, false); busy = false; tick(); }, 700);
 }
-async function order(keys, moved, again) {
+async function order(keys, moved, again, asked) {
   try {
     const r = await api("/api/order", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ keys, moved }) });
     const got = await r.json().catch(() => ({}));
+    if (r.status === 403 && got.error === "person" && !REMOTE && !asked) {   /* the first move asks once, then goes through */
+      if (await askReorder()) return order(keys, moved, again, true);
+      tick(); return;
+    }
     if (!r.ok && got.line && !again && got.line.includes(moved)) {   /* the line moved meanwhile: the same move on the fresh line, once */
       const i = keys.indexOf(moved), k = got.line.filter((x) => x !== moved), prev = k.indexOf(keys[i - 1]), next = k.indexOf(keys[i + 1]);
       const at = prev >= 0 ? prev + 1 : next >= 0 ? next : -1;
       if (at >= 0) { k.splice(at, 0, moved); return order(k, moved, true); }
     }
-    toast(r.ok ? got.done : got.error === "person" ? "To reorder, open Studio Lock reorder (see Let me reorder)." : cap(got.error || "that didn't work") + ".");
+    toast(r.ok ? got.done : got.error === "person" ? "Not moved: this page may not reorder yet. Click Let me reorder." : cap(got.error || "that didn't work") + ".");
     if (!r.ok) tick();
   } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
 }
 
-/* reordering: only the person's own reorder launch can let a page do it. That launch's console asks for the check
-   code this page shows; this button only says how */
-$("reorder-ask").addEventListener("click", () => {
-  const step = $("reorder-step");
-  if (CHECK) return showCheck();
-  step.textContent = step.textContent ? "" : "Open \"Studio Lock reorder\" from your Start menu, Applications or apps menu, or type " + CMD + " dashboard --open --reorder in your own terminal. It opens a page that shows two words; type them into that window.";
-});
+/* reordering, project priorities and the page's settings are the person's: one click. The page picks two words
+   (PAIR_TAG_WORDS) at the click and shows them; a Studio Lock box on the person's own screen names the same words and
+   asks Yes or No. Yes lets this page (this load only) do them until it closes or reloads; the change the person was
+   making then goes through. Only a computer with no screen at all (over SSH) falls back to the reorder console,
+   where they type its page's words (CHECK). */
+let asking = null, wantReorder = false;
+function askReorder(say) {
+  if (CHECK) { showCheck(); return Promise.resolve(false); }
+  if (REMOTE) return Promise.resolve(false);
+  if (asking) return asking;
+  const m = say || $("reorder-step"), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
+  const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
+  m.replaceChildren("Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words ", el("strong", null, words), ".");
+  $("reorder-ask").disabled = true;
+  asking = (async () => {
+    try {
+      const r = await post("/api/reorder/ask", { words }), d = await r.json().catch(() => ({}));
+      if (r.ok) { m.textContent = ""; toast("Done: this page may reorder the line until you close or reload it."); await tick(); return true; }
+      if (d.error === "no_screen") m.replaceChildren(d.text + " ", cmdBox(d.how, "the reorder command"));
+      else m.textContent = d.error === "no" ? "Nothing changed: the box on your screen said No, or got no answer." : d.error === "cooldown" ? "Nothing changed: you said No a moment ago. Try again in " + d.seconds + " seconds." : d.error === "asking" ? "Nothing changed: another Studio Lock box is already open on your screen, and it isn't from this click. Click No there, then try again." : "Nothing changed. " + (d.text || "Is Studio Lock still running?");
+      return false;
+    } catch (e) { m.textContent = "Nothing changed. Is Studio Lock still running?"; return false; }
+    finally { asking = null; $("reorder-ask").disabled = false; }
+  })();
+  return asking;
+}
+$("reorder-ask").addEventListener("click", () => askReorder());
 function showCheck() {
   const step = $("reorder-step");
-  step.replaceChildren("To reorder, type this into the Studio Lock window: ", el("strong", null, CHECK), ". Only type it into a window you opened yourself, and don't reload this page.");
+  step.replaceChildren("This computer has no screen for a Studio Lock box, so type this into the Studio Lock reorder window: ", el("strong", null, CHECK), ". Only type it into a window you opened yourself, and don't reload this page.");
 }
+if (!REMOTE && location.hash === "#reorder") {   /* opened by the Studio Lock reorder shortcut: the line, ready */
+  history.replaceState(null, "", location.pathname + location.search);
+  wantReorder = true;
+  setTimeout(() => { $("reorder-box").hidden = false; $("h-queue").scrollIntoView({ block: "start" }); $("reorder-step").textContent = "Click Let me reorder, then Yes in the box on your screen."; $("reorder-ask").focus(); }, 300);
+}
+
 
 function row(text, detail, when, cls) {
   const li = el("li"); li.append(el("span", "n" + (cls ? " " + cls : ""), text), el("span", "when-t", when || ""));
@@ -32107,8 +32355,12 @@ $("prefs-form").addEventListener("submit", async (ev) => {
     Object.assign(SETTINGS, body); layout(); $("prefs").close(); toast("Saved on this phone."); return;
   }
   try {
-    const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (r.status === 403) { $("prefs-err").textContent = "To change these, open Studio Lock reorder (see Let me reorder in the line on Overview)."; return; }
+    let r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (r.status === 403) {   /* the page's choices are the person's: one click, then saved without asking again */
+      if (!(await askReorder($("prefs-err")))) return;
+      r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      if (r.status === 403) { $("prefs-err").textContent = "Not saved: this page may not change these. Click Save to try again."; return; }
+    }
     if (!r.ok) throw new Error(r.status);
     Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }

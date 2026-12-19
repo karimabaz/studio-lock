@@ -1,0 +1,271 @@
+"""One click to reorder (Dec 19, 2026). "Let me reorder" (and the first move,
+saving the page's settings or a project's priority) asks the person with the native Studio Lock box that names the
+two words the page shows; Yes lets that one page session reorder until it closes. No box opens in a test: the box is
+a stand-in (Box). Run: python -m unittest discover tests."""
+import json
+import os
+import re
+import sys
+import threading
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_v4_m5_dashboard import Page, TOKEN, free_port, waiting, ago, sl  # noqa: E402
+from test_v4_mode_confirm import Box as ModeBox  # noqa: E402
+os.environ["STUDIO_LOCK_TESTING"] = "1"
+
+
+class Box(ModeBox):
+    """The mode switch's stand-in, which also takes the buttons' labels (the reorder box says No and Yes)."""
+    def __call__(self, text, seconds, labels=None):
+        self.labels = labels
+        return super().__call__(text, seconds)
+
+WORDS = "blue owl"
+
+
+class Click(Page):
+    def setUp(self):
+        super().setUp()
+        sl._DASH_ROWS.clear()
+
+    def box(self, **kw):
+        b = Box(**kw)
+        p = mock.patch.object(sl, "ask_on_screen", b)
+        p.start()
+        self.addCleanup(p.stop)
+        return b
+
+    def session(self):
+        return re.search(r'SESSION = "([A-Za-z0-9_-]+)"', self.page()).group(1)
+
+    def call(self, route, body=None, session=None, port=None):
+        import urllib.error
+        import urllib.request
+        port = port or self.port
+        headers = {"x-studio-token": TOKEN, "origin": "http://127.0.0.1:%d" % port}
+        if session:
+            headers["x-studio-session"] = session
+        data = json.dumps(body).encode() if body is not None else None
+        if data is not None:
+            headers["content-type"] = "application/json"
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, route), data=data, headers=headers,
+                                     method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read().decode("utf-8") or "null")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8") or "null")
+
+    def ask(self, session, words=WORDS):
+        return self.call("/api/reorder/ask", {"words": words}, session)
+
+    def may(self, session):
+        return self.call("/api/status", session=session)[1]["dashboard"]["reorder"]
+
+    def lines(self, name):
+        out = []
+        for p in (os.path.join(self.home, name), os.path.join(self.home + "-private", name)):
+            if os.path.exists(p):
+                with open(p, encoding="utf-8") as f:
+                    out += [json.loads(x) for x in f if x.strip()]
+        return out
+
+
+class OneClick(Click):
+    def test_the_box_names_the_pages_words_and_yes_grants_that_session_only(self):
+        b = self.box(say=True)
+        mine, other = self.session(), self.session()
+        self.assertFalse(self.may(mine))
+        code, got = self.ask(mine)
+        self.assertEqual((code, got), (200, {"granted": True}))
+        text = b.asked[0][0]
+        self.assertIn('"%s"' % WORDS, text)
+        self.assertIn("Click No if you didn't just click on the Studio Lock page, or the words differ.", text)
+        self.assertIn("Yes lets that one page move waiting jobs in the line", text)
+        self.assertEqual(b.labels, ("No", "Yes"))
+        self.assertTrue(self.may(mine))
+        self.assertFalse(self.may(other))                   # another page (or a reload) asks again
+        self.assertFalse(self.may(None))
+        self.assertTrue(any("may reorder" in a.get("what", "") and "clicked Yes" in str(a.get("by"))
+                            for a in self.lines("audit.jsonl")))
+
+    def test_the_pending_move_goes_through_after_yes(self):
+        self.board(queue=[waiting("a@one", "first", 300), waiting("b@two", "second", 200)])
+        mine = self.session()
+        names = [j["name"] for j in self.call("/api/status", session=mine)[1]["waiting"]]
+        moved = list(reversed(names))
+        code, got = self.call("/api/order", {"keys": moved, "moved": moved[0]}, mine)
+        self.assertEqual((code, got["error"]), (403, "person"))
+        self.assertNotIn("terminal", got["text"])
+        self.box(say=True)
+        self.assertEqual(self.ask(mine)[0], 200)
+        code, got = self.call("/api/order", {"keys": moved, "moved": moved[0]}, mine)     # the same move, once more
+        self.assertEqual(code, 200, got)
+
+    def test_no_or_no_answer_grants_nothing_and_starts_the_pause(self):
+        for say in (False, None):
+            with self.subTest(say=say):
+                p = os.path.join(self.home, "mode-ask.json")
+                if os.path.exists(p):
+                    os.remove(p)
+                b = self.box(say=say)
+                mine = self.session()
+                code, got = self.ask(mine)
+                self.assertEqual(code, 403)
+                self.assertFalse(self.may(mine))
+                if say is False:                            # No (or the box's time ran out): the pause starts
+                    self.assertEqual(got["error"], "no")
+                    self.assertTrue(os.path.exists(p))
+                    code, got = self.ask(self.session())
+                    self.assertEqual((code, got["error"]), (429, "cooldown"))
+                    self.assertEqual(len(b.asked), 1)       # no second box
+                else:                                       # no screen at all: the console, and no pause
+                    self.assertEqual(got["error"], "no_screen")
+                    self.assertIn("dashboard --open --reorder", got["how"])
+                    self.assertFalse(os.path.exists(p))
+
+    def test_no_answer_in_time_is_a_no(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.box(say=True, hold=release)
+        with mock.patch.object(sl, "MODE_ASK_SECONDS", 0.2), mock.patch.object(sl, "MODE_ASK_MARGIN", 0.2):
+            code, got = self.ask(self.session())
+        self.assertEqual((code, got["error"]), (403, "no"))
+
+    def test_one_box_at_a_time(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        b = self.box(say=True, hold=release)
+        first, second = self.session(), self.session()
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=self.ask(first)))
+        t.start()
+        self.assertTrue(b.opened.wait(10))
+        code, got = self.ask(second, "red fox")
+        self.assertEqual((code, got["error"]), (409, "asking"))
+        self.assertFalse(self.may(second))
+        release.set()
+        t.join(30)
+        self.assertEqual(out["r"][0], 200)
+        self.assertTrue(self.may(first))
+        self.assertEqual(len(b.asked), 1)
+
+    def test_an_agent_without_the_persons_yes_is_refused(self):
+        self.board(queue=[waiting("a@one", "first", 300), waiting("b@two", "second", 200)])
+        mine = self.session()                              # the page's key and a session: all an agent can get
+        self.assertEqual(self.ask(mine)[1]["error"], "no_screen")   # STUDIO_LOCK_TESTING: no box, no Yes
+        names = [j["name"] for j in self.call("/api/status", session=mine)[1]["waiting"]]
+        self.assertEqual(self.call("/api/order", {"keys": names[::-1]}, mine)[0], 403)
+        self.assertEqual(self.call("/api/settings", {"views": ["overview"], "cards": [], "density": "roomy",
+                                                     "theme": "dark"}, mine)[0], 403)
+
+    def test_bad_words_an_unknown_session_and_the_lockdown_open_no_box(self):
+        b = self.box(say=True)
+        self.assertEqual(self.ask(self.session(), "green apple")[0], 400)
+        self.assertEqual(self.ask(self.session(), "blue owl extra")[0], 400)
+        self.assertEqual(self.ask("x" * 32)[0], 400)
+        self.assertEqual(self.ask(None)[0], 400)
+        with mock.patch.object(sl, "lockdown", lambda: {"time": "now"}):
+            self.assertEqual(self.ask(self.session())[0], 409)
+        self.assertEqual(b.asked, [])
+
+    def test_a_phone_page_cant_use_the_new_routes(self):
+        self.assertNotIn("/api/reorder/ask", sl.DASH_REMOTE_POST)
+        b = self.box(say=True)
+        port = free_port()
+        srv = sl.dashboard_server(sl.config_path(), port, TOKEN, {"on": False}, remote={"addr": "127.0.0.1"},
+                                  _loopback_for_tests=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        import urllib.error
+        import urllib.request
+        for route, body in (("/api/reorder/ask", {"words": WORDS}),):
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, route), data=json.dumps(body).encode(),
+                                         headers={"origin": "http://127.0.0.1:%d" % port, "host": "127.0.0.1:%d" % port,
+                                                  "content-type": "application/json", "x-studio-device": "d" * 40},
+                                         method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req, timeout=20)
+            self.assertEqual(e.exception.code, 403)
+        self.assertEqual(b.asked, [])
+
+    def test_a_grant_ends_with_its_page_and_only_a_few_are_kept(self):
+        s = sl.DashSessions()
+        sids = [s.new()[0] for _ in range(sl.DASH_BOX_GRANTS + 2)]
+        for x in sids:
+            self.assertTrue(s.grant(x))
+        self.assertFalse(any(s.granted(x) for x in sids[:2]))      # the oldest gave way
+        self.assertTrue(all(s.granted(x) for x in sids[2:]))
+        self.assertFalse(s.grant("y" * 32))
+        s.revoke()
+        self.assertFalse(any(s.granted(x) for x in sids))
+
+
+class Launch(Click):
+    def test_the_reorder_shortcut_opens_a_page_that_asks_where_a_box_can_open(self):
+        seen = []
+        with mock.patch.object(sl, "screen_can_ask", lambda: True), mock.patch.object(sl, "agent_here", lambda: None), \
+                mock.patch.object(sl, "dashboard_launch", lambda *a, **k: seen.append(k) or 0):
+            self.assertEqual(sl.dashboard_reorder_launch(sl.config_path(), self.port), 0)
+        self.assertEqual(seen[0]["at"], "#reorder")
+
+    def test_without_a_screen_it_keeps_the_typed_console(self):
+        seen = []
+        with mock.patch.object(sl, "screen_can_ask", lambda: False), mock.patch.object(sl, "agent_here", lambda: None), \
+                mock.patch.object(sl, "dashboard_launch", lambda *a, **k: seen.append(k) or 0), \
+                mock.patch.object(sl, "_open_browser", lambda *a: True):
+            code = sl.dashboard_reorder_launch(sl.config_path(), free_port(), ask=lambda prompt, secs: None)
+        self.assertEqual((code, seen), (1, []))
+
+    def test_the_page_never_sends_the_person_to_a_terminal_but_for_no_screen(self):
+        page = sl.DASHBOARD_HTML
+        for gone in ("type them into that window", "open Studio Lock reorder (see Let me reorder", "To change these, "
+                     "open Studio Lock reorder", "Shows how to open a page that may reorder"):
+            self.assertNotIn(gone, page)
+        js = page[page.index("let asking = null"):page.index("function row(text, detail")]
+        self.assertIn("no_screen", js)
+        self.assertNotIn("terminal", js.replace('d.error === "no_screen"', ""))
+        self.assertIn("terminal", sl.REORDER_NO_SCREEN)
+
+
+class LinuxScreen(unittest.TestCase):
+    def run_with(self, show_user, session, env_out="", run_ok=True):
+        outs = {"show-user": show_user, "show-session": session, "show-environment": env_out}
+
+        def fake(argv, **kw):
+            key = next(k for k in outs if k in argv)
+            return mock.Mock(returncode=0 if run_ok else 1, stdout=outs[key], stderr="")
+        uid = 4242
+        st = mock.Mock(st_uid=uid)
+        with mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "_system_tool", lambda n: n[0]), \
+                mock.patch.object(sl.os, "getuid", lambda: uid, create=True), \
+                mock.patch.object(sl.os, "stat", lambda p: st), mock.patch.object(sl.os.path, "isdir", lambda p: True), \
+                mock.patch.object(sl.os.path, "exists", lambda p: True), mock.patch.object(sl, "run_quiet", fake):
+            return sl._linux_screen_env()
+
+    def test_only_a_local_active_graphical_session_shows_the_box(self):
+        x11 = "Type=x11\nRemote=no\nActive=yes\nDisplay=:0\nUser=4242\n"
+        got = self.run_with("Display=2\n", x11)
+        self.assertEqual(got["DISPLAY"], ":0")
+        self.assertEqual(got["XDG_RUNTIME_DIR"], "/run/user/4242")
+        self.assertIsNone(self.run_with("Display=\n", x11))                       # no graphical session (SSH)
+        self.assertIsNone(self.run_with("Display=2\n", x11.replace("Remote=no", "Remote=yes")))
+        self.assertIsNone(self.run_with("Display=2\n", x11.replace("Active=yes", "Active=no")))
+        self.assertIsNone(self.run_with("Display=2\n", x11.replace("x11", "tty")))
+        self.assertIsNone(self.run_with("Display=2\n", x11, run_ok=False))
+
+    def test_the_display_is_this_computers_own(self):
+        way = "Type=wayland\nRemote=no\nActive=yes\nDisplay=\nUser=4242\n"
+        got = self.run_with("Display=3\n", way, "WAYLAND_DISPLAY=wayland-1\nDISPLAY=:1\n")
+        self.assertEqual((got["WAYLAND_DISPLAY"], got["DISPLAY"]), ("wayland-1", ":1"))
+        got = self.run_with("Display=3\n", way, "WAYLAND_DISPLAY=../../tmp/sock\nDISPLAY=evil.example:0\n")
+        self.assertEqual(got["WAYLAND_DISPLAY"], "wayland-0")
+        self.assertNotIn("DISPLAY", got)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -83,20 +83,20 @@ Choices saved before the four tabs get their new names by themselves):
   type a word back before anything changes. The page never does it itself, and a click never breaks the glass: a page
   can't prove a person pressed a button.
 - **Reordering the line:** drag a waiting job by its handle, or use its up and down arrows (or the arrow keys on its
-  handle). Only you can do this, never an agent. Open **Studio Lock reorder** from your Start menu, Applications or
-  applications menu (or type `python studio_lock.py dashboard --open --reorder` in your own terminal). A console
-  window opens and serves a fresh page, which opens in your browser. On that page's line (Overview), under "Let me
-  reorder", the page shows two words. The console tells you the page's address (`http://127.0.0.1:PORT/`): type the
-  words only if your browser's address bar shows exactly that address, not a look-alike such as `127.0.0.2` or
-  `localhost` or another port. Type those two words into the console and press Enter: that page may then
-  reorder the line while the console stays open (closing the console closes the page; it also closes after 30 minutes
-  unused). Only the first time the page loads does it get words: if it is loaded again before you answer (a reload,
-  another tab, or anything else asking for it), Studio Lock stops, grants nothing and says so in the console; start
-  Studio Lock reorder again. Don't reload that page. If the words don't match, Studio Lock closes the page and warns
-  you. The console refuses inside an agent and without a real terminal. In Auto a move is a nudge (Studio Lock puts
-  the job ahead and learns from it, like `priority nudge`); in My order your order is the line. High and Urgent jobs,
-  and jobs that waited over 30 minutes, still go first. It changes the order only, saved in your signed priorities
-  file. Only the reorder console can let a page reorder; no other dashboard can.
+  handle). Only you can do this, never an agent. Click **Let me reorder** (or just make the move): a Studio Lock box
+  opens on your own screen, the same Yes or No box as the switch, with No the default, and names two words the page
+  shows next to the button at that moment. Click Yes only if the words match and you just clicked on the page. That
+  one page may then reorder the line and save its settings until you close or reload it (a
+  reload, another tab or another browser asks again, with one click); the move or save you were making goes through
+  without doing it again. No, or no answer within 2 minutes, changes nothing, and the page can't ask again for a
+  minute. Only one box opens at a time: if a box you didn't ask for is already open, click No there. Nothing is ever
+  typed. The **Studio Lock reorder** shortcut (and `dashboard --open --reorder`) opens a page at the line, ready to
+  click. On a computer with no desktop session at all (a headless machine, or only SSH), no box can open: the page
+  says so, and `dashboard --open --reorder` in your own terminal is the reorder console of old, where you type the two
+  words its page shows (it refuses inside an agent and without a real terminal; don't reload that page). In Auto a
+  move is a nudge (Studio Lock puts the job ahead and learns from it, like `priority nudge`); in My order your order is
+  the line. High and Urgent jobs, and jobs that waited over 30 minutes, still go first. It changes the order only,
+  saved in your signed priorities file.
 - **Tooltips:** hover over, or move the keyboard focus to, any button, view, card heading, number or pill for a
   short explanation. Screen readers read the same text.
 - **Phone link:** off, or on with how many phones are paired. "Pair a phone" works on a dashboard started with
@@ -114,11 +114,12 @@ check on the switch. So other websites you visit can neither read it nor flip it
 `dashboard-page.json` in Studio Lock's home (readable by you alone), never in an environment or a command line.
 
 The key lets anyone on this computer who holds it (an agent too) look at the page and ask for less ("I'm using it",
-"Pause new jobs"). It never lets anyone reorder the line. Nothing over the web can start or answer that proof: only
-the console of your own reorder launch serves a page that can, the two words go only to that page's first load, and
-only what you type into that console counts. An agent that reads your files, or the list of running programs (the
-browser's command line), gets the page's key, not a grant; if it loads the page itself, the page stops before
-anything is granted.
+"Pause new jobs"). It never lets anyone reorder the line. Only your Yes in a Studio Lock box on your own screen lets a
+page reorder: the box names the two words the asking page shows, the grant goes to that one page load only, and
+nothing over the web can answer the box. An agent that reads your files, or the list of running programs (the
+browser's command line), gets the page's key, not a grant; if it asks with a page of its own, a box opens on your
+screen with words your page doesn't show: click No. With no screen at all, only what you type into your own reorder
+console counts.
 
 The same-user limit: agents run as you, so a program set on getting around Studio Lock could still reorder the line
 or change your settings. For example:
