@@ -9250,47 +9250,6 @@ def _local_get(port, route, token, timeout=2.0):
         return None, None
 
 
-def process_argv(pid):
-    """A process's arguments exactly, as a list, or None: /proc on Linux, the kernel's KERN_PROCARGS2 on macOS, the
-    command line split as Windows itself splits it."""
-    try:
-        pid = int(pid)
-        if IS_WIN:
-            import ctypes
-            from ctypes import wintypes
-            line = _win_cmdline(pid)
-            if not line:
-                return None
-            n = ctypes.c_int(0)
-            f = ctypes.windll.shell32.CommandLineToArgvW
-            f.restype = ctypes.POINTER(wintypes.LPWSTR)
-            got = f(wintypes.LPCWSTR(line), ctypes.byref(n))
-            if not got:
-                return None
-            try:
-                return [got[i] for i in range(n.value)]
-            finally:
-                ctypes.windll.kernel32.LocalFree(got)
-        if sys.platform == "darwin":
-            import ctypes
-            import ctypes.util
-            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-            mib, size = (ctypes.c_int * 3)(1, 49, pid), ctypes.c_size_t(0)      # CTL_KERN, KERN_PROCARGS2
-            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or not size.value:
-                return None
-            buf = ctypes.create_string_buffer(size.value)
-            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
-                return None
-            data = buf.raw[:size.value]
-            argc, rest = struct.unpack("i", data[:4])[0], data[4:]
-            rest = rest[rest.index(b"\0"):].lstrip(b"\0")                   # past the program's own path
-            return [x.decode("utf-8", "replace") for x in rest.split(b"\0")[:argc]]
-        with open("/proc/%d/cmdline" % pid, "rb") as f:
-            return [x.decode("utf-8", "replace") for x in f.read().split(b"\0")[:-1]]
-    except (OSError, ValueError, AttributeError, ImportError, struct.error):
-        return None
-
-
 PY_VALUE_FLAGS = ("-X", "-W", "-m", "-Q")
 
 
@@ -12231,8 +12190,8 @@ INTAKE_FLAG = {"mem_gb": "--mem", "gpu_mem_gb": "--gpu-mem", "minutes": "--minut
                "ready_by": "--ready-by", "agent": "--agent", "model": "--model", "effort": "--effort",
                "scope": "--scope", "tests": "--tests", "timeout_minutes": "--timeout"}
 # The size the agent chose (Dec 18, 2026; run size, watch-only): what part of the code it ran (--scope), how many
-# tests or targets it asked for (--tests), and its own time limit (--timeout, minutes). Recorded on the booking and
-# the finished run, read only by `insights`. No admission, order or width rule reads them, Studio Lock never stops a
+# tests or targets it asked for (--tests), and its own time limit (--timeout, minutes). Recorded on the ticket file
+# and the finished run (size_form), never on the line or a booking, and read only by `insights`. No admission, order or width rule reads them, Studio Lock never stops a
 # job at its --timeout, and they are never listed as missing in the intake reply.
 INTAKE_SIZE_FORM = ("scope", "tests", "timeout_minutes")
 INTAKE_SCOPES = ("file", "module", "package", "suite")
@@ -16048,9 +16007,13 @@ def prune_out_files():
             pass
 
 
-def ticket_read(tid):
-    """The agent has read a finished ticket's result (`ticket status` or `ticket log`): its log may go soon."""
+def ticket_read(tid, owner=None):
+    """The ticket's own agent (its owner) has read a finished ticket's result (`ticket status` or `ticket log`): its
+    log may go soon. Another agent or the person looking at it never starts that clock."""
     try:
+        t = read_ticket(tid)
+        if not t or not owner or t.get("owner") != owner:
+            return
         if not os.path.exists(ticket_file(tid, "read")):
             write_bytes_safe(ticket_file(tid, "read"))
     except (OSError, ValueError):
@@ -16709,6 +16672,14 @@ def parse_ready_by(text):
     return iso(t)
 
 
+def reader(a):
+    """Who is asking about a ticket: --owner, STUDIO_LOCK_OWNER, else the calling agent and folder (infer_owner)."""
+    try:
+        return getattr(a, "owner", None) or infer_owner()
+    except Exception:
+        return None
+
+
 def ticket_command(a, cfg):
     if a.action == "list":
         if getattr(a, "json", False):
@@ -16736,7 +16707,7 @@ def ticket_command(a, cfg):
             return 2
         say_ticket(d)
         if d["state"] not in TICKET_LIVE and not d.get("job_running"):
-            ticket_read(a.id)                           # its output goes 15 minutes from now (prune_ticket_logs)
+            ticket_read(a.id, reader(a))                # its output goes 15 minutes from now (prune_ticket_logs)
         return ticket_exit(d)
     if a.action == "log":
         text = log_bytes(a.id).decode("utf-8", "replace")
@@ -16756,7 +16727,7 @@ def ticket_command(a, cfg):
             lines = lines[-200:]
         print("\n".join(alias_text(x) if "studio_lock" in x else x for x in lines))   # Studio Lock's own lines
         if not ticket_job_running(a.id):
-            ticket_read(a.id)
+            ticket_read(a.id, reader(a))
         return 0
     t = read_ticket(a.id)
     me = getattr(a, "owner", None) or infer_owner()

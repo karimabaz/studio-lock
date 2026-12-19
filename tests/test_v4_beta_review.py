@@ -197,5 +197,36 @@ class AloneBelowTheFloor(ClaimBase):
                                                 dict(lv, pressure="critical"), {}, {"mode": "normal"}, m))
 
 
+class TicketReadOwner(Base):
+    """Only the ticket's own agent reading its result starts the 15-minute clock on its output."""
+
+    def test_another_reader_never_starts_the_clock(self):
+        self.in_home()
+        tid = "t00000cd1"
+        sl.write_json(sl.ticket_file(tid), {"id": tid, "state": "done", "owner": "a", "job": "j",
+                                             "created": sl.iso(), "host": socket.gethostname()})
+        write(sl.ticket_file(tid, "log"))
+        sl.ticket_read(tid, "b")
+        sl.ticket_read(tid)
+        self.assertFalse(os.path.exists(sl.ticket_file(tid, "read")))
+        self.cli("ticket", "status", tid, "--owner", "b")
+        self.cli("ticket", "log", tid, "--owner", "b")
+        self.assertFalse(os.path.exists(sl.ticket_file(tid, "read")))
+        self.cli("ticket", "status", tid, "--owner", "a")
+        self.assertTrue(os.path.exists(sl.ticket_file(tid, "read")))
+
+
+class OneProcessArgv(unittest.TestCase):
+    def test_process_argv_is_defined_once_and_reads_this_process(self):
+        with open(sl.__file__, encoding="utf-8") as f:
+            self.assertEqual(len(re.findall(r"^def process_argv\(", f.read(), re.M)), 1)
+        got = sl.process_argv(os.getpid())
+        if sys.platform.startswith("linux"):
+            with open("/proc/self/cmdline", "rb") as f:
+                self.assertEqual(got, [x.decode() for x in f.read().split(b"\0")[:-1]])
+        elif got is not None:
+            self.assertTrue(got)
+
+
 if __name__ == "__main__":
     unittest.main()

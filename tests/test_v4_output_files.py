@@ -123,7 +123,7 @@ class TicketLogs(Base):
         kept = sl.ticket_file("t000000a4", "log") + ".1"
         write(kept)
         for tid in ("t000000a2", "t000000a3"):
-            sl.ticket_read(tid)
+            sl.ticket_read(tid, "a")
         age(sl.ticket_file("t000000a2", "read"), sl.OUTPUT_READ_SECONDS + 30)
         for p in (old, kept, old_live, old_job):
             age(p, sl.OUTPUT_KEEP_SECONDS + 60)
@@ -149,12 +149,12 @@ class TicketLogs(Base):
         code, out = self.cli("start", "--owner", "a", "--", *self.py("print('the job printed this')"))
         tid = self.ticket_id(out)
         for _ in range(4):
-            code, out = self.cli("ticket", "status", tid, "--wait", "40")
+            code, out = self.cli("ticket", "status", tid, "--wait", "40", "--owner", "a")
             if code != 75:
                 break
         self.assertEqual(code, 0, out)
         self.assertTrue(os.path.exists(sl.ticket_file(tid, "read")))
-        code, out = self.cli("ticket", "log", tid)                   # still there right after
+        code, out = self.cli("ticket", "log", tid, "--owner", "a")   # still there right after
         self.assertIn("the job printed this", out)
         age(sl.ticket_file(tid, "read"), sl.OUTPUT_READ_SECONDS + 30)
         sl.prune_ticket_logs()
