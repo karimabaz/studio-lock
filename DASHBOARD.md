@@ -14,12 +14,16 @@ python studio_lock.py dashboard --open
 Either way Studio Lock starts a fresh page of its own in the background (no window) and opens it in your browser; the
 command returns at once. Use `--port` for another port.
 
-**Nothing to keep open.** The page's port opens when someone asks for the dashboard (you, or an agent with
-`studio_lock dashboard`), only on this computer (127.0.0.1), and closes by itself after 30 minutes unused. A tab you
-opened keeps your page open (it checks in every few seconds, and every five minutes while the tab is in the
-background); a reload counts as a new page, so after a reload your page closes 30 minutes after its last use by the
-tab you opened from Studio Lock. If it closed, the page says so: click Studio Lock again. What the page writes goes to
-`dashboard.log` in Studio Lock's home.
+**Nothing to keep open, and always on.** The page's port opens when someone asks for the dashboard (you, or an agent
+with `studio_lock dashboard`), only on this computer (127.0.0.1), and by default it stays available while Studio Lock
+runs: a tab you leave open keeps working. After the computer sleeps it carries on; when its page process starts again
+on a new version of Studio Lock it keeps its address and key, and the tab reloads itself if the page's own code
+changed, then asks again with one click before it reorders. After a restart of the computer, the background service
+reopens the background page that was open (same address and key) when it starts at login. A computer where nobody
+ever opened the dashboard still opens no port. To have it close when unused, open **Customize** and pick "Close the
+dashboard when I'm not using it": after 30 minutes, 2 hours or 8 hours with no visit (it opens again when you click
+Studio Lock). Changing it needs the same one-click Yes as reordering. While the page can't be reached it says
+"Reconnecting..." and picks up on its own. What the page writes goes to `dashboard.log` in Studio Lock's home.
 
 `studio_lock dashboard` without `--open` (what agents and your own dashboards use) prints the address of a background
 page: one already open (only after checking that Studio Lock's own page process serves it), one the background service
@@ -150,8 +154,8 @@ an agent running as you, which can edit your files. These checks keep honest age
 visible in the History tab and `audit.jsonl`; they are not a wall against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
-Nothing sent anywhere. The page listens only on this computer (127.0.0.1), only when someone asks for it, and closes
-after 30 minutes unused; the background service opens no port of its own, except one: once you pair a phone's browser
+Nothing sent anywhere. The page listens only on this computer (127.0.0.1), from when someone asks for it while Studio
+Lock runs (or until unused for the time you chose in Customize); the background service opens no port of its own, except one: once you pair a phone's browser
 ("Open on your phone"), the service or the page also serves the page on this computer's private Tailscale address
 only, port 47824, to paired phones only (each request needs that phone's key; see SECURITY.md). Turn on Phone
 link to see Studio Lock in B7 Launcher: encrypted, on your own network, and only with phones you pair. While the

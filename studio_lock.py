@@ -8363,10 +8363,12 @@ WHY_WORDS = {"presence": "it waits while you are at the computer and the process
              "sandbox_cache_after": "a module was missing because an earlier install hit a blocked cache"}
 DASH_VIEWS = ("overview", "insights", "recommendations", "history")   # the four tabs (Karim, Dec 17)
 DASH_CARDS = ("bench", "running", "line", "devices", "agents", "week", "phone")
-DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system"}
+DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system",
+                "close_after": 0}
 DASH_FLOOR = {"views": ["overview"], "cards": ["running", "line"]}
 DASH_OLD_NAMES = {"now": "overview", "queue": "overview", "why": "history", "cleanup": "insights", "waiting": "line"}
-DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark")}
+DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark"),
+                "close_after": (0, 30, 120, 480)}   # DASH_CLOSE_CHOICES: minutes unused, 0 never
 WHY_KINDS = ("reorder", "busy", "claimed", "released", "guard_pause", "priority_pause", "cleanup", "mode", "break_glass",
              "restore", "down", "up", "ticket_canceled")
 WHY_FIELDS = ("time", "kind", "owner", "job", "outcome", "mode", "by", "resource", "held_minutes", "waited_minutes",
@@ -8495,7 +8497,8 @@ def _dashboard_reorder(b, keys, moved):
 
 def dashboard_settings_check(d):
     """The person's dashboard choices in their one small shape, or None: which views and cards show and in what
-    order, compact or roomy, light, dark or the system's. Nothing else is ever kept."""
+    order, compact or roomy, light, dark or the system's, and whether the page closes when unused (close_after,
+    minutes; 0 never). Nothing else is ever kept."""
     if not isinstance(d, dict) or set(d) - set(DASH_DEFAULT):
         return None
     out = json.loads(json.dumps(DASH_DEFAULT))
@@ -8514,7 +8517,7 @@ def dashboard_settings_check(d):
             return None
         out[k] = list(v)
     for k, known in DASH_CHOICES.items():
-        if d.get(k, out[k]) not in known:
+        if d.get(k, out[k]) not in known or isinstance(d.get(k), bool):
             return None
         out[k] = d.get(k, out[k])
     if not set(DASH_FLOOR["views"]) <= set(out["views"]) or not set(DASH_FLOOR["cards"]) <= set(out["cards"]):
@@ -8841,7 +8844,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
         bind, hosts_ok = "127.0.0.1", ("127.0.0.1:%d" % port, "localhost:%d" % port)
         origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
     cmd, where = ("python studio_lock.py", "") if remote else dashboard_command()   # a phone's page: no local path
-    page = DASHBOARD_HTML.replace("__TOKEN__", "" if remote else token).replace("__VERSION__", __version__).replace(
+    page = DASHBOARD_HTML.replace("__BUILD__", dash_build()).replace("__TOKEN__", "" if remote else token).replace(
+        "__VERSION__", __version__).replace(
         "__COMMAND__", json.dumps(cmd).replace("<", "\\u003c")).replace(
         "__WHERE__", json.dumps(where)).replace("__REMOTE__", "true" if remote else "false")
     phone = phone or (None if remote else _DASH_PHONE.get(port))
@@ -8958,7 +8962,9 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if route == "/api/status":
                 try:
                     return self.send(200, json.dumps(dict(alias_doc(snapshot(load_config(cfg_path))), dashboard={
-                        "reorder": may_reorder(self.headers), "terminal": bool(person["on"])})))
+                        "reorder": may_reorder(self.headers), "terminal": bool(person["on"]), "build": dash_build(),
+                        "session": True if remote is not None else sessions.known(
+                            self.headers.get("x-studio-session"))})))
                 except BoardError as e:
                     return self.send(503, json.dumps({"error": str(e)}))
             if route == "/api/history":
@@ -8993,6 +8999,13 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
             if route == "/api/settings":
                 return self.send(200, json.dumps(dashboard_settings()))
+            if route == "/api/session" and remote is None:   # an open tab whose page process started again (new
+                if sessions.checks:                     # code, or after the computer slept): a fresh session, as a
+                    return self.send(409, '{"error":"reload"}')   # page load would get; never on a reorder console
+                sid, _ = sessions.new()
+                if sid is None:
+                    return self.send(429, '{"error":"too many page loads; wait a minute"}')
+                return self.send(200, json.dumps({"session": sid}))
             if route == "/api/projects":                # the project priorities (this computer's page only)
                 return self.send(200, json.dumps(dashboard_projects()))
             if route == "/api/phone":
@@ -9374,9 +9387,17 @@ def dashboard(cfg_path, port, open_browser):
 # two words, shown only in that page; any other load before the answer stops everything. The person types the two
 # words into the console; that one answer grants that one session, and anything else closes the page and revokes
 # everything. The page lives while the console stays open (or until 30 minutes unused). The port opens when someone
-# (the person or an agent) asks for the dashboard, only on 127.0.0.1, and closes after DASH_IDLE_SECONDS unused.
+# (the person or an agent) asks for the dashboard, only on 127.0.0.1.
+#
+# Always on (Dec 19, 2026): by default the page stays available while Studio Lock runs, and an open tab keeps
+# working (the service opens it at login on its last address and key, a page process on new code keeps them, and the
+# page reloads itself when its own code changed). The person may choose "Close the dashboard when I'm not using it"
+# (30 minutes, 2 hours or 8 hours) in Customize; the setting is the page's own (dashboard-settings.json), changed only
+# with their one-click proof. Being always on keeps every other check: only 127.0.0.1, the page's key on every
+# request, the host and origin checks, and sessions; the key never leaves Studio Lock's private files.
 
-DASH_IDLE_SECONDS = 30 * 60
+DASH_IDLE_SECONDS = 30 * 60     # the old fixed idle close; now only the shortest choice below
+DASH_CLOSE_CHOICES = (0, 30, 120, 480)  # minutes unused before the page closes; 0: never (always on, the default)
 DASH_PAGE = "dashboard-page.json"           # private: a background page agents may reuse (never a launch's)
 DASH_LAUNCH = "dashboard-launch.json"       # private: the pages launches opened, closed by a later launch
 DASH_WANT = "dashboard-want.json"           # the service is asked to open the page (holds no secret)
@@ -9393,15 +9414,38 @@ CHECK_WORDS = ("acorn", "badge", "cabin", "daisy", "eagle", "fern", "garnet", "h
                "yarrow", "zinnia", "anchor", "bramble", "cobalt", "dune", "ember", "flint", "glacier")
 
 
+_DASH_CLOSE = {}
+
+
 def dash_idle_seconds():
-    """DASH_IDLE_SECONDS; a test in a throwaway home may make it shorter (STUDIO_LOCK_DASH_IDLE)."""
+    """How long the page may go unused before it closes: never (math.inf, the default), or the person's choice in
+    Customize ("close_after", minutes). Read again at most every 5 seconds. A test in a throwaway home may set its own
+    (STUDIO_LOCK_DASH_IDLE)."""
     v = os.environ.get("STUDIO_LOCK_DASH_IDLE")
     if v and os.environ.get("STUDIO_LOCK_TESTING") == "1" and _throwaway_home():
         try:
             return max(1.0, float(v))
         except ValueError:
             pass
-    return DASH_IDLE_SECONDS
+    t = time.monotonic()
+    if _DASH_CLOSE and 0 <= t - _DASH_CLOSE["t"] < 5 and _DASH_CLOSE.get("home") == home_dir():
+        return _DASH_CLOSE["v"]
+    try:
+        mins = dashboard_settings().get("close_after") or 0
+    except Exception:
+        mins = 0
+    out = mins * 60.0 if mins in DASH_CLOSE_CHOICES and mins else math.inf
+    _DASH_CLOSE.update(t=t, v=out, home=home_dir())
+    return out
+
+
+def dash_close_text():
+    """How long a page stays, in the person's words, for the lines the launch commands print."""
+    secs = dash_idle_seconds()
+    if secs == math.inf:
+        return "It stays open while Studio Lock runs"
+    words = {30: "30 minutes", 120: "2 hours", 480: "8 hours"}.get(int(secs // 60)) or fmt_minutes(secs / 60)
+    return "It closes by itself after %s unused (your choice in Customize)" % words
 
 
 def _throwaway_home():
@@ -9830,7 +9874,7 @@ class DashPage:
     def __init__(self, cfg_path, port, token, by, person=None, phone=None, idle=None, record=True):
         self.cfg_path, self.port, self.token, self.by = cfg_path, port, token, by
         self.person = person if person is not None else {"on": False}
-        self.phone, self.idle_after = phone, idle if idle is not None else dash_idle_seconds()
+        self.phone, self.idle_after = phone, idle         # None: the person's choice (dash_idle_seconds), read live
         self.record = record
         self.ended = threading.Event()
         self.sessions = DashSessions(checks=by == "reorder", on_stop=self.ended.set)
@@ -9842,7 +9886,8 @@ class DashPage:
             self.last = time.time()
 
     def idle(self):
-        return self.ended.is_set() or bool(self.sessions.stopped) or time.time() - self.last > self.idle_after
+        limit = self.idle_after if self.idle_after is not None else dash_idle_seconds()
+        return self.ended.is_set() or bool(self.sessions.stopped) or time.time() - self.last > limit
 
     def open(self):
         if getattr(self.phone, "web", None) is not None:
@@ -9989,9 +10034,8 @@ def dashboard_launch(cfg_path, port, wait=25.0, opener=None, at=""):
     write_json(path(DASH_LAUNCH), {"pages": keep + [rec]})
     url = "http://127.0.0.1:%d/?t=%s" % (port, key)
     shown = _open_browser(url + at, opener)
-    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it. It closes by itself after %d minutes "
-          "unused. Nothing to keep open.)" % (url, "opened in your browser" if shown else
-                                              "open this address in your browser", DASH_IDLE_SECONDS // 60))
+    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it. %s. Nothing to keep open.)" % (
+        url, "opened in your browser" if shown else "open this address in your browser", dash_close_text()))
     sys.stdout.flush()
     return 0
 
@@ -10063,9 +10107,8 @@ def dashboard_reorder_launch(cfg_path, port, opener=None, ask=None, hold=None):
         url = "http://127.0.0.1:%d/?t=%s" % (port, key)
         shown = _open_browser(url, opener)
         print("Your Studio Lock page is at http://127.0.0.1:%d/ (%s). Keep this window open while you reorder: "
-              "closing it closes that page (it also closes after %d minutes unused).\n" % (
-                  port, "opened in your browser" if shown else "open %s in your browser" % url,
-                  DASH_IDLE_SECONDS // 60))
+              "closing it closes that page.\n" % (port, "opened in your browser" if shown else
+                                                  "open %s in your browser" % url))
         sys.stdout.flush()
         prompt = REORDER_PROMPT % port
         typed = ask(prompt, DASH_TYPE_SECONDS) if ask else _ask_until(prompt, DASH_TYPE_SECONDS, page.ended)
@@ -10145,23 +10188,28 @@ def dashboard_open(cfg_path, port, wait=25.0):
             " (port %d may be in use: try --port)" % port if "in use" in tail or "Errno 98" in tail or
             "10048" in tail else "", ("Its log says:\n" + tail) if tail else ""))
         return 1
-    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it, and only with this key. It closes by "
-          "itself after %d minutes unused. Nothing to keep open.)" % (url, how, DASH_IDLE_SECONDS // 60))
+    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it, and only with this key. %s. Nothing to "
+          "keep open.)" % (url, how, dash_close_text()))
     sys.stdout.flush()
     return 0
 
 
 def dashboard_serve(cfg_path, port, launched=False):
-    """`dashboard --serve`: a background page process. It serves the page until it has been unused for
-    DASH_IDLE_SECONDS, then ends. A launched one (--launched) gets its key through its standard input from the launch
-    that started it. It never carries a grant: only a reorder console's own page can."""
+    """`dashboard --serve`: a background page process. It serves the page while Studio Lock runs (or, by the person's
+    choice, until unused for that long: dash_idle_seconds), and on a new version of this file it starts again on the
+    new code with the same address and key, so an open tab carries on. A launched one (--launched) gets its key
+    through its standard input from the launch that started it (after such a restart, from the private hand-over
+    file, as a background page does)."""
     _streams_ok()
     if launched:
-        got = _recv(sys.stdin.buffer if sys.stdin else None, 10)
+        kept = _dashboard_key_kept()
+        got = {"key": kept} if kept else _recv(sys.stdin.buffer if sys.stdin else None, 10)
         if not got or not KEY_RE.match(str(got.get("key"))):
             print("studio_lock: a launched page got no key from its launch; it ends.", flush=True)
             return 1
         token = got["key"]
+        if kept:                                        # restarted on new code: the launch's record names this
+            _launch_record_moved(port, token)           # process now, so a later launch still closes it
     else:
         if dashboard_live():
             return 0                                    # another one won the race
@@ -10187,8 +10235,6 @@ def dashboard_serve(cfg_path, port, launched=False):
                     machine_tick(_cfg_quiet(cfg_path))  # the machine rollup (once a minute, in a thread of its own)
                 except Exception:
                     _MACHINE["t"] = time.time()         # watch-only: never ends the page
-            if launched:
-                continue                                # a launch's page is never restarted
             try:
                 changed = script_changed()
             except Exception:
@@ -10208,13 +10254,40 @@ def dashboard_serve(cfg_path, port, launched=False):
     except KeyboardInterrupt:
         pass
     finally:
-        page.close("closed after %d minutes unused" % (DASH_IDLE_SECONDS // 60) if page.idle() else "closed")
+        page.close("closed after %s unused" % fmt_minutes(dash_idle_seconds() / 60) if page.idle() and
+                   dash_idle_seconds() != math.inf else "closed")
         _DASH_PHONE.pop(port, None)
         phone.stop()
     return 0
 
 
 DASH_LAST = []
+_DASH_BUILD = []
+
+
+def dash_build():
+    """A short id of the page's own code: an open tab whose server came back on new code reloads itself."""
+    if not _DASH_BUILD:
+        import hashlib
+        _DASH_BUILD.append(hashlib.sha256(DASHBOARD_HTML.encode("utf-8")).hexdigest()[:16])
+    return _DASH_BUILD[0]
+
+
+def _launch_record_moved(port, key):
+    """A launched page restarted on new code (on Windows as a new process): its entry in the launches' record names
+    this process, so the next `dashboard --open` still closes it (page_process_ok checks it as before)."""
+    try:
+        with BoardLock(path("dashboard-launch.lock"), wait=5):
+            d = _read_json(path(DASH_LAUNCH)) or {}
+            pages = d.get("pages") if isinstance(d.get("pages"), list) else []
+            me = os.getpid()
+            for x in pages:
+                if isinstance(x, dict) and x.get("port") == port and x.get("key") == key and \
+                        x.get("host") == socket.gethostname():
+                    x.update(pid=me, start=pid_start(me))
+            write_json(path(DASH_LAUNCH), {"pages": pages})
+    except (BoardError, OSError):
+        pass
 
 
 def _cfg_quiet(cfg_path):
@@ -10234,9 +10307,15 @@ class ServicePage:
         self.cfg_path, self.page, self.web = cfg_path, None, web
 
     def resume(self, was_pid):
-        """After the service restarted on new code: the page it had open, with the same address and key."""
+        """After the service restarted on new code: the page it had open, with the same address and key. With the
+        dashboard always on (the default), also the background page that was open when the computer last went down
+        (its process is gone, its record is still there), on its address and key, so a tab left open reconnects. A
+        computer where nobody ever opened the dashboard has no such record, and the service opens no port."""
         d = dash_page_record()
         if d and d.get("by") == "service" and str(d.get("pid")) in (str(was_pid), str(os.getpid())):
+            self.open(d["port"], d["key"])
+        elif d and dash_idle_seconds() == math.inf and isinstance(d.get("port"), int) and \
+                1024 <= d["port"] < 65536 and not page_process_ok(d) and _port_free(d["port"]):
             self.open(d["port"], d["key"])
 
     def open(self, port, token=None):
@@ -10262,7 +10341,7 @@ class ServicePage:
             elif fresh:
                 self.page.touch()
         if self.page is not None and self.page.idle():
-            self.close("closed after %d minutes unused" % (DASH_IDLE_SECONDS // 60))
+            self.close("closed after %s unused" % fmt_minutes(dash_idle_seconds() / 60))
 
     def close(self, why="closed"):
         if self.page is not None:
@@ -31620,6 +31699,7 @@ nav .gear { margin-left: auto; }
 .cmd button { border: 0; border-radius: 9px; padding: 6px 12px; min-height: 36px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
 .note { color: var(--soft); font-size: 14px; margin-top: 10px; }
 .split { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+.fs-note { margin: 0 0 6px; }
 .projprio { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
 .projprio h3 { margin: 0 0 2px; font-size: 16px; }
 .projprio .rows > li { align-items: center; }
@@ -31897,7 +31977,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
     <svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile" width="64" height="64" rx="15"/><rect x="10" y="17" width="29" height="7" rx="3.5" fill="#F2B230"/><rect x="10" y="28.5" width="19" height="7" rx="3.5" fill="#2BB3A9"/><rect x="10" y="40" width="25" height="7" rx="3.5" fill="#F07B5A"/><rect x="45" y="13" width="7" height="38" rx="3.5" fill="#F4F2EF"/></svg>
     <div><h1>Studio Lock</h1><div class="by">by B7</div><p id="host" data-tip="This computer's name, its processor cores and its memory.">Connecting to this computer...</p></div>
   </div>
-  <span class="pulse" id="pulse" data-tip="Green and pulsing: fresh data every few seconds. Red: the last update is old, or the page closed after 30 minutes unused."><i></i><span id="updated">Live</span></span>
+  <span class="pulse" id="pulse" data-tip="Green and pulsing: fresh data every few seconds. Red: the last update is old; the page reconnects by itself."><i></i><span id="updated">Live</span></span>
   <div class="modes" role="group" aria-label="The person at this computer">
     <button type="button" data-mode="normal" aria-pressed="true" data-tip="Agents share this computer as usual. Switching back to this asks you in a Studio Lock box on your own screen.">Share it</button>
     <button type="button" data-mode="using" aria-pressed="false" data-tip="You are using the computer: only light jobs start. Running jobs keep going. The page asks before it switches.">I'm using it</button>
@@ -32038,6 +32118,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
   <fieldset><legend>Cards on Overview, in order</legend><div id="pc"></div></fieldset>
   <fieldset><legend>Spacing</legend><div class="opt"><input type="radio" name="density" id="d-roomy" value="roomy"><label for="d-roomy">Roomy</label></div><div class="opt"><input type="radio" name="density" id="d-compact" value="compact"><label for="d-compact">Compact</label></div></fieldset>
   <fieldset><legend>Colors</legend><div class="opt"><input type="radio" name="theme" id="t-system" value="system"><label for="t-system">Follow the system</label></div><div class="opt"><input type="radio" name="theme" id="t-light" value="light"><label for="t-light">Light</label></div><div class="opt"><input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark">Dark</label></div></fieldset>
+  <fieldset id="close-box"><legend>Close the dashboard when I'm not using it</legend><p class="note fs-note">Off: the dashboard stays available while Studio Lock runs, and an open tab keeps working. On: it closes after no visit for the time you pick, and opens again when you click Studio Lock.</p><div class="opt"><input type="radio" name="close_after" id="c-0" value="0"><label for="c-0">Off (always on)</label></div><div class="opt"><input type="radio" name="close_after" id="c-30" value="30"><label for="c-30">After 30 minutes</label></div><div class="opt"><input type="radio" name="close_after" id="c-120" value="120"><label for="c-120">After 2 hours</label></div><div class="opt"><input type="radio" name="close_after" id="c-480" value="480"><label for="c-480">After 8 hours</label></div></fieldset>
   <p class="note" id="prefs-where">Kept on this computer only, in Studio Lock's own folder.</p>
   <p class="bad" id="prefs-err" role="alert"></p>
   <div class="actions"><button type="button" class="btn" id="prefs-cancel" data-tip="Close without saving.">Cancel</button><button type="submit" class="btn primary" data-tip="Keep these choices for this page, on this computer only.">Save</button></div>
@@ -32045,7 +32126,8 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 
 <script>
 "use strict";
-const TOKEN = "__TOKEN__", SESSION = "__SESSION__", CHECK = "__CHECK__";   /* this page's own session and check code: in memory only */
+const TOKEN = "__TOKEN__", CHECK = "__CHECK__", BUILD = "__BUILD__";   /* this page's own key, check code and code id: in memory only */
+let SESSION = "__SESSION__";   /* this page's session; a new one if its page process started again */
 const PAIR_WORDS = [["blue", "green", "orange", "purple", "red", "yellow", "silver", "gold"], ["fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"]];   /* PAIR_TAG_WORDS */
 const VIEWS = { overview: "Overview", insights: "Insights", recommendations: "Recommendations", history: "History" };
 const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock could change in its own rules, ranked, each with the size it measured.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
@@ -32493,15 +32575,21 @@ function render(s) {
   if (view === "overview") renderOverview(s);
 }
 let gone = false;
+async function renewSession() {
+  try { const r = await api("/api/session"); if (r.ok) SESSION = (await r.json()).session; } catch (e) { /* tried again on the next tick */ }
+}
 async function tick() {
   if (REMOTE && !DEVICE) return;
   try {
     const r = await api("/api/status"); if (!r.ok) throw new Error(r.status);
-    render(await r.json()); lastOk = Date.now(); gone = false;
+    const s = await r.json();
+    if (!REMOTE && s.dashboard && s.dashboard.build && s.dashboard.build !== BUILD && !CHECK) { location.reload(); return; }   /* back on new code */
+    if (!REMOTE && s.dashboard && s.dashboard.session === false && !CHECK) await renewSession();   /* the page process started again */
+    render(s); lastOk = Date.now(); gone = false;
   } catch (e) { gone = e instanceof TypeError; /* keep the last picture; the pulse shows it's stale */ }
   const age = (Date.now() - lastOk) / 1000;
   $("pulse").className = "pulse" + (age > 15 ? " stale" : "");
-  $("updated").textContent = lastOk ? (age > 15 ? (gone ? "Closed: open Studio Lock again" : "Last update " + Math.round(age) + " s ago") : "Live") : "Waiting for data";
+  $("updated").textContent = lastOk ? (age > 15 ? (gone ? (age > 180 ? "Studio Lock isn't running. This page reconnects when it starts" : "Reconnecting...") : "Last update " + Math.round(age) + " s ago") : "Live") : "Waiting for data";
 }
 
 function show(v) {
@@ -32554,15 +32642,17 @@ function openPrefs() {
   draft = JSON.parse(JSON.stringify(SETTINGS));
   orderList($("pv"), VIEWS, "views"); orderList($("pc"), CARDS, "cards");
   $("d-" + draft.density).checked = true; $("t-" + draft.theme).checked = true; $("prefs-err").textContent = "";
+  ($("c-" + (draft.close_after || 0)) || $("c-0")).checked = true; $("close-box").hidden = REMOTE;
   $("prefs").showModal();
 }
 $("prefs-cancel").addEventListener("click", () => $("prefs").close());
 $("prefs-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const f = $("prefs-form");
-  const body = { views: draft.views, cards: draft.cards, density: f.density.value, theme: f.theme.value };
+  const body = { views: draft.views, cards: draft.cards, density: f.density.value, theme: f.theme.value, close_after: Number(f.close_after.value || 0) };
   if (!body.views.length) { $("prefs-err").textContent = "Keep at least one tab."; return; }
   if (REMOTE) {   /* a phone keeps its own look, in its own browser */
+    delete body.close_after;
     try { localStorage.setItem("studio-lock-look", JSON.stringify(body)); } catch (e) { /* the look still applies until the page reloads */ }
     Object.assign(SETTINGS, body); layout(); $("prefs").close(); toast("Saved on this phone."); return;
   }

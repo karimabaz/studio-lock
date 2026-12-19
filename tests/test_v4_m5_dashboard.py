@@ -102,7 +102,7 @@ class Views(Page):
             code, body = self.http(route)
             self.assertEqual(code, 200, body)
         self.assertEqual(json.loads(self.http("/api/status")[1])["dashboard"],
-                         {"reorder": False, "terminal": False})
+                         {"reorder": False, "terminal": False, "build": sl.dash_build(), "session": False})
         got = json.loads(self.http("/api/cleanup")[1])
         self.assertIsInstance(got["leaks"], list)
         self.assertIsNone(got["disk"])                                 # the disk is looked at only when asked
@@ -171,7 +171,7 @@ class Settings(Page):
     def test_choices_are_checked_and_kept_private(self):
         self.person["on"] = True
         good = {"views": ["history", "overview"], "cards": ["line", "bench", "running"], "density": "compact",
-                "theme": "dark"}
+                "theme": "dark", "close_after": 120}
         code, body = self.http("/api/settings", good)
         self.assertEqual(code, 200, body)
         p = os.path.join(self.home + "-private", "dashboard-settings.json")
