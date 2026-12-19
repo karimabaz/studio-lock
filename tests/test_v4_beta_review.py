@@ -24,7 +24,10 @@ WIN = {"npm": "C:/nodejs/npm.CMD", "npx": "C:/nodejs/npx.cmd", "yarn": "C:/nodej
 
 def old(p, seconds=30 * 86400):
     when = time.time() - seconds
-    os.utime(p, (when, when), follow_symlinks=False)
+    if os.path.islink(p):                               # the link itself (Windows' utime can't: links are skipped)
+        os.utime(p, (when, when), follow_symlinks=False)
+    else:
+        os.utime(p, (when, when))
 
 
 def write(p, data=b"x\n"):
@@ -51,7 +54,8 @@ class WindowsRun(unittest.TestCase):
                              '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c "C:\\nodejs\\npm.CMD ^"test^""')
             self.assertEqual(sl.job_argv(["./gradlew", "assembleDebug"]),
                              '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c "C:\\w\\app\\gradlew.BAT ^"assembleDebug^""')
-        self.assertEqual(sl.job_argv(["npm", "test"]), ["npm", "test"])           # macOS and Linux: unchanged
+        if os.name != "nt":
+            self.assertEqual(sl.job_argv(["npm", "test"]), ["npm", "test"])       # macOS and Linux: unchanged
 
     def test_cmd_metacharacters_are_escaped_as_cross_spawn_escapes_them(self):
         self.assertEqual(sl.win_escape_argument("a&b"), '^"a^&b^"')

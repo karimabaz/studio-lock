@@ -21,6 +21,20 @@ from test_v4_m3 import sl  # noqa: E402
 from test_v4_m5_setup import SetupBase  # noqa: E402
 
 HOW = sl.route_how(sl.SCRIPT_FILE, True)
+
+if os.name == "nt":
+    # On Windows the hook rewrites only programs that resolve to a real .exe (route_win_exe); a runner's npm, pnpm
+    # and yarn are .cmd files, and cargo or make may be missing. Empty stand-ins named .exe come first on PATH for
+    # these tests (and the hook processes they start), so the fixtures below are rewritten on every system. The
+    # hook only looks programs up, never starts them. BetaReview tests Windows' own rule with its own lookups.
+    _EXES = tempfile.mkdtemp(prefix="studio-lock-hook-exes-")
+    for _name in ("npm", "npx", "pnpm", "yarn", "bun", "cargo", "make", "mvn", "pytest", "tsc", "vitest", "jest",
+                  "ollama", "ffmpeg", "xcodebuild", "gradle", "go", "dotnet", "blender", "comfyui", "llama-server",
+                  "flutter", "uv"):
+        open(os.path.join(_EXES, _name + ".exe"), "wb").close()
+    os.environ["PATH"] = _EXES + os.pathsep + os.environ.get("PATH", "")
+    import atexit
+    atexit.register(shutil.rmtree, _EXES, True)
 NO_HOOK_ENV = ("STUDIO_LOCK_HOOK", "TERMINAL_ENV", "HERMES_HOME", "OPENCLAW_STATE_DIR", "CURSOR_VERSION", "CLAUDECODE")
 
 # hook inputs as each tool documents them (docs/HOOKS.md), with fields Studio Lock must never use
