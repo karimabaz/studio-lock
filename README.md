@@ -178,6 +178,23 @@ so you can see who has what.
 **3. Watch it work:** `python studio_lock.py dashboard --open`, or put it on your own dashboard with the AI prompt in
 [DASHBOARD.md](DASHBOARD.md).
 
+**Or with no terminal at all (version 4), three steps:**
+
+- **Windows:** 1. Install Python from python.org (it makes .py files open with Python). 2. Download `studio_lock.py`
+  into `C:\StudioLock`. 3. Double-click it and click Yes in the Studio Lock box: it sets itself up for you only (your
+  agent tools' hooks, the Start menu shortcuts, the background service, no administrator) and opens the dashboard.
+- **Mac:** 1. Install Python from python.org (it brings Python Launcher). 2. Download `studio_lock.py` into
+  `studio-lock` in your home folder. 3. Right-click it, Open With, Python Launcher, then click Yes in the box. If
+  Python Launcher isn't there, run `python3 studio_lock.py` once in Terminal instead; after that everything is on the
+  dashboard and in Applications.
+- **Linux:** 1. Install Python 3 and zenity from your distribution (most desktops have both). 2. Download
+  `studio_lock.py` into `studio-lock` in your home folder. 3. In its Properties, allow executing it as a program,
+  then open it (choose Run if your file manager asks) and click Yes in the box. Where the file manager won't run
+  scripts, run `python3 studio_lock.py` once in a terminal instead.
+
+After the first run, double-clicking `studio_lock.py` (or the Studio Lock shortcut) just opens the dashboard.
+docs/GUI-COVERAGE.md says what each system allows.
+
 <details>
 <summary>Prefer to do it by hand?</summary>
 

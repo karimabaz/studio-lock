@@ -31845,10 +31845,52 @@ def main_quiet_pipe():
         return code if code is not None else 0
 
 
+FIRST_RUN_QUESTION = ("Set up Studio Lock on this computer?\n\nYes adds Studio Lock to the AI agent tools it finds here "
+                      "(their hooks and settings, for you only), adds Studio Lock to your %s, and starts its "
+                      "background service for you only, with no administrator rights. Then the dashboard opens.\n\n"
+                      "Click No if you didn't just open studio_lock.py yourself.")
+
+
+def first_run():
+    """`studio_lock` with no command, opened by the person (a double-click): the dashboard, after setting Studio Lock
+    up the first time with their Yes in the Studio Lock box. None where no box can open (the usual usage message
+    then). Never inside an agent. What setup did goes to first-run.log in Studio Lock's home."""
+    if agent_here() or not screen_can_ask():
+        return None
+    try:
+        done = shortcut_state(shortcut_plan("open")) == "installed"
+    except (ValueError, OSError):
+        done = False
+    if not done:
+        where = "Start menu" if IS_WIN else "Applications" if sys.platform == "darwin" else "applications menu"
+        said = ask_person_on_screen(FIRST_RUN_QUESTION % where, YES_NO_LABELS)
+        if said is not True:
+            if said is False:
+                ScreenAsk.said_no()
+            return 1
+        import io
+        log = io.StringIO()
+        code = setup_command(yes=True, out=log)
+        if code != 0:                                   # no agent tool found yet: the shortcuts and the service
+            log.write(setup_shortcut()[1] + "\n")       # anyway, as setup would have made them
+            log.write(setup_service()[1] + "\n")
+        try:
+            with open(private_file("first-run.log", path("first-run.log")), "w", encoding="utf-8") as f:
+                f.write(log.getvalue())
+        except OSError:
+            pass
+        audit("setup", "first run: set up from a double-click, after the person's Yes", by="the person")
+    return dashboard_launch(config_path(), 8765)
+
+
 def main(argv=None):
     _streams_ok()                                       # pythonw (the shortcut, a background process): no console
     safe_output()
     private_files()
+    if not (sys.argv[1:] if argv is None else argv):    # no command: a double-click (first_run), else the usage
+        got = first_run()
+        if got is not None:
+            return got
     raw = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(prog="studio_lock", formatter_class=raw, allow_abbrev=False, description=(
         "Share one computer between many AI agents and the person using it: heavy jobs take turns by memory,\n"
