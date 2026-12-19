@@ -19741,7 +19741,8 @@ def _run_size_runs(rows, released, by_hour, floor_gb=None):
         if busy is not None or free is not None:
             ctx = "busy" if (busy is not None and busy >= RUN_BUSY_PCT) or (
                 floor_gb and free is not None and free < RUN_BUSY_FLOOR_TIMES * floor_gb) else "quiet"
-        out.append({"project": clip(r.get("project") or "unknown", 60), "tool": run_tool_family(r.get("cmd_key")),
+        out.append({"project": clip(r.get("project") or "unknown", 60), "pname": project_name(r),
+                    "tool": run_tool_family(r.get("cmd_key")),
                     "cmd_key": r.get("cmd_key"), "commit": commit, "start": start, "end": end, "minutes": minutes,
                     "peak": _row_peak(r), "ok": ok, "then_passed": then, "timeout": timeout,
                     "signal": r.get("ended_by") in ("signal", "system_status"), "signs": signs, "context": ctx,
@@ -20147,8 +20148,10 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
         if not r.get("commit"):
             no_commit += 1
             continue
-        g = groups.setdefault((r["cmd_key"], str(r["commit"])[:7]), {"runs": 0, "passed": 0, "minutes": []})
+        g = groups.setdefault((r["cmd_key"], str(r["commit"])[:7]), {"runs": 0, "passed": 0, "minutes": [],
+                                                                     "pn": set()})
         g["runs"] += 1
+        g["pn"].add(project_name(r))
         g["passed"] += 1 if r.get("outcome") == "ok" else 0
         g["minutes"].append((_ts(r.get("time")), _num(r.get("held_minutes")) or 0.0))
     rep = []
@@ -20158,7 +20161,8 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
         mins = [x[1] for x in sorted(g["minutes"])]
         rep.append({"cmd_key": ck, "commit": commit, "runs": g["runs"], "passed": g["passed"],
                     "minutes": r1(sum(mins)), "repeat_minutes": r1(sum(mins[1:])),
-                    "last": max(t for t, _ in g["minutes"]) if g["minutes"] else None})
+                    "last": max(t for t, _ in g["minutes"]) if g["minutes"] else None,
+                    "project": next(iter(g["pn"])) if len(g["pn"]) == 1 else None})
     rep.sort(key=lambda x: -x["repeat_minutes"])
     repeat_doc = {"groups": len(rep), "repeat_runs": sum(x["runs"] - 1 for x in rep),
                   "repeat_minutes": r1(sum(x["repeat_minutes"] for x in rep)),
@@ -20277,12 +20281,42 @@ def _when(t):
     return datetime.datetime.fromtimestamp(t).astimezone().strftime("%b %d %H:%M") if t else "?"
 
 
+def _n(n, word, plural=None):
+    """"1 run", "3 runs"."""
+    return "%d %s" % (n, word if n == 1 else (plural or word + "s"))
+
+
+def _dur(minutes):
+    """A duration in plain words: seconds under a minute, else whole minutes, else hours."""
+    m = float(minutes or 0)
+    if m < 1:
+        return _n(max(1, int(round(m * 60))), "second")
+    if m < 120:
+        return _n(int(round(m)), "minute")
+    return "%.1f hours" % (m / 60)
+
+
+def finding_machine(rows, capacity):
+    """"16 cores, 64 GB memory" from what Studio Lock really read: the newest "machine" row of the history, else the
+    machine rollup's own readings; None when neither exists (the prompt then leaves the machine out)."""
+    for r in reversed(rows):
+        if r.get("kind") == "machine" and _num(r.get("cores")) and _num(r.get("total_memory_mb")):
+            return "%d cores, %.0f GB memory" % (int(r["cores"]), float(r["total_memory_mb"]) / 1024)
+    if (capacity.get("hours_sampled") or 0) > 0:
+        cores = (capacity.get("processor") or {}).get("cores")
+        total = (capacity.get("memory") or {}).get("total_gb")
+        if cores and total:
+            return "%d cores, %.0f GB memory" % (int(cores), float(total))
+    return None
+
+
 def _finding_prompt(f, machine):
     """The ready-to-paste root cause prompt for one finding: neutral words any agent tool reads the same way."""
     lines = ["I use Studio Lock to share this computer between AI agents. It measured something about this project "
              "that may have a cause in the project itself, and I'd like you to look into it.", "",
              "What Studio Lock saw: %s" % f["saw"], "",
-             "What it measured (%s; this computer: %s):" % (f["window"], machine)]
+             "What it measured in %s (%s%s):" % (f["project"], f["window"],
+                                                  "; this computer: %s" % machine if machine else "")]
     lines += ["- %s" % x for x in f["facts"]]
     if f.get("beside"):
         lines.append("- Also running at the same time: %s" % f["beside"])
@@ -20298,44 +20332,48 @@ def _finding_prompt(f, machine):
 
 
 def _overlaps(runs, every):
-    """Other projects whose released runs overlapped these runs in time: "Name (N times), ..."."""
-    seen = {}
-    for x in runs:
-        for y in every:
-            if y is x or y["project"] == x["project"]:
-                continue
-            if y["start"] < x["end"] and y["end"] > x["start"]:
-                seen[y["project"]] = seen.get(y["project"], 0) + 1
-    return ", ".join("%s (%d time%s)" % (k, v, "" if v == 1 else "s")
-                     for k, v in sorted(seen.items(), key=lambda kv: -kv[1])[:4]) or None
+    """How often other projects' jobs ran at the same time as these runs, without naming them (a prompt is about one
+    project only): "jobs of other projects, during 3 of these runs", or None."""
+    n = sum(1 for x in runs if any(y is not x and y.get("pname") and y["pname"] != x["pname"] and
+                                   y["start"] < x["end"] and y["end"] > x["start"] for y in every))
+    return "jobs of other projects, during %d of these %s" % (n, _n(len(runs), "run")[len(str(len(runs))) + 1:]) \
+        if n else None
+
+
+FINDINGS_SHOWN = 8              # the page shows this many first (the rest behind "Show all")
 
 
 def insights_findings(rows, runs, rep, segs, capacity):
-    """[finding] for the Recommendations tab, biggest first (docs/METRICS.md). `runs`: run size's measured runs;
-    `rep`: repeat work's groups; `segs`: the wait segments."""
+    """[finding] for the Recommendations tab, biggest first (docs/METRICS.md): at most one per project and kind,
+    each about one project only (project_name, with the person's combinations): a run, a booking or a command whose
+    project isn't known is never put on the page, and a prompt never names another project's commands. `runs`: run
+    size's measured runs; `rep`: repeat work's groups; `segs`: the wait segments."""
     r1 = lambda x: round(x, 1)                                       # noqa: E731
-    cores = (capacity.get("processor") or {}).get("cores")
-    total = (capacity.get("memory") or {}).get("total_gb")
-    machine = "%s cores, %s memory" % (cores or "?", "%.0f GB" % total if total else "? GB")
+    machine = finding_machine(rows, capacity)
+    shown = {}
+
+    def pn(name):                                       # one spelling per project, in any letter case
+        return shown.setdefault(project_key(name), name) if name else None
+
+    def proj_of(r):                                     # project_name, one spelling per project
+        return pn(project_name(r))
     released = [r for r in rows if r.get("kind") == "released" and r.get("owner")]
-    every = [dict(x) for x in runs]
+    every = [dict(x, pname=pn(x.get("pname"))) for x in runs if x.get("pname")]
+    rep = [dict(x, project=pn(x.get("project"))) for x in rep]
     out = []
 
-    def add(kind, project, size_label, minutes, saw, facts, guess, window_runs=None, beside=None, who=None, **more):
+    def add(kind, project, size_label, minutes, saw, facts, guess, window_runs=None, beside=None, who=None, n=0):
         ts = sorted(t for t in (window_runs or []) if t)
         project, saw, facts, beside = scrub_home(project), scrub_home(saw), [scrub_home(x) for x in facts], \
             scrub_home(beside)                          # the home folder as ~, the account name as <user>
-        f = {"kind": kind, "title": FINDING_KINDS[kind], "project": project, "who": who, "size": size_label,
-             "score": r1(minutes), "saw": saw, "facts": facts, "guess": guess, "beside": beside,
-             "window": "%s to %s" % (_when(ts[0]), _when(ts[-1])) if ts else "this window"}
-        f.update(more)
-        f["prompt"] = _finding_prompt(f, machine)
-        out.append(f)
+        out.append({"kind": kind, "title": FINDING_KINDS[kind], "project": project, "who": who, "size": size_label,
+                    "score": r1(minutes), "saw": saw, "facts": facts, "guess": guess, "beside": beside,
+                    "start": ts[0] if ts else None, "end": ts[-1] if ts else None, "n": n})
 
-    # 1. long runs fail far more often than shorter ones (suggest splitting)
+    # 1. long runs fail far more often than shorter ones (suggest splitting), per project and tool
     groups = {}
     for x in every:
-        groups.setdefault((x["project"], x["tool"]), []).append(x)
+        groups.setdefault((x["pname"], x["tool"]), []).append(x)
     for (proj, tool), g in groups.items():
         short = [x for x in g if x["minutes"] is not None and x["minutes"] < 20]
         long_ = [x for x in g if x["minutes"] is not None and x["minutes"] >= 20]
@@ -20347,44 +20385,43 @@ def insights_findings(rows, runs, rep, segs, capacity):
         failed = [x for x in long_ if not x["ok"]]
         lost = sum(x["minutes"] for x in failed)
         keys = sorted({x["cmd_key"] for x in failed if x.get("cmd_key")})[:3]
-        add("long_runs_fail", proj, "%d failed long runs, %.0f machine minutes" % (len(failed), lost), lost,
-            "%s runs of 20 minutes or more passed %d%% of the time, against %d%% for shorter ones." % (
-                tool, round(100 * pl), round(100 * ps)),
-            ["Project: %s; tool: %s" % (proj, tool),
+        add("long_runs_fail", proj, "%s, %s of machine time" % (_n(len(failed), "failed long run"), _dur(lost)), lost,
+            "Runs of 20 minutes or more in %s (%s) passed %d%% of the time, against %d%% for shorter ones." % (
+                proj, tool, round(100 * pl), round(100 * ps)),
+            ["Tool: %s" % tool,
              "Runs under 20 minutes: %d, passed %d" % (len(short), sum(x["ok"] for x in short)),
-             "Runs of 20 minutes or more: %d, passed %d; the failed ones took %.0f minutes in all" % (
-                 len(long_), sum(x["ok"] for x in long_), lost),
-             "Typical failed long run: %.0f minutes" % (quantile([x["minutes"] for x in failed], 0.5) or 0)] +
+             "Runs of 20 minutes or more: %d, passed %d; the failed ones took %s in all" % (
+                 len(long_), sum(x["ok"] for x in long_), _dur(lost)),
+             "Typical failed long run: %s" % _dur(quantile([x["minutes"] for x in failed], 0.5) or 0)] +
             (["Commands as Studio Lock recorded them: %s" % "; ".join(keys)] if keys else []),
             "the long runs may do too much at once (a suite that grew, a timeout, or a resource limit); splitting "
-            "them into smaller runs may help.", [x["end"] for x in long_], _overlaps(failed, every), who=tool)
+            "them into smaller runs may help.", [x["end"] for x in long_], _overlaps(failed, every), who=tool,
+            n=len(long_))
 
-    # 2. the same command again and again on one commit (a loop), one finding per project
+    # 2. the same command again and again on one commit (a loop), only where all its runs are one project's
     loops = {}
     for x in rep:
-        if x["runs"] >= FINDING_MIN_RUNS:
-            loops.setdefault(shown_project((x["cmd_key"].split(":", 1)[0] or "?").strip()), []).append(x)
+        if x["runs"] >= FINDING_MIN_RUNS and x.get("project"):
+            loops.setdefault(x["project"], []).append(x)
     for proj, xs in loops.items():
         xs.sort(key=lambda x: -x["repeat_minutes"])
         again = sum(x["repeat_minutes"] for x in xs)
-        add("same_commit_loop", proj, "%d commands, %d runs, %.0f minutes again" % (
-            len(xs), sum(x["runs"] for x in xs), again), again,
-            "%d command%s ran %d or more times on the same commit." % (len(xs), "" if len(xs) == 1 else "s",
-                                                                       FINDING_MIN_RUNS),
-            ["Project: %s" % proj] + ["Command as Studio Lock recorded it: %s; commit %s; %d runs, %d passed, %.0f "
-                                      "minutes in all, %.0f of them repeats" % (
-                                          x["cmd_key"], x["commit"], x["runs"], x["passed"], x["minutes"],
-                                          x["repeat_minutes"]) for x in xs[:3]],
+        add("same_commit_loop", proj, "%s, %s again" % (_n(sum(x["runs"] for x in xs), "run"), _dur(again)), again,
+            "In %s, %s ran %d or more times on the same commit." % (proj, _n(len(xs), "command"), FINDING_MIN_RUNS),
+            ["Command as Studio Lock recorded it: %s; commit %s; %s, %d passed, %s in all, %s of it repeats" % (
+                x["cmd_key"], x["commit"], _n(x["runs"], "run"), x["passed"], _dur(x["minutes"]),
+                _dur(x["repeat_minutes"])) for x in xs[:3]],
             "an agent may be stuck retrying the same thing (a loop), or re-running a passing command to check it "
-            "again.", [x.get("last") for x in xs])
+            "again.", [x.get("last") for x in xs], n=sum(x["runs"] for x in xs))
 
     # 3 and 4. memory booked far above use, or peaks above the booking, per project
     per = {}
     for r in released:
         mem, peak, held = _num(r.get("mem_gb")), _measured(r, "peak_mem_gb"), _num(r.get("held_minutes"))
-        if not (mem and peak is not None and held):
+        proj = proj_of(r)
+        if not (mem and peak is not None and held and proj):
             continue
-        p_ = per.setdefault(project_name(r) or "?", {"over": [], "under": [], "runs": 0})
+        p_ = per.setdefault(proj, {"over": [], "under": [], "runs": 0})
         p_["runs"] += 1
         if mem >= 3 * max(peak, 0.01) and mem - peak >= 2.0:
             p_["over"].append((r, (mem - peak) * held / 60))
@@ -20400,34 +20437,34 @@ def insights_findings(rows, runs, rep, segs, capacity):
             peak = quantile([_measured(r, "peak_mem_gb") for r, _ in hits], 0.5)
             jobs = sorted({redact(shown_job(r.get("job"))) for r, _ in hits if r.get("job")})[:3]
             over = kind == "booked_far_above_use"
-            add(kind, proj, "%d runs, %.1f GB-hours %s" % (len(hits), gbh, "booked and unused" if over else
-                                                           "above the booking"), gbh * FINDING_GBH_MINUTES,
-                ("%d of %d runs booked at least 3 times the memory they used." if over else
-                 "%d of %d runs used more memory than they booked.") % (len(hits), p_["runs"]),
-                ["Project: %s" % proj, "Runs: %d of %d measured" % (len(hits), p_["runs"]),
+            add(kind, proj, "%s, %.1f GB-hours %s" % (_n(len(hits), "run"), gbh, "booked and unused" if over else
+                                                      "above the booking"), gbh * FINDING_GBH_MINUTES,
+                ("In %s, %d of %d runs booked at least 3 times the memory they used." if over else
+                 "In %s, %d of %d runs used more memory than they booked.") % (proj, len(hits), p_["runs"]),
+                ["Runs: %d of %d measured" % (len(hits), p_["runs"]),
                  "Typical booking: %.1f GB; typical measured peak: %.1f GB" % (booked or 0, peak or 0),
                  "Memory-hours %s: %.1f GB-hours" % ("booked but not used" if over else "above the booking", gbh)] +
                 (["Jobs: %s" % "; ".join(jobs)] if jobs else []),
                 "the memory these jobs ask for (their --mem, or the estimate the agent gives) doesn't match what "
                 "they need; " + ("asking for less lets more work run side by side." if over else
                                  "asking for too little can slow the computer or make the job fail."),
-                [_ts(r.get("time")) for r, _ in hits])
+                [_ts(r.get("time")) for r, _ in hits], n=len(hits))
 
     # 5. programs left running after jobs
     left = {}
     for r in rows:
-        if r.get("kind") == "leftover" and r.get("owner"):
-            left.setdefault(project_name(r) or "?", []).append(r)
+        if r.get("kind") == "leftover" and r.get("owner") and proj_of(r):
+            left.setdefault(proj_of(r), []).append(r)
     for proj, xs in left.items():
         if len(xs) < 2:
             continue
         progs = sorted({redact(str(r.get("program") or "?"))[:40] for r in xs})[:4]
-        add("left_running", proj, "%d programs left running" % len(xs), len(xs) * FINDING_LEFTOVER_MINUTES,
-            "%d times a job of this project ended and left a program running." % len(xs),
-            ["Project: %s" % proj, "Programs left running: %d" % len(xs), "Program names: %s" % ", ".join(progs),
+        add("left_running", proj, _n(len(xs), "program") + " left running", len(xs) * FINDING_LEFTOVER_MINUTES,
+            "In %s, %d times a job ended and left a program running." % (proj, len(xs)),
+            ["Programs left running: %d" % len(xs), "Program names: %s" % ", ".join(progs),
              "Jobs: %s" % "; ".join(sorted({redact(shown_job(r.get("job"))) for r in xs if r.get("job")})[:3])],
             "a dev server, watcher or test helper may be started without being stopped when the job ends.",
-            [_ts(r.get("time")) for r in xs])
+            [_ts(r.get("time")) for r in xs], n=len(xs))
 
     # 6. tests that fail more when the computer is busy or memory is tight
     for (proj, tool), g in groups.items():
@@ -20446,25 +20483,25 @@ def insights_findings(rows, runs, rep, segs, capacity):
         for x in signed:
             for sg in x["signs"]:
                 signs[sg] = signs.get(sg, 0) + 1
-        facts = ["Project: %s; tool: %s" % (proj, tool)]
+        facts = ["Tool: %s" % tool]
         if busy and quiet:
             facts.append("Started while the computer was busy: %d runs, passed %d; while it was quiet: %d runs, "
                          "passed %d" % (len(busy), sum(x["ok"] for x in busy), len(quiet), sum(x["ok"] for x in quiet)))
         if signed:
             facts.append("Failures that came with a sign Studio Lock saw: %d of %d (%s)" % (
                 len(signed), len(fails), ", ".join("%s %d" % (k.replace("_", " "), v) for k, v in signs.items())))
-        add("fails_when_busy", proj, "%d failed runs, %.0f machine minutes" % (len(hit), sum(x["minutes"] for x in hit)),
-            sum(x["minutes"] for x in hit),
-            "%s runs failed more often when the computer was busy or memory was tight." % tool, facts,
+        lost = sum(x["minutes"] for x in hit)
+        add("fails_when_busy", proj, "%s, %s of machine time" % (_n(len(hit), "failed run"), _dur(lost)), lost,
+            "Runs in %s (%s) failed more often when the computer was busy or memory was tight." % (proj, tool), facts,
             "a test may be flaky under load (timing, a timeout too tight for a busy machine) or assume more memory "
-            "or processor than it gets.", [x["end"] for x in hit], _overlaps(hit, every), who=tool)
+            "or processor than it gets.", [x["end"] for x in hit], _overlaps(hit, every), who=tool, n=len(hit))
 
-    # 7. heavy bursts: one project starts many heavy jobs at once, and others wait
+    # 7. heavy bursts: one project starts many heavy jobs at once, and jobs then wait
     claims = sorted((r for r in rows if r.get("kind") == "claimed" and r.get("owner")), key=lambda r: _ts(r.get("time")))
     by_proj = {}
     for r in claims:
-        if (_num(r.get("mem_gb")) or 0) >= FINDING_HEAVY_GB:
-            by_proj.setdefault(project_name(r) or "?", []).append(_ts(r.get("time")))
+        if (_num(r.get("mem_gb")) or 0) >= FINDING_HEAVY_GB and proj_of(r):
+            by_proj.setdefault(proj_of(r), []).append(_ts(r.get("time")))
     for proj, ts in by_proj.items():
         bursts, i = [], 0
         while i < len(ts):
@@ -20482,16 +20519,16 @@ def insights_findings(rows, runs, rep, segs, capacity):
                      if cause in ("memory", "room") and a < b0 + 1800 and e > b0)
         if waited < 10:
             continue
-        add("heavy_bursts", proj, "%d bursts; jobs then waited %.0f minutes" % (len(bursts), waited), waited,
-            "%d times this project started %d or more heavy jobs within %d minutes, and jobs then waited for "
-            "memory." % (len(bursts), FINDING_BURST_JOBS, FINDING_BURST_MINUTES),
-            ["Project: %s" % proj, "Bursts: %d (largest: %d heavy jobs at once, each booking %.0f GB or more)" % (
+        add("heavy_bursts", proj, "%s; jobs then waited %s" % (_n(len(bursts), "burst"), _dur(waited)), waited,
+            "%d times %s started %d or more heavy jobs within %d minutes, and jobs then waited for memory." % (
+                len(bursts), proj, FINDING_BURST_JOBS, FINDING_BURST_MINUTES),
+            ["Bursts: %d (largest: %d heavy jobs at once, each booking %.0f GB or more)" % (
                 len(bursts), max(n for _, n in bursts), FINDING_HEAVY_GB),
-             "Minutes jobs waited for memory or room in the half hour after each burst: %.0f" % waited],
+             "Time jobs waited for memory or room in the half hour after each burst: %s" % _dur(waited)],
             "the agent (or its tool) may start several heavy builds or test runs in parallel; running them one after "
-            "another, or fewer at once, may finish sooner overall.", [b for b, _ in bursts])
+            "another, or fewer at once, may finish sooner overall.", [b for b, _ in bursts], n=len(bursts))
 
-    # 8. the AI's time or memory guesses far from what was measured (the Intake Form)
+    # 8. the AI's time guesses far from what was measured (the Intake Form)
     est = {}
     for r in released:
         form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
@@ -20499,9 +20536,8 @@ def insights_findings(rows, runs, rep, segs, capacity):
         if held is None and _num(r.get("wall_seconds")) is not None:
             held = _num(r.get("wall_seconds")) / 60
         claim = _num(form.get("minutes"))
-        if claim and claim > 0 and held is not None:
-            e = est.setdefault((project_name(r) or "?", r.get("agent") or "an AI"), [])
-            e.append((held, claim, _ts(r.get("time"))))
+        if claim and claim > 0 and held is not None and proj_of(r):
+            est.setdefault((proj_of(r), r.get("agent") or "an AI"), []).append((held, claim, _ts(r.get("time"))))
     for (proj, agent), xs in est.items():
         if len(xs) < FINDING_MIN_RUNS:
             continue
@@ -20509,19 +20545,48 @@ def insights_findings(rows, runs, rep, segs, capacity):
         if 0.5 <= ratio <= 2.0:
             continue
         off = sum(abs(h - c) for h, c, _ in xs)
-        add("estimates_off", proj, "%d guesses, %.0f minutes off in all" % (len(xs), off), off,
-            "%s's time guesses for this project were typically %.1f times the real time." % (agent, 1 / ratio)
-            if ratio < 1 else "%s's jobs here typically took %.1f times as long as it guessed." % (agent, ratio),
-            ["Project: %s; AI: %s" % (proj, agent), "Guesses compared: %d" % len(xs),
-             "Typical guess: %.0f minutes; typical real time: %.0f minutes" % (
-                 quantile([c for _, c, _ in xs], 0.5), quantile([h for h, _, _ in xs], 0.5))],
+        add("estimates_off", proj, "%s, %s off in all" % (_n(len(xs), "guess", "guesses"), _dur(off)), off,
+            "In %s, %s's time guesses were typically %.1f times the real time." % (proj, agent, 1 / ratio)
+            if ratio < 1 else "In %s, %s's jobs typically took %.1f times as long as it guessed." % (proj, agent, ratio),
+            ["AI: %s" % agent, "Guesses compared: %d" % len(xs),
+             "Typical guess: %s; typical real time: %s" % (
+                 _dur(quantile([c for _, c, _ in xs], 0.5)), _dur(quantile([h for h, _, _ in xs], 0.5)))],
             "the guesses may come from an old idea of how big the work is (a suite that grew or shrank); better "
-            "guesses help Studio Lock plan the line.", [t for _, _, t in xs], who=agent)
+            "guesses help Studio Lock plan the line.", [t for _, _, t in xs], who=agent, n=len(xs))
 
-    out.sort(key=lambda f: -f["score"])
-    for i, f in enumerate(out):
+    # at most one card per project and kind: the parts (one per tool or AI) merged, their sizes added up
+    merged = {}
+    for f in out:
+        k = (project_key(f["project"]), f["kind"])
+        m = merged.get(k)
+        if m is None:
+            merged[k] = dict(f, parts=[f])
+            continue
+        m["parts"].append(f)
+    final = []
+    for m in merged.values():
+        parts = sorted(m.pop("parts"), key=lambda f: -f["score"])
+        top = dict(parts[0])
+        if len(parts) > 1:
+            top["score"] = r1(sum(f["score"] for f in parts))
+            top["size"] = "%s (and %d more %s)" % (parts[0]["size"], len(parts) - 1, "group" if len(parts) == 2
+                                                   else "groups")
+            top["who"] = ", ".join(sorted({f["who"] for f in parts if f.get("who")})) or None
+            top["facts"] = [x for f in parts for x in ([("%s: " % f["who"]) + y for y in f["facts"]
+                                                        if not y.startswith(("Tool: ", "AI: "))] if f.get("who")
+                                                       else f["facts"])][:12]
+            top["beside"] = next((f["beside"] for f in parts if f.get("beside")), None)
+            st = [f["start"] for f in parts if f.get("start")]
+            en = [f["end"] for f in parts if f.get("end")]
+            top["start"], top["end"] = (min(st) if st else None), (max(en) if en else None)
+        top["window"] = "%s to %s" % (_when(top["start"]), _when(top["end"])) if top.get("start") else "this window"
+        top["prompt"] = _finding_prompt(top, machine)
+        final.append(top)
+    final.sort(key=lambda f: -f["score"])
+    for i, f in enumerate(final):
         f["rank"] = i + 1
-    return out
+        f.pop("n", None)
+    return final
 
 
 def insights_report(days=14):
@@ -32729,7 +32794,9 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
 <section data-view="recommendations" aria-label="Recommendations" hidden>
   <div class="range"><p id="rec-range">What Studio Lock measured about your projects, for your AI to check.</p></div>
   <div class="rec-sec"><h2>For your AI to check</h2><p>These come from what Studio Lock measured on this computer. The cause is a suggestion for your AI to check, not a certainty.</p></div>
+  <div class="split" id="rec-tools" hidden><label class="sel"><span class="sr-tip">Project</span><select id="rec-project" aria-label="Show findings for one project"><option value="">All projects</option></select></label></div>
   <ol class="recs" id="recs"></ol>
+  <div class="split"><button type="button" class="btn" id="rec-all" hidden data-tip="Show every finding, not only the biggest ones.">Show all</button></div>
 </section>
 
 <section data-view="history" aria-label="History" hidden>
@@ -33876,11 +33943,19 @@ function intakeCard(it) {
   c.append(parts);
   return c;
 }
+let recAll = false, recProject = "";
 function renderRecs() {   /* findings about the person's own projects, each with a root cause prompt for that project's AI */
-  const ol = $("recs"), recs = insights ? (insights.recommendations || []).slice().sort((a, b) => a.rank - b.rank) : [];
+  const ol = $("recs"), all = insights ? (insights.recommendations || []).slice().sort((a, b) => a.rank - b.rank) : [];
+  const SHOWN = 8, mine = recProject ? all.filter((r) => r.project === recProject) : all, recs = recAll ? mine : mine.slice(0, SHOWN);
   const badge = document.querySelector('nav .v[data-v="recommendations"] b');
-  if (badge) badge.textContent = recs.length || "";
-  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ", biggest first by the machine time or memory each one touches." : "What Studio Lock measured about your projects, for your AI to check.";
+  if (badge) badge.textContent = Math.min(SHOWN, all.length) || "";
+  const projs = [...new Set(all.map((r) => r.project))].sort((a, b) => a.localeCompare(b));
+  $("rec-tools").hidden = projs.length < 2;
+  $("rec-project").replaceChildren(el("option", null, "All projects"), ...projs.map((p) => { const o = el("option", null, p); o.value = p; o.selected = p === recProject; return o; }));
+  $("rec-project").children[0].value = "";
+  $("rec-all").hidden = mine.length <= SHOWN || recAll;
+  $("rec-all").textContent = "Show all " + mine.length;
+  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ", biggest first by the machine time or memory each one touches." + (mine.length > recs.length ? " Showing the " + recs.length + " biggest of " + mine.length + "." : "") : "What Studio Lock measured about your projects, for your AI to check.";
   if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock looks for patterns in your projects' jobs once it has measured a day of them.")); ol.replaceChildren(li); return; }
   if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing for your AIs to check: no pattern in this window was big enough to show.")); return; }
   ol.replaceChildren(...recs.map((r) => {
@@ -33901,6 +33976,8 @@ function renderRecs() {   /* findings about the person's own projects, each with
     return li;
   }));
 }
+$("rec-all").addEventListener("click", () => { recAll = true; renderRecs(); });
+$("rec-project").addEventListener("change", () => { recProject = $("rec-project").value; renderRecs(); });
 function renderDetails() {
   const d = details, hc = $("heat-card"), bk = $("booked");
   if (!d) { hc.replaceChildren(el("p", "empty", "Not available: is Studio Lock still running?")); bk.replaceChildren(); return; }

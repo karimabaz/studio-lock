@@ -22,7 +22,8 @@ def iso(t):
 
 def run(i, minutes, ok=True, project="shop", tool="gradle", context="quiet", signs=(), cmd="shop: ./gradlew test"):
     s = T0 + i * 3600
-    return {"project": project, "tool": tool, "cmd_key": cmd, "commit": "abc1234", "start": s, "end": s + minutes * 60,
+    return {"project": project, "pname": project, "tool": tool, "cmd_key": cmd, "commit": "abc1234", "start": s,
+            "end": s + minutes * 60,
             "minutes": float(minutes), "peak": 2.0, "ok": ok, "signs": set(signs), "context": context}
 
 
@@ -49,7 +50,7 @@ class Kinds(unittest.TestCase):
 
     def test_the_same_command_again_and_again(self):
         loop = {"cmd_key": "shop: ./gradlew test", "commit": "abc1234", "runs": 6, "passed": 1, "minutes": 60.0,
-                "repeat_minutes": 50.0, "last": T0}
+                "repeat_minutes": 50.0, "last": T0, "project": "shop"}
         got = kinds(rep=[loop])
         self.assertEqual([f["kind"] for f in got], ["same_commit_loop"])
         self.assertIn("loop", got[0]["guess"])
@@ -95,12 +96,13 @@ class Kinds(unittest.TestCase):
         got = kinds(rows=rows)
         self.assertEqual([f["kind"] for f in got], ["estimates_off"])
         self.assertIn("4.0 times as long", got[0]["saw"])
+        self.assertIn("typical real time: 40 minutes", got[0]["facts"][-1])
         self.assertEqual(kinds(rows=[released(i, held_minutes=12.0, intake={"minutes": 10}) for i in range(9)]), [])
 
     def test_biggest_first(self):
         rows = [released(i, mem_gb=8.0, peak_mem_gb=1.0) for i in range(5)]
         loop = {"cmd_key": "shop: ./gradlew test", "commit": "abc1234", "runs": 30, "passed": 1, "minutes": 9000.0,
-                "repeat_minutes": 8000.0, "last": T0}
+                "repeat_minutes": 8000.0, "last": T0, "project": "shop"}
         got = kinds(rows=rows, rep=[loop])
         self.assertEqual([(f["rank"], f["kind"]) for f in got], [(1, "same_commit_loop"), (2, "booked_far_above_use")])
 
@@ -110,8 +112,10 @@ class Prompt(unittest.TestCase):
         runs = [run(i, 8) for i in range(6)] + [run(10 + i, 30, ok=i > 3) for i in range(6)]
         runs += [run(12 + i, 30, project="notes", tool="vitest", cmd="notes: npx vitest run") for i in range(2)]
         p = kinds(runs=runs)[0]["prompt"]
-        for x in ("Project: shop; tool: gradle", "Runs under 20 minutes: 6, passed 6", "Runs of 20 minutes or more: 6, "
-                  "passed 2", "16 cores, 64 GB memory", "shop: ./gradlew test", "Also running at the same time: notes",
+        rows = [{"kind": "machine", "time": iso(T0), "cores": 16, "total_memory_mb": 65536}]
+        p = sl.insights_findings(rows, runs, [], [], CAP)[0]["prompt"]
+        for x in ("What it measured in shop", "Tool: gradle", "Runs under 20 minutes: 6, passed 6", "Runs of 20 "
+                  "minutes or more: 6, passed 2", "16 cores, 64 GB memory", "shop: ./gradlew test", "Also running at the same time: jobs of other projects",
                   "First check whether this is real", "how sure you are", "smallest safe change",
                   "Don't change Studio Lock or its settings", "not a diagnosis"):
             self.assertIn(x, p)
