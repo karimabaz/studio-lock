@@ -57,6 +57,14 @@ class Layout(unittest.TestCase):
         self.assertIn("max-width: 1680px", page)
         self.assertIn("repeat(auto-fit, minmax(min(100%,", page)
 
+    def test_columns_end_level(self):
+        page = sl.DASHBOARD_HTML
+        js = page[page.index("function packFlow(grid)"):page.index("let packT = 0;")]
+        for x in ("Math.min(3,", "(360 + gap)", "bestSpread", "flow-col", 'classList.contains("wide")'):
+            self.assertIn(x, js)
+        self.assertIn('addEventListener("resize"', page)
+        self.assertIn(".ins.flow > .flow-cols { display: flex;", page)    # the columns sit side by side
+
     def test_run_size_is_a_table_with_the_long_words_folded_away(self):
         page = sl.DASHBOARD_HTML
         js = page[page.index("/* run size: information only */"):page.index("/* the AI Intake Form */")]

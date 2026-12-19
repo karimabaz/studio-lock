@@ -32824,6 +32824,11 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 .ins.flow { display: block; columns: 3 360px; column-gap: var(--gap); }
 .ins.flow > * { display: inline-block; width: 100%; break-inside: avoid; margin: 0 0 var(--gap); vertical-align: top; }
 .ins.flow > .wide { display: block; column-span: all; }
+/* packed (Dec 19): the cards placed in columns of even height by packFlow; the multi-column above is the fallback */
+.ins.flow.packed { columns: auto; }
+.ins.flow > .flow-cols { display: flex; gap: var(--gap); align-items: flex-start; margin: 0 0 var(--gap); }
+.flow-col { flex: 1 1 0; min-width: 0; display: grid; gap: var(--gap); }
+.ins.flow.packed .flow-col > * { margin: 0; }
 .rs-tab td.best { color: var(--ok); font-weight: 750; }
 .tabwrap { overflow-x: auto; max-width: 100%; }
 .brows.two { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); column-gap: 32px; }
@@ -34258,7 +34263,34 @@ function renderInsights() {
   grid.append(intakeCard(I.intake || {}));
   if (I.notes && I.notes.length) { const n = el("div", "wide"); for (const x of I.notes) n.append(el("p", "note", x)); grid.append(n); }
   box.append(grid);
+  packFlow(grid);
 }
+function packFlow(grid) {   /* the narrow cards into as many columns as fit (360 px or more, at most 3), each to the shortest column, in order, so the columns end level */
+  const cards = [...grid.querySelectorAll(":scope > *:not(.flow-cols), :scope > .flow-cols .flow-col > *")].filter((c) => !c.classList.contains("wide"));
+  const wide = [...grid.children].filter((c) => c.classList.contains("wide"));
+  const gap = parseFloat(getComputedStyle(grid).columnGap) || 22, w = grid.clientWidth;
+  const n = Math.max(1, Math.min(3, Math.floor((w + gap) / (360 + gap))));
+  grid.classList.remove("packed"); grid.replaceChildren(...cards, ...wide);
+  if (n < 2 || !w) return;
+  const row = el("div", "flow-cols"), cols = [];
+  for (let i = 0; i < n; i++) { const c = el("div", "flow-col"); cols.push(c); row.append(c); }
+  grid.classList.add("packed"); grid.replaceChildren(row, ...wide);
+  cols[0].append(...cards);   /* measured at the columns' own width, then the split whose columns end most level */
+  const h = cards.map((c) => c.offsetHeight + gap), k = cards.length;
+  let best = null, bestSpread = Infinity;
+  if (k <= 9) {
+    const pick = new Array(k).fill(0), sums = new Array(n).fill(0);
+    const walk = (i) => {
+      if (i === k) { const sp = Math.max(...sums) - Math.min(...sums); if (sp < bestSpread - 0.5) { bestSpread = sp; best = pick.slice(); } return; }
+      for (let c = 0; c < n; c++) { if (c > 0 && sums[c] === 0 && sums[c - 1] === 0) break; pick[i] = c; sums[c] += h[i]; walk(i + 1); sums[c] -= h[i]; }
+    };
+    walk(0);
+  }
+  if (!best) { const sums = new Array(n).fill(0); best = h.map((x) => { const c = sums.indexOf(Math.min(...sums)); sums[c] += x; return c; }); }
+  cards.forEach((c, i) => cols[best[i]].append(c));
+}
+let packT = 0;
+addEventListener("resize", () => { clearTimeout(packT); packT = setTimeout(() => { if (view === "insights") for (const g of document.querySelectorAll(".ins.flow")) packFlow(g); }, 150); });
 function intakeCard(it) {
   const c = card("AI Intake Form", "what each AI said against what was measured", "How close each AI's own claims came to what Studio Lock measured, memory booked but not used, minutes each project was blocked, and what the Intake's routing would have done."); c.classList.add("wide");
   const acc = ents((it.estimate_accuracy || {}).by_agent), unused = it.booked_unused_gb_hours || {}, blocked = ents((it.blocked_minutes || {}).by_project);
