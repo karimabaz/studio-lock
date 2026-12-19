@@ -51,9 +51,9 @@ class WindowsRun(unittest.TestCase):
             self.assertEqual(sl.job_argv(["tool.com", "a&b"]), ["C:/x/tool.com", "a&b"])     # no shell: as is
             self.assertEqual(sl.job_argv(["missing", "x"]), ["missing", "x"])      # not found: exit 127, as before
             self.assertEqual(sl.job_argv(["npm", "test"]),
-                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c "C:\\nodejs\\npm.CMD ^"test^""')
+                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /v:off /s /c "C:\\nodejs\\npm.CMD ^"test^""')
             self.assertEqual(sl.job_argv(["./gradlew", "assembleDebug"]),
-                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c "C:\\w\\app\\gradlew.BAT ^"assembleDebug^""')
+                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /v:off /s /c "C:\\w\\app\\gradlew.BAT ^"assembleDebug^""')
         if os.name != "nt":
             self.assertEqual(sl.job_argv(["npm", "test"]), ["npm", "test"])       # macOS and Linux: unchanged
 
@@ -70,23 +70,24 @@ class WindowsRun(unittest.TestCase):
         table = dict(WIN, vitest="C:\\w\\app\\node_modules\\.bin\\vitest.cmd")
         a, b, c = self.nt(table)
         with a, b, c:                                    # a node_modules\.bin shim: escaped twice
-            self.assertEqual(sl.job_argv(["vitest", "run"]), '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c '
+            self.assertEqual(sl.job_argv(["vitest", "run"]), '"C:\\WINDOWS\\system32\\cmd.exe" /d /v:off /s /c '
                                                              '"C:\\w\\app\\node_modules\\.bin\\vitest.cmd ^^^"run^^^""')
             self.assertEqual(sl.job_argv(["npm", "run", "a&calc"]),
-                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c "C:\\nodejs\\npm.CMD ^"run^" ^"a^&calc^""')
-            self.assertIsNone(sl.win_refusal(["npm", "run", "a&b", "%X%", '"q"', "<in", "x|y"]))
+                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /v:off /s /c "C:\\nodejs\\npm.CMD ^"run^" ^"a^&calc^""')
+            self.assertIsNone(sl.win_refusal(["npm", "run", "a&b", "%X%", "!X!", "<in", "x|y", "(a)"]))
 
-    def test_a_line_break_for_a_batch_file_is_refused(self):
+    def test_a_quote_or_line_break_for_a_batch_file_is_refused(self):
         a, b, c = self.nt()
         with a, b, c:
-            for arg in ("two\r\nlines", "a\nb", "nul\x00"):
+            for arg in ("two\r\nlines", "a\nb", "nul\x00", 'a" & calc & "b', 'say "hi"', '"'):
                 why = sl.win_refusal(["npm", "run", arg])
                 self.assertIn("run this command yourself", why, arg)
                 with self.assertRaises(sl.RunRefused):
                     sl.job_argv(["npm", "run", arg])
                 with self.assertRaises(OSError):         # every caller's "could not start" path catches it
                     sl.job_argv(["./gradlew", arg])
-            self.assertIsNone(sl.win_refusal(["make", "a\nb"]))      # an .exe gets its arguments with no shell
+            self.assertIsNone(sl.win_refusal(["make", "a\nb", 'a" & calc & "b']))   # an .exe: no shell at all
+            self.assertTrue(sl.job_argv(["npm", "x"]).startswith('"C:\\WINDOWS\\system32\\cmd.exe" /d /v:off /s /c '))
 
     def test_run_watched_starts_the_resolved_program(self):
         with mock.patch.object(sl, "job_argv", lambda cmd: [sys.executable, "-c", "raise SystemExit(7)"]):

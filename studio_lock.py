@@ -7246,12 +7246,17 @@ class RunRefused(OSError):
 # Node.js fix for this same problem (github.com/moxystudio/node-cross-spawn, README: "on Windows, spawn ... doesn't
 # support PATHEXT ... shebangs ... and has problems with commands and arguments that contain spaces or special
 # characters"; lib/parse.js and lib/util/escape.js). The program is found through PATHEXT; a batch file runs as
-# `cmd.exe /d /s /c "..."` with the command and every argument escaped for cmd.exe's own grammar (each argument
-# quoted the way https://qntm.org/cmd describes, then every cmd metacharacter given a caret), escaped twice for a
-# node_modules\.bin shim, which hands its arguments to cmd.exe once more.
+# `cmd.exe /d /v:off /s /c "..."` with the command and every argument escaped for cmd.exe's own grammar (each
+# argument quoted the way https://qntm.org/cmd describes, then every cmd metacharacter given a caret), escaped twice
+# for a node_modules\.bin shim, which hands its arguments to cmd.exe once more. That escaping can't protect what a
+# batch file does with its arguments: npm.cmd, npx.cmd, pnpm.cmd and gradlew.bat hand %* to cmd.exe again, so an
+# argument with a double quote could end the quoting there and run a command of its own (`a" & calc & "b`). Such an
+# argument, and a line break, are refused (win_refusal). /v:off: `!VAR!` never expands, even where delayed expansion
+# is turned on for every cmd.exe in the registry.
 WIN_CMD_META = re.compile(r'([()\][%!^"`<>&|;, *?])')
 WIN_CMD_SHIM = re.compile(r"node_modules[\\/]\.bin[\\/][^\\/]+\.cmd$", re.I)
-WIN_UNESCAPABLE = re.compile(r"[\r\n\x00]")       # cmd.exe ends a command at a line break: no escape carries one
+WIN_UNESCAPABLE = re.compile(r'[\r\n\x00"]')      # a line break ends a cmd.exe command; a quote ends a batch file's
+#                                                  quoting when it re-reads %*: neither can be given to one safely
 
 
 def win_escape_command(cmd):
@@ -7270,16 +7275,17 @@ def win_escape_argument(arg, double=False):
 
 def win_refusal(cmd):
     """Windows: why `run` won't start this command, or None: a batch file (run through cmd.exe) with an argument
-    holding a line break or a NUL, which no escaping carries through cmd.exe."""
+    holding a double quote, a line break or a NUL, which no escaping carries safely through cmd.exe and the batch
+    file's own reading of its arguments."""
     if os.name != "nt" or not cmd:
         return None
     found = shutil.which(str(cmd[0]))
     if not found or os.path.splitext(found)[1].lower() not in (".cmd", ".bat"):
         return None
     if any(WIN_UNESCAPABLE.search(str(x)) for x in cmd[1:]):
-        return ("%s is a batch file, which Windows runs through cmd.exe, and an argument holds a line break, which "
-                "cmd.exe can't be given safely. Studio Lock won't start it; run this command yourself, as you wrote "
-                "it, without `studio_lock run`" % os.path.basename(found))
+        return ("%s is a batch file, which Windows runs through cmd.exe, and an argument holds a double quote or a "
+                "line break, which can't be given to a batch file safely. Studio Lock won't start it; run this command "
+                "yourself, as you wrote it, without `studio_lock run`" % os.path.basename(found))
     return None
 
 
@@ -7287,7 +7293,7 @@ def job_argv(cmd):
     """The command as Popen starts it. Windows: Popen runs no shell and doesn't look a program up through PATHEXT,
     so npm (npm.cmd), gradlew (gradlew.bat) or a program named without .exe would never be found (exit 127). As
     cross-spawn does: the program is resolved with shutil.which; an .exe or .com starts directly; a .cmd or .bat
-    starts as one command line for cmd.exe /d /s /c, escaped (a string, which Popen passes to Windows as it is).
+    starts as one command line for cmd.exe /d /v:off /s /c, escaped (a string, which Popen passes to Windows as it is).
     Raises RunRefused where no escaping is safe (win_refusal). Elsewhere: unchanged."""
     if os.name != "nt" or not cmd:
         return cmd
@@ -7308,7 +7314,7 @@ def job_argv(cmd):
         raise RunRefused("COMSPEC holds a quote; run this command yourself, without `studio_lock run`")
     double = bool(WIN_CMD_SHIM.search(found))
     line = " ".join([win_escape_command(ntpath.normpath(found))] + [win_escape_argument(x, double) for x in cmd[1:]])
-    return '"%s" /d /s /c "%s"' % (comspec, line)
+    return '"%s" /d /v:off /s /c "%s"' % (comspec, line)
 
 
 def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, width=None, on_end=None):
