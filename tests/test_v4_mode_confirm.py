@@ -475,8 +475,8 @@ class PageText(ModeConfirm):
         for ch in ("\u2014", "\u2013"):
             self.assertNotIn(ch, page)
             self.assertNotIn(ch, sl.mode_question("normal") + sl.mode_question("using"))
-        self.assertIn('data-cmd="break-glass"', page)            # Break the glass and restore stay as they were
-        self.assertIn('data-cmd="restore"', page)
+        self.assertIn('id="glass-go"', page)                      # Break the glass and restore ask their own box
+        self.assertIn('id="restore-btn"', page)                   # (Dec 19, test_v4_gui_coverage)
 
 
 if __name__ == "__main__":

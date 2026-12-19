@@ -231,9 +231,8 @@ class Launch(Click):
         for gone in ("type them into that window", "open Studio Lock reorder (see Let me reorder", "To change these, "
                      "open Studio Lock reorder", "Shows how to open a page that may reorder"):
             self.assertNotIn(gone, page)
-        js = page[page.index("let asking = null"):page.index("/* project priorities")]
+        js = page[page.index("async function onScreen("):page.index("function askReorder(")]
         self.assertIn("no_screen", js)
-        self.assertNotIn("terminal", js.replace('d.error === "no_screen"', ""))
         self.assertIn("terminal", sl.REORDER_NO_SCREEN)
 
 

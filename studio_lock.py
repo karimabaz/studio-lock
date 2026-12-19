@@ -8445,6 +8445,101 @@ def dashboard_project_level(body):
                             "project": shown, "level": lvl})
 
 
+# ---- everything the person does, on the page (Dec 19, 2026): the same commands as the terminal's, run in the page's
+# own process once the person proved it (their Yes in the Studio Lock box), never from an agent's request alone.
+
+PERSON_BY = "the person, confirmed on screen"
+_PERSON_LOCK = threading.Lock()
+
+
+def _run_quiet(fn, *a, **kw):
+    """(exit code, what it said) of one of Studio Lock's own commands, its printed lines kept for the page. One at a
+    time (the lines of one never mix with another's). A refusal the command makes by exiting is its answer too."""
+    import contextlib
+    import io
+    out = io.StringIO()
+    with _PERSON_LOCK:
+        try:
+            with contextlib.redirect_stdout(out):
+                code = fn(*a, **kw)
+        except SystemExit as e:
+            code, msg = (e.code, "") if isinstance(e.code, int) else (2, str(e.code or ""))
+            out.write(msg)
+    lines = [re.sub(r"^studio_lock: ", "", x).strip() for x in out.getvalue().splitlines() if x.strip()]
+    return (code or 0), " ".join(lines)
+
+
+def dashboard_rules():
+    """What the page's "Your rules" panel shows: the person's priority rules and Studio Lock's settings as they are
+    now, the rules their nudges suggest, and the jobs the memory guard paused for them."""
+    pr = load_priorities()
+    d = pr["data"]
+    pick = lambda k: dict(sorted((x, v) for x, v in (d.get(k) or {}).items() if v in LEVELS))   # noqa: E731
+    offers = [{"kind": o["kind"], "first": o["first"], "then": o["then"], "times": o["times"]}
+              for o in rule_offers(d)]
+    paused = [{x: i.get(x) for x in ("hold", "owner", "job", "why", "ask", "time")} for i in guard_status()["paused"]]
+    return alias_doc({"mode": d.get("mode", "auto"), "jobs": pick("jobs"), "owners": pick("owners"),
+                      "types": pick("types"), "hours": pick("hours"), "ready_by": d.get("ready_by"),
+                      "sizes": dict(sorted((d.get("sizes") or {}).items())),
+                      "stuck_after": d.get("stuck_beside_minutes"), "levels": list(LEVELS), "types_known": list(TYPES),
+                      "settings": {k: setting(k, pr) for k in SETTINGS}, "observe_until": (d.get("settings") or {}).get(
+                          "observe_until"), "offers": offers, "paused": paused, "ignored": pr["ignored"]})
+
+
+PERSON_PRIORITY_KINDS = ("job", "owner", "type", "hours", "ready-by", "size", "project")
+PERSON_SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("on", "off"), "width": ("on", "off"),
+                   "presence": ("on", "off"), "intake_routing": ("on", "off")}
+
+
+def dashboard_person(body):
+    """(code, JSON) for one of the person's changes from the page (a page they proved: dashboard_server checks it).
+    {"do": "priority", "op": set|clear|mode|stuck-after, "words": [...]}: what `priority` takes in the terminal;
+    {"do": "setting", "name", "value"}: `guard auto|ask|off`, `observe on|off`, `width`, `presence`,
+    `intake_routing`; {"do": "guard", "op": resume|stop|allow, "id"}: a job the memory guard paused. Each is the
+    terminal command itself, so it is checked, saved, logged and audited exactly as there, by "the person"."""
+    import argparse
+    do = body.get("do") if isinstance(body, dict) else None
+    if do == "priority":
+        op, words = body.get("op"), body.get("words")
+        if set(body) - {"do", "op", "words"} or op not in ("set", "clear", "mode", "stuck-after") or \
+                not isinstance(words, list) or not 0 < len(words) <= 3 or \
+                not all(isinstance(w, str) and 0 < len(w) <= 120 and "\n" not in w for w in words):
+            return 400, '{"error":"priority: op is set, clear, mode or stuck-after, with its words"}'
+        if op in ("set", "clear") and words[0] not in PERSON_PRIORITY_KINDS or \
+                op == "mode" and words != ["auto"] and words != ["my-order"] or \
+                op == "stuck-after" and not (words == ["off"] or re.match(r"^\d{1,4}$", words[0])):
+            return 400, '{"error":"priority: not one of the choices"}'
+        a = argparse.Namespace(action=op, kind=words[0], rest=words[1:], value=words[0], first=words[0], before=None,
+                               confirmed=PERSON_BY)
+        code, said = _run_quiet(priority_command, a)
+    elif do == "setting":
+        name, value = body.get("name"), body.get("value")
+        if set(body) - {"do", "name", "value"} or value not in PERSON_SETTINGS.get(name, ()):
+            return 400, '{"error":"setting: not one of the choices"}'
+        code, said = _run_quiet(setting_command, name, value, confirmed=PERSON_BY)
+    elif do == "guard":
+        op, hid = body.get("op"), body.get("id")
+        if set(body) - {"do", "op", "id"} or op not in ("resume", "stop", "allow") or \
+                not (isinstance(hid, str) and 0 < len(hid) <= 80):
+            return 400, '{"error":"guard: op is resume, stop or allow, and id a paused job"}'
+        code, said = _run_quiet(guard_command, argparse.Namespace(action=op, id=hid, confirmed=PERSON_BY))
+    else:
+        return 400, '{"error":"do is priority, setting or guard"}'
+    if code != 0:
+        return 409, json.dumps({"error": said or "not changed"})
+    return 200, json.dumps({"done": re.sub(r"^done: ", "", said or "done").rstrip(".") + "."})
+
+
+GLASS_QUESTION = ("Break the glass?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes stops every "
+                  "job Studio Lock started, empties the line and lets nothing new start until you click Restore. "
+                  "Your own apps, the agents themselves and shared tools are not touched.\n\nClick No if you didn't "
+                  "just click Break the glass on the Studio Lock page, or the words differ.")
+RESTORE_QUESTION = ("Restore: let agents book jobs again?\n\nThe Studio Lock page that asked shows the words \"%s\"."
+                    "\n\nYes ends the lockdown. The line starts empty, and the mode you had before the glass broke "
+                    "comes back.\n\nClick No if you didn't just click Restore on the Studio Lock page, or the words "
+                    "differ.")
+
+
 def _dashboard_reorder(b, keys, moved):
     pr = load_priorities()
     line = [handle(q) for q, _, _ in ranked(b["queue"], pr, planner_knowledge(), week_hours() if b["queue"] else {})]
@@ -8802,11 +8897,11 @@ PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe Studio Lock page that
                       "your phone, or the words differ, click No.")
 
 
-REORDER_QUESTION = ("Let this Studio Lock page reorder the line?\n\nThe Studio Lock page that asked shows the words "
+REORDER_QUESTION = ("Let this Studio Lock page make your changes?\n\nThe Studio Lock page that asked shows the words "
                     "\"%s\". Click Yes only if the page you just clicked on shows these same two words.\n\nYes lets "
-                    "that one page move waiting jobs in the line, set your project priorities and save its settings, "
-                    "until you close or reload it. Agents can't.\n\nClick No if you didn't just click on the Studio "
-                    "Lock page, or the words differ.")
+                    "that one page move waiting jobs in the line and change your priorities, your Studio Lock "
+                    "settings, paused jobs and the page's own settings, until you close or reload it. Agents "
+                    "can't.\n\nClick No if you didn't just click on the Studio Lock page, or the words differ.")
 REORDER_NO_SCREEN = ("No Studio Lock box can open on this computer's screen (no desktop session here, for example over "
                      "SSH). To reorder, run this in your own terminal; it asks you to type the words its page shows:")
 
@@ -9008,6 +9103,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(200, json.dumps({"session": sid}))
             if route == "/api/projects":                # the project priorities (this computer's page only)
                 return self.send(200, json.dumps(dashboard_projects()))
+            if route == "/api/rules" and remote is None:   # "Your rules": the person's rules and settings (read)
+                return self.send(200, json.dumps(dashboard_rules()))
             if route == "/api/phone":
                 got = phone.view(self.headers.get("x-studio-pairing")) if phone is not None else {}
                 return self.send(200, json.dumps(dict(got, web=phone_web_view())))
@@ -9096,9 +9193,11 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(403, '{"error":"not_paired"}')
             elif self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
                                    "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget",
-                                   "/api/reorder/ask", "/api/projects") or not keyed(self.headers):
+                                   "/api/reorder/ask", "/api/projects", "/api/person", "/api/glass") or \
+                    not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            if self.path in ("/api/settings", "/api/order", "/api/projects") and not may_reorder(self.headers):
+            if self.path in ("/api/settings", "/api/order", "/api/projects", "/api/person") and \
+                    not may_reorder(self.headers):
                 #                        the order, the project priorities and the page's choices: the person's.
                 #                        The page asks with the box (/api/reorder/ask), then sends this again
                 return self.send(403, '{"error":"person","text":"Click Let me reorder (or make the change again) '
@@ -9124,6 +9223,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(*self.reorder_ask(body))
             if self.path == "/api/projects":            # a project's priority (granted sessions only, above)
                 return self.send(*dashboard_project_level(body))
+            if self.path == "/api/person":              # the person's rules, settings and paused jobs (granted)
+                return self.send(*dashboard_person(body))
+            if self.path == "/api/glass":               # break the glass, or restore: its own box each time
+                return self.send(*self.glass(body))
             if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
                 gone = body.get("device") if isinstance(body, dict) else None
                 if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
@@ -9226,6 +9329,35 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return 200, json.dumps({"link": link, "address": addrs[0], "seconds": PHONE_WEB_PAIR_SECONDS,
                                     "qr": ["".join("1" if c else "0" for c in r) for r in qr_matrix(
                                         link.encode("utf-8"))]})
+
+        def glass(self, body):
+            """Break the glass or Restore, from the page: each asks its own Studio Lock box on the person's screen,
+            naming the two words the page shows at the click, whatever this page may already do. Where no box can
+            open, the answer names the terminal command."""
+            do = body.get("do") if isinstance(body, dict) and set(body) <= {"do", "words"} else None
+            words = phone_web_words(body.get("words")) if do in ("break", "restore") else None
+            if words is None:
+                return 400, '{"error":"do is break or restore, with the two words the page shows"}'
+            if do == "restore" and not lockdown():
+                return 200, '{"done":"Nothing to restore: the glass is intact."}'
+            if ScreenAsk.cooling():
+                return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
+            said = ask_person_on_screen((GLASS_QUESTION if do == "break" else RESTORE_QUESTION) % words,
+                                        YES_NO_LABELS)
+            if said == "asking":
+                return 409, '{"error":"asking","text":"another Studio Lock box is already open on the screen"}'
+            if said is None:
+                return 403, json.dumps({"error": "no_screen", "how": "%s %s" % (
+                    re.sub(r"^pythonw\b", "python", cmd), "break-glass" if do == "break" else "restore")})
+            if said is not True:
+                ScreenAsk.said_no()
+                return 403, '{"error":"no","text":"the box on the screen said no"}'
+            code, said_ = _run_quiet(break_glass if do == "break" else restore, confirmed=PERSON_BY)
+            if code != 0:
+                return 409, json.dumps({"error": said_ or "that didn't work"})
+            return 200, json.dumps({"done": "Glass broken: every job Studio Lock started was stopped, the line is "
+                                            "empty, and nothing new starts until you click Restore." if do == "break"
+                                    else "Restored: agents may book jobs again."})
 
         def reorder_ask(self, body):
             """One click to reorder: the person's Yes in a Studio Lock box on their own screen that names the two
@@ -17412,7 +17544,7 @@ def priority_command(a):
 
         def apply():
             apply_nudge(d, qa, qb, a.first, a.before)
-    ok, why = person_confirms(what)
+    ok, why = (True, None) if getattr(a, "confirmed", None) else person_confirms(what)
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
@@ -17744,14 +17876,15 @@ def audit_once(action, text, minutes=10):
     audit(action, text, done=False)
 
 
-def setting_command(name, value, until=None):
+def setting_command(name, value, until=None, confirmed=None):
     """`guard auto|ask|off`, `observe on|off|until WHEN`, `width on|off`, `presence on|off`: confirmed at the
-    person's terminal. `observe until`: observe-only now, live by itself at that time (nobody has to do anything)."""
+    person's terminal, or (`confirmed`) on the dashboard by the person's Yes in the Studio Lock box. `observe until`:
+    observe-only now, live by itself at that time (nobody has to do anything)."""
     pr = load_priorities()
     d = json.loads(json.dumps(pr["data"]))
     what = "%s becomes %s" % (name, value) + (" %s, then Studio Lock acts by itself" % local_text(until) if until
                                               else "")
-    ok, why = person_confirms(what, does="changes this setting")
+    ok, why = (True, None) if confirmed else person_confirms(what, does="changes this setting")
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
@@ -22538,7 +22671,8 @@ def guard_command(a):
         print("studio_lock: no paused job %s (`studio_lock guard show` lists them)." % (a.id or ""))
         return 2
     what = {"resume": "resume", "stop": "STOP (end for good)", "allow": "resume, and never pause again,"}[a.action]
-    ok, why = person_confirms("%s %s's %r" % (what, x["owner"], x["job"]), does="resumes or stops a paused job")
+    ok, why = (True, None) if getattr(a, "confirmed", None) else person_confirms(
+        "%s %s's %r" % (what, x["owner"], x["job"]), does="resumes or stops a paused job")
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
@@ -22667,7 +22801,8 @@ def _glass_targets(holds, tickets, t):
     return tree, whose
 
 
-def break_glass():
+def break_glass(confirmed=None):
+    """`confirmed`: the person said Yes in the Studio Lock box on the dashboard (break_glass asks nothing more)."""
     try:
         b = load_board()
     except BoardError as e:
@@ -22676,7 +22811,7 @@ def break_glass():
     host = socket.gethostname()
     mine = [h for h in b["holds"] if _glass_ours(h, host)]
     wsl = [h for h in b["holds"] if h.get("stand_in")]
-    ok, why = person_confirms(
+    ok, why = (True, None) if confirmed else person_confirms(
         "BREAK THE GLASS. This stops every job Studio Lock started (%d running now), empties the line (%d waiting) "
         "and lets nothing new start until you run `studio_lock restore`. Your apps, the agents and shared daemons "
         "are not touched" % (len(mine), len(b["queue"])), does="breaks the glass")
@@ -22791,11 +22926,13 @@ def break_glass():
     return 0
 
 
-def restore():
+def restore(confirmed=None):
+    """`confirmed`: the person said Yes in the Studio Lock box on the dashboard."""
     if not lockdown():
         print("studio_lock: nothing to restore: the glass is intact.")
         return 0
-    ok, why = person_confirms("restore: agents may book jobs again (the line starts empty)", does="ends a lockdown")
+    ok, why = (True, None) if confirmed else person_confirms(
+        "restore: agents may book jobs again (the line starts empty)", does="ends a lockdown")
     if not ok:
         print("studio_lock: still locked down: %s." % why)
         return 1
@@ -24534,6 +24671,13 @@ PAIR_TAG_WORDS = (("blue", "green", "orange", "purple", "red", "yellow", "silver
                   ("fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"))
 
 
+PHONE_LINK_QUESTION = ("Pair a phone with Studio Lock (B7 Launcher)?\n\nThe Studio Lock page that asked shows the words "
+                       "\"%s\". Click Yes only if the page you just clicked Pair a phone on shows these same two "
+                       "words.\n\nYes turns on Phone link (this computer listens on your own network, encrypted) and "
+                       "shows a code that one phone may scan in the next 10 minutes.\n\nClick No if you didn't just "
+                       "click Pair a phone, or the words differ.")
+
+
 class DashPhone:
     """The dashboard's Phone link: its listener, and the "Pair a phone" flow (asking, refused, canceled, ready,
     paired, forgotten, expired). The page that asks gets a two-word tag, and the question at the terminal shows the
@@ -24590,8 +24734,8 @@ class DashPhone:
         if cancel:
             phone_close_pairing(cancel)
             print("studio_lock: pairing canceled: two requests at once. Start again from the page.", flush=True)
-        return dict(self.view(), session=session, tag=tag, how="Type the word shown in the terminal where you "
-                                                               "started the dashboard.")
+        return dict(self.view(), session=session, tag=tag, how="Click Yes in the Studio Lock box on your screen if "
+                                                               "it shows the same two words as this page.")
 
     def current(self, gen):
         return gen == self.gen
@@ -24605,13 +24749,28 @@ class DashPhone:
             if why:
                 ok, no = False, why
             else:
-                with CONFIRM_LOCK:
-                    if not self.current(gen):
-                        return
-                    ok, no = person_confirms(
-                        "the dashboard page showing \"%s\" asks to pair a phone: Phone link turns on (this computer "
-                        "listens on your own network) and a phone may pair in the next 10 minutes" % tag,
-                        does="turns on Phone link")
+                said = None
+                if not ScreenAsk.cooling():             # first the Studio Lock box on the person's own screen
+                    with self.lock:
+                        self.pairing["where"] = "screen"
+                    said = ask_person_on_screen(PHONE_LINK_QUESTION % tag, YES_NO_LABELS)
+                if said is True:
+                    ok, no = True, None
+                elif said is False or said == "asking":
+                    if said is False:
+                        ScreenAsk.said_no()
+                    ok, no = False, ("the box on your screen said No, or got no answer" if said is False else
+                                     "another Studio Lock box was already open; click No there and try again")
+                else:                                   # no box can open here: the dashboard's own terminal
+                    with self.lock:
+                        self.pairing["where"] = "terminal"
+                    with CONFIRM_LOCK:
+                        if not self.current(gen):
+                            return
+                        ok, no = person_confirms(
+                            "the dashboard page showing \"%s\" asks to pair a phone: Phone link turns on (this "
+                            "computer listens on your own network) and a phone may pair in the next 10 minutes" % tag,
+                            does="turns on Phone link")
             with self.lock:
                 if not self.current(gen):
                     return
@@ -24659,7 +24818,8 @@ class DashPhone:
         pa = st["data"]["pairing"]
         with self.lock:
             p = dict(self.pairing)
-        out = {k: v for k, v in p.items() if k in ("state", "why", "expires", "name", "device", "at", "hosts")}
+        out = {k: v for k, v in p.items() if k in ("state", "why", "expires", "name", "device", "at", "hosts",
+                                                   "where")}
         live = p.get("state") == "ready" and pa and pa["id"] == p.get("pairing_id") and not pa["used"] and \
             time.time() < pa["expires"]
         if live and session and p.get("session") and hmac.compare_digest(
@@ -30846,8 +31006,20 @@ def bench_command(a):
         print("studio_lock: share file: %s (Studio Lock never sends it anywhere; posting it is your choice)." % dest)
         return 0
     presence = "present" if a.present else "away" if a.away else "both"
+    confirm = None
+    if getattr(a, "from_shortcut", False) and screen_can_ask() and not agent_here():   # the shortcut: the box, no typing
+        def confirm():
+            said = ask_person_on_screen(BENCH_QUESTION, YES_NO_LABELS)
+            if said is True:
+                return True, None
+            if said is None:                            # no box after all: the word, in this console
+                return person_confirms("RUN THE BENCH (it loads this whole computer with mock jobs for some "
+                                       "minutes)", does="starts the bench")
+            if said is False:
+                ScreenAsk.said_no()
+            return False, "the box on your screen said No" if said is False else "another Studio Lock box was open"
     code = bench_main(a.rounds, a.seed, a.quick, a.dry_run, a.show_workload, a.on_real_job, presence=presence,
-                      scenario=a.scenario)
+                      scenario=a.scenario, confirm=confirm)
     if getattr(a, "from_shortcut", False):              # the "Studio Lock bench" shortcut's own console window
         card = bench_newest_card()
         if card and code in (0, BUSY):
@@ -30862,6 +31034,12 @@ def bench_command(a):
         except (EOFError, OSError, KeyboardInterrupt):
             pass
     return code
+
+
+BENCH_QUESTION = ("Run the Studio Lock bench now?\n\nFor some minutes it loads this whole computer with mock jobs "
+                  "(processor and memory), with and without Studio Lock, to measure the difference. It stops at once "
+                  "if a real job asks for a turn or memory runs short. Your apps keep working, slower.\n\nClick No if "
+                  "you didn't just click Studio Lock bench.")
 
 
 def bench_newest_card():
@@ -31700,6 +31878,26 @@ nav .gear { margin-left: auto; }
 .note { color: var(--soft); font-size: 14px; margin-top: 10px; }
 .split { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
 .fs-note { margin: 0 0 6px; }
+.rulesbox { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; }
+.rulesbox summary { cursor: pointer; font-weight: 750; font-size: 16px; padding: 6px 0; min-height: 36px; }
+.rulesbox h3 { margin: 16px 0 4px; font-size: 15px; }
+.rulesbox .rows > li { align-items: center; }
+.rulesbox select, .addrule input, .qlevel { font: inherit; font-size: 15px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); min-height: 36px; }
+.rulesbox select, .qlevel { cursor: pointer; }
+.rulesbox .rows button, .offer button, .paused button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; padding: 4px 12px; min-height: 36px; cursor: pointer; font-weight: 650; font-size: 14px; }
+.rulesbox .rows button:hover, .offer button:hover, .paused button:hover { background: var(--rail); }
+.addrule { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-top: 10px; }
+.addrule input { min-width: 0; flex: 1 1 160px; }
+.offer, .paused { background: var(--paper); border-radius: 12px; padding: 10px 14px; margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.offer span, .paused span { flex: 1 1 220px; }
+.btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn.onred { background: #fff; color: var(--red); border: 0; font-weight: 750; }
+button.modepill { border: 0; cursor: pointer; min-height: 32px; }
+button.modepill:hover { filter: brightness(.95); }
+.qlevel { font-size: 14px; padding: 4px 8px; min-height: 40px; }
+.card .rulesbox h3 { margin: 18px 0 6px; font-size: 15px; }
+.card .projprio h3 { margin: 0 0 4px; font-size: 16px; }
+button.modepill { border: 1px solid var(--line); }
 .projprio { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
 .projprio h3 { margin: 0 0 2px; font-size: 16px; }
 .projprio .rows > li { align-items: center; }
@@ -31969,6 +32167,11 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 }
 .gate { max-width: 560px; margin: 40px auto; }
 .gate p { color: var(--soft); margin-top: 8px; }
+/* the line on a phone (Dec 19): its arrows and level in one row under the job */
+@media (max-width: 700px) {
+  .line > li { grid-template-areas: "g b" "p b" "t t"; grid-template-rows: auto 1fr auto; }
+  .line .tools { flex-direction: row; justify-content: flex-end; align-self: auto; }
+}
 </style>
 </head>
 <body>
@@ -31983,10 +32186,10 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
     <button type="button" data-mode="using" aria-pressed="false" data-tip="You are using the computer: only light jobs start. Running jobs keep going. The page asks before it switches.">I'm using it</button>
     <button type="button" data-mode="paused" aria-pressed="false" data-tip="Nothing new starts. Running jobs finish on their own. The page asks before it switches.">Pause new jobs</button>
   </div>
-  <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog" data-tip="Shows the command that stops every job Studio Lock started. Nothing happens from this button: you confirm by typing a word in your own terminal.">Break the glass</button>
+  <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog" data-tip="Stops every job Studio Lock started and lets nothing new start until you restore. It asks first, and a Studio Lock box on your screen asks you to click Yes.">Break the glass</button>
 </header>
 
-<div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. To let agents book jobs again, type this in your own terminal:</span><div class="cmd" data-cmd="restore"></div></div>
+<div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. When you're ready, let agents book jobs again:</span><div class="split"><button type="button" class="btn onred" id="restore-btn" data-tip="Ends the lockdown. A Studio Lock box on your screen asks you to click Yes.">Restore</button><span id="restore-msg" role="status" aria-live="polite"></span></div></div>
 
 <section class="card gate" id="gate" hidden aria-labelledby="gate-h"><h2 id="gate-h">Open Studio Lock on this phone</h2><p id="gate-p">This phone isn't paired yet. On your computer's Studio Lock page, click Open on your phone and scan the code with this phone's camera.</p></section>
 
@@ -32010,7 +32213,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
     </section>
     <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which project and AI, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tiles" id="running"></ul></section>
     <section class="card linecard" data-card="line" aria-labelledby="h-queue">
-      <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><span class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line."></span></div>
+      <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><button type="button" class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line. Click to switch."></button></div>
       <p class="lede" id="queue-how">In the order they start, and why each one waits.</p>
       <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Lets this page reorder the line and set project priorities. A Studio Lock box opens on your screen; click Yes there. Only you can; agents can't.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
       <ol class="line" id="queue"></ol>
@@ -32020,6 +32223,18 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
         <ul class="rows" id="proj-list"></ul>
         <p class="note" id="proj-msg" role="status" aria-live="polite"></p>
       </div>
+      <details class="rulesbox" id="rules-box">
+        <summary data-tip="Your priority rules and how Studio Lock acts on this computer. Only you can change them; agents can't.">Your rules and settings</summary>
+        <p class="note">Changes here are yours alone: the first one asks you to click Yes in a Studio Lock box on your screen.</p>
+        <div id="rules-paused"></div>
+        <div id="rules-offers"></div>
+        <h3>Priority rules</h3>
+        <ul class="rows" id="rules-list"></ul>
+        <div class="addrule"><label>For <select id="rule-kind" aria-label="What the rule is for"><option value="owner">an owner</option><option value="type">a type of job</option><option value="hours">hours of the day</option></select></label><input id="rule-key" aria-label="Which owner, type or hours" placeholder="for example claude@app"><select id="rule-type" aria-label="Type of job" hidden></select><label>is <select id="rule-level" aria-label="Level"></select></label><button type="button" class="btn" id="rule-add" data-tip="Adds this rule. Owner: a job's owner as the line shows it. Hours: like 22-6.">Add rule</button></div>
+        <h3>How Studio Lock acts</h3>
+        <ul class="rows" id="rules-settings"></ul>
+        <p class="note" id="rules-msg" role="status" aria-live="polite"></p>
+      </details>
     </section>
     <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev" data-tip="Devices and tools only one job can use at a time, and who holds each one.">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
     <section class="card" data-card="agents" aria-labelledby="h-agents"><h2 id="h-agents" data-tip="AI agent sessions on this computer and what each is doing: working, waiting for you, done or ended.">Agents <span id="agents-n"></span></h2><ul class="rows" id="agents"></ul></section>
@@ -32042,7 +32257,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
       <div class="part" id="ph-link">
         <h3>Phone link (B7 Launcher)</h3>
         <p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p>
-        <div class="split"><button type="button" class="btn" id="pair" data-tip="Turn on Phone link and show a code to scan in B7 Launcher. You confirm by typing a word in the terminal of a dashboard started with --foreground, or run phone pair there.">Pair a phone</button><button type="button" class="btn" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></div>
+        <div class="split"><button type="button" class="btn" id="pair" data-tip="Turn on Phone link and show a code to scan in B7 Launcher. A Studio Lock box on your screen asks you to click Yes first.">Pair a phone</button><button type="button" class="btn" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></div>
         <canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p class="note" id="phone-step" aria-live="polite"></p>
       </div>
     </section>
@@ -32065,7 +32280,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
       <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><div id="leaks"></div></section>
     <section class="card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could delete yourself.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
       <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></section>
-    <section class="card wide" aria-labelledby="h-picked"><h2 id="h-picked" data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></section>
+    <section class="card wide" aria-labelledby="h-picked"><h2 id="h-picked" data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above to see each one's own command. Studio Lock never stops a program or deletes a file for you.</p><div id="picked"></div></section>
   </div>
 </section>
 
@@ -32105,11 +32320,9 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 <dialog class="danger" id="glass" aria-labelledby="glass-h"><div class="in">
   <h2 id="glass-h">Break the glass</h2>
   <p>This stops every job Studio Lock started, empties the line, and lets nothing new start until you restore. Your own apps, the agents themselves and shared tools are not touched.</p>
-  <p><strong>Only you can do this, at your own keyboard.</strong> A web page can't prove a person pressed a button, so this page never does it. Type this in your own terminal:</p>
-  <div class="cmd" data-cmd="break-glass"></div>
-  <p class="note">It asks you to type a word back to confirm. Later, to let agents book jobs again:</p>
-  <div class="cmd" data-cmd="restore"></div>
-  <div class="actions"><button type="button" class="btn primary" id="glass-close" data-tip="Close this without doing anything.">Close</button></div>
+  <p><strong>Only you can do this.</strong> When you click Break the glass below, a Studio Lock box opens on your own screen and names two words this window shows. Click Yes there only if the words match. Later, Restore on this page lets agents book jobs again.</p>
+  <p class="note" id="glass-msg" role="status" aria-live="polite"></p>
+  <div class="actions"><button type="button" class="btn" id="glass-close" data-tip="Close this without doing anything.">Cancel</button><button type="button" class="glass" id="glass-go" data-tip="Asks you with a Studio Lock box on your screen, then stops every job Studio Lock started.">Break the glass</button></div>
 </div></dialog>
 
 <dialog id="prefs" aria-labelledby="prefs-h"><form class="in" id="prefs-form" method="dialog">
@@ -32156,11 +32369,11 @@ function toast(text) { const t = $("toast"); t.textContent = text; t.classList.a
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); }
   catch (e) { const t = el("textarea"); t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0"; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
-  toast("Copied. Paste it in your own terminal.");
+  toast("Copied.");
 }
 function cmdBox(text, label) {
   const box = el("div", "cmd"), b = el("button", null, "Copy");
-  b.type = "button"; b.setAttribute("aria-label", "Copy " + (label || "the command")); b.dataset.tip = "Copy this command, to paste in your own terminal.";
+  b.type = "button"; b.setAttribute("aria-label", "Copy " + (label || "the command")); b.dataset.tip = "Copy this to the clipboard.";
   b.addEventListener("click", () => copy(text));
   box.append(el("code", null, text), b);
   return box;
@@ -32196,9 +32409,21 @@ let tipQueued = false;
 new MutationObserver(() => { if (!tipQueued) { tipQueued = true; requestAnimationFrame(() => { tipQueued = false; tips(); }); } }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-tip"] });
 /* end tooltips */
 
-/* glass: shows the person a command for their own terminal; it calls nothing */
-$("glass-btn").addEventListener("click", () => $("glass").showModal());
+/* glass: Break the glass and Restore ask their own Studio Lock box each time, naming two words the page shows */
+$("glass-btn").addEventListener("click", () => { $("glass-msg").textContent = ""; $("glass").showModal(); });
 $("glass-close").addEventListener("click", () => $("glass").close());
+$("glass-go").addEventListener("click", async () => {
+  $("glass-go").disabled = true;
+  const d = await onScreen("/api/glass", { do: "break" }, $("glass-msg"), "break-glass");
+  $("glass-go").disabled = false;
+  if (d) { $("glass").close(); toast(d.done); tick(); }
+});
+$("restore-btn").addEventListener("click", async () => {
+  $("restore-btn").disabled = true;
+  const d = await onScreen("/api/glass", { do: "restore" }, $("restore-msg"), "restore");
+  $("restore-btn").disabled = false;
+  if (d) { toast(d.done); tick(); }
+});
 /* end glass */
 
 function rail(node, total, parts, liveUsed, unit, floor) {   /* nothing is kept aside: the floor is memory no job may take */
@@ -32295,14 +32520,14 @@ function renderOverview(s) {
     const pill = el("span", "s " + st[0], st[1]); pill.dataset.tip = "Free, held by the agent named here, or marked down as broken.";
     li.append(el("span", "n", d.name), pill, el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
-  }, "No devices or tools yet. Run: " + CMD + " detect --write");
+  }, "No devices or tools yet. Studio Lock finds them by itself as agents book jobs.");
   const ag = s.agents || [], says = {working: "Working", waiting: "Needs you: question or permission", done: "Done, ready for you", ended: "Ended"};
   $("agents-n").textContent = ag.length || "";
   list($("agents"), ag, (a) => {
     const li = el("li"), st = says[a.state] ? a.state : "ended";
     li.append(el("span", "n", a.owner), el("span", "s " + st, says[st]), el("span", "d", a.agent + ", since " + new Date(a.since * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})));
     return li;
-  }, "No agent sessions reporting. Run: " + CMD + " setup");
+  }, "No agent sessions reporting yet. They appear once Studio Lock's setup has connected your AI tools.");
   const owners = Object.entries(s.week.owners).sort((a, b2) => b2[1].hours - a[1].hours);
   const most = Math.max(0.1, ...owners.map(([, o]) => o.hours));
   const tot = owners.reduce((t, [, o]) => ({ jobs: t.jobs + o.jobs, hours: t.hours + o.hours, waited: t.waited + o.waited_minutes, failed: t.failed + o.failed }), { jobs: 0, hours: 0, waited: 0, failed: 0 });
@@ -32346,6 +32571,12 @@ function qrow(key) {
   up.addEventListener("click", () => step(li, -1, up));
   down.addEventListener("click", () => step(li, 1, down));
   tools.append(up, down);
+  if (!REMOTE) {   /* this job's own level, the person's alone (the first change asks with the box) */
+    const lv = el("select", "qlevel"); lv.dataset.tip = "This job's priority: Low, Normal, High or Urgent.";
+    for (const x of ["low", "normal", "high", "urgent"]) { const o = el("option", null, cap(x)); o.value = x; lv.append(o); }
+    lv.addEventListener("change", async () => { const ok = await personDo({ do: "priority", op: "set", words: ["job", key, lv.value] }, $("reorder-step")); if (!ok) tick(); });
+    tools.append(lv);
+  }
   const pos = el("div", "pos"); pos.dataset.tip = "Its place in the line.";
   li.append(grip, pos, el("div", "qbody"), tools);
   qrows.set(key, li);
@@ -32358,7 +32589,7 @@ function renumber() {   /* this computer's page may always try: a move it may no
 function renderQueue(s) {
   const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
   $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting, in the order they start" : "";
-  $("order-mode").textContent = s.priorities.mode === "auto" ? "Auto" : "My order";
+  $("order-mode").textContent = s.priorities.mode === "auto" ? "Auto" : "My order"; $("order-mode").dataset.mode = s.priorities.mode; $("order-mode").disabled = REMOTE;
   $("reorder-box").hidden = can || REMOTE || (!s.waiting.length && !CHECK && !wantReorder);
   if (CHECK && !can && !$("reorder-step").textContent) showCheck();
   $("queue-how").textContent = !s.waiting.length ? "Nobody waits. New jobs start right away when there is room." : !can && REMOTE ? "In the order they start, and why each one waits." : !can ? "In the order they start, and why each one waits. To reorder, drag a job by its handle or use its arrows: the first time, a Studio Lock box on your screen asks you to click Yes." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
@@ -32372,6 +32603,7 @@ function renderQueue(s) {
     li.style.setProperty("--c", colorOf(j.owner));
     grip.setAttribute("aria-label", "Drag " + name + " to reorder (or arrow keys)");
     tools.children[0].setAttribute("aria-label", "Move " + name + " up"); tools.children[1].setAttribute("aria-label", "Move " + name + " down");
+    if (tools.children[2] && document.activeElement !== tools.children[2]) { tools.children[2].value = j.level || "normal"; tools.children[2].setAttribute("aria-label", "Priority of " + name); }
     const top = who(j), p = el("div", "because"), meta = el("div", "meta");
     p.append(el("b", null, "Why it waits: "), whyText(j));
     meta.append(el("span", null, "waiting " + mins(j.minutes)), el("span", null, "needs " + needs(j)));
@@ -32447,25 +32679,42 @@ async function order(keys, moved, again, asked) {
    making then goes through. Only a computer with no screen at all (over SSH) falls back to the reorder console,
    where they type its page's words (CHECK). */
 let asking = null, wantReorder = false;
+async function onScreen(route, body, m, what) {   /* asks the person with a Studio Lock box on their own screen: the answer's JSON after Yes, else null */
+  const pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
+  const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
+  m.replaceChildren("Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words ", el("strong", null, words), ".");
+  try {
+    const r = await post(route, Object.assign({}, body, { words })), d = await r.json().catch(() => ({}));
+    if (r.ok) { m.textContent = ""; return d; }
+    if (d.error === "no_screen") m.replaceChildren((d.text || "No Studio Lock box can open on this computer's screen (no desktop session here, for example over SSH). Run this in your own terminal instead:") + " ", cmdBox(d.how, "the " + what + " command"));
+    else m.textContent = d.error === "no" ? "Nothing changed: the box on your screen said No, or got no answer." : d.error === "cooldown" ? "Nothing changed: you said No a moment ago. Try again in " + d.seconds + " seconds." : d.error === "asking" ? "Nothing changed: another Studio Lock box is already open on your screen, and it isn't from this click. Click No there, then try again." : "Nothing changed. " + cap(d.text || d.error || "Is Studio Lock still running?");
+  } catch (e) { m.textContent = "Nothing changed. Is Studio Lock still running?"; }
+  return null;
+}
 function askReorder(say) {
   if (CHECK) { showCheck(); return Promise.resolve(false); }
   if (REMOTE) return Promise.resolve(false);
   if (asking) return asking;
-  const m = say || $("reorder-step"), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
-  const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
-  m.replaceChildren("Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words ", el("strong", null, words), ".");
   $("reorder-ask").disabled = true;
   asking = (async () => {
     try {
-      const r = await post("/api/reorder/ask", { words }), d = await r.json().catch(() => ({}));
-      if (r.ok) { m.textContent = ""; toast("Done: this page may reorder and set project priorities until you close or reload it."); await tick(); return true; }
-      if (d.error === "no_screen") m.replaceChildren(d.text + " ", cmdBox(d.how, "the reorder command"));
-      else m.textContent = d.error === "no" ? "Nothing changed: the box on your screen said No, or got no answer." : d.error === "cooldown" ? "Nothing changed: you said No a moment ago. Try again in " + d.seconds + " seconds." : d.error === "asking" ? "Nothing changed: another Studio Lock box is already open on your screen, and it isn't from this click. Click No there, then try again." : "Nothing changed. " + (d.text || "Is Studio Lock still running?");
+      const d = await onScreen("/api/reorder/ask", {}, say || $("reorder-step"), "reorder");
+      if (d) { toast("Done: this page may make your changes until you close or reload it."); await tick(); return true; }
       return false;
-    } catch (e) { m.textContent = "Nothing changed. Is Studio Lock still running?"; return false; }
-    finally { asking = null; $("reorder-ask").disabled = false; }
+    } finally { asking = null; $("reorder-ask").disabled = false; }
   })();
   return asking;
+}
+async function personDo(body, m, asked) {   /* one of the person's changes: the first one on a page asks with the box */
+  try {
+    const r = await post("/api/person", body), d = await r.json().catch(() => ({}));
+    if (r.status === 403 && d.error === "person" && !asked) {
+      if (await askReorder(m)) return personDo(body, m, true);
+      return false;
+    }
+    if (!r.ok) { m.textContent = "Not changed: " + cap(d.error || "that didn't work") + (/[.]$/.test(d.error || "") ? "" : "."); return false; }
+    m.textContent = ""; toast(cap(d.done)); tick(); loadRules(true); return true;
+  } catch (e) { m.textContent = "Not changed. Is Studio Lock still running?"; return false; }
 }
 $("reorder-ask").addEventListener("click", () => askReorder());
 function showCheck() {
@@ -32477,6 +32726,82 @@ if (!REMOTE && location.hash === "#reorder") {   /* opened by the Studio Lock re
   wantReorder = true;
   setTimeout(() => { $("reorder-box").hidden = false; $("h-queue").scrollIntoView({ block: "start" }); $("reorder-step").textContent = "Click Let me reorder, then Yes in the box on your screen."; $("reorder-ask").focus(); }, 300);
 }
+
+$("order-mode").addEventListener("click", () => personDo({ do: "priority", op: "mode", words: [$("order-mode").dataset.mode === "auto" ? "my-order" : "auto"] }, $("reorder-step")));
+
+/* "Your rules and settings": the person's priority rules, Studio Lock's settings, nudge suggestions and paused jobs */
+const KIND_WORD = { owners: "owner", types: "type", hours: "hours", jobs: "job" };
+const SETTING_SAYS = {
+  guard: ["Memory guard", { auto: "Auto: pauses (never stops) a growing job when memory runs critically short, and resumes it", ask: "Ask me: pauses, then waits for you here", off: "Off" }],
+  observe: ["Watch only", { on: "On: Studio Lock writes down what it would do and does nothing", off: "Off: Studio Lock acts" }],
+  width: ["Narrower starts", { on: "On: a job may start narrower when that lets it start sooner", off: "Off" }],
+  presence: ["Notice when I'm here", { on: "On: a bigger share is kept for you while you use the computer", off: "Off" }],
+  intake_routing: ["Use the AIs' own estimates", { on: "On: the AI Intake Form's estimates order the line", off: "Off: measured only" }],
+};
+let rulesLast = 0;
+function sel(choices, value, label, change) {
+  const x = el("select"); x.setAttribute("aria-label", label);
+  for (const [v, t] of choices) { const o = el("option", null, t); o.value = v; o.selected = String(v) === String(value); x.append(o); }
+  x.addEventListener("change", () => change(x.value));
+  return x;
+}
+async function loadRules(force) {
+  if (REMOTE || (!force && (!$("rules-box").open || Date.now() - rulesLast < 30000))) return;
+  rulesLast = Date.now();
+  let d;
+  try { const r = await api("/api/rules"); if (!r.ok) return; d = await r.json(); } catch (e) { return; }
+  const m = $("rules-msg"), lv = d.levels.map((x) => [x, cap(x)]);
+  $("rules-paused").replaceChildren(...d.paused.map((x) => {
+    const box = el("div", "paused"), b = el("div", "btns");
+    box.append(el("span", null, "Paused by the memory guard: " + x.owner + "'s " + x.job + (x.why ? " (" + x.why + ")" : "") + "."));
+    for (const [op, t, tip] of [["resume", "Resume", "Let it carry on now."], ["allow", "Always allow", "Resume it and never pause it again."], ["stop", "Stop it", "End this job for good."]]) {
+      const k = el("button", null, t); k.type = "button"; k.dataset.tip = tip;
+      k.addEventListener("click", () => {   /* Stop ends the job for good: a second click, on the button itself, says so */
+        if (op === "stop" && !k.dataset.sure) { k.dataset.sure = "1"; k.textContent = "Click again to stop it for good"; setTimeout(() => { delete k.dataset.sure; k.textContent = t; }, 6000); return; }
+        personDo({ do: "guard", op, id: x.hold }, m);
+      });
+      b.append(k);
+    }
+    box.append(b); return box;
+  }));
+  $("rules-offers").replaceChildren(...d.offers.map((o) => {
+    const box = el("div", "offer"), k = el("button", null, "Make it a rule");
+    box.append(el("span", null, "You moved " + o.kind + " " + o.first + "'s jobs ahead of " + o.then + "'s " + o.times + " times."));
+    k.type = "button"; k.dataset.tip = "Sets " + o.first + " to High, so its jobs go ahead without moving them by hand.";
+    k.addEventListener("click", () => personDo({ do: "priority", op: "set", words: [o.kind, o.first, "high"] }, m));
+    box.append(k); return box;
+  }));
+  const rows = [];
+  for (const kind of ["owners", "types", "hours", "jobs"]) for (const [k, v] of Object.entries(d[kind] || {})) rows.push([kind, k, v]);
+  list($("rules-list"), rows, ([kind, k, v]) => {
+    const li = el("li"), right = el("div", "btns"), rm = el("button", null, "Remove");
+    rm.type = "button"; rm.dataset.tip = "Takes this rule away (back to Normal).";
+    rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: [KIND_WORD[kind], k] }, m));
+    right.append(sel(lv, v, "Level for " + k, (x) => personDo({ do: "priority", op: "set", words: [KIND_WORD[kind], k, x] }, m)), rm);
+    li.append(el("span", "n", { owners: "Owner ", types: "Type ", hours: "Hours ", jobs: "Job " }[kind] + k), right);
+    return li;
+  }, "No rules yet. Project priorities are above.");
+  const st = [];
+  const rb = el("li"); rb.append(el("span", "n", "Jobs close to their ready-by time"), sel([["", "No rule"]].concat(lv), d.ready_by || "", "Ready-by level", (x) => personDo(x ? { do: "priority", op: "set", words: ["ready-by", x] } : { do: "priority", op: "clear", words: ["ready-by"] }, m)), el("span", "d", "A level for jobs within an hour of the time their agent said they must be ready.")); st.push(rb);
+  const sa = el("li"); sa.append(el("span", "n", "Start beside a stuck job"), sel([["off", "Never"], ["15", "After 15 min"], ["30", "After 30 min"], ["60", "After 1 hour"], ["120", "After 2 hours"]], d.stuck_after == null ? "off" : String(Math.round(d.stuck_after)), "Start beside a stuck job", (x) => personDo({ do: "priority", op: "stuck-after", words: [x] }, m)), el("span", "d", "Lets the next job start beside one that seems stuck for that long.")); st.push(sa);
+  for (const [name, [title, says]] of Object.entries(SETTING_SAYS)) {
+    if (!(name in d.settings)) continue;
+    const li = el("li"), v = d.settings[name] === "until" ? "on" : d.settings[name];
+    li.append(el("span", "n", title), sel(Object.keys(says).map((k) => [k, cap(k === "ask" ? "ask me" : k)]), v, title, (x) => personDo({ do: "setting", name, value: x }, m)), el("span", "d", says[v] || ""));
+    st.push(li);
+  }
+  for (const [k, gb] of Object.entries(d.sizes || {})) { const li = el("li"), rm = el("button", null, "Remove"); rm.type = "button"; rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: ["size", k] }, m)); li.append(el("span", "n", "Size pinned for " + k + ": " + gb + " GB"), rm); st.push(li); }
+  $("rules-settings").replaceChildren(...st);
+  $("rule-level").replaceChildren(...lv.map(([v, t]) => { const o = el("option", null, t); o.value = v; o.selected = v === "high"; return o; }));
+  $("rule-type").replaceChildren(...d.types_known.map((t) => { const o = el("option", null, cap(t)); o.value = t; return o; }));
+}
+$("rules-box").addEventListener("toggle", () => loadRules(true));
+$("rule-kind").addEventListener("change", () => { const t = $("rule-kind").value === "type"; $("rule-type").hidden = !t; $("rule-key").hidden = t; $("rule-key").placeholder = $("rule-kind").value === "hours" ? "for example 22-6" : "for example claude@app"; });
+$("rule-add").addEventListener("click", () => {
+  const kind = $("rule-kind").value, key = kind === "type" ? $("rule-type").value : $("rule-key").value.trim();
+  if (!key) { $("rules-msg").textContent = kind === "hours" ? "Type the hours, like 22-6." : "Type the owner's name, as the line shows it."; return; }
+  personDo({ do: "priority", op: "set", words: [kind, key, $("rule-level").value] }, $("rules-msg")).then((ok) => { if (ok) $("rule-key").value = ""; });
+});
 
 /* project priorities: each project that used Studio Lock lately, Normal unless the person changed it */
 let projLast = 0;
@@ -32544,7 +32869,7 @@ function pickList(node, items, make, empty) {
 }
 function renderPicked() {
   const out = $("picked"); out.replaceChildren();
-  $("picked-lede").textContent = picked.size ? "Run these yourself, in your own terminal or the program's own window. This page runs none of them." : "Pick items above. Their own commands show here, to run in your own terminal.";
+  $("picked-lede").textContent = picked.size ? "These are the programs' own commands. Studio Lock never stops a program or deletes a file for you, so this page runs none of them: copy what you choose and run it in the program's own window or a terminal." : "Pick items above to see each one's own command. Studio Lock never stops a program or deletes a file for you.";
   const cmds = [];
   for (const [title, todo] of picked.values()) { if (todo.cmd) cmds.push(todo.cmd); else out.append(el("p", "note", title + ": " + todo.text)); }
   if (cmds.length) out.prepend(cmdBox(cmds.join("\n"), "the picked commands"));
@@ -32688,7 +33013,7 @@ function modeRefused(r, d, mode) {
     : e === "asking" ? "A Studio Lock box is already asking on your screen. Answer it there."
     : e === "cooldown" ? "Not switched: you said No a moment ago. Try again in " + d.seconds + " seconds."
     : e === "changed" ? "Not switched: the mode changed while the box was asking. Try again."
-    : r.status === 409 ? "The glass is broken. Type " + CMD + " restore in your own terminal." : "That didn't work. Is Studio Lock still running?";
+    : r.status === 409 ? "The glass is broken. Click Restore at the top of the page first." : "That didn't work. Is Studio Lock still running?";
 }
 async function switchMode(mode, loosen) {
   hideModeBar();
@@ -32753,13 +33078,13 @@ function showPhone(p) {
   if (p.web) showWeb(p.web);
   $("pair").disabled = st === "asking" || st === "ready";
   $("phone-step").textContent = ({
-    asking: "Look at the terminal where you started the dashboard and type the word it shows" + (pairTag ? " (its question names this page: " + pairTag + ")" : "") + ". The code appears here only after that.",
+    asking: pa.where === "terminal" ? "No Studio Lock box can open on this screen: look at the terminal where you started the dashboard and type the word it shows" + (pairTag ? " (its question names this page: " + pairTag + ")" : "") + ". The code appears here only after that." : "Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words " + (pairTag || "this page shows") + ". The code appears here only after that.",
     canceled: "Canceled: two requests to pair came at once. Click Pair a phone to start again.",
     ready: pa.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." : "A phone is pairing now.",
     paired: "Paired: " + (pa.name || "a phone") + ", just now.",
     forgotten: "Forgotten. That phone can't connect any more.",
     expired: "The code expired unused. Pair a phone again for a new one.",
-    refused: "Not paired: " + (pa.why || "the terminal said no") + ".",
+    refused: "Not paired: " + (pa.why || "the answer was No") + ".",
   })[st] || "";
   pairedDevice = st === "paired" ? pa.device : null;
   $("not-mine").hidden = !pairedDevice;

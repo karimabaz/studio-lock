@@ -96,8 +96,9 @@ the person's own scheduled task, outside Studio Lock (INTEGRATE.md).
 It listens only on 127.0.0.1 (a paired phone's browser gets the same page on a separate listener; see above), refuses any other host name (DNS rebinding), needs a fresh random key on every request,
 checks the origin before any change, and sends a strict content security policy. By itself the page can only ask for
 less; for more room it asks you in a Studio Lock box on your own screen.
-"Pair a phone" on the page only asks: the yes is typed in the terminal where the dashboard was started, and the code
-to scan appears only after that.
+"Pair a phone", Break the glass and Restore on the page each ask with a Studio Lock box on your own screen (or, where no
+box can open, at a terminal); the code to scan appears only after Yes. Your priority rules, settings and paused jobs
+change from the page only on a page you granted with that box, exactly as the terminal commands change them.
 
 ## A phone's browser (no app)
 

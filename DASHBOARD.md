@@ -44,7 +44,8 @@ stops a page only after checking that process's exact arguments (this file, this
 the page answers with its key; it never stops the service.
 
 `--foreground` keeps the old way of serving the page: from that terminal until Ctrl+C. It never lets a page reorder
-the line (its key reaches every program that can read it); "Pair a phone" still asks you at that terminal.
+the line (its key reaches every program that can read it); "Pair a phone" asks you with the box, or at that terminal
+where no box can open.
 
 What you see, in four tabs (Karim's design, Dec 17; pick which show, their order, compact or roomy, and light, dark or
 the system's colors under **Customize**; kept on this computer only, in `dashboard-settings.json` in Studio Lock's
@@ -78,14 +79,23 @@ Choices saved before the four tabs get their new names by themselves):
   new jobs" to "I'm using it") gives agents more room, so the page's key alone is never enough: a Studio Lock box opens
   on your own screen, on top of other windows, with No as the default, and only Yes there switches. Click it: it
   doesn't take the keyboard, so a key you were typing elsewhere can't answer it. After a No (or no answer in 2 minutes) the
-  page can't ask again for a minute, and only one box opens at a time. Where no box can open (a background page on
-  Linux, which has no display, or a service with no desktop), the page shows the command to type in your own terminal
-  instead (`studio_lock mode normal`). After a switch from the page, Undo puts back the mode that was on before, for
+  page can't ask again for a minute, and only one box opens at a time. Where no box can open (a computer with no
+  desktop session: a headless machine, or only SSH), the page says so and shows the command instead
+  (`studio_lock mode normal`). After a switch from the page, Undo puts back the mode that was on before, for
   one minute, as long as nothing else changed the mode since.
-- **Break the glass:** the big red button only shows the command to type in your own terminal
-  (`python studio_lock.py break-glass`), with a copy button, and `restore` for later. The command then asks you to
-  type a word back before anything changes. The page never does it itself, and a click never breaks the glass: a page
-  can't prove a person pressed a button.
+- **Break the glass:** the big red button opens a short explanation with its own Break the glass button. That opens a
+  Studio Lock box on your own screen naming two words the window shows; only Yes there stops every job Studio Lock
+  started, empties the line and locks the computer down. The red banner then has **Restore**, which asks the same
+  way before agents may book jobs again. Each asks every time, whatever the page may already do. Where no box can
+  open, the page says so and shows `break-glass` or `restore` to run instead.
+- **Your rules and settings:** under the line. Priority rules for an owner, a type of job or hours of the day (add,
+  change or remove), the level for jobs near their ready-by time, starting beside a stuck job, rules suggested by your
+  nudges ("Make it a rule"), pinned sizes, how Studio Lock acts (memory guard, watch only, narrower starts, noticing
+  when you're here, the AIs' own estimates), and jobs the memory guard paused for you (Resume, Always allow, Stop it).
+  Each waiting job also has its own Low, Normal, High or Urgent menu, and the Auto or My order button switches the
+  line's mode. These are the same as the `priority`, `guard`, `observe`, `width`, `presence` and `intake` commands,
+  saved, logged and audited the same way; the page's first change asks with the box (as reordering does).
+  docs/GUI-COVERAGE.md lists every action of yours and where it is.
 - **Reordering the line:** drag a waiting job by its handle, or use its up and down arrows (or the arrow keys on its
   handle). Only you can do this, never an agent. Click **Let me reorder** (or just make the move): a Studio Lock box
   opens on your own screen, the same Yes or No box as the switch, with No the default, and names two words the page
@@ -113,13 +123,12 @@ Choices saved before the four tabs get their new names by themselves):
   is yours alone.
 - **Tooltips:** hover over, or move the keyboard focus to, any button, view, card heading, number or pill for a
   short explanation. Screen readers read the same text.
-- **Phone link:** off, or on with how many phones are paired. "Pair a phone" works on a dashboard started with
-  `--foreground` (or run `studio_lock phone pair` in your own terminal): it asks you to type a word in the terminal
-  where you started the dashboard; the question there names the page with the same two words the page shows (for
-  example "blue owl"), so you can tell which page asked. Only then does the page show the code to scan with B7
-  Launcher (once, for 10 minutes), and only to that page. When a phone pairs, the page and the terminal say "Paired:
-  NAME, just now", with "Not my phone? Forget it" to undo it. Two requests to pair at once cancel both; start again.
-  A dashboard started by an agent can't pair a phone.
+- **Phone link:** off, or on with how many phones are paired. "Pair a phone" opens a Studio Lock box on your screen
+  that names the two words the page shows (for example "blue owl"), so you can tell which page asked. Only after Yes
+  does the page show the code to scan with B7 Launcher (once, for 10 minutes), and only to that page. Where no box can
+  open, a dashboard started with `--foreground` asks you to type a word in its terminal instead. When a phone pairs,
+  the page says "Paired: NAME, just now", with "Not my phone? Forget it" to undo it. Two requests to pair at once
+  cancel both; start again.
 
 **Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
 name, and every address needs the page's key: a fresh secret per page, in the address the dashboard prints

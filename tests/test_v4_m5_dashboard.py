@@ -116,17 +116,18 @@ class Views(Page):
         self.assertEqual(self.http("/api/mode", {"mode": "using"})[0], 200)
         self.assertEqual(self.http("/api/mode", {"mode": "paused"}, origin=False)[0], 403)
 
-    def test_break_the_glass_shows_a_command_and_calls_nothing(self):
-        page = self.page()
+    def test_break_the_glass_stops_nothing_without_the_persons_yes(self):
+        page = self.page()                               # Dec 19: the page asks the person's box, not a typed word
         block = page.split("/* glass:", 1)[1].split("/* end glass */", 1)[0]
-        self.assertNotIn("fetch(", block)
-        self.assertNotIn("api(", block)
-        self.assertIn('data-cmd="break-glass"', page)
-        self.assertIn('data-cmd="restore"', page)
-        self.assertIn("break-glass", sl.DASHBOARD_HTML)
+        self.assertIn('"/api/glass"', block)
+        self.assertIn("break-glass", sl.DASHBOARD_HTML)     # the command, only where no box can open
         self.board(holds=[self.hold(4)])
-        for route in ("/api/break-glass", "/api/glass", "/api/stop", "/api/restore"):
+        for route in ("/api/break-glass", "/api/stop", "/api/restore"):
             self.assertEqual(self.http(route, {})[0], 403)
+        code, body = self.http("/api/glass", {"do": "break", "words": "blue owl"})   # tests open no box: no Yes
+        self.assertEqual((code, json.loads(body)["error"]), (403, "no_screen"))
+        self.assertIn("break-glass", json.loads(body)["how"])
+        self.assertEqual(self.http("/api/glass", {"do": "break"})[0], 400)
         self.assertEqual(len(self.read_board()["holds"]), 1)          # still running
         self.assertIsNone(sl.lockdown())
 
