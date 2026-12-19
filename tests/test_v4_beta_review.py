@@ -301,6 +301,21 @@ class AloneBelowTheFloor(ClaimBase):
         self.assertIn("critical", sl.refusal_v4({"holds": [], "queue": [], "down": {}}, me, c, [],
                                                 dict(lv, pressure="critical"), {}, {"mode": "normal"}, m))
 
+    def test_alone_on_windows_the_commit_limit_must_still_cover_the_job(self):
+        self.in_home()
+        os.environ.update(STUDIO_LOCK_V4_OWNERS="*", STUDIO_LOCK_MEMORY_GB="6")
+        m = sl.machine(sl.load_config(os.path.join(self.home, "config.json")), v4=True)
+        empty, me, mode = {"holds": [], "queue": [], "down": {}}, ("x", "y"), {"mode": "normal"}
+        c = {"cpu": 2, "mem_gb": 1.6, "gpu": False, "source": "given"}
+        short = {"cpu": 10.0, "avail_gb": 40.0, "gpu": 0.0, "pressure": "normal", "commit_free_gb": 1.0, "disk": {}}
+        with mock.patch.object(sl, "IS_WIN", True):
+            why = sl.refusal_v4(empty, me, c, [], short, {}, mode, m)
+            self.assertIn("the commit limit has 1.0 GB free and this job may use 1.6 GB", why or "")
+            self.assertIsNone(sl.refusal_v4(empty, me, c, [], dict(short, commit_free_gb=2.0), {}, mode, m))
+            self.assertIsNone(sl.refusal_v4(empty, me, c, [], dict(short, commit_free_gb=None), {}, mode, m))
+        with mock.patch.object(sl, "IS_WIN", False):            # no commit limit to run out of elsewhere
+            self.assertIsNone(sl.refusal_v4(empty, me, c, [], short, {}, mode, m))
+
 
 class TicketReadOwner(Base):
     """Only the ticket's own agent reading its result starts the 15-minute clock on its output."""

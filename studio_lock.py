@@ -4630,6 +4630,12 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
     why = floor_refusal(b, me, c, lv, m, beside)
     if why and not alone_here(b, me):                   # alone: it starts (floor_refusal, the beta review's S1)
         return why
+    if why and IS_WIN and lv.get("commit_free_gb") is not None and lv["commit_free_gb"] < c["mem_gb"]:
+        # Alone, the floor is waived, but never the commit limit itself: past it Windows refuses memory, so the
+        # person's own apps would fail, not just slow down (the re-review's nit).
+        return ("waiting for memory: the commit limit has %.1f GB free and this job may use %.1f GB; past the limit "
+                "Windows refuses memory to every program, so even with no other job here it waits" % (
+                    lv["commit_free_gb"], c["mem_gb"]))
     r = memory_room(m, lv, b, beside, me)
     if not is_light(c) and m.get("present") and m.get("busy_cpu"):
         d = disk_busy_refusal(lv.get("disk") or {})     # only while the person is there: it would stall their apps
