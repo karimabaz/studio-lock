@@ -8406,7 +8406,13 @@ LEVEL_SAYS = {"low": "its jobs wait behind Normal ones", "normal": "the usual or
 def dashboard_projects():
     """The Overview's project priorities: each recent project with its level (Normal unless the person set one)."""
     pr = load_priorities()
-    return {"projects": [{"name": n, "level": lvl} for n, lvl in recent_projects(pr["data"])],
+    covers = {}
+    for k, v in ((pr["data"].get("same_project") or {}) if isinstance(pr["data"].get("same_project"), dict)
+                 else {}).items():
+        if isinstance(v, dict) and isinstance(v.get("into"), str):
+            covers.setdefault(project_key(v["into"]), []).append(str(v.get("as") or k))
+    return {"projects": [{"name": n, "level": lvl, "covers": sorted(covers.get(project_key(n), []), key=str.casefold)}
+                         for n, lvl in recent_projects(pr["data"])],
             "levels": list(LEVELS), "says": LEVEL_SAYS, "ignored": pr["ignored"]}
 
 
@@ -8416,6 +8422,8 @@ def dashboard_project_level(body):
     setting away. Kept in the signed priorities file under its lock, in "projects" (read by level_of, so the level
     applies to every job of the project, whatever its owner string), logged and audited as the person's like
     `priority set`."""
+    if isinstance(body, dict) and set(body) in ({"project", "same_as"}, {"project", "separate"}):
+        return dashboard_project_combine(body)
     ok = isinstance(body, dict) and set(body) == {"project", "level"}
     name, lvl = (body.get("project"), body.get("level")) if ok else (None, None)
     if not isinstance(name, str) or lvl not in LEVELS or not 0 < len(name) <= PROJECT_NAME_MAX * 2:
@@ -8543,6 +8551,68 @@ RESTORE_QUESTION = ("Restore: let agents book jobs again?\n\nThe Studio Lock pag
                     "\n\nYes ends the lockdown. The line starts empty, and the mode you had before the glass broke "
                     "comes back.\n\nClick No if you didn't just click Restore on the Studio Lock page, or the words "
                     "differ.")
+
+
+def dashboard_project_combine(body):
+    """(code, JSON): the person combines two project names into one ("Same project as..."), or separates one again.
+    {"project": A, "same_as": B}: every job named A now counts as project B (its priority, Insights, Recommendations
+    and History); A's level moves to B when B has none. {"project": B, "separate": A}: undone. Kept in the signed
+    priorities file ("same_project"), so only the person's proven page changes it; logged and audited."""
+    a, b = body.get("project"), body.get("same_as") or body.get("separate")
+    if not all(isinstance(x, str) and 0 < len(x) <= PROJECT_NAME_MAX * 2 for x in (a, b)) or \
+            project_key(a) == project_key(b):
+        return 400, '{"error":"two different project names from the list"}'
+    try:
+        with priorities_lock():
+            d = json.loads(json.dumps(load_priorities()["data"]))
+            sp = {k: v for k, v in (d.get("same_project") or {}).items() if isinstance(v, dict)} if isinstance(
+                d.get("same_project"), dict) else {}
+            if "same_as" in body:
+                known = {project_key(n): n for n, _ in recent_projects(d)}
+                ka, kb = project_key(a), project_key(b)
+                if ka not in known or kb not in known:
+                    return 404, '{"error":"no such project lately; reload the page"}'
+                into, shown = known[kb], known[ka]
+                for k, v in list(sp.items()):           # names already combined into A now go to B as well
+                    if project_key(v["into"]) == ka:
+                        sp[k] = dict(v, into=into)
+                sp[ka] = {"into": into, "as": shown}
+                levels = {n: v for n, v in (d.get("projects") or {}).items() if v in LEVELS}
+                lv_a = next((v for n, v in levels.items() if project_key(n) == ka), None)
+                levels = {n: v for n, v in levels.items() if project_key(n) != ka}
+                if lv_a and not any(project_key(n) == kb for n in levels):
+                    levels[into] = lv_a
+                if levels:
+                    d["projects"] = levels
+                else:
+                    d.pop("projects", None)
+                what = "project %s counts as %s (same project)" % (shown, into)
+            else:
+                kb = project_key(a)
+                gone = [k for k, v in sp.items() if k == project_key(b) and project_key(v["into"]) == kb]
+                if not gone:
+                    return 404, '{"error":"those two names aren\'t combined"}'
+                shown = sp[gone[0]].get("as") or b
+                for k in gone:
+                    sp.pop(k)
+                what = "project %s is its own project again (not %s)" % (shown, a)
+            if sp:
+                d["same_project"] = sp
+            else:
+                d.pop("same_project", None)
+            save_priorities(d)
+    except BoardError as e:
+        return 503, json.dumps({"error": "%s; try again in a moment" % e})
+    except OSError as e:
+        return 507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)})
+    _COMBOS.clear()
+    log_event("priority", action="same_project", what=what, by="person")
+    audit("setting", "priority: %s (on the dashboard)" % what, by="the person")
+    return 200, json.dumps({"done": cap_first(what) + "."})
+
+
+def cap_first(t):
+    return t[:1].upper() + t[1:] if t else t
 
 
 def _dashboard_reorder(b, keys, moved):
@@ -8698,7 +8768,7 @@ def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE
     rows = _dash_rows(days)
     waited = {r.get("hold"): _num(r.get("waited_minutes")) for r in rows if r.get("kind") == "claimed" and
               r.get("hold")}
-    items, last, projects, kinds = [], {}, set(), set()
+    items, last, projects, kinds, spelled = [], {}, set(), set(), {}
     for r in rows:
         k, owner = r.get("kind"), r.get("owner")
         if k == "released":
@@ -8728,10 +8798,12 @@ def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE
                 out["ai"] = ai_fields(r, owner)["ai"]
         else:
             continue
-        if owner:
-            projects.add(str(owner))
+        pname = (project_name(r) or str(owner)) if owner else None   # the project, with the person's combinations
+        if pname:
+            pname = spelled.setdefault(project_key(pname), pname)     # one spelling per project, any letter case
+            projects.add(pname)
         kinds.add(out["type"])
-        if (project and owner != project) or (kind and out["type"] != kind):
+        if (project and (not pname or project_key(pname) != project_key(project))) or (kind and out["type"] != kind):
             continue
         items.append(out)
     items.reverse()
@@ -8808,7 +8880,7 @@ def dashboard_details(days=7):
         o = r.get("owner")
         if not o:
             continue
-        p_ = proj.setdefault(str(o), {"runs": 0, "mem_runs": 0, "booked_gb": 0.0, "peak_gb": 0.0, "peak_max_gb": 0.0,
+        p_ = proj.setdefault(project_name(r) or str(o), {"runs": 0, "mem_runs": 0, "booked_gb": 0.0, "peak_gb": 0.0, "peak_max_gb": 0.0,
                                       "over": 0, "core_runs": 0, "booked_cores": 0.0, "used_cores": 0.0, "types": {}})
         p_["runs"] += 1
         typ = r.get("type") if r.get("type") in TYPES else "other"
@@ -16162,7 +16234,33 @@ PROJECT_NAME_MAX = 60
 PROJECTS_SHOWN = 40             # the dashboard lists at most this many projects (the most recent first)
 
 
-def project_name(r):
+_COMBOS = {}
+
+
+def project_combos(data=None):
+    """{project_key of a name: the shown name it is combined into}: the person's "Same project as..." choices, kept in
+    their signed priorities file ("same_project"), so an agent can't add or change one. Read again when the file
+    changes. `data`: the priorities' data already read."""
+    if data is None:
+        p = person_path("priorities.json")
+        try:
+            stamp = (p, os.path.getmtime(p), os.path.getsize(p))
+        except OSError:
+            stamp = (p, None, None)
+        if _COMBOS.get("stamp") == stamp:
+            return _COMBOS["map"]
+        _COMBOS.update(stamp=stamp, map=_combos_of(load_priorities()["data"]))
+        return _COMBOS["map"]
+    return _combos_of(data)
+
+
+def _combos_of(data):
+    got = (data or {}).get("same_project")
+    return {k: v["into"] for k, v in got.items() if isinstance(k, str) and isinstance(v, dict) and
+            isinstance(v.get("into"), str)} if isinstance(got, dict) else {}
+
+
+def project_name(r, combos=None):
     """The project a job belongs to (a waiting job, a booking or a history row), by the name the dashboard shows,
     or None. One rule everywhere (the page's list, the line, `priority show`, level_of):
       1. the folder its job ran in: the "project" field Studio Lock records itself (project_of: the git project's
@@ -16185,7 +16283,15 @@ def project_name(r):
         _, at, folder = o.strip().partition("@")
         name = shown_project(folder.strip()) if at and folder.strip() else shown_owner(o.strip())
     name = " ".join(str(name or "").split())[:PROJECT_NAME_MAX]
-    return name if name and all(ord(c) >= 32 for c in name) else None
+    if not name or not all(ord(c) >= 32 for c in name):
+        return None
+    combos = project_combos() if combos is None else combos
+    return combos.get(project_key(name), name) if combos else name
+
+
+def project_raw_name(r):
+    """project_name before the person's combinations: the name a job itself carries."""
+    return project_name(r, combos={})
 
 
 def project_key(name):
@@ -16197,7 +16303,7 @@ def project_level(q, data):
     projects = (data or {}).get("projects") or {}
     if not isinstance(projects, dict) or not projects:
         return None
-    name = project_name(q)
+    name = project_name(q, project_combos(data))
     if not name:
         return None
     k = project_key(name)
@@ -16215,8 +16321,10 @@ def recent_projects(data=None, days=7):
     data = data if data is not None else load_priorities()["data"]
     seen = collections.OrderedDict()                    # project_key: shown name, the newest last
 
+    combos = project_combos(data)
+
     def note(r):
-        name = project_name(r)
+        name = project_name(r, combos)
         if name:
             seen.pop(project_key(name), None)
             seen[project_key(name)] = name
@@ -19867,8 +19975,10 @@ def insights_run_size(rows, released, by_hour, now_t=None, floor_gb=None):
     runs = _run_size_runs(rows, released, by_hour, floor_gb)
     cut = (now_t if now_t is not None else time.time()) - RUN_SIZE_RECENT_DAYS * 86400
     groups = {}
-    for x in runs:
-        groups.setdefault((x["project"], x["tool"]), []).append(x)
+    spelled = {}
+    for x in runs:                                      # by project as the person sees it (their combinations too,
+        name = x.get("pname") or x["project"]           # one spelling in any letter case)
+        groups.setdefault((spelled.setdefault(project_key(name), name), x["tool"]), []).append(x)
     out = []
     for (proj, tool), g in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         e = {"project": proj, "tool": tool, "runs": len(g)}
@@ -32202,6 +32312,8 @@ button.modepill { border: 1px solid var(--line); }
 .projprio { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
 .projprio h3 { margin: 0 0 2px; font-size: 16px; }
 .projprio .rows > li { align-items: center; }
+.projprio .covers { display: block; font-weight: 500; font-size: 13px; color: var(--soft); }
+.projprio select.same { font-size: 13px; padding: 2px 8px; min-height: 32px; margin-left: 6px; }
 .projprio select { font: inherit; font-size: 15px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card, transparent); color: inherit; cursor: pointer; min-height: 36px; }
 dialog { border: 1px solid var(--line); border-radius: 20px; padding: 0; max-width: min(560px, calc(100vw - 24px)); width: 100%; background: var(--surface); color: var(--ink); box-shadow: 0 30px 80px -30px rgba(0, 0, 0, .6); }
 dialog::backdrop { background: rgba(8, 14, 17, .55); }
@@ -33147,10 +33259,34 @@ async function loadProjects(force) {
       sel.setAttribute("aria-label", "Priority of " + x.name); sel.dataset.tip = "Low, Normal, High or Urgent for every job of " + x.name + ", whichever AI runs it.";
       for (const lv of d.levels) { const o = el("option", null, cap(lv)); o.value = lv; o.selected = lv === x.level; sel.append(o); }
       sel.addEventListener("change", () => setProject(x.name, sel.value, x.level, sel));
-      li.append(el("span", "n", x.name), sel, el("span", "d", d.says[x.level] || ""));
+      const nm = el("span", "n", x.name), d2 = el("span", "d", d.says[x.level] || "");
+      if (x.covers && x.covers.length) {   /* names the person combined into this one, each can be separated again */
+        const cv = el("span", "covers", "Also counts: ");
+        x.covers.forEach((c, i) => { const b = el("button", "linkish", c); b.type = "button"; b.dataset.tip = "Make " + c + " its own project again."; b.addEventListener("click", () => projCombine({ project: x.name, separate: c })); cv.append(i ? ", " : "", b); });
+        nm.append(cv);
+      }
+      const others = d.projects.filter((o) => o.name !== x.name);
+      if (others.length) {
+        const same = el("select", "same"); same.setAttribute("aria-label", "Same project as");
+        same.append(el("option", null, "Same project as..."));
+        for (const o of others) { const op = el("option", null, o.name); op.value = o.name; same.append(op); }
+        same.children[0].value = ""; same.dataset.tip = "Combine " + x.name + " into another name that is the same project. You can separate them again.";
+        same.addEventListener("change", () => { if (same.value) projCombine({ project: x.name, same_as: same.value }).then(() => { same.value = ""; }); });
+        d2.append(" ", same);
+      }
+      li.append(nm, sel, d2);
       return li;
     }, "No projects yet.");
   } catch (e) { /* the dashboard is gone; the pulse says so */ }
+}
+async function projCombine(body, asked) {   /* "Same project as..." and its undo: the person's, like a level */
+  const m = $("proj-msg");
+  try {
+    const r = await post("/api/projects", body), d = await r.json().catch(() => ({}));
+    if (r.status === 403 && d.error === "person" && !asked) { if (await askReorder(m)) return projCombine(body, true); return; }
+    if (!r.ok) { m.textContent = "Not changed: " + (d.error || "that didn't work") + "."; return; }
+    m.textContent = ""; toast(d.done); loadProjects(true); tick(); if (insights) loadInsights();
+  } catch (e) { m.textContent = "Not changed. Is Studio Lock still running?"; }
 }
 async function setProject(name, level, was, sel, asked) {
   const m = $("proj-msg");
