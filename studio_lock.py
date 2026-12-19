@@ -208,21 +208,25 @@ WIN_SYSTEM_TOOLS = {"taskkill": "System32", "typeperf": "System32", "schtasks": 
                     "powershell": os.path.join("System32", "WindowsPowerShell", "v1.0")}
 
 
-def exe(name):
+def exe(name, exts=(".exe", ".com"), win=None):
     """A program's full path, or None. Windows runs a bare name from the current folder first, so there its own tools
-    come from the Windows folder and anything else only from an absolute folder on PATH, never the current one."""
-    if not IS_WIN:
+    come from the Windows folder and anything else only from an absolute folder on PATH, never the current one (a
+    folder an agent works in could plant an npm.cmd or a git.exe). exts: the extensions looked for, in order (`run`
+    adds .cmd and .bat, in PATHEXT's order); a name that already ends in one is looked for as it is. win: Windows'
+    rules (default: on Windows)."""
+    if not (IS_WIN if win is None else win):
         return shutil.which(name)
     root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
     if name in WIN_SYSTEM_TOOLS:
         p = os.path.join(root, WIN_SYSTEM_TOOLS[name], name + ".exe")
         return p if os.path.isfile(p) else None
     here = os.path.normcase(os.path.realpath(os.getcwd()))
+    names = [name] if os.path.splitext(name)[1].lower() in exts else [name + ext for ext in exts]
     for d in os.environ.get("PATH", "").split(os.pathsep):
         if not d or not os.path.isabs(d) or os.path.normcase(os.path.realpath(d)) == here:
             continue
-        for ext in (".exe", ".com"):
-            p = os.path.join(d, name + ext)
+        for n in names:
+            p = os.path.join(d, n)
             if os.path.isfile(p):
                 return p
     return None
@@ -7273,13 +7277,25 @@ def win_escape_argument(arg, double=False):
     return WIN_CMD_META.sub(r"^\1", arg) if double else arg
 
 
+def win_program(name):
+    """Windows: the program `run` starts for this first word, or None. A bare name comes from an absolute folder on
+    PATH, never the current folder (exe), with PATHEXT's extensions among .com, .exe, .bat and .cmd; a name with a
+    folder in it (./gradlew, C:/tools/x) is the path the agent wrote, looked up with shutil.which."""
+    name = str(name)
+    if "/" in name or "\\" in name:
+        return shutil.which(name)
+    known = (".com", ".exe", ".bat", ".cmd")
+    exts = tuple(e for e in (os.environ.get("PATHEXT") or "").lower().split(";") if e in known) or known
+    return exe(name, exts, win=True)
+
+
 def win_refusal(cmd):
     """Windows: why `run` won't start this command, or None: a batch file (run through cmd.exe) with an argument
     holding a double quote, a line break or a NUL, which no escaping carries safely through cmd.exe and the batch
     file's own reading of its arguments."""
     if os.name != "nt" or not cmd:
         return None
-    found = shutil.which(str(cmd[0]))
+    found = win_program(cmd[0])
     if not found or os.path.splitext(found)[1].lower() not in (".cmd", ".bat"):
         return None
     if any(WIN_UNESCAPABLE.search(str(x)) for x in cmd[1:]):
@@ -7292,15 +7308,16 @@ def win_refusal(cmd):
 def job_argv(cmd):
     """The command as Popen starts it. Windows: Popen runs no shell and doesn't look a program up through PATHEXT,
     so npm (npm.cmd), gradlew (gradlew.bat) or a program named without .exe would never be found (exit 127). As
-    cross-spawn does: the program is resolved with shutil.which; an .exe or .com starts directly; a .cmd or .bat
-    starts as one command line for cmd.exe /d /v:off /s /c, escaped (a string, which Popen passes to Windows as it is).
+    cross-spawn does: the program is resolved through PATHEXT (win_program, never from the current folder); an .exe
+    or .com starts directly; a .cmd or .bat starts as one command line for cmd.exe /d /v:off /s /c, escaped (a
+    string, which Popen passes to Windows as it is).
     Raises RunRefused where no escaping is safe (win_refusal). Elsewhere: unchanged."""
     if os.name != "nt" or not cmd:
         return cmd
     why = win_refusal(cmd)
     if why:
         raise RunRefused(why)
-    found = shutil.which(str(cmd[0]))
+    found = win_program(cmd[0])
     if not found:
         return cmd
     ext = os.path.splitext(found)[1].lower()
@@ -11498,16 +11515,31 @@ def route_plan(command, posix, how, exe=None):
     return out
 
 
-def route_win_exe(cwd):
-    """Windows: a test of whether a program word resolves (PATHEXT aware, as `run` resolves it) to a real .exe. A
-    word with a folder in it is looked up from the command's folder."""
+def route_which(word, cwd):
+    """Windows: the file a program word starts, or None, found as `run` finds it (win_program): a word with a folder
+    in it from the command's folder, a bare name only from an absolute folder on PATH (in PATHEXT's order), never
+    from the current folder or the command's, where a repository could plant an npm.exe. The same rule as exe() in
+    the rest of the file, written again here because this section runs on its own."""
     import shutil
+    if "/" in word or "\\" in word:
+        return shutil.which(os.path.join(cwd, word) if cwd and not os.path.isabs(word) else word)
+    known = (".com", ".exe", ".bat", ".cmd")
+    exts = [e for e in (os.environ.get("PATHEXT") or "").lower().split(";") if e in known] or list(known)
+    names = [word] if os.path.splitext(word)[1].lower() in known else [word + e for e in exts]
+    skip = {os.path.normcase(os.path.realpath(x)) for x in (os.getcwd(), cwd) if x}
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or not os.path.isabs(d) or os.path.normcase(os.path.realpath(d)) in skip:
+            continue
+        for n in names:
+            if os.path.isfile(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return None
 
+
+def route_win_exe(cwd):
+    """Windows: a test of whether a program word resolves (route_which, as `run` resolves it) to a real .exe."""
     def exe(word):
-        w = word
-        if ("/" in w or "\\" in w) and cwd and not os.path.isabs(w):
-            w = os.path.join(cwd, w)
-        found = shutil.which(w)
+        found = route_which(word, cwd)
         return bool(found) and os.path.splitext(found)[1].lower() == ".exe"
     return exe
 

@@ -223,12 +223,33 @@ class BetaReview(Base):
             self.assertEqual((p["do"], p["kind"]), ("rewrite", kind), cmd)
 
     def which(self, table):
-        return mock.patch("shutil.which", lambda name, *a, **k: table.get(name.replace("\\", "/")))
+        return mock.patch.object(sl, "route_which", lambda word, cwd: table.get(word))
 
     WIN = {"make": "C:/msys64/usr/bin/make.exe", "pytest": "C:/Py/Scripts/pytest.exe", "npm": "C:/nodejs/npm.CMD",
            "npx": "C:/nodejs/npx.cmd", "pnpm": "C:/nodejs/pnpm.cmd", "yarn": "C:/nodejs/yarn.cmd",
-           "/w/app/./gradlew": "C:/w/app/gradlew.bat", "/w/app/gradlew.bat": "C:/w/app/gradlew.bat",
-           "gradlew.bat": "C:/w/app/gradlew.bat", "cargo": "C:/Users/a/.cargo/bin/cargo.exe"}
+           "./gradlew": "C:/w/app/gradlew.bat", "gradlew.bat": "C:/w/app/gradlew.bat",
+           "cargo": "C:/Users/a/.cargo/bin/cargo.exe"}
+
+    def test_sf2_windows_lookup_never_takes_a_program_from_the_current_or_the_commands_folder(self):
+        repo, other, tools = (os.path.join(self.root, n) for n in ("repo", "elsewhere", "tools"))
+        for d, names in ((repo, ("npm.exe", "make.exe", "gradlew.bat")), (other, ("pytest.exe",)),
+                         (tools, ("npm.cmd", "make.exe"))):
+            os.makedirs(d)
+            for n in names:
+                open(os.path.join(d, n), "w").close()
+        here = os.getcwd()
+        os.chdir(repo)
+        self.addCleanup(os.chdir, here)
+        path = os.pathsep.join([".", repo, other, "relative", tools])
+        with mock.patch.dict(os.environ, {"PATH": path, "PATHEXT": ".COM;.EXE;.BAT;.CMD"}):
+            self.assertEqual(sl.route_which("npm", repo), os.path.join(tools, "npm.cmd"))     # not repo's npm.exe
+            self.assertEqual(sl.route_which("make", repo), os.path.join(tools, "make.exe"))
+            self.assertIsNone(sl.route_which("pytest", other))      # the command's own folder: skipped too
+            self.assertEqual(sl.route_which("pytest", repo), os.path.join(other, "pytest.exe"))
+            self.assertEqual(sl.route_which("npm.cmd", repo), os.path.join(tools, "npm.cmd"))
+            self.assertIsNone(sl.route_which("gradlew", repo))      # a bare name: never the repo's own
+            self.assertFalse(sl.route_win_exe(repo)("npm"))         # npm.cmd: passes through
+            self.assertTrue(sl.route_win_exe(repo)("make"))
 
     def test_b1_windows_rewrites_only_programs_that_resolve_to_a_real_exe(self):
         with mock.patch.object(sl.os, "name", "nt"), self.which(self.WIN):

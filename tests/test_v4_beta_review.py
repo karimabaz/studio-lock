@@ -41,8 +41,35 @@ class WindowsRun(unittest.TestCase):
     lib/parse.js and lib/util/escape.js build for the same input."""
 
     def nt(self, table=WIN):
-        return (mock.patch.object(sl.os, "name", "nt"), mock.patch.object(sl.shutil, "which", lambda n: table.get(n)),
+        return (mock.patch.object(sl.os, "name", "nt"), mock.patch.object(sl, "win_program", lambda n: table.get(n)),
                 mock.patch.dict(os.environ, {"COMSPEC": "C:\\WINDOWS\\system32\\cmd.exe"}))
+
+    def test_sf2_a_bare_name_never_comes_from_the_current_folder(self):
+        import tempfile
+        root = tempfile.mkdtemp(prefix="studio-lock-win-")
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        repo, tools = os.path.join(root, "repo"), os.path.join(root, "tools")
+        for d, names in ((repo, ("npm.cmd", "npm.exe", "git.exe", "gradlew.bat")), (tools, ("npm.cmd", "npx.cmd"))):
+            os.makedirs(d)
+            for n in names:
+                open(os.path.join(d, n), "w").close()
+        here = os.getcwd()
+        os.chdir(repo)
+        self.addCleanup(os.chdir, here)
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([".", repo, tools]),
+                                          "PATHEXT": ".COM;.EXE;.BAT;.CMD"}):
+            self.assertEqual(sl.win_program("npm"), os.path.join(tools, "npm.cmd"))   # not the repo's npm.exe
+            self.assertEqual(sl.win_program("npx.cmd"), os.path.join(tools, "npx.cmd"))
+            self.assertIsNone(sl.win_program("git"))
+            self.assertIsNone(sl.win_program("gradlew"))
+            with mock.patch.dict(os.environ, {"PATHEXT": ".CMD;.EXE"}):
+                self.assertEqual(sl.exe("npm", (".cmd", ".exe"), win=True), os.path.join(tools, "npm.cmd"))
+            with mock.patch.object(sl.shutil, "which", lambda n: "WHICH:" + n):
+                self.assertEqual(sl.win_program("./gradlew"), "WHICH:./gradlew")   # a path the agent wrote
+        with open(sl.__file__, encoding="utf-8") as f:
+            src = f.read()
+        a = src.index("def win_refusal(cmd):")
+        self.assertNotIn("shutil.which", src[a:src.index("def run_watched(")])   # run never looks up a bare name so
 
     def test_programs_are_found_as_a_shell_finds_them(self):
         a, b, c = self.nt()
