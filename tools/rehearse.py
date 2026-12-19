@@ -684,14 +684,18 @@ class Rehearsal:
                 rows, len(apps)), code == 0 and all(x[:24] in out for x in apps), "%s | %s" % (apps, out[-400:]))
             code, out = self.cli("v3", "B7 BASE", d, ("history", {}, None))
             self.t.add(1, "v3 reads the same copy", code == 0, out[-300:])
-        # Eight agents, four on each version, ask at the same moment for 14 GB each: exactly 3 fit in the 48 GB (or
-        # 49) left. Memory, because it is hard for every agent on either gate (a Studio Lock 4 agent's cores are soft).
+        # Eight agents, four on each version, ask at the same moment for 16 GB each: exactly 3 fit. Memory, because
+        # it is hard for every agent on either gate (a Studio Lock 4 agent's cores are soft). Both versions must see
+        # room for 3 and not for 4, whichever asks 4th: v3 has 49 GB of budget (3 x 16 = 48 fits, 64 doesn't); v4
+        # has the pinned 65 GB free less its 6.5 GB floor, 58.5 GB, with the jobs that just started counted at their
+        # bookings (48 fits, 64 doesn't). At 14 GB each v4 saw room for a 4th (56 GB) where v3 didn't, so the count
+        # depended on which version happened to ask 4th (CI, Dec 18, 2026: 4 won on windows-2022).
         ps = []
         for i, app in enumerate("Rehearsal %s" % c for c in "ABCDEFGH"):
             side = "v3" if i % 2 == 0 else "v4"
             ps.append((side, app, subprocess.Popen(
                 self.argv(side, app, ("claim", {"--job": "same moment", "--minutes": 30, "--pid": keeper.pid,
-                                                "--cpu": 1, "--mem": 14}, None)),
+                                                "--cpu": 1, "--mem": 16}, None)),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.env(d, app), cwd=d,
                 stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")))
         got = []

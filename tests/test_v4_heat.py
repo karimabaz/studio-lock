@@ -390,7 +390,10 @@ class WatchOnly(Base):
         self.in_home()
         cfg = sl.load_config(os.path.join(self.home, "config.json"))
         out = []
-        for holds, mem in (([], 6), ([self.hold(46)], 6)):   # one that fits, one that must wait
+        # The running job's reading is pinned (mem_now_gb, read just now so note_activity leaves it): otherwise it is
+        # this test process's own memory, which grows as the test runs, and "46.0 GB" turned into "45.9 GB".
+        steady = self.hold(46, mem_now_gb=0.5, cpu_seen=[0.0, sl.iso()])
+        for holds, mem in (([], 6), ([steady], 6)):   # one that fits, one that must wait
             self.board(holds=holds)
             c = {"cpu": 2, "mem_gb": mem, "gpu": False, "source": "given"}
             seen = mock.Mock(return_value=heat)
@@ -408,6 +411,7 @@ class WatchOnly(Base):
         with_heat, without = self.decide(hot), self.decide(None)
         self.assertEqual(with_heat, without)
         self.assertEqual([ok for ok, _ in with_heat], [True, False])
+        self.assertIn("45.5 GB is kept in hand", with_heat[1][1])    # the pinned reading: 46 booked, 0.5 used
 
     def test_status_answers_the_same_with_heat_present_or_absent(self):
         self.board(holds=[self.hold(46)], queue=[{"owner": "q", "job": "next", "type": "build", "resources": [],

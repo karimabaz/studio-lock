@@ -438,9 +438,14 @@ class WithV3(Base):
             time.sleep(0.05)
         self.fail("the booking by %s never %s" % (owner, "appeared" if present else "went away"))
 
-    def popen_run(self, owner, seconds, script=SCRIPT):
+    def popen_run(self, owner, seconds, script=SCRIPT, until=None):
+        """A `run` whose job sleeps `seconds`, or (until) runs until that file exists (at most 120 s): a job that
+        must still be running at a later step can't end early on a slow runner."""
+        job = sleeper(seconds) if until is None else [sys.executable, "-c", "import os, sys, time\nt = time.time()\n"
+                                                      "while not os.path.exists(sys.argv[1]) and time.time() - t < 120:"
+                                                      "\n    time.sleep(0.05)", until]
         p = subprocess.Popen([sys.executable, script, "run", "--owner", owner, "--job", "slow job", "--minutes", "5",
-                              "--cpu", "2", "--mem", "2", "--"] + sleeper(seconds), env=self.env,
+                              "--cpu", "2", "--mem", "2", "--"] + job, env=self.env,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         return p
@@ -496,8 +501,9 @@ class OldVersions(WithV3):
 
     def test_revert_rehearsal(self):
         self.assertEqual(self.claim("keeper", "tests", "--cpu", "2", "--mem", "2")[0], 0)
-        runner = self.popen_run("v4-runner", 3)
-        self.wait_for_hold("v4-runner")
+        stop = os.path.join(self.home, "stop-the-runner")
+        runner = self.popen_run("v4-runner", 0, until=stop)     # runs until told: it must still count below (on a
+        self.wait_for_hold("v4-runner")                         # slow runner a 3 s job had ended, CI Dec 18, 2026)
         self.assertEqual(self.claim("queued", "export", "--cpu", "12")[0], 75)
         gone = subprocess.Popen(sleeper(0))
         gone.wait()
@@ -508,6 +514,9 @@ class OldVersions(WithV3):
         self.assertEqual(code, 0, out)                       # the crashed booking was cleared, the rest still count
         self.assertIn("cleared a booking by crashed", out)
         self.assertEqual(self.claim("v3-agent2", "build", "--cpu", "6", script=self.v3)[0], 75)
+        self.assertIsNone(runner.poll())                        # the v4 run still holds its 2 cores here
+        with open(stop, "w") as f:
+            f.write("")
         self.assertEqual(runner.wait(60), 0)
         for owner in ("keeper", "v3-agent"):
             self.assertEqual(self.cli("release", "--owner", owner, script=self.v3)[0], 0)
