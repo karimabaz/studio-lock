@@ -69,8 +69,16 @@ Choices saved before the four tabs get their new names by themselves):
   against otherwise; every reading this PC doesn't give is shown as not reported, never as zero), booked against
   actually used per project, programs agents left running and space you could get back (pick items to see their own
   commands to run yourself; the page stops and deletes nothing).
-- **Recommendations:** the ranked list from `/api/insights`: each item is a change Studio Lock itself could make, with
-  what was measured and its size (the minutes of waiting it touches; they can overlap). Nothing changes from here.
+- **Recommendations:** what Studio Lock measured about your own projects and agents that may have a cause inside
+  a project, biggest first by the machine time or memory it touches: long runs that fail far more often than shorter
+  ones, the same command run again and again on one commit, jobs booking far more memory than they use (or more than
+  they book), programs left running after jobs, tests that fail more when the computer is busy or memory is tight,
+  many heavy jobs started at once while others wait, and an AI's time guesses far from what was measured. Each card
+  says what we saw, the measured size (the project, the tool or AI, the time window, the runs) and a suggested prompt
+  for that project's AI, with a Copy button: it gives the measured context and asks the AI to check first whether
+  the cause is real, say how sure it is, then suggest a fix and the smallest safe change to try. These come from what
+  Studio Lock measured on this computer; the cause is a suggestion for your AI to check, not a certainty. Studio
+  Lock's own rule ideas are for its maintainers (`internal_recommendations` in `/api/insights`, docs/METRICS.md).
 - **History:** every finished job and every decision (who waited, was paused or moved, mode switches), newest first,
   50 to a page, filtered by project, by type (a job type, or decisions) and by the last 24 hours, 3 days or 7 days,
   without reloading. **Export everything** saves the whole history file (older than 7 days too) to this computer.

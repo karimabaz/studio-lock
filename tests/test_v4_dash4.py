@@ -113,8 +113,10 @@ class InsightsWiring(Home):
         for k, where in used.items():
             self.assertIn(k, where, k)
             self.assertIn(k, js, k)
-        for k in ("rank", "id", "minutes", "measure", "change"):
-            self.assertIn(k, doc["recommendations"][0])
+        for k in ("rank", "id", "minutes", "measure", "change"):   # Studio Lock's own rule ideas: kept, off the page
+            self.assertIn(k, doc["internal_recommendations"][0])
+        self.assertNotIn("internal_recommendations", js)
+        for k in ("rank", "title", "project", "size", "saw", "facts", "prompt", "window"):   # the findings (Dec 19)
             self.assertIn("r." + k, js)
         for k in ("mem_actual_to_claimed", "mem_claimed_under_share", "minutes_actual_to_claimed", "mem_claims",
                   "minutes_claims"):

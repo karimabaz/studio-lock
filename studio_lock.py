@@ -8310,6 +8310,11 @@ def export_insights(month, rows):
     for g in doc["repeat_work"]["top"] + doc["run_size"]["trends"]:
         g["cmd_key"] = scrub_home(g["cmd_key"])
         g.pop("commit", None)                           # commits stay on this computer
+    hide = lambda v: re.sub(r"\bcommit [0-9a-f]{7,40}\b", "commit <hidden>", v) if isinstance(v, str) else v   # noqa: E731
+    for f in doc.get("recommendations") or []:          # the findings: commits stay here too
+        for k in ("facts",):
+            f[k] = [hide(x) for x in f.get(k) or []]
+        f["prompt"] = hide(f.get("prompt"))
     doc.pop("machine_days", None)
     return {"machine_days": machine_daily(hours), "insights": doc}
 
@@ -20042,7 +20047,8 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
             continue
         mins = [x[1] for x in sorted(g["minutes"])]
         rep.append({"cmd_key": ck, "commit": commit, "runs": g["runs"], "passed": g["passed"],
-                    "minutes": r1(sum(mins)), "repeat_minutes": r1(sum(mins[1:]))})
+                    "minutes": r1(sum(mins)), "repeat_minutes": r1(sum(mins[1:])),
+                    "last": max(t for t, _ in g["minutes"]) if g["minutes"] else None})
     rep.sort(key=lambda x: -x["repeat_minutes"])
     repeat_doc = {"groups": len(rep), "repeat_runs": sum(x["runs"] - 1 for x in rep),
                   "repeat_minutes": r1(sum(x["repeat_minutes"] for x in rep)),
@@ -20113,6 +20119,12 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
     recs.sort(key=lambda x: -x["minutes"])
     for i, x in enumerate(recs):
         x["rank"] = i + 1
+    try:
+        findings = insights_findings(rows, _run_size_runs(rows, released, by_hour, mem_floor_gb), rep, segs,
+                                     capacity)
+    except Exception as e:                              # the findings are extra; the insights never fail for them
+        log_event("findings_skipped", why="%s: %s" % (type(e).__name__, e))
+        findings = []
     notes = []
     if sec < 3600:
         notes.append("Less than an hour of machine readings: the service or the dashboard takes them, once a minute "
@@ -20123,7 +20135,283 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
             "from": first_day.isoformat(), "to": now_dt.date().isoformat(), "jobs_per_day": jobs_per_day,
             "jobs_finished": sum(d["finished"] for d in jobs_per_day), "capacity": capacity, "waits": waits_doc,
             "outside_load": outside_doc, "machine_days": machine_daily(hours), "repeat_work": repeat_doc,
-            "run_size": run_size_doc, "recommendations": recs, "notes": notes, "intake": insights_intake(rows)}
+            "run_size": run_size_doc, "recommendations": findings, "internal_recommendations": recs, "notes": notes,
+            "intake": insights_intake(rows)}
+
+
+# ---------------------------------------------------------------- insights: findings for the person's own AIs (Dec 19)
+# The Recommendations tab: what Studio Lock measured about the person's own projects and agents that may have a cause
+# inside a project, ranked by measured size, each with a ready-to-paste root cause prompt for that project's AI. The
+# prompt carries only what Studio Lock already records (project and tool names, redacted job names and command keys,
+# counts, durations, memory booked and peaked, waits and their causes, times, what else ran, machine size); never a
+# prompt, chat, key, token, account or a full command line. It asks the AI to check first, say how sure it is, then
+# suggest a fix; never to change Studio Lock. Studio Lock's own rule ideas stay in internal_recommendations.
+
+FINDING_MIN_RUNS = 5            # a band or group needs at least this many runs before a finding shows
+FINDING_GBH_MINUTES = 15.0      # for ranking only: one GB-hour of memory counts as 15 machine minutes
+FINDING_LEFTOVER_MINUTES = 10.0     # for ranking only: one program left running counts as 10 machine minutes
+FINDING_BURST_JOBS = 3          # this many heavy jobs of one project starting within FINDING_BURST_MINUTES...
+FINDING_BURST_MINUTES = 5.0
+FINDING_HEAVY_GB = 4.0          # ...each booking at least this much memory, is a burst
+FINDING_KINDS = {"long_runs_fail": "Long runs fail far more often than shorter ones",
+                 "same_commit_loop": "The same command ran again and again on one commit",
+                 "booked_far_above_use": "Jobs book far more memory than they use",
+                 "peaks_above_booking": "Jobs use more memory than they book",
+                 "left_running": "Programs are left running after jobs",
+                 "fails_when_busy": "Tests fail more when the computer is busy",
+                 "heavy_bursts": "Many heavy jobs start at once and others wait",
+                 "estimates_off": "The AI's time or memory guesses are far from what was measured"}
+
+
+def _when(t):
+    return datetime.datetime.fromtimestamp(t).astimezone().strftime("%b %d %H:%M") if t else "?"
+
+
+def _finding_prompt(f, machine):
+    """The ready-to-paste root cause prompt for one finding: neutral words any agent tool reads the same way."""
+    lines = ["I use Studio Lock to share this computer between AI agents. It measured something about this project "
+             "that may have a cause in the project itself, and I'd like you to look into it.", "",
+             "What Studio Lock saw: %s" % f["saw"], "",
+             "What it measured (%s; this computer: %s):" % (f["window"], machine)]
+    lines += ["- %s" % x for x in f["facts"]]
+    if f.get("beside"):
+        lines.append("- Also running at the same time: %s" % f["beside"])
+    lines += ["", "Possible cause, for you to confirm or rule out: %s" % f["guess"], "",
+              "Please:",
+              "1. First check whether this is real, using this repository, its logs and test output. Tell me what you "
+              "found and how sure you are.",
+              "2. If it is real, suggest a fix, and the smallest safe change to try first.",
+              "3. Don't change Studio Lock or its settings: this is about the project.",
+              "These are measurements from one computer, not a diagnosis; there is no guarantee the cause is the one "
+              "above."]
+    return "\n".join(lines)
+
+
+def _overlaps(runs, every):
+    """Other projects whose released runs overlapped these runs in time: "Name (N times), ..."."""
+    seen = {}
+    for x in runs:
+        for y in every:
+            if y is x or y["project"] == x["project"]:
+                continue
+            if y["start"] < x["end"] and y["end"] > x["start"]:
+                seen[y["project"]] = seen.get(y["project"], 0) + 1
+    return ", ".join("%s (%d time%s)" % (k, v, "" if v == 1 else "s")
+                     for k, v in sorted(seen.items(), key=lambda kv: -kv[1])[:4]) or None
+
+
+def insights_findings(rows, runs, rep, segs, capacity):
+    """[finding] for the Recommendations tab, biggest first (docs/METRICS.md). `runs`: run size's measured runs;
+    `rep`: repeat work's groups; `segs`: the wait segments."""
+    r1 = lambda x: round(x, 1)                                       # noqa: E731
+    cores = (capacity.get("processor") or {}).get("cores")
+    total = (capacity.get("memory") or {}).get("total_gb")
+    machine = "%s cores, %s memory" % (cores or "?", "%.0f GB" % total if total else "? GB")
+    released = [r for r in rows if r.get("kind") == "released" and r.get("owner")]
+    every = [dict(x) for x in runs]
+    out = []
+
+    def add(kind, project, size_label, minutes, saw, facts, guess, window_runs=None, beside=None, who=None, **more):
+        ts = sorted(t for t in (window_runs or []) if t)
+        project, saw, facts, beside = scrub_home(project), scrub_home(saw), [scrub_home(x) for x in facts], \
+            scrub_home(beside)                          # the home folder as ~, the account name as <user>
+        f = {"kind": kind, "title": FINDING_KINDS[kind], "project": project, "who": who, "size": size_label,
+             "score": r1(minutes), "saw": saw, "facts": facts, "guess": guess, "beside": beside,
+             "window": "%s to %s" % (_when(ts[0]), _when(ts[-1])) if ts else "this window"}
+        f.update(more)
+        f["prompt"] = _finding_prompt(f, machine)
+        out.append(f)
+
+    # 1. long runs fail far more often than shorter ones (suggest splitting)
+    groups = {}
+    for x in every:
+        groups.setdefault((x["project"], x["tool"]), []).append(x)
+    for (proj, tool), g in groups.items():
+        short = [x for x in g if x["minutes"] is not None and x["minutes"] < 20]
+        long_ = [x for x in g if x["minutes"] is not None and x["minutes"] >= 20]
+        if len(short) < FINDING_MIN_RUNS or len(long_) < FINDING_MIN_RUNS:
+            continue
+        ps, pl = sum(x["ok"] for x in short) / len(short), sum(x["ok"] for x in long_) / len(long_)
+        if pl > ps - 0.25:
+            continue
+        failed = [x for x in long_ if not x["ok"]]
+        lost = sum(x["minutes"] for x in failed)
+        keys = sorted({x["cmd_key"] for x in failed if x.get("cmd_key")})[:3]
+        add("long_runs_fail", proj, "%d failed long runs, %.0f machine minutes" % (len(failed), lost), lost,
+            "%s runs of 20 minutes or more passed %d%% of the time, against %d%% for shorter ones." % (
+                tool, round(100 * pl), round(100 * ps)),
+            ["Project: %s; tool: %s" % (proj, tool),
+             "Runs under 20 minutes: %d, passed %d" % (len(short), sum(x["ok"] for x in short)),
+             "Runs of 20 minutes or more: %d, passed %d; the failed ones took %.0f minutes in all" % (
+                 len(long_), sum(x["ok"] for x in long_), lost),
+             "Typical failed long run: %.0f minutes" % (quantile([x["minutes"] for x in failed], 0.5) or 0)] +
+            (["Commands as Studio Lock recorded them: %s" % "; ".join(keys)] if keys else []),
+            "the long runs may do too much at once (a suite that grew, a timeout, or a resource limit); splitting "
+            "them into smaller runs may help.", [x["end"] for x in long_], _overlaps(failed, every), who=tool)
+
+    # 2. the same command again and again on one commit (a loop), one finding per project
+    loops = {}
+    for x in rep:
+        if x["runs"] >= FINDING_MIN_RUNS:
+            loops.setdefault(shown_project((x["cmd_key"].split(":", 1)[0] or "?").strip()), []).append(x)
+    for proj, xs in loops.items():
+        xs.sort(key=lambda x: -x["repeat_minutes"])
+        again = sum(x["repeat_minutes"] for x in xs)
+        add("same_commit_loop", proj, "%d commands, %d runs, %.0f minutes again" % (
+            len(xs), sum(x["runs"] for x in xs), again), again,
+            "%d command%s ran %d or more times on the same commit." % (len(xs), "" if len(xs) == 1 else "s",
+                                                                       FINDING_MIN_RUNS),
+            ["Project: %s" % proj] + ["Command as Studio Lock recorded it: %s; commit %s; %d runs, %d passed, %.0f "
+                                      "minutes in all, %.0f of them repeats" % (
+                                          x["cmd_key"], x["commit"], x["runs"], x["passed"], x["minutes"],
+                                          x["repeat_minutes"]) for x in xs[:3]],
+            "an agent may be stuck retrying the same thing (a loop), or re-running a passing command to check it "
+            "again.", [x.get("last") for x in xs])
+
+    # 3 and 4. memory booked far above use, or peaks above the booking, per project
+    per = {}
+    for r in released:
+        mem, peak, held = _num(r.get("mem_gb")), _measured(r, "peak_mem_gb"), _num(r.get("held_minutes"))
+        if not (mem and peak is not None and held):
+            continue
+        p_ = per.setdefault(project_name(r) or "?", {"over": [], "under": [], "runs": 0})
+        p_["runs"] += 1
+        if mem >= 3 * max(peak, 0.01) and mem - peak >= 2.0:
+            p_["over"].append((r, (mem - peak) * held / 60))
+        elif peak > mem * 1.1 and peak - mem >= 0.5:
+            p_["under"].append((r, (peak - mem) * held / 60))
+    for proj, p_ in per.items():
+        for kind, key in (("booked_far_above_use", "over"), ("peaks_above_booking", "under")):
+            hits = p_[key]
+            if len(hits) < FINDING_MIN_RUNS:
+                continue
+            gbh = sum(v for _, v in hits)
+            booked = quantile([_num(r["mem_gb"]) for r, _ in hits], 0.5)
+            peak = quantile([_measured(r, "peak_mem_gb") for r, _ in hits], 0.5)
+            jobs = sorted({redact(shown_job(r.get("job"))) for r, _ in hits if r.get("job")})[:3]
+            over = kind == "booked_far_above_use"
+            add(kind, proj, "%d runs, %.1f GB-hours %s" % (len(hits), gbh, "booked and unused" if over else
+                                                           "above the booking"), gbh * FINDING_GBH_MINUTES,
+                ("%d of %d runs booked at least 3 times the memory they used." if over else
+                 "%d of %d runs used more memory than they booked.") % (len(hits), p_["runs"]),
+                ["Project: %s" % proj, "Runs: %d of %d measured" % (len(hits), p_["runs"]),
+                 "Typical booking: %.1f GB; typical measured peak: %.1f GB" % (booked or 0, peak or 0),
+                 "Memory-hours %s: %.1f GB-hours" % ("booked but not used" if over else "above the booking", gbh)] +
+                (["Jobs: %s" % "; ".join(jobs)] if jobs else []),
+                "the memory these jobs ask for (their --mem, or the estimate the agent gives) doesn't match what "
+                "they need; " + ("asking for less lets more work run side by side." if over else
+                                 "asking for too little can slow the computer or make the job fail."),
+                [_ts(r.get("time")) for r, _ in hits])
+
+    # 5. programs left running after jobs
+    left = {}
+    for r in rows:
+        if r.get("kind") == "leftover" and r.get("owner"):
+            left.setdefault(project_name(r) or "?", []).append(r)
+    for proj, xs in left.items():
+        if len(xs) < 2:
+            continue
+        progs = sorted({redact(str(r.get("program") or "?"))[:40] for r in xs})[:4]
+        add("left_running", proj, "%d programs left running" % len(xs), len(xs) * FINDING_LEFTOVER_MINUTES,
+            "%d times a job of this project ended and left a program running." % len(xs),
+            ["Project: %s" % proj, "Programs left running: %d" % len(xs), "Program names: %s" % ", ".join(progs),
+             "Jobs: %s" % "; ".join(sorted({redact(shown_job(r.get("job"))) for r in xs if r.get("job")})[:3])],
+            "a dev server, watcher or test helper may be started without being stopped when the job ends.",
+            [_ts(r.get("time")) for r in xs])
+
+    # 6. tests that fail more when the computer is busy or memory is tight
+    for (proj, tool), g in groups.items():
+        tests = [x for x in g if x["minutes"] is not None]
+        busy = [x for x in tests if x.get("context") == "busy"]
+        quiet = [x for x in tests if x.get("context") == "quiet"]
+        signed = [x for x in tests if not x["ok"] and x["signs"]]
+        fails = [x for x in tests if not x["ok"]]
+        rule_a = len(busy) >= FINDING_MIN_RUNS and len(quiet) >= FINDING_MIN_RUNS and \
+            sum(x["ok"] for x in busy) / len(busy) <= sum(x["ok"] for x in quiet) / len(quiet) - 0.2
+        rule_b = len(fails) >= 3 and len(signed) >= 0.5 * len(fails)
+        if not (rule_a or rule_b):
+            continue
+        hit = [x for x in fails if x.get("context") == "busy" or x["signs"]]
+        signs = {}
+        for x in signed:
+            for sg in x["signs"]:
+                signs[sg] = signs.get(sg, 0) + 1
+        facts = ["Project: %s; tool: %s" % (proj, tool)]
+        if busy and quiet:
+            facts.append("Started while the computer was busy: %d runs, passed %d; while it was quiet: %d runs, "
+                         "passed %d" % (len(busy), sum(x["ok"] for x in busy), len(quiet), sum(x["ok"] for x in quiet)))
+        if signed:
+            facts.append("Failures that came with a sign Studio Lock saw: %d of %d (%s)" % (
+                len(signed), len(fails), ", ".join("%s %d" % (k.replace("_", " "), v) for k, v in signs.items())))
+        add("fails_when_busy", proj, "%d failed runs, %.0f machine minutes" % (len(hit), sum(x["minutes"] for x in hit)),
+            sum(x["minutes"] for x in hit),
+            "%s runs failed more often when the computer was busy or memory was tight." % tool, facts,
+            "a test may be flaky under load (timing, a timeout too tight for a busy machine) or assume more memory "
+            "or processor than it gets.", [x["end"] for x in hit], _overlaps(hit, every), who=tool)
+
+    # 7. heavy bursts: one project starts many heavy jobs at once, and others wait
+    claims = sorted((r for r in rows if r.get("kind") == "claimed" and r.get("owner")), key=lambda r: _ts(r.get("time")))
+    by_proj = {}
+    for r in claims:
+        if (_num(r.get("mem_gb")) or 0) >= FINDING_HEAVY_GB:
+            by_proj.setdefault(project_name(r) or "?", []).append(_ts(r.get("time")))
+    for proj, ts in by_proj.items():
+        bursts, i = [], 0
+        while i < len(ts):
+            j = i
+            while j + 1 < len(ts) and ts[j + 1] - ts[i] <= FINDING_BURST_MINUTES * 60:
+                j += 1
+            if j - i + 1 >= FINDING_BURST_JOBS:
+                bursts.append((ts[i], j - i + 1))
+                i = j + 1
+            else:
+                i += 1
+        if len(bursts) < 2:
+            continue
+        waited = sum((min(e, b0 + 1800) - max(a, b0)) / 60 for b0, _ in bursts for a, e, cause, _, _ in segs
+                     if cause in ("memory", "room") and a < b0 + 1800 and e > b0)
+        if waited < 10:
+            continue
+        add("heavy_bursts", proj, "%d bursts; jobs then waited %.0f minutes" % (len(bursts), waited), waited,
+            "%d times this project started %d or more heavy jobs within %d minutes, and jobs then waited for "
+            "memory." % (len(bursts), FINDING_BURST_JOBS, FINDING_BURST_MINUTES),
+            ["Project: %s" % proj, "Bursts: %d (largest: %d heavy jobs at once, each booking %.0f GB or more)" % (
+                len(bursts), max(n for _, n in bursts), FINDING_HEAVY_GB),
+             "Minutes jobs waited for memory or room in the half hour after each burst: %.0f" % waited],
+            "the agent (or its tool) may start several heavy builds or test runs in parallel; running them one after "
+            "another, or fewer at once, may finish sooner overall.", [b for b, _ in bursts])
+
+    # 8. the AI's time or memory guesses far from what was measured (the Intake Form)
+    est = {}
+    for r in released:
+        form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
+        held = _num(r.get("held_minutes"))
+        if held is None and _num(r.get("wall_seconds")) is not None:
+            held = _num(r.get("wall_seconds")) / 60
+        claim = _num(form.get("minutes"))
+        if claim and claim > 0 and held is not None:
+            e = est.setdefault((project_name(r) or "?", r.get("agent") or "an AI"), [])
+            e.append((held, claim, _ts(r.get("time"))))
+    for (proj, agent), xs in est.items():
+        if len(xs) < FINDING_MIN_RUNS:
+            continue
+        ratio = quantile([h / c for h, c, _ in xs], 0.5)
+        if 0.5 <= ratio <= 2.0:
+            continue
+        off = sum(abs(h - c) for h, c, _ in xs)
+        add("estimates_off", proj, "%d guesses, %.0f minutes off in all" % (len(xs), off), off,
+            "%s's time guesses for this project were typically %.1f times the real time." % (agent, 1 / ratio)
+            if ratio < 1 else "%s's jobs here typically took %.1f times as long as it guessed." % (agent, ratio),
+            ["Project: %s; AI: %s" % (proj, agent), "Guesses compared: %d" % len(xs),
+             "Typical guess: %.0f minutes; typical real time: %.0f minutes" % (
+                 quantile([c for _, c, _ in xs], 0.5), quantile([h for h, _, _ in xs], 0.5))],
+            "the guesses may come from an old idea of how big the work is (a suite that grew or shrank); better "
+            "guesses help Studio Lock plan the line.", [t for _, _, t in xs], who=agent)
+
+    out.sort(key=lambda f: -f["score"])
+    for i, f in enumerate(out):
+        f["rank"] = i + 1
+    return out
 
 
 def insights_report(days=14):
@@ -20195,11 +20483,15 @@ def insights(days=14, as_json=False, run_size=False, project=None):
                                   ", ".join("%s %d" % kv for kv in (it.get("did") or it.get("would") or {}).items())
                                   or "nothing different"))
     if doc["recommendations"]:
-        print("  what Studio Lock could change, biggest first (by the waiting minutes each touches):")
+        print("  for your AIs to check, biggest first (the dashboard's Recommendations tab has a prompt for each):")
         for x in doc["recommendations"]:
-            print("    %d. %s (%s)" % (x["rank"], x["change"], x["measure"]))
+            print("    %d. %s: %s (%s)" % (x["rank"], x["project"], x["title"], x["size"]))
     else:
-        print("  nothing for Studio Lock to change in this window.")
+        print("  nothing for your AIs to check in this window.")
+    if doc["internal_recommendations"]:
+        print("  Studio Lock's own rules could change (for its maintainers), biggest first:")
+        for x in doc["internal_recommendations"]:
+            print("    %d. %s (%s)" % (x["rank"], x["change"], x["measure"]))
     for n in doc["notes"]:
         print("  note: " + n)
     return 0
@@ -32125,6 +32417,16 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
 .rec-grid p { font-size: 14px; color: var(--soft); overflow-wrap: anywhere; }
 .rec-grid .sug p { color: var(--ink); }
 .rec .foot { margin-top: 12px; }
+/* findings for the person's AIs (Dec 19): what we saw, the measured size, and a prompt to copy */
+.recs { grid-template-columns: minmax(0, 1100px); }
+.rec-grid.two { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+@media (max-width: 700px) { .rec-grid.two { grid-template-columns: minmax(0, 1fr); } }
+.rec-grid ul { margin: 4px 0 0; padding-left: 18px; font-size: 14px; color: var(--soft); display: grid; gap: 2px; }
+.prompt-box { margin-top: 12px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.prompt-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; background: var(--paper); }
+.prompt-top b { font-size: 14px; }
+.prompt-top button { border: 0; border-radius: 9px; padding: 6px 14px; min-height: 36px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
+.prompt-box pre { margin: 0; padding: 12px 14px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 13.5px/1.5 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; color: var(--ink); background: var(--surface); }
 .card h3.sub { font-size: 15px; font-weight: 720; margin: 0 0 8px; }
 @media (max-width: 860px) { .rec-grid { grid-template-columns: minmax(0, 1fr); } }
 
@@ -32313,8 +32615,8 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
 </section>
 
 <section data-view="recommendations" aria-label="Recommendations" hidden>
-  <div class="range"><p id="rec-range">What Studio Lock could change in its own rules, ranked by what it measured.</p></div>
-  <div class="rec-sec"><h2>Studio Lock could change these</h2><p>Changes to Studio Lock itself, each with the size it measured.</p></div>
+  <div class="range"><p id="rec-range">What Studio Lock measured about your projects, for your AI to check.</p></div>
+  <div class="rec-sec"><h2>For your AI to check</h2><p>These come from what Studio Lock measured on this computer. The cause is a suggestion for your AI to check, not a certainty.</p></div>
   <ol class="recs" id="recs"></ol>
 </section>
 
@@ -32371,7 +32673,7 @@ const TOKEN = "__TOKEN__", CHECK = "__CHECK__", BUILD = "__BUILD__";   /* this p
 let SESSION = "__SESSION__";   /* this page's session; a new one if its page process started again */
 const PAIR_WORDS = [["blue", "green", "orange", "purple", "red", "yellow", "silver", "gold"], ["fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"]];   /* PAIR_TAG_WORDS */
 const VIEWS = { overview: "Overview", insights: "Insights", recommendations: "Recommendations", history: "History" };
-const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock could change in its own rules, ranked, each with the size it measured.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
+const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock measured about your projects, ranked by size, each with a prompt to paste into that project's AI.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
 const FLOOR = ["overview", "running", "line"];   /* what runs and who waits can never be hidden */
 const CARDS = { bench: "The bench", running: "Running", line: "The line", devices: "Devices and tools", agents: "Agents", week: "Last 7 days", phone: "Your phone" };
 const PLACE = { bench: "ov-top", running: "ov-top", line: "ov-left" };   /* every other card goes in the side column */
@@ -33230,7 +33532,6 @@ if (REMOTE) {
 let insDays = 7, insights = undefined, details = null, insBusy = false, insEver = false;
 const CAUSES = { memory: "Memory", processor: "Processor", graphics: "Graphics card", room: "Room on the bench", disk: "Disk space", queue: "Their turn in the line", overnight: "Waiting for the night", person: "You were using the PC", lockdown: "Lockdown", device_down: "A device was down", device_taken: "A device was in use", other: "Other reasons", unrecorded: "Reason not recorded" };
 const WOULD = { start: "start a job sooner", wait: "hold a job back", hold: "hold room for a blocked project", flex: "start a job narrower (--flex)", pause_other: "pause another job" };
-const REC_TITLES = { memory_waits_with_idle_processor: "Memory ran short while the processor had room", turn_waits_with_room: "Jobs waited for their turn while there was room", idle_hours_with_waiting_jobs: "Quiet hours while jobs waited", booked_far_above_use: "Jobs booked far more than they used" };
 const OUTSIDE_HEAVY = "Heavy load outside Studio Lock's measured jobs (includes claims and the agents' own tools)";
 const share = (x) => x == null ? "n/a" : Math.round(100 * x) + "%";
 const hrs = (h) => h == null ? "?" : fmt1(h) + " h";
@@ -33439,20 +33740,28 @@ function intakeCard(it) {
   c.append(parts);
   return c;
 }
-function renderRecs() {
+function renderRecs() {   /* findings about the person's own projects, each with a root cause prompt for that project's AI */
   const ol = $("recs"), recs = insights ? (insights.recommendations || []).slice().sort((a, b) => a.rank - b.rank) : [];
   const badge = document.querySelector('nav .v[data-v="recommendations"] b');
   if (badge) badge.textContent = recs.length || "";
-  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ", biggest first by the minutes of waiting each one touches (they can overlap)." : "What Studio Lock could change in its own rules, ranked by what it measured.";
-  if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock ranks changes to its own rules by the size it measured. None yet: come back after a day of jobs.")); ol.replaceChildren(li); return; }
-  if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing to change: Studio Lock's rules look right for what it measured.")); return; }
+  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ", biggest first by the machine time or memory each one touches." : "What Studio Lock measured about your projects, for your AI to check.";
+  if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock looks for patterns in your projects' jobs once it has measured a day of them.")); ol.replaceChildren(li); return; }
+  if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing for your AIs to check: no pattern in this window was big enough to show.")); return; }
   ol.replaceChildren(...recs.map((r) => {
     const li = el("li", "card rec"), head = el("div", "rec-head");
-    head.append(el("span", "rank", "#" + r.rank), el("span", "kind", "Studio Lock's own rules"));
-    const g = el("div", "rec-grid"), box = (cls, k, big, p) => { const x = el("div", cls); x.append(el("div", "k", k)); if (big) x.append(el("div", "big", big)); if (p) x.append(el("p", null, p)); return x; };
-    g.append(box("", "What we saw", null, r.measure), box("sug", "What Studio Lock could change", null, r.change), box("", "Measured size", mins(r.minutes) || "0 min", "of job waiting this touches"));
-    li.append(head, el("h3", null, REC_TITLES[r.id] || cap(String(r.id).replace(/_/g, " "))), g);
-    li.append(el("p", "foot", "A change to Studio Lock itself. Nothing changes from this page."));
+    head.append(el("span", "rank", "#" + r.rank), el("span", "kind", r.project + (r.who ? " / " + r.who : "")));
+    const g = el("div", "rec-grid two"), saw = el("div"), size = el("div"), facts = el("ul");
+    saw.append(el("div", "k", "What we saw"), el("p", null, r.saw));
+    for (const f of r.facts || []) facts.append(el("li", null, f));
+    if (r.beside) facts.append(el("li", null, "Also running then: " + r.beside));
+    size.append(el("div", "k", "Measured size"), el("div", "big", r.size), el("p", null, r.window), facts);
+    g.append(saw, size);
+    const pb = el("div", "prompt-box"), top = el("div", "prompt-top"), copyB = el("button", null, "Copy prompt");
+    copyB.type = "button"; copyB.dataset.tip = "Copies this prompt. Paste it into the AI agent that works on " + r.project + ".";
+    copyB.addEventListener("click", () => copy(r.prompt));
+    top.append(el("b", null, "Suggested prompt for " + r.project + "'s AI"), copyB);
+    pb.append(top, el("pre", null, r.prompt));
+    li.append(head, el("h3", null, r.title), g, pb);
     return li;
   }));
 }

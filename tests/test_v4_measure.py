@@ -321,11 +321,11 @@ class Insights(Base):
         self.assertEqual((r["groups"], r["repeat_runs"], r["repeat_minutes"], r["groups_passed_twice_or_more"],
                           r["runs_without_commit"]), (1, 1, 10.0, 1, 1))
         self.assertEqual(r["top"][0]["commit"], "abc1234")
-        self.assertEqual([(x["id"], x["minutes"]) for x in d["recommendations"]],
+        self.assertEqual([(x["id"], x["minutes"]) for x in d["internal_recommendations"]],
                          [("turn_waits_with_room", 30.0), ("idle_hours_with_waiting_jobs", 30.0),
                           ("memory_waits_with_idle_processor", 10.0), ("booked_far_above_use", 10.0)])
-        self.assertEqual([x["rank"] for x in d["recommendations"]], [1, 2, 3, 4])
-        self.assertIn("3.0 GB-hours", d["recommendations"][3]["measure"])
+        self.assertEqual([x["rank"] for x in d["internal_recommendations"]], [1, 2, 3, 4])
+        self.assertIn("3.0 GB-hours", d["internal_recommendations"][3]["measure"])
         self.assertEqual([x["day"] for x in d["machine_days"]], ["2026-12-18"])
         self.assertEqual(d["machine_days"][0]["busy_pct"], 50.0)
         text = json.dumps(d, ensure_ascii=False)
