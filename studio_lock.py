@@ -11470,8 +11470,8 @@ def route_program(text, toks):
 def route_plan(command, posix, how, exe=None):
     """{"do": "pass" | "rewrite", "kind", "command" (the rewritten one), "parts" (the routed command)}.
 
-    The pass-through rule of the established command-rewriting hooks (RTK, github.com/rtk-ai/rtk, which rewrites
-    commands for Claude Code, Codex, Cursor, Gemini, OpenCode, Hermes and OpenClaw the same way): a command line is
+    The idea of a command-rewriting hook that falls back to the command as written is that of existing hooks such
+    as RTK (github.com/rtk-ai/rtk). How narrow to be is Studio Lock's own, cautious choice: a command line is
     rewritten only when the hook is certain what it does, and everything else runs exactly as the agent wrote it,
     with no answer at all. Never a stop, never a suggestion.
 

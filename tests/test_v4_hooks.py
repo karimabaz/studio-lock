@@ -120,7 +120,7 @@ class Recognition(Base):
             self.assertEqual(self.plan(cmd)["do"], "pass", cmd)
 
     def test_anything_not_certain_passes_through_whole_and_silently(self):
-        """RTK's rule (rtk-ai/rtk): only a command the hook is certain about is rewritten; the rest runs as written."""
+        """Studio Lock's cautious rule: only a command the hook is certain about is rewritten; the rest runs as written."""
         for cmd in ("cd app && CI=1 npm test 2>&1 | tail -5", "npm run build && npm test", "npm test | head -5",
                     "tsc --noEmit; echo done", "npm test || echo failed", "npm test &", "cd app; npm test",
                     "git pull && npm test", "cd app && npm test && echo ok", "npm test > log", "npm test 2> err",
@@ -275,8 +275,19 @@ class BetaReview(Base):
             text = f.read()
         self.assertIn("rtk-ai/rtk", text)
         self.assertIn("cross-spawn", text)
+        self.assertIn("GNU parallel", text)
         self.assertIn("`npm test | head -5`", text)
         self.assertNotIn("stopped once", text)
+        # SF3: the narrow rule is Studio Lock's own choice; RTK is credited for the fail-open rewriting hook only, and
+        # the escaping is described no wider than it is (SF1)
+        self.assertIn("Studio Lock's own", text)
+        for claim in ("as RTK does", "in RTK's OpenClaw plugin", "still in\nprogress", "still in progress",
+                      "escaped for cmd.exe."):
+            self.assertNotIn(claim, text)
+        self.assertIn("/v:off", text)
+        self.assertIn("double quote", text)
+        with open(sl.__file__, encoding="utf-8") as f:
+            self.assertNotIn("The pass-through rule of the established command-rewriting hooks", f.read())
 
 
 class ToolFormats(Base):

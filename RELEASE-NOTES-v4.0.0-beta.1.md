@@ -86,9 +86,10 @@ off, and then Studio Lock only records what it would have done.
 Instructions can be forgotten, for example after a long session is compacted; a hook runs every time. `studio_lock
 setup` now installs a hook for Claude Code, OpenAI Codex, Google Antigravity, Hermes Agent and OpenClaw that runs
 before the agent's shell command. A heavy command (a build, a test suite, a render, a local AI model, by the same
-rules `studio_lock run` uses) comes back as `studio_lock run --to-stderr -- <command>`. Like established rewriting
-hooks such as RTK, it rewrites only what it is sure of (one simple command, or `cd DIR && ` and one) and passes
-everything else through unchanged: light commands, pipes, chains, loops and subshells. It never stops a command. On
+rules `studio_lock run` uses) comes back as `studio_lock run --to-stderr -- <command>`. Like existing rewriting
+hooks such as RTK, it falls back to the command as written whenever in doubt; by Studio Lock's own cautious choice,
+it rewrites only what it is sure of (one simple command, or `cd DIR && ` and one) and passes everything else through
+unchanged: light commands, pipes, chains, loops and subshells. It never stops a command. On
 Windows it rewrites only programs that resolve to a real `.exe` for now. The hook never decides a permission, steps
 aside where your own Claude Code `deny` or `ask` rule or Codex `forbidden` or `prompt` rule matches the command, reads
 only the command, and lets the command run as it is if anything goes wrong. `STUDIO_LOCK_HOOK=note` or `=off` in the

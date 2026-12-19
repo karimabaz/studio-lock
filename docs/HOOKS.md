@@ -9,10 +9,11 @@ installs it for Claude Code, OpenAI Codex, Google Antigravity, Hermes Agent and 
 
 Studio Lock never polices. The hook:
 
-- **Rewrites what it is sure of, and passes everything else.** This is the rule the established command-rewriting
-  hooks follow, RTK ([github.com/rtk-ai/rtk](https://github.com/rtk-ai/rtk)) first among them: a command is rewritten
-  only when the hook is certain what it does, and any other command line runs exactly as the agent wrote it, with no
-  answer from the hook at all. The hook never stops a command, never asks the agent to change it, and keeps no
+- **Rewrites what it is sure of, and passes everything else.** The idea of a hook that rewrites an agent's command
+  and falls back to the command as written whenever anything is in doubt comes from existing command-rewriting hooks
+  such as RTK ([github.com/rtk-ai/rtk](https://github.com/rtk-ai/rtk)). How narrow to be is Studio Lock's own,
+  cautious choice: a command is rewritten only when the hook is certain what it does, and any other command line runs
+  exactly as the agent wrote it, with no answer from the hook at all. The hook never stops a command, never asks the agent to change it, and keeps no
   record of commands between calls. A routed command is an ordinary `studio_lock run`: when the computer is busy it
   can answer exit 75 with the measured reason, and running it again later starts it. A job with no other Studio Lock
   job booked or running on the computer is never held by the memory floor (GNU parallel's `--memfree` rule: when
@@ -79,7 +80,8 @@ front of one. `VAR=value` assignments before the program and `2>&1` style joins 
 | `npm run build && npm test` | unchanged |
 | `for f in a b; do pytest $f; done` | unchanged |
 
-Everything else passes through whole and unchanged, as RTK does: pipes, `;`, `||`, any other `&&` chain, a command
+Everything else passes through whole and unchanged (Studio Lock's choice; other rewriting hooks take compound
+commands apart): pipes, `;`, `||`, any other `&&` chain, a command
 put in the background with `&`, a redirect to a file (`> log`), here-documents, `$( )`, backticks, `<( )`,
 subshells, `[[ ]]`, comments, and a command that starts with a builtin, keyword or wrapper (`command`, `exec`,
 `type`, `hash`, `help`, `time`, `sudo`, `env`, `nice`, `xargs`...), since those change what the words after them
@@ -97,12 +99,15 @@ it grows, so `head` closing its end never stops the job early.
 
 On Windows the hook is newer and less proven, so it rewrites a heavy command only when its program resolves (through
 `PATH` and `PATHEXT`, as Windows looks it up) to a real `.exe`; npm, npx, pnpm and yarn (`.cmd` files), `gradlew.bat`
-and Git Bash's `./gradlew` script pass through, as the agent wrote them. (RTK's own Windows hook support is still in
-progress, so this is not settled ground anywhere.) `studio_lock run` itself, when an agent calls it, starts a `.cmd`
-or `.bat` the way cross-spawn ([github.com/moxystudio/node-cross-spawn](https://github.com/moxystudio/node-cross-spawn)),
-the standard Node.js fix for this problem, does: the program found through `PATHEXT`, then run as `cmd.exe /d /s /c
-"..."` with the program and every argument escaped for cmd.exe. An argument holding a line break can't be given to
-cmd.exe safely; `run` refuses that one and says to run the command directly.
+and Git Bash's `./gradlew` script pass through, as the agent wrote them. A bare program name is looked up only in
+the absolute folders on `PATH`, never in the current folder or the command's, where a repository could plant a
+program of its own. `studio_lock run` itself, when an agent calls it, finds and starts a `.cmd` or `.bat` the way
+cross-spawn ([github.com/moxystudio/node-cross-spawn](https://github.com/moxystudio/node-cross-spawn)), the standard
+Node.js fix for this problem, does: the program found through `PATHEXT` (again never from the current folder), then
+run as `cmd.exe /d /v:off /s /c "..."` with the program and each argument given cmd.exe's escaping. That escaping
+covers cmd.exe's own reading of the line, not what a batch file such as npm.cmd or gradlew.bat does with its
+arguments afterwards, so `run` refuses an argument holding a double quote or a line break for a batch file and says
+to run the command directly.
 
 Where the shell may be PowerShell or cmd (Codex, Antigravity, Hermes and OpenClaw on Windows), only a single plain
 command is rewritten (no `$`, `%`, `@`, `&`, `|`, `;`, `<`, `>`, parentheses or braces, and no `cd ... &&`). If
@@ -218,7 +223,7 @@ Codex, Antigravity, Hermes or OpenClaw yet.
   (`--force` is OpenClaw's own confirmation for a local folder, after you have read it.) Until then, OpenClaw has the
   skill only.
 - **Answer:** `{"params": {...the call's parameters, command: "..."}}`. OpenClaw's own exec approvals still apply to the
-  command that runs. Piped and compound commands pass through untouched, as in RTK's OpenClaw plugin.
+  command that runs. Piped and compound commands pass through untouched, as everywhere else.
 - **Can't:** route commands for a sandbox or another node: the plugin leaves a call alone when its `host` is
   `sandbox` or `node`, or it names a `node`. With `host` unset or `auto`, OpenClaw picks the sandbox when a sandbox
   runtime is active, which the plugin can't see; if your OpenClaw agents run in a Docker sandbox, leave the plugin
