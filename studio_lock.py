@@ -8677,8 +8677,9 @@ def _trash_linux(p):
             base = os.path.basename(p.rstrip("/")) or "item"
             for i in range(1000):
                 name = base if i == 0 else "%s.%d" % (base, i)
+                ti = os.path.join(info, name + ".trashinfo")
                 try:
-                    fd = os.open(os.path.join(info, name + ".trashinfo"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    fd = os.open(ti, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # safe-write: O_EXCL, a new name
                 except FileExistsError:
                     continue
                 with os.fdopen(fd, "w", encoding="utf-8") as f:   # safe-write: the O_EXCL file above
@@ -31875,8 +31876,7 @@ def first_run():
             log.write(setup_shortcut()[1] + "\n")       # anyway, as setup would have made them
             log.write(setup_service()[1] + "\n")
         try:
-            with open(private_file("first-run.log", path("first-run.log")), "w", encoding="utf-8") as f:
-                f.write(log.getvalue())
+            write_bytes_safe(private_file("first-run.log", path("first-run.log")), log.getvalue().encode("utf-8"))
         except OSError:
             pass
         audit("setup", "first run: set up from a double-click, after the person's Yes", by="the person")
