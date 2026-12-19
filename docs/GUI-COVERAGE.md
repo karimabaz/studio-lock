@@ -29,7 +29,14 @@ through the page, its API or the commands.
 | A rule from your nudges | `priority set owner|type KEY high` (the offer's text) | Your rules and settings: Make it a rule | Granted |
 | Memory guard: auto, ask or off | `guard auto|ask|off` | Your rules and settings: Memory guard | Granted |
 | A paused job: resume, stop, always allow | `guard resume|stop|allow ID` | Your rules and settings: the paused job's buttons (Stop asks once more on the page) | Granted |
-| Watch only | `observe on|off` (`observe until` stays a command) | Your rules and settings: Watch only | Granted |
+| Watch only | `observe on|off` | Your rules and settings: Watch only | Granted |
+| Watch only until a time | `observe until WHEN` | Your rules and settings: Watch only until | Granted |
+| Pin a waiting job's memory | `priority set size NAME GB` | Your rules and settings: Pin size (and Remove) | Granted |
+| A device or tool: down, working, add, remove | `down`, `up`, `add`, `remove` | Your rules and settings: Devices and tools | Granted |
+| Phone link on or off | `phone on`, `phone off` | Your rules and settings: Phone link | Granted |
+| Stop a program left running (cleanup) | the program's own command | Insights, Left running: Stop it (only programs Studio Lock lists as left behind; never a booked or running job's process) | The box, each time, naming the program |
+| Free disk space (cleanup) | delete it yourself | Insights, Space you could get back: Move to Recycle Bin (Trash on macOS and Linux); never deleted for good, and an item the trash can't take is left as it is | The box, each time, naming the item |
+| Stop one running job | (none; `ticket cancel` only cancels a waiting ticket) | Overview, Running: Stop this job (jobs Studio Lock started) | The box, each time, naming the job and project |
 | Narrower starts | `width on|off` | Your rules and settings | Granted |
 | Notice when I'm here | `presence on|off` | Your rules and settings | Granted |
 | The AIs' own estimates | `intake routing on|off` | Your rules and settings | Granted |
@@ -47,12 +54,24 @@ through the page, its API or the commands.
 
 ## Not on the page, and why
 
-| Action | Terminal command | Why it stays a command for now |
+| Action | Terminal command | Why |
 |---|---|---|
-| First-time setup, the background service and the shortcuts | `setup`, `service install|uninstall`, `setup --undo` | The page exists only once Studio Lock runs, and setup changes other programs' files (agent tools' hooks and settings) with a diff to read first. A double-click way to run setup that asks with the box is the next step; until then a new user runs `python studio_lock.py setup` once, on Windows, macOS and Linux alike. After that everything is on the page and in the shortcuts it makes. |
-| Stop leftover programs, free disk space (cleanup) | the commands Insights shows under "For what you picked" | Studio Lock promises never to stop a program or delete a file on its own. A page button that does either would make the page able to stop programs and delete files; the page shows each program's own command to copy instead. |
-| Stop one running job, cancel another agent's ticket | `ticket cancel ID`, `release` | Studio Lock never stops a job on its own; the person's way to stop everything at once is Break the glass on the page. Stopping one chosen job from the page is a later step. |
-| Watch only until a time | `observe until WHEN` | On and Off are on the page; a time picker is a later step. |
-| Pin a waiting job's memory size | `priority set size NAME GB` | Pinned sizes show on the page and can be removed there; setting one is a later step. |
-| Mark a device down or up, add or remove one | `down`, `up`, `add`, `remove`, `detect --write` | Studio Lock finds devices by itself; these edit the shared config and are open to agents too, so they are not the person's alone. |
-| Phone link on or off for paired phones | `phone on|off` | Pair a phone turns it on; Off is asking for less. Buttons for both are a later step. |
+| Cancel another agent's waiting ticket | `ticket cancel ID` | It is an agent's own command for its own ticket; the person stops a running job with Stop this job, or everything with Break the glass. |
+| First-time setup | `setup` (with `service install` and the shortcuts) | See "First run" in README: double-clicking studio_lock.py runs it where the system allows (below). |
+
+### First-time setup without a terminal
+
+Double-clicking studio_lock.py (or running it with no command and no terminal) asks with the Studio Lock box, then
+runs the same setup as `setup --yes`: the agent tools' hooks for this user, the shortcuts, the background service for
+this user only (no administrator), and opens the dashboard.
+
+- Windows: Python's installer associates .py files with the Python launcher; double-click works (a console flashes
+  while setup runs). With pythonw.exe as the handler, nothing flashes.
+- macOS: a .py file opens in an editor or Python Launcher by default, depending on what is installed, so a plain
+  double-click can't be relied on. Python Launcher (installed with python.org's Python) runs it; otherwise right-click,
+  Open With, Python Launcher. Without it, the first run needs `python3 studio_lock.py` once in Terminal; everything
+  after that is on the page and in the shortcuts.
+- Linux: file managers open .py files in an editor by default and most ask before running scripts, so this depends
+  on the desktop: where "Run" is offered for executable files (GNOME Files with that setting, KDE Dolphin asks), it
+  works after `chmod +x` (which itself needs a terminal or the file's Properties, "Allow executing"). Otherwise the
+  first run needs `python3 studio_lock.py` once.

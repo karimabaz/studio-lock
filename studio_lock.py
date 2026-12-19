@@ -7836,6 +7836,8 @@ def snapshot(cfg, offers=False, quick=False):
         out.update(ai_fields(h.get("agent_info"), h.get("owner")))   # which AI holds it or waits (report, page)
         if not waiting:
             out["expected_minutes"] = h.get("expected_minutes")
+            out["hold"] = h.get("id")                   # the person may stop a job Studio Lock started (the box asks)
+            out["stoppable"] = _glass_ours(h, socket.gethostname())
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
             out["likely_stuck"] = stuck_info(h, cfg, beside)
         for x in ("ticket", "lane", "ready_by", "paused", "paused_why", "disk_gb", "gpu_gb", "gpu_card", "gpu_shared"):
@@ -8500,6 +8502,7 @@ def dashboard_rules():
 
 
 PERSON_PRIORITY_KINDS = ("job", "owner", "type", "hours", "ready-by", "size", "project")
+DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,40}$")
 PERSON_SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("on", "off"), "width": ("on", "off"),
                    "presence": ("on", "off"), "intake_routing": ("on", "off")}
 
@@ -8527,9 +8530,30 @@ def dashboard_person(body):
         code, said = _run_quiet(priority_command, a)
     elif do == "setting":
         name, value = body.get("name"), body.get("value")
-        if set(body) - {"do", "name", "value"} or value not in PERSON_SETTINGS.get(name, ()):
+        if name == "observe" and value == "until" and set(body) == {"do", "name", "value", "until"}:
+            until = parse_time(body.get("until")) if isinstance(body.get("until"), str) else None
+            if until is None or not 0 < (until - now()).total_seconds() <= 30 * 86400:
+                return 400, '{"error":"observe until: a time within the next 30 days"}'
+            code, said = _run_quiet(setting_command, "observe", "until", until=iso(until), confirmed=PERSON_BY)
+        elif set(body) - {"do", "name", "value"} or value not in PERSON_SETTINGS.get(name, ()):
             return 400, '{"error":"setting: not one of the choices"}'
-        code, said = _run_quiet(setting_command, name, value, confirmed=PERSON_BY)
+        else:
+            code, said = _run_quiet(setting_command, name, value, confirmed=PERSON_BY)
+    elif do == "device":
+        op, name, why = body.get("op"), body.get("name"), body.get("why")
+        if set(body) - {"do", "op", "name", "why", "process"} or op not in ("down", "up", "remove", "add") or \
+                not (isinstance(name, str) and DEVICE_NAME_RE.match(name)) or \
+                (op == "down" and not (isinstance(why, str) and 0 < len(why.strip()) <= 120)):
+            return 400, '{"error":"device: down (with a reason), up, add or remove, and a device\'s name"}'
+        code, said = _run_quiet(device_change, op, name, why=(why or "").strip() or None,
+                                process=body.get("process") if isinstance(body.get("process"), str) else None)
+    elif do == "phone":
+        op = body.get("op")
+        if set(body) - {"do", "op"} or op not in ("on", "off"):
+            return 400, '{"error":"phone: on or off"}'
+        import argparse as _ap
+        code, said = _run_quiet(phone_command, _ap.Namespace(action=op, target=None, port=None, host=None,
+                                                             confirmed=PERSON_BY), None)
     elif do == "guard":
         op, hid = body.get("op"), body.get("id")
         if set(body) - {"do", "op", "id"} or op not in ("resume", "stop", "allow") or \
@@ -8537,10 +8561,229 @@ def dashboard_person(body):
             return 400, '{"error":"guard: op is resume, stop or allow, and id a paused job"}'
         code, said = _run_quiet(guard_command, argparse.Namespace(action=op, id=hid, confirmed=PERSON_BY))
     else:
-        return 400, '{"error":"do is priority, setting or guard"}'
+        return 400, '{"error":"do is priority, setting, guard, device or phone"}'
     if code != 0:
         return 409, json.dumps({"error": said or "not changed"})
     return 200, json.dumps({"done": re.sub(r"^done: ", "", said or "done").rstrip(".") + "."})
+
+
+def device_change(op, name, why=None, process=None):
+    """A device or tool, from the dashboard: marked down (with why) or working again, added (optionally with a program
+    word that shows it in use) or removed from the config, exactly as `down`, `up`, `add` and `remove` do."""
+    cp = config_path()
+    if op == "down":
+        mark(check_name(name), why, by="the person (dashboard)")
+    elif op == "up":
+        mark(check_name(name), by="the person (dashboard)")
+    elif op == "add":
+        data = raw_config(cp)
+        res = data.setdefault("resources", {})
+        entry = dict(res.get(check_name(name), {}))
+        entry.pop("auto", None)
+        if process and re.match(r"^[A-Za-z0-9_.-]{1,40}$", process):
+            entry["processes"] = sorted(set(entry.get("processes", [])) | {process})
+        res[name] = entry
+        write_json(cp, data, readable=True)
+    else:
+        data = raw_config(cp)
+        gone = data.get("resources", {}).pop(check_name(name), None)
+        if gone is None:
+            print("studio_lock: %s isn't in the config" % name)
+            return 1
+        if gone.get("hw_id"):                           # a device found by itself stays removed
+            ig = data.get("ignored_hw")
+            ig = {k: "" for k in ig} if isinstance(ig, list) else dict(ig or {})
+            data["ignored_hw"] = dict(ig, **{gone["hw_id"]: name})
+        write_json(cp, data, readable=True)
+    audit("device", "%s %s (on the dashboard)" % ({"down": "marked down:", "up": "marked working:", "add": "added",
+                                                   "remove": "removed"}[op], name), by="the person")
+    log_event("device", action=op, resource=name, by="person")
+    print("studio_lock: done: %s %s." % (name, {"down": "is marked down", "up": "is marked working", "add":
+                                                "is added", "remove": "is removed"}[op]))
+    return 0
+
+
+# ---- the person's one-off actions on the page (Dec 19): each asks its own Studio Lock box, naming what it does
+
+LEFTOVER_QUESTION = ("Stop a program left running?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes "
+                     "stops %s (%s, process %d), which a job left running, and the programs it started. Nothing else "
+                     "is touched.\n\nClick No if you didn't just click Stop it on the Studio Lock page, or the words "
+                     "differ.")
+TRASH_QUESTION = ("Move this to the %s?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes moves %s "
+                  "(%s) to the %s, where you can still restore it. Nothing is deleted for good.\n\nClick No if you "
+                  "didn't just click Move to the %s on the Studio Lock page, or the words differ.")
+STOP_JOB_QUESTION = ("Stop this job?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes stops %s's "
+                     "job \"%s\" (project %s), which Studio Lock started, and frees its booking. Studio Lock never "
+                     "stops a job on its own: this is your choice.\n\nClick No if you didn't just click Stop this job "
+                     "on the Studio Lock page, or the words differ.")
+
+
+def trash_name():
+    return "Recycle Bin" if IS_WIN else "Trash"
+
+
+def leftover_stop(pid):
+    """(ok, text): stops one program Studio Lock lists as left running (dashboard_cleanup's leaks, looked at again
+    now), and the programs it started, never a process of a booked or running job. The person's choice, after
+    their Yes."""
+    t = proc_table()
+    if not t:
+        return False, "the list of running programs can't be read right now; try again in a moment"
+    x = next((x for x in leaks(t) if x["pid"] == pid), None)
+    if x is None:
+        return False, "that program isn't left running any more (or isn't one Studio Lock lists)"
+    try:
+        holds = load_board()["holds"]
+    except BoardError as e:
+        return False, "the board can't be read (%s); try again in a moment" % e
+    guarded = set()
+    for h in holds:
+        for k in ("pid", "job_pid", "runner_pid"):
+            if isinstance(h.get(k), int) and h[k] in t:
+                guarded |= set(subtree(t, h[k]))
+    tree = {q: (pid_start(q), _sig(t[q][3])) for q in subtree(t, pid) if q in t}
+    if pid in guarded or set(tree) & guarded:
+        return False, "it belongs to a job that is booked or running, so Studio Lock leaves it alone"
+    stopped = _stop_tree(tree)
+    log_event("cleanup", pid=pid, program=x.get("what"), by="person", why="stopped by the person from the dashboard")
+    audit("cleanup", "stopped %s (process %d), left running by a job" % (x.get("what"), pid), by="the person")
+    return True, "Stopped %s%s." % (x.get("what"), " and %d programs it started" % (len(stopped) - 1)
+                                     if len(stopped) > 1 else "")
+
+
+def _trash_linux(p):
+    """The freedesktop.org trash: the home trash when the item is on the same drive, else the drive's own
+    .Trash-UID. (True, None) or (False, why); never deletes."""
+    import urllib.parse
+    st = os.lstat(p)
+    home_trash = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "Trash")
+    cands = []
+    try:
+        os.makedirs(home_trash, mode=0o700, exist_ok=True)
+        if os.stat(home_trash).st_dev == st.st_dev:
+            cands.append((home_trash, os.path.abspath(p)))
+    except OSError:
+        pass
+    if not cands:
+        top = os.path.abspath(p)
+        while os.path.dirname(top) != top and os.stat(os.path.dirname(top)).st_dev == st.st_dev:
+            top = os.path.dirname(top)
+        cands.append((os.path.join(top, ".Trash-%d" % os.getuid()), os.path.relpath(os.path.abspath(p), top)))
+    for trash, rel in cands:
+        try:
+            files, info = os.path.join(trash, "files"), os.path.join(trash, "info")
+            os.makedirs(files, mode=0o700, exist_ok=True)
+            os.makedirs(info, mode=0o700, exist_ok=True)
+            base = os.path.basename(p.rstrip("/")) or "item"
+            for i in range(1000):
+                name = base if i == 0 else "%s.%d" % (base, i)
+                try:
+                    fd = os.open(os.path.join(info, name + ".trashinfo"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    continue
+                with os.fdopen(fd, "w", encoding="utf-8") as f:   # safe-write: the O_EXCL file above
+                    f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
+                        urllib.parse.quote(rel), datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")))
+                try:
+                    os.rename(p, os.path.join(files, name))    # the same drive: a move, never a copy and delete
+                except OSError:
+                    _remove_quiet(os.path.join(info, name + ".trashinfo"))
+                    raise
+                return True, None
+        except OSError:
+            continue
+    return False, "this drive has no Trash Studio Lock can use"
+
+
+def move_to_trash(p):
+    """(ok, why): moves one file or folder to the system's own trash (Windows Recycle Bin, macOS Trash, the
+    freedesktop.org Trash on Linux). Never deletes for good: where the trash can't take it, it is left as it is."""
+    if not os.path.lexists(p):
+        return False, "it isn't there any more"
+    try:
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32")
+            root = os.path.splitdrive(os.path.abspath(p))[0] + "\\"
+            if k32.GetDriveTypeW(ctypes.c_wchar_p(root)) != 3:   # DRIVE_FIXED: only these have a Recycle Bin
+                return False, "this drive has no Recycle Bin"
+
+            class SHFILEOPSTRUCTW(ctypes.Structure):
+                _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                            ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted",
+                                                                                      wintypes.BOOL),
+                            ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+            # FO_DELETE with FOF_ALLOWUNDO (to the Recycle Bin), FOF_NOCONFIRMATION, FOF_SILENT, FOF_NOERRORUI and
+            # FOF_WANTNUKEWARNING: if it would be deleted for good instead, Windows asks the person first
+            op = SHFILEOPSTRUCTW(None, 3, os.path.abspath(p) + "\0", None, 0x40 | 0x10 | 0x4 | 0x400 | 0x4000, False,
+                                 None, None)
+            got = ctypes.WinDLL("shell32").SHFileOperationW(ctypes.byref(op))
+            if got != 0 or op.fAnyOperationsAborted or os.path.lexists(p):
+                return False, "the Recycle Bin didn't take it (code %d)" % got
+            return True, None
+        if sys.platform == "darwin":
+            osa = "/usr/bin/osascript"
+            script = ['on run argv', 'tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)',
+                      'end run']
+            r = run_quiet([osa] + [x for line in script for x in ("-e", line)] + [os.path.abspath(p)],
+                          capture_output=True, text=True, timeout=60)
+            if r.returncode != 0 or os.path.lexists(p):
+                return False, "the Trash didn't take it (Finder said: %s)" % ((r.stderr or "").strip()[:120] or "no")
+            return True, None
+        return _trash_linux(p)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        return False, "the %s didn't take it (%s)" % (trash_name(), e)
+
+
+def disk_trash(path_):
+    """(ok, text): moves one item of "Space you could get back" (the list the page showed, looked at again) to the
+    system's trash, after the person's Yes."""
+    rep_ = (_DISK_SEEN.get("report") or (0, {}))[1] or {}
+    x = next((x for x in rep_.get("items") or [] if x.get("path") == path_), None)
+    if x is None:
+        return False, "that item isn't on the list any more; look for space again"
+    ok, why = move_to_trash(path_)
+    if not ok:
+        return False, "Not moved: %s. It is left as it is." % why
+    with _DISK_LOCK:
+        rep2 = _DISK_SEEN.get("report")
+        if rep2:
+            rep2[1]["items"] = [y for y in rep2[1].get("items") or [] if y.get("path") != path_]
+    log_event("cleanup", action="trash", gb=x.get("gb"), item=x.get("kind"), by="person")
+    audit("cleanup", "moved %s (%.1f GB) to the %s" % (scrub_home(path_), x.get("gb") or 0, trash_name()),
+          by="the person")
+    return True, "Moved to the %s: %s. You can restore it from there." % (trash_name(), scrub_home(path_))
+
+
+def job_stop(hold_id):
+    """(ok, text): the person stops one running job that Studio Lock started (run or a ticket), after their Yes.
+    Studio Lock never does this on its own. Its run ends and frees the booking."""
+    try:
+        b = load_board()
+    except BoardError as e:
+        return False, "the board can't be read (%s); try again in a moment" % e
+    host = socket.gethostname()
+    h = next((h for h in b["holds"] if h.get("id") == hold_id), None)
+    if h is None:
+        return False, "that job isn't running any more"
+    if not _glass_ours(h, host):
+        return False, "Studio Lock didn't start this job (it was booked with claim, or runs elsewhere), so it can't stop it"
+    t = proc_table()
+    if not t:
+        return False, "the list of running programs can't be read right now; try again in a moment"
+    tks = [tk for tk in all_tickets(live_only=True) if tk.get("hold") == hold_id or tk.get("id") == h.get("ticket")]
+    tree, _ = _glass_targets([h], tks, t)
+    if not tree:
+        return False, "its processes can't be found; it may be ending already"
+    for tk in tks:
+        tk.update(state="stopped", ended=iso(), why="stopped by the person (from the dashboard)")
+        save_ticket(tk)
+    _stop_tree(tree)
+    log_event("stop_job", owner=h.get("owner"), job=h.get("job"), hold=hold_id, by="person")
+    audit("stop-job", "stopped %s's %r (from the dashboard)" % (h.get("owner"), h.get("job")), by="the person",
+          owner=h.get("owner"), job=h.get("job"))
+    return True, "Stopped %s's %s. Its booking frees itself as it ends." % (h.get("owner"), h.get("job"))
 
 
 GLASS_QUESTION = ("Break the glass?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes stops every "
@@ -9270,8 +9513,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(403, '{"error":"not_paired"}')
             elif self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
                                    "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget",
-                                   "/api/reorder/ask", "/api/projects", "/api/person", "/api/glass") or \
-                    not keyed(self.headers):
+                                   "/api/reorder/ask", "/api/projects", "/api/person", "/api/glass",
+                                   "/api/act") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
             if self.path in ("/api/settings", "/api/order", "/api/projects", "/api/person") and \
                     not may_reorder(self.headers):
@@ -9304,6 +9547,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(*dashboard_person(body))
             if self.path == "/api/glass":               # break the glass, or restore: its own box each time
                 return self.send(*self.glass(body))
+            if self.path == "/api/act":                 # stop a leftover, trash an item, stop a job: a box each time
+                return self.send(*self.act(body))
             if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
                 gone = body.get("device") if isinstance(body, dict) else None
                 if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
@@ -9406,6 +9651,53 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return 200, json.dumps({"link": link, "address": addrs[0], "seconds": PHONE_WEB_PAIR_SECONDS,
                                     "qr": ["".join("1" if c else "0" for c in r) for r in qr_matrix(
                                         link.encode("utf-8"))]})
+
+        def act(self, body):
+            """One of the person's one-off actions: {"do": "leftover", "pid"}, {"do": "trash", "path"} or {"do":
+            "stop_job", "hold"}, with the two words the page shows. Each asks its own Studio Lock box naming what it
+            does, whatever this page may already do."""
+            do = body.get("do") if isinstance(body, dict) else None
+            words = phone_web_words(body.get("words")) if isinstance(body, dict) else None
+            if words is None or do not in ("leftover", "trash", "stop_job") or \
+                    set(body) != {"do", "words", {"leftover": "pid", "trash": "path", "stop_job": "hold"}[do]}:
+                return 400, '{"error":"do is leftover (pid), trash (path) or stop_job (hold), with the page\'s words"}'
+            if do == "leftover":
+                pid = body["pid"]
+                x = next((x for x in leaks() if x["pid"] == pid), None) if isinstance(pid, int) and \
+                    not isinstance(pid, bool) else None
+                if x is None:
+                    return 404, '{"error":"that program isn\'t left running any more"}'
+                question = LEFTOVER_QUESTION % (words, x["what"], "%.1f GB" % (x.get("memory_gb") or 0), pid)
+            elif do == "trash":
+                rep_ = (_DISK_SEEN.get("report") or (0, {}))[1] or {}
+                x = next((x for x in rep_.get("items") or [] if x.get("path") == body["path"]), None)
+                if x is None:
+                    return 404, '{"error":"that item isn\'t on the list any more; look for space again"}'
+                question = TRASH_QUESTION % (trash_name(), words, x["path"], "%.1f GB" % (x.get("gb") or 0),
+                                             trash_name(), trash_name())
+            else:
+                try:
+                    h = next((h for h in load_board()["holds"] if h.get("id") == body["hold"]), None)
+                except BoardError:
+                    h = None
+                if h is None:
+                    return 404, '{"error":"that job isn\'t running any more"}'
+                question = STOP_JOB_QUESTION % (words, shown_owner(h.get("owner")), redact(shown_job(h.get("job"))),
+                                                project_name(h) or "unknown")
+            if ScreenAsk.cooling():
+                return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
+            said = ask_person_on_screen(question, YES_NO_LABELS)
+            if said == "asking":
+                return 409, '{"error":"asking","text":"another Studio Lock box is already open on the screen"}'
+            if said is None:
+                return 403, json.dumps({"error": "no_screen", "text": "No Studio Lock box can open on this computer's "
+                                        "screen (no desktop session here), so this page can't do it."})
+            if said is not True:
+                ScreenAsk.said_no()
+                return 403, '{"error":"no","text":"the box on the screen said no"}'
+            ok, text = leftover_stop(body["pid"]) if do == "leftover" else disk_trash(body["path"]) \
+                if do == "trash" else job_stop(body["hold"])
+            return (200, json.dumps({"done": text})) if ok else (409, json.dumps({"error": text}))
 
         def glass(self, body):
             """Break the glass or Restore, from the page: each asks its own Studio Lock box on the person's screen,
@@ -25058,9 +25350,9 @@ def phone_command(a, cp):
         if not d["devices"]:
             print("studio_lock: no phone is paired yet: run `studio_lock phone pair` instead.")
             return 1
-        ok, no = person_confirms("Phone link turns on: this computer listens on your own network for the %d phone%s "
-                                 "you paired" % (len(d["devices"]), "" if len(d["devices"]) == 1 else "s"),
-                                 does="turns on Phone link")
+        ok, no = (True, None) if getattr(a, "confirmed", None) else person_confirms(
+            "Phone link turns on: this computer listens on your own network for the %d phone%s you paired" % (
+                len(d["devices"]), "" if len(d["devices"]) == 1 else "s"), does="turns on Phone link")
         if not ok:
             print("studio_lock: not changed: %s." % no)
             return 1
@@ -32348,6 +32640,9 @@ nav .gear { margin-left: auto; }
 .pick:first-child { border-top: 0; }
 .pick input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--ink); }
 .pick .d { grid-column: 2 / -1; }
+.pick.act { grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; }
+.pick.act .d { grid-column: 1 / -1; }
+.btn.small { margin-top: 10px; font-size: 13px; min-height: 36px; padding: 6px 14px; }
 .cmd { display: flex; align-items: center; gap: 10px; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 8px 8px 8px 14px; margin: 8px 0; }
 .cmd code { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; }
 .cmd button { border: 0; border-radius: 9px; padding: 6px 12px; min-height: 36px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
@@ -32718,7 +33013,7 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
       <div class="legend"><span id="you-key" data-tip="Studio Lock keeps no cores or memory aside for you. It runs every agent job at lower priority, so your own apps get the processor first."><b class="you"></b><span>You come first: agent jobs run at lower priority</span></span><span><b class="l"></b>Actually in use right now</span><span id="floor-key" hidden data-tip="No job may start if it would leave less memory free than this, so the computer never runs out."><b class="k"></b>Floor: memory no job may take</span><span>Each color is one project's booked share</span></div>
       <div class="notice" id="held" hidden></div>
     </section>
-    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which project and AI, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tiles" id="running"></ul></section>
+    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which project and AI, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tiles" id="running"></ul><p class="note" id="run-msg" role="status" aria-live="polite"></p></section>
     <section class="card linecard" data-card="line" aria-labelledby="h-queue">
       <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><button type="button" class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line. Click to switch."></button></div>
       <p class="lede" id="queue-how">In the order they start, and why each one waits.</p>
@@ -32740,6 +33035,11 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
         <div class="addrule"><label>For <select id="rule-kind" aria-label="What the rule is for"><option value="owner">an owner</option><option value="type">a type of job</option><option value="hours">hours of the day</option></select></label><input id="rule-key" aria-label="Which owner, type or hours" placeholder="for example claude@app"><select id="rule-type" aria-label="Type of job" hidden></select><label>is <select id="rule-level" aria-label="Level"></select></label><button type="button" class="btn" id="rule-add" data-tip="Adds this rule. Owner: a job's owner as the line shows it. Hours: like 22-6.">Add rule</button></div>
         <h3>How Studio Lock acts</h3>
         <ul class="rows" id="rules-settings"></ul>
+        <h3>Pin a waiting job's memory</h3>
+        <div class="addrule"><select id="pin-job" aria-label="Waiting job"></select><input id="pin-gb" type="number" min="0.1" max="4096" step="0.1" aria-label="Memory in GB" placeholder="GB"><button type="button" class="btn" id="pin-add" data-tip="Books this job at this much memory, whatever its estimate.">Pin size</button></div>
+        <h3>Devices and tools</h3>
+        <ul class="rows" id="rules-devices"></ul>
+        <div class="addrule"><input id="dev-name" aria-label="Device or tool name" placeholder="name, for example phone"><input id="dev-proc" aria-label="Program that shows it is in use (optional)" placeholder="program word (optional)"><button type="button" class="btn" id="dev-add" data-tip="Adds a device or tool only one job may use at a time.">Add device</button></div>
         <p class="note" id="rules-msg" role="status" aria-live="polite"></p>
       </details>
     </section>
@@ -32783,11 +33083,10 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
       <h2 id="h-booked" data-tip="What each project's jobs booked against what they really used, per run.">Booked vs actually used <span>memory and cores, per run</span></h2>
       <div id="booked"><p class="empty">Loading...</p></div>
     </section>
-    <section class="card" aria-labelledby="h-clean"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock stops nothing here.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
-      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><div id="leaks"></div></section>
-    <section class="card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could delete yourself.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
-      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></section>
-    <section class="card wide" aria-labelledby="h-picked"><h2 id="h-picked" data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above to see each one's own command. Studio Lock never stops a program or deletes a file for you.</p><div id="picked"></div></section>
+    <section class="card" aria-labelledby="h-clean"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock never stops one on its own.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock never stops one on its own: Stop it does, after you click Yes in the box on your screen.</p>
+      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><p class="note" id="leaks-msg" role="status" aria-live="polite"></p><div id="leaks"></div></section>
+    <section class="card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could move to the Recycle Bin or Trash.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Each one moves to the Recycle Bin or Trash only after you click Yes in the box on your screen, and you can restore it from there. Nothing is deleted for good.</p>
+      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><p class="note" id="disk-msg" role="status" aria-live="polite"></p><div id="disk"></div></section>
   </div>
 </section>
 
@@ -32850,6 +33149,7 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
 "use strict";
 const TOKEN = "__TOKEN__", CHECK = "__CHECK__", BUILD = "__BUILD__";   /* this page's own key, check code and code id: in memory only */
 let SESSION = "__SESSION__";   /* this page's session; a new one if its page process started again */
+const TRASH = /Win/.test(navigator.platform || navigator.userAgent) ? "Recycle Bin" : "Trash";
 const PAIR_WORDS = [["blue", "green", "orange", "purple", "red", "yellow", "silver", "gold"], ["fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"]];   /* PAIR_TAG_WORDS */
 const VIEWS = { overview: "Overview", insights: "Insights", recommendations: "Recommendations", history: "History" };
 const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock measured about your projects, ranked by size, each with a prompt to paste into that project's AI.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
@@ -32985,6 +33285,11 @@ function tag(j, waiting) {
   const t = el("div", "time"), i = el("i");
   i.style.width = Math.min(100, 100 * j.minutes / Math.max(1, j.expected_minutes || 1)) + "%";
   t.append(i); li.append(meta, t);
+  if (!REMOTE && j.stoppable) {   /* the person's choice only: Studio Lock never stops a job on its own */
+    const b = el("button", "btn small", "Stop this job"); b.type = "button"; b.dataset.tip = "Stops this job and frees its booking. A Studio Lock box on your screen names the job and asks first.";
+    b.addEventListener("click", async () => { b.disabled = true; const d = await onScreen("/api/act", { do: "stop_job", hold: j.hold }, $("run-msg"), "stop"); b.disabled = false; if (d) { toast(d.done); tick(); } });
+    li.append(b);
+  }
   return li;
 }
 const list = (node, items, make, empty) => node.replaceChildren(...(items.length ? items.map(make) : [el("li", "empty", empty)]));
@@ -33299,12 +33604,35 @@ async function loadRules(force) {
     li.append(el("span", "n", title), sel(Object.keys(says).map((k) => [k, cap(k === "ask" ? "ask me" : k)]), v, title, (x) => personDo({ do: "setting", name, value: x }, m)), el("span", "d", says[v] || ""));
     st.push(li);
   }
+  if ("observe" in d.settings) {   /* watch only until a time, then Studio Lock acts by itself */
+    const li = el("li"), at = el("input"), go = el("button", null, "Watch only until"); at.type = "datetime-local"; at.setAttribute("aria-label", "Watch only until");
+    go.type = "button"; go.addEventListener("click", () => { if (!at.value) { m.textContent = "Pick a day and time first."; return; } personDo({ do: "setting", name: "observe", value: "until", until: new Date(at.value).toISOString() }, m); });
+    const right = el("div", "btns"); right.append(at, go);
+    li.append(el("span", "n", "Watch only until a time"), right, el("span", "d", d.observe_until ? "Now until " + new Date(d.observe_until).toLocaleString() + ", then Studio Lock acts by itself." : "Studio Lock writes down what it would do and acts by itself from that time."));
+    st.push(li);
+  }
+  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => personDo({ do: "phone", op: x }, m)), el("span", "d", "On: the phones you paired can see this computer, on your own network. Off: no port, nothing sent; paired phones are kept."));
+  st.push(ph);
   for (const [k, gb] of Object.entries(d.sizes || {})) { const li = el("li"), rm = el("button", null, "Remove"); rm.type = "button"; rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: ["size", k] }, m)); li.append(el("span", "n", "Size pinned for " + k + ": " + gb + " GB"), rm); st.push(li); }
   $("rules-settings").replaceChildren(...st);
+  $("pin-job").replaceChildren(...((snap && snap.waiting) || []).map((j) => { const o = el("option", null, j.owner + "'s " + j.job); o.value = j.name; return o; }));
+  $("pin-add").disabled = !$("pin-job").children.length;
+  list($("rules-devices"), (snap && snap.resources) || [], (r) => {
+    const li = el("li"), right = el("div", "btns"), why = el("input"), dn = el("button", null, r.down ? "Mark working" : "Mark down"), rm = el("button", null, "Remove");
+    why.placeholder = "why it's down"; why.setAttribute("aria-label", "Why " + r.name + " is down"); why.hidden = !!r.down;
+    dn.type = rm.type = "button";
+    dn.addEventListener("click", () => { if (!r.down && !why.value.trim()) { m.textContent = "Say why " + r.name + " is down first."; why.focus(); return; } personDo(r.down ? { do: "device", op: "up", name: r.name } : { do: "device", op: "down", name: r.name, why: why.value.trim() }, m); });
+    rm.addEventListener("click", () => personDo({ do: "device", op: "remove", name: r.name }, m));
+    right.append(why, dn, rm);
+    li.append(el("span", "n", r.name + (r.down ? " (down)" : "")), right, el("span", "d", r.down ? r.down : r.note || ""));
+    return li;
+  }, "No devices or tools yet. Studio Lock finds them by itself as agents book jobs; add one below.");
   $("rule-level").replaceChildren(...lv.map(([v, t]) => { const o = el("option", null, t); o.value = v; o.selected = v === "high"; return o; }));
   $("rule-type").replaceChildren(...d.types_known.map((t) => { const o = el("option", null, cap(t)); o.value = t; return o; }));
 }
 $("rules-box").addEventListener("toggle", () => loadRules(true));
+$("pin-add").addEventListener("click", () => { const g = Number($("pin-gb").value); if (!(g >= 0.1 && g <= 4096)) { $("rules-msg").textContent = "Give a memory size from 0.1 to 4096 GB."; return; } personDo({ do: "priority", op: "set", words: ["size", $("pin-job").value, String(g)] }, $("rules-msg")); });
+$("dev-add").addEventListener("click", () => { const n = $("dev-name").value.trim(), pr = $("dev-proc").value.trim(); if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$/.test(n)) { $("rules-msg").textContent = "A device's name is letters, numbers, dots, dashes or underscores."; return; } personDo(Object.assign({ do: "device", op: "add", name: n }, pr ? { process: pr } : {}), $("rules-msg")).then((ok) => { if (ok) { $("dev-name").value = ""; $("dev-proc").value = ""; } }); });
 $("rule-kind").addEventListener("change", () => { const t = $("rule-kind").value === "type"; $("rule-type").hidden = !t; $("rule-key").hidden = t; $("rule-key").placeholder = $("rule-kind").value === "hours" ? "for example 22-6" : "for example claude@app"; });
 $("rule-add").addEventListener("click", () => {
   const kind = $("rule-kind").value, key = kind === "type" ? $("rule-type").value : $("rule-key").value.trim();
@@ -33388,36 +33716,28 @@ const PAST = {
   up: (r) => [r.resource + " is working again", ""],
   ticket_canceled: (r) => [whoAi(r) + "'s \"" + r.job + "\" was canceled", ""],
 };
-const picked = new Map();
-function pickList(node, items, make, empty) {
+function actList(node, items, make, empty) {   /* one row per item, each with its own button (the box asks first) */
   node.replaceChildren();
   if (!items.length) { node.append(el("p", "empty", empty)); return; }
   for (const x of items) {
-    const [key, title, size, detail, todo] = make(x), lab = el("label", "pick"), box = el("input");
-    box.type = "checkbox"; box.checked = picked.has(key);
-    box.addEventListener("change", () => { if (box.checked) picked.set(key, [title, todo]); else picked.delete(key); renderPicked(); });
-    lab.append(box, el("span", "n", title), el("span", "s", size), el("span", "d", detail));
-    node.append(lab);
+    const [title, size, detail, label, tip, body, msgId] = make(x), row = el("div", "pick act"), b = el("button", "btn", label);
+    b.type = "button"; b.dataset.tip = tip;
+    b.addEventListener("click", async () => { b.disabled = true; const d = await onScreen("/api/act", body, $(msgId), label.toLowerCase()); b.disabled = false; if (d) { toast(d.done); loadCleanup(msgId === "disk-msg"); } });
+    row.append(el("span", "n", title), el("span", "s", size), b, el("span", "d", detail));
+    node.append(row);
   }
-}
-function renderPicked() {
-  const out = $("picked"); out.replaceChildren();
-  $("picked-lede").textContent = picked.size ? "These are the programs' own commands. Studio Lock never stops a program or deletes a file for you, so this page runs none of them: copy what you choose and run it in the program's own window or a terminal." : "Pick items above to see each one's own command. Studio Lock never stops a program or deletes a file for you.";
-  const cmds = [];
-  for (const [title, todo] of picked.values()) { if (todo.cmd) cmds.push(todo.cmd); else out.append(el("p", "note", title + ": " + todo.text)); }
-  if (cmds.length) out.prepend(cmdBox(cmds.join("\n"), "the picked commands"));
 }
 async function loadCleanup(disk) {
   if (disk) { $("disk-go").disabled = true; $("disk-state").textContent = "Looking. This can take up to a minute..."; }
   try {
     const r = await api("/api/cleanup" + (disk ? "?disk=1" : "")); if (!r.ok) throw new Error(r.status);
     const c = await r.json();
-    pickList($("leaks"), c.leaks, (x) => ["p" + x.pid, x.what, x.memory_gb ? gb(x.memory_gb) : "", cap(x.class) + ", process " + x.pid + ": " + x.note, { text: "end process " + x.pid + " (" + x.note + ")" }], "Nothing left running that Studio Lock can see.");
+    actList($("leaks"), REMOTE ? [] : c.leaks, (x) => [x.what, x.memory_gb ? gb(x.memory_gb) : "", cap(x.class) + ", process " + x.pid + ": " + x.note, "Stop it", "Stops this program and the programs it started. A Studio Lock box on your screen asks first.", { do: "leftover", pid: x.pid }, "leaks-msg"], "Nothing left running that Studio Lock can see.");
     if (c.disk) {
       const items = (c.disk.items || []).filter((x) => x.kind !== "note");
       $("disk-free").textContent = c.disk.free_gb != null ? gb(c.disk.free_gb) + " free" : "";
       $("disk-state").textContent = items.length ? "Biggest first." : "";
-      pickList($("disk"), items, (x) => ["d" + x.path, x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : ""), x.command ? { cmd: x.command } : { text: "delete it yourself if nothing needs it" }], "Nothing found to reclaim.");
+      actList($("disk"), REMOTE ? [] : items, (x) => [x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : ""), "Move to " + TRASH, "Moves it to the " + TRASH + ", where you can still restore it. Nothing is deleted for good. A Studio Lock box on your screen asks first.", { do: "trash", path: x.path }, "disk-msg"], "Nothing found to reclaim.");
     }
   } catch (e) { if (disk) $("disk-state").textContent = "That didn't work. Is Studio Lock still running?"; }
   if (disk) $("disk-go").disabled = false;
