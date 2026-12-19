@@ -7118,9 +7118,12 @@ def _out_file(name):
     when the job ends; any left behind are swept after a day by prune_out_files)."""
     d = path("out")
     os.makedirs(d, exist_ok=True)
+    if is_link(d):                                      # never write a job's output through a planted link
+        raise OSError("Studio Lock's out folder (%s) is a link; it is never written through" % d)
     prune_out_files()
     p = os.path.join(d, "%d-%s.%s" % (os.getpid(), uuid.uuid4().hex[:8], name))
-    return p, os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")   # safe-write: O_EXCL
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    return p, os.fdopen(os.open(p, flags, 0o600), "wb")   # safe-write: O_EXCL
 
 
 def job_env(token=None, width=None, cache=None):
@@ -7226,7 +7229,11 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
     elif v4:
         for n, dst in (("stdout", sys.stdout), ("stderr", sys.stderr)):
             if not _tty(dst):
-                fp, fh = _out_file(n)
+                try:
+                    fp, fh = _out_file(n)
+                except OSError as e:                    # no private file: the output is passed straight through
+                    log_event("out_file_skipped", why="%s: %s" % (type(e).__name__, e))
+                    continue
                 files.append((fp, fh, dst))
                 streams[n] = fh
     sampler = Sampler(cmd) if v4 else None
@@ -15843,6 +15850,7 @@ def counted_mem(h, beside=None, me=None):
 # are one function (run_ticket), so a background service can host it later.
 
 TICKET_RE = re.compile(r"^t[0-9a-f]{8}$")
+TICKET_LOG_RE = re.compile(r"^t[0-9a-f]{8}\.log(\.1)?$")
 TICKET_POLL_SECONDS = 6
 TICKET_WAIT_SECONDS = 40
 TICKET_KEEP_DAYS = 7
@@ -15968,22 +15976,42 @@ OUTPUT_KEEP_SECONDS = 86400     # a job's output (out/ files, a ticket's log): a
 OUTPUT_READ_SECONDS = 900       # a finished ticket's log, once its agent has read the result: 15 minutes more
 
 
+OUT_FILE_RE = re.compile(r"^(\d+)-[0-9a-f]{8}\.(stdout|stderr)$")
+
+
+def is_link(p):
+    """True if p is a link (or a Windows junction), checked without following it."""
+    try:
+        if os.path.islink(p) or stat.S_ISLNK(os.lstat(p).st_mode):
+            return True
+        return bool(getattr(os.path, "isjunction", None) and os.path.isjunction(p))
+    except OSError:
+        return False
+
+
 def prune_out_files():
     """Remove `run`'s output files (out/PID-x.stdout, .stderr) left over a day, unless the process that wrote them
-    (named in the file's name) still runs. Only names and times are looked at, never what a file holds."""
+    (named in the file's name) still runs. Only names and times are looked at, never what a file holds. Never through
+    a link: if out/ is a link (an agent able to write Studio Lock's home could aim it at another folder), nothing is
+    removed; only names Studio Lock itself writes are, and never an entry that is itself a link."""
     d = path("out")
+    if is_link(d):
+        return
     try:
         names = os.listdir(d)
     except OSError:
         return
     for n in names:
+        m = OUT_FILE_RE.match(n)
+        if not m:
+            continue
         p = os.path.join(d, n)
+        pid = int(m.group(1))
         try:
-            pid = int(n.split("-", 1)[0])
-        except ValueError:
-            pid = None
-        try:
-            if time.time() - os.path.getmtime(p) > OUTPUT_KEEP_SECONDS and not (pid and pid_alive(pid)):
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if time.time() - st.st_mtime > OUTPUT_KEEP_SECONDS and not (pid and pid_alive(pid)):
                 os.remove(p)
         except OSError:
             pass
@@ -16015,20 +16043,23 @@ def prune_ticket_logs():
     """A finished ticket's output (ID.log and its kept part ID.log.1) is removed OUTPUT_READ_SECONDS after its
     agent read the result, and in any case OUTPUT_KEEP_SECONDS after it was last written. Never while its job runs,
     waits or could still write. Only names, times and the ticket's state are looked at, never the output itself."""
+    if is_link(path("tickets")):                        # never through a planted link
+        return
     try:
         names = os.listdir(path("tickets"))
     except OSError:
         return
     now_t = time.time()
     for n in names:
-        if not (n.endswith(".log") or n.endswith(".log.1")):
+        if not TICKET_LOG_RE.match(n):
             continue
         tid = n.split(".")[0]
         p = os.path.join(path("tickets"), n)
         try:
-            if not TICKET_RE.match(tid):
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):            # never an entry that is itself a link
                 continue
-            age = now_t - os.path.getmtime(p)
+            age = now_t - st.st_mtime
             try:
                 read_age = now_t - os.path.getmtime(ticket_file(tid, "read"))
             except OSError:
@@ -16054,10 +16085,14 @@ def prune_tickets():
     prune_out_files()
     prune_ticket_logs()
     state = {}
+    if is_link(path("tickets")):                        # never through a planted link
+        return
     try:
         for n in os.listdir(path("tickets")):
             p = os.path.join(path("tickets"), n)
             tid = n.split(".")[0]
+            if not TICKET_RE.match(tid) or is_link(p):  # only Studio Lock's own ticket files, never a link
+                continue
             if tid not in state:                        # once per ticket (its .json, .log, .go ... share it)
                 state[tid] = TICKET_RE.match(tid) and (ticket_head_state(tid) or (
                     ticket_check(read_ticket(tid)) or {}).get("state"))   # a dead one reads "lost"
