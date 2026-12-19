@@ -52,6 +52,7 @@ class Rows(Base):
         self.assertEqual(sl.project_of(d), "loose")
 
     def test_a_busy_row_says_what_room_there_was_and_what_was_asked(self):
+        self.board(holds=[self.hold(0.5, owner="keeper", cost_source="given")])   # not alone (S1)
         code, out = self.cli("claim", "--owner", "a", "--job", "big", "--minutes", "5", "--mem", "60",
                              "--pid", str(os.getpid()))
         busy = self.rows("busy")[0]

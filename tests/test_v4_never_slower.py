@@ -97,6 +97,8 @@ class NeverSlower(Base):
         self.assertEqual(code, 0, out)
 
     def test_the_commit_limit_is_measured_against_the_same_floor(self):
+        self.in_home()
+        self.put_board([hold(1, 1.0)])                  # another job runs (alone, the floor never holds a job: S1)
         env = self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,commit=10,gpu=0")
         code, out = self.claim("a", "export", "--mem", "5", env=env)
         self.assertEqual(code, 75, out)

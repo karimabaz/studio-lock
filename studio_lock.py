@@ -4564,6 +4564,37 @@ def room_words(r, need, waiting_gb=0.0):
                      "; " + "; ".join(extra) if extra else "")
 
 
+def floor_refusal(b, me, c, lv, m, beside=None):
+    """Why starting this job now would leave free memory (or the commit limit) below the memory floor, or None."""
+    floor = m.get("floor_gb") or memory_floor(m["memory_gb"])
+    if lv.get("commit_free_gb") is not None and lv["commit_free_gb"] - c["mem_gb"] < floor:
+        return ("waiting for memory: starting now would leave %.1f GB of the commit limit free, below the %.1f GB "
+                "floor; %.1f GB of it is free now, this job may use %.1f GB" % (
+                    max(0.0, lv["commit_free_gb"] - c["mem_gb"]), floor, lv["commit_free_gb"], c["mem_gb"]))
+    r = memory_room(m, lv, b, beside, me)
+    if r is not None and c["mem_gb"] > r["room_gb"] + 1e-9:
+        return "waiting for memory: " + room_words(r, c["mem_gb"])
+    return None
+
+
+def alone_here(b, me):
+    """True if no other Studio Lock job is booked or running on this computer. Then the memory floor never holds a
+    job: waiting could only ever be for memory the person's own programs use, so on a small computer (7 GB, where the
+    floor is 4 GB) a heavy job would wait for good. It starts, the memory guard may still pause it under pressure
+    (never stop it), and its start line says so (alone_words)."""
+    host = socket.gethostname()
+    return not any(h.get("host") in (None, host) and not same(h, me) for h in b.get("holds") or [])
+
+
+def alone_words(h):
+    """What a job's start line adds when it started alone below the memory floor (claim's floor_alone)."""
+    if not (h or {}).get("floor_alone"):
+        return ""
+    return (" No other Studio Lock job is booked or running on this computer, so it starts now even though %s; if "
+            "memory runs short the memory guard may pause it (never stop it), and it goes on by itself." %
+            h["floor_alone"])
+
+
 def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False):
     """Why a gated owner's job waits, or None (it starts now). Never slower (Karim, Dec 17, 2026: "Under no
     circumstance should Studio Lock be slowing things down"): a job waits only for the person's own switch (paused,
@@ -4592,14 +4623,10 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
     if lv.get("pressure") == "critical":
         return "the computer is short of memory right now (the system reports critical memory pressure%s)" % (
             ": %s" % lv["pressure_num"] if lv.get("pressure_num") else "")
-    floor = m.get("floor_gb") or memory_floor(m["memory_gb"])
-    if lv.get("commit_free_gb") is not None and lv["commit_free_gb"] - c["mem_gb"] < floor:
-        return ("waiting for memory: starting now would leave %.1f GB of the commit limit free, below the %.1f GB "
-                "floor; %.1f GB of it is free now, this job may use %.1f GB" % (
-                    max(0.0, lv["commit_free_gb"] - c["mem_gb"]), floor, lv["commit_free_gb"], c["mem_gb"]))
+    why = floor_refusal(b, me, c, lv, m, beside)
+    if why and not alone_here(b, me):                   # alone: it starts (floor_refusal, the beta review's S1)
+        return why
     r = memory_room(m, lv, b, beside, me)
-    if r is not None and c["mem_gb"] > r["room_gb"] + 1e-9:
-        return "waiting for memory: " + room_words(r, c["mem_gb"])
     if not is_light(c) and m.get("present") and m.get("busy_cpu"):
         d = disk_busy_refusal(lv.get("disk") or {})     # only while the person is there: it would stall their apps
         if d:
@@ -5504,6 +5531,10 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             hold.update(flex_width=flex_set, cost_basis="its learned peak %d cores wide (--flex)" % flex_set)
         if v4 and c["gpu"]:                             # which card, how much of it (or all of it)
             hold.update(graphics_fit(b, c, lv)[1])
+        if v4:
+            below = floor_refusal(b, me, c, lv, m0, m0.get("beside"))
+            if below:                                   # it started only because it is alone (alone_here)
+                hold["floor_alone"] = below[len("waiting for memory: "):].split(";")[0]
         ds = disk_state(where) if v4 else None
         if ds:                                          # its drive, and the growth it learned (not used yet)
             hold["disk_vol"] = ds["vol"]
@@ -14695,9 +14726,9 @@ def run_command(cfg, a, command):
             exit_code=BUSY)
         return BUSY
     w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
-    say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; nothing to do until it ends.%s"
+    say("booked %d core%s, %.1f GB%s for %r (booking %s, owner %s). Running it now; nothing to do until it ends.%s%s"
         % (asked_cpu(h), "" if asked_cpu(h) == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "", a.job,
-           h["id"], a.owner, wtext), state="booked", booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
+           h["id"], a.owner, wtext, alone_words(h)), state="booked", floor_alone=h.get("floor_alone"), booking=h["id"], owner=a.owner, job=a.job, type=a.task_type,
         cpu=asked_cpu(h), mem_gb=h["mem_gb"], gpu=h["gpu"], expected_minutes=a.minutes, basis=h.get("cost_basis"),
         width=w["set"] if w else None)
     info = dict(run_info(a, h, cmd_key), cache_on=cache_redirect_on(cfg), width=width_ran(w))
@@ -16357,7 +16388,8 @@ def run_ticket(tid, command):
     t.update(state="running", hold=h["id"], started=iso(), why=None)
     save_ticket(t)
     w, wtext = width_note(cfg, h, a.owner, a.job, command) if v4 else (None, "")
-    say("started %r (booking %s).%s" % (a.job, h["id"], wtext), state="started", booking=h["id"],
+    say("started %r (booking %s).%s%s" % (a.job, h["id"], wtext, alone_words(h)), state="started", booking=h["id"],
+        floor_alone=h.get("floor_alone"),
         width=w["set"] if w else None)
 
     def started(pid):
@@ -30775,10 +30807,10 @@ def main(argv=None):
             if not h:
                 return BUSY
             say("booked %d core%s, %.0f GB%s for %r (booking %s). Start the job now; the booking ends when process %d "
-                "does, or release it sooner with `release --owner %s --hold %s`." % (
+                "does, or release it sooner with `release --owner %s --hold %s`.%s" % (
                     asked_cpu(h), "" if asked_cpu(h) == 1 else "s", h["mem_gb"], ", graphics" if h["gpu"] else "",
-                    a.job, h["id"], a.pid, a.owner, h["id"]), state="booked", booking=h["id"], owner=a.owner,
-                cpu=asked_cpu(h),
+                    a.job, h["id"], a.pid, a.owner, h["id"], alone_words(h)), state="booked", booking=h["id"],
+                owner=a.owner, floor_alone=h.get("floor_alone"), cpu=asked_cpu(h),
                 mem_gb=h["mem_gb"], gpu=h["gpu"], basis=h.get("cost_basis"))
             return 0
         if a.cmd == "run":

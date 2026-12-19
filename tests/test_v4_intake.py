@@ -407,14 +407,16 @@ class FlexPausablePin(IntakeBase):
     def test_flex_runs_narrower_to_fit_now_only_while_on(self):
         self.history(self.widths())                                     # 16 GB at 16 wide: 4 GB at 4 wide
         env = {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=25,gpu=0"}        # 25 - 6.4 floor: room 18.6 GB
+        keeper = self.hold(0.5, owner="keeper", id="keep", cost_source="given")   # not alone (S1)
+        self.board(holds=[keeper])
         code, out = self.claim("wide", "--flex", "4", env=env)
         self.assertEqual(code, 0, out)                                  # its learned 19 GB doesn't fit; 4 wide does
-        h = self.read_board()["holds"][0]
+        h = [x for x in self.read_board()["holds"] if x["owner"] != "keeper"][0]
         self.assertEqual(h["flex_width"], 4)
         self.assertLess(h["mem_gb"], 10)
         self.in_home()
         self.assertEqual(sl.job_width(sl.load_config(os.path.join(self.home, "config.json")), h)["n"], 4)
-        self.board()
+        self.board(holds=[keeper])
         self.routing_off()
         code, out = self.claim("wide", "--flex", "4", env=env)
         self.assertEqual(code, 75, out)

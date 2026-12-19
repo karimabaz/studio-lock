@@ -250,6 +250,8 @@ class Rows(Base):
                              ("codex", "0.99.0", "gpt-5.1-codex", "high"), row)
             self.assertEqual(row["agent_src"], {"agent": "env", "agent_version": "env", "model": "reported",
                                                 "effort": "reported"})
+        self.cli("claim", "--owner", "keeper", "--job", "small", "--minutes", "5", "--mem", "1", "--pid",
+                 str(os.getpid()))                     # another job runs: alone, the floor never holds a job (S1)
         self.cli("claim", "--owner", "Hail Caesar", "--job", "big", "--minutes", "5", "--mem", "60", "--pid",
                  str(os.getpid()), env={"GEMINI_CLI": "1", "STUDIO_LOCK_MODEL": "gemini-2.5-pro"})
         b = self.rows("busy")[-1]

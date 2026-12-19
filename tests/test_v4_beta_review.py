@@ -135,5 +135,67 @@ class LinksNeverFollowed(Base):
         self.assert_kept()
 
 
+class AloneBelowTheFloor(ClaimBase):
+    """S1: a 6 GB computer's floor is 3.6 GB. With 5 GB free a 1.6 GB job would leave 3.4 GB: before, exit 75 for
+    good, since nothing but the person's own programs could ever free that memory."""
+
+    def small(self, **more):
+        return dict({"STUDIO_LOCK_V4_OWNERS": "*", "STUDIO_LOCK_MEMORY_GB": "6", "STUDIO_LOCK_CORES": "4",
+                     "STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=5,gpu=0"}, **more)
+
+    def test_a_job_alone_starts_and_says_so(self):
+        code, out = self.claim("a", "build", "--type", "build", "--mem", "1.6", env=self.small())
+        self.assertEqual(code, 0, out)
+        self.assertIn("No other Studio Lock job is booked or running on this computer, so it starts now even though "
+                      "starting now would leave 3.4 GB of memory free, below the 3.6 GB floor", out)
+        self.assertIn("the memory guard may pause it (never stop it)", out)
+        self.assertTrue(self.board()["holds"][0]["floor_alone"])
+
+    def test_nothing_changes_when_another_job_is_booked(self):
+        code, out = self.claim("a", "build", "--type", "build", "--mem", "1.0", env=self.small())
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("No other Studio Lock job", out)              # above the floor: an ordinary start
+        self.age_holds()
+        code, out = self.claim("b", "test", "--type", "test", "--mem", "1.6", env=self.small())
+        self.assertEqual(code, 75, out)
+        self.assertRegex(out, r"waiting for memory: starting now would leave \d\.\d GB of memory free, below the "
+                              r"3\.6 GB floor")
+        code, out = self.claim("c", "x", "--mem", "1.6", env=self.small(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,"
+                                                                                               "commit=5,gpu=0"))
+        self.assertEqual(code, 75, out)                                 # the commit limit too
+        self.assertIn("of the commit limit free, below the 3.6 GB floor", out)
+
+    def test_alone_with_the_commit_limit_short_it_starts_too(self):
+        code, out = self.claim("a", "x", "--mem", "1.6", env=self.small(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=40,"
+                                                                                               "commit=5,gpu=0"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("No other Studio Lock job", out)
+
+    def test_run_says_so_in_its_start_line(self):
+        code, out = self.cli("run", "--owner", "a", "--mem", "1.6", "--", sys.executable, "-c", "pass",
+                             env=self.small())
+        self.assertEqual(code, 0, out)
+        self.assertIn("No other Studio Lock job is booked or running on this computer", out)
+
+    def test_the_decision_itself(self):
+        self.in_home()
+        os.environ.update(STUDIO_LOCK_V4_OWNERS="*", STUDIO_LOCK_MEMORY_GB="6")
+        m = sl.machine(sl.load_config(os.path.join(self.home, "config.json")), v4=True)
+        lv = {"cpu": 10.0, "avail_gb": 5.0, "gpu": 0.0, "pressure": "normal", "commit_free_gb": None, "disk": {}}
+        c = {"cpu": 2, "mem_gb": 1.6, "gpu": False, "source": "given"}
+        me = ("x", "y")
+        self.assertIsNone(sl.refusal_v4({"holds": [], "queue": [], "down": {}}, me, c, [], lv, {}, {"mode": "normal"},
+                                        m))
+        elsewhere = {"id": "h9", "owner": "z", "job": "j", "host": "another-computer", "mem_gb": 1.0}
+        self.assertIsNone(sl.refusal_v4({"holds": [elsewhere], "queue": [], "down": {}}, me, c, [], lv, {},
+                                        {"mode": "normal"}, m))         # another computer's booking: still alone
+        here = dict(elsewhere, host=socket.gethostname(), started=sl.iso(sl.now() - sl.datetime.timedelta(
+            minutes=10)), pid=os.getpid(), pid_start=sl.pid_start(os.getpid()))
+        why = sl.refusal_v4({"holds": [here], "queue": [], "down": {}}, me, c, [], lv, {}, {"mode": "normal"}, m)
+        self.assertRegex(why or "", r"below the 3\.6 GB floor")
+        self.assertIn("critical", sl.refusal_v4({"holds": [], "queue": [], "down": {}}, me, c, [],
+                                                dict(lv, pressure="critical"), {}, {"mode": "normal"}, m))
+
+
 if __name__ == "__main__":
     unittest.main()
