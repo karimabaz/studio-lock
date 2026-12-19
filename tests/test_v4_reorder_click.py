@@ -248,7 +248,8 @@ class LinuxScreen(unittest.TestCase):
         with mock.patch.object(sl.sys, "platform", "linux"), mock.patch.object(sl, "_system_tool", lambda n: n[0]), \
                 mock.patch.object(sl.os, "getuid", lambda: uid, create=True), \
                 mock.patch.object(sl.os, "stat", lambda p: st), mock.patch.object(sl.os.path, "isdir", lambda p: True), \
-                mock.patch.object(sl.os.path, "exists", lambda p: True), mock.patch.object(sl, "run_quiet", fake):
+                mock.patch.object(sl.os.path, "exists", lambda p: True), mock.patch.object(sl, "run_quiet", fake), \
+                mock.patch.object(sl.os.path, "isfile", lambda p: False):
             return sl._linux_screen_env()
 
     def test_only_a_local_active_graphical_session_shows_the_box(self):
@@ -262,13 +263,16 @@ class LinuxScreen(unittest.TestCase):
         self.assertIsNone(self.run_with("Display=2\n", x11.replace("x11", "tty")))
         self.assertIsNone(self.run_with("Display=2\n", x11, run_ok=False))
 
-    def test_the_display_is_this_computers_own(self):
+    def test_the_display_is_logind_s_never_the_user_managers(self):
         way = "Type=wayland\nRemote=no\nActive=yes\nDisplay=\nUser=4242\n"
-        got = self.run_with("Display=3\n", way, "WAYLAND_DISPLAY=wayland-1\nDISPLAY=:1\n")
-        self.assertEqual((got["WAYLAND_DISPLAY"], got["DISPLAY"]), ("wayland-1", ":1"))
-        got = self.run_with("Display=3\n", way, "WAYLAND_DISPLAY=../../tmp/sock\nDISPLAY=evil.example:0\n")
+        planted = "WAYLAND_DISPLAY=wayland-9\nDISPLAY=:99\nXAUTHORITY=/tmp/agent-cookie\n"   # an agent's own Xvfb
+        got = self.run_with("Display=3\n", way, planted)
         self.assertEqual(got["WAYLAND_DISPLAY"], "wayland-0")
         self.assertNotIn("DISPLAY", got)
+        self.assertNotIn("XAUTHORITY", got)
+        x11 = "Type=x11\nRemote=no\nActive=yes\nDisplay=:0\nUser=4242\n"
+        self.assertEqual(self.run_with("Display=2\n", x11, planted)["DISPLAY"], ":0")
+        self.assertIsNone(self.run_with("Display=2\n", x11.replace(":0", "evil.example:0"), planted))
 
 
 SOX = [("antigravity@schoolopex", "SchoolOpEx"), ("claude@schoolopex", None), ("SchoolOpEx", None),

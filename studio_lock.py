@@ -3686,9 +3686,9 @@ def _linux_screen_env():
 
     Where it comes from: systemd-logind (the system's own loginctl, never one found on PATH) names this user's
     graphical session, which must be local (not remote) and active; the display manager, not the user, tells logind
-    about it. The display's name comes from the user's systemd manager, where GNOME, KDE Plasma and other desktops
-    put DISPLAY, WAYLAND_DISPLAY and XAUTHORITY at login, else from logind's own record (X11) or the runtime
-    folder's first Wayland socket. Each value must be this computer's own (":0", "wayland-0", a file of this user's)."""
+    about it. The display is logind's own record of that session (X11: its Display, ":0"; Wayland: the session's own
+    socket, wayland-0 in the runtime folder), never the user's systemd manager environment or this process's, which
+    any program of the user's may set."""
     if not sys.platform.startswith("linux") or not hasattr(os, "getuid"):
         return None
     lc = _system_tool(LOGINCTL)
@@ -3721,23 +3721,18 @@ def _linux_screen_env():
     if s.get("Type") not in ("x11", "wayland", "mir") or s.get("Remote") != "no" or s.get("Active") != "yes" or \
             s.get("User") not in (None, str(uid)):
         return None
-    sc = _system_tool(SYSTEMCTL)
-    mgr = ask([sc, "--user", "show-environment", "--no-pager"]) if sc else {}
-    env = dict(base)
-    if LINUX_WAYLAND_RE.match(mgr.get("WAYLAND_DISPLAY", "")) and os.path.exists(run + "/" + mgr["WAYLAND_DISPLAY"]):
-        env["WAYLAND_DISPLAY"] = mgr["WAYLAND_DISPLAY"]
-    elif s.get("Type") == "wayland" and os.path.exists(run + "/wayland-0"):
-        env["WAYLAND_DISPLAY"] = "wayland-0"
-    for d in (mgr.get("DISPLAY", ""), s.get("Display", "")):
-        if LINUX_DISPLAY_RE.match(d):
-            env["DISPLAY"] = d
-            break
-    xa = mgr.get("XAUTHORITY", "")
-    try:
-        if xa and os.path.isabs(xa) and os.path.isfile(xa) and os.stat(xa).st_uid == uid:
-            env["XAUTHORITY"] = xa
-    except OSError:
-        pass
+    env = dict(base)                                    # only what logind says: never the user manager's
+    if s.get("Type") == "wayland" and os.path.exists(run + "/wayland-0"):   # environment, which any program of
+        env["WAYLAND_DISPLAY"] = "wayland-0"            # the user's may set (an agent's own Xvfb on :99, say)
+    if LINUX_DISPLAY_RE.match(s.get("Display") or ""):
+        env["DISPLAY"] = s["Display"]
+        for xa in (run + "/gdm/Xauthority", os.path.expanduser("~/.Xauthority")):
+            try:
+                if os.path.isfile(xa) and os.stat(xa).st_uid == uid:
+                    env["XAUTHORITY"] = xa
+                    break
+            except OSError:
+                continue
     return env if env.get("DISPLAY") or env.get("WAYLAND_DISPLAY") else None
 
 
@@ -3746,11 +3741,10 @@ def _ask_linux(text, seconds, clock=time.monotonic, labels=BOX_LABELS):
     and that is "can't ask here" (the terminal command), never a No that pauses the page. A process with no display
     of its own (a background page: Studio Lock builds its env) uses the person's own graphical session, if there is
     one at this computer (_linux_screen_env)."""
-    env = None                                          # this process's own display (the person's terminal)
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        env = _linux_screen_env()
-        if env is None:
-            return None
+    env = _linux_screen_env()                           # the person's session, as logind knows it
+    if env is None:                                     # no logind: only a process in the person's own terminal
+        if not (_tty(sys.stdin) and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
+            return None                                 # uses its own display (the reorder console, --foreground)
     z = _zenity()
     if z is None:
         return None

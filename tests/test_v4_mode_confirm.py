@@ -262,8 +262,10 @@ class Review(ModeConfirm):
         out = mock.Mock(returncode=rc, stderr=err, stdout="")
         ticks = iter([0.0, secs])
         env = {"DISPLAY": display} if display else {}
+        screen = (lambda: {"DISPLAY": display}) if display else (lambda: None)   # the person's session (logind)
         with mock.patch.dict(os.environ, env), mock.patch.object(sl, "_zenity", lambda: "/usr/bin/zenity"), \
-                mock.patch.object(sl.subprocess, "run", lambda *a, **k: out):
+                mock.patch.object(sl.subprocess, "run", lambda *a, **k: out), \
+                mock.patch.object(sl, "_linux_screen_env", screen):
             if not display:
                 os.environ.pop("DISPLAY", None)
                 os.environ.pop("WAYLAND_DISPLAY", None)

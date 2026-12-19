@@ -41,7 +41,9 @@ normal command or by accident:
 - Reordering the line, project priorities and the page's own settings: a page may do them only after your Yes in that
   same Studio Lock box, which names the two words the asking page shows; the grant is that one page load's, until it
   closes or reloads. With no desktop session at all, only the reorder console in your own terminal can grant it.
-  On Linux a background page shows the box on your local, active desktop session as systemd-logind reports it.
+  On Linux the box goes only to your local, active desktop session as systemd-logind reports it (its X display, or
+  its Wayland socket in your runtime folder), never to a display named in your systemd user environment or a
+  process's own environment, which any program of yours could set to a hidden screen of its own.
 - "Open on your phone" (a pairing code for a phone's browser) needs your Yes in that same Studio Lock box, or a page
   you proved at the reorder console, or `studio_lock phone web` in your own terminal (refused inside an agent).
 - Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`, removing a phone) is open to anyone.
