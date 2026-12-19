@@ -11199,8 +11199,9 @@ TYPE_MINUTES = {"build": 15, "test": 10, "capture": 5, "render": 30, "ai": 20, "
 # (setup_route_command) reads studio_lock.py, takes only the text between the two marker lines around this section,
 # and runs it. A light command passes in about 20 ms, without loading the rest of the file, and the hook command itself
 # never changes between versions (Codex trusts a hook by its hash; Hermes asks once per command). So: standard modules
-# only, and nothing from outside this section. Never blocks for good, never decides a permission (the tool's own
-# rules and prompts apply to the routed command), and reads only the command (never the prompt, chat, transcript,
+# only, and nothing from outside this section. Never blocks (a command it can't rewrite with certainty passes as
+# written, route_plan), never decides a permission (the tool's own rules and prompts apply to the routed command;
+# Codex's documented "allow" only carries the rewrite), and reads only the command (never the prompt, chat, transcript,
 # tokens or tool output, though some tools send them). Any error: the command passes as it is (fail open), and only
 # the error's type and line go to STUDIO_LOCK_HOME/hook-errors.log. docs/HOOKS.md has each tool's format and sources.
 import hashlib, json, os, re, sys, time
@@ -11214,7 +11215,17 @@ SETUP_LIGHT = {"git", "ls", "cat", "echo", "printf", "grep", "rg", "cd", "pwd", 
                "tail", "sed", "awk", "find", "which", "where", "touch", "chmod", "diff", "wc", "sort", "jq", "curl",
                "wget", "gh", "code", "open", "start", "explorer", "less", "more", "type", "dir", "tree", "stat", "file",
                "du", "df", "ps", "kill", "pkill", "killall", "sleep", "test", "[", "[[", "true", "false", "export",
-               "unset", "basename", "dirname", "realpath", "readlink", "ln", "tee", "cut", "tr", "uniq", "printenv"}
+               "unset", "basename", "dirname", "realpath", "readlink", "ln", "tee", "cut", "tr", "uniq", "printenv",
+               "help", "man", "hash", "vim", "vi", "nano"}
+# Package managers: these subcommands look things up or add and remove packages, never build or test (S2, the beta
+# review): `npm install --save-dev jest`, `pip install pytest`, `brew install ffmpeg`, `ollama list` stay light.
+ROUTE_PACKAGERS = {"pip", "pip3", "pipx", "uv", "npm", "pnpm", "yarn", "bun", "brew", "apt", "apt-get", "cargo",
+                   "ollama", "conda", "mamba", "winget", "choco", "scoop", "gem"}
+ROUTE_PACKAGE_LIGHT = {"install", "uninstall", "add", "remove", "list", "ps", "show", "info", "outdated", "audit",
+                       "i", "ls", "rm"}
+# An argument that only asks a program about itself: `pytest --version`, `ffmpeg -version`, `make --help`, `gradle
+# -V`, `npm help test`. Matched as the agent wrote it (case kept: -v is often "verbose", -V the version).
+ROUTE_ASK_ARGS = {"--version", "-version", "-V", "--help", "-h", "help"}
 # The built-in catalog's programs (one word each) whose category makes a command heavy (TYPE_OF_CATEGORY): what
 # infer_type finds through tools() for a command's first word. A name ending in * stands for any name that starts so.
 # tests/test_v4_hooks.py keeps this equal to the catalog.
@@ -11237,7 +11248,6 @@ ROUTE_RESERVED = {"if", "then", "else", "elif", "fi", "for", "while", "until", "
 ROUTE_REDIRECT = re.compile(r"^[0-9]*(?:<|>|>>|&>|&>>|>&|<&|>\||<>)$")     # an operator alone: its target follows
 ROUTE_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 ROUTE_PLAIN = re.compile(r"^[A-Za-z0-9_./:\\+~=,-]+$")                     # a word no shell reads specially
-ROUTE_SEEN_SECONDS = 1800       # a command the hook stopped once goes through as it is if asked again within this
 ROUTE_MAX_CHARS = 20000         # longer commands pass untouched
 ROUTE_TOOLS = ("claude", "codex", "antigravity", "openclaw", "hermes")
 ROUTE_SESSION_END = ("claude-session-end", "codex-session-end")   # the tidy-up hooks, run here too (route_session_end)
@@ -11262,10 +11272,23 @@ def route_kind(toks):
     if any(re.search(r"studio[_-]lock", t, re.I) for t in toks):
         return None
     while toks and (re.match(r"^\w+=", toks[0]) or toks[0] in ROUTE_SKIP):
+        if toks[0] == "command" and len(toks) > 1 and re.match(r"^-[A-Za-z]*[vV]", toks[1]):
+            return None                                 # `command -v gradle` asks where gradle is; it runs nothing
         toks = toks[1:]
     w = words(toks)
     if not w or w[0] in SETUP_LIGHT:
         return None
+    if any(t in ROUTE_ASK_ARGS for t in toks[1:]):
+        return None
+    prog = w[0]
+    if re.match(r"^py(thon)?[0-9.]*$", prog) and len(w) > 2 and w[1] == "-m":
+        prog, w = w[2], w[2:]                           # python -m pip install ...
+    if prog in ROUTE_PACKAGERS:
+        rest = [x for x in w[1:] if not x.startswith("-")]
+        if prog == "uv" and rest[:1] == ["pip"]:
+            rest = rest[1:]
+        if rest and rest[0] in ROUTE_PACKAGE_LIGHT:
+            return None
     s = set(w)
     if s & TEST_TOOLS or any(re.match(r"^:?([\w.-]+:)*test", x) for x in w[1:]):
         return "test"
@@ -11379,80 +11402,108 @@ def route_split(text):
             buf.append(c)
             i += 1
     cut(n)
+    if any(text[s:e] == "[[" for seg in segs for _, s, e, _ in seg):
+        return None                                     # [[ a && b ]]: its && is not a list; never split inside
     return segs
 
 
-def route_segment(text, toks):
-    """(kind or None, where `studio_lock run --` goes in, or None if it can't go in this segment) for one segment."""
-    clean, skip = [], False
-    for k, (w, s, e, r) in enumerate(toks):
-        if skip:
-            skip = False
-            continue
-        if r:
-            skip = bool(ROUTE_REDIRECT.match(text[s:e]))
-            continue
-        clean.append(w)
-    kind = route_kind(clean)
-    if not kind:
-        return None, None
+# Builtins, keywords and wrappers that change what the words after them mean (`command -v make` only looks make up,
+# `exec -a NAME make` renames it, `time` and `sudo` wrap it): a command that starts with one is never rewritten.
+ROUTE_BUILTINS = {"command", "exec", "type", "hash", "help", "builtin", "time", "sudo", "doas", "env", "nice", "nohup",
+                  "timeout", "stdbuf", "xargs", "noglob", "watch", "exit", "return", "set", "export", "unset", "read",
+                  "wait", "local", "declare", "typeset", "readonly", "shift", "cd", "pushd", "popd"}
+ROUTE_FD_DUP = re.compile(r"^[0-9]*>&[0-9]+$")     # 2>&1: one stream joined to another, no file
+
+
+def route_kind_of(command):
+    """The kind (test, build, ai, render) of the first heavy-looking command anywhere in a command line, or None.
+    Words in quotes and here-documents are data and never count. It only names a kind (for a reminder); whether a
+    command is rewritten is route_plan's rule, which is far narrower."""
+    if not isinstance(command, str) or re.search(r"studio[_-]lock", command, re.I):
+        return None
+    bare = route_bare(command)
+    kinds = [route_kind(part.split()) for part in re.split(r"&&|\|\||[;|&\n()`{}]|\$\(", bare)]
+    return next((k for k in kinds if k), None)
+
+
+def route_program(text, toks):
+    """For one simple command (route_split's tokens): the index of its program word, or None when the command isn't
+    plain enough to rewrite with certainty: a redirect to a file (only 2>&1 style joins are plain), nothing but
+    assignments, or a keyword, builtin or wrapper first (ROUTE_RESERVED, ROUTE_BUILTINS)."""
+    if any(t[3] and not ROUTE_FD_DUP.match(text[t[1]:t[2]]) for t in toks):
+        return None
     k = 0
     while k < len(toks) and ROUTE_ASSIGN.match(text[toks[k][1]:toks[k][2]]):
         k += 1
-    if k >= len(toks) or toks[k][3] or toks[k][0] in ROUTE_RESERVED:
-        return kind, None
-    if toks[k][0] in ("time", "exec", "command"):       # a shell keyword or builtin: Studio Lock goes after it
-        k += 1
-        while k < len(toks) and toks[k][0].startswith("-") and toks[k][0] != "--":
-            k += 1
-        if k >= len(toks) or toks[k][3] or toks[k][0] in ROUTE_RESERVED or toks[k][0] == "--":
-            return kind, None
-    return kind, toks[k][1]
+    if k >= len(toks) or toks[k][3]:
+        return None
+    w = toks[k][0]
+    if w in ROUTE_RESERVED or w in ROUTE_BUILTINS or w.startswith("-") or text[toks[k][1]:toks[k][2]] != w and \
+            not ROUTE_PLAIN.match(w):
+        return None
+    return k
 
 
-def route_plan(command, posix, how):
-    """{"do": "pass" | "rewrite" | "block", "kind", "command" (the rewritten one), "say" (the exact command to suggest
-    when it can't be rewritten)}. posix: the tool's shell is sh, bash or zsh, so the line is taken apart and each heavy
-    part gets `studio_lock run --` in place; otherwise (PowerShell, cmd) only a single plain command is rewritten."""
-    out = {"do": "pass", "kind": None, "command": None, "say": None, "parts": []}
+def route_plan(command, posix, how, exe=None):
+    """{"do": "pass" | "rewrite", "kind", "command" (the rewritten one), "parts" (the routed command)}.
+
+    The pass-through rule of the established command-rewriting hooks (RTK, github.com/rtk-ai/rtk, which rewrites
+    commands for Claude Code, Codex, Cursor, Gemini, OpenCode, Hermes and OpenClaw the same way): a command line is
+    rewritten only when the hook is certain what it does, and everything else runs exactly as the agent wrote it,
+    with no answer at all. Never a stop, never a suggestion.
+
+    Rewritten (`studio_lock run --` goes in front of the program): one simple command whose program is heavy
+    (route_kind), with `VAR=value` assignments before it and `2>&1` style joins allowed; on sh, bash or zsh also
+    `cd DIR && ` before it. On PowerShell or cmd (posix False) only a single plain command (route_plain). Passed
+    through whole: pipes, `;`, `||`, any other `&&` chain, `&`, a redirect to a file, here-documents, `$( )`,
+    backticks, `<( )`, subshells, `[[ ]]`, comments, and a builtin, keyword or wrapper first (`command`, `exec`,
+    `type`, `hash`, `help`, `time`, `sudo`, `env`...). exe (Windows): exe(word) is True when the program resolves to a
+    real .exe; anything else (npm, npx, a .cmd or .bat, Git Bash's ./gradlew script) passes, while the hook is
+    unproven there."""
+    out = {"do": "pass", "kind": None, "command": None, "parts": []}
     if not isinstance(command, str) or not command.strip() or len(command) > ROUTE_MAX_CHARS or re.search(
             r"studio[_-]lock", command, re.I):
         return out
-    segs = route_split(command)
-    if segs is None:                                    # shell grammar the hook doesn't take apart: only words
-        bare = route_bare(command)                      # outside quotes and here-documents count
-        kinds = [route_kind(part.split()) for part in re.split(r"&&|\|\||[;|&\n()`{}]|\$\(", bare)]
-        kind = next((k for k in kinds if k), None)
-        if kind:
-            out.update(do="block", kind=kind, parts=[command.strip()],
-                       say=(how + ROUTE_RUN + "bash -c " + route_quote(command)) if posix and how else None)
+    out["kind"] = route_kind_of(command)
+    if not out["kind"] or not how:
         return out
-    found = [(route_segment(command, toks), toks) for toks in segs if toks]
-    heavy = [(k, at, toks) for (k, at), toks in found if k]
-    if not heavy:
+    text = command.rstrip()
+    segs = route_split(text)
+    if segs is None or not posix and not route_plain(text):
         return out
-    out["kind"] = heavy[0][0]
-    out["parts"] = [command[at if at is not None else toks[0][1]:toks[-1][2]] for _, at, toks in heavy]
-    if not how:
-        out["do"] = "block"
-        return out
-    if posix:
-        if all(at is not None for _, at, _ in heavy):
-            new = command
-            for _, at, _ in sorted(heavy, key=lambda x: -x[1]):
-                new = new[:at] + how + ROUTE_RUN + new[at:]
-            out.update(do="rewrite", command=new)
-        else:
-            out.update(do="block", say=how + ROUTE_RUN + "bash -c " + route_quote(command))
-        return out
-    if len([t for t in segs if t]) == 1 and heavy[0][1] is not None and route_plain(command):
-        at = heavy[0][1]
-        out.update(do="rewrite", command=command[:at] + how + ROUTE_RUN + command[at:])
+    if len(segs) == 2 and posix:                        # cd DIR && <command>, and nothing else
+        first, toks = segs
+        if not (toks and len(first) == 2 and text[first[0][1]:first[0][2]] == "cd" and not first[1][3]
+                and text[first[1][2]:toks[0][1]].strip() == "&&"):
+            return out
+    elif len(segs) == 1:
+        toks = segs[0]
     else:
-        toks = heavy[0][2]
-        part = command[toks[0][1]:toks[-1][2]]
-        out.update(do="block", say=(how + ROUTE_RUN + part) if route_plain(part) else None)
+        return out
+    k = route_program(text, toks) if toks else None
+    if k is None:
+        return out
+    kind = route_kind([t[0] for t in toks[k:] if not t[3]])
+    if not kind or exe is not None and not exe(toks[k][0]):
+        return out
+    at = toks[k][1]
+    out.update(do="rewrite", kind=kind, command=command[:at] + how + ROUTE_RUN + command[at:],
+               parts=[text[at:]])
     return out
+
+
+def route_win_exe(cwd):
+    """Windows: a test of whether a program word resolves (PATHEXT aware, as `run` resolves it) to a real .exe. A
+    word with a folder in it is looked up from the command's folder."""
+    import shutil
+
+    def exe(word):
+        w = word
+        if ("/" in w or "\\" in w) and cwd and not os.path.isabs(w):
+            w = os.path.join(cwd, w)
+        found = shutil.which(w)
+        return bool(found) and os.path.splitext(found)[1].lower() == ".exe"
+    return exe
 
 
 def route_bare(text):
@@ -11566,49 +11617,8 @@ def route_note(kind, done):
             "or changed." % (kind, ROUTE_STEPS))
 
 
-def route_stop_text(plan):
-    if plan["say"]:
-        return ("Studio Lock: this computer is shared by several AI agents, and this heavy command (a %s) can't be "
-                "routed by the hook as it is written. Run it through Studio Lock so jobs take turns: %s (%s). "
-                "If you run the same command again unchanged, it goes through as it is." % (
-                    plan["kind"], plan["say"], ROUTE_STEPS))
-    return ("Studio Lock: this computer is shared by several AI agents, and this heavy command (a %s) can't be routed "
-            "by the hook as it is written. Run the heavy step as its own command through Studio Lock: studio_lock "
-            "run -- <command> (%s). If you run the same command again unchanged, it goes through as it is." % (
-                plan["kind"], ROUTE_STEPS))
-
-
 def route_home():
     return os.path.abspath(os.path.expanduser(os.environ.get("STUDIO_LOCK_HOME") or "~/.studio-lock"))
-
-
-def route_seen(command, cwd, now=None, tool=""):
-    """True if the hook already stopped this command (from this tool, in this folder) within ROUTE_SEEN_SECONDS: it
-    goes through this time. Otherwise it is noted and False. Only a hash is kept. Where nothing can be noted (no Studio Lock home yet,
-    or it can't be written), True: the hook never stops a command it can't let through next time."""
-    now = time.time() if now is None else now
-    home = route_home()
-    p = os.path.join(home, "hook-route-seen.json")
-    key = hashlib.sha256(("%s\0%s\0%s" % (tool, cwd or "", command)).encode("utf-8", "replace")).hexdigest()[:24]
-    try:
-        if not os.path.isdir(home) or os.path.islink(p):
-            return True
-        try:
-            with open(p, encoding="utf-8") as f:
-                seen = json.load(f) if os.path.getsize(p) < 65536 else {}
-        except (OSError, ValueError):
-            seen = {}
-        seen = {k: v for k, v in (seen.items() if isinstance(seen, dict) else []) if isinstance(v, (int, float))
-                and 0 <= now - v < ROUTE_SEEN_SECONDS}
-        if key in seen:
-            return True
-        seen[key] = int(now)
-        if len(seen) > 200:
-            seen = dict(sorted(seen.items(), key=lambda kv: -kv[1])[:200])
-        route_write(p, json.dumps(seen))
-        return False
-    except Exception:
-        return True
 
 
 def route_error(event, e):
@@ -11659,33 +11669,23 @@ def route_answer(tool, plan, keep, note=None):
             new["command"] = plan["command"]
             out = {"hookEventName": "PreToolUse", "updatedInput": new, "additionalContext": route_note(plan["kind"],
                                                                                                         True)}
-            if tool == "codex":                         # Codex takes a rewrite only with "allow" (its approvals stay)
-                out["permissionDecision"] = "allow"
+            if tool == "codex":                         # Codex's hooks docs accept updatedInput only together with
+                out["permissionDecision"] = "allow"     # "allow"; Claude Code gets no decision at all
             return {"hookSpecificOutput": out}
         if tool == "antigravity":                       # no decision: Antigravity's own permission checks apply
             return {"overwrite": {"CommandLine": plan["command"]}}
         if tool == "hermes":
             return {"action": "modify", "args": {"command": plan["command"]}}
         return {"command": plan["command"]}
-    if plan["do"] == "block":
-        why = route_stop_text(plan)
-        if tool in ("claude", "codex"):
-            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": why}}
-        if tool == "antigravity":
-            return {"decision": "deny", "reason": why}
-        if tool == "hermes":
-            return {"action": "block", "message": why}
-        return {"block": why}
     if note and tool in ("claude", "codex"):
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}}
     return None
 
 
 def route_decide(tool, data, script, env=None, now=None):
-    """The answer (or None) for one hook call: route_command_of, route_plan, then the rules that keep the hook from
-    ever stopping work for good: STUDIO_LOCK_HOOK=off passes everything, =note only adds a note where the tool takes
-    one, and a command the hook already stopped once goes through as it is."""
+    """The answer (or None) for one hook call: route_command_of, route_plan, then the person's own rules and switch:
+    STUDIO_LOCK_HOOK=off passes everything, =note only adds a note where the tool takes one. The hook never stops a
+    command: a command line it can't rewrite with certainty passes as written (route_plan)."""
     env = os.environ if env is None else env
     mode = (env.get("STUDIO_LOCK_HOOK") or "route").strip().lower()
     if mode in ("off", "0", "no", "false"):
@@ -11694,17 +11694,14 @@ def route_decide(tool, data, script, env=None, now=None):
     if not isinstance(command, str):
         return None
     posix = tool == "claude" or os.name != "nt"         # Claude Code's Bash tool is bash (Git Bash on Windows)
-    plan = route_plan(command, posix, route_how(script, posix))
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    plan = route_plan(command, posix, route_how(script, posix), route_win_exe(cwd) if os.name == "nt" else None)
     if plan["do"] == "pass":
         return None
-    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
-    if route_person_rule(tool, plan["parts"], cwd):
+    if route_person_rule(tool, plan["parts"] + [command.strip()], cwd):
         return None                                     # the person's own rule decides this command, as written
     if mode == "note":
         return route_answer(tool, dict(plan, do="pass"), keep, route_note(plan["kind"], False))
-    if plan["do"] == "block":
-        if route_seen(command, cwd, now, tool):
-            return route_answer(tool, dict(plan, do="pass"), keep, route_note(plan["kind"], False))
     return route_answer(tool, plan, keep)
 
 

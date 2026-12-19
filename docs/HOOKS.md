@@ -9,25 +9,27 @@ installs it for Claude Code, OpenAI Codex, Google Antigravity, Hermes Agent and 
 
 Studio Lock never polices. The hook:
 
-- **Routes, never refuses.** A heavy command comes back rewritten; light commands pass untouched. The one exception
-  is a command line the hook can't take apart safely (a `for` loop, a subshell, `$( )`): it is stopped once, with
-  the exact `studio_lock run ...` command to use instead, and if the agent sends the same command again (within 30
-  minutes, from the same tool and folder) it goes through as it is. Where Studio Lock has no home folder to remember
-  that in, nothing is stopped at all.
+- **Rewrites what it is sure of, and passes everything else.** This is the rule the established command-rewriting
+  hooks follow, RTK ([github.com/rtk-ai/rtk](https://github.com/rtk-ai/rtk)) first among them: a command is rewritten
+  only when the hook is certain what it does, and any other command line runs exactly as the agent wrote it, with no
+  answer from the hook at all. The hook never stops a command, never asks the agent to change it, and keeps no
+  record of commands between calls. A routed command is an ordinary `studio_lock run`: when the computer is busy it
+  can answer exit 75 with the measured reason, and running it again later starts it. A job with no other Studio Lock
+  job booked or running on the computer is never held by the memory floor (GNU parallel's `--memfree` rule: when
+  memory is short, one job still runs); it starts, and the memory guard may pause it, never stop it.
 - **Never decides a permission.** Claude Code and Antigravity get the new command with no decision, so the person's
-  permission rules and prompts apply to it as to any command. Codex takes a rewrite only together with
-  `permissionDecision: "allow"` (its docs say so; in its source this carries the rewrite only, and approvals stay a
-  separate step). Hermes and OpenClaw merge the new command into the call and keep their own approvals.
+  permission rules and prompts apply to it as to any command. Codex is the one exception, because its docs require
+  it: Codex takes a rewrite only together with `permissionDecision: "allow"` (in its source this carries the rewrite
+  only, and approvals stay a separate step). Hermes and OpenClaw merge the new command into the call and keep their own approvals.
 - **Steps aside for the person's own rules.** If the person has a Claude Code `deny` or `ask` Bash rule, or a Codex
   `forbidden` or `prompt` prefix rule, that matches the command as the agent wrote it, the hook leaves the command
   alone, so the rule still meets it. (A routed command starts with Python, so the rule would no longer match.) A rules
   file that can't be read counts as such a rule.
 - **Reads only the command.** Some tools send the prompt, the chat or a transcript path along with it; the hook never
-  uses them. It keeps nothing about the command except, for a stopped command, a hash in
-  `STUDIO_LOCK_HOME/hook-route-seen.json`.
+  uses them, and it keeps nothing about any command.
 - **Fails open.** If studio_lock.py is missing, older, half-written or broken, or anything goes wrong, the command
-  runs as it is. Only the error's type and line go to `STUDIO_LOCK_HOME/hook-errors.log`, never the input. Both files
-  are written in one step through a fresh file, never through a link planted in the shared folder.
+  runs as it is. Only the error's type and line go to `STUDIO_LOCK_HOME/hook-errors.log`, never the input. That file
+  is written in one step through a fresh file, never through a link planted in the shared folder.
 - **Is fast.** The hook command reads studio_lock.py and runs only its route section (between two marker lines),
   without loading the rest of the 30,000-line file: about 40 ms for a light command on a small cloud machine (most of
   it Python starting), against about 450 ms for loading the whole file. The same command line works for every later
@@ -38,7 +40,7 @@ Studio Lock never polices. The hook:
 
 ## What counts as heavy
 
-The same rules `studio_lock run` uses to name a job's type (`infer_type`), applied to each command in the line:
+The same rules `studio_lock run` uses to name a job's type (`infer_type`), applied to the command's program:
 
 - **test**: pytest, jest, vitest, mocha, unittest, ctest, phpunit, rspec, nextest, or a `test` word after the program
   (`npm test`, `cargo test`, `go test`, `npx playwright test`, `dotnet test`).
@@ -48,8 +50,12 @@ The same rules `studio_lock run` uses to name a job's type (`infer_type`), appli
   mlx_lm, whisper, Kokoro, Piper and others).
 - **render**: blender, ffmpeg, HandBrake, DaVinci Resolve, OBS, and the catalog's 3D programs.
 
-Light words never count, whatever follows them: `git`, `ls`, `cat`, `echo`, `grep`, `cd`, `rm`, `du`, `test` and the
-others in `SETUP_LIGHT`. A command that already names Studio Lock is never touched. Programs a person adds in
+Light words never count, whatever follows them: `git`, `ls`, `cat`, `echo`, `grep`, `cd`, `rm`, `du`, `test`, `help`,
+`man`, `hash`, `vim`, `nano`, `less` and the others in `SETUP_LIGHT`. Quick commands pass too: a package manager's
+`install`, `uninstall`, `add`, `remove`, `list`, `ps`, `show`, `info`, `outdated` and `audit` (`npm install -D jest`,
+`pip install pytest`, `brew install ffmpeg`, `cargo install cargo-nextest`, `ollama list`), any command that only
+asks for `--version`, `-version`, `-V`, `--help`, `-h` or `help`, and `command -v`, `command -V`, `hash` and `type`,
+which only look a program up. A command that already names Studio Lock is never touched. Programs a person adds in
 `catalog.json` are not routed by the hook (it reads only the built-in catalog, so it never has to load the rest of
 Studio Lock); `studio_lock run` still recognizes them.
 
@@ -60,27 +66,48 @@ programs outside these lists aren't routed either.
 ## How a command line is rewritten
 
 Where the tool's shell is sh, bash or zsh (Claude Code everywhere, since its Bash tool is bash or Git Bash; the other
-tools off Windows), the line is taken apart at `;`, `&&`, `||`, `|`, `&` and line breaks, quotes respected, and each
-heavy command gets `studio_lock run --` in front of it, after any `VAR=value` assignments and after `time`, `exec` or
-`command`:
+tools off Windows), exactly two shapes are rewritten: one simple command whose program is heavy, and `cd DIR && ` in
+front of one. `VAR=value` assignments before the program and `2>&1` style joins after it are kept. `studio_lock run
+--` goes in front of the program:
 
 | The agent wrote | It runs |
 |---|---|
 | `npm test` | `PYTHON STUDIO_LOCK_PY run --to-stderr -- npm test` |
-| `cd app && CI=1 npm test 2>&1 \| tail -5` | `cd app && CI=1 PYTHON STUDIO_LOCK_PY run --to-stderr -- npm test 2>&1 \| tail -5` |
-| `npm run build && npm test` | each of the two goes through Studio Lock, one after the other |
-| `for f in a b; do pytest $f; done` | stopped once: "run it through Studio Lock: `PYTHON STUDIO_LOCK_PY run --to-stderr -- bash -c 'for f in a b; do pytest $f; done'`" |
+| `CI=1 npm test 2>&1` | `CI=1 PYTHON STUDIO_LOCK_PY run --to-stderr -- npm test 2>&1` |
+| `cd app && npm test` | `cd app && PYTHON STUDIO_LOCK_PY run --to-stderr -- npm test` |
+| `npm test \| tail -5` | unchanged |
+| `npm run build && npm test` | unchanged |
+| `for f in a b; do pytest $f; done` | unchanged |
+
+Everything else passes through whole and unchanged, as RTK does: pipes, `;`, `||`, any other `&&` chain, a command
+put in the background with `&`, a redirect to a file (`> log`), here-documents, `$( )`, backticks, `<( )`,
+subshells, `[[ ]]`, comments, and a command that starts with a builtin, keyword or wrapper (`command`, `exec`,
+`type`, `hash`, `help`, `time`, `sudo`, `env`, `nice`, `xargs`...), since those change what the words after them
+mean (`command -v make` only looks make up). The instructions Studio Lock gives agents still ask them to run such
+commands through `studio_lock run` themselves.
 
 `PYTHON STUDIO_LOCK_PY` is the Python that runs the hook and the studio_lock.py it names, quoted for the shell where
-needed. Redirections stay where they were, so output still goes where the agent sent it. `--to-stderr` sends Studio
-Lock's own lines (booked, finished, busy) to standard error, so a job's standard output stays its own: `npm test
---json | jq ...` still gets only JSON. Exit 75 means busy: the note and Studio Lock's own message tell the agent to do
-other work and run the same command again later.
+needed. `--to-stderr` sends Studio Lock's own lines (booked, finished, busy) to standard error, so a job's standard
+output stays its own: `npm test --json` still prints only JSON. Exit 75 means busy: the note and Studio Lock's own
+message tell the agent to do other work and run the same command again later.
+
+A pipe is never rewritten, so `npm test | head -5` runs as the agent wrote it, outside Studio Lock. Had it been
+routed, it would still have run the whole suite, because a routed job writes to a file that Studio Lock passes on as
+it grows, so `head` closing its end never stops the job early.
+
+On Windows the hook is newer and less proven, so it rewrites a heavy command only when its program resolves (through
+`PATH` and `PATHEXT`, as Windows looks it up) to a real `.exe`; npm, npx, pnpm and yarn (`.cmd` files), `gradlew.bat`
+and Git Bash's `./gradlew` script pass through, as the agent wrote them. (RTK's own Windows hook support is still in
+progress, so this is not settled ground anywhere.) `studio_lock run` itself, when an agent calls it, starts a `.cmd`
+or `.bat` the way cross-spawn ([github.com/moxystudio/node-cross-spawn](https://github.com/moxystudio/node-cross-spawn)),
+the standard Node.js fix for this problem, does: the program found through `PATHEXT`, then run as `cmd.exe /d /s /c
+"..."` with the program and every argument escaped for cmd.exe. An argument holding a line break can't be given to
+cmd.exe safely; `run` refuses that one and says to run the command directly.
 
 Where the shell may be PowerShell or cmd (Codex, Antigravity, Hermes and OpenClaw on Windows), only a single plain
-command is rewritten (no `$`, `%`, `@`, `&`, `|`, `;`, `<`, `>`, parentheses or braces). Anything else heavy is stopped
-once with the heavy part as its own command to run through Studio Lock. If Python's path has a space even in its
-short form, the hook can't write a command PowerShell and cmd will run, so it stops once and says what to do.
+command is rewritten (no `$`, `%`, `@`, `&`, `|`, `;`, `<`, `>`, parentheses or braces, and no `cd ... &&`). If
+Python's path has a space even in its short form, the hook can't write a command PowerShell and cmd will run, so it
+rewrites nothing.
 
 ## Checked how
 
@@ -97,7 +124,7 @@ Codex, Antigravity, Hermes or OpenClaw yet.
   when it loaded the whole file). Codex gets the same `SessionEnd` hook. An earlier setup's `claude-pre-tool-use` entry (which only added a note) is replaced where it
   stands.
 - **Answer:** `hookSpecificOutput.updatedInput` (the whole tool input, with only `command` changed) and
-  `additionalContext`, and no `permissionDecision`. A stop is `permissionDecision: "deny"` with the reason.
+  `additionalContext`, and no `permissionDecision`.
 - **Can:** rewrite any Bash call the agent makes. **Can't:** see PowerShell tool calls (only `Bash` is matched).
   Inside Cursor, which also runs `~/.claude/settings.json` hooks, the hook does nothing (exit 1, "logged, the action
   proceeds").
@@ -123,7 +150,7 @@ Codex, Antigravity, Hermes or OpenClaw yet.
   command doesn't change between Studio Lock versions, so this is needed once (and once more after moving Python or
   studio_lock.py).
 - **Answer:** `permissionDecision: "allow"` with `updatedInput` (Codex accepts a rewrite only this way) and
-  `additionalContext`. A stop is `permissionDecision: "deny"` with the reason.
+  `additionalContext`.
 - **"allow" may still prompt:** Codex's docs don't say whether this `allow` skips its approvals. In its source it
   carries only the rewrite, and approvals stay a separate step, so the routed command may still prompt under your own
   approval settings and rules. This is unverified: it hasn't been run live.
@@ -142,7 +169,7 @@ Codex, Antigravity, Hermes or OpenClaw yet.
   rule (`~/.gemini/config/rules/studio-lock.md`) stays as the instruction layer. Check it with `/hooks` in the CLI or
   Customizations > Hooks in the IDE.
 - **Answer:** `{"overwrite": {"CommandLine": "..."}}` with no `decision`, so Antigravity's own permission checks
-  apply; Antigravity tells the agent which argument changed. A stop is `{"decision": "deny", "reason": "..."}`.
+  apply; Antigravity tells the agent which argument changed.
 - **Can't:** see commands run any other way than `run_command`. A file whose `studio-lock` hook isn't exactly Studio
   Lock's (someone else's, or edited) is left alone.
 - **Undo:** `studio_lock setup --undo --tool antigravity` (the hook goes; the file is put back as it was, or removed
@@ -157,7 +184,7 @@ Codex, Antigravity, Hermes or OpenClaw yet.
   `~/.hermes/skills/studio-lock/SKILL.md` (instructions only: the agent may still forget).
 - **Consent:** Hermes asks once before it runs a new shell hook. Approve Studio Lock's at the prompt the next time
   Hermes starts (or start it once with `--accept-hooks`).
-- **Answer:** `{"action": "modify", "args": {"command": "..."}}`. A stop is `{"action": "block", "message": "..."}`.
+- **Answer:** `{"action": "modify", "args": {"command": "..."}}`.
 - **Can't:** route commands that Hermes's terminal runs somewhere else (`TERMINAL_ENV` docker, ssh, modal and the
   other backends): they pass untouched. Other Hermes profiles keep their own config.yaml; only the default one is set
   up.
@@ -190,8 +217,8 @@ Codex, Antigravity, Hermes or OpenClaw yet.
 
   (`--force` is OpenClaw's own confirmation for a local folder, after you have read it.) Until then, OpenClaw has the
   skill only.
-- **Answer:** `{"params": {...the call's parameters, command: "..."}}`; a stop is `{"block": true, "blockReason":
-  "..."}`. OpenClaw's own exec approvals still apply to the command that runs.
+- **Answer:** `{"params": {...the call's parameters, command: "..."}}`. OpenClaw's own exec approvals still apply to the
+  command that runs. Piped and compound commands pass through untouched, as in RTK's OpenClaw plugin.
 - **Can't:** route commands for a sandbox or another node: the plugin leaves a call alone when its `host` is
   `sandbox` or `node`, or it names a `node`. With `host` unset or `auto`, OpenClaw picks the sandbox when a sandbox
   runtime is active, which the plugin can't see; if your OpenClaw agents run in a Docker sandbox, leave the plugin

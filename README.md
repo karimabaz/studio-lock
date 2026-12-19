@@ -191,8 +191,11 @@ so you can see who has what.
 **Version 4: a hook, so agents can't forget.** `python studio_lock.py setup` also installs a route hook for Claude
 Code, Codex, Antigravity, Hermes Agent and OpenClaw. Before an agent runs a heavy command (a build, a test suite, a
 render, a local AI model), the tool's own hook sends it through Studio Lock, even if the agent forgot its instructions
-after a long session. Light commands pass untouched, nothing is ever blocked for good, your own permission rules still
-apply, and `setup --undo` takes it all out. What each tool gets, and what it can't do: [docs/HOOKS.md](docs/HOOKS.md).
+after a long session. It follows the pass-through rule of established rewriting hooks such as RTK: only a command it
+is sure of is rewritten, and anything else (pipes, chains, light commands) runs exactly as written. The hook never
+stops a command, your own permission rules still apply, and `setup --undo` takes it all out. A routed job that finds
+the computer busy waits only for a reason it names with a measured number, and, as in GNU parallel's `--memfree`, a
+job with no other Studio Lock job on the computer is never held by the memory floor. What each tool gets, and what it can't do: [docs/HOOKS.md](docs/HOOKS.md).
 
 ## The rules to give your agents
 

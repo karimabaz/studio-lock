@@ -89,17 +89,12 @@ class Recognition(Base):
             "ollama run llama3": "%s run --to-stderr -- ollama run llama3",
             "mvn -q package": "%s run --to-stderr -- mvn -q package",
             "./mvnw verify": "%s run --to-stderr -- ./mvnw verify",
-            "cd app && CI=1 npm test 2>&1 | tail -5": "cd app && CI=1 %s run --to-stderr -- npm test 2>&1 | tail -5",
-            "npm run build && npm test": "%s run --to-stderr -- npm run build && %s run --to-stderr -- npm test",
-            "time -p make -j8": "time -p %s run --to-stderr -- make -j8",
-            "exec xcodebuild -scheme App": "exec %s run --to-stderr -- xcodebuild -scheme App",
-            "sudo make install": "%s run --to-stderr -- sudo make install",
-            "env CI=1 vitest run": "%s run --to-stderr -- env CI=1 vitest run",
-            "find . -name '*.py' | xargs pytest": "find . -name '*.py' | %s run --to-stderr -- xargs pytest",
-            "npm test &": "%s run --to-stderr -- npm test &",
-            "tsc --noEmit; echo done": "%s run --to-stderr -- tsc --noEmit; echo done",
-            "sh -c 'npm test'": "%s run --to-stderr -- sh -c 'npm test'",
+            "CI=1 npm test": "CI=1 %s run --to-stderr -- npm test",
+            "CI=1 FORCE_COLOR=0 npm test 2>&1": "CI=1 FORCE_COLOR=0 %s run --to-stderr -- npm test 2>&1",
+            "cd app && npm test": "cd app && %s run --to-stderr -- npm test",
+            "cd 'my app' && CI=1 pytest -q": "cd 'my app' && CI=1 %s run --to-stderr -- pytest -q",
             "make \\\n  -j8": "%s run --to-stderr -- make \\\n  -j8",
+            "npm test\n": "%s run --to-stderr -- npm test\n",
         }
         for cmd, want in cases.items():
             p = self.plan(cmd)
@@ -110,19 +105,25 @@ class Recognition(Base):
         for cmd in ("studio_lock run -- npm test", "%s run --to-stderr -- npm test" % HOW, "python3 studio-lock.py run -- make"):
             self.assertEqual(self.plan(cmd)["do"], "pass", cmd)
 
-    def test_shell_grammar_it_does_not_take_apart_gets_one_stop_with_the_exact_command(self):
-        for cmd in ("for f in a b; do pytest $f; done", "(cd app && npm test)", "npm test -- $(git ls-files)",
-                    "if true; then make; fi", "npm test <<EOF\nx\nEOF", "pytest `cat list`",
-                    "npm test # all of them", ">log npm test", "! npm test"):
+    def test_anything_not_certain_passes_through_whole_and_silently(self):
+        """RTK's rule (rtk-ai/rtk): only a command the hook is certain about is rewritten; the rest runs as written."""
+        for cmd in ("cd app && CI=1 npm test 2>&1 | tail -5", "npm run build && npm test", "npm test | head -5",
+                    "tsc --noEmit; echo done", "npm test || echo failed", "npm test &", "cd app; npm test",
+                    "git pull && npm test", "cd app && npm test && echo ok", "npm test > log", "npm test 2> err",
+                    "npm test >> log 2>&1", ">log npm test", "npm test < input", "time -p make -j8",
+                    "exec xcodebuild -scheme App", "sudo make install", "env CI=1 vitest run", "nice make",
+                    "find . -name '*.py' | xargs pytest", "for f in a b; do pytest $f; done", "(cd app && npm test)",
+                    "npm test -- $(git ls-files)", "if true; then make; fi", "npm test <<EOF\nx\nEOF",
+                    "pytest `cat list`", "npm test # all of them", "! npm test", "diff <(make a) <(make b)",
+                    "[[ -f gradlew && -x gradlew ]] && ./gradlew build", "{ make; }", "command make",
+                    "npm test\nnpm run build"):
             p = self.plan(cmd)
-            self.assertEqual(p["do"], "block", cmd)
-            self.assertTrue(p["kind"], cmd)
-            if p["say"]:
-                self.assertTrue(p["say"].startswith(HOW + " run --to-stderr -- "), cmd)
+            self.assertEqual(p["do"], "pass", cmd)
             self.assertIsNone(p["command"], cmd)
-        p = self.plan("for f in a b; do pytest $f; done")
-        self.assertEqual(p["say"], "%s run --to-stderr -- bash -c 'for f in a b; do pytest $f; done'" % HOW)
-        self.assertEqual(shlex.split(p["say"])[-1], "for f in a b; do pytest $f; done")   # one sh word, exact
+            self.assertTrue(p["kind"], cmd)                 # heavy, and still never stopped
+            for tool, data in (("claude", CLAUDE), ("codex", CODEX), ("antigravity", ANTIGRAVITY),
+                               ("hermes", HERMES), ("openclaw", OPENCLAW)):
+                self.assertIsNone(self.decide(tool, with_command(data, cmd)), (tool, cmd))
 
     def test_data_never_stops_a_command(self):
         # a commit message or a file written through a here-document holds heavy-looking words: never code
@@ -139,10 +140,10 @@ class Recognition(Base):
         self.assertEqual(self.plan('npx playwright test --grep "log in"', posix=False)["command"],
                          HOW + ' run --to-stderr -- npx playwright test --grep "log in"')
         for cmd in ("cd app; npm test", "npm test | Select-Object -Last 5", "$env:CI=1; npm test", "npm test > log",
-                    "cmd /c npm test & echo done", "npx @playwright/test test", "CI=1 npm test", "npm test %X%"):
+                    "cmd /c npm test & echo done", "npx @playwright/test test", "CI=1 npm test", "npm test %X%",
+                    "cd app && npm test"):
             p = self.plan(cmd, posix=False)
-            self.assertEqual(p["do"], "block", cmd)
-        self.assertEqual(self.plan("cd app; npm test", posix=False)["say"], HOW + " run --to-stderr -- npm test")
+            self.assertEqual(p["do"], "pass", cmd)
 
     def test_the_catalog_list_matches_the_catalog(self):
         derived = {}
@@ -166,6 +167,81 @@ class Recognition(Base):
                              else "other", cmd)
         self.assertEqual(sl.setup_heavy("echo hi; npm test"), "test")
         self.assertIsNone(sl.setup_heavy("ls"))
+
+
+class BetaReview(Base):
+    """The independent review of 4.0.0-beta.1's release candidate (ba3b86d) and the pass-through rule that answers it:
+    commands whose meaning a rewrite would change pass (B2), quick commands pass (S2), and on Windows, where `run`
+    starts programs without a shell, only a program that resolves to a real .exe is rewritten (B1)."""
+
+    def plan(self, cmd, posix=True, exe=None):
+        return sl.route_plan(cmd, posix, HOW, exe)
+
+    def test_b2_lookups_builtins_exec_and_double_brackets_pass_unchanged(self):
+        for cmd in ("command -v gradle", "command -V make", "command -pv pytest", "hash gradle", "help test",
+                    "type gradle", "sudo command -v ffmpeg", "exec -a x make", "exec -la x make", "exec make",
+                    "command make", "builtin type make", "[[ -f gradlew && -x gradlew ]] && ./gradlew build",
+                    "[[ -d build ]] && make", "command -v gradle && gradle build"):
+            p = self.plan(cmd)
+            self.assertEqual((p["do"], p["command"]), ("pass", None), cmd)
+            self.assertIsNone(self.decide("claude", with_command(CLAUDE, cmd)), cmd)
+        for cmd in ("command -v gradle", "command -V make", "hash gradle", "help test", "type gradle"):
+            self.assertIsNone(sl.route_kind(shlex.split(cmd)), cmd)
+        self.assertIsNone(sl.route_split("[[ -f gradlew && -x gradlew ]] && ./gradlew build"))
+        self.assertIsNotNone(sl.route_split("echo '[[' && make"))     # quoted: only data
+
+    def test_s2_quick_commands_pass_and_real_work_is_still_routed(self):
+        for cmd in ("npm install --save-dev jest", "npm i -D vitest", "npm uninstall mocha", "npm ls vitest",
+                    "npm outdated", "npm audit", "pnpm add -D vitest", "pnpm remove jest", "yarn add jest",
+                    "pip install pytest", "pip3 show pytest", "pip list", "python -m pip install pytest",
+                    "uv pip install pytest", "brew install ffmpeg", "brew info blender", "apt install blender",
+                    "sudo apt-get install ffmpeg", "cargo install cargo-nextest", "ollama list", "ollama ps",
+                    "ollama show llama3", "pytest --version", "ffmpeg -version", "gradle -V", "make --help",
+                    "make -h", "npm help test", "make help", "help", "man ffmpeg", "hash make", "vim test_app.py",
+                    "vi build.gradle", "nano Makefile", "less build/test.log"):
+            self.assertIsNone(sl.route_kind(shlex.split(cmd)), cmd)
+            self.assertEqual(self.plan(cmd)["do"], "pass", cmd)
+        for cmd, kind in (("npm test", "test"), ("npm run build", "build"), ("ollama run llama3", "ai"),
+                          ("ffmpeg -i a.mp4 b.mp4", "render"), ("pytest -v", "test"),
+                          ("pytest -x -k help_page", "test"), ("cargo build", "build"), ("make -j8", "build"),
+                          ("ollama serve", "ai"), ("python -m pytest", "test"), ("pnpm test", "test")):
+            p = self.plan(cmd)
+            self.assertEqual((p["do"], p["kind"]), ("rewrite", kind), cmd)
+
+    def which(self, table):
+        return mock.patch("shutil.which", lambda name, *a, **k: table.get(name.replace("\\", "/")))
+
+    WIN = {"make": "C:/msys64/usr/bin/make.exe", "pytest": "C:/Py/Scripts/pytest.exe", "npm": "C:/nodejs/npm.CMD",
+           "npx": "C:/nodejs/npx.cmd", "pnpm": "C:/nodejs/pnpm.cmd", "yarn": "C:/nodejs/yarn.cmd",
+           "/w/app/./gradlew": "C:/w/app/gradlew.bat", "/w/app/gradlew.bat": "C:/w/app/gradlew.bat",
+           "gradlew.bat": "C:/w/app/gradlew.bat", "cargo": "C:/Users/a/.cargo/bin/cargo.exe"}
+
+    def test_b1_windows_rewrites_only_programs_that_resolve_to_a_real_exe(self):
+        with mock.patch.object(sl.os, "name", "nt"), self.which(self.WIN):
+            for cmd in ("npm test", "npx vitest run", "pnpm build", "yarn test", "./gradlew build",
+                        "gradlew.bat assembleDebug", "CI=1 npm test", "ollama run x"):   # ollama: not found
+                self.assertIsNone(self.decide("claude", with_command(CLAUDE, cmd)), cmd)     # runs untouched
+            how = sl.route_how(sl.SCRIPT_FILE, True)
+            for cmd, want in (("make -j8", how + " run --to-stderr -- make -j8"),
+                              ("pytest -q", how + " run --to-stderr -- pytest -q"),
+                              ("CI=1 cargo build", "CI=1 " + how + " run --to-stderr -- cargo build"),
+                              ("cd sub && make", "cd sub && " + how + " run --to-stderr -- make")):
+                out = self.decide("claude", with_command(CLAUDE, cmd))
+                self.assertEqual(out["hookSpecificOutput"]["updatedInput"]["command"], want, cmd)
+                self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+            out = self.decide("codex", with_command(CODEX, "pytest -q"))           # PowerShell: one plain command
+            self.assertIn(" run --to-stderr -- pytest -q", out["hookSpecificOutput"]["updatedInput"]["command"])
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "allow")   # Codex's documented form
+            self.assertIsNone(self.decide("codex", with_command(CODEX, "npm test")))
+        self.assertEqual(sl.route_plan("npm test", True, HOW, None)["do"], "rewrite")   # macOS and Linux
+
+    def test_hooks_md_credits_the_pattern_and_says_a_pipe_passes(self):
+        with open(os.path.join(HERE, "..", "docs", "HOOKS.md"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("rtk-ai/rtk", text)
+        self.assertIn("cross-spawn", text)
+        self.assertIn("`npm test | head -5`", text)
+        self.assertNotIn("stopped once", text)
 
 
 class ToolFormats(Base):
@@ -213,32 +289,19 @@ class ToolFormats(Base):
         self.assertFalse(any(isinstance(c, str) and c in ("lastUserInput", "transcriptPath", "transcript_path",
                                                           "extra", "user_message") for c in src))
 
-    def test_blocks_once_then_lets_the_same_command_through(self):
-        cmd = "for f in a b; do pytest $f; done"
-        answers = {"claude": lambda o: o["hookSpecificOutput"]["permissionDecision"] == "deny",
-                   "codex": lambda o: o["hookSpecificOutput"]["permissionDecision"] == "deny",
-                   "antigravity": lambda o: o["decision"] == "deny",
-                   "hermes": lambda o: o["action"] == "block" and o["message"],
-                   "openclaw": lambda o: bool(o["block"])}
-        for tool, data in (("claude", CLAUDE), ("codex", CODEX), ("antigravity", ANTIGRAVITY), ("hermes", HERMES),
-                           ("openclaw", OPENCLAW)):
-            first = self.decide(tool, with_command(data, cmd))
-            self.assertTrue(answers[tool](first), tool)
-            why = json.dumps(first)
-            if tool == "claude" or os.name != "nt":     # on Windows only Claude Code's shell is bash (route_decide)
-                self.assertIn("bash -c", why)
-            self.assertIn("goes through as it is", why)
-            again = self.decide(tool, with_command(data, cmd))                 # asked again: through, at most a note
-            self.assertFalse(again and (set(again) & {"decision", "action", "block"} or
-                                        "permissionDecision" in again.get("hookSpecificOutput", {})), tool)
-        later = self.decide("claude", with_command(CLAUDE, cmd), now=time.time() + sl.ROUTE_SEEN_SECONDS + 5)
-        self.assertEqual(later["hookSpecificOutput"]["permissionDecision"], "deny")   # a new stop after a while
-
-    def test_never_stops_a_command_it_cannot_let_through_next_time(self):
-        shutil.rmtree(self.sl_home)                    # no Studio Lock home: nowhere to note it
-        out = self.decide("claude", with_command(CLAUDE, "for f in a; do pytest; done"))
-        self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
-        self.assertIn("Nothing was blocked", out["hookSpecificOutput"]["additionalContext"])
+    def test_the_hook_never_stops_a_command_and_never_decides_for_claude_code(self):
+        for cmd in ("for f in a b; do pytest $f; done", "npm test | tail -5", "npm test"):
+            for tool, data in (("claude", CLAUDE), ("codex", CODEX), ("antigravity", ANTIGRAVITY),
+                               ("hermes", HERMES), ("openclaw", OPENCLAW)):
+                for _ in range(2):
+                    out = json.dumps(self.decide(tool, with_command(data, cmd)))
+                    for word in ('"deny"', '"block"', '"decision"', "bash -c"):
+                        self.assertNotIn(word, out, (tool, cmd))
+            out = self.decide("claude", with_command(CLAUDE, cmd))
+            self.assertNotIn("permissionDecision", json.dumps(out))    # Claude Code: a rewrite with no decision
+        shutil.rmtree(self.sl_home)                     # nothing is kept or needed between calls
+        self.assertIsNone(self.decide("claude", with_command(CLAUDE, "for f in a; do pytest; done")))
+        self.assertFalse(os.path.exists(self.sl_home))
 
     def test_the_switch_in_the_environment(self):
         self.assertIsNone(self.decide("claude", CLAUDE, env={"STUDIO_LOCK_HOOK": "off"}))
@@ -313,7 +376,7 @@ class PersonsRules(Base):
             os.symlink(victim, os.path.join(self.sl_home, name))
         sl.route_error("claude-route", RuntimeError("x"))
         self.decide("claude", with_command(CLAUDE, "for f in a; do pytest; done"))
-        sl.route_seen("x", "", None, "claude")
+        self.decide("claude", with_command(CLAUDE, "npm test"))
         self.assertEqual(self.read(victim), "keep me\n")
 
 
@@ -341,7 +404,7 @@ class HookCommand(Base):
             self.assertEqual((code, out), (0, ""), event)
 
     def test_a_routed_command_keeps_its_standard_output(self):
-        out = json.loads(self.run_hook("claude-route", with_command(CLAUDE, "npm test --json | jq .numFailedTests"))[1])
+        out = json.loads(self.run_hook("claude-route", with_command(CLAUDE, "npm test --json"))[1])
         cmd = out["hookSpecificOutput"]["updatedInput"]["command"]
         self.assertIn("run --to-stderr --", cmd)
         env = dict(os.environ, STUDIO_LOCK_V4_OWNERS="none")
@@ -397,7 +460,8 @@ class HookCommand(Base):
         imports = set(re.findall(r"^\s*import ([\w, ]+)", section, re.M))
         for line in imports:
             for mod in line.split(","):
-                self.assertIn(mod.strip(), ("ast", "hashlib", "json", "os", "re", "subprocess", "sys", "time", "threading"))
+                self.assertIn(mod.strip(), ("ast", "hashlib", "json", "os", "re", "shutil", "subprocess", "sys", "time",
+                                            "threading"))
         self.assertTrue(names)
 
     def test_fails_open_with_a_missing_old_half_or_broken_studio_lock(self):
@@ -499,15 +563,14 @@ class OpenClawPlugin(Base):
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout.strip().splitlines()[-1])
 
-    def test_rewrites_blocks_and_passes(self):
+    def test_rewrites_and_passes(self):
         r = self.run_plugin({"command": "npm test", "workdir": "app", "yieldMs": 10000})
         self.assertEqual(r["hooks"], [["before_tool_call", {"matcher": ["exec"]}]])
         self.assertEqual(r["out"], {"params": {"command": HOW + " run --to-stderr -- npm test", "workdir": "app",
                                                "yieldMs": 10000}})
         self.assertIsNone(self.run_plugin({"command": "ls -la"})["out"])
-        r = self.run_plugin({"command": "for f in a; do pytest; done"})
-        self.assertTrue(r["out"]["block"])
-        self.assertIn("studio_lock", r["out"]["blockReason"])
+        for cmd in ("for f in a; do pytest; done", "npm test | tail -5", "cd app; npm test"):
+            self.assertIsNone(self.run_plugin({"command": cmd})["out"], cmd)     # passed through, never blocked
         for host in ({"host": "sandbox"}, {"host": "node"}, {"node": "mac-mini"}):
             self.assertIsNone(self.run_plugin(dict({"command": "npm test"}, **host))["out"], host)
         self.assertIn("command", self.run_plugin({"command": "npm test", "host": "gateway"})["out"]["params"])
