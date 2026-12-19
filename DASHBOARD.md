@@ -86,7 +86,7 @@ Choices saved before the four tabs get their new names by themselves):
   handle). Only you can do this, never an agent. Click **Let me reorder** (or just make the move): a Studio Lock box
   opens on your own screen, the same Yes or No box as the switch, with No the default, and names two words the page
   shows next to the button at that moment. Click Yes only if the words match and you just clicked on the page. That
-  one page may then reorder the line and save its settings until you close or reload it (a
+  one page may then reorder the line, set project priorities and save its settings until you close or reload it (a
   reload, another tab or another browser asks again, with one click); the move or save you were making goes through
   without doing it again. No, or no answer within 2 minutes, changes nothing, and the page can't ask again for a
   minute. Only one box opens at a time: if a box you didn't ask for is already open, click No there. Nothing is ever
@@ -97,6 +97,16 @@ Choices saved before the four tabs get their new names by themselves):
   move is a nudge (Studio Lock puts the job ahead and learns from it, like `priority nudge`); in My order your order is
   the line. High and Urgent jobs, and jobs that waited over 30 minutes, still go first. It changes the order only,
   saved in your signed priorities file.
+- **Project priorities:** under the line, every project that used Studio Lock in the last 7 days (and any you set),
+  each with Low, Normal, High or Urgent, Normal by default. High and Urgent jobs go ahead of lower ones when both are
+  waiting, and a lower job may pause (never stop) to make room; Low jobs wait behind Normal ones. A project is the
+  folder its jobs run in (the git project's folder), else the folder in an `agent@folder` owner, else a bare owner
+  name, with your `owner_aliases` applied, in any letter case: so `antigravity@schoolopex`, `claude@schoolopex` and
+  jobs run in that folder are one project. Changing a level needs the same Yes as reordering; it is kept in the signed
+  priorities file (`projects`), applies to every job of the project, shows on each waiting job ("project NAME: High")
+  and in its priority reason, and is logged and audited as yours. `priority show` lists them by the same names.
+  An agent chooses its folder and owner name, so which jobs carry a project's name is the agents' to say; the level
+  is yours alone.
 - **Tooltips:** hover over, or move the keyboard focus to, any button, view, card heading, number or pill for a
   short explanation. Screen readers read the same text.
 - **Phone link:** off, or on with how many phones are paired. "Pair a phone" works on a dashboard started with

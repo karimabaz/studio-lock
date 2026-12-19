@@ -1,7 +1,8 @@
-"""One click to reorder (Dec 19, 2026). "Let me reorder" (and the first move,
+"""One click to reorder, and project priorities on the dashboard (Dec 19, 2026). "Let me reorder" (and the first move,
 saving the page's settings or a project's priority) asks the person with the native Studio Lock box that names the
 two words the page shows; Yes lets that one page session reorder until it closes. No box opens in a test: the box is
-a stand-in (Box). Run: python -m unittest discover tests."""
+a stand-in (Box). Project priorities live in the signed priorities file and apply to every job of a project, whatever
+its owner string. Run: python -m unittest discover tests."""
 import json
 import os
 import re
@@ -161,6 +162,8 @@ class OneClick(Click):
         self.assertEqual(self.call("/api/order", {"keys": names[::-1]}, mine)[0], 403)
         self.assertEqual(self.call("/api/settings", {"views": ["overview"], "cards": [], "density": "roomy",
                                                      "theme": "dark"}, mine)[0], 403)
+        self.assertEqual(self.call("/api/projects", {"project": "one", "level": "urgent"}, mine)[0], 403)
+        self.assertEqual(sl.load_priorities()["data"].get("projects"), None)
 
     def test_bad_words_an_unknown_session_and_the_lockdown_open_no_box(self):
         b = self.box(say=True)
@@ -174,6 +177,7 @@ class OneClick(Click):
 
     def test_a_phone_page_cant_use_the_new_routes(self):
         self.assertNotIn("/api/reorder/ask", sl.DASH_REMOTE_POST)
+        self.assertNotIn("/api/projects", sl.DASH_REMOTE_POST + sl.DASH_REMOTE_GET)
         b = self.box(say=True)
         port = free_port()
         srv = sl.dashboard_server(sl.config_path(), port, TOKEN, {"on": False}, remote={"addr": "127.0.0.1"},
@@ -183,7 +187,8 @@ class OneClick(Click):
         self.addCleanup(srv.shutdown)
         import urllib.error
         import urllib.request
-        for route, body in (("/api/reorder/ask", {"words": WORDS}),):
+        for route, body in (("/api/reorder/ask", {"words": WORDS}), ("/api/projects", {"project": "x",
+                                                                                         "level": "high"})):
             req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, route), data=json.dumps(body).encode(),
                                          headers={"origin": "http://127.0.0.1:%d" % port, "host": "127.0.0.1:%d" % port,
                                                   "content-type": "application/json", "x-studio-device": "d" * 40},
@@ -226,7 +231,7 @@ class Launch(Click):
         for gone in ("type them into that window", "open Studio Lock reorder (see Let me reorder", "To change these, "
                      "open Studio Lock reorder", "Shows how to open a page that may reorder"):
             self.assertNotIn(gone, page)
-        js = page[page.index("let asking = null"):page.index("function row(text, detail")]
+        js = page[page.index("let asking = null"):page.index("/* project priorities")]
         self.assertIn("no_screen", js)
         self.assertNotIn("terminal", js.replace('d.error === "no_screen"', ""))
         self.assertIn("terminal", sl.REORDER_NO_SCREEN)
@@ -265,6 +270,91 @@ class LinuxScreen(unittest.TestCase):
         got = self.run_with("Display=3\n", way, "WAYLAND_DISPLAY=../../tmp/sock\nDISPLAY=evil.example:0\n")
         self.assertEqual(got["WAYLAND_DISPLAY"], "wayland-0")
         self.assertNotIn("DISPLAY", got)
+
+
+SOX = [("antigravity@schoolopex", "SchoolOpEx"), ("claude@schoolopex", None), ("SchoolOpEx", None),
+       ("codex@schoolopex", "schoolopex")]
+
+
+class Projects(Click):
+    def history(self, rows):
+        with open(os.path.join(self.home, "history.jsonl"), "a", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        sl._DASH_ROWS.clear()
+
+    def seed(self):
+        rows = []
+        for i, (owner, project) in enumerate(SOX + [("a@tidepool", "Tidepool")]):
+            rows.append(dict({"kind": "released", "time": ago(600 + i), "owner": owner, "job": "build",
+                              "type": "build", "held_minutes": 3, "outcome": "ok"},
+                             **({"project": project} if project else {})))
+        self.history(rows)
+
+    def grant(self):
+        mine = self.session()
+        self.box(say=True)
+        self.assertEqual(self.ask(mine)[0], 200)
+        return mine
+
+    def test_one_project_whatever_its_owner_strings(self):
+        self.seed()
+        names = [p["name"] for p in self.call("/api/projects")[1]["projects"]]
+        self.assertEqual(sorted(n.casefold() for n in names), ["schoolopex", "tidepool"])
+        for owner, project in SOX:
+            self.assertEqual(sl.project_key(sl.project_name({"owner": owner, "project": project})), "schoolopex")
+
+    def test_a_change_needs_the_persons_yes_applies_to_every_owner_and_is_logged(self):
+        self.seed()
+        mine = self.session()
+        self.assertEqual(self.call("/api/projects", {"project": "schoolopex", "level": "high"}, mine)[0], 403)
+        mine = self.grant()
+        code, got = self.call("/api/projects", {"project": "schoolopex", "level": "high"}, mine)
+        self.assertEqual(code, 200, got)
+        data = sl.load_priorities()["data"]
+        self.assertEqual(list(data["projects"].values()), ["high"])
+        for owner, project in SOX:
+            lvl, src = sl.level_of({"owner": owner, "project": project, "job": "x"}, {"data": data})
+            self.assertEqual(lvl, "high")
+            self.assertIn("set by you", src)
+            self.assertEqual(sl.person_level({"owner": owner, "project": project, "job": "x"}, {"data": data}),
+                             "high")
+        self.assertEqual(sl.level_of({"owner": "a@tidepool", "project": "Tidepool"}, {"data": data})[0], "normal")
+        logged = [r for r in self.lines("history.jsonl") if r.get("kind") == "priority" or r.get("event") ==
+                  "priority"]
+        self.assertTrue(any(r.get("by") == "person" and "becomes high" in r.get("what", "") for r in logged))
+        self.assertTrue(any("becomes high" in a.get("what", "") and a.get("by") == "the person"
+                            for a in self.lines("audit.jsonl")))
+        self.assertEqual(self.call("/api/projects", {"project": "SCHOOLOPEX", "level": "normal"}, mine)[0], 200)
+        self.assertNotIn("projects", sl.load_priorities()["data"])
+        self.assertEqual(self.call("/api/projects", {"project": "nothing here", "level": "high"}, mine)[0], 404)
+        self.assertEqual(self.call("/api/projects", {"project": "Tidepool", "level": "huge"}, mine)[0], 400)
+
+    def test_a_projects_level_changes_the_order(self):
+        self.seed()
+        q = [waiting("a@tidepool", "first", 900, project="Tidepool", waiting_on_purpose=False),
+             waiting("claude@schoolopex", "second", 60, waiting_on_purpose=False)]
+        before = [x[0]["job"] for x in sl.ranked(q, {"data": {}}, None, {})]
+        pr = {"data": {"projects": {"SchoolOpEx": "urgent"}}}
+        after = [x[0]["job"] for x in sl.ranked(q, pr, None, {})]
+        self.assertEqual((before, after), (["first", "second"], ["second", "first"]))
+        self.assertEqual(sl.LEVEL_WEIGHT[sl.level_of(q[1], pr)[0]], sl.LEVEL_WEIGHT["urgent"])
+        self.board(queue=q)
+        sl.save_priorities(pr["data"])
+        w = {j["job"]: j for j in self.call("/api/status", session=self.session())[1]["waiting"]}
+        self.assertEqual((w["second"]["project"].casefold(), w["second"]["project_level"]), ("schoolopex", "urgent"))
+        self.assertIn("project", w["second"]["priority"])
+
+    def test_the_cli_shows_projects_by_the_pages_names_and_refuses_an_agent(self):
+        self.seed()
+        sl.save_priorities({"projects": {"SchoolOpEx": "high"}})
+        code, out = self.cli("priority", "show")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"project\s+SchoolOpEx\s+high")
+        self.assertRegex(out, r"project\s+Tidepool\s+normal")
+        code, out = self.cli("priority", "set", "project", "Tidepool", "urgent", env={"CLAUDECODE": "1"})
+        self.assertNotEqual(code, 0)
+        self.assertEqual(sl.load_priorities()["data"]["projects"], {"SchoolOpEx": "high"})
 
 
 if __name__ == "__main__":

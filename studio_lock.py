@@ -7846,7 +7846,8 @@ def snapshot(cfg, offers=False, quick=False):
     def waiting_job(i, q, sc, parts):
         return dict(job(q, True), position=i + 1, name=handle(q), score=round(sc, 1), priority=explain(parts),
                     why=WHY_WORDS.get(q.get("why"), q.get("why")) if isinstance(q.get("why"), str) else None,
-                    level=level_of(q, pr)[0], parts=[{"why": w, "points": round(p, 1)} for w, p in parts])
+                    level=level_of(q, pr)[0], parts=[{"why": w, "points": round(p, 1)} for w, p in parts],
+                    project=project_name(q), project_level=(project_level(q, pr["data"]) or (None, "normal"))[1])
     devices = []
     held = {n for h in b["holds"] for n in (h.get("resources") or [])}
     named = dict({n: {"note": BUILTIN.get(n) or ("Network port %d." % port_of(n) if port_of(n) else "")}
@@ -8390,6 +8391,58 @@ def dashboard_reorder(keys, moved=None):
         return 503, {"error": str(e)}
 
 
+LEVEL_SAYS = {"low": "its jobs wait behind Normal ones", "normal": "the usual order",
+              "high": "its jobs go ahead of Normal and Low ones when both are waiting",
+              "urgent": "its jobs go ahead of every lower one when both are waiting"}
+
+
+def dashboard_projects():
+    """The Overview's project priorities: each recent project with its level (Normal unless the person set one)."""
+    pr = load_priorities()
+    return {"projects": [{"name": n, "level": lvl} for n, lvl in recent_projects(pr["data"])],
+            "levels": list(LEVELS), "says": LEVEL_SAYS, "ignored": pr["ignored"]}
+
+
+def dashboard_project_level(body):
+    """(code, JSON) for the person setting one project's level on the dashboard. Only a page the person granted
+    (dashboard_server checks it: their Yes in the Studio Lock box) gets here; an agent never can. Normal takes the
+    setting away. Kept in the signed priorities file under its lock, in "projects" (read by level_of, so the level
+    applies to every job of the project, whatever its owner string), logged and audited as the person's like
+    `priority set`."""
+    ok = isinstance(body, dict) and set(body) == {"project", "level"}
+    name, lvl = (body.get("project"), body.get("level")) if ok else (None, None)
+    if not isinstance(name, str) or lvl not in LEVELS or not 0 < len(name) <= PROJECT_NAME_MAX * 2:
+        return 400, json.dumps({"error": "project is a project's name from the list, level is low, normal, high "
+                                         "or urgent"})
+    if lockdown():
+        return 409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}'
+    try:
+        with priorities_lock():
+            d = json.loads(json.dumps(load_priorities()["data"]))
+            known = {project_key(n): n for n, _ in recent_projects(d)}
+            k = project_key(name)
+            if k not in known:
+                return 404, '{"error":"no such project lately; reload the page"}'
+            shown = known[k]
+            projects = {n: v for n, v in (d.get("projects") or {}).items() if project_key(n) != k and v in LEVELS}
+            if lvl != "normal":
+                projects[shown] = lvl
+            if projects:
+                d["projects"] = projects
+            else:
+                d.pop("projects", None)
+            save_priorities(d)
+    except BoardError as e:
+        return 503, json.dumps({"error": "%s; try again in a moment" % e})
+    except OSError as e:
+        return 507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)})
+    what = "project %s becomes %s" % (shown, lvl)
+    log_event("priority", action="set", what=what, by="person", project=shown, level=lvl)
+    audit("setting", "priority: %s (on the dashboard)" % what, by="the person")
+    return 200, json.dumps({"done": "%s is now %s: %s." % (shown, lvl.capitalize(), LEVEL_SAYS[lvl]),
+                            "project": shown, "level": lvl})
+
+
 def _dashboard_reorder(b, keys, moved):
     pr = load_priorities()
     line = [handle(q) for q, _, _ in ranked(b["queue"], pr, planner_knowledge(), week_hours() if b["queue"] else {})]
@@ -8748,8 +8801,8 @@ PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe Studio Lock page that
 
 REORDER_QUESTION = ("Let this Studio Lock page reorder the line?\n\nThe Studio Lock page that asked shows the words "
                     "\"%s\". Click Yes only if the page you just clicked on shows these same two words.\n\nYes lets "
-                    "that one page move waiting jobs in the line and save its settings, until you close or reload "
-                    "it. Agents can't.\n\nClick No if you didn't just click on the Studio "
+                    "that one page move waiting jobs in the line, set your project priorities and save its settings, "
+                    "until you close or reload it. Agents can't.\n\nClick No if you didn't just click on the Studio "
                     "Lock page, or the words differ.")
 REORDER_NO_SCREEN = ("No Studio Lock box can open on this computer's screen (no desktop session here, for example over "
                      "SSH). To reorder, run this in your own terminal; it asks you to type the words its page shows:")
@@ -8940,6 +8993,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
             if route == "/api/settings":
                 return self.send(200, json.dumps(dashboard_settings()))
+            if route == "/api/projects":                # the project priorities (this computer's page only)
+                return self.send(200, json.dumps(dashboard_projects()))
             if route == "/api/phone":
                 got = phone.view(self.headers.get("x-studio-pairing")) if phone is not None else {}
                 return self.send(200, json.dumps(dict(got, web=phone_web_view())))
@@ -9028,10 +9083,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(403, '{"error":"not_paired"}')
             elif self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
                                    "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget",
-                                   "/api/reorder/ask") or not keyed(self.headers):
+                                   "/api/reorder/ask", "/api/projects") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            if self.path in ("/api/settings", "/api/order") and not may_reorder(self.headers):
-                #                        the order and the page's choices: the person's.
+            if self.path in ("/api/settings", "/api/order", "/api/projects") and not may_reorder(self.headers):
+                #                        the order, the project priorities and the page's choices: the person's.
                 #                        The page asks with the box (/api/reorder/ask), then sends this again
                 return self.send(403, '{"error":"person","text":"Click Let me reorder (or make the change again) '
                                       'and click Yes in the Studio Lock box on your screen."}')
@@ -9054,6 +9109,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(*self.web_pair(body))
             if self.path == "/api/reorder/ask":         # "Let me reorder": the person says Yes in the box
                 return self.send(*self.reorder_ask(body))
+            if self.path == "/api/projects":            # a project's priority (granted sessions only, above)
+                return self.send(*dashboard_project_level(body))
             if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
                 gone = body.get("device") if isinstance(body, dict) else None
                 if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
@@ -9190,7 +9247,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return 409, '{"error":"lockdown","text":"The glass is broken: run studio_lock restore in a terminal."}'
             if not sessions.grant(sid):                 # the page closed or was stopped meanwhile
                 return 409, '{"error":"session","text":"This page closed meanwhile. Reload it and try again."}'
-            audit("setting", "a dashboard page may reorder the line until it closes",
+            audit("setting", "a dashboard page may reorder the line and set project priorities until it closes",
                   by="the person, who clicked Yes in a Studio Lock box naming that page's words")
             log_event("dashboard", action="reorder_granted", by="the person, confirmed on screen", port=port)
             return 200, '{"granted":true}'
@@ -15870,14 +15927,100 @@ def level_of(q, pr):
             (rb - now()).total_seconds() / 60 - float(q.get("expected_minutes") or 0)) < 60:
         return LEVELS[min(LEVELS.index(d["ready_by"]), LEVELS.index("high"))], READY_BY_WHY   # an agent picks the
         #                                                                       time: never Urgent from that alone
-    for kind, val in (("owners", q.get("owner")), ("types", q.get("type"))):
-        lvl = (d.get(kind) or {}).get(val)
-        if lvl in LEVELS:
-            return lvl, "%s %s, set by you" % (kind[:-1], val)
+    lvl = (d.get("owners") or {}).get(q.get("owner"))
+    if lvl in LEVELS:
+        return lvl, "owner %s, set by you" % q.get("owner")
+    got = project_level(q, d)
+    if got:
+        return got[1], "project %s, set by you" % got[0]
+    lvl = (d.get("types") or {}).get(q.get("type"))
+    if lvl in LEVELS:
+        return lvl, "type %s, set by you" % q.get("type")
     for span, lvl in sorted((d.get("hours") or {}).items()):
         if lvl in LEVELS and _hours_match(span, now().hour):
             return lvl, "hours %s, set by you" % span
     return "normal", None
+
+
+PROJECT_NAME_MAX = 60
+PROJECTS_SHOWN = 40             # the dashboard lists at most this many projects (the most recent first)
+
+
+def project_name(r):
+    """The project a job belongs to (a waiting job, a booking or a history row), by the name the dashboard shows,
+    or None. One rule everywhere (the page's list, the line, `priority show`, level_of):
+      1. the folder its job ran in: the "project" field Studio Lock records itself (project_of: the git project's
+         folder), so every agent and owner string working in one project is one project;
+      2. else the folder after @ in an agent@folder owner (antigravity@schoolopex: schoolopex);
+      3. else a bare owner (an app's or project's name, set through STUDIO_LOCK_OWNER, or the internal kit's "app").
+    The person's owner_aliases then give it its shown name, so folders sharing one alias are one project, and names
+    are the same project in any letter case (project_key). An agent chooses its folder and owner string, as it always
+    chose the owner that the "owners" setting reads: a project's level is the person's, but which jobs carry a
+    project's name is the agents' to say."""
+    if not isinstance(r, dict):
+        return None
+    p = r.get("project")
+    if isinstance(p, str) and p.strip():
+        name = shown_project(p.strip())
+    else:
+        o = r.get("owner") if r.get("owner") is not None else r.get("app")
+        if not isinstance(o, str) or not o.strip():
+            return None
+        _, at, folder = o.strip().partition("@")
+        name = shown_project(folder.strip()) if at and folder.strip() else shown_owner(o.strip())
+    name = " ".join(str(name or "").split())[:PROJECT_NAME_MAX]
+    return name if name and all(ord(c) >= 32 for c in name) else None
+
+
+def project_key(name):
+    return " ".join(str(name or "").split()).casefold()
+
+
+def project_level(q, data):
+    """(the project's shown name, its level) when the person set one for this job's project, else None."""
+    projects = (data or {}).get("projects") or {}
+    if not isinstance(projects, dict) or not projects:
+        return None
+    name = project_name(q)
+    if not name:
+        return None
+    k = project_key(name)
+    for key, lvl in projects.items():
+        if lvl in LEVELS and project_key(key) == k:
+            return key, lvl
+    return None
+
+
+def recent_projects(data=None, days=7):
+    """[(shown name, level)] for the projects that used Studio Lock lately (the history of the last `days` days and
+    the board now), most recent first, at most PROJECTS_SHOWN of them, then every other project the person set a
+    level for (so a setting never hides). A project shows under the spelling seen last; one set by the person keeps
+    the person's."""
+    data = data if data is not None else load_priorities()["data"]
+    seen = collections.OrderedDict()                    # project_key: shown name, the newest last
+
+    def note(r):
+        name = project_name(r)
+        if name:
+            seen.pop(project_key(name), None)
+            seen[project_key(name)] = name
+    try:
+        rows = _dash_rows(days)
+    except Exception:
+        rows = []
+    for r in rows:
+        if isinstance(r, dict) and r.get("kind") in ("busy", "claimed", "released"):
+            note(r)
+    try:
+        b = board_now()
+        for x in list(b.get("holds") or []) + list(b.get("queue") or []):
+            note(x)
+    except Exception:
+        pass
+    set_ = {project_key(k): (k, v) for k, v in ((data or {}).get("projects") or {}).items() if v in LEVELS}
+    out = [set_.get(k, (name, "normal")) for k, name in reversed(list(seen.items()))][:PROJECTS_SHOWN]
+    have = {project_key(n) for n, _ in out}
+    return out + [x for k, x in sorted(set_.items()) if k not in have]
 
 
 def nudge_strengths(data):
@@ -17097,6 +17240,11 @@ def priority_command(a):
         for kind in ("jobs", "owners", "types", "hours"):
             for k, v in sorted((d.get(kind) or {}).items()):
                 print("  %-6s %-30s %s" % (kind[:-1], k, v))
+        projects = recent_projects(d)
+        if projects:
+            print("  Project priorities (by the names the dashboard shows; Normal unless you set one):")
+            for k, v in projects:
+                print("  %-7s %-29s %s" % ("project", k, v))
         if d.get("ready_by"):
             print("  jobs within an hour of their ready-by time: %s" % d["ready_by"])
         for k, v in sorted((d.get("sizes") or {}).items()):
@@ -17123,6 +17271,21 @@ def priority_command(a):
             key = a.rest[0]
             what = "job %s is booked at %g GB of memory, whatever its estimate" % (key, gb)
             apply = lambda: d.setdefault("sizes", {}).update({key: gb})
+        elif kind == "project":
+            if len(a.rest) != 2 or a.rest[1] not in LEVELS or not project_key(a.rest[0]) or \
+                    len(a.rest[0]) > PROJECT_NAME_MAX:
+                sys.exit("studio_lock: priority set project NAME LEVEL (low, normal, high or urgent; the name as "
+                         "`priority show` or the dashboard shows it)")
+            key, lvl = " ".join(a.rest[0].split()), a.rest[1]
+            what = "project %s becomes %s" % (key, lvl)
+
+            def apply():
+                ps = {n: v for n, v in (d.get("projects") or {}).items() if project_key(n) != project_key(key)}
+                if lvl != "normal":
+                    ps[key] = lvl
+                d["projects"] = ps
+                if not ps:
+                    d.pop("projects")
         else:
             if len(a.rest) != 2 or a.rest[1] not in LEVELS:
                 sys.exit("studio_lock: priority set %s KEY LEVEL (low, normal, high or urgent)" % kind)
@@ -17140,6 +17303,11 @@ def priority_command(a):
                 d.pop("ready_by", None)
             elif a.kind == "size":
                 (d.get("sizes") or {}).pop(a.rest[0] if a.rest else "", None)
+            elif a.kind == "project":
+                k = project_key(a.rest[0] if a.rest else "")
+                d["projects"] = {n: v for n, v in (d.get("projects") or {}).items() if project_key(n) != k}
+                if not d["projects"]:
+                    d.pop("projects")
             else:
                 (d.get({"job": "jobs", "owner": "owners", "type": "types", "hours": "hours"}[a.kind]) or {}).pop(
                     a.rest[0] if a.rest else "", None)
@@ -30770,6 +30938,7 @@ def main(argv=None):
                             "show                         the settings, and what your nudges taught\n"
                             "set job|owner|type KEY LEVEL a level for a job (its [name] or ticket), an owner or a type\n"
                             "                             (an owner or type level applies to any job that names it)\n"
+                            "set project NAME LEVEL       a level for every job of a project, as the dashboard names it\n"
                             "set hours 22-6 LEVEL         a level for jobs waiting in those hours\n"
                             "set ready-by LEVEL           a level for jobs within an hour of their ready-by time\n"
                             "set size NAME GB             pin a waiting job's memory size (wins over every estimate)\n"
@@ -31049,8 +31218,9 @@ def main(argv=None):
     if a.cmd == "priority":
         w = list(a.words)
         a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)
-        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "type", "hours", "ready-by", "size"):
-            ap.error("priority %s takes job, owner, type, hours, ready-by or size" % a.action)
+        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "project", "type", "hours", "ready-by",
+                                                            "size"):
+            ap.error("priority %s takes job, owner, project, type, hours, ready-by or size" % a.action)
         if a.action == "mode" and a.value not in ("auto", "my-order"):
             ap.error("priority mode auto or my-order")
         if a.action == "stuck-after" and not (a.value == "off" or re.match(r"^\d+(\.\d+)?$", a.value or "")):
@@ -31450,6 +31620,10 @@ nav .gear { margin-left: auto; }
 .cmd button { border: 0; border-radius: 9px; padding: 6px 12px; min-height: 36px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
 .note { color: var(--soft); font-size: 14px; margin-top: 10px; }
 .split { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+.projprio { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
+.projprio h3 { margin: 0 0 2px; font-size: 16px; }
+.projprio .rows > li { align-items: center; }
+.projprio select { font: inherit; font-size: 15px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card, transparent); color: inherit; cursor: pointer; min-height: 36px; }
 dialog { border: 1px solid var(--line); border-radius: 20px; padding: 0; max-width: min(560px, calc(100vw - 24px)); width: 100%; background: var(--surface); color: var(--ink); box-shadow: 0 30px 80px -30px rgba(0, 0, 0, .6); }
 dialog::backdrop { background: rgba(8, 14, 17, .55); }
 dialog .in { padding: 22px; display: grid; gap: 12px; }
@@ -31758,8 +31932,14 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
     <section class="card linecard" data-card="line" aria-labelledby="h-queue">
       <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><span class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line."></span></div>
       <p class="lede" id="queue-how">In the order they start, and why each one waits.</p>
-      <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Lets this page reorder the line. A Studio Lock box opens on your screen; click Yes there. Only you can; agents can't.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
+      <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Lets this page reorder the line and set project priorities. A Studio Lock box opens on your screen; click Yes there. Only you can; agents can't.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
       <ol class="line" id="queue"></ol>
+      <div class="projprio" id="proj-box" hidden>
+        <h3 id="h-proj" data-tip="How each project's jobs are ordered when they wait. Normal unless you change it. Agents can't change these.">Project priorities</h3>
+        <p class="note" id="proj-how">High and Urgent jobs go ahead of lower ones when both are waiting, and a lower job may pause (never stop) to make room. Low jobs wait behind Normal ones.</p>
+        <ul class="rows" id="proj-list"></ul>
+        <p class="note" id="proj-msg" role="status" aria-live="polite"></p>
+      </div>
     </section>
     <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev" data-tip="Devices and tools only one job can use at a time, and who holds each one.">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
     <section class="card" data-card="agents" aria-labelledby="h-agents"><h2 id="h-agents" data-tip="AI agent sessions on this computer and what each is doing: working, waiting for you, done or ended.">Agents <span id="agents-n"></span></h2><ul class="rows" id="agents"></ul></section>
@@ -32114,6 +32294,7 @@ function renderQueue(s) {
     p.append(el("b", null, "Why it waits: "), whyText(j));
     meta.append(el("span", null, "waiting " + mins(j.minutes)), el("span", null, "needs " + needs(j)));
     if (j.lane === "overnight") meta.append(el("span", null, "overnight lane"));
+    if (j.project) meta.append(el("span", null, "project " + j.project + ": " + cap(j.project_level || "normal")));
     if (j.priority) meta.append(el("span", null, "priority: " + j.priority));
     body.replaceChildren(top, el("p", "what", j.job), p, meta);
     if (ol.children[i] !== li) ol.insertBefore(li, ol.children[i] || null);
@@ -32195,7 +32376,7 @@ function askReorder(say) {
   asking = (async () => {
     try {
       const r = await post("/api/reorder/ask", { words }), d = await r.json().catch(() => ({}));
-      if (r.ok) { m.textContent = ""; toast("Done: this page may reorder the line until you close or reload it."); await tick(); return true; }
+      if (r.ok) { m.textContent = ""; toast("Done: this page may reorder and set project priorities until you close or reload it."); await tick(); return true; }
       if (d.error === "no_screen") m.replaceChildren(d.text + " ", cmdBox(d.how, "the reorder command"));
       else m.textContent = d.error === "no" ? "Nothing changed: the box on your screen said No, or got no answer." : d.error === "cooldown" ? "Nothing changed: you said No a moment ago. Try again in " + d.seconds + " seconds." : d.error === "asking" ? "Nothing changed: another Studio Lock box is already open on your screen, and it isn't from this click. Click No there, then try again." : "Nothing changed. " + (d.text || "Is Studio Lock still running?");
       return false;
@@ -32215,6 +32396,37 @@ if (!REMOTE && location.hash === "#reorder") {   /* opened by the Studio Lock re
   setTimeout(() => { $("reorder-box").hidden = false; $("h-queue").scrollIntoView({ block: "start" }); $("reorder-step").textContent = "Click Let me reorder, then Yes in the box on your screen."; $("reorder-ask").focus(); }, 300);
 }
 
+/* project priorities: each project that used Studio Lock lately, Normal unless the person changed it */
+let projLast = 0;
+async function loadProjects(force) {
+  if (REMOTE || (!force && Date.now() - projLast < 60000)) return;
+  projLast = Date.now();
+  try {
+    const r = await api("/api/projects"); if (!r.ok) return;
+    const d = await r.json(), box = $("proj-box");
+    box.hidden = !d.projects.length;
+    list($("proj-list"), d.projects, (x) => {
+      const li = el("li"), sel = el("select");
+      sel.setAttribute("aria-label", "Priority of " + x.name); sel.dataset.tip = "Low, Normal, High or Urgent for every job of " + x.name + ", whichever AI runs it.";
+      for (const lv of d.levels) { const o = el("option", null, cap(lv)); o.value = lv; o.selected = lv === x.level; sel.append(o); }
+      sel.addEventListener("change", () => setProject(x.name, sel.value, x.level, sel));
+      li.append(el("span", "n", x.name), sel, el("span", "d", d.says[x.level] || ""));
+      return li;
+    }, "No projects yet.");
+  } catch (e) { /* the dashboard is gone; the pulse says so */ }
+}
+async function setProject(name, level, was, sel, asked) {
+  const m = $("proj-msg");
+  try {
+    const r = await post("/api/projects", { project: name, level }), d = await r.json().catch(() => ({}));
+    if (r.status === 403 && d.error === "person" && !asked) {
+      if (await askReorder(m)) return setProject(name, level, was, sel, true);
+      sel.value = was; return;
+    }
+    if (!r.ok) { sel.value = was; m.textContent = "Not changed: " + (d.error || "that didn't work") + "."; return; }
+    m.textContent = ""; toast(d.done); loadProjects(true); tick();
+  } catch (e) { sel.value = was; m.textContent = "Not changed. Is Studio Lock still running?"; }
+}
 
 function row(text, detail, when, cls) {
   const li = el("li"); li.append(el("span", "n" + (cls ? " " + cls : ""), text), el("span", "when-t", when || ""));
@@ -32923,9 +33135,10 @@ pollPhone();
 layout();
 tips();
 tick();
+loadProjects(true);
 let n = 0;
 let hid = 0;
-setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); if ((view === "insights" || view === "recommendations") && ++n % 15 === 0) loadInsights(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
+setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); loadProjects(false); if ((view === "insights" || view === "recommendations") && ++n % 15 === 0) loadInsights(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 </script>
 </body>
