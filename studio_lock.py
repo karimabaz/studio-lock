@@ -19393,11 +19393,13 @@ def insights_intake(rows):
     layers, agents, unused, unused_by = {}, {}, 0.0, {}
     ovn = {"runs": 0, "old_unused_gb_hours": 0.0, "new_unused_gb_hours": 0.0, "old_under_runs": 0,
            "new_under_runs": 0}
-    shares = []
+    shares, with_form, with_est = [], 0, 0
     for r in rows:
         if r.get("kind") != "released" or not r.get("owner"):
             continue
         peak, held = _row_peak(r), _num(r.get("held_minutes"))
+        if held is None and _num(r.get("wall_seconds")) is not None:    # a run measured by its wall clock only
+            held = _num(r.get("wall_seconds")) / 60
         who = r.get("agent") or "unknown"
         if _num(r.get("peak_share")) is not None:
             shares.append(float(r["peak_share"]))
@@ -19408,6 +19410,8 @@ def insights_intake(rows):
             unused_by[who] = unused_by.get(who, 0.0) + gbh
         est = r.get("intake_est") if isinstance(r.get("intake_est"), dict) else {}
         form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
+        with_form += 1 if form else 0
+        with_est += 1 if est else 0
         if peak is not None and peak > 0.05 and est:
             pairs = dict((k, v) for k, v in (est.get("layers") or {}).items() if _num(v) is not None)
             pairs.update({x: est[y] for x, y in (("blend", "gb"), ("old", "old_gb")) if _num(est.get(y)) is not None})
@@ -19420,18 +19424,22 @@ def insights_intake(rows):
                 for k, x in (("old", est["old_gb"]), ("new", est["gb"])):
                     ovn["%s_unused_gb_hours" % k] += max(0.0, float(x) - peak) * held / 60
                     ovn["%s_under_runs" % k] += 1 if float(x) < peak - 1e-9 else 0
-        a = agents.setdefault(who, {"mem": [], "minutes": []}) if form else None
+        a = agents.setdefault(who, {"mem": [], "minutes": [], "gpu": []}) if form else None
         if a is not None and peak is not None and (_num(form.get("mem_gb")) or 0) > 0:
             a["mem"].append(peak / float(form["mem_gb"]))
         if a is not None and held is not None and (_num(form.get("minutes")) or 0) > 0:
             a["minutes"].append(held / float(form["minutes"]))
+        gpu_used = _num(r.get("peak_gpu_mb"))
+        if a is not None and gpu_used is not None and (_num(form.get("gpu_mem_gb")) or 0) > 0:
+            a["gpu"].append(gpu_used / 1024 / float(form["gpu_mem_gb"]))
     by_layer = {k: {"runs": len(v["err"]), "median_error_pct": r1(quantile(v["err"], 0.5)),
                     "under_share": round(v["under"] / len(v["err"]), 3)} for k, v in sorted(layers.items()) if v["err"]}
     by_agent = {k: {"mem_claims": len(v["mem"]), "mem_actual_to_claimed": med(v["mem"]),
                     "mem_claimed_under_share": round(sum(1 for x in v["mem"] if x > 1.0) / len(v["mem"]), 3)
                     if v["mem"] else None, "minutes_claims": len(v["minutes"]),
-                    "minutes_actual_to_claimed": med(v["minutes"])}
-                for k, v in sorted(agents.items()) if v["mem"] or v["minutes"]}
+                    "minutes_actual_to_claimed": med(v["minutes"]), "gpu_claims": len(v["gpu"]),
+                    "gpu_actual_to_claimed": med(v["gpu"])}
+                for k, v in sorted(agents.items()) if v["mem"] or v["minutes"] or v["gpu"]}
     blocked, claims_held = {}, {}
     for r in rows:
         if r.get("kind") != "claimed" or r.get("blocking") not in ("step", "project"):
@@ -19450,6 +19458,7 @@ def insights_intake(rows):
     for x in ("old_unused_gb_hours", "new_unused_gb_hours"):
         ovn[x] = r1(ovn[x])
     return {"estimate_accuracy": {"by_layer": by_layer, "by_agent": by_agent},
+            "runs_with_form": with_form, "runs_with_estimate": with_est,
             "old_vs_new": ovn, "booked_unused_gb_hours": {"total": r1(unused), "by_agent": {
                 k: r1(v) for k, v in sorted(unused_by.items())}},
             "blocked_minutes": {"by_project": {k: {"step": r1(v["step"]), "project": r1(v["project"]), "jobs": v["jobs"]}
@@ -31760,7 +31769,7 @@ paint();
 * { box-sizing: border-box; }
 html { background: var(--paper); color: var(--ink); font-family: var(--font); font-size: 16px; line-height: 1.45;
   -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
-body { margin: 0 auto; padding: 24px clamp(14px, 4vw, 48px) 48px; max-width: 1280px; }
+body { margin: 0 auto; padding: 24px clamp(14px, 4vw, 48px) 48px; max-width: 1680px; }
 h1, h2, h3, p { margin: 0; }
 button { font: inherit; color: inherit; }
 :focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; border-radius: 10px; }
@@ -32001,10 +32010,23 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 .phonecard .rows button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; padding: 4px 12px; min-height: 36px; cursor: pointer; font-weight: 650; font-size: 13px; }
 
 /* Insights */
-.ins { display: grid; gap: var(--gap); grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+/* the cards reflow with the window (Dec 19): as many columns as fit, at least 360px each, one on a phone */
+.ins { display: grid; gap: var(--gap); grid-template-columns: repeat(auto-fit, minmax(min(100%, max(380px, calc(50% - var(--gap)))), 1fr)); align-items: start; }
 .ins > * { min-width: 0; }
 .ins > .wide { grid-column: 1 / -1; }
-@media (max-width: 960px) { .ins { grid-template-columns: minmax(0, 1fr); } }
+/* the measured cards: independent columns (CSS multi-column), so a tall card never leaves a hole beside a short one */
+.ins.flow { display: block; columns: 3 360px; column-gap: var(--gap); }
+.ins.flow > * { display: inline-block; width: 100%; break-inside: avoid; margin: 0 0 var(--gap); vertical-align: top; }
+.ins.flow > .wide { display: block; column-span: all; }
+.rs-tab td.best { color: var(--ok); font-weight: 750; }
+.tabwrap { overflow-x: auto; max-width: 100%; }
+.brows.two { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); column-gap: 32px; }
+.card .ins { grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); }
+.rs-tab td small { display: block; color: var(--soft); font-weight: 500; font-size: 12px; }
+.rs-tab td.none { color: var(--soft); }
+details.more { margin-top: 10px; }
+details.more summary { cursor: pointer; color: var(--soft); font-size: 14px; font-weight: 650; min-height: 32px; }
+details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
 .range { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: var(--gap); }
 .range p { color: var(--soft); }
 .range p strong { color: var(--ink); }
@@ -32167,6 +32189,12 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 }
 .gate { max-width: 560px; margin: 40px auto; }
 .gate p { color: var(--soft); margin-top: 8px; }
+/* run size on a phone (Dec 19): each band on one line, its runs beside its pass rate */
+@media (max-width: 700px) {
+  .rs-tab td[data-l] { display: flex; align-items: baseline; gap: 8px; }
+  .rs-tab td[data-l]::before { flex: 1; text-align: left; }
+  .rs-tab td[data-l] small { display: inline; min-width: 56px; text-align: right; }
+}
 /* the line on a phone (Dec 19): its arrows and level in one row under the job */
 @media (max-width: 700px) {
   .line > li { grid-template-areas: "g b" "p b" "t t"; grid-template-rows: auto 1fr auto; }
@@ -33258,7 +33286,7 @@ function renderInsights() {
     const c = el("section", "card waiting-note"); c.append(el("strong", null, "Insights appear after a day of measurements"), el("p", null, "Jobs per day, busy and idle time, waits by cause, outside load, repeat work and the AI Intake Form show here once Studio Lock has measured a full day. Heat, booked against used, leftovers and disk space are below."));
     box.append(c); return;
   }
-  const I = insights, grid = el("div", "ins"), cap_ = I.capacity, w = I.waits, o = I.outside_load || {};
+  const I = insights, grid = el("div", "ins flow"), cap_ = I.capacity, w = I.waits, o = I.outside_load || {};
   /* jobs per day */
   const perDay = (I.jobs_per_day || []).slice(-31);
   if (perDay.length) {
@@ -33314,29 +33342,49 @@ function renderInsights() {
   }
   /* repeat work: information only */
   {
-    const rp = I.repeat_work || {}, c = card("Repeat work", "information only", "The same command on the same commit run more than once. Information only: the agents own their work, and Studio Lock never changes a job for it.");
+    const rp = I.repeat_work || {}, c = card("Repeat work", "information only", "The same command on the same commit run more than once. Information only: the agents own their work, and Studio Lock never changes a job for it."); c.classList.add("wide");
     c.append(el("p", "lede", "The same command on the same commit, run more than once. Information only: the agents own their work."));
     if (rp.groups) {
       const s2 = el("div", "split2");
       s2.append(stat("Extra runs", (rp.repeat_runs || 0).toLocaleString(), "of " + rp.groups + " commands, " + mins(rp.repeat_minutes) + " in all"), stat("Passed twice or more", String(rp.groups_passed_twice_or_more || 0), "commands that passed and ran again on the same commit"));
       const rows = (rp.top || []).map((r) => Object.assign({}, r, { __shown: r.runs + " runs", __sub: mins(r.repeat_minutes) + " again" }));
-      c.append(s2, bars(rows, (r) => r.cmd_key, (r) => r.repeat_minutes, (r) => "commit " + r.commit + ", passed " + r.passed + " of " + r.runs, () => "var(--o5)"));
+      const list = bars(rows, (r) => r.cmd_key, (r) => r.repeat_minutes, (r) => "commit " + r.commit + ", passed " + r.passed + " of " + r.runs, () => "var(--o5)"); list.classList.add("two");
+      c.append(s2, list);
     } else c.append(el("p", "empty", rp.runs_without_commit ? "Finished runs carry no commit yet, so repeat work can't be counted." : "No command ran twice on the same commit."));
     grid.append(c);
   }
   /* run size: information only */
   {
-    const rs = I.run_size || {}, c = card("Run size", "information only", "Which run lengths and memory sizes passed most often here, per project and tool. What this machine measured, never a rule.");
+    const rs = I.run_size || {}, c = card("Run size", "information only", "Which run lengths and memory sizes passed most often here, per project and tool. What this machine measured, never a rule."); c.classList.add("wide");
     const gs = (rs.groups || []).slice(0, 10);
-    if (gs.length) {
-      const t = el("table", "ho-tab"), tb = el("tbody");
-      for (const g of gs) { const tr = el("tr"); tr.append(el("td", null, g.project + " / " + g.tool + " (" + g.runs + ")"), el("td", null, g.sweet_spot.length.text)); tb.append(tr); }
-      t.append(tb); c.append(t);
-      const foot = [];
+    if (gs.length) {   /* one row per project and tool: how often each run length passed, the best band in green */
+      const BANDS = [["under_1_min", "< 1 min"], ["1_to_5_min", "1-5 min"], ["5_to_20_min", "5-20 min"], ["20_to_40_min", "20-40 min"], ["40_min_plus", "40+ min"]];
+      const used = BANDS.filter(([k]) => gs.some((g) => ((g.by_length || {})[k] || {}).runs));
+      const t = el("table", "ho-tab rs-tab"), head = el("thead"), hr = el("tr"), tb = el("tbody");
+      hr.append(el("th", null, "Project and tool"));
+      for (const [, lab] of used) hr.append(el("th", "num", lab));
+      head.append(hr); t.append(head, tb);
+      for (const g of gs) {
+        const tr = el("tr"), nm = el("td", null, g.project + " / " + g.tool), best = ((g.sweet_spot || {}).length || {}).band;
+        nm.append(el("small", null, g.runs + " runs"));
+        tr.append(nm);
+        for (const [k, lab] of used) {
+          const b = (g.by_length || {})[k] || {}, td = el("td", "num" + (k === best ? " best" : b.runs ? "" : " none"), b.runs ? Math.round(100 * (b.pass_rate || 0)) + "%" : "none");
+          td.dataset.l = lab; if (b.runs) td.append(el("small", null, b.runs + " runs")); if (k === best) td.dataset.tip = "The sweet spot: the length that passed most per hour of machine time here.";
+          tr.append(td);
+        }
+        tb.append(tr);
+      }
+      const wrap = el("div", "tabwrap"); wrap.append(t);
+      c.append(el("p", "lede", "How often runs of each length passed, per project and tool. Green: the sweet spot, once there are enough runs."), wrap);
+      const more = el("details", "more"), foot = [];
+      more.append(el("summary", null, "What this means, per project"));
+      for (const g of gs) if (((g.sweet_spot || {}).length || {}).text) foot.push(g.project + " / " + g.tool + ": " + g.sweet_spot.length.text);
       for (const [p, v] of ents(rs.loops)) if (v.loop_commits) foot.push(p + ": " + v.loop_commits + " commits run 5+ times, 5 min apart or less.");
       for (const x of (rs.trends || []).slice(0, 3)) foot.push(x.cmd_key + ": " + fmt1(x.first_half_median_minutes) + " then " + fmt1(x.second_half_median_minutes) + " min.");
       for (const x of (rs.context || []).slice(0, 3)) foot.push(cap(x.text) + ".");
-      for (const f of foot.concat("Agents: studio_lock insights --run-size.")) c.append(el("p", "note", f));
+      for (const f of foot) more.append(el("p", null, f));
+      if (foot.length) c.append(more);
     } else c.append(el("p", "empty", "No finished runs with a measured length yet."));
     grid.append(c);
   }
@@ -33349,23 +33397,30 @@ function intakeCard(it) {
   const c = card("AI Intake Form", "what each AI said against what was measured", "How close each AI's own claims came to what Studio Lock measured, memory booked but not used, minutes each project was blocked, and what the Intake's routing would have done."); c.classList.add("wide");
   const acc = ents((it.estimate_accuracy || {}).by_agent), unused = it.booked_unused_gb_hours || {}, blocked = ents((it.blocked_minutes || {}).by_project);
   const would = ents(it.would), did = ents(it.did);
-  if (!acc.length && !unused.total && !blocked.length && !would.length && !did.length) { c.append(el("p", "empty", "No AI used the Intake Form in this window.")); return c; }
+  const layers = ents((it.estimate_accuracy || {}).by_layer);
+  if (!acc.length && !layers.length && !unused.total && !blocked.length && !would.length && !did.length && !it.runs_with_form) { c.append(el("p", "empty", "No AI used the Intake Form in this window.")); return c; }
   const parts = el("div", "ins");
   const sub = (title, tip) => { const s = el("div"), h = el("h3", "sub", title); if (tip) h.dataset.tip = tip; s.append(h); parts.append(s); return s; };
   /* estimate accuracy per AI */
   const a = sub("Estimate accuracy per AI", "Measured use over what each AI said (1.0x is exact). Claimed too low: runs that used more than the AI said.");
   if (acc.length) {
     const t = el("table", "ho-tab ai"), head = el("thead"), hr = el("tr"), tb = el("tbody");
-    for (const [x, cls] of [["AI"], ["Memory used vs said", "num"], ["Said too low", "num"], ["Time taken vs said", "num"]]) hr.append(el("th", cls || null, x));
+    const gpuCol = acc.some(([, v]) => v.gpu_claims);   /* graphics memory only where an AI said some */
+    for (const [x, cls] of [["AI"], ["Memory used vs said", "num"], ["Said too low", "num"], ["Time taken vs said", "num"]].concat(gpuCol ? [["Graphics memory vs said", "num"]] : [])) hr.append(el("th", cls || null, x));
     head.append(hr); t.append(head, tb);
     const ratio = (x, n) => x == null ? "no claims" : fmt1(x) + "x (" + n + (n === 1 ? " claim)" : " claims)");
     for (const [ai, v] of acc) {
       const tr = el("tr"), cell = (lab, text) => { const td = el("td", "num", text); td.dataset.l = lab; return td; };
       tr.append(el("td", null, ai), cell("Memory used vs said", ratio(v.mem_actual_to_claimed, v.mem_claims)), cell("Said too low", share(v.mem_claimed_under_share)), cell("Time taken vs said", ratio(v.minutes_actual_to_claimed, v.minutes_claims)));
+      if (gpuCol) tr.append(cell("Graphics memory vs said", ratio(v.gpu_actual_to_claimed, v.gpu_claims)));
       tb.append(tr);
     }
-    a.append(t);
-  } else a.append(el("p", "empty", "No AI gave its own memory or time yet."));
+    const wrap = el("div", "tabwrap"); wrap.append(t); a.append(wrap);
+  } else a.append(el("p", "empty", it.runs_with_form ? it.runs_with_form + (it.runs_with_form === 1 ? " run" : " runs") + " carried an AI's form, but none with a memory, time or graphics amount and a measurement to set it against yet." : "No AI gave its own memory or time yet."));
+  if (layers.length) {   /* Studio Lock's own estimates (intake_est) against the measured peak */
+    const LAYER = { blend: "Studio Lock's estimate", old: "the older estimate", learned: "learned from this job's runs", similar: "similar jobs", claim: "the AI's claim, corrected", form: "the AI's form" };
+    for (const [k, v] of layers) a.append(el("p", "note", cap(LAYER[k] || k.replace(/_/g, " ")) + " of memory: off by " + Math.round(v.median_error_pct) + "% typically, too low in " + share(v.under_share) + " of " + v.runs + " runs."));
+  }
   /* booked but unused */
   const u = sub("Booked but unused", "Memory booked but not used at its peak, times the hours it ran: a measure of how good the estimates are.");
   const ub = ents(unused.by_agent).map(([k, v]) => ({ name: k, v: v, __shown: fmt1(v) + " GB-h" }));

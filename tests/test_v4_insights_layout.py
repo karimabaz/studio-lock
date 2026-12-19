@@ -1,0 +1,70 @@
+"""Insights reads at a glance and fits the window (Dec 19, 2026): the measured cards flow in independent columns (no
+holes beside a tall card), tables scroll inside their card instead of widening the page, run size is a table, and the
+AI Intake Form card counts every run that carried an AI's form, with rows shaped like the ones real history holds.
+Run: python -m unittest discover tests."""
+import datetime
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_v4_m3 import sl  # noqa: E402
+os.environ["STUDIO_LOCK_TESTING"] = "1"
+
+
+def released(i, **more):
+    t = datetime.datetime(2026, 12, 19, 9).astimezone() + datetime.timedelta(minutes=7 * i)
+    r = {"kind": "released", "time": t.isoformat(), "owner": "antigravity@schoolhub", "agent": "antigravity",
+         "job": "gradle test", "type": "test", "mem_gb": 6.0, "peak_mem_gb": 2.5, "outcome": "ok"}
+    r.update(more)
+    return r
+
+
+class Intake(unittest.TestCase):
+    def test_runs_shaped_like_real_history_are_counted(self):
+        rows = [released(i, held_minutes=10.0, intake={"minutes": 8, "gpu_mem_gb": 0},
+                         intake_est={"minutes": 9, "gb": 3.0, "layers": {"similar": 2.8}}) for i in range(5)]
+        rows += [released(10 + i, wall_seconds=600, intake={"minutes": 5, "gpu_mem_gb": 0}) for i in range(3)]
+        rows += [released(20, intake={"gpu_mem_gb": 0})]                  # a form with nothing to compare
+        it = sl.insights_intake(rows)
+        a = it["estimate_accuracy"]["by_agent"]["antigravity"]
+        self.assertEqual(a["minutes_claims"], 8)                          # wall clock counts where held is missing
+        self.assertEqual(it["runs_with_form"], 9)
+        self.assertEqual(it["runs_with_estimate"], 5)
+        self.assertIn("similar", it["estimate_accuracy"]["by_layer"])
+
+    def test_graphics_memory_claims(self):
+        rows = [released(i, held_minutes=4.0, peak_gpu_mb=3072, intake={"gpu_mem_gb": 4}) for i in range(3)]
+        a = sl.insights_intake(rows)["estimate_accuracy"]["by_agent"]["antigravity"]
+        self.assertEqual((a["gpu_claims"], a["gpu_actual_to_claimed"]), (3, 0.75))
+
+    def test_the_card_never_says_nothing_when_forms_exist(self):
+        page = sl.DASHBOARD_HTML
+        js = page[page.index("function intakeCard(it)"):page.index("/* booked but unused */")]
+        self.assertIn("it.runs_with_form", js)
+        self.assertIn("by_layer", js)
+
+
+class Layout(unittest.TestCase):
+    def test_cards_flow_with_the_window(self):
+        page = sl.DASHBOARD_HTML
+        self.assertIn(".ins.flow { display: block; columns: 3 360px;", page)
+        self.assertIn("break-inside: avoid", page)
+        self.assertIn("column-span: all", page)
+        self.assertIn('el("div", "ins flow")', page)
+        self.assertIn(".tabwrap { overflow-x: auto;", page)
+        self.assertIn("max-width: 1680px", page)
+        self.assertIn("repeat(auto-fit, minmax(min(100%,", page)
+
+    def test_run_size_is_a_table_with_the_long_words_folded_away(self):
+        page = sl.DASHBOARD_HTML
+        js = page[page.index("/* run size: information only */"):page.index("/* the AI Intake Form */")]
+        self.assertIn('"ho-tab rs-tab"', js)
+        self.assertIn('el("details", "more")', js)
+        self.assertNotIn('el("td", null, g.sweet_spot.length.text)', js)
+        self.assertNotIn("Agents: studio_lock insights --run-size.", js)
+
+
+if __name__ == "__main__":
+    unittest.main()
