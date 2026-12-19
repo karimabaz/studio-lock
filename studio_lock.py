@@ -7238,6 +7238,79 @@ def gpu_worth_sampling(owner, task_type, job, cmd_key):
     return True
 
 
+class RunRefused(OSError):
+    """`run` won't start this command (win_refusal says why): the agent runs it itself."""
+
+
+# Windows: starting a .cmd or .bat file (npm, npx, pnpm, yarn, gradlew.bat), ported from cross-spawn, the standard
+# Node.js fix for this same problem (github.com/moxystudio/node-cross-spawn, README: "on Windows, spawn ... doesn't
+# support PATHEXT ... shebangs ... and has problems with commands and arguments that contain spaces or special
+# characters"; lib/parse.js and lib/util/escape.js). The program is found through PATHEXT; a batch file runs as
+# `cmd.exe /d /s /c "..."` with the command and every argument escaped for cmd.exe's own grammar (each argument
+# quoted the way https://qntm.org/cmd describes, then every cmd metacharacter given a caret), escaped twice for a
+# node_modules\.bin shim, which hands its arguments to cmd.exe once more.
+WIN_CMD_META = re.compile(r'([()\][%!^"`<>&|;, *?])')
+WIN_CMD_SHIM = re.compile(r"node_modules[\\/]\.bin[\\/][^\\/]+\.cmd$", re.I)
+WIN_UNESCAPABLE = re.compile(r"[\r\n\x00]")       # cmd.exe ends a command at a line break: no escape carries one
+
+
+def win_escape_command(cmd):
+    """cross-spawn's escapeCommand: the program's path with each cmd metacharacter given a caret."""
+    return WIN_CMD_META.sub(r"^\1", cmd)
+
+
+def win_escape_argument(arg, double=False):
+    """cross-spawn's escapeArgument: backslashes before a quote and at the end doubled, quotes escaped, the whole
+    argument quoted, then every cmd metacharacter (the quotes too) given a caret; twice for a shim (double)."""
+    arg = re.sub(r'(\\*)"', lambda m: m.group(1) * 2 + '\\"', str(arg))
+    arg = re.sub(r"(\\*)$", lambda m: m.group(1) * 2, arg, count=1)
+    arg = WIN_CMD_META.sub(r"^\1", '"%s"' % arg)
+    return WIN_CMD_META.sub(r"^\1", arg) if double else arg
+
+
+def win_refusal(cmd):
+    """Windows: why `run` won't start this command, or None: a batch file (run through cmd.exe) with an argument
+    holding a line break or a NUL, which no escaping carries through cmd.exe."""
+    if os.name != "nt" or not cmd:
+        return None
+    found = shutil.which(str(cmd[0]))
+    if not found or os.path.splitext(found)[1].lower() not in (".cmd", ".bat"):
+        return None
+    if any(WIN_UNESCAPABLE.search(str(x)) for x in cmd[1:]):
+        return ("%s is a batch file, which Windows runs through cmd.exe, and an argument holds a line break, which "
+                "cmd.exe can't be given safely. Studio Lock won't start it; run this command yourself, as you wrote "
+                "it, without `studio_lock run`" % os.path.basename(found))
+    return None
+
+
+def job_argv(cmd):
+    """The command as Popen starts it. Windows: Popen runs no shell and doesn't look a program up through PATHEXT,
+    so npm (npm.cmd), gradlew (gradlew.bat) or a program named without .exe would never be found (exit 127). As
+    cross-spawn does: the program is resolved with shutil.which; an .exe or .com starts directly; a .cmd or .bat
+    starts as one command line for cmd.exe /d /s /c, escaped (a string, which Popen passes to Windows as it is).
+    Raises RunRefused where no escaping is safe (win_refusal). Elsewhere: unchanged."""
+    if os.name != "nt" or not cmd:
+        return cmd
+    why = win_refusal(cmd)
+    if why:
+        raise RunRefused(why)
+    found = shutil.which(str(cmd[0]))
+    if not found:
+        return cmd
+    ext = os.path.splitext(found)[1].lower()
+    if ext in (".exe", ".com"):
+        return [found] + list(cmd[1:])
+    if ext not in (".cmd", ".bat"):
+        return cmd
+    import ntpath
+    comspec = os.environ.get("COMSPEC") or "cmd.exe"
+    if '"' in comspec:
+        raise RunRefused("COMSPEC holds a quote; run this command yourself, without `studio_lock run`")
+    double = bool(WIN_CMD_SHIM.search(found))
+    line = " ".join([win_escape_command(ntpath.normpath(found))] + [win_escape_argument(x, double) for x in cmd[1:]])
+    return '"%s" /d /s /c "%s"' % (comspec, line)
+
+
 def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, width=None, on_end=None):
     """Run the job at lower priority and measure what it really used. Returns (exit code, measurements).
     The job keeps the terminal experience: it stays in Studio Lock's process group (so a terminal's Ctrl+C, Ctrl+Z
@@ -7291,18 +7364,19 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
     if v4 and sys.platform.startswith("linux") and _restart["argv"] is not None:   # only as a program of its own
         _subreaper()
     try:
+        argv = job_argv(cmd)                            # Windows: npm.cmd, gradlew.bat started as cross-spawn does
         if IS_WIN:
-            p = subprocess.Popen(cmd, creationflags=0x00000004 | 0x00004000, **streams)  # suspended, below normal
+            p = subprocess.Popen(argv, creationflags=0x00000004 | 0x00004000, **streams)  # suspended, below normal
             try:
                 job = _win_job_start(p, token)
             except RuntimeError:
                 log_event("measure_off", why="the job object failed; the job ran unmeasured")
-                p = subprocess.Popen(cmd, creationflags=0x00004000, **streams)
+                p = subprocess.Popen(argv, creationflags=0x00004000, **streams)
         else:
             import resource
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
             grp = _own_group()
-            p = subprocess.Popen(cmd, preexec_fn=lambda: _job_preexec(grp), **streams)
+            p = subprocess.Popen(argv, preexec_fn=lambda: _job_preexec(grp), **streams)
             if grp:
                 _forward_signals(p.pid)
     finally:
@@ -14632,6 +14706,10 @@ def _git_head(g):
 
 
 def run_command(cfg, a, command):
+    why = win_refusal(command)                          # before booking: it would never start
+    if why:
+        say("not started: %s." % why, state="not_started")
+        return 127
     try:
         cmd_key = zero_flags(a, command)
         encoder_auto(a, command)
@@ -14658,7 +14736,7 @@ def run_command(cfg, a, command):
         why = str(e)                                    # a full disk: the job runs unbooked, as for any trouble
         say("ran unbooked because %s. Your command runs now without a booking." % why, state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(job_argv(command), env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
@@ -14673,7 +14751,7 @@ def run_command(cfg, a, command):
         say("ran unbooked because Studio Lock hit an error (%s). Your command runs now without a booking." % why,
             state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(job_argv(command), env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127
@@ -30738,7 +30816,7 @@ def main(argv=None):
         say("ran unbooked because the config can't be used (%s). Your command runs now without a booking." % why,
             state="ran_unbooked", why=why)
         try:
-            return subprocess.call(command, env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
+            return subprocess.call(job_argv(command), env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
             say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
             return 127

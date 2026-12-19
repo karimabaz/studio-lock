@@ -32,6 +32,79 @@ def write(p, data=b"x\n"):
         f.write(data)
 
 
+class WindowsRun(unittest.TestCase):
+    """B1: on Windows, Popen runs no shell and doesn't look a program up through PATHEXT. `run` starts a .cmd or .bat
+    the way cross-spawn (github.com/moxystudio/node-cross-spawn) does; the expected command lines below are what its
+    lib/parse.js and lib/util/escape.js build for the same input."""
+
+    def nt(self, table=WIN):
+        return (mock.patch.object(sl.os, "name", "nt"), mock.patch.object(sl.shutil, "which", lambda n: table.get(n)),
+                mock.patch.dict(os.environ, {"COMSPEC": "C:\\WINDOWS\\system32\\cmd.exe"}))
+
+    def test_programs_are_found_as_a_shell_finds_them(self):
+        a, b, c = self.nt()
+        with a, b, c:
+            self.assertEqual(sl.job_argv(["make", "-j8"]), ["C:/msys64/usr/bin/make.exe", "-j8"])
+            self.assertEqual(sl.job_argv(["tool.com", "a&b"]), ["C:/x/tool.com", "a&b"])     # no shell: as is
+            self.assertEqual(sl.job_argv(["missing", "x"]), ["missing", "x"])      # not found: exit 127, as before
+            self.assertEqual(sl.job_argv(["npm", "test"]),
+                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c "C:\\nodejs\\npm.CMD ^"test^""')
+            self.assertEqual(sl.job_argv(["./gradlew", "assembleDebug"]),
+                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c "C:\\w\\app\\gradlew.BAT ^"assembleDebug^""')
+        self.assertEqual(sl.job_argv(["npm", "test"]), ["npm", "test"])           # macOS and Linux: unchanged
+
+    def test_cmd_metacharacters_are_escaped_as_cross_spawn_escapes_them(self):
+        self.assertEqual(sl.win_escape_argument("a&b"), '^"a^&b^"')
+        self.assertEqual(sl.win_escape_argument("%PATH%"), '^"^%PATH^%^"')
+        self.assertEqual(sl.win_escape_argument('say "hi"'), '^"say^ \\^"hi\\^"^"')
+        self.assertEqual(sl.win_escape_argument("c:\\dir\\"), '^"c:\\dir\\\\^"')     # a trailing backslash doubled
+        self.assertEqual(sl.win_escape_argument('a\\"b'), '^"a\\\\\\^"b^"')          # \" becomes \\\"
+        self.assertEqual(sl.win_escape_argument("(x)|y<z>!^"), '^"^(x^)^|y^<z^>^!^^^"')
+        self.assertEqual(sl.win_escape_argument("x y", double=True), '^^^"x^^^ y^^^"')
+        self.assertEqual(sl.win_escape_command("C:\\Program Files\\nodejs\\npm.cmd"),
+                         "C:\\Program^ Files\\nodejs\\npm.cmd")
+        table = dict(WIN, vitest="C:\\w\\app\\node_modules\\.bin\\vitest.cmd")
+        a, b, c = self.nt(table)
+        with a, b, c:                                    # a node_modules\.bin shim: escaped twice
+            self.assertEqual(sl.job_argv(["vitest", "run"]), '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c '
+                                                             '"C:\\w\\app\\node_modules\\.bin\\vitest.cmd ^^^"run^^^""')
+            self.assertEqual(sl.job_argv(["npm", "run", "a&calc"]),
+                             '"C:\\WINDOWS\\system32\\cmd.exe" /d /s /c "C:\\nodejs\\npm.CMD ^"run^" ^"a^&calc^""')
+            self.assertIsNone(sl.win_refusal(["npm", "run", "a&b", "%X%", '"q"', "<in", "x|y"]))
+
+    def test_a_line_break_for_a_batch_file_is_refused(self):
+        a, b, c = self.nt()
+        with a, b, c:
+            for arg in ("two\r\nlines", "a\nb", "nul\x00"):
+                why = sl.win_refusal(["npm", "run", arg])
+                self.assertIn("run this command yourself", why, arg)
+                with self.assertRaises(sl.RunRefused):
+                    sl.job_argv(["npm", "run", arg])
+                with self.assertRaises(OSError):         # every caller's "could not start" path catches it
+                    sl.job_argv(["./gradlew", arg])
+            self.assertIsNone(sl.win_refusal(["make", "a\nb"]))      # an .exe gets its arguments with no shell
+
+    def test_run_watched_starts_the_resolved_program(self):
+        with mock.patch.object(sl, "job_argv", lambda cmd: [sys.executable, "-c", "raise SystemExit(7)"]):
+            code, _ = sl.run_watched(["a-program-that-does-not-exist-here"])
+        self.assertEqual(code, 7)
+
+    def test_run_refuses_before_booking_and_the_unbooked_paths_resolve_too(self):
+        said = []
+        with mock.patch.object(sl, "win_refusal", lambda cmd: "npm.cmd is a batch file ... run this command "
+                                                              "yourself"), \
+                mock.patch.object(sl, "say", lambda text, **k: said.append((text, k))), \
+                mock.patch.object(sl, "claim", side_effect=AssertionError("never booked")):
+            self.assertEqual(sl.run_command({}, None, ["npm", "run", "a\nb"]), 127)
+        self.assertEqual(said[0][1]["state"], "not_started")
+        self.assertIn("run this command yourself", said[0][0])
+        with open(sl.__file__, encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("subprocess.call(command,", src)
+        self.assertEqual(src.count("subprocess.call(job_argv(command),"), 3)
+        self.assertIn("node-cross-spawn", src)
+
+
 class LinksNeverFollowed(Base):
     """B3: an agent able to write Studio Lock's home could aim out/ or tickets/ at another folder."""
 
