@@ -287,6 +287,23 @@ class LinuxScreen(unittest.TestCase):
         self.assertIsNone(self.run_with("Display=2\n", x11.replace(":0", "evil.example:0"), planted))
 
 
+    def test_without_logind_only_a_persons_terminal_uses_its_own_display(self):
+        ran = []
+
+        def zenity(argv, **kw):
+            ran.append(argv)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(sl, "_linux_screen_env", lambda: None), mock.patch.object(sl, "_tty", lambda f: True), \
+                mock.patch.object(sl, "_zenity", lambda: "zenity"), mock.patch.object(sl, "run_quiet", zenity), \
+                mock.patch.dict(os.environ, {"DISPLAY": ":5"}):
+            with mock.patch.object(sl, "agent_here", lambda: ("codex", "the variable CODEX_HOME is set here")):
+                self.assertIsNone(sl._ask_linux("Switch?", 5))               # an agent's terminal: no box
+            self.assertEqual(ran, [])
+            with mock.patch.object(sl, "agent_here", lambda: None):
+                self.assertIs(sl._ask_linux("Switch?", 5), True)            # the person's own terminal
+            self.assertEqual(len(ran), 1)
+
+
 SOX = [("antigravity@schoolopex", "SchoolOpEx"), ("claude@schoolopex", None), ("SchoolOpEx", None),
        ("codex@schoolopex", "schoolopex")]
 

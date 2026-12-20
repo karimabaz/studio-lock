@@ -3742,9 +3742,10 @@ def _ask_linux(text, seconds, clock=time.monotonic, labels=BOX_LABELS):
     of its own (a background page: Studio Lock builds its env) uses the person's own graphical session, if there is
     one at this computer (_linux_screen_env)."""
     env = _linux_screen_env()                           # the person's session, as logind knows it
-    if env is None:                                     # no logind: only a process in the person's own terminal
-        if not (_tty(sys.stdin) and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
-            return None                                 # uses its own display (the reorder console, --foreground)
+    if env is None:                                     # no logind: only a process in the person's own terminal,
+        if not (_tty(sys.stdin) and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))) or \
+                agent_here():                           # never an agent's, uses its own display (the reorder
+            return None                                 # console, --foreground)
     z = _zenity()
     if z is None:
         return None

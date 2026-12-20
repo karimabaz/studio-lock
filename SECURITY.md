@@ -49,9 +49,11 @@ normal command or by accident:
     program left running, moving an item to the Recycle Bin or Trash, and stopping a running job. The switch's Undo may put back the looser mode that was on
     before its own switch only within a minute, and only while the mode files still hold exactly what that switch
     wrote.
-  On Linux the box goes only to your local, active desktop session as systemd-logind reports it (its X display, or
-  its Wayland socket in your runtime folder), never to a display named in your systemd user environment or a
-  process's own environment, which any program of yours could set to a hidden screen of its own.
+  On Linux the box goes to your local, active desktop session as systemd-logind reports it (its X display, or its
+  Wayland socket in your runtime folder), never to a display named in your systemd user environment, which any
+  program of yours could set to a hidden screen of its own. Only where logind names no session does Studio Lock use a
+  process's own display, and then only for a process running in a terminal (the reorder console, or a dashboard
+  started with `--foreground`) that is not inside an agent (the same check as the terminal commands).
 - "Open on your phone" (a pairing code for a phone's browser) needs your Yes in its own Studio Lock box every time
   (a Yes you gave the page for reordering doesn't count), or a page you proved by typing its words at the reorder
   console, or `studio_lock phone web` in your own terminal (refused inside an agent).
