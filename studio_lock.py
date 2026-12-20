@@ -5771,13 +5771,14 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
     except ValueError:
         pass
     while True:
+        stuck = None
         try:
             ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0,
                                cmd_key=cmd_key, extra=dict(extra or {}, agent_info=info))
         except BoardError as e:
             if e.kind in ("disk", "access") or e.kind == "stuck" and (wait <= 0 or time.time() >= deadline):
                 raise                                   # a full disk: `run` runs the job unbooked; the others are
-            ok, got = False, str(e)                     # never a busy answer (main says what they are); --wait
+            ok, got, stuck = False, str(e), e           # never a busy answer (main says what they are); --wait
             #                                             keeps trying a stuck board until its deadline
         if ok:
             extra = {"cmd_key": cmd_key} if cmd_key else {}
@@ -5795,6 +5796,14 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
                       **dict(room, **dict(extra, **dict(agent_fields(info), **intake_log_fields(got)))))
             return got
         extra = {"cmd_key": cmd_key} if cmd_key else {}
+        if stuck is not None:                           # not a wait for room: waits by cause stay honest
+            log_event("board_stuck", owner=owner, job=job, why=got, project=project_of(), **agent_fields(info))
+            if time.time() >= deadline:
+                raise stuck
+            say("waiting on purpose, %s; checking again in a minute. Nothing to do: it starts by itself." % got,
+                state="waiting", why=got)
+            nap(min(WAIT_STEP_SECONDS, max(1, deadline - time.time())), deadline)
+            continue
         log_event("busy", owner=owner, job=job, type=task_type, resources=names, why=got, waiting_on_purpose=wait > 0,
                   project=project_of(), **dict(room_fields(owner, job), **dict(extra, **agent_fields(info))))
         LAST_BUSY["why"] = got
