@@ -121,6 +121,32 @@ class BoardAccess(Base):
                 pass
         self.assertGreaterEqual(len(calls), 2)
 
+    def test_the_check_never_takes_longer_than_the_callers_wait(self):
+        for wait, most in ((0, 0.6), (0.5, 1.1), (1, 1.6), (30, 3.5)):
+            t = time.time()
+            with refused(self.home), mock.patch.object(sl, "agent_here", return_value=None):
+                with self.assertRaises(sl.BoardError) as got:
+                    with sl.BoardLock(wait=wait):
+                        pass
+            self.assertEqual(got.exception.kind, "access", wait)
+            self.assertLess(time.time() - t, most, wait)
+
+    def test_a_refusal_that_clears_within_a_short_wait_gets_a_last_try(self):
+        for wait, seconds in ((1, 0.6), (0.5, 0.3), (0, 0.0)):
+            with refused_for(self.home, seconds), mock.patch.object(sl, "agent_here", return_value=None):
+                with sl.BoardLock(wait=wait) as lk:
+                    self.assertEqual(sl.BoardLock._read(self.lock), lk.token, wait)
+
+    def test_an_old_empty_lock_that_cant_be_taken_is_stuck_not_a_hand_off(self):
+        with open(self.lock, "w"):
+            pass
+        old = time.time() - 60
+        os.utime(self.lock, (old, old))
+        e = sl.BoardLock(wait=1)._gave_up(None, saw=True)
+        self.assertEqual(e.kind, "stuck")
+        os.utime(self.lock, None)                               # one being written right now: a hand-off
+        self.assertEqual(sl.BoardLock(wait=1)._gave_up(None, saw=True).kind, "locked")
+
     def test_a_lock_that_changed_hands_as_the_wait_ended_is_busy_not_stuck(self):
         lk = sl.BoardLock(wait=30)
         e = lk._gave_up(None, saw=True)                         # the last try met a lock; it is free now
@@ -229,6 +255,8 @@ class BoardAccess(Base):
             with self.assertRaises(sl.BoardError) as got:
                 sl.claim(cfg, "wtt", "v", 5, os.getpid(), "test", [], wait=10)
         self.assertEqual((got.exception.kind, tb.call_count), ("access", 3))
+        kinds = [r["kind"] for r in self.rows() if r.get("owner") == "wtt"]
+        self.assertEqual((kinds.count("board_stuck"), kinds.count("busy")), (2, 0))   # waits by cause stay honest
         with mock.patch.object(sl, "try_book", side_effect=[stuck]), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(sl.BoardError) as got:                   # no --wait: said at once
                 sl.claim(cfg, "wtt", "v", 5, os.getpid(), "test", [], wait=0)
@@ -249,6 +277,7 @@ class BoardAccess(Base):
             self.assertEqual(sl._ticket_no_access(dict(t), str(access)), sl.NO_ACCESS)
         saved = sl.read_ticket(t["id"])
         self.assertEqual((saved["state"], saved["no_access"]), ("lost", True))
+        self.assertEqual([(r["owner"], r["ticket"]) for r in self.rows("board_unwritable")], [("wtt", t["id"])])
         d = {"id": t["id"], "state": "lost", "no_access": True, "why": str(access)}
         self.assertEqual(sl.ticket_exit(d), sl.NO_ACCESS)
         out = io.StringIO()
@@ -256,6 +285,38 @@ class BoardAccess(Base):
             sl.say_ticket(d)
         self.assertIn("didn't run: NO ACCESS", out.getvalue())
         self.assertNotIn("start the job again", out.getvalue())
+
+    def wsl_ticket(self, forward):
+        """A ticket run from WSL with the Windows side played by `forward` (what _ticket_wsl returns)."""
+        tid = "t0a1b2c3d"
+        sl.save_ticket({"id": tid, "owner": "wsl-agent", "job": "v", "minutes": 5, "type": "test", "resources": [],
+                        "state": "waiting", "since": sl.iso(), "created": sl.iso()})
+        out = io.StringIO()
+        with mock.patch.object(sl, "wsl_plan", return_value=(["py"], "s")), \
+                mock.patch.object(sl, "_ticket_wsl", side_effect=forward), mock.patch.object(sl, "nap"), \
+                contextlib.redirect_stdout(out):
+            code = sl.run_ticket(tid, [sys.executable, "-c", "pass"])
+        return code, sl.read_ticket(tid)
+
+    def test_wsl_a_jobs_own_exit_77_is_its_result(self):
+        code, t = self.wsl_ticket([77])                         # the job ran on this side and exited 77
+        self.assertEqual((t["state"], t["exit_code"], t.get("no_access")), ("failed", 77, None))
+
+    def test_wsl_a_windows_side_refused_for_access_falls_open_and_books_here(self):
+        class P:                                                # the Windows side's claim answers 77
+            stdout = io.BytesIO(b"studio_lock: NO ACCESS, nothing was done.\n")
+
+            def wait(self):
+                return 77
+        with mock.patch.object(sl.subprocess, "Popen", return_value=P()), \
+                mock.patch.object(sl, "_stand_in", return_value=(None, os.getpid())), \
+                mock.patch.object(sl, "_end_stand_in"), contextlib.redirect_stdout(io.StringIO()):
+            got = sl._wsl_run(["py"], "s", ["run", "--owner", "w", "--job", "j", "--minutes", "5", "--", "true"], 0)
+        self.assertIsNone(got)                                  # today's behavior: the job is booked here
+        access = sl.BoardError("can't write", "access")
+        with mock.patch.object(sl, "try_book", side_effect=access):
+            code, t = self.wsl_ticket([None])                   # booked here; this side refused too: said so
+        self.assertEqual((code, t["state"], t["no_access"]), (sl.NO_ACCESS, "lost", True))
 
     # ---------------------------------------------------------------- status
 
