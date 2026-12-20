@@ -72,7 +72,7 @@ class Layout(unittest.TestCase):
     def test_cards_keep_reading_order_where_the_columns_still_end_level(self):
         page = sl.DASHBOARD_HTML
         js = page[page.index("function flowSplit(h, n)"):page.index("function packFlow(grid)")]
-        cases = [([300, 300, 300, 300], 2), ([200, 500, 200, 250, 260, 240], 3), ([800, 100, 100, 100, 100, 100], 2),
+        cases = [([300, 300, 300, 300], 2), ([300, 250, 280, 270, 260, 290], 3), ([800, 100, 100, 100, 100, 100], 2),
                  ([400, 120, 380, 90, 300, 110, 250], 3), ([900, 900, 100, 100], 2)]
         out = subprocess.run(["node", "-e", js + "\nconsole.log(JSON.stringify(%s.map(([h, n]) => flowSplit(h, n))))"
                               % json.dumps(cases)], capture_output=True, text=True, timeout=60)
@@ -80,7 +80,7 @@ class Layout(unittest.TestCase):
         got = json.loads(out.stdout)
         for (h, n), pick in zip(cases, got):
             sums = [sum(x for x, c in zip(h, pick) if c == k) for k in range(n)]
-            self.assertLessEqual(max(sums) - min(sums), self.most_level(h, n) + 120, (h, pick))
+            self.assertLessEqual(max(sums) - min(sums), max(60, self.most_level(h, n) + 0.5), (h, pick))
         self.assertEqual(got[0], [0, 0, 1, 1])                         # down the first column, then the next
         self.assertEqual(got[2], [0, 1, 1, 1, 1, 1])
         self.assertEqual(got[1], sorted(got[1]))                       # in order where it stays level

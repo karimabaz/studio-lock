@@ -34381,8 +34381,8 @@ function renderInsights() {
   box.append(grid);
   packFlow(grid);
 }
-function flowSplit(h, n) {   /* which column each card goes to: in reading order (down the first column, then the next) unless that leaves the columns more than READ px less level than the most level split */
-  const k = h.length, READ = 120;
+function flowSplit(h, n) {   /* which column each card goes to: in reading order (down the first column, then the next) only while the columns still end within READ px of each other (or as level as any split can), else the most level split */
+  const k = h.length, READ = 60;
   let best = null, bestSpread = Infinity, inOrder = null, orderSpread = Infinity;
   const pick = new Array(k).fill(0), sums = new Array(n).fill(0);
   const spread = () => Math.max(...sums) - Math.min(...sums);
@@ -34402,9 +34402,9 @@ function flowSplit(h, n) {   /* which column each card goes to: in reading order
     walk(0);
   }
   if (!best) { const s = new Array(n).fill(0); best = h.map((x) => { const c = s.indexOf(Math.min(...s)); s[c] += x; return c; }); bestSpread = Math.max(...s) - Math.min(...s); }
-  return inOrder && orderSpread <= bestSpread + READ ? inOrder : best;
+  return inOrder && orderSpread <= Math.max(READ, bestSpread + 0.5) ? inOrder : best;
 }
-function packFlow(grid) {   /* the narrow cards into as many columns as fit (360 px or more, at most 3), in reading order where the columns still end level (flowSplit) */
+function packFlow(grid) {   /* the narrow cards into as many columns as fit (360 px or more, at most 3), in reading order only where the columns still end level (flowSplit) */
   const cards = [...grid.querySelectorAll(":scope > *:not(.flow-cols), :scope > .flow-cols .flow-col > *")].filter((c) => !c.classList.contains("wide"));
   const wide = [...grid.children].filter((c) => c.classList.contains("wide"));
   const gap = parseFloat(getComputedStyle(grid).columnGap) || 22, w = grid.clientWidth;
