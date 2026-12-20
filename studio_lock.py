@@ -8823,6 +8823,8 @@ def dashboard_project_combine(body):
     if not all(isinstance(x, str) and 0 < len(x) <= PROJECT_NAME_MAX * 2 for x in (a, b)) or \
             project_key(a) == project_key(b):
         return 400, '{"error":"two different project names from the list"}'
+    if lockdown():
+        return 409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}'
     try:
         with priorities_lock():
             d = json.loads(json.dumps(load_priorities()["data"]))
@@ -8833,7 +8835,9 @@ def dashboard_project_combine(body):
                 ka, kb = project_key(a), project_key(b)
                 if ka not in known or kb not in known:
                     return 404, '{"error":"no such project lately; reload the page"}'
-                into, shown = known[kb], known[ka]
+                into, shown = combo_end(_combos_of(d), known[kb]), known[ka]   # B already counted as C: A goes to C
+                if project_key(into) == ka:
+                    return 400, '{"error":"that would combine a project into itself"}'
                 for k, v in list(sp.items()):           # names already combined into A now go to B as well
                     if project_key(v["into"]) == ka:
                         sp[k] = dict(v, into=into)
@@ -16624,7 +16628,17 @@ def project_name(r, combos=None):
     if not name or not all(ord(c) >= 32 for c in name):
         return None
     combos = project_combos() if combos is None else combos
-    return combos.get(project_key(name), name) if combos else name
+    return combo_end(combos, name) if combos else name
+
+
+def combo_end(combos, name):
+    """The name a project's jobs count as after the person's combinations, following a chain (A into B, then B into
+    C: A counts as C), never round a loop."""
+    seen = set()
+    while project_key(name) in combos and project_key(name) not in seen and len(seen) < 16:
+        seen.add(project_key(name))
+        name = combos[project_key(name)]
+    return name
 
 
 def project_raw_name(r):
@@ -20737,11 +20751,13 @@ def insights_findings(rows, runs, rep, segs, capacity):
     rep = [dict(x, project=pn(x.get("project"))) for x in rep]
     out = []
 
+    def clean(x):                                       # secrets as ***, the home folder as ~, the account name as
+        return redact(scrub_home(x), names=True) if x else x   # <user>
+
     def add(kind, project, size_label, minutes, saw, facts, guess, window_runs=None, beside=None, who=None, n=0):
         ts = sorted(t for t in (window_runs or []) if t)
-        clean = lambda x: redact(scrub_home(x), names=True) if x else x   # noqa: E731  secrets as ***, the home
-        project, saw, facts, beside = scrub_home(project), clean(saw), [clean(x) for x in facts], clean(beside)
-        #                                                 folder as ~, the account name as <user>
+        project, saw, facts, beside, who = scrub_home(project), clean(saw), [clean(x) for x in facts], \
+            clean(beside), clean(who)
         out.append({"kind": kind, "title": FINDING_KINDS[kind], "project": project, "who": who, "size": size_label,
                     "score": r1(minutes), "saw": saw, "facts": facts, "guess": guess, "beside": beside,
                     "start": ts[0] if ts else None, "end": ts[-1] if ts else None, "n": n})
@@ -20948,8 +20964,8 @@ def insights_findings(rows, runs, rep, segs, capacity):
             top["score"] = r1(sum(f["score"] for f in parts))
             top["size"] = "%s (and %d more %s)" % (parts[0]["size"], len(parts) - 1, "group" if len(parts) == 2
                                                    else "groups")
-            top["who"] = ", ".join(sorted({f["who"] for f in parts if f.get("who")})) or None
-            top["facts"] = [x for f in parts for x in ([("%s: " % f["who"]) + y for y in f["facts"]
+            top["who"] = ", ".join(sorted({clean(f["who"]) for f in parts if f.get("who")})) or None
+            top["facts"] = [x for f in parts for x in ([("%s: " % clean(f["who"])) + y for y in f["facts"]
                                                         if not y.startswith(("Tool: ", "AI: "))] if f.get("who")
                                                        else f["facts"])][:12]
             top["beside"] = next((f["beside"] for f in parts if f.get("beside")), None)

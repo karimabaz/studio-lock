@@ -147,6 +147,20 @@ class Secrets(unittest.TestCase):
             self.assertNotIn("base:", f["prompt"])
 
 
+class MergedWho(unittest.TestCase):
+    def test_the_merged_cards_names_are_cleaned_too(self):
+        token = "gh" + "p_" + "Cd7" * 12
+        runs = []
+        for k, tool in enumerate(("gradle", "pytest --token=%s" % token)):
+            runs += [run(100 * k + i, 5, tool=tool) for i in range(6)]
+            runs += [run(100 * k + 10 + i, 30, ok=i > 4, tool=tool) for i in range(6)]
+        got = kinds(runs=runs)
+        self.assertEqual(len(got), 1)
+        self.assertIn("and 1 more group", got[0]["size"])
+        self.assertNotIn(token, json.dumps(got))
+        self.assertTrue(any(x.startswith("pytest --token=*") for x in got[0]["facts"]))
+
+
 class Page(unittest.TestCase):
     def test_the_tab_shows_findings_with_a_copy_button_and_never_studio_locks_own_rules(self):
         page = sl.DASHBOARD_HTML

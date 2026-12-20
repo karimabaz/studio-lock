@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -144,6 +145,22 @@ class Combine(Click):
         code, got = self.call("/api/projects", {"project": "Pals", "separate": "Pals: The Race"}, mine)
         self.assertEqual(code, 200, got)
         self.assertEqual(sorted(self.names()), ["Other", "Pals", "Pals: The Race"])
+
+    def test_chains_end_on_the_last_name_and_the_broken_glass_refuses(self):
+        self.seed()
+        mine = self.grant()
+        with mock.patch.object(sl, "lockdown", lambda: True):
+            self.assertEqual(self.call("/api/projects", {"project": "Other", "same_as": "Pals"}, mine)[0], 409)
+        self.assertEqual(sl.project_combos(), {})
+        for a, b in (("Other", "Pals: The Race"), ("Pals: The Race", "Pals")):     # A into B, then B into C
+            code, got = self.call("/api/projects", {"project": a, "same_as": b}, mine)
+            self.assertEqual(code, 200, got)
+        sl._COMBOS.clear()
+        self.assertEqual(sl.project_name({"owner": "antigravity@other", "project": "Other"}), "Pals")
+        self.assertEqual(sorted(self.names()), ["Pals"])
+        loop = {"a": "B", "b": "A"}                                               # never round a loop
+        self.assertIn(sl.combo_end(loop, "A"), ("A", "B"))
+        self.assertEqual(sl.combo_end({"x": "Y", "y": "Z"}, "x"), "Z")
 
     def test_an_agent_cant_add_a_combination_by_editing_the_file(self):
         self.seed()
