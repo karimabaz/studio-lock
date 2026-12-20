@@ -9231,9 +9231,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                      _loopback_for_tests=False):
     """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}, which lets every page of this server
     reorder the line; Studio Lock itself always passes False (a key reaches any program that can read it). Each page
-    load is its own session (a secret held only in that page's memory), and a
-    session may reorder only once the person typed that session's check code into the console of the reorder launch
-    that started this page (DashSessions; nothing over HTTP can start or answer that proof). `phone`: the dashboard's Phone link (DashPhone; the
+    load is its own session (a secret held only in that page's memory), and a session may reorder (and make the
+    person's other changes) only after the person's Yes in the Studio Lock box that named the words that page showed
+    (/api/reorder/ask, DashSessions.grant), or, with no screen, once they typed that session's check code into the
+    console of the reorder launch that started this page. `phone`: the dashboard's Phone link (DashPhone; the
     running dashboard's, for its port), or None for a page without it. `touch`: called with the session on every
     request that carries the page's key (the idle clock of a background page).
     `remote` ({"addr": IP}): the same page for paired phones' browsers (PhoneWeb), served on that private overlay
@@ -9884,7 +9885,8 @@ def dashboard(cfg_path, port, open_browser):
 # process (no other process, no pipe), and opens the browser with only the page's key. The very first page load gets
 # two words, shown only in that page; any other load before the answer stops everything. The person types the two
 # words into the console; that one answer grants that one session, and anything else closes the page and revokes
-# everything. The page lives while the console stays open (or until 30 minutes unused). The port opens when someone
+# everything. The page lives while the console stays open. (That console is now only for a computer with no screen:
+# elsewhere the page asks with the Studio Lock box, /api/reorder/ask.) The port opens when someone
 # (the person or an agent) asks for the dashboard, only on 127.0.0.1.
 #
 # Always on (Dec 19, 2026): by default the page stays available while Studio Lock runs, and an open tab keeps
@@ -10803,9 +10805,10 @@ def _cfg_quiet(cfg_path):
 
 
 class ServicePage:
-    """The page, hosted by the service when it runs: opened when `dashboard` asks (dashboard-want.json), closed
-    after DASH_IDLE_SECONDS unused. It never carries a grant (only a launch's page can). The service opens no port
-    otherwise."""
+    """The page, hosted by the service when it runs: opened when `dashboard` asks (dashboard-want.json), or at login
+    on the address and key of the page that was open (always on, resume); closed only when unused for the time the
+    person chose in Customize (dash_idle_seconds; never by default). A session on it may reorder after the person's
+    Yes in the box, like any page's. The service opens no port otherwise."""
 
     def __init__(self, cfg_path=None, web=None):
         self.cfg_path, self.page, self.web = cfg_path, None, web
@@ -33018,6 +33021,11 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
   .rs-tab td[data-l] { display: flex; align-items: baseline; gap: 8px; }
   .rs-tab td[data-l]::before { flex: 1; text-align: left; }
   .rs-tab td[data-l] small { display: inline; min-width: 56px; text-align: right; }
+}
+/* the tabs on a phone (Dec 19): every tab and its count in view, on two rows if need be, never cut off */
+@media (max-width: 700px) {
+  nav.tabs, nav.tabs.more { flex-wrap: wrap; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+  nav .v { padding: 8px 10px; font-size: 14px; }
 }
 /* the line on a phone (Dec 19): its arrows and level in one row under the job */
 @media (max-width: 700px) {

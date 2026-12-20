@@ -89,9 +89,9 @@ class Views(Page):
         self.assertIn('const SETTINGS = {"views": ["overview", "insights", "recommendations", "history"]', page)
         self.assertNotIn("__SETTINGS__", page)
         self.assertNotIn("__COMMAND__", page)
-        self.assertLess(len(page.encode("utf-8")), 180000)   # four tabs and the phone page (Dec 18): about 130 KB;
-        #                                                   one-click reorder, project priorities and the person's
-        #                                                   settings on the page (Dec 19): under 180 KB
+        self.assertLess(len(page.encode("utf-8")), 185000)   # four tabs and the phone page (Dec 18): about 130 KB;
+        #                                                   with every action of the person's on the page, the
+        #                                                   findings and the column packing (Dec 19): about 177 KB
         for ch in ("\u2014", "\u2013"):
             self.assertNotIn(ch, page)
         self.assertNotRegex(page, r"https?://(?!127\.0\.0\.1|localhost|www\.w3\.org/2000/svg)")   # no network
