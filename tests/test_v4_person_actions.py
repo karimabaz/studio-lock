@@ -80,6 +80,27 @@ class Acts(Click):
                 self.assertFalse(os.path.exists(item))
         self.assertEqual(self.act({"do": "trash", "path": os.path.join(d, "not-listed")})[0], 404)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the freedesktop trash")
+    def test_an_orphan_in_the_trash_is_never_overwritten(self):
+        d = tempfile.mkdtemp(prefix="sl-trash-", dir=self.home)
+        trash = os.path.join(self.home, "data2", "Trash")
+        os.makedirs(os.path.join(trash, "files"))
+        os.makedirs(os.path.join(trash, "info"))
+        with open(os.path.join(trash, "files", "build"), "w") as f:   # an orphan: no .trashinfo of its name
+            f.write("keep me")
+        item = os.path.join(d, "build")
+        with open(item, "w") as f:
+            f.write("new")
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": os.path.join(self.home, "data2")}):
+            self.assertEqual(sl._trash_linux(item), (True, None))
+        with open(os.path.join(trash, "files", "build")) as f:
+            self.assertEqual(f.read(), "keep me")
+        with open(os.path.join(trash, "files", "build.1")) as f:
+            self.assertEqual(f.read(), "new")
+        self.assertTrue(os.path.exists(os.path.join(trash, "info", "build.1.trashinfo")))
+        self.assertFalse(os.path.exists(os.path.join(trash, "info", "build.trashinfo")))
+        self.assertFalse(os.path.exists(item))
+
     def test_when_the_trash_cant_take_it_it_stays(self):
         d = tempfile.mkdtemp(prefix="sl-trash-", dir=self.home)
         sl._DISK_SEEN["report"] = (time.time(), {"items": [{"kind": "cache", "path": d, "gb": 2.0}]})

@@ -8669,9 +8669,11 @@ def _trash_linux(p):
             os.makedirs(files, mode=0o700, exist_ok=True)
             os.makedirs(info, mode=0o700, exist_ok=True)
             base = os.path.basename(p.rstrip("/")) or "item"
-            for i in range(1000):
-                name = base if i == 0 else "%s.%d" % (base, i)
-                ti = os.path.join(info, name + ".trashinfo")
+            for i in range(1000):                      # a name free in both files/ and info/ (the freedesktop
+                name = base if i == 0 else "%s.%d" % (base, i)   # spec): an orphan in files/ is never overwritten
+                ti, dest = os.path.join(info, name + ".trashinfo"), os.path.join(files, name)
+                if os.path.lexists(dest):
+                    continue
                 try:
                     fd = os.open(ti, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # safe-write: O_EXCL, a new name
                 except FileExistsError:
@@ -8679,8 +8681,11 @@ def _trash_linux(p):
                 with os.fdopen(fd, "w", encoding="utf-8") as f:   # safe-write: the O_EXCL file above
                     f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
                         urllib.parse.quote(rel), datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")))
+                if os.path.lexists(dest):                  # it appeared meanwhile: give the name back, try the next
+                    _remove_quiet(ti)
+                    continue
                 try:
-                    os.rename(p, os.path.join(files, name))    # the same drive: a move, never a copy and delete
+                    os.rename(p, dest)                     # the same drive: a move, never a copy and delete
                 except OSError:
                     _remove_quiet(os.path.join(info, name + ".trashinfo"))
                     raise
