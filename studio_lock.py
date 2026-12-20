@@ -3138,10 +3138,121 @@ def _mac_start(pid):
 # ---------------------------------------------------------------- the board: every booking, behind one short lock
 
 class BoardError(Exception):
-    """The board can't be used right now. Callers answer busy (75), never an empty board."""
+    """The board can't be used right now. Callers answer busy (75), never an empty board; "access" answers NO_ACCESS
+    (77) instead, and "stuck" says why without the word busy (nobody holds the board)."""
     def __init__(self, msg, kind="locked"):
         super().__init__(msg)
-        self.kind = kind  # "locked", "unreadable" (open elsewhere for a moment) or "corrupt"
+        self.kind = kind  # "locked" (a live process holds it), "unreadable" (open elsewhere for a moment),
+        #                   "corrupt", "disk" (full), "access" (this process can't write the lock's folder: often an
+        #                   agent's sandbox) or "stuck" (no live holder, yet the lock couldn't be taken)
+
+
+NO_ACCESS = 77                # EX_NOPERM: this process can't write Studio Lock's folder; retrying won't help
+ACCESS_STREAK = (3, 0.25)     # refused tries and seconds before the folder itself is checked (Windows can refuse a
+#                               file for a moment: pending delete, open elsewhere)
+
+
+def access_refused(e):
+    """An OSError that says this process may not write there (a sandbox, permissions, a read-only drive)."""
+    return isinstance(e, PermissionError) or isinstance(e, OSError) and e.errno in (
+        errno.EACCES, errno.EPERM, errno.EROFS)
+
+
+def folder_writable(folder):
+    """(True, None) when this process can make a new file in folder now, else (False, the OSError). The check file
+    has a fresh name that sweep_tmp knows, and is removed at once."""
+    probe = os.path.join(folder, "access-check.tmp.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6]))
+    try:
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))   # safe-write: O_EXCL, a fresh name
+    except OSError as e:
+        return False, e
+    try:
+        os.remove(probe)
+    except OSError:
+        pass
+    return True, None
+
+
+# What to do when an agent's sandbox refuses Studio Lock's folder, by agent. From each tool's own pages (checked
+# 2026-12-20): Codex reads a project's .codex/config.toml only from the project's root down to the folder it was
+# opened in, and only in a trusted project (learn.chatgpt.com/docs/config-file/config-basic); its sandbox writes the
+# workspace and the folders its config adds (docs/SETUP.md, "Codex"). Claude Code's Bash sandboxing (macOS, Linux,
+# WSL2) writes the start folder and a temporary folder; sandbox.filesystem.allowWrite adds folders, and a command may
+# rerun outside the sandbox after a prompt titled "unsandboxed" (code.claude.com/docs/en/sandboxing). Antigravity's
+# terminal sandbox takes write_file rules for more folders, and an agent may ask to run a command outside it
+# (antigravity.google/docs/sandbox). Gemini CLI's sandbox writes the project folder; SANDBOX_MOUNTS (Docker,
+# Podman) or a Seatbelt profile (macOS) adds more (geminicli.com/docs/cli/sandbox).
+def _outside(how="the way git is run"):
+    return (" Or, with your person's yes, run Studio Lock's commands outside the sandbox (%s); a `run` then runs its "
+            "job outside the sandbox too." % how)
+
+
+SANDBOX_FIX = {
+    "codex": ("Codex's sandbox refuses it. Add %s to the sandbox's writable folders in the Codex config that applies "
+              "where Codex was opened: ~/.codex/config.toml (the person's `studio_lock setup` puts it there), or the "
+              ".codex/config.toml of the folder Codex opened (Codex reads a project's .codex/config.toml only from "
+              "the project's root down to that folder, and only in a trusted project), then start a new session." +
+              _outside("through Codex's approval step, the way git is run")),
+    "claude": ("Claude Code's Bash sandbox refuses it. Add %s to sandbox.filesystem.allowWrite in Claude Code's "
+               "settings (the person's `studio_lock setup` does this), then start a new session." +
+               _outside("Claude Code asks first, in a prompt titled unsandboxed")),
+    "antigravity": ("Antigravity's terminal sandbox refuses it. Add a write_file rule for %s to Antigravity's "
+                    "permissions." + _outside("Antigravity asks first")),
+    "gemini": ("Gemini CLI's sandbox refuses it. Mount %s read-write (SANDBOX_MOUNTS, for Docker or Podman) or use a "
+               "Seatbelt profile that allows it (macOS)." + _outside()),
+}
+
+
+def access_text(folder, e, here=None):
+    """Why this process can't write Studio Lock's folder, and what to do: by agent when one runs this command."""
+    here = agent_here() if here is None else here
+    agent = here[0] if here else None
+    err = "%s: %s" % (type(e).__name__, getattr(e, "strerror", None) or e)
+    if agent in SANDBOX_FIX:
+        fix = SANDBOX_FIX[agent] % folder
+    elif here:
+        fix = ("An agent's sandbox (%s) likely refuses it. Add %s to the folders that sandbox may write." % (
+            agent, folder)) + _outside()
+    else:
+        fix = ("Give this account write access to %s (its permissions, another user's folder or a read-only drive "
+               "refuse it). If an agent's sandbox runs this command, add the folder to the folders it may write." %
+               folder)
+    return ("Studio Lock can't write its folder %s from here (%s). This is not a busy board, and trying again won't "
+            "help. %s Tell your person what this says." % (folder, err, fix))
+
+
+def lock_state(p):
+    """Who holds the short lock at p, or why nobody can be named: {"state": free|held|stale|unnamed|unreadable,
+    "why", "pid", "age_seconds"}."""
+    try:
+        st = os.stat(p)
+    except FileNotFoundError:
+        return {"state": "free", "why": "no lock file", "pid": None, "age_seconds": None}
+    except OSError as e:
+        return {"state": "unreadable", "why": "the lock file can't be checked (%s%s)" % (
+            type(e).__name__, ": permission refused" if access_refused(e) else ""), "pid": None, "age_seconds": None}
+    age = round(max(0.0, time.time() - st.st_mtime), 1)
+    try:
+        with open(p, encoding="utf-8") as f:
+            held = f.read().strip()
+    except FileNotFoundError:
+        return {"state": "free", "why": "no lock file", "pid": None, "age_seconds": None}
+    except (UnicodeDecodeError, ValueError):
+        held = ""
+    except OSError as e:
+        return {"state": "unreadable", "why": "the lock file can't be read (%s%s)" % (
+            type(e).__name__, ": permission refused" if access_refused(e) else ", open elsewhere"), "pid": None,
+            "age_seconds": age}
+    pid = held.split()[0] if held.split() else ""
+    if not pid.isdigit():
+        return {"state": "unnamed", "why": "the lock file names no process (being written, or damaged)", "pid": None,
+                "age_seconds": age}
+    if not pid_alive(pid):
+        return {"state": "stale", "why": "its holder, process %s, is gone" % pid, "pid": int(pid), "age_seconds": age}
+    if age > 600:
+        return {"state": "stale", "why": "process %s has held it over 10 minutes" % pid, "pid": int(pid),
+                "age_seconds": age}
+    return {"state": "held", "why": "process %s holds it" % pid, "pid": int(pid), "age_seconds": age}
 
 
 _HELD = {}       # (lock path, thread): the token of a lock this process holds
@@ -3233,40 +3344,92 @@ class BoardLock:
         except OSError as e:
             raise BoardError("the Studio Lock folder can't be made: %s" % e)
         deadline = time.time() + self.wait
+        refused, last = [], None                        # refused: times this process may not make a file here
         while True:
             tmp = self.path + ".new.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
             try:
-                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
-                               encoding="utf-8") as f:   # safe-write: a new file (O_EXCL)
-                    f.write(self.token)
-                place(tmp, self.path)
-                _HELD[(self.path, threading.get_ident())] = self.token
-                return self
-            except FileExistsError:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-                held = self._read(self.path)
-                try:
-                    age = time.time() - os.path.getmtime(self.path)
-                except OSError:
-                    age = 0
-                pid = held.split()[0] if held and held.split() else None
-                if pid is None and age < 5:
-                    pass
-                elif held is not None and (not pid_alive(pid) or age > 600) and self._take_aside(held):
-                    continue
-            except OSError as e:
-                try:
-                    os.remove(tmp)                      # never a pile of lock files on a full disk
-                except OSError:
-                    pass
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # safe-write: a new file (O_EXCL)
+            except OSError as e:                        # nothing was made: no other process is in the way here
                 if disk_full(e):
-                    raise BoardError(disk_full_text(os.path.dirname(os.path.abspath(self.path))), "disk")
+                    raise BoardError(disk_full_text(self.folder()), "disk")
+                last = e
+                if access_refused(e):
+                    refused.append(time.time())
+                    if len(refused) >= ACCESS_STREAK[0] and refused[-1] - refused[0] >= ACCESS_STREAK[1]:
+                        self._check_access(e)           # raises when the folder itself refuses; else a moment's
+                        refused = []                    # refusal, so it tries again
+                else:
+                    refused = []
+            else:
+                refused = []
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:   # safe-write: the O_EXCL file above
+                        f.write(self.token)
+                    place(tmp, self.path)
+                    _HELD[(self.path, threading.get_ident())] = self.token
+                    return self
+                except FileExistsError:
+                    last = None
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    held = self._read(self.path)
+                    try:
+                        age = time.time() - os.path.getmtime(self.path)
+                    except OSError:
+                        age = 0
+                    pid = held.split()[0] if held and held.split() else None
+                    if pid is None and age < 5:
+                        pass
+                    elif held is not None and (not pid_alive(pid) or age > 600) and self._take_aside(held):
+                        continue
+                except OSError as e:
+                    try:
+                        os.remove(tmp)                  # never a pile of lock files on a full disk
+                    except OSError:
+                        pass
+                    if disk_full(e):
+                        raise BoardError(disk_full_text(self.folder()), "disk")
+                    last = e                            # Windows: the lock pending delete, open elsewhere a moment
             if time.time() > deadline:
-                raise BoardError("the board stayed locked for %d seconds" % self.wait)
+                raise self._gave_up(last)
             time.sleep(0.05)
+
+    def folder(self):
+        return os.path.dirname(os.path.abspath(self.path))
+
+    def _check_access(self, e):
+        """Raise BoardError("access") when this process can't make any file in the lock's folder (checked twice, a
+        moment apart): a write that is refused is never reported as a busy board."""
+        for attempt in range(2):
+            ok, why = folder_writable(self.folder())
+            if ok:
+                return
+            if disk_full(why):
+                raise BoardError(disk_full_text(self.folder()), "disk")
+            if not access_refused(why):
+                return
+            if attempt == 0:
+                time.sleep(0.2)
+        log_event("board_unwritable", folder=self.folder(), error=type(why).__name__, project=project_of(),
+                  agent=(agent_here() or (None,))[0])   # recorded only where the history can still be written
+        raise BoardError(access_text(self.folder(), why or e), "access")
+
+    def _gave_up(self, last):
+        """The error after the wait ran out: busy only while a live process holds the lock."""
+        st = lock_state(self.path)
+        if st["state"] == "held":
+            return BoardError("the board stayed locked for %d seconds (%s; it took the lock %d seconds ago)" % (
+                self.wait, st["why"], st["age_seconds"] or 0), "locked")
+        if last is not None and access_refused(last):
+            ok, why = folder_writable(self.folder())
+            if not ok and access_refused(why):
+                return BoardError(access_text(self.folder(), why), "access")
+        return BoardError("the board's lock couldn't be taken in %d seconds, though no live process holds it: %s%s. "
+                          "This is not a busy board" % (self.wait, st["why"], " (the last try said %s: %s)" % (
+                              type(last).__name__, getattr(last, "strerror", None) or last) if last else ""),
+                          "stuck")
 
     def __exit__(self, *exc):
         _HELD.pop((self.path, threading.get_ident()), None)
@@ -5588,9 +5751,9 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0,
                                cmd_key=cmd_key, extra=dict(extra or {}, agent_info=info))
         except BoardError as e:
-            if e.kind == "disk":
-                raise                                   # a full disk: `run` runs the job unbooked
-            ok, got = False, str(e)
+            if e.kind in ("disk", "access", "stuck"):
+                raise                                   # a full disk: `run` runs the job unbooked; the other two
+            ok, got = False, str(e)                     # are never a busy answer (main says what they are)
         if ok:
             extra = {"cmd_key": cmd_key} if cmd_key else {}
             if c.get("basis"):
@@ -5661,9 +5824,13 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
                 others = len(b["holds"])
             break
         except BoardError as e:
+            if e.kind == "access":
+                say("not released: %s The booking frees itself when its process ends." % e, state="no_access",
+                    why=str(e), exit_code=NO_ACCESS)
+                return NO_ACCESS
             if attempt == 5 or e.kind == "disk":
                 say("%s; the booking frees itself when its process ends. Nothing else to do." % (
-                    str(e) if e.kind == "disk" else "the board was busy"), state="release_later")
+                    str(e) if e.kind in ("disk", "stuck") else "the board was busy"), state="release_later")
                 return 1
             time.sleep(5)
     if held and not mine and not quiet:
@@ -7620,17 +7787,48 @@ def leftovers_now(cfg=None):
         return []
 
 
+READ_ONLY_STATUS = {"on": False, "error": None}   # `status`: a board it can't lock is still shown, read only
+
+
 def board_now():
-    """The board, tidied; saved only when tidying changed something (the dashboard asks every 4 seconds)."""
+    """The board, tidied; saved only when tidying changed something (the dashboard asks every 4 seconds). For
+    `status` only, a lock this process can't write or take (access, stuck) shows the board as read, untidied."""
     sweep_tmp()
     leftovers_now()
-    with BoardLock():
+    try:
+        with BoardLock():
+            b = load_board()
+            before = json.dumps(b, sort_keys=True)
+            tidy(b)
+            if json.dumps(b, sort_keys=True) != before:
+                save_board(b)
+    except BoardError as e:
+        if not READ_ONLY_STATUS["on"] or e.kind not in ("access", "stuck"):
+            raise
+        READ_ONLY_STATUS["error"] = e
         b = load_board()
-        before = json.dumps(b, sort_keys=True)
-        tidy(b)
-        if json.dumps(b, sort_keys=True) != before:
-            save_board(b)
     return b
+
+
+def board_lock_report():
+    """For `status`: the board's short lock (who holds it, or why nobody can be named) and whether this process can
+    write the board's folder; with the reason and what to do when it can't."""
+    lock = board_path() + ".lock"
+    out = dict(lock_state(lock))
+    folder = os.path.dirname(os.path.abspath(board_path()))
+    e = READ_ONLY_STATUS.get("error")
+    ok, why = (False, None) if e is not None and e.kind == "access" else folder_writable(folder)
+    out["folder"] = folder
+    out["can_write"] = ok
+    if e is not None and e.kind == "access":
+        out["state"], out["why"] = "no_access", str(e)
+    elif not ok:
+        out["state"] = "no_access" if access_refused(why) else out["state"]
+        out["why"] = access_text(folder, why) if access_refused(why) else "%s; the board's folder can't be " \
+            "written (%s)" % (out["why"], type(why).__name__)
+    elif e is not None:
+        out["state"], out["why"] = "stuck", str(e)
+    return out
 
 
 _WEEK = {}
@@ -7653,8 +7851,14 @@ def _week(days, rows=None):
     owners, down = {}, 0.0
     for r in (read_history(days=days) if rows is None else rows):
         o = owners.setdefault(clip(r.get("owner") or "?", 60), {"jobs": 0, "hours": 0.0, "waited_minutes": 0.0,
-                                                                "ran_long": 0, "failed": 0, "stuck": 0})
+                                                                "ran_long": 0, "failed": 0, "stuck": 0,
+                                                                "last_seen": None, "last_kind": None})
         k = r.get("kind")
+        t = parse_time(r.get("time")) if isinstance(r.get("time"), str) else None
+        if t and (o["last_seen"] is None or t >= parse_time(o["last_seen"])):
+            o["last_seen"], o["last_kind"] = r["time"], k   # when this owner's agents last reached the board: one
+        #                                                     that stops reaching it (a sandbox refusing the folder
+        #                                                     writes nothing there) shows as silent, never as idle
         if k == "released":
             o["jobs"] += 1
             o["hours"] += (_num(r.get("held_minutes")) or 0.0) / 60     # one bad row never breaks the report
@@ -7886,6 +8090,12 @@ def status_text(cfg):
         if device_connected(cfg["resources"].get(d["name"], {})) is False:
             state += " (not connected right now)"
         lines.append("  %-25s %s" % (d["name"], state))
+    s["board_lock"] = bl = board_lock_report()
+    if bl["state"] in ("no_access", "stuck"):
+        lines.insert(1, "  BOARD%s: %s" % (", shown as read only" if bl["state"] == "no_access" else "", bl["why"]))
+    elif bl["state"] != "free":                         # a holder named, or why none can be
+        lines.append("  board lock: %s%s" % (bl["why"], ", for %d seconds" % bl["age_seconds"]
+                                              if bl.get("age_seconds") is not None else ""))
     return "\n".join(lines), s
 
 
@@ -11281,7 +11491,9 @@ ROUTE_MAX_CHARS = 20000         # longer commands pass untouched
 ROUTE_TOOLS = ("claude", "codex", "antigravity", "openclaw", "hermes")
 ROUTE_SESSION_END = ("claude-session-end", "codex-session-end")   # the tidy-up hooks, run here too (route_session_end)
 ROUTE_RUN = " run --to-stderr -- "      # Studio Lock's own lines go to standard error: the job's output stays its own
-ROUTE_STEPS = "exit 75 means busy: read the reason it prints, do other work, then run the same command again later"
+ROUTE_STEPS = ("exit 75 means busy: read the reason it prints, do other work, then run the same command again "
+               "later; exit 77 means Studio Lock can't write its folder from here (not busy): don't retry, tell "
+               "your person what it printed")
 
 
 def words(cmd):
@@ -16252,8 +16464,15 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
         except BoardError as e:
             if e.kind == "disk":
                 raise OSError(errno.ENOSPC, str(e))
+            if e.kind == "access":
+                raise                                   # main says so: never "busy"
             return _start_ticket(cfg, a, command, cmd_key, busy_why, who)
     except OSError as e:
+        if access_refused(e):                           # the tickets' folder refuses this process (a sandbox)
+            d = path("tickets") if os.path.isdir(path("tickets")) else home_dir()
+            ok, why = folder_writable(d)
+            if not ok and access_refused(why):
+                raise BoardError(access_text(d, why), "access")
         why = disk_full_text() if disk_full(e) else "its ticket can't be written (%s)" % e
         say("BUSY, %s. Nothing was queued. Next: run it with `studio_lock run -- ...`, or try again later." % why,
             state="busy", why=why, exit_code=BUSY)
@@ -24355,6 +24574,8 @@ failure says how to rebuild once, and adding storeDir: .studio-lock/cache/pnpm/s
   python studio_lock.py run -- <command>
       Runs now if there is room (same output, same exit code as the command). Exit 75 means busy: do other work,
       then run the same command again later. Add --wait 10 to wait up to 10 minutes on purpose instead.
+      Exit 77 (NO ACCESS) is not busy: Studio Lock can't write its folder from here, most often because your
+      sandbox refuses it. Don't retry; tell the person what it printed (the folder, and the fix for your tool).
   python studio_lock.py run --ticket -- <command>
       Same, but if it must wait it returns at once (exit 75) with a ticket, and the job then runs by itself when
       its turn comes. Do NOT run the same command again; follow the ticket.
@@ -24474,6 +24695,40 @@ the computer stays usable. Below, `studio_lock` stands for `{how}`.
 - `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
   makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
   --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
+- Run jobs from your own shell, inside your sandbox. Exit 77 (`no_access`, "NO ACCESS") is not busy: Studio Lock
+  can't write its folder from here, most often because your sandbox refuses it. Don't retry; tell your person what it
+  printed (the folder, and the fix for your agent tool, such as `studio_lock setup` and a new session). Never run
+  the job some other way to get around it.
+- The AI Intake Form: tell Studio Lock what you know when you ask for a turn. Every field is optional, a job is
+  never refused for leaving one out, and the reply names what was missing: `--mem GB` and `--gpu-mem GB` (memory the
+  job will use), `--minutes N`, `--estimate guess|measured` (are those numbers guesses or measured?), `--model-file
+  PATH` (a local AI model the job loads, repeatable; only its size on disk is read), `--blocking none|step|project`
+  (what waits on this job: nothing, your next step, or all your work in this project; it is checked, so say project
+  only when you will start nothing else there meanwhile), `--flex WIDTH` (it may run that many cores wide to start
+  sooner), `--pausable yes|no`, `--ready-by HH:MM`, and `--agent`, `--model`, `--effort`. For run size, also
+  `--scope file|module|package|suite`, `--tests N` (tests or targets asked for) and `--timeout MIN` (your own time
+  limit): information only, never used to order jobs, and Studio Lock never stops a job at its --timeout.
+- `studio_lock insights --run-size [--project P]` shows which run sizes (minutes, peak memory, scope, tests) passed
+  most often on this machine, per project and tool: information for sizing your own test and build runs, never a
+  rule.
+
+Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
+Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
+another agent's job or get around a busy answer: those belong to the person at this computer."""
+
+SETUP_GUIDE_V5 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
+(builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
+the computer stays usable. Below, `studio_lock` stands for `{how}`.
+
+- `studio_lock run -- <command>` runs the command when there is room, with its own output and exit code. Exit 75
+  means busy: read the reason it prints, do other work, then run the same command again later.
+- `studio_lock start -- <command>` returns at once with a ticket, and the job runs by itself when its turn comes.
+  Then `studio_lock ticket status <ticket> --wait 40` (exit 75: not finished yet, ask again). Never start the same
+  command twice while its ticket waits or runs.
+- `studio_lock status` shows what runs and waits, and why. `studio_lock agent-help` is the full guide.
+- `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
+  makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
+  --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
 - Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
   `studio_lock setup` and start a new session; never run the job some other way to get around it.
 - The AI Intake Form: tell Studio Lock what you know when you ask for a turn. Every field is optional, a job is
@@ -24491,7 +24746,7 @@ the computer stays usable. Below, `studio_lock` stands for `{how}`.
 
 Always read the busy reason: it says what to do next. You may mark your own job `--priority low` or `--overnight`.
 Never set a priority above normal, never edit Studio Lock's files or settings, and never try to loosen a limit, stop
-another agent's job or get around a busy answer: those belong to the person at this computer."""
+another agent's job or get around a busy answer: those belong to the person at this computer."""   # setup's text of Dec 18 and 19, 2026, with run size (recognized and refreshed)
 
 SETUP_GUIDE_V4 = """Several AI agents and a person share this computer through Studio Lock. Run every heavy command
 (builds, test suites, renders, local AI models, installs to a phone or emulator) through it, so jobs take turns and
@@ -24772,7 +25027,8 @@ def setup_is_template(fmt, text):
         return openclaw_is_template(fmt, text)
     if fmt not in _TEMPLATES:
         rows = []
-        for guide in (SETUP_GUIDE, SETUP_GUIDE_V4, SETUP_GUIDE_V3, SETUP_GUIDE_V2, SETUP_GUIDE_V1):
+        for guide in (SETUP_GUIDE, SETUP_GUIDE_V5, SETUP_GUIDE_V4, SETUP_GUIDE_V3, SETUP_GUIDE_V2,
+                      SETUP_GUIDE_V1):
             g = guide.format(how=_HOW_SLOT)
             if fmt == "block":
                 t = "\n".join([SETUP_BLOCK_BEGIN] + ("## Studio Lock: this computer is shared\n\n" + g).split("\n") +
@@ -30868,8 +31124,11 @@ def main(argv=None):
         intake_say(a)
     try:
         if a.cmd == "status":
+            READ_ONLY_STATUS["on"] = True
             text, s = status_text(cfg)
             print(json.dumps(s, indent=1) if a.json else text)
+            if s["board_lock"]["state"] == "no_access":   # can't book from here: not busy, and no retrying
+                return NO_ACCESS
             m = s["machine"]
             free = s["live"]["free_memory_gb"]
             if m.get("rules") == "v4":                  # v4: cores are soft; a job needs only the measured memory
@@ -31075,6 +31334,13 @@ def main(argv=None):
             print("studio_lock: wrote %s. Edit it to match your computer." % cp)
             return 0
     except BoardError as e:
+        if e.kind == "access":
+            say("NO ACCESS, nothing was done. %s" % e, state="no_access", why=str(e), exit_code=NO_ACCESS)
+            return NO_ACCESS
+        if e.kind == "stuck":
+            say("NOT BOOKED, %s. Try again in a few minutes; if it stays this way, tell your person." % e,
+                state="board_stuck", why=str(e), exit_code=BUSY)
+            return BUSY
         say("BUSY, %s. Try again in a moment." % e, state="busy", why=str(e), exit_code=BUSY)
         return BUSY
     return 0

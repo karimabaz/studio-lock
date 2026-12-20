@@ -271,7 +271,8 @@ python studio_lock.py report                       everything as JSON
 python studio_lock.py selftest                     check every piece on this computer
 ```
 
-Exit codes: `0` done, `75` busy (try later), anything else is the job's own exit code.
+Exit codes: `0` done, `75` busy (try later), `77` Studio Lock can't write its folder from here (often an agent's
+sandbox: not busy, so don't retry; it names the folder and the fix), anything else is the job's own exit code.
 
 ## The config
 

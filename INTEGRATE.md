@@ -274,6 +274,19 @@ the same redacted report: anything in owners, job names, notes and reasons that 
 replaced by `***`. It never includes the history, `person.key`, a job's output or the dashboard's key. Treat every text
 field as untrusted: escape it before putting it in a page.
 
+### An agent that can't reach the board
+
+An agent whose sandbox can't write Studio Lock's folder can't book, and nothing it tries reaches the board. Studio
+Lock tells it so at once, never as busy: exit code `77`, `"state": "no_access"` with `--json`, and words naming the
+folder, the error and the fix for that agent tool (Codex, Claude Code, Antigravity, Gemini CLI). `status` still shows
+the board, read only, and its `--json` has `board_lock`: `state` (`free`, `held`, `stale`, `unnamed`, `unreadable`,
+`no_access`, `stuck`), `why`, `pid`, `age_seconds`, `folder` and `can_write`. A lock nobody holds is never busy: when
+the lock can't be taken though no live process holds it, the state is `board_stuck` (exit 75, worded without
+"busy"). The refused process can't write the history either (its row would go in the folder it can't write), so for a
+dashboard the sign is silence: `week.owners.NAME.last_seen` and `last_kind` in the report say when that owner's
+agents last reached the board (any row: booked, released, told to wait). A project that says it keeps trying while its `last_seen` stays old is being
+refused before it reaches the board.
+
 ### Prometheus metrics (`report --format prometheus`, `report.prom`, `/metrics`)
 
 Every metric is a gauge with a `machine` label (the report's `machine.id`). These names are stable.

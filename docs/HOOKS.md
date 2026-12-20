@@ -91,7 +91,9 @@ commands through `studio_lock run` themselves.
 `PYTHON STUDIO_LOCK_PY` is the Python that runs the hook and the studio_lock.py it names, quoted for the shell where
 needed. `--to-stderr` sends Studio Lock's own lines (booked, finished, busy) to standard error, so a job's standard
 output stays its own: `npm test --json` still prints only JSON. Exit 75 means busy: the note and Studio Lock's own
-message tell the agent to do other work and run the same command again later.
+message tell the agent to do other work and run the same command again later. Exit 77 means Studio Lock can't write
+its folder from inside the agent's sandbox: not busy, so the note says not to retry, and the message names the folder
+and the fix for that agent tool.
 
 A pipe is never rewritten, so `npm test | head -5` runs as the agent wrote it, outside Studio Lock. Had it been
 routed, it would still have run the whole suite, because a routed job writes to a file that Studio Lock passes on as

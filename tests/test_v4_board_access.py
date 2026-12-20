@@ -1,0 +1,249 @@
+"""Studio Lock 4: a write the board's folder refuses is never a busy board (bug report, Dec 19, 2026: a Codex
+builder whose sandbox couldn't write C:\\B7Dev was told "the board stayed locked for 30 seconds" for almost two hours,
+while six other projects booked normally and no lock file existed). A refused write now answers NO ACCESS (exit 77,
+state no_access) within a second or two, with what to do for the agent that ran it; a lock only a live process holds
+is still BUSY; and status says why it can't name a holder. Run: python -m unittest discover tests."""
+import contextlib
+import errno
+import io
+import json
+import os
+import sys
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_v4_m2 import Base, sl  # noqa: E402
+
+REAL_OPEN = os.open
+
+
+@contextlib.contextmanager
+def refused(folder, times=None, probe=True, err=None):
+    """New files in folder are refused (PermissionError, as Codex's Windows sandbox answers), every time or for the
+    first `times` lock files only. probe=False lets Studio Lock's own check file through (a moment's refusal)."""
+    folder = os.path.normcase(os.path.abspath(folder))
+    count = {"lock": 0, "probe": 0}
+
+    def fake(p, flags, *a, **k):
+        here = os.path.normcase(os.path.dirname(os.path.abspath(str(p)))) == folder
+        if here and flags & os.O_CREAT:
+            kind = "probe" if "access-check" in os.path.basename(str(p)) else "lock"
+            count[kind] += 1
+            if kind == "probe" and not probe:
+                return REAL_OPEN(p, flags, *a, **k)
+            if times is None or count["lock"] <= times:
+                raise err or PermissionError(errno.EACCES, "Access is denied", str(p))
+        return REAL_OPEN(p, flags, *a, **k)
+    with mock.patch.object(sl.os, "open", fake):
+        yield count
+
+
+class BoardAccess(Base):
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        sl.READ_ONLY_STATUS.update(on=False, error=None)
+        self.addCleanup(sl.READ_ONLY_STATUS.update, on=False, error=None)
+        self.lock = os.path.join(self.home, "board.json.lock")
+
+    def main(self, *args, agent=("codex", "the variable CODEX_THREAD_ID is set here")):
+        out = io.StringIO()
+        with mock.patch.object(sl, "agent_here", return_value=agent), contextlib.redirect_stdout(out), \
+                mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "1"}):
+            sl.OUT["json"] = False
+            try:
+                code = sl.main(list(args))
+            finally:
+                sl.OUT["json"] = False
+        return code, out.getvalue()
+
+    # ---------------------------------------------------------------- the lock itself
+
+    def test_a_refused_write_with_no_lock_is_an_access_error_at_once_not_busy(self):
+        t = time.time()
+        with refused(self.home), mock.patch.object(sl, "agent_here", return_value=None):
+            with self.assertRaises(sl.BoardError) as got:
+                with sl.BoardLock(wait=30):
+                    self.fail("the lock can't be taken in a folder that refuses every new file")
+        self.assertLess(time.time() - t, 3)                     # a second or two, never the 30 s wait
+        self.assertEqual(got.exception.kind, "access")
+        text = str(got.exception)
+        self.assertIn(self.home, text)
+        self.assertIn("PermissionError", text)
+        self.assertIn("not a busy board", text)
+        self.assertNotIn("stayed locked", text)
+        self.assertFalse(os.path.exists(self.lock))
+        self.assertEqual([x for x in os.listdir(self.home) if ".new." in x or "access-check" in x], [])
+
+    def test_a_moments_refusal_that_clears_still_takes_the_lock(self):
+        with refused(self.home, times=5) as n:                  # Windows: pending delete, open elsewhere a moment
+            with sl.BoardLock(wait=30) as lk:
+                self.assertEqual(sl.BoardLock._read(self.lock), lk.token)
+        self.assertGreaterEqual(n["lock"], 6)
+        self.assertFalse(os.path.exists(self.lock))
+
+    def test_a_refusal_the_folder_check_doesnt_confirm_is_not_an_access_error(self):
+        with refused(self.home, times=8, probe=False) as n:     # the check file goes through: only a moment's
+            with sl.BoardLock(wait=30):
+                pass
+        self.assertGreaterEqual(n["probe"], 1)
+
+    def test_a_lock_a_live_process_holds_is_still_busy_and_named(self):
+        with open(self.lock, "w") as f:
+            f.write("%d sometoken" % os.getpid())
+        with self.assertRaises(sl.BoardError) as got:
+            with sl.BoardLock(wait=0.5):
+                pass
+        self.assertEqual(got.exception.kind, "locked")
+        self.assertIn("stayed locked", str(got.exception))
+        self.assertIn("process %d holds it" % os.getpid(), str(got.exception))
+
+    def test_a_live_holder_in_a_folder_this_process_cant_write_is_still_no_access(self):
+        with open(self.lock, "w") as f:                          # waiting for it would never help
+            f.write("%d sometoken" % os.getpid())
+        with refused(self.home), mock.patch.object(sl, "agent_here", return_value=None):
+            with self.assertRaises(sl.BoardError) as got:
+                with sl.BoardLock(wait=30):
+                    pass
+        self.assertEqual(got.exception.kind, "access")
+
+    def test_no_lock_and_no_live_holder_is_never_busy(self):
+        err = OSError(errno.EIO, "I/O error")                    # not a refusal: the lock can't be made at all
+        with refused(self.home, err=err), mock.patch.object(sl, "agent_here", return_value=None):
+            with self.assertRaises(sl.BoardError) as got:
+                with sl.BoardLock(wait=0.5):
+                    pass
+        self.assertEqual(got.exception.kind, "stuck")
+        self.assertIn("no live process holds it", str(got.exception))
+        self.assertIn("no lock file", str(got.exception))
+        self.assertNotIn("stayed locked", str(got.exception))
+
+    # ---------------------------------------------------------------- what an agent is told
+
+    def test_codex_gets_its_own_words(self):
+        t = sl.access_text("C:\\B7Dev", PermissionError(errno.EACCES, "Access is denied"),
+                           here=("codex", "the variable CODEX_THREAD_ID is set here"))
+        for w in ("Codex's sandbox", "C:\\B7Dev", "writable folders", "~/.codex/config.toml", "folder Codex opened",
+                  "trusted project", "approval step", "the way git is run", "not a busy board",
+                  "Tell your person"):
+            self.assertIn(w, t)
+        claude = sl.access_text("/x", PermissionError(errno.EACCES, "denied"), here=("claude", "env"))
+        self.assertIn("sandbox.filesystem.allowWrite", claude)
+        self.assertIn("unsandboxed", claude)
+        self.assertIn("write_file", sl.access_text("/x", PermissionError(), here=("antigravity", "env")))
+        self.assertIn("SANDBOX_MOUNTS", sl.access_text("/x", PermissionError(), here=("gemini", "env")))
+        other = sl.access_text("/x", PermissionError(), here=("an agent", "env"))
+        self.assertIn("sandbox", other)
+        nobody = sl.access_text("/x", PermissionError(), here=False)
+        self.assertIn("write access to /x", nobody)
+        for text in (t, claude, other, nobody):
+            self.assertNotRegex(text, "[\u2013\u2014]")
+
+    def test_run_from_codex_answers_no_access_77_not_busy_and_runs_nothing(self):
+        marker = os.path.join(self.cwd, "ran")
+        with refused(self.home):
+            code, out = self.main("run", "--json", "--owner", "wtt", "--type", "test", "--job", "verify WO-8",
+                                  "--minutes", "5", "--", sys.executable, "-c", "open(%r, 'w')" % marker)
+        self.assertEqual(code, sl.NO_ACCESS)
+        rows = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
+        self.assertEqual(rows[-1]["state"], "no_access")
+        self.assertEqual(rows[-1]["exit_code"], 77)
+        self.assertIn("Codex's sandbox", rows[-1]["message"])
+        self.assertNotIn("BUSY", out)
+        self.assertFalse(os.path.exists(marker))                # never run some other way
+
+    def test_claim_start_and_release_answer_no_access(self):
+        for args in (("claim", "--owner", "wtt", "--job", "v", "--minutes", "5", "--pid", self.pid),
+                     ("start", "--owner", "wtt", "--type", "test", "--job", "v", "--minutes", "5", "--",
+                      sys.executable, "-c", "pass"),
+                     ("release", "--owner", "wtt")):
+            with refused(self.home):
+                code, out = self.main(args[0], "--json", *args[1:])
+            self.assertEqual(code, sl.NO_ACCESS, args)
+            self.assertEqual([json.loads(x) for x in out.splitlines() if x.startswith("{")][-1]["state"],
+                             "no_access", args)
+
+    def test_a_stuck_lock_is_said_without_the_word_busy(self):
+        e = sl.BoardError("the board's lock couldn't be taken in 30 seconds, though no live process holds it: no "
+                          "lock file. This is not a busy board", "stuck")
+        with mock.patch.object(sl, "claim", side_effect=e):
+            code, out = self.main("claim", "--json", "--owner", "wtt", "--job", "v", "--minutes", "5", "--pid",
+                                  self.pid)
+        row = [json.loads(x) for x in out.splitlines() if x.startswith("{")][-1]
+        self.assertEqual((code, row["state"]), (sl.BUSY, "board_stuck"))
+        self.assertTrue(row["message"].startswith("NOT BOOKED"))
+
+    # ---------------------------------------------------------------- status
+
+    def test_status_says_why_it_cant_name_a_holder(self):
+        self.assertEqual(sl.lock_state(self.lock)["why"], "no lock file")
+        with open(self.lock, "w") as f:
+            f.write("999999 gone")
+        with mock.patch.object(sl, "pid_alive", return_value=False):
+            st = sl.lock_state(self.lock)
+        self.assertEqual((st["state"], st["why"]), ("stale", "its holder, process 999999, is gone"))
+        with open(self.lock, "w") as f:
+            f.write("")
+        self.assertEqual(sl.lock_state(self.lock)["state"], "unnamed")
+        real = open
+
+        def deny(p, *a, **k):
+            if str(p) == self.lock:
+                raise PermissionError(errno.EACCES, "Access is denied", str(p))
+            return real(p, *a, **k)
+        with mock.patch("builtins.open", deny):
+            st = sl.lock_state(self.lock)
+        self.assertEqual(st["state"], "unreadable")
+        self.assertIn("permission refused", st["why"])
+        with open(self.lock, "w") as f:
+            f.write("%d live" % os.getpid())
+        self.assertEqual(sl.lock_state(self.lock)["why"], "process %d holds it" % os.getpid())
+
+    def test_status_from_a_refused_sandbox_shows_the_board_and_answers_77(self):
+        with refused(self.home):
+            code, out = self.main("status")
+        self.assertEqual(code, sl.NO_ACCESS)
+        self.assertIn("BOARD, shown as read only: Studio Lock can't write its folder %s" % self.home, out)
+        self.assertIn("Codex's sandbox", out)
+        self.assertNotIn("BUSY", out)
+        with refused(self.home):
+            code, out = self.main("status", "--json")
+        s = json.loads(out)
+        self.assertEqual((code, s["board_lock"]["state"], s["board_lock"]["can_write"]), (77, "no_access", False))
+
+    def test_status_names_a_live_holder_of_the_short_lock(self):
+        code, out = self.main("status", "--json")
+        s = json.loads(out)
+        self.assertEqual((s["board_lock"]["state"], s["board_lock"]["can_write"]), ("free", True))
+        self.assertNotIn("board lock:", self.main("status")[1])
+
+    # ---------------------------------------------------------------- where the dashboard sees it
+
+    def test_each_owners_last_contact_with_the_board_is_in_the_week(self):
+        sl.log_event("claimed", owner="where-to-turn", job="verify", hold="h1")
+        sl.log_event("released", owner="where-to-turn", job="verify", hold="h1", held_minutes=2)
+        sl.log_event("busy", owner="schoolopex", job="build", why="memory")
+        sl._WEEK.clear()
+        w = sl.week()["owners"]
+        self.assertEqual(w["where-to-turn"]["last_kind"], "released")
+        self.assertEqual(w["schoolopex"]["last_kind"], "busy")
+        self.assertIsNotNone(sl.parse_time(w["where-to-turn"]["last_seen"]))
+
+    def test_a_refused_try_is_recorded_where_the_history_can_still_be_written(self):
+        elsewhere = os.path.join(self.cwd, "history.jsonl")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_HISTORY": elsewhere}), refused(self.home), \
+                mock.patch.object(sl, "agent_here", return_value=("codex", "env")):
+            with self.assertRaises(sl.BoardError):
+                with sl.BoardLock(wait=30):
+                    pass
+        with open(elsewhere, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual([(r["kind"], r["agent"], r["folder"]) for r in rows],
+                         [("board_unwritable", "codex", self.home)])
+
+
+if __name__ == "__main__":
+    unittest.main()
