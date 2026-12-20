@@ -8501,7 +8501,7 @@ PERSON_SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("on", "off"), "w
                    "presence": ("on", "off"), "intake_routing": ("on", "off")}
 
 
-def dashboard_person(body):
+def dashboard_person(body, boxed=False):
     """(code, JSON) for one of the person's changes from the page (a page they proved: dashboard_server checks it).
     {"do": "priority", "op": set|clear|mode|stuck-after, "words": [...]}: what `priority` takes in the terminal;
     {"do": "setting", "name", "value"}: `guard auto|ask|off`, `observe on|off`, `width`, `presence`,
@@ -8545,6 +8545,8 @@ def dashboard_person(body):
         op = body.get("op")
         if set(body) - {"do", "op"} or op not in ("on", "off"):
             return 400, '{"error":"phone: on or off"}'
+        if op == "on" and not boxed:                    # it opens a port: its own box every time (/api/act)
+            return 403, '{"error":"phone_on","text":"Turning Phone link on asks its own Studio Lock box."}'
         import argparse as _ap
         code, said = _run_quiet(phone_command, _ap.Namespace(action=op, target=None, port=None, host=None,
                                                              confirmed=PERSON_BY), None)
@@ -8606,6 +8608,10 @@ LEFTOVER_QUESTION = ("Stop a program left running?\n\nThe Studio Lock page that 
 TRASH_QUESTION = ("Move this to the %s?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes moves %s "
                   "(%s) to the %s, where you can still restore it. Nothing is deleted for good.\n\nClick No if you "
                   "didn't just click Move to the %s on the Studio Lock page, or the words differ.")
+PHONE_ON_QUESTION = ("Turn on Phone link?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes opens "
+                     "Studio Lock's Phone link port on this computer, so phones you paired can see it on your own "
+                     "network. Off again is one click, and anyone may turn it off.\n\nClick No if you didn't just "
+                     "turn Phone link on on the Studio Lock page, or the words differ.")
 STOP_JOB_QUESTION = ("Stop this job?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes stops %s's "
                      "job \"%s\" (project %s), which Studio Lock started, and frees its booking. Studio Lock never "
                      "stops a job on its own: this is your choice.\n\nClick No if you didn't just click Stop this job "
@@ -9664,10 +9670,14 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             does, whatever this page may already do."""
             do = body.get("do") if isinstance(body, dict) else None
             words = phone_web_words(body.get("words")) if isinstance(body, dict) else None
-            if words is None or do not in ("leftover", "trash", "stop_job") or \
-                    set(body) != {"do", "words", {"leftover": "pid", "trash": "path", "stop_job": "hold"}[do]}:
-                return 400, '{"error":"do is leftover (pid), trash (path) or stop_job (hold), with the page\'s words"}'
-            if do == "leftover":
+            need = {"leftover": {"pid"}, "trash": {"path"}, "stop_job": {"hold"}, "phone_on": set()}
+            if words is None or do not in need or set(body) != {"do", "words"} | need[do]:
+                return 400, '{"error":"do is leftover (pid), trash (path), stop_job (hold) or phone_on, with the '\
+                            'page\'s words"}'
+            how = None
+            if do == "phone_on":                        # it opens a port: its own box every time, like pairing
+                question, how = PHONE_ON_QUESTION % words, "%s phone on" % re.sub(r"^pythonw\b", "python", cmd)
+            elif do == "leftover":
                 pid = body["pid"]
                 x = next((x for x in leaks() if x["pid"] == pid), None) if isinstance(pid, int) and \
                     not isinstance(pid, bool) else None
@@ -9696,11 +9706,15 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if said == "asking":
                 return 409, '{"error":"asking","text":"another Studio Lock box is already open on the screen"}'
             if said is None:
-                return 403, json.dumps({"error": "no_screen", "text": "No Studio Lock box can open on this computer's "
-                                        "screen (no desktop session here), so this page can't do it."})
+                return 403, json.dumps(dict({"error": "no_screen", "text": "No Studio Lock box can open on this "
+                                             "computer's screen (no desktop session here), so this page can't do it."
+                                             + (" Run this in your own terminal instead:" if how else "")},
+                                            **({"how": how} if how else {})))
             if said is not True:
                 ScreenAsk.said_no()
                 return 403, '{"error":"no","text":"the box on the screen said no"}'
+            if do == "phone_on":
+                return dashboard_person({"do": "phone", "op": "on"}, boxed=True)
             ok, text = leftover_stop(body["pid"]) if do == "leftover" else disk_trash(body["path"]) \
                 if do == "trash" else job_stop(body["hold"])
             return (200, json.dumps({"done": text})) if ok else (409, json.dumps({"error": text}))
@@ -33604,7 +33618,7 @@ async function onScreen(route, body, m, what) {   /* asks the person with a Stud
   try {
     const r = await post(route, Object.assign({}, body, { words })), d = await r.json().catch(() => ({}));
     if (r.ok) { m.textContent = ""; return d; }
-    if (d.error === "no_screen") m.replaceChildren((d.text || "No Studio Lock box can open on this computer's screen (no desktop session here, for example over SSH). Run this in your own terminal instead:") + " ", cmdBox(d.how, "the " + what + " command"));
+    if (d.error === "no_screen") { if (d.how) m.replaceChildren((d.text || "No Studio Lock box can open on this computer's screen (no desktop session here, for example over SSH). Run this in your own terminal instead:") + " ", cmdBox(d.how, "the " + what + " command")); else m.textContent = d.text || "No Studio Lock box can open on this computer's screen (no desktop session here), so this page can't do it."; }
     else m.textContent = d.error === "no" ? "Nothing changed: the box on your screen said No, or got no answer." : d.error === "cooldown" ? "Nothing changed: you said No a moment ago. Try again in " + d.seconds + " seconds." : d.error === "asking" ? "Nothing changed: another Studio Lock box is already open on your screen, and it isn't from this click. Click No there, then try again." : "Nothing changed. " + cap(d.text || d.error || "Is Studio Lock still running?");
   } catch (e) { m.textContent = "Nothing changed. Is Studio Lock still running?"; }
   return null;
@@ -33633,6 +33647,11 @@ async function personDo(body, m, asked) {   /* one of the person's changes: the 
     if (!r.ok) { m.textContent = "Not changed: " + cap(d.error || "that didn't work") + (/[.]$/.test(d.error || "") ? "" : "."); return false; }
     m.textContent = ""; toast(cap(d.done)); tick(); loadRules(true); return true;
   } catch (e) { m.textContent = "Not changed. Is Studio Lock still running?"; return false; }
+}
+async function phoneOn(m) {   /* Phone link on opens a port: its own box every time, like pairing */
+  const d = await onScreen("/api/act", { do: "phone_on" }, m, "phone link");
+  if (d) { m.textContent = ""; toast(cap(d.done)); tick(); }
+  loadRules(true);
 }
 $("reorder-ask").addEventListener("click", () => askReorder());
 function showCheck() {
@@ -33715,7 +33734,7 @@ async function loadRules(force) {
     li.append(el("span", "n", "Watch only until a time"), right, el("span", "d", d.observe_until ? "Now until " + new Date(d.observe_until).toLocaleString() + ", then Studio Lock acts by itself." : "Studio Lock writes down what it would do and acts by itself from that time."));
     st.push(li);
   }
-  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => personDo({ do: "phone", op: x }, m)), el("span", "d", "On: the phones you paired can see this computer, on your own network. Off: no port, nothing sent; paired phones are kept."));
+  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => x === "on" ? phoneOn(m) : personDo({ do: "phone", op: x }, m)), el("span", "d", "On: the phones you paired can see this computer, on your own network. Off: no port, nothing sent; paired phones are kept."));
   st.push(ph);
   for (const [k, gb] of Object.entries(d.sizes || {})) { const li = el("li"), rm = el("button", null, "Remove"); rm.type = "button"; rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: ["size", k] }, m)); li.append(el("span", "n", "Size pinned for " + k + ": " + gb + " GB"), rm); st.push(li); }
   $("rules-settings").replaceChildren(...st);

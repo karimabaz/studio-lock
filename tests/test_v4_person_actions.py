@@ -153,14 +153,36 @@ class Acts(Click):
         whats = " ".join(a.get("what", "") for a in self.lines("audit.jsonl"))
         for x in ("added phone-a", "marked down: phone-a", "removed phone-a", "observe becomes until"):
             self.assertIn(x, whats)
-        code, got = self.call("/api/person", {"do": "phone", "op": "on"}, mine)   # no phone paired yet
+        code, got = self.call("/api/person", {"do": "phone", "op": "on"}, mine)   # the grant never turns it on
+        self.assertEqual((code, got["error"]), (403, "phone_on"))
+        with mock.patch.object(sl, "ask_on_screen", lambda *a, **k: None):  # no screen: the terminal command
+            code, got = self.act({"do": "phone_on"}, mine)
+        self.assertEqual((code, got["error"]), (403, "no_screen"))
+        self.assertTrue(got["how"].endswith(" phone on"))
+        self.assertEqual(self.act({"do": "trash", "path": "x"}, mine)[0], 404)
+        b = self.box(say=False)
+        code, got = self.act({"do": "phone_on"}, mine)                     # its own box, every time
+        self.assertEqual((code, got["error"]), (403, "no"))
+        self.assertIn("Turn on Phone link?", b.asked[0][0])
+        self.assertIn('"red fox"', b.asked[0][0])
+        self.assertFalse(sl.load_phones()["data"]["on"])
+        os.remove(sl.path(sl.ScreenAsk.COOL))                             # the pause after a No
+        self.box(say=True)
+        code, got = self.act({"do": "phone_on"}, mine)                     # Yes, but no phone paired yet
         self.assertEqual(code, 409)
         self.assertIn("no phone is paired", got["error"])
+        self.assertEqual(self.act({"do": "phone_on", "op": "on"}, mine)[0], 400)
         self.assertEqual(self.call("/api/person", {"do": "setting", "name": "observe", "value": "until",
                                                    "until": "2000-01-01T00:00:00"}, mine)[0], 400)
 
 
 class PageText(unittest.TestCase):
+    def test_phone_link_on_asks_its_own_box_and_no_screen_shows_a_command_only_when_there_is_one(self):
+        page = sl.DASHBOARD_HTML
+        self.assertIn('x === "on" ? phoneOn(m)', page)
+        self.assertIn('onScreen("/api/act", { do: "phone_on" }', page)
+        self.assertIn("if (d.how) m.replaceChildren(", page)
+
     def test_every_cleanup_item_has_its_button_and_no_command_list_is_left(self):
         page = sl.DASHBOARD_HTML
         self.assertNotIn("For what you picked", page)

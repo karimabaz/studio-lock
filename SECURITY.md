@@ -41,12 +41,12 @@ normal command or by accident:
     pinned sizes, Auto or My order, starting beside a stuck job, rules from your nudges, "Same project as..."); your
     Studio Lock settings, including turning the memory guard off and watch only (on, off or until a time), narrower
     starts, presence and the AIs' own estimates; jobs the memory guard paused (resume, always allow, stop); devices
-    and tools; Phone link on or off for phones you paired; and the page's own settings. The grant is that one page
+    and tools; Phone link off; and the page's own settings. The grant is that one page
     load's, until it closes or reloads; a new page, a reload or a page process that started again asks again. With
     no desktop session at all, only the reorder console in your own terminal can grant it.
   - **Its own box every time, whatever the page may already do:** giving agents more room with the switch, Break the
-    glass, Restore, "Open on your phone" and "Pair a phone", stopping a program left running, moving an item to the
-    Recycle Bin or Trash, and stopping a running job. The switch's Undo may put back the looser mode that was on
+    glass, Restore, "Open on your phone" and "Pair a phone", turning Phone link on (it opens a port), stopping a
+    program left running, moving an item to the Recycle Bin or Trash, and stopping a running job. The switch's Undo may put back the looser mode that was on
     before its own switch only within a minute, and only while the mode files still hold exactly what that switch
     wrote.
   On Linux the box goes only to your local, active desktop session as systemd-logind reports it (its X display, or

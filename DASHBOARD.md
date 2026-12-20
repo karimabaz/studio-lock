@@ -102,7 +102,8 @@ Choices saved before the four tabs get their new names by themselves):
   when you're here, the AIs' own estimates), and jobs the memory guard paused for you (Resume, Always allow, Stop it).
   Each waiting job also has its own Low, Normal, High or Urgent menu, and the Auto or My order button switches the
   line's mode. These are the same as the `priority`, `guard`, `observe`, `width`, `presence` and `intake` commands,
-  saved, logged and audited the same way; the page's first change asks with the box (as reordering does).
+  saved, logged and audited the same way; the page's first change asks with the box (as reordering does). Turning
+  Phone link on opens a port, so it asks its own box every time; Off needs only the page's Yes.
   docs/GUI-COVERAGE.md lists every action of yours and where it is.
 - **Reordering the line:** drag a waiting job by its handle, or use its up and down arrows (or the arrow keys on its
   handle). Only you can do this, never an agent. Click **Let me reorder** (or just make the move): a Studio Lock box
