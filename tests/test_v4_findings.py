@@ -3,6 +3,7 @@ size, each with a ready-to-paste root cause prompt for that project's AI. Each k
 count; the prompt carries the measured context and never a full command line or anything sensitive; Studio Lock's
 own rule ideas stay in internal_recommendations, off the page. Run: python -m unittest discover tests."""
 import datetime
+import json
 import os
 import sys
 import unittest
@@ -129,6 +130,20 @@ class Prompt(unittest.TestCase):
         self.assertNotIn(secret, text)
         self.assertNotIn("hunter2", text)
         self.assertNotIn("--password", text)
+
+
+class Secrets(unittest.TestCase):
+    def test_a_command_key_with_a_token_never_reaches_a_prompt(self):
+        token = "gh" + "p_" + "Ab9" * 12
+        cmd = "base: pytest --token=%s tests" % token
+        runs = [run(i, 8, cmd=cmd) for i in range(6)] + [run(10 + i, 30, ok=i > 3, cmd=cmd) for i in range(6)]
+        loop = {"cmd_key": cmd, "commit": "abc1234", "runs": 6, "passed": 1, "minutes": 60.0, "repeat_minutes": 50.0,
+                "last": T0, "project": "shop"}
+        got = kinds(runs=runs, rep=[loop])
+        self.assertEqual(sorted(f["kind"] for f in got), ["long_runs_fail", "same_commit_loop"])
+        for f in got:
+            self.assertNotIn(token, f["prompt"] + json.dumps(f["facts"]))
+            self.assertIn("base: pytest", f["prompt"])
 
 
 class Page(unittest.TestCase):

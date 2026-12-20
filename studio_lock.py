@@ -20659,8 +20659,9 @@ def insights_findings(rows, runs, rep, segs, capacity):
 
     def add(kind, project, size_label, minutes, saw, facts, guess, window_runs=None, beside=None, who=None, n=0):
         ts = sorted(t for t in (window_runs or []) if t)
-        project, saw, facts, beside = scrub_home(project), scrub_home(saw), [scrub_home(x) for x in facts], \
-            scrub_home(beside)                          # the home folder as ~, the account name as <user>
+        clean = lambda x: redact(scrub_home(x), names=True) if x else x   # noqa: E731  secrets as ***, the home
+        project, saw, facts, beside = scrub_home(project), clean(saw), [clean(x) for x in facts], clean(beside)
+        #                                                 folder as ~, the account name as <user>
         out.append({"kind": kind, "title": FINDING_KINDS[kind], "project": project, "who": who, "size": size_label,
                     "score": r1(minutes), "saw": saw, "facts": facts, "guess": guess, "beside": beside,
                     "start": ts[0] if ts else None, "end": ts[-1] if ts else None, "n": n})
