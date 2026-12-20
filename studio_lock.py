@@ -8691,10 +8691,24 @@ def _trash_linux(p):
                 if os.path.lexists(dest):                  # it appeared meanwhile: give the name back, try the next
                     _remove_quiet(ti)
                     continue
-                try:
-                    os.rename(p, dest)                     # the same drive: a move, never a copy and delete
+                try:                                       # the same drive: a move, never a copy and delete
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        os.rename(p, dest)                 # a folder can't be linked: a few microseconds remain
+                    else:                                  # between the check above and this rename in which
+                        try:                               # another program could create dest (it would be lost)
+                            os.link(p, dest, follow_symlinks=False)   # a file: link, which never overwrites,
+                        except FileExistsError:            # then unlink the original
+                            _remove_quiet(ti)
+                            continue
+                        except OSError as e:               # no hard links on this drive (FAT, some network
+                            if e.errno not in (errno.EPERM, errno.EMLINK, getattr(errno, "ENOTSUP", -1),
+                                               getattr(errno, "EOPNOTSUPP", -1)):   # drives): rename, with the
+                                raise                      # same small window
+                            os.rename(p, dest)
+                        else:
+                            os.unlink(p)
                 except OSError:
-                    _remove_quiet(os.path.join(info, name + ".trashinfo"))
+                    _remove_quiet(ti)
                     raise
                 return True, None
         except OSError:

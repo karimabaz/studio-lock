@@ -128,6 +128,43 @@ class Acts(Click):
         self.assertIn('x.trash ? "Move to " + TRASH : null', page)
         self.assertIn('cmdBox(x.command, "its own command")', page)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the freedesktop trash")
+    def test_a_file_is_linked_into_the_trash_so_a_name_taken_meanwhile_is_never_overwritten(self):
+        import errno
+        d = tempfile.mkdtemp(prefix="sl-trash-", dir=self.home)
+        trash = os.path.join(self.home, "data3", "Trash")
+        item = os.path.join(d, "build")
+        with open(item, "w") as f:
+            f.write("new")
+        real = os.link
+        taken = []
+
+        def link(src, dst, **kw):                        # another program takes the first name just in time
+            if not taken:
+                taken.append(dst)
+                with open(dst, "w") as f:
+                    f.write("theirs")
+            return real(src, dst, **kw)
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": os.path.join(self.home, "data3")}), \
+                mock.patch.object(sl.os, "link", link):
+            self.assertEqual(sl._trash_linux(item), (True, None))
+        with open(os.path.join(trash, "files", "build")) as f:
+            self.assertEqual(f.read(), "theirs")
+        with open(os.path.join(trash, "files", "build.1")) as f:
+            self.assertEqual(f.read(), "new")
+        self.assertFalse(os.path.exists(os.path.join(trash, "info", "build.trashinfo")))
+        self.assertFalse(os.path.exists(item))
+        with open(item, "w") as f:                       # a drive without hard links: moved all the same
+            f.write("again")
+
+        def no_link(src, dst, **kw):
+            raise OSError(errno.EPERM, "no hard links here")
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": os.path.join(self.home, "data3")}), \
+                mock.patch.object(sl.os, "link", no_link):
+            self.assertEqual(sl._trash_linux(item), (True, None))
+        with open(os.path.join(trash, "files", "build.2")) as f:
+            self.assertEqual(f.read(), "again")
+
     def test_when_the_trash_cant_take_it_it_stays(self):
         d = tempfile.mkdtemp(prefix="sl-trash-", dir=self.home)
         sl._DISK_SEEN["report"] = (time.time(), {"items": [{"kind": "cache", "path": d, "gb": 2.0}]})
