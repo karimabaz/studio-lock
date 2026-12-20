@@ -21,6 +21,23 @@ REAL_OPEN = os.open
 
 
 @contextlib.contextmanager
+def refused_for(folder, seconds):
+    """Every new file in folder (lock and check files alike) is refused for `seconds` from the first try, then
+    allowed: a sync or filter driver refusing new names for a moment."""
+    folder = os.path.normcase(os.path.abspath(folder))
+    start = {}
+
+    def fake(p, flags, *a, **k):
+        if os.path.normcase(os.path.dirname(os.path.abspath(str(p)))) == folder and flags & os.O_CREAT:
+            t0 = start.setdefault("t", time.time())
+            if time.time() - t0 < seconds:
+                raise PermissionError(errno.EACCES, "Access is denied", str(p))
+        return REAL_OPEN(p, flags, *a, **k)
+    with mock.patch.object(sl.os, "open", fake):
+        yield start
+
+
+@contextlib.contextmanager
 def refused(folder, times=None, probe=True, err=None):
     """New files in folder are refused (PermissionError, as Codex's Windows sandbox answers), every time or for the
     first `times` lock files only. probe=False lets Studio Lock's own check file through (a moment's refusal)."""
@@ -68,7 +85,7 @@ class BoardAccess(Base):
             with self.assertRaises(sl.BoardError) as got:
                 with sl.BoardLock(wait=30):
                     self.fail("the lock can't be taken in a folder that refuses every new file")
-        self.assertLess(time.time() - t, 3)                     # a second or two, never the 30 s wait
+        self.assertLess(time.time() - t, 3.5)                   # about 2.5 s of checks, never the 30 s wait
         self.assertEqual(got.exception.kind, "access")
         text = str(got.exception)
         self.assertIn(self.home, text)
@@ -84,6 +101,32 @@ class BoardAccess(Base):
                 self.assertEqual(sl.BoardLock._read(self.lock), lk.token)
         self.assertGreaterEqual(n["lock"], 6)
         self.assertFalse(os.path.exists(self.lock))
+
+    def test_refusals_of_half_a_second_one_and_two_seconds_that_clear_still_take_the_lock(self):
+        for seconds in (0.5, 1.0, 2.0):                          # a sync or filter driver; a sandbox never clears
+            with refused_for(self.home, seconds), mock.patch.object(sl, "agent_here", return_value=None):
+                with sl.BoardLock(wait=30) as lk:
+                    self.assertEqual(sl.BoardLock._read(self.lock), lk.token, seconds)
+            self.assertFalse(os.path.exists(self.lock))
+
+    def test_a_check_file_refused_once_then_allowed_is_not_an_access_error(self):
+        calls = []
+        real = sl.folder_writable
+
+        def once(folder):
+            calls.append(folder)
+            return (False, PermissionError(errno.EACCES, "denied")) if len(calls) == 1 else real(folder)
+        with refused(self.home, times=8, probe=False), mock.patch.object(sl, "folder_writable", once):
+            with sl.BoardLock(wait=30):
+                pass
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_a_lock_that_changed_hands_as_the_wait_ended_is_busy_not_stuck(self):
+        lk = sl.BoardLock(wait=30)
+        e = lk._gave_up(None, saw=True)                         # the last try met a lock; it is free now
+        self.assertEqual(e.kind, "locked")
+        self.assertIn("changed hands", str(e))
+        self.assertEqual(lk._gave_up(OSError(errno.EIO, "I/O error"), saw=None).kind, "stuck")
 
     def test_a_refusal_the_folder_check_doesnt_confirm_is_not_an_access_error(self):
         with refused(self.home, times=8, probe=False) as n:     # the check file goes through: only a moment's
@@ -126,7 +169,8 @@ class BoardAccess(Base):
     def test_codex_gets_its_own_words(self):
         t = sl.access_text("C:\\B7Dev", PermissionError(errno.EACCES, "Access is denied"),
                            here=("codex", "the variable CODEX_THREAD_ID is set here"))
-        for w in ("Codex's sandbox", "C:\\B7Dev", "writable folders", "~/.codex/config.toml", "folder Codex opened",
+        for w in ("Codex's sandbox", "C:\\B7Dev", "writable_roots under [sandbox_workspace_write]",
+                  "~/.codex/config.toml", "folder Codex opened",
                   "trusted project", "approval step", "the way git is run", "not a busy board",
                   "Tell your person"):
             self.assertIn(w, t)
@@ -176,6 +220,43 @@ class BoardAccess(Base):
         self.assertEqual((code, row["state"]), (sl.BUSY, "board_stuck"))
         self.assertTrue(row["message"].startswith("NOT BOOKED"))
 
+    def test_wait_keeps_trying_through_a_stuck_board_until_its_deadline(self):
+        cfg = sl.load_config(os.path.join(self.home, "config.json"))
+        stuck = sl.BoardError("no live process holds it", "stuck")
+        access = sl.BoardError("can't write", "access")
+        with mock.patch.object(sl, "try_book", side_effect=[stuck, stuck, access]) as tb, \
+                mock.patch.object(sl, "nap"), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(sl.BoardError) as got:
+                sl.claim(cfg, "wtt", "v", 5, os.getpid(), "test", [], wait=10)
+        self.assertEqual((got.exception.kind, tb.call_count), ("access", 3))
+        with mock.patch.object(sl, "try_book", side_effect=[stuck]), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(sl.BoardError) as got:                   # no --wait: said at once
+                sl.claim(cfg, "wtt", "v", 5, os.getpid(), "test", [], wait=0)
+        self.assertEqual(got.exception.kind, "stuck")
+
+    def test_a_ticket_that_cant_write_the_folder_stops_with_no_access(self):
+        access = sl.BoardError(sl.access_text(self.home, PermissionError(errno.EACCES, "denied"), here=False),
+                               "access")
+        t = {"id": "t0123abcd", "owner": "wtt", "job": "v", "minutes": 5, "runner_pid": os.getpid(), "type": "test",
+             "resources": [], "state": "waiting"}
+        with mock.patch.object(sl, "try_book", side_effect=access):
+            self.assertEqual(sl.ticket_book(dict(t), {}, {})[0], False)       # the service: one more reason
+            with self.assertRaises(sl.BoardError):
+                sl.ticket_book(dict(t), {}, {}, raise_access=True)            # the runner: stop
+        sl.save_ticket(dict(t))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sl._ticket_no_access(dict(t), str(access)), sl.NO_ACCESS)
+        saved = sl.read_ticket(t["id"])
+        self.assertEqual((saved["state"], saved["no_access"]), ("lost", True))
+        d = {"id": t["id"], "state": "lost", "no_access": True, "why": str(access)}
+        self.assertEqual(sl.ticket_exit(d), sl.NO_ACCESS)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sl.say_ticket(d)
+        self.assertIn("didn't run: NO ACCESS", out.getvalue())
+        self.assertNotIn("start the job again", out.getvalue())
+
     # ---------------------------------------------------------------- status
 
     def test_status_says_why_it_cant_name_a_holder(self):
@@ -215,7 +296,8 @@ class BoardAccess(Base):
         self.assertEqual((code, s["board_lock"]["state"], s["board_lock"]["can_write"]), (77, "no_access", False))
 
     def test_status_names_a_live_holder_of_the_short_lock(self):
-        code, out = self.main("status", "--json")
+        with mock.patch.object(sl, "folder_writable", side_effect=AssertionError("no check file after a lock")):
+            code, out = self.main("status", "--json")
         s = json.loads(out)
         self.assertEqual((s["board_lock"]["state"], s["board_lock"]["can_write"]), ("free", True))
         self.assertNotIn("board lock:", self.main("status")[1])

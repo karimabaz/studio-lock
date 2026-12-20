@@ -16668,13 +16668,19 @@ def run_ticket(tid, command):
             code = _ticket_wsl(t, plan, command)
             if code is None:
                 plan = None                             # the Windows side can't start: book here, as `run` does
+            elif code == NO_ACCESS:                     # the Windows side can't write its folder: nothing ran
+                return _ticket_no_access(t, "the Windows side answered NO ACCESS (exit 77): Studio Lock there can't "
+                                            "write its folder; its own message names the folder and the fix")
             elif code != BUSY:
                 t.update(state="done" if code == 0 else "failed", exit_code=code, ended=iso())
                 save_ticket(t)
                 return 0
             nap(20, float("inf"))
             continue
-        ok, got = ticket_book(t, cfg, c)
+        try:
+            ok, got = ticket_book(t, cfg, c, raise_access=True)
+        except BoardError as e:                         # retrying would never help: say so, run nothing
+            return _ticket_no_access(t, str(e))
         if ok:
             break
         if lockdown():
@@ -16745,7 +16751,19 @@ def run_ticket(tid, command):
     return 0
 
 
-def ticket_book(t, cfg, c):
+def _ticket_no_access(t, why):
+    """The ticket can't book because Studio Lock's folder refuses this process: marked lost with no_access (nothing
+    ran), when the ticket itself can still be written, and the runner ends instead of retrying forever."""
+    say("NO ACCESS, nothing ran. %s" % why, state="no_access", why=why, exit_code=NO_ACCESS)
+    try:
+        t.update(state="lost", no_access=True, why=why, ended=iso())
+        save_ticket(t)
+    except OSError:
+        pass                                            # the ticket's folder refuses it too: `ticket status` then
+    return NO_ACCESS                                    # finds its runner gone
+
+
+def ticket_book(t, cfg, c, raise_access=False):
     """One try to book a waiting ticket, for its runner (by the runner itself, or by the service for it):
     (True, booking) or (False, why)."""
     tid = t["id"]
@@ -16762,6 +16780,8 @@ def ticket_book(t, cfg, c):
         return try_book(cfg, t["owner"], t["job"], float(t["minutes"]), t["runner_pid"], t["type"], t["resources"],
                         c, "ticket", blocked=waiting, cmd_key=t.get("cmd_key"), extra=extra)
     except BoardError as e:
+        if raise_access and e.kind == "access":
+            raise
         return False, str(e)
 
 
@@ -16855,7 +16875,8 @@ def ticket_view(t, with_tail=True):
     t = ticket_check(t)
     d = {x: t.get(x) for x in ("id", "state", "owner", "job", "type", "command", "cwd", "created", "started",
                                "ended", "exit_code", "why", "explanation", "next", "hold", "job_pid", "lane",
-                               "level", "ready_by", "minutes", "minutes_ran", "paused", "timing", "timing_why")}
+                               "level", "ready_by", "minutes", "minutes_ran", "paused", "timing", "timing_why",
+                               "no_access")}
     if t["state"] == "waiting":
         try:
             b = load_board()
@@ -16922,6 +16943,8 @@ def log_tail(tid, lines):
 def ticket_exit(d):
     if d["state"] in TICKET_LIVE or d.get("job_running"):
         return BUSY
+    if d.get("no_access"):
+        return NO_ACCESS
     code = d.get("exit_code")
     if d["state"] in ("done", "failed") and isinstance(code, int):
         return code if 0 <= code < 256 else 128 + abs(code) if code < 0 else 1
@@ -16968,6 +16991,8 @@ def say_ticket(d):
                    if d.get("timing") else "", tid)
     elif s == "canceled":
         text = "ticket %s was canceled before it started; nothing ran. Nothing to do." % tid
+    elif d.get("no_access"):
+        text = "ticket %s didn't run: NO ACCESS. %s" % (tid, d.get("why"))
     elif s == "stopped":
         text = "ticket %s was stopped by the person at the computer (break the glass). Don't start it again until " \
                "they say so; `studio_lock status` shows when new jobs may start." % tid
