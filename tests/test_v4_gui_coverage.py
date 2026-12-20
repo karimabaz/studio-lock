@@ -32,6 +32,13 @@ class PageText(unittest.TestCase):
                      "type", "you confirm by typing a word"):
             self.assertFalse(gone in rest, gone)
 
+    def test_the_lockdown_answers_point_to_the_restore_button(self):
+        with open(sl.SCRIPT_FILE, encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("restore in a terminal", src)             # the page's answers (review S4)
+        self.assertIn("click Restore in the red banner", src)
+        self.assertIn('id="restore-btn"', sl.DASHBOARD_HTML)
+
     def test_the_inventory_lists_every_person_command(self):
         with open(os.path.join(ROOT, "docs", "GUI-COVERAGE.md"), encoding="utf-8") as f:
             doc = f.read()

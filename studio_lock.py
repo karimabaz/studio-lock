@@ -8426,7 +8426,7 @@ def dashboard_project_level(body):
         return 400, json.dumps({"error": "project is a project's name from the list, level is low, normal, high "
                                          "or urgent"})
     if lockdown():
-        return 409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}'
+        return 409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}'
     try:
         with priorities_lock():
             d = json.loads(json.dumps(load_priorities()["data"]))
@@ -9483,7 +9483,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                                                   "text": "From a phone, Studio Lock only takes less. To give "
                                                           "agents more room, use the computer."}))
             if lockdown() and mode != "paused":
-                return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+                return self.send(409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}')
             with mode_lock():
                 if mode_loosens(mode):                  # someone tightened more meanwhile
                     return self.send(409, '{"error":"changed","text":"the mode changed: ask again"}')
@@ -9576,7 +9576,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if mode not in ("normal", "using", "paused") or not set(body) <= {"mode", "undo"}:
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
             if lockdown() and mode != "paused":
-                return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+                return self.send(409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}')
             if "undo" in body:
                 return self.send(*self.undo(body.get("undo"), mode))
             before, by = mode_state_now(), "dashboard"
@@ -9601,7 +9601,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 elif mode_state_now() != before:        # the Yes was for the mode the box asked about
                     return self.send(409, '{"error":"changed","text":"the mode changed while asking"}')
                 if lockdown() and mode != "paused":     # also when the glass broke while the box asked
-                    return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+                    return self.send(409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}')
                 failed = []
                 o = set_mode(mode, by=by, failed=failed)
                 now_ = mode_state_now()
@@ -9742,7 +9742,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if words is None:
                 return 400, '{"error":"words","text":"the page sends the two words it shows"}'
             if lockdown():
-                return 409, '{"error":"lockdown","text":"The glass is broken: run studio_lock restore in a terminal."}'
+                return 409, '{"error":"lockdown","text":"The glass is broken: click Restore in the red banner first."}'
             if ScreenAsk.cooling():
                 return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
             said = ask_person_on_screen(REORDER_QUESTION % words, YES_NO_LABELS)
@@ -9755,7 +9755,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 ScreenAsk.said_no()
                 return 403, '{"error":"no","text":"the box on the screen said no"}'
             if lockdown():                              # the glass broke while the box asked
-                return 409, '{"error":"lockdown","text":"The glass is broken: run studio_lock restore in a terminal."}'
+                return 409, '{"error":"lockdown","text":"The glass is broken: click Restore in the red banner first."}'
             if not sessions.grant(sid):                 # the page closed or was stopped meanwhile
                 return 409, '{"error":"session","text":"This page closed meanwhile. Reload it and try again."}'
             audit("setting", "a dashboard page may reorder the line and set project priorities until it closes",
@@ -24896,7 +24896,7 @@ class PhoneHost:
             if mode not in ("normal", "using", "paused"):
                 return _phone_error(rid, "bad_request", "mode is using or paused")
             if lockdown() and mode != "paused":
-                return _phone_error(rid, "lockdown", "the glass is broken: run studio_lock restore in a terminal")
+                return _phone_error(rid, "lockdown", "the glass is broken: click Restore in the red banner on the Studio Lock page")
             if mode_loosens(mode):
                 return dict(_phone_error(rid, "loosen", "only the person gives agents more room, in their own "
                                                         "terminal"), how="studio_lock mode %s" % mode)
@@ -33799,6 +33799,7 @@ function render(s) {
   snap = s;
   $("host").textContent = s.host + ": " + s.machine.cores + " cores, " + gb(s.machine.memory_gb);
   $("locked").hidden = !s.lockdown;
+  if (REMOTE) { $("restore-btn").hidden = true; $("restore-msg").textContent = "Restore it on the computer's Studio Lock page."; }
   for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
   if (view === "overview") renderOverview(s);
 }
