@@ -9373,6 +9373,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 try:
                     return self.send(200, json.dumps(dict(alias_doc(snapshot(load_config(cfg_path))), dashboard={
                         "reorder": may_reorder(self.headers), "terminal": bool(person["on"]), "build": dash_build(),
+                        "console": remote is None and sessions.console_proved(self.headers.get("x-studio-session")),
                         "session": True if remote is not None else sessions.known(
                             self.headers.get("x-studio-session"))})))
                 except BoardError as e:
@@ -9615,14 +9616,15 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
 
         def web_pair(self, body=None):
             """A pairing code for a phone's browser, only on a private overlay network, and only with the person's
-            yes: a page they proved at the reorder console, or a Studio Lock box on their own screen that names the
-            two words the asking page shows (so a box another program opened doesn't match the person's page). The
-            link and its QR code go only to the page that asked, in this answer."""
+            yes: a Studio Lock box on their own screen that names the two words the asking page shows (so a box
+            another program opened doesn't match the person's page), every time; only a page the person proved by
+            typing its words at their own reorder console (no screen) skips it. A box Yes for reordering never pairs
+            a phone: that box doesn't mention phones. The link and its QR code go only to the page that asked."""
             addrs = phone_web_addresses()
             if not addrs:
                 return 409, json.dumps({"error": "no_private_network", "text": PHONE_WEB_SETUP})
-            by = "the person, on a page they proved at the reorder console"
-            if not may_reorder(self.headers):
+            by = "the person, on a page they proved by typing its words at their own reorder console"
+            if remote is not None or not sessions.console_proved(self.headers.get("x-studio-session")):
                 words = phone_web_words((body or {}).get("words") if isinstance(body, dict) else None)
                 if words is None:
                     return 400, '{"error":"words","text":"the page sends the two words it shows"}'
@@ -10334,6 +10336,12 @@ class DashSessions:
         with self.lock:
             e = self.s.get(self._key(sid))
             return bool(e and e["grant"])
+
+    def console_proved(self, sid):
+        """Was this session granted by the words typed at the person's own reorder console (not by a box Yes)?"""
+        with self.lock:
+            e = self.s.get(self._key(sid))
+            return bool(e and e["grant"] and not e.get("box"))
 
     def known(self, sid):
         """Is this a session this server gave a page (and not stopped)?"""
@@ -34024,7 +34032,7 @@ function webDone(text) {
   $("web-msg").textContent = text; $("web-open").disabled = false;
 }
 $("web-open").addEventListener("click", async () => {
-  const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.reorder), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
+  const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.console), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
   const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
   $("web-open").disabled = true;
   if (proven) m.replaceChildren("Making a code...");

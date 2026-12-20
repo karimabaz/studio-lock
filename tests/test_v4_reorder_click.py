@@ -198,6 +198,18 @@ class OneClick(Click):
             self.assertEqual(e.exception.code, 403)
         self.assertEqual(b.asked, [])
 
+    def test_a_reorder_yes_never_pairs_a_phone(self):
+        b = self.box(say=True)
+        mine = self.session()
+        self.assertEqual(self.ask(mine)[0], 200)                   # Yes to reordering
+        b.say = False                                              # the phone box: No
+        with mock.patch.object(sl, "phone_web_addresses", lambda: ["100.64.1.2"]):
+            code, got = self.call("/api/phone/web", {"words": "gold seal"}, mine)
+        self.assertEqual((code, got["error"]), (403, "no"))
+        self.assertEqual(len(b.asked), 2)
+        self.assertIn("Open Studio Lock on a phone?", b.asked[1][0])
+        self.assertFalse(self.call("/api/status", session=mine)[1]["dashboard"]["console"])
+
     def test_a_grant_ends_with_its_page_and_only_a_few_are_kept(self):
         s = sl.DashSessions()
         sids = [s.new()[0] for _ in range(sl.DASH_BOX_GRANTS + 2)]

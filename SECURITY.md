@@ -44,8 +44,9 @@ normal command or by accident:
   On Linux the box goes only to your local, active desktop session as systemd-logind reports it (its X display, or
   its Wayland socket in your runtime folder), never to a display named in your systemd user environment or a
   process's own environment, which any program of yours could set to a hidden screen of its own.
-- "Open on your phone" (a pairing code for a phone's browser) needs your Yes in that same Studio Lock box, or a page
-  you proved at the reorder console, or `studio_lock phone web` in your own terminal (refused inside an agent).
+- "Open on your phone" (a pairing code for a phone's browser) needs your Yes in its own Studio Lock box every time
+  (a Yes you gave the page for reordering doesn't count), or a page you proved by typing its words at the reorder
+  console, or `studio_lock phone web` in your own terminal (refused inside an agent).
 - Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`, removing a phone) is open to anyone.
 - Your settings (priorities.json) and Phone link's state (phones.json) are signed with person.key, a random key
   readable only by your user. A file edited by hand or by an agent's file tool is ignored, and `status` or
