@@ -3346,7 +3346,8 @@ class BoardLock:
         except OSError as e:
             raise BoardError("the Studio Lock folder can't be made: %s" % e)
         deadline = time.time() + self.wait
-        refused, last = [], None                        # refused: times this process may not make a file here
+        refused, last, saw = [], None, None             # refused: times this process may not make a file here;
+        #                                                 saw: the last try found a lock file (a hand-off, not stuck)
         while True:
             tmp = self.path + ".new.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
             try:
@@ -3354,7 +3355,7 @@ class BoardLock:
             except OSError as e:                        # nothing was made: no other process is in the way here
                 if disk_full(e):
                     raise BoardError(disk_full_text(self.folder()), "disk")
-                last = e
+                last, saw = e, None
                 if access_refused(e):
                     refused.append(time.time())
                     if len(refused) >= ACCESS_STREAK[0] and refused[-1] - refused[0] >= ACCESS_STREAK[1]:
@@ -3371,7 +3372,7 @@ class BoardLock:
                     _HELD[(self.path, threading.get_ident())] = self.token
                     return self
                 except FileExistsError:
-                    last = None
+                    last, saw = None, True
                     try:
                         os.remove(tmp)
                     except OSError:
@@ -3393,18 +3394,19 @@ class BoardLock:
                         pass
                     if disk_full(e):
                         raise BoardError(disk_full_text(self.folder()), "disk")
-                    last = e                            # Windows: the lock pending delete, open elsewhere a moment
+                    last, saw = e, None                 # Windows: the lock pending delete, open elsewhere a moment
             if time.time() > deadline:
-                raise self._gave_up(last)
+                raise self._gave_up(last, saw)
             time.sleep(0.05)
 
     def folder(self):
         return os.path.dirname(os.path.abspath(self.path))
 
     def _check_access(self, e):
-        """Raise BoardError("access") when this process can't make any file in the lock's folder (checked twice, a
-        moment apart): a write that is refused is never reported as a busy board."""
-        for attempt in range(2):
+        """Raise BoardError("access") when this process can't make any file in the lock's folder (ACCESS_PROBES check
+        files over about 2.5 s, all refused): a write that is refused is never reported as a busy board, and a
+        refusal that clears within that time still takes the lock."""
+        for attempt in range(ACCESS_PROBES[0]):
             ok, why = folder_writable(self.folder())
             if ok:
                 return
