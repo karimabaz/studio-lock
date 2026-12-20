@@ -3430,7 +3430,7 @@ class BoardLock:
         if st["state"] == "held":
             return BoardError("the board stayed locked for %d seconds (%s; it took the lock %d seconds ago)" % (
                 self.wait, st["why"], st["age_seconds"] or 0), "locked")
-        if saw and st["state"] in ("free", "unnamed"):
+        if saw and (st["state"] == "free" or st["state"] == "unnamed" and (st["age_seconds"] or 0) < 5):
             return BoardError("the board stayed locked for %d seconds (it changed hands just now)" % self.wait,
                               "locked")
         if last is not None and access_refused(last):
