@@ -16766,6 +16766,8 @@ def _ticket_no_access(t, why):
     """The ticket can't book because Studio Lock's folder refuses this process: marked lost with no_access (nothing
     ran), when the ticket itself can still be written, and the runner ends instead of retrying forever."""
     say("NO ACCESS, nothing ran. %s" % why, state="no_access", why=why, exit_code=NO_ACCESS)
+    log_event("board_unwritable", owner=t.get("owner"), job=t.get("job"), ticket=t.get("id"), why=why,
+              project=t.get("project"), agent=(t.get("agent_info") or {}).get("agent"))   # where it can be written
     try:
         t.update(state="lost", no_access=True, why=why, ended=iso())
         save_ticket(t)
