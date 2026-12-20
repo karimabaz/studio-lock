@@ -14,8 +14,10 @@ the computer stays usable. Below, `studio_lock` stands for `python3 /path/to/stu
 - `studio_lock setup` (once per computer) tells the AI agent tools here about Studio Lock. It prints every change it
   makes and how to undo it (`studio_lock setup --undo`). Afterward, check from a new session: `studio_lock
   --version`, `studio_lock status`, then one short job (`studio_lock run -- python3 -c "print('ok')"`).
-- Run jobs from your own shell, inside your sandbox. If Studio Lock says your sandbox can't write its folder, run
-  `studio_lock setup` and start a new session; never run the job some other way to get around it.
+- Run jobs from your own shell, inside your sandbox. Exit 77 (`no_access`, "NO ACCESS") is not busy: Studio Lock
+  can't write its folder from here, most often because your sandbox refuses it. Don't retry; tell your person what it
+  printed (the folder, and the fix for your agent tool, such as `studio_lock setup` and a new session). Never run
+  the job some other way to get around it.
 - The AI Intake Form: tell Studio Lock what you know when you ask for a turn. Every field is optional, a job is
   never refused for leaving one out, and the reply names what was missing: `--mem GB` and `--gpu-mem GB` (memory the
   job will use), `--minutes N`, `--estimate guess|measured` (are those numbers guesses or measured?), `--model-file
