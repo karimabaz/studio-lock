@@ -116,7 +116,7 @@ class Prompt(unittest.TestCase):
         rows = [{"kind": "machine", "time": iso(T0), "cores": 16, "total_memory_mb": 65536}]
         p = sl.insights_findings(rows, runs, [], [], CAP)[0]["prompt"]
         for x in ("What it measured in shop", "Tool: gradle", "Runs under 20 minutes: 6, passed 6", "Runs of 20 "
-                  "minutes or more: 6, passed 2", "16 cores, 64 GB memory", "shop: ./gradlew test", "Also running at the same time: jobs of other projects",
+                  "minutes or more: 6, passed 2", "16 cores, 64 GB memory", "recorded them: ./gradlew test", "Also running at the same time: jobs of other projects",
                   "First check whether this is real", "how sure you are", "smallest safe change",
                   "Don't change Studio Lock or its settings", "not a diagnosis"):
             self.assertIn(x, p)
@@ -143,7 +143,8 @@ class Secrets(unittest.TestCase):
         self.assertEqual(sorted(f["kind"] for f in got), ["long_runs_fail", "same_commit_loop"])
         for f in got:
             self.assertNotIn(token, f["prompt"] + json.dumps(f["facts"]))
-            self.assertIn("base: pytest", f["prompt"])
+            self.assertIn(": pytest --token=", f["prompt"])          # the command, without its folder label
+            self.assertNotIn("base:", f["prompt"])
 
 
 class Page(unittest.TestCase):

@@ -8827,7 +8827,7 @@ def dashboard_project_combine(body):
                 what = "project %s counts as %s (same project)" % (shown, into)
             else:
                 kb = project_key(a)
-                gone = [k for k, v in sp.items() if k == project_key(b) and project_key(v["into"]) == kb]
+                gone = [k for k, v in sp.items() if project_key(k) == project_key(b) and project_key(v["into"]) == kb]
                 if not gone:
                     return 404, '{"error":"those two names aren\'t combined"}'
                 shown = sp[gone[0]].get("as") or b
@@ -9006,7 +9006,8 @@ def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE
     rows = _dash_rows(days)
     waited = {r.get("hold"): _num(r.get("waited_minutes")) for r in rows if r.get("kind") == "claimed" and
               r.get("hold")}
-    items, last, projects, kinds, spelled = [], {}, set(), set(), {}
+    items, last, projects, kinds = [], {}, set(), set()
+    spelled = project_spellings((project_name(r) or str(r.get("owner"))) if r.get("owner") else None for r in rows)
     for r in rows:
         k, owner = r.get("kind"), r.get("owner")
         if k == "released":
@@ -9038,7 +9039,7 @@ def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE
             continue
         pname = (project_name(r) or str(owner)) if owner else None   # the project, with the person's combinations
         if pname:
-            pname = spelled.setdefault(project_key(pname), pname)     # one spelling per project, any letter case
+            pname = spelled.get(project_key(pname), pname)            # one spelling per project (project_key)
             projects.add(pname)
         kinds.add(out["type"])
         if (project and (not pname or project_key(pname) != project_key(project))) or (kind and out["type"] != kind):
@@ -9114,11 +9115,13 @@ def dashboard_details(days=7):
                             minutes=round(t["minutes"], 1), throttled_minutes=round(t["throttled_minutes"], 1)))
     by_type.sort(key=lambda x: (-(x["chip_c_avg"] or -1e9), -x["runs"]))
     proj = {}
+    spelled = project_spellings((project_name(r) or str(r.get("owner"))) if r.get("owner") else None for r in rows)
     for r in rows:
         o = r.get("owner")
         if not o:
             continue
-        p_ = proj.setdefault(project_name(r) or str(o), {"runs": 0, "mem_runs": 0, "booked_gb": 0.0, "peak_gb": 0.0, "peak_max_gb": 0.0,
+        name = project_name(r) or str(o)
+        p_ = proj.setdefault(spelled.get(project_key(name), name), {"runs": 0, "mem_runs": 0, "booked_gb": 0.0, "peak_gb": 0.0, "peak_max_gb": 0.0,
                                       "over": 0, "core_runs": 0, "booked_cores": 0.0, "used_cores": 0.0, "types": {}})
         p_["runs"] += 1
         typ = r.get("type") if r.get("type") in TYPES else "other"
@@ -16554,8 +16557,8 @@ def project_combos(data=None):
 
 def _combos_of(data):
     got = (data or {}).get("same_project")
-    return {k: v["into"] for k, v in got.items() if isinstance(k, str) and isinstance(v, dict) and
-            isinstance(v.get("into"), str)} if isinstance(got, dict) else {}
+    return {project_key(k): v["into"] for k, v in got.items() if isinstance(k, str) and isinstance(v, dict) and
+            isinstance(v.get("into"), str)} if isinstance(got, dict) else {}   # kept keys from before 4.0.0-beta.2 too
 
 
 def project_name(r, combos=None):
@@ -16566,7 +16569,7 @@ def project_name(r, combos=None):
       2. else the folder after @ in an agent@folder owner (antigravity@schoolopex: schoolopex);
       3. else a bare owner (an app's or project's name, set through STUDIO_LOCK_OWNER, or the internal kit's "app").
     The person's owner_aliases then give it its shown name, so folders sharing one alias are one project, and names
-    are the same project in any letter case (project_key). An agent chooses its folder and owner string, as it always
+    that differ only in letter case, spaces or punctuation are one project (project_key). An agent chooses its folder and owner string, as it always
     chose the owner that the "owners" setting reads: a project's level is the person's, but which jobs carry a
     project's name is the agents' to say."""
     if not isinstance(r, dict):
@@ -16593,7 +16596,22 @@ def project_raw_name(r):
 
 
 def project_key(name):
-    return " ".join(str(name or "").split()).casefold()
+    """One key per project name: its letters and digits in lowercase, so "Doors of Time", "doors-of-time" and
+    "doors_of_time" are one project (names that differ only in case, spaces or punctuation). A name with no letter or
+    digit keys by its own words. Names that really differ are combined only by the person ("Same project as...")."""
+    words = " ".join(str(name or "").split()).casefold()
+    return "".join(c for c in words if c.isalnum()) or words
+
+
+def project_spellings(names):
+    """{project_key: the spelling of that project seen most often in `names`} (a tie goes to the one seen last), so
+    every list shows one project under one name."""
+    count, last = {}, {}
+    for i, n in enumerate(names):
+        if isinstance(n, str) and n:
+            count.setdefault(project_key(n), collections.Counter())[n] += 1
+            last[n] = i
+    return {k: max(c, key=lambda n: (c[n], last[n])) for k, c in count.items()}
 
 
 def project_level(q, data):
@@ -16614,10 +16632,11 @@ def project_level(q, data):
 def recent_projects(data=None, days=7):
     """[(shown name, level)] for the projects that used Studio Lock lately (the history of the last `days` days and
     the board now), most recent first, at most PROJECTS_SHOWN of them, then every other project the person set a
-    level for (so a setting never hides). A project shows under the spelling seen last; one set by the person keeps
-    the person's."""
+    level for (so a setting never hides). A project shows under the spelling seen most often (project_spellings);
+    one set by the person keeps the person's."""
     data = data if data is not None else load_priorities()["data"]
     seen = collections.OrderedDict()                    # project_key: shown name, the newest last
+    every = []
 
     combos = project_combos(data)
 
@@ -16626,6 +16645,7 @@ def recent_projects(data=None, days=7):
         if name:
             seen.pop(project_key(name), None)
             seen[project_key(name)] = name
+            every.append(name)
     try:
         rows = _dash_rows(days)
     except Exception:
@@ -16640,7 +16660,8 @@ def recent_projects(data=None, days=7):
     except Exception:
         pass
     set_ = {project_key(k): (k, v) for k, v in ((data or {}).get("projects") or {}).items() if v in LEVELS}
-    out = [set_.get(k, (name, "normal")) for k, name in reversed(list(seen.items()))][:PROJECTS_SHOWN]
+    spell = project_spellings(every)
+    out = [set_.get(k, (spell.get(k, name), "normal")) for k, name in reversed(list(seen.items()))][:PROJECTS_SHOWN]
     have = {project_key(n) for n, _ in out}
     return out + [x for k, x in sorted(set_.items()) if k not in have]
 
@@ -20274,10 +20295,10 @@ def insights_run_size(rows, released, by_hour, now_t=None, floor_gb=None):
     runs = _run_size_runs(rows, released, by_hour, floor_gb)
     cut = (now_t if now_t is not None else time.time()) - RUN_SIZE_RECENT_DAYS * 86400
     groups = {}
-    spelled = {}
+    spelled = project_spellings(x.get("pname") or x["project"] for x in runs)
     for x in runs:                                      # by project as the person sees it (their combinations too,
-        name = x.get("pname") or x["project"]           # one spelling in any letter case)
-        groups.setdefault((spelled.setdefault(project_key(name), name), x["tool"]), []).append(x)
+        name = x.get("pname") or x["project"]           # one spelling per project: project_key)
+        groups.setdefault((spelled.get(project_key(name), name), x["tool"]), []).append(x)
     out = []
     for (proj, tool), g in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         e = {"project": proj, "tool": tool, "runs": len(g)}
@@ -20629,6 +20650,24 @@ def _finding_prompt(f, machine):
     return "\n".join(lines)
 
 
+def _no_folder_label(text, r=None):
+    """A command or job name without the folder label a command's fingerprint starts with ("lumin core: npm test"
+    is "npm test"), so a card about one project never shows another project-looking name. The label goes when it is
+    the text's own fingerprint's (a cmd_key), the row's cmd_key's, or the row's folder or owner folder."""
+    if not isinstance(text, str):
+        return text
+    pre, sep, rest = text.partition(": ")
+    if not sep or not rest.strip() or "/" in pre or "\\" in pre:
+        return text
+    labels = {pre} if r is None else set()
+    if isinstance(r, dict):
+        for v in (str(r.get("cmd_key") or "").partition(": ")[0], os.path.basename(str(r.get("project") or "")),
+                  str(r.get("owner") or "").partition("@")[2]):
+            if v.strip():
+                labels.add(v.strip())
+    return rest if any(project_key(x) == project_key(pre) for x in labels) else text
+
+
 def _overlaps(runs, every):
     """How often other projects' jobs ran at the same time as these runs, without naming them (a prompt is about one
     project only): "jobs of other projects, during 3 of these runs", or None."""
@@ -20648,10 +20687,11 @@ def insights_findings(rows, runs, rep, segs, capacity):
     size's measured runs; `rep`: repeat work's groups; `segs`: the wait segments."""
     r1 = lambda x: round(x, 1)                                       # noqa: E731
     machine = finding_machine(rows, capacity)
-    shown = {}
+    shown = project_spellings([x.get("pname") for x in runs] + [x.get("project") for x in rep] +
+                              [project_name(r) for r in rows if isinstance(r, dict)])
 
-    def pn(name):                                       # one spelling per project, in any letter case
-        return shown.setdefault(project_key(name), name) if name else None
+    def pn(name):                                       # one spelling per project (project_key), the most common
+        return shown.get(project_key(name), name) if name else None
 
     def proj_of(r):                                     # project_name, one spelling per project
         return pn(project_name(r))
@@ -20683,7 +20723,7 @@ def insights_findings(rows, runs, rep, segs, capacity):
             continue
         failed = [x for x in long_ if not x["ok"]]
         lost = sum(x["minutes"] for x in failed)
-        keys = sorted({x["cmd_key"] for x in failed if x.get("cmd_key")})[:3]
+        keys = sorted({_no_folder_label(x["cmd_key"]) for x in failed if x.get("cmd_key")})[:3]
         add("long_runs_fail", proj, "%s, %s of machine time" % (_n(len(failed), "failed long run"), _dur(lost)), lost,
             "Runs of 20 minutes or more in %s (%s) passed %d%% of the time, against %d%% for shorter ones." % (
                 proj, tool, round(100 * pl), round(100 * ps)),
@@ -20708,7 +20748,7 @@ def insights_findings(rows, runs, rep, segs, capacity):
         add("same_commit_loop", proj, "%s, %s again" % (_n(sum(x["runs"] for x in xs), "run"), _dur(again)), again,
             "In %s, %s ran %d or more times on the same commit." % (proj, _n(len(xs), "command"), FINDING_MIN_RUNS),
             ["Command as Studio Lock recorded it: %s; commit %s; %s, %d passed, %s in all, %s of it repeats" % (
-                x["cmd_key"], x["commit"], _n(x["runs"], "run"), x["passed"], _dur(x["minutes"]),
+                _no_folder_label(x["cmd_key"]), x["commit"], _n(x["runs"], "run"), x["passed"], _dur(x["minutes"]),
                 _dur(x["repeat_minutes"])) for x in xs[:3]],
             "an agent may be stuck retrying the same thing (a loop), or re-running a passing command to check it "
             "again.", [x.get("last") for x in xs], n=sum(x["runs"] for x in xs))
@@ -20734,7 +20774,7 @@ def insights_findings(rows, runs, rep, segs, capacity):
             gbh = sum(v for _, v in hits)
             booked = quantile([_num(r["mem_gb"]) for r, _ in hits], 0.5)
             peak = quantile([_measured(r, "peak_mem_gb") for r, _ in hits], 0.5)
-            jobs = sorted({redact(shown_job(r.get("job"))) for r, _ in hits if r.get("job")})[:3]
+            jobs = sorted({_no_folder_label(redact(shown_job(r.get("job"))), r) for r, _ in hits if r.get("job")})[:3]
             over = kind == "booked_far_above_use"
             add(kind, proj, "%s, %.1f GB-hours %s" % (_n(len(hits), "run"), gbh, "booked and unused" if over else
                                                       "above the booking"), gbh * FINDING_GBH_MINUTES,
@@ -20761,7 +20801,8 @@ def insights_findings(rows, runs, rep, segs, capacity):
         add("left_running", proj, _n(len(xs), "program") + " left running", len(xs) * FINDING_LEFTOVER_MINUTES,
             "In %s, %d times a job ended and left a program running." % (proj, len(xs)),
             ["Programs left running: %d" % len(xs), "Program names: %s" % ", ".join(progs),
-             "Jobs: %s" % "; ".join(sorted({redact(shown_job(r.get("job"))) for r in xs if r.get("job")})[:3])],
+             "Jobs: %s" % "; ".join(sorted({_no_folder_label(redact(shown_job(r.get("job"))), r)
+                                           for r in xs if r.get("job")})[:3])],
             "a dev server, watcher or test helper may be started without being stopped when the job ends.",
             [_ts(r.get("time")) for r in xs], n=len(xs))
 

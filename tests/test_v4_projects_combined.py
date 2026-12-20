@@ -50,7 +50,7 @@ class Grouping(unittest.TestCase):
             [rel(10 + i, "claude@lumin-kit", "lumin kit") for i in range(3)]
         got = self.find(rows)
         self.assertEqual(len(got), 1)
-        self.assertEqual(sl.project_key(got[0]["project"]), "lumin kit")
+        self.assertEqual(sl.project_key(got[0]["project"]), "luminkit")
         self.assertIn("6 of 6 runs", got[0]["saw"])
 
     def test_unknown_projects_never_reach_the_page_and_a_prompt_names_one_project(self):

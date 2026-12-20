@@ -123,8 +123,9 @@ Choices saved before the four tabs get their new names by themselves):
   each with Low, Normal, High or Urgent, Normal by default. High and Urgent jobs go ahead of lower ones when both are
   waiting, and a lower job may pause (never stop) to make room; Low jobs wait behind Normal ones. A project is the
   folder its jobs run in (the git project's folder), else the folder in an `agent@folder` owner, else a bare owner
-  name, with your `owner_aliases` applied, in any letter case: so `antigravity@schoolopex`, `claude@schoolopex` and
-  jobs run in that folder are one project. Changing a level needs the same Yes as reordering; it is kept in the signed
+  name, with your `owner_aliases` applied. Names that differ only in letter case, spaces or punctuation are one
+  project, shown under the spelling seen most often: so `antigravity@schoolopex`, `claude@schoolopex` and jobs run in
+  that folder are one project, and "Doors of Time" and `doors-of-time` are too. Changing a level needs the same Yes as reordering; it is kept in the signed
   priorities file (`projects`), applies to every job of the project, shows on each waiting job ("project NAME: High")
   and in its priority reason, and is logged and audited as yours. `priority show` lists them by the same names.
   An agent chooses its folder and owner name, so which jobs carry a project's name is the agents' to say; the level
