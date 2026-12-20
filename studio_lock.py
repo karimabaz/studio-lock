@@ -5759,9 +5759,10 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
             ok, got = try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=wait > 0,
                                cmd_key=cmd_key, extra=dict(extra or {}, agent_info=info))
         except BoardError as e:
-            if e.kind in ("disk", "access", "stuck"):
-                raise                                   # a full disk: `run` runs the job unbooked; the other two
-            ok, got = False, str(e)                     # are never a busy answer (main says what they are)
+            if e.kind in ("disk", "access") or e.kind == "stuck" and (wait <= 0 or time.time() >= deadline):
+                raise                                   # a full disk: `run` runs the job unbooked; the others are
+            ok, got = False, str(e)                     # never a busy answer (main says what they are); --wait
+            #                                             keeps trying a stuck board until its deadline
         if ok:
             extra = {"cmd_key": cmd_key} if cmd_key else {}
             if c.get("basis"):
