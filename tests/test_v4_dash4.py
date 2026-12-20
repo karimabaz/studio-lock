@@ -237,8 +237,11 @@ class LocalServer(Home):
             code, body, _ = self.post("/api/phone/web", {"words": "blue owl"})   # tests never open a box
             self.assertEqual((code, json.loads(body)["error"]), (403, "person"))
             self.assertIsNone(sl.load_phones()["data"]["web_pairing"])
-            self.person["on"] = True                                     # the person's own proven page
-            code, body, _ = self.post("/api/phone/web", {})
+            self.person["on"] = True                                     # a page that may reorder is still asked
+            self.assertEqual(self.post("/api/phone/web", {})[0], 400)    # (review S2): the box needs its words
+            self.assertIsNone(sl.load_phones()["data"]["web_pairing"])
+            with mock.patch.object(sl, "ask_person_on_screen", lambda text, labels=None: True):
+                code, body, _ = self.post("/api/phone/web", {"words": "blue owl"})   # the person's Yes
             self.assertEqual(code, 200)
             d = json.loads(body)
             self.assertTrue(d["link"].startswith("http://%s:%d/#p=" % (TS, sl.PHONE_WEB_PORT)))
