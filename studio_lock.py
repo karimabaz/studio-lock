@@ -8844,9 +8844,9 @@ def dashboard_project_combine(body):
                         sp[k] = dict(v, into=into)
                 sp[ka] = {"into": into, "as": shown}
                 levels = {n: v for n, v in (d.get("projects") or {}).items() if v in LEVELS}
-                lv_a = next((v for n, v in levels.items() if project_key(n) == ka), None)
+                lv_a = (project_levels({"projects": levels}).get(ka) or (None, None))[1]
                 levels = {n: v for n, v in levels.items() if project_key(n) != ka}
-                if lv_a and not any(project_key(n) == kb for n in levels):
+                if lv_a and not any(project_key(n) == project_key(into) for n in levels):   # the chain's end
                     levels[into] = lv_a
                 if levels:
                     d["projects"] = levels
@@ -16666,19 +16666,28 @@ def project_spellings(names):
     return {k: max(c, key=lambda n: (c[n], last[n])) for k, c in count.items()}
 
 
+def project_levels(data):
+    """{project_key: (shown name, level)}: the person's project levels, one per project. A file written before names
+    that differ only in case or punctuation became one project can hold two levels for one key; the file records no
+    time for them, so the highest wins, the same everywhere (the line, the page, `priority show`)."""
+    projects = (data or {}).get("projects") or {}
+    out = {}
+    if isinstance(projects, dict):
+        for name, lvl in projects.items():
+            if isinstance(name, str) and lvl in LEVELS:
+                k = project_key(name)
+                if k not in out or LEVELS.index(lvl) > LEVELS.index(out[k][1]):
+                    out[k] = (name, lvl)
+    return out
+
+
 def project_level(q, data):
     """(the project's shown name, its level) when the person set one for this job's project, else None."""
-    projects = (data or {}).get("projects") or {}
-    if not isinstance(projects, dict) or not projects:
+    levels = project_levels(data)
+    if not levels:
         return None
     name = project_name(q, project_combos(data))
-    if not name:
-        return None
-    k = project_key(name)
-    for key, lvl in projects.items():
-        if lvl in LEVELS and project_key(key) == k:
-            return key, lvl
-    return None
+    return levels.get(project_key(name)) if name else None
 
 
 def recent_projects(data=None, days=7):
@@ -16711,7 +16720,7 @@ def recent_projects(data=None, days=7):
             note(x)
     except Exception:
         pass
-    set_ = {project_key(k): (k, v) for k, v in ((data or {}).get("projects") or {}).items() if v in LEVELS}
+    set_ = project_levels(data)
     spell = project_spellings(every)
     out = [set_.get(k, (spell.get(k, name), "normal")) for k, name in reversed(list(seen.items()))][:PROJECTS_SHOWN]
     have = {project_key(n) for n, _ in out}

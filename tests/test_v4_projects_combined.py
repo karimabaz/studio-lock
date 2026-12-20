@@ -162,6 +162,31 @@ class Combine(Click):
         self.assertIn(sl.combo_end(loop, "A"), ("A", "B"))
         self.assertEqual(sl.combo_end({"x": "Y", "y": "Z"}, "x"), "Z")
 
+    def test_two_levels_for_one_project_resolve_the_same_way_everywhere(self):
+        self.seed()
+        d = sl.load_priorities()["data"]
+        d["projects"] = {"Pals: The Race": "high", "pals the race": "low"}     # an older file: two keys, now one
+        sl.save_priorities(d)
+        sl._COMBOS.clear()
+        row = {"owner": "codex@race", "project": "Pals: The Race"}
+        self.assertEqual(sl.project_level(row, sl.load_priorities()["data"]), ("Pals: The Race", "high"))
+        shown = dict(sl.recent_projects())
+        self.assertEqual(shown["Pals: The Race"], "high")
+        self.assertEqual(sl.level_of(dict(row, project="pals-the-race"), sl.load_priorities())[0], "high")
+
+    def test_a_level_moves_to_the_end_of_a_chain(self):
+        self.seed()
+        d = sl.load_priorities()["data"]
+        d["projects"] = {"Pals: The Race": "high", "Other": "urgent"}
+        d["same_project"] = {sl.project_key("Pals: The Race"): {"into": "Pals", "as": "Pals: The Race"}}
+        sl.save_priorities(d)
+        sl._COMBOS.clear()
+        code, got = sl.dashboard_project_combine({"project": "Other", "same_as": "Pals: The Race"})
+        self.assertEqual(code, 200, got)
+        d = sl.load_priorities()["data"]
+        self.assertEqual(d["same_project"][sl.project_key("Other")]["into"], "Pals")     # the chain's end
+        self.assertEqual(d["projects"].get("Pals"), "urgent")                            # Pals had none: it moves
+
     def test_an_agent_cant_add_a_combination_by_editing_the_file(self):
         self.seed()
         p = sl.person_path("priorities.json")
