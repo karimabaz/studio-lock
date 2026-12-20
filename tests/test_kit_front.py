@@ -59,8 +59,9 @@ def listening_ports(pids):
             with open("/proc/net/" + name) as f:
                 for row in f.readlines()[1:]:
                     x = row.split()
-                    if not listen_only or x[3] == "0A":
-                        socks[x[9]] = x[1]
+                    if x[3] == "0A" if listen_only else x[2].rsplit(":", 1)[-1] == "0000":
+                        socks[x[9]] = x[1]   # a connected UDP socket (a route lookup: connect() sends nothing)
+                                             # answers only its one peer: it holds no port open to others
         except OSError:
             pass
     for p in pids:
