@@ -3150,6 +3150,8 @@ class BoardError(Exception):
 NO_ACCESS = 77                # EX_NOPERM: this process can't write Studio Lock's folder; retrying won't help
 ACCESS_STREAK = (3, 0.25)     # refused tries and seconds before the folder itself is checked (Windows can refuse a
 #                               file for a moment: pending delete, open elsewhere)
+ACCESS_PROBES = (4, 0.75)     # check files, and seconds between them, all refused before NO ACCESS: a sync or filter
+#                               driver can refuse new names for a second or two; a sandbox's refusal never clears
 
 
 def access_refused(e):
@@ -3410,18 +3412,22 @@ class BoardLock:
                 raise BoardError(disk_full_text(self.folder()), "disk")
             if not access_refused(why):
                 return
-            if attempt == 0:
-                time.sleep(0.2)
+            if attempt < ACCESS_PROBES[0] - 1:
+                time.sleep(ACCESS_PROBES[1])
         log_event("board_unwritable", folder=self.folder(), error=type(why).__name__, project=project_of(),
                   agent=(agent_here() or (None,))[0])   # recorded only where the history can still be written
         raise BoardError(access_text(self.folder(), why or e), "access")
 
-    def _gave_up(self, last):
-        """The error after the wait ran out: busy only while a live process holds the lock."""
+    def _gave_up(self, last, saw=None):
+        """The error after the wait ran out: busy while a live process holds the lock, or when the last try found a
+        lock that is free now (it changed hands as the wait ended); stuck only when no try met a live holder."""
         st = lock_state(self.path)
         if st["state"] == "held":
             return BoardError("the board stayed locked for %d seconds (%s; it took the lock %d seconds ago)" % (
                 self.wait, st["why"], st["age_seconds"] or 0), "locked")
+        if saw and st["state"] in ("free", "unnamed"):
+            return BoardError("the board stayed locked for %d seconds (it changed hands just now)" % self.wait,
+                              "locked")
         if last is not None and access_refused(last):
             ok, why = folder_writable(self.folder())
             if not ok and access_refused(why):
