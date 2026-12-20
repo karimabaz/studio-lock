@@ -4,6 +4,11 @@ on:
   pull_request:
 permissions:
   contents: read
+# A newer push to the same branch replaces an older run still queued or running: only the newest code is tested,
+# so a busy day of pushes can't fill the account's shared runners (Dec 19, 2026: 30 stale runs held up another repo).
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     # Every system and processor people use (SUPPORT.md): Windows on x64 and on Arm (native Arm64 Python, and x64
