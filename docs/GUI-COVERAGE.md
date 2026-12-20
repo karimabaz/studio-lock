@@ -36,7 +36,7 @@ through the page, its API or the commands.
 | Phone link on | `phone on` | Your rules and settings: Phone link | The box, each time (it opens a port) |
 | Phone link off | `phone off` | Your rules and settings: Phone link | Granted (anyone may ask for less from the terminal) |
 | Stop a program left running (cleanup) | the program's own command | Insights, Left running: Stop it (only programs Studio Lock lists as left behind; never a booked or running job's process) | The box, each time, naming the program |
-| Free disk space (cleanup) | delete it yourself | Insights, Space you could get back: Move to Recycle Bin (Trash on macOS and Linux); never deleted for good, and an item the trash can't take is left as it is | The box, each time, naming the item |
+| Free disk space (cleanup) | delete it yourself | Insights, Space you could get back: Move to Recycle Bin (Trash on macOS and Linux); never deleted for good, and an item the trash can't take is left as it is. Items with their tool's own removal command (caches, worktrees, models) show that command to copy instead, and a model's manifest or the folder looked in is never moved | The box, each time, naming the item |
 | Stop one running job | (none; `ticket cancel` only cancels a waiting ticket) | Overview, Running: Stop this job (jobs Studio Lock started) | The box, each time, naming the job and project |
 | Narrower starts | `width on|off` | Your rules and settings | Granted |
 | Notice when I'm here | `presence on|off` | Your rules and settings | Granted |

@@ -8742,6 +8742,16 @@ def move_to_trash(p):
         return False, "the %s didn't take it (%s)" % (trash_name(), e)
 
 
+def trash_ok(x):
+    """May the page move this disk report item to the trash? Never a note (the folder looked in, a model folder), a
+    git worktree (git's own `worktree remove`), anything that comes with an official removal command (that tool's
+    own way keeps its records right), or a model's manifest file (moving it alone half-removes the model)."""
+    if not isinstance(x, dict) or x.get("kind") in ("note", "worktree") or x.get("command"):
+        return False
+    parts = re.split(r"[\\/]+", str(x.get("path") or ""))
+    return not (x.get("kind") in ("old model", "unused model") and "manifests" in parts)
+
+
 def disk_trash(path_):
     """(ok, text): moves one item of "Space you could get back" (the list the page showed, looked at again) to the
     system's trash, after the person's Yes."""
@@ -8749,6 +8759,8 @@ def disk_trash(path_):
     x = next((x for x in rep_.get("items") or [] if x.get("path") == path_), None)
     if x is None:
         return False, "that item isn't on the list any more; look for space again"
+    if not trash_ok(x):
+        return False, "Studio Lock doesn't move this one; it is left as it is"
     ok, why = move_to_trash(path_)
     if not ok:
         return False, "Not moved: %s. It is left as it is." % why
@@ -9195,7 +9207,7 @@ def dashboard_cleanup(disk=False):
                     log_event("disk_skipped", why="%s: %s" % (type(e).__name__, e))
                     got = (time.time(), {"items": [], "free_gb": None})
                 _DISK_SEEN["report"] = got
-            out["disk"] = got[1]
+            out["disk"] = dict(got[1], items=[dict(x, trash=trash_ok(x)) for x in got[1].get("items") or []])
     return out
 
 
@@ -9689,6 +9701,12 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 x = next((x for x in rep_.get("items") or [] if x.get("path") == body["path"]), None)
                 if x is None:
                     return 404, '{"error":"that item isn\'t on the list any more; look for space again"}'
+                if not trash_ok(x):                     # asked before any box: these never go to the trash
+                    return 409, json.dumps(dict({"error": "not_trash", "text": "Studio Lock doesn't move this one "
+                                                 "to the %s. " % trash_name() + (
+                                                     "Run its own command instead:" if x.get("command") else
+                                                     "Remove it yourself if nothing needs it.")},
+                                                **({"how": x["command"]} if x.get("command") else {})))
                 question = TRASH_QUESTION % (trash_name(), words, x["path"], "%.1f GB" % (x.get("gb") or 0),
                                              trash_name(), trash_name())
             else:
@@ -33843,10 +33861,14 @@ function actList(node, items, make, empty) {   /* one row per item, each with it
   node.replaceChildren();
   if (!items.length) { node.append(el("p", "empty", empty)); return; }
   for (const x of items) {
-    const [title, size, detail, label, tip, body, msgId] = make(x), row = el("div", "pick act"), b = el("button", "btn", label);
-    b.type = "button"; b.dataset.tip = tip;
-    b.addEventListener("click", async () => { b.disabled = true; const d = await onScreen("/api/act", body, $(msgId), label.toLowerCase()); b.disabled = false; if (d) { toast(d.done); loadCleanup(msgId === "disk-msg"); } });
+    const [title, size, detail, label, tip, body, msgId, own] = make(x), row = el("div", "pick act");
+    let b = el("span", "s", "");   /* no button: its own command, or the person removes it themselves */
+    if (label) {
+      b = el("button", "btn", label); b.type = "button"; b.dataset.tip = tip;
+      b.addEventListener("click", async () => { b.disabled = true; const d = await onScreen("/api/act", body, $(msgId), label.toLowerCase()); b.disabled = false; if (d) { toast(d.done); loadCleanup(msgId === "disk-msg"); } });
+    }
     row.append(el("span", "n", title), el("span", "s", size), b, el("span", "d", detail));
+    if (own) row.append(own);
     node.append(row);
   }
 }
@@ -33860,7 +33882,7 @@ async function loadCleanup(disk) {
       const items = (c.disk.items || []).filter((x) => x.kind !== "note");
       $("disk-free").textContent = c.disk.free_gb != null ? gb(c.disk.free_gb) + " free" : "";
       $("disk-state").textContent = items.length ? "Biggest first." : "";
-      actList($("disk"), REMOTE ? [] : items, (x) => [x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : ""), "Move to " + TRASH, "Moves it to the " + TRASH + ", where you can still restore it. Nothing is deleted for good. A Studio Lock box on your screen asks first.", { do: "trash", path: x.path }, "disk-msg"], "Nothing found to reclaim.");
+      actList($("disk"), REMOTE ? [] : items, (x) => [x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : "") + (x.trash ? "" : x.command ? ". Use its own command, so its tool keeps its records right:" : ". Remove it yourself if nothing needs it."), x.trash ? "Move to " + TRASH : null, "Moves it to the " + TRASH + ", where you can still restore it. Nothing is deleted for good. A Studio Lock box on your screen asks first.", { do: "trash", path: x.path }, "disk-msg", !x.trash && x.command ? cmdBox(x.command, "its own command") : null], "Nothing found to reclaim.");
     }
   } catch (e) { if (disk) $("disk-state").textContent = "That didn't work. Is Studio Lock still running?"; }
   if (disk) $("disk-go").disabled = false;

@@ -101,6 +101,33 @@ class Acts(Click):
         self.assertFalse(os.path.exists(os.path.join(trash, "info", "build.trashinfo")))
         self.assertFalse(os.path.exists(item))
 
+    def test_notes_worktrees_official_commands_and_model_manifests_never_go_to_the_trash(self):
+        d = tempfile.mkdtemp(prefix="sl-trash-", dir=self.home)
+        man = os.path.join(d, "models", "manifests", "registry.ollama.ai", "library", "llama", "8b")
+        items = [{"kind": "note", "path": d, "gb": 0, "command": None},                      # the scan root
+                 {"kind": "worktree", "path": os.path.join(d, "wt"), "gb": 3.0, "command": None},
+                 {"kind": "cache", "path": os.path.join(d, "npm"), "gb": 2.0, "command": "npm cache clean --force"},
+                 {"kind": "unused model", "path": man, "gb": 4.0, "command": None}]           # a name with no command
+        sl._DISK_SEEN["report"] = (time.time(), {"items": items + [{"kind": "build", "path": os.path.join(d, "b"),
+                                                                      "gb": 1.0, "command": None}]})
+        self.addCleanup(sl._DISK_SEEN.clear)
+        b = self.box(say=True)
+        moved = []
+        with mock.patch.object(sl, "move_to_trash", lambda p: moved.append(p) or (True, None)):
+            for x in items:
+                code, got = self.act({"do": "trash", "path": x["path"]})
+                self.assertEqual((code, got["error"]), (409, "not_trash"), x)
+                self.assertEqual(got.get("how"), x["command"])
+                self.assertFalse(sl.disk_trash(x["path"])[0])
+        self.assertEqual((moved, b.asked), ([], []))                    # refused before any box, nothing moved
+        self.assertEqual([sl.trash_ok(x) for x in items], [False] * 4)
+        with mock.patch.object(sl, "leaks", lambda t=None: []):
+            got = sl.dashboard_cleanup(disk=True)["disk"]["items"]
+        self.assertEqual([x["trash"] for x in got], [False, False, False, False, True])
+        page = sl.DASHBOARD_HTML
+        self.assertIn('x.trash ? "Move to " + TRASH : null', page)
+        self.assertIn('cmdBox(x.command, "its own command")', page)
+
     def test_when_the_trash_cant_take_it_it_stays(self):
         d = tempfile.mkdtemp(prefix="sl-trash-", dir=self.home)
         sl._DISK_SEEN["report"] = (time.time(), {"items": [{"kind": "cache", "path": d, "gb": 2.0}]})
