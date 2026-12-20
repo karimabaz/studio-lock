@@ -3,7 +3,10 @@ holes beside a tall card), tables scroll inside their card instead of widening t
 AI Intake Form card counts every run that carried an AI's form, with rows shaped like the ones real history holds.
 Run: python -m unittest discover tests."""
 import datetime
+import json
 import os
+import shutil
+import subprocess
 import sys
 import unittest
 
@@ -59,11 +62,35 @@ class Layout(unittest.TestCase):
 
     def test_columns_end_level(self):
         page = sl.DASHBOARD_HTML
-        js = page[page.index("function packFlow(grid)"):page.index("let packT = 0;")]
+        js = page[page.index("function flowSplit(h, n)"):page.index("let packT = 0;")]
         for x in ("Math.min(3,", "(360 + gap)", "bestSpread", "flow-col", 'classList.contains("wide")'):
             self.assertIn(x, js)
         self.assertIn('addEventListener("resize"', page)
         self.assertIn(".ins.flow > .flow-cols { display: flex;", page)    # the columns sit side by side
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_cards_keep_reading_order_where_the_columns_still_end_level(self):
+        page = sl.DASHBOARD_HTML
+        js = page[page.index("function flowSplit(h, n)"):page.index("function packFlow(grid)")]
+        cases = [([300, 300, 300, 300], 2), ([200, 500, 200, 250, 260, 240], 3), ([800, 100, 100, 100, 100, 100], 2),
+                 ([400, 120, 380, 90, 300, 110, 250], 3), ([900, 900, 100, 100], 2)]
+        out = subprocess.run(["node", "-e", js + "\nconsole.log(JSON.stringify(%s.map(([h, n]) => flowSplit(h, n))))"
+                              % json.dumps(cases)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = json.loads(out.stdout)
+        for (h, n), pick in zip(cases, got):
+            sums = [sum(x for x, c in zip(h, pick) if c == k) for k in range(n)]
+            self.assertLessEqual(max(sums) - min(sums), self.most_level(h, n) + 120, (h, pick))
+        self.assertEqual(got[0], [0, 0, 1, 1])                         # down the first column, then the next
+        self.assertEqual(got[2], [0, 1, 1, 1, 1, 1])
+        self.assertEqual(got[1], sorted(got[1]))                       # in order where it stays level
+        self.assertNotEqual(got[4], sorted(got[4]))                    # not when that would leave a big gap
+
+    @staticmethod
+    def most_level(h, n):
+        import itertools
+        return min(max(s) - min(s) for p in itertools.product(range(n), repeat=len(h))
+                   for s in [[sum(x for x, c in zip(h, p) if c == k) for k in range(n)]])
 
     def test_run_size_is_a_table_with_the_long_words_folded_away(self):
         page = sl.DASHBOARD_HTML

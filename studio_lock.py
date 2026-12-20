@@ -34381,7 +34381,30 @@ function renderInsights() {
   box.append(grid);
   packFlow(grid);
 }
-function packFlow(grid) {   /* the narrow cards into as many columns as fit (360 px or more, at most 3), each to the shortest column, in order, so the columns end level */
+function flowSplit(h, n) {   /* which column each card goes to: in reading order (down the first column, then the next) unless that leaves the columns more than READ px less level than the most level split */
+  const k = h.length, READ = 120;
+  let best = null, bestSpread = Infinity, inOrder = null, orderSpread = Infinity;
+  const pick = new Array(k).fill(0), sums = new Array(n).fill(0);
+  const spread = () => Math.max(...sums) - Math.min(...sums);
+  const down = (i, c) => {   /* columns cut from the cards in their order */
+    if (c === n - 1) { let s = 0; for (let j = i; j < k; j++) { pick[j] = c; s += h[j]; } sums[c] = s; const sp = spread(); if (sp < orderSpread - 0.5) { orderSpread = sp; inOrder = pick.slice(); } sums[c] = 0; return; }
+    let s = 0;
+    for (let j = i; j <= k; j++) { sums[c] = s; down(j, c + 1); if (j < k) { pick[j] = c; s += h[j]; } }
+    sums[c] = 0;
+  };
+  down(0, 0);
+  if (k <= 9) {
+    sums.fill(0);
+    const walk = (i) => {
+      if (i === k) { const sp = spread(); if (sp < bestSpread - 0.5) { bestSpread = sp; best = pick.slice(); } return; }
+      for (let c = 0; c < n; c++) { if (c > 0 && sums[c] === 0 && sums[c - 1] === 0) break; pick[i] = c; sums[c] += h[i]; walk(i + 1); sums[c] -= h[i]; }
+    };
+    walk(0);
+  }
+  if (!best) { const s = new Array(n).fill(0); best = h.map((x) => { const c = s.indexOf(Math.min(...s)); s[c] += x; return c; }); bestSpread = Math.max(...s) - Math.min(...s); }
+  return inOrder && orderSpread <= bestSpread + READ ? inOrder : best;
+}
+function packFlow(grid) {   /* the narrow cards into as many columns as fit (360 px or more, at most 3), in reading order where the columns still end level (flowSplit) */
   const cards = [...grid.querySelectorAll(":scope > *:not(.flow-cols), :scope > .flow-cols .flow-col > *")].filter((c) => !c.classList.contains("wide"));
   const wide = [...grid.children].filter((c) => c.classList.contains("wide"));
   const gap = parseFloat(getComputedStyle(grid).columnGap) || 22, w = grid.clientWidth;
@@ -34391,18 +34414,8 @@ function packFlow(grid) {   /* the narrow cards into as many columns as fit (360
   const row = el("div", "flow-cols"), cols = [];
   for (let i = 0; i < n; i++) { const c = el("div", "flow-col"); cols.push(c); row.append(c); }
   grid.classList.add("packed"); grid.replaceChildren(row, ...wide);
-  cols[0].append(...cards);   /* measured at the columns' own width, then the split whose columns end most level */
-  const h = cards.map((c) => c.offsetHeight + gap), k = cards.length;
-  let best = null, bestSpread = Infinity;
-  if (k <= 9) {
-    const pick = new Array(k).fill(0), sums = new Array(n).fill(0);
-    const walk = (i) => {
-      if (i === k) { const sp = Math.max(...sums) - Math.min(...sums); if (sp < bestSpread - 0.5) { bestSpread = sp; best = pick.slice(); } return; }
-      for (let c = 0; c < n; c++) { if (c > 0 && sums[c] === 0 && sums[c - 1] === 0) break; pick[i] = c; sums[c] += h[i]; walk(i + 1); sums[c] -= h[i]; }
-    };
-    walk(0);
-  }
-  if (!best) { const sums = new Array(n).fill(0); best = h.map((x) => { const c = sums.indexOf(Math.min(...sums)); sums[c] += x; return c; }); }
+  cols[0].append(...cards);   /* measured at the columns' own width, then split (flowSplit) */
+  const best = flowSplit(cards.map((c) => c.offsetHeight + gap), n);
   cards.forEach((c, i) => cols[best[i]].append(c));
 }
 let packT = 0;
