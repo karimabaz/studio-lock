@@ -113,8 +113,10 @@ class InsightsWiring(Home):
         for k, where in used.items():
             self.assertIn(k, where, k)
             self.assertIn(k, js, k)
-        for k in ("rank", "id", "minutes", "measure", "change"):
-            self.assertIn(k, doc["recommendations"][0])
+        for k in ("rank", "id", "minutes", "measure", "change"):   # Studio Lock's own rule ideas: kept, off the page
+            self.assertIn(k, doc["internal_recommendations"][0])
+        self.assertNotIn("internal_recommendations", js)
+        for k in ("rank", "title", "project", "size", "saw", "facts", "prompt", "window"):   # the findings (Dec 19)
             self.assertIn("r." + k, js)
         for k in ("mem_actual_to_claimed", "mem_claimed_under_share", "minutes_actual_to_claimed", "mem_claims",
                   "minutes_claims"):
@@ -235,8 +237,11 @@ class LocalServer(Home):
             code, body, _ = self.post("/api/phone/web", {"words": "blue owl"})   # tests never open a box
             self.assertEqual((code, json.loads(body)["error"]), (403, "person"))
             self.assertIsNone(sl.load_phones()["data"]["web_pairing"])
-            self.person["on"] = True                                     # the person's own proven page
-            code, body, _ = self.post("/api/phone/web", {})
+            self.person["on"] = True                                     # a page that may reorder is still asked
+            self.assertEqual(self.post("/api/phone/web", {})[0], 400)    # (review S2): the box needs its words
+            self.assertIsNone(sl.load_phones()["data"]["web_pairing"])
+            with mock.patch.object(sl, "ask_person_on_screen", lambda text, labels=None: True):
+                code, body, _ = self.post("/api/phone/web", {"words": "blue owl"})   # the person's Yes
             self.assertEqual(code, 200)
             d = json.loads(body)
             self.assertTrue(d["link"].startswith("http://%s:%d/#p=" % (TS, sl.PHONE_WEB_PORT)))

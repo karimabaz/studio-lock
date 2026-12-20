@@ -89,7 +89,9 @@ class Views(Page):
         self.assertIn('const SETTINGS = {"views": ["overview", "insights", "recommendations", "history"]', page)
         self.assertNotIn("__SETTINGS__", page)
         self.assertNotIn("__COMMAND__", page)
-        self.assertLess(len(page.encode("utf-8")), 140000)   # four tabs and the phone page (Dec 18): about 130 KB
+        self.assertLess(len(page.encode("utf-8")), 185000)   # four tabs and the phone page (Dec 18): about 130 KB;
+        #                                                   with every action of the person's on the page, the
+        #                                                   findings and the column packing (Dec 19): about 177 KB
         for ch in ("\u2014", "\u2013"):
             self.assertNotIn(ch, page)
         self.assertNotRegex(page, r"https?://(?!127\.0\.0\.1|localhost|www\.w3\.org/2000/svg)")   # no network
@@ -100,7 +102,8 @@ class Views(Page):
             code, body = self.http(route)
             self.assertEqual(code, 200, body)
         self.assertEqual(json.loads(self.http("/api/status")[1])["dashboard"],
-                         {"reorder": False, "terminal": False})
+                         {"reorder": False, "terminal": False, "build": sl.dash_build(), "console": False,
+                          "session": False})
         got = json.loads(self.http("/api/cleanup")[1])
         self.assertIsInstance(got["leaks"], list)
         self.assertIsNone(got["disk"])                                 # the disk is looked at only when asked
@@ -114,17 +117,18 @@ class Views(Page):
         self.assertEqual(self.http("/api/mode", {"mode": "using"})[0], 200)
         self.assertEqual(self.http("/api/mode", {"mode": "paused"}, origin=False)[0], 403)
 
-    def test_break_the_glass_shows_a_command_and_calls_nothing(self):
-        page = self.page()
+    def test_break_the_glass_stops_nothing_without_the_persons_yes(self):
+        page = self.page()                               # Dec 19: the page asks the person's box, not a typed word
         block = page.split("/* glass:", 1)[1].split("/* end glass */", 1)[0]
-        self.assertNotIn("fetch(", block)
-        self.assertNotIn("api(", block)
-        self.assertIn('data-cmd="break-glass"', page)
-        self.assertIn('data-cmd="restore"', page)
-        self.assertIn("break-glass", sl.DASHBOARD_HTML)
+        self.assertIn('"/api/glass"', block)
+        self.assertIn("break-glass", sl.DASHBOARD_HTML)     # the command, only where no box can open
         self.board(holds=[self.hold(4)])
-        for route in ("/api/break-glass", "/api/glass", "/api/stop", "/api/restore"):
+        for route in ("/api/break-glass", "/api/stop", "/api/restore"):
             self.assertEqual(self.http(route, {})[0], 403)
+        code, body = self.http("/api/glass", {"do": "break", "words": "blue owl"})   # tests open no box: no Yes
+        self.assertEqual((code, json.loads(body)["error"]), (403, "no_screen"))
+        self.assertIn("break-glass", json.loads(body)["how"])
+        self.assertEqual(self.http("/api/glass", {"do": "break"})[0], 400)
         self.assertEqual(len(self.read_board()["holds"]), 1)          # still running
         self.assertIsNone(sl.lockdown())
 
@@ -169,7 +173,7 @@ class Settings(Page):
     def test_choices_are_checked_and_kept_private(self):
         self.person["on"] = True
         good = {"views": ["history", "overview"], "cards": ["line", "bench", "running"], "density": "compact",
-                "theme": "dark"}
+                "theme": "dark", "close_after": 120}
         code, body = self.http("/api/settings", good)
         self.assertEqual(code, 200, body)
         p = os.path.join(self.home + "-private", "dashboard-settings.json")
@@ -320,7 +324,7 @@ class Reorder(Page):
     def test_the_page_has_handles_and_buttons_for_everyone(self):
         page = self.page()
         for x in ('"grip"', "Move up", "Move down", "ArrowUp", "pointerdown", "prefers-reduced-motion",
-                  "Only you can reorder the line", "Let me reorder", "dashboard --open --reorder"):
+                  "Only you can; agents can't", "Let me reorder", "/api/reorder/ask", "Click Yes only if it shows"):
             self.assertIn(x, page)
 
 

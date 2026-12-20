@@ -38,6 +38,24 @@ def kit_text(owners="B7 BASE"):
         return mk.build(v4, f.read(), owners)
 
 
+# The route probes Studio Lock's address lookup (_local_addresses, phone_addresses) connects a UDP socket to: connect()
+# only picks a route and sends nothing, and such a socket answers only that peer. Only these are skipped.
+ROUTE_PROBES = (("192.0.2.1", 9), ("100.100.100.100", 9), ("2001:db8::1", 9), ("fd7a:115c:a1e0::53", 9))
+
+
+def _proc_peer(ip, port):
+    """An address and port as /proc/net/udp or udp6 writes it (each 32-bit word in this computer's byte order)."""
+    import socket as so
+    import struct
+    raw = so.inet_pton(so.AF_INET6 if ":" in ip else so.AF_INET, ip)
+    words = struct.unpack("=%dI" % (len(raw) // 4), raw)
+    return "%s:%04X" % ("".join("%08X" % w for w in words), port)
+
+
+def _netstat_peer(ip, port):
+    return ("[%s]:%d" if ":" in ip else "%s:%d") % (ip, port)
+
+
 def listening_ports(pids):
     """{pid: ["addr:port", ...]} for these processes that listen on TCP or hold a UDP port, or None where this computer
     can't tell (read from /proc on Linux, netstat on Windows)."""
@@ -48,19 +66,20 @@ def listening_ports(pids):
         for line in out.splitlines():
             f = line.split()
             if len(f) >= 4 and f[0] in ("TCP", "UDP") and f[-1].isdigit() and int(f[-1]) in pids and \
-                    (f[0] == "UDP" or f[3] == "LISTENING"):
+                    (f[0] == "UDP" and f[2] not in {_netstat_peer(*x) for x in ROUTE_PROBES} or
+                     f[0] == "TCP" and f[3] == "LISTENING"):
                 found.setdefault(int(f[-1]), []).append(f[1])
         return found
     if not os.path.isdir("/proc/net"):
         return None
-    socks = {}
+    socks, probes = {}, {_proc_peer(*x) for x in ROUTE_PROBES}
     for name, listen_only in (("tcp", True), ("tcp6", True), ("udp", False), ("udp6", False)):
         try:
             with open("/proc/net/" + name) as f:
                 for row in f.readlines()[1:]:
                     x = row.split()
-                    if not listen_only or x[3] == "0A":
-                        socks[x[9]] = x[1]
+                    if x[3] == "0A" if listen_only else x[2] not in probes:
+                        socks[x[9]] = x[1]   # every UDP socket but a route probe (ROUTE_PROBES)
         except OSError:
             pass
     for p in pids:
@@ -830,6 +849,23 @@ class PhoneFailsClosed(unittest.TestCase):
         self.assertIsNotNone(seen["sheet"])                 # the booker's sheet stayed
         self.assertTrue(ok, got)
         self.assertEqual(self.sheet()["v4_hold"], got["id"])
+
+
+class PortProbe(unittest.TestCase):
+    @unittest.skipUnless(os.path.isdir("/proc/net"), "reads /proc")
+    def test_only_the_route_probes_are_skipped(self):
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as bound:
+            probe.connect(("192.0.2.1", 9))
+            other.connect(("127.0.0.1", 9))
+            bound.bind(("127.0.0.1", 0))
+            seen = listening_ports({os.getpid()}).get(os.getpid(), [])
+        self.assertEqual(len(seen), 2, seen)                             # the connected one and the bound one
+        self.assertEqual(_proc_peer("192.0.2.1", 9), "010200C0:0009" if sys.byteorder == "little" else
+                         "C0000201:0009")
+        self.assertEqual(_netstat_peer("2001:db8::1", 9), "[2001:db8::1]:9")
 
 
 if __name__ == "__main__":

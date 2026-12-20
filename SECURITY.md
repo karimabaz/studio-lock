@@ -29,17 +29,34 @@ Agents run as the same user as you, so nothing on the computer can be truly secr
 everything that gives agents more room, or opens the computer to a phone, something an agent can't do through any
 normal command or by accident:
 
-- Loosening (`mode normal`, priorities, settings, `break-glass`, `restore`, `service install`, Phone link `pair` and
-  `on`) asks for a word that Studio Lock shows on your own terminal and reads back from that terminal itself. It is
-  refused inside an agent, when standard input isn't a terminal, and when the command isn't the terminal's foreground
-  job.
-- The dashboard's switch may also give agents more room, but only after you click Yes in a Studio Lock box on your own
-  screen (a Windows message box, a macOS dialog, zenity on Linux), with No as the default, one box at a time, and a
-  one-minute pause after a No. The page's key alone never does it. The page's Undo may put back the looser mode that
-  was on before its own switch only within a minute, and only while the mode files still hold exactly what that switch
-  wrote.
-- "Open on your phone" (a pairing code for a phone's browser) needs your Yes in that same Studio Lock box, or a page
-  you proved at the reorder console, or `studio_lock phone web` in your own terminal (refused inside an agent).
+- In a terminal, loosening (`mode normal`, priorities, settings, `break-glass`, `restore`, `service install`, Phone
+  link `pair` and `on`) asks for a word that Studio Lock shows on your own terminal and reads back from that terminal
+  itself. It is refused inside an agent, when standard input isn't a terminal, and when the command isn't the
+  terminal's foreground job.
+- On the dashboard, the same changes need your Yes in a Studio Lock box on your own screen (a Windows message box, a
+  macOS dialog, zenity on Linux), with No as the default, one box at a time, and a one-minute pause after a No or no
+  answer. Each box names two words the asking page shows, so a box another program opened doesn't match your page.
+  The page's key alone never does any of it. Two kinds:
+  - **One Yes for the page (a grant):** reordering the line; priorities (project, job, owner, type, hours, ready-by,
+    pinned sizes, Auto or My order, starting beside a stuck job, rules from your nudges, "Same project as..."); your
+    Studio Lock settings, including turning the memory guard off and watch only (on, off or until a time), narrower
+    starts, presence and the AIs' own estimates; jobs the memory guard paused (resume, always allow, stop); devices
+    and tools; Phone link off; and the page's own settings. The grant is that one page
+    load's, until it closes or reloads; a new page, a reload or a page process that started again asks again. With
+    no desktop session at all, only the reorder console in your own terminal can grant it.
+  - **Its own box every time, whatever the page may already do:** giving agents more room with the switch, Break the
+    glass, Restore, "Open on your phone" and "Pair a phone", turning Phone link on (it opens a port), stopping a
+    program left running, moving an item to the Recycle Bin or Trash, and stopping a running job. The switch's Undo may put back the looser mode that was on
+    before its own switch only within a minute, and only while the mode files still hold exactly what that switch
+    wrote.
+  On Linux the box goes to your local, active desktop session as systemd-logind reports it (its X display, or its
+  Wayland socket in your runtime folder), never to a display named in your systemd user environment, which any
+  program of yours could set to a hidden screen of its own. Only where logind names no session does Studio Lock use a
+  process's own display, and then only for a process running in a terminal (the reorder console, or a dashboard
+  started with `--foreground`) that is not inside an agent (the same check as the terminal commands).
+- "Open on your phone" (a pairing code for a phone's browser) needs your Yes in its own Studio Lock box every time
+  (a Yes you gave the page for reordering doesn't count), or a page you proved by typing its words at the reorder
+  console, or `studio_lock phone web` in your own terminal (refused inside an agent).
 - Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`, removing a phone) is open to anyone.
 - Your settings (priorities.json) and Phone link's state (phones.json) are signed with person.key, a random key
   readable only by your user. A file edited by hand or by an agent's file tool is ignored, and `status` or
@@ -92,8 +109,9 @@ the person's own scheduled task, outside Studio Lock (INTEGRATE.md).
 It listens only on 127.0.0.1 (a paired phone's browser gets the same page on a separate listener; see above), refuses any other host name (DNS rebinding), needs a fresh random key on every request,
 checks the origin before any change, and sends a strict content security policy. By itself the page can only ask for
 less; for more room it asks you in a Studio Lock box on your own screen.
-"Pair a phone" on the page only asks: the yes is typed in the terminal where the dashboard was started, and the code
-to scan appears only after that.
+"Pair a phone", Break the glass and Restore on the page each ask with a Studio Lock box on your own screen (or, where no
+box can open, at a terminal); the code to scan appears only after Yes. Your priority rules, settings and paused jobs
+change from the page only on a page you granted with that box, exactly as the terminal commands change them.
 
 ## A phone's browser (no app)
 

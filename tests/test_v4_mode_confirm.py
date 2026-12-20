@@ -232,6 +232,17 @@ class Review(ModeConfirm):
         self.assertEqual(self.post({"mode": "normal"})[0], 409)
         self.assertEqual(len(b.asked), 2)
 
+    def test_the_box_is_counted_closed_before_its_answer_goes_out(self):
+        self.box(say=False)
+        p = os.path.join(self.home, "mode-ask.busy")
+        for _ in range(20):                                       # a busy file written after the answer stays
+            self.assertIs(sl.ask_person_on_screen("Switch?"), False)
+            self.assertFalse(os.path.exists(p))
+            self.busy(until=time.time() + 60)
+            time.sleep(0.01)
+            self.assertTrue(os.path.exists(p))
+            os.remove(p)
+
     def test_a_busy_file_that_vanishes_while_looked_at(self):
         p = os.path.join(self.home, "mode-ask.busy")
         with open(p, "w") as f:
@@ -262,8 +273,10 @@ class Review(ModeConfirm):
         out = mock.Mock(returncode=rc, stderr=err, stdout="")
         ticks = iter([0.0, secs])
         env = {"DISPLAY": display} if display else {}
+        screen = (lambda: {"DISPLAY": display}) if display else (lambda: None)   # the person's session (logind)
         with mock.patch.dict(os.environ, env), mock.patch.object(sl, "_zenity", lambda: "/usr/bin/zenity"), \
-                mock.patch.object(sl.subprocess, "run", lambda *a, **k: out):
+                mock.patch.object(sl.subprocess, "run", lambda *a, **k: out), \
+                mock.patch.object(sl, "_linux_screen_env", screen):
             if not display:
                 os.environ.pop("DISPLAY", None)
                 os.environ.pop("WAYLAND_DISPLAY", None)
@@ -475,8 +488,8 @@ class PageText(ModeConfirm):
         for ch in ("\u2014", "\u2013"):
             self.assertNotIn(ch, page)
             self.assertNotIn(ch, sl.mode_question("normal") + sl.mode_question("using"))
-        self.assertIn('data-cmd="break-glass"', page)            # Break the glass and restore stay as they were
-        self.assertIn('data-cmd="restore"', page)
+        self.assertIn('id="glass-go"', page)                      # Break the glass and restore ask their own box
+        self.assertIn('id="restore-btn"', page)                   # (Dec 19, test_v4_gui_coverage)
 
 
 if __name__ == "__main__":

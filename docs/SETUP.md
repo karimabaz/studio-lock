@@ -96,8 +96,9 @@ from what it would write now (a hook command, the block, a skill or rules file),
 stands and says so in the diff. Text someone edited is left alone, with a note.
 
 **Shortcuts.** Setup also adds two shortcuts for this user, with no administrator: "Studio Lock" opens the dashboard
-(no window stays open), and "Studio Lock reorder" opens a small console that serves a page which may reorder the line
-once you type the two words that page shows (see DASHBOARD.md). On Windows they go in your Start menu, on macOS in
+(no window stays open), and "Studio Lock reorder" opens a page at the line, where "Let me reorder" asks you with a
+Studio Lock box on your screen (on a computer with no desktop session it is the reorder console, where you type the
+two words its page shows; see DASHBOARD.md). On Windows they go in your Start menu, on macOS in
 ~/Applications, on Linux in your applications menu. `--no-service` skips them as well; `setup --undo` removes each
 one only if it is still exactly Studio Lock's.
 

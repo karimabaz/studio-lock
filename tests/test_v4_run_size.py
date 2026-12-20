@@ -234,20 +234,20 @@ class Recommendations(unittest.TestCase):
         rows = [run(T0 + i * 3600, 30, ok=False, peak=10, pressure_level_max=1) for i in range(4)]
         rows += [run(T0 + 5 * 3600 + i * 600, 2, ok=False, peak=2) for i in range(10)]   # small runs fail too
         d = compute(rows)
-        recs = [x for x in d["recommendations"] if x["id"].startswith("run_size_")]
+        recs = [x for x in d["internal_recommendations"] if x["id"].startswith("run_size_")]
         self.assertEqual([x["id"] for x in recs], ["run_size_failures_under_memory_pressure"])
         self.assertEqual(recs[0]["minutes"], 120.0)
         self.assertIn("in the 8+ GB band, 4 of 4 failures", recs[0]["measure"])
         self.assertIn("hold runs of this size until more memory is free", recs[0]["change"])
-        self.assertEqual([x["rank"] for x in d["recommendations"]], list(range(1, len(d["recommendations"]) + 1)))
+        self.assertEqual([x["rank"] for x in d["internal_recommendations"]], list(range(1, len(d["internal_recommendations"]) + 1)))
 
     def test_size_alone_is_never_a_recommendation(self):
         rows = [run(T0 + i * 3600, 50, ok=False, peak=12) for i in range(10)]   # big runs fail, no sign seen
-        self.assertEqual([x for x in compute(rows)["recommendations"] if x["id"].startswith("run_size_")], [])
+        self.assertEqual([x for x in compute(rows)["internal_recommendations"] if x["id"].startswith("run_size_")], [])
 
     def test_too_few_failures_with_the_sign_make_no_recommendation(self):
         rows = [run(T0 + i * 3600, 30, ok=False, peak=10, pressure_level_max=1) for i in range(2)]
-        self.assertEqual([x for x in compute(rows)["recommendations"] if x["id"].startswith("run_size_")], [])
+        self.assertEqual([x for x in compute(rows)["internal_recommendations"] if x["id"].startswith("run_size_")], [])
 
 
 class TimeEffects(unittest.TestCase):

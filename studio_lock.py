@@ -3570,16 +3570,18 @@ def mode_question(mode):
 WIN_BOX_FLAGS = 0x4 | 0x20 | 0x100 | 0x40000
 
 
-def _ask_windows(text, seconds):
-    """user32's message box, Yes or No with No the default, in front of other windows. None when this process has
-    no desktop the person can see (a service in session 0, a hidden window station) or the box can't open."""
+def _win_screen():
+    """Windows: does this process have a desktop the person can see? Not in session 0 (services, and commands
+    started over SSH) and not on a hidden window station. Every page process Studio Lock starts in a person's login
+    (the Start menu shortcut's page, a background page, the service's Scheduled Task at logon, which runs with the
+    person's interactive token) inherits their session and its visible window station, so this is True there."""
     import ctypes
     from ctypes import wintypes
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     sid = wintypes.DWORD()
     if not kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(sid)) or sid.value == 0:
-        return None
+        return False
 
     class Flags(ctypes.Structure):
         _fields_ = [("fInherit", wintypes.BOOL), ("fReserved", wintypes.BOOL), ("dwFlags", wintypes.DWORD)]
@@ -3587,9 +3589,19 @@ def _ask_windows(text, seconds):
     user32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
                                                  ctypes.POINTER(wintypes.DWORD)]
     ws, f, need = user32.GetProcessWindowStation(), Flags(), wintypes.DWORD()
-    if not ws or not user32.GetUserObjectInformationW(ws, 1, ctypes.byref(f), ctypes.sizeof(f), ctypes.byref(need)) \
-            or not f.dwFlags & 1:                       # UOI_FLAGS, WSF_VISIBLE
+    return bool(ws and user32.GetUserObjectInformationW(ws, 1, ctypes.byref(f), ctypes.sizeof(f), ctypes.byref(
+        need)) and f.dwFlags & 1)                       # UOI_FLAGS, WSF_VISIBLE
+
+
+def _ask_windows(text, seconds):
+    """user32's message box, Yes or No with No the default, in front of other windows. None when this process has
+    no desktop the person can see (a service in session 0, a hidden window station) or the box can't open."""
+    import ctypes
+    from ctypes import wintypes
+    if not _win_screen():
         return None
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     flags, title, ms = WIN_BOX_FLAGS, "Studio Lock", max(1, int(seconds * 1000))
     timed = getattr(user32, "MessageBoxTimeoutW", None)
     if timed is not None:                               # in user32 since Windows XP: closes itself, answer 32000
@@ -3615,13 +3627,19 @@ def _ask_windows(text, seconds):
     return None if got == 0 else got == 6               # 0: the box couldn't open; 6: IDYES; anything else is No
 
 
-def _ask_mac(text, seconds):
+BOX_LABELS = ("Cancel", "Switch")       # the macOS and Linux box's buttons (No, Yes); Windows' box says No and Yes
+YES_NO_LABELS = ("No", "Yes")           # for a box whose words say "click No" (the reorder box)
+
+
+def _ask_mac(text, seconds, labels=BOX_LABELS):
     osa = "/usr/bin/osascript"                          # the system's own, never one found on PATH
     if not os.path.isfile(osa):
         return None
+    no, yes = labels                                    # Studio Lock's own constants, never a page's words
     script = ["on run argv",
-              'set r to display dialog (item 1 of argv) with title "Studio Lock" buttons {"Cancel", "Switch"} '
-              'default button "Cancel" cancel button "Cancel" with icon caution giving up after %d' % int(seconds),
+              'set r to display dialog (item 1 of argv) with title "Studio Lock" buttons {"%s", "%s"} '
+              'default button "%s" cancel button "%s" with icon caution giving up after %d' % (
+                  no, yes, no, no, int(seconds)),
               'if gave up of r then return "no"', 'return button returned of r', "end run"]
     argv = [osa] + [x for line in script for x in ("-e", line)] + [text]
     try:
@@ -3629,7 +3647,7 @@ def _ask_mac(text, seconds):
     except (OSError, subprocess.TimeoutExpired):
         return None
     if p.returncode == 0:
-        return p.stdout.strip() == "Switch"
+        return p.stdout.strip() == yes
     return False if "(-128)" in (p.stderr or "") else None   # -128: Cancel; anything else: no way to ask here
 
 
@@ -3639,19 +3657,104 @@ def _zenity():
                  if os.path.isfile(p) and os.access(p, os.X_OK)), None)
 
 
-def _ask_linux(text, seconds, clock=time.monotonic):
+LOGINCTL = ("/usr/bin/loginctl", "/bin/loginctl")
+SYSTEMCTL = ("/usr/bin/systemctl", "/bin/systemctl")
+LINUX_DISPLAY_RE = re.compile(r"^:[0-9]{1,4}(\.[0-9]{1,2})?$")     # this computer's own X display, never host:N
+LINUX_WAYLAND_RE = re.compile(r"^wayland-[0-9]{1,4}$")              # a socket's bare name in the runtime folder
+
+
+def _system_tool(names):
+    return next((p for p in names if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+def _props(text):
+    """KEY=VALUE lines (loginctl show-*, systemctl show-environment) as a dict."""
+    out = {}
+    for line in (text or "").splitlines():
+        k, eq, v = line.partition("=")
+        if eq and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            out[k] = v
+    return out
+
+
+def _linux_screen_env():
+    """Linux: the environment zenity needs to show a box on the person's own screen, for a process that has no
+    display of its own (every background page and the service: Studio Lock builds their environment and leaves the
+    caller's display out on purpose, so an agent's made-up display is never used). None when this user has no
+    graphical session at this computer (a headless machine, SSH only, a container): then the page offers the reorder
+    console instead.
+
+    Where it comes from: systemd-logind (the system's own loginctl, never one found on PATH) names this user's
+    graphical session, which must be local (not remote) and active; the display manager, not the user, tells logind
+    about it. The display is logind's own record of that session (X11: its Display, ":0"; Wayland: the session's own
+    socket, wayland-0 in the runtime folder), never the user's systemd manager environment or this process's, which
+    any program of the user's may set."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "getuid"):
+        return None
+    lc = _system_tool(LOGINCTL)
+    if lc is None:
+        return None
+    uid = os.getuid()
+    run = "/run/user/%d" % uid
+    try:
+        st = os.stat(run)
+        if st.st_uid != uid or not os.path.isdir(run):
+            return None
+    except OSError:
+        return None
+    base = {"PATH": ":".join(SYSTEM_PATH), "HOME": os.path.expanduser("~"), "XDG_RUNTIME_DIR": run,
+            "LANG": os.environ.get("LANG") or "C.UTF-8"}
+    if os.path.exists(run + "/bus"):
+        base["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=%s/bus" % run
+
+    def ask(argv):
+        try:
+            p = run_quiet(argv, capture_output=True, text=True, timeout=5, env=base)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return {}
+        return _props(p.stdout) if p.returncode == 0 else {}
+    sess = ask([lc, "show-user", str(uid), "-p", "Display", "--no-pager"]).get("Display", "")
+    if not re.match(r"^[A-Za-z0-9_-]{1,32}$", sess):
+        return None
+    s = ask([lc, "show-session", sess, "-p", "Type", "-p", "Remote", "-p", "Active", "-p", "Display", "-p", "User",
+             "--no-pager"])
+    if s.get("Type") not in ("x11", "wayland", "mir") or s.get("Remote") != "no" or s.get("Active") != "yes" or \
+            s.get("User") not in (None, str(uid)):
+        return None
+    env = dict(base)                                    # only what logind says: never the user manager's
+    if s.get("Type") == "wayland" and os.path.exists(run + "/wayland-0"):   # environment, which any program of
+        env["WAYLAND_DISPLAY"] = "wayland-0"            # the user's may set (an agent's own Xvfb on :99, say)
+    if LINUX_DISPLAY_RE.match(s.get("Display") or ""):
+        env["DISPLAY"] = s["Display"]
+        for xa in (run + "/gdm/Xauthority", os.path.expanduser("~/.Xauthority")):
+            try:
+                if os.path.isfile(xa) and os.stat(xa).st_uid == uid:
+                    env["XAUTHORITY"] = xa
+                    break
+            except OSError:
+                continue
+    return env if env.get("DISPLAY") or env.get("WAYLAND_DISPLAY") else None
+
+
+def _ask_linux(text, seconds, clock=time.monotonic, labels=BOX_LABELS):
     """zenity's question. Only exit 1 after a real dialog is a No: zenity also exits 1 when it can't open the display,
-    and that is "can't ask here" (the terminal command), never a No that pauses the page."""
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        return None                                     # a background page has none (Studio Lock builds its env)
+    and that is "can't ask here" (the terminal command), never a No that pauses the page. A process with no display
+    of its own (a background page: Studio Lock builds its env) uses the person's own graphical session, if there is
+    one at this computer (_linux_screen_env)."""
+    env = _linux_screen_env()                           # the person's session, as logind knows it
+    if env is None:                                     # no logind: only a process in the person's own terminal,
+        if not (_tty(sys.stdin) and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))) or \
+                agent_here():                           # never an agent's, uses its own display (the reorder
+            return None                                 # console, --foreground)
     z = _zenity()
     if z is None:
         return None
     start = clock()
     try:
-        p = run_quiet([z, "--question", "--title", "Studio Lock", "--text", text, "--ok-label", "Switch",
-                            "--cancel-label", "Cancel", "--default-cancel", "--no-markup", "--timeout",
-                            str(int(seconds))], capture_output=True, text=True, timeout=seconds + 15)
+        p = run_quiet([z, "--question", "--title", "Studio Lock", "--text", text, "--ok-label", labels[1],
+                       "--cancel-label", labels[0], "--default-cancel", "--no-markup", "--timeout",
+                       str(int(seconds))], capture_output=True, text=True, timeout=seconds + 15,
+                      **({"env": env} if env is not None else {}))
     except (OSError, subprocess.TimeoutExpired):
         return None
     err = (p.stderr or "").lower()
@@ -3660,22 +3763,52 @@ def _ask_linux(text, seconds, clock=time.monotonic):
     return {0: True, 1: False, 5: False}.get(p.returncode)   # 5: timed out; anything else: zenity failed
 
 
-def ask_on_screen(text, seconds):
+def ask_on_screen(text, seconds, labels=BOX_LABELS):
     """Ask the person at this computer, in a native box on their own screen: True only for Yes, False for No or no
     answer in `seconds`, None when there is no way to ask here (then the page shows the terminal command). Tests
-    never open a real box."""
+    never open a real box. `labels`: the macOS and Linux buttons (No, Yes)."""
     if os.environ.get("STUDIO_LOCK_TESTING") == "1":
         return None
     try:
         if IS_WIN:
             return _ask_windows(text, seconds)
         if sys.platform == "darwin":
-            return _ask_mac(text, seconds)
+            return _ask_mac(text, seconds, labels)
         if sys.platform.startswith("linux"):
-            return _ask_linux(text, seconds)
+            return _ask_linux(text, seconds, labels=labels)
     except Exception:                                   # the box is a convenience: trouble means the terminal way
         return None
     return None
+
+
+_SCREEN = {}
+
+
+def screen_can_ask():
+    """Could a Studio Lock page process started from here show the box on the person's own screen? Windows: this
+    process's session (its page processes inherit it). macOS: the system's osascript, outside an SSH login. Linux:
+    the person's local graphical session (_linux_screen_env) and zenity. False in tests (they never open a box) and
+    where there is no screen: there `dashboard --open --reorder` keeps its console, where the person types the page's
+    words. Kept for a minute."""
+    if os.environ.get("STUDIO_LOCK_TESTING") == "1":
+        return False
+    t = time.monotonic()
+    if _SCREEN and t - _SCREEN["t"] < 60:
+        return _SCREEN["ok"]
+    try:
+        if IS_WIN:
+            ok = _win_screen()
+        elif sys.platform == "darwin":
+            ok = os.path.isfile("/usr/bin/osascript") and not (os.environ.get("SSH_CONNECTION") or
+                                                               os.environ.get("SSH_TTY"))
+        elif sys.platform.startswith("linux"):
+            ok = _zenity() is not None and _linux_screen_env() is not None
+        else:
+            ok = False
+    except Exception:
+        ok = False
+    _SCREEN.update(t=t, ok=bool(ok))
+    return bool(ok)
 
 
 class ScreenAsk:
@@ -3743,10 +3876,10 @@ class ScreenAsk:
             _remove_quiet(p)
 
 
-def ask_person_on_screen(text):
+def ask_person_on_screen(text, labels=None):
     """ask_on_screen in a thread of its own, so the page's request always gets an answer: no answer after
     MODE_ASK_SECONDS (and a margin) is a No, even if the box itself never closes. The box stays counted as open
-    until it really closes."""
+    until it really closes. `labels`: the macOS and Linux buttons, when not Cancel and Switch."""
     ticket = ScreenAsk.take()
     if ticket is None:
         return "asking"
@@ -3754,12 +3887,13 @@ def ask_person_on_screen(text):
 
     def run():
         try:
-            got[0] = ask_on_screen(text, MODE_ASK_SECONDS)
+            got[0] = ask_on_screen(text, MODE_ASK_SECONDS, labels) if labels else ask_on_screen(
+                text, MODE_ASK_SECONDS)
         except Exception:
             got[0] = None
         finally:
-            done.set()
-            ScreenAsk.give_back(ticket)
+            ScreenAsk.give_back(ticket)                 # closed before the answer goes out: a busy file written
+            done.set()                                  # after the answer is never taken for this box's own
     threading.Thread(target=run, daemon=True).start()
     if not done.wait(MODE_ASK_SECONDS + MODE_ASK_MARGIN):
         return False
@@ -7697,6 +7831,8 @@ def snapshot(cfg, offers=False, quick=False):
         out.update(ai_fields(h.get("agent_info"), h.get("owner")))   # which AI holds it or waits (report, page)
         if not waiting:
             out["expected_minutes"] = h.get("expected_minutes")
+            out["hold"] = h.get("id")                   # the person may stop a job Studio Lock started (the box asks)
+            out["stoppable"] = _glass_ours(h, socket.gethostname())
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
             out["likely_stuck"] = stuck_info(h, cfg, beside)
         for x in ("ticket", "lane", "ready_by", "paused", "paused_why", "disk_gb", "gpu_gb", "gpu_card", "gpu_shared"):
@@ -7707,7 +7843,8 @@ def snapshot(cfg, offers=False, quick=False):
     def waiting_job(i, q, sc, parts):
         return dict(job(q, True), position=i + 1, name=handle(q), score=round(sc, 1), priority=explain(parts),
                     why=WHY_WORDS.get(q.get("why"), q.get("why")) if isinstance(q.get("why"), str) else None,
-                    level=level_of(q, pr)[0], parts=[{"why": w, "points": round(p, 1)} for w, p in parts])
+                    level=level_of(q, pr)[0], parts=[{"why": w, "points": round(p, 1)} for w, p in parts],
+                    project=project_name(q), project_level=(project_level(q, pr["data"]) or (None, "normal"))[1])
     devices = []
     held = {n for h in b["holds"] for n in (h.get("resources") or [])}
     named = dict({n: {"note": BUILTIN.get(n) or ("Network port %d." % port_of(n) if port_of(n) else "")}
@@ -8170,6 +8307,11 @@ def export_insights(month, rows):
     for g in doc["repeat_work"]["top"] + doc["run_size"]["trends"]:
         g["cmd_key"] = scrub_home(g["cmd_key"])
         g.pop("commit", None)                           # commits stay on this computer
+    hide = lambda v: re.sub(r"\bcommit [0-9a-f]{7,40}\b", "commit <hidden>", v) if isinstance(v, str) else v   # noqa: E731
+    for f in doc.get("recommendations") or []:          # the findings: commits stay here too
+        for k in ("facts",):
+            f[k] = [hide(x) for x in f.get(k) or []]
+        f["prompt"] = hide(f.get("prompt"))
     doc.pop("machine_days", None)
     return {"machine_days": machine_daily(hours), "insights": doc}
 
@@ -8223,10 +8365,12 @@ WHY_WORDS = {"presence": "it waits while you are at the computer and the process
              "sandbox_cache_after": "a module was missing because an earlier install hit a blocked cache"}
 DASH_VIEWS = ("overview", "insights", "recommendations", "history")   # the four tabs (Karim, Dec 17)
 DASH_CARDS = ("bench", "running", "line", "devices", "agents", "week", "phone")
-DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system"}
+DASH_DEFAULT = {"views": list(DASH_VIEWS), "cards": list(DASH_CARDS), "density": "roomy", "theme": "system",
+                "close_after": 0}
 DASH_FLOOR = {"views": ["overview"], "cards": ["running", "line"]}
 DASH_OLD_NAMES = {"now": "overview", "queue": "overview", "why": "history", "cleanup": "insights", "waiting": "line"}
-DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark")}
+DASH_CHOICES = {"density": ("roomy", "compact"), "theme": ("system", "light", "dark"),
+                "close_after": (0, 30, 120, 480)}   # DASH_CLOSE_CHOICES: minutes unused, 0 never
 WHY_KINDS = ("reorder", "busy", "claimed", "released", "guard_pause", "priority_pause", "cleanup", "mode", "break_glass",
              "restore", "down", "up", "ticket_canceled")
 WHY_FIELDS = ("time", "kind", "owner", "job", "outcome", "mode", "by", "resource", "held_minutes", "waited_minutes",
@@ -8249,6 +8393,506 @@ def dashboard_reorder(keys, moved=None):
             return _dashboard_reorder(b, keys, moved)
     except BoardError as e:
         return 503, {"error": str(e)}
+
+
+LEVEL_SAYS = {"low": "its jobs wait behind Normal ones", "normal": "the usual order",
+              "high": "its jobs go ahead of Normal and Low ones when both are waiting",
+              "urgent": "its jobs go ahead of every lower one when both are waiting"}
+
+
+def dashboard_projects():
+    """The Overview's project priorities: each recent project with its level (Normal unless the person set one)."""
+    pr = load_priorities()
+    covers = {}
+    for k, v in ((pr["data"].get("same_project") or {}) if isinstance(pr["data"].get("same_project"), dict)
+                 else {}).items():
+        if isinstance(v, dict) and isinstance(v.get("into"), str):
+            covers.setdefault(project_key(v["into"]), []).append(str(v.get("as") or k))
+    return {"projects": [{"name": n, "level": lvl, "covers": sorted(covers.get(project_key(n), []), key=str.casefold)}
+                         for n, lvl in recent_projects(pr["data"])],
+            "levels": list(LEVELS), "says": LEVEL_SAYS, "ignored": pr["ignored"]}
+
+
+def dashboard_project_level(body):
+    """(code, JSON) for the person setting one project's level on the dashboard. Only a page the person granted
+    (dashboard_server checks it: their Yes in the Studio Lock box) gets here; an agent never can. Normal takes the
+    setting away. Kept in the signed priorities file under its lock, in "projects" (read by level_of, so the level
+    applies to every job of the project, whatever its owner string), logged and audited as the person's like
+    `priority set`."""
+    if isinstance(body, dict) and set(body) in ({"project", "same_as"}, {"project", "separate"}):
+        return dashboard_project_combine(body)
+    ok = isinstance(body, dict) and set(body) == {"project", "level"}
+    name, lvl = (body.get("project"), body.get("level")) if ok else (None, None)
+    if not isinstance(name, str) or lvl not in LEVELS or not 0 < len(name) <= PROJECT_NAME_MAX * 2:
+        return 400, json.dumps({"error": "project is a project's name from the list, level is low, normal, high "
+                                         "or urgent"})
+    if lockdown():
+        return 409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}'
+    try:
+        with priorities_lock():
+            d = json.loads(json.dumps(load_priorities()["data"]))
+            known = {project_key(n): n for n, _ in recent_projects(d)}
+            k = project_key(name)
+            if k not in known:
+                return 404, '{"error":"no such project lately; reload the page"}'
+            shown = known[k]
+            projects = {n: v for n, v in (d.get("projects") or {}).items() if project_key(n) != k and v in LEVELS}
+            if lvl != "normal":
+                projects[shown] = lvl
+            if projects:
+                d["projects"] = projects
+            else:
+                d.pop("projects", None)
+            save_priorities(d)
+    except BoardError as e:
+        return 503, json.dumps({"error": "%s; try again in a moment" % e})
+    except OSError as e:
+        return 507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)})
+    what = "project %s becomes %s" % (shown, lvl)
+    log_event("priority", action="set", what=what, by="person", project=shown, level=lvl)
+    audit("setting", "priority: %s (on the dashboard)" % what, by="the person")
+    return 200, json.dumps({"done": "%s is now %s: %s." % (shown, lvl.capitalize(), LEVEL_SAYS[lvl]),
+                            "project": shown, "level": lvl})
+
+
+# ---- everything the person does, on the page (Dec 19, 2026): the same commands as the terminal's, run in the page's
+# own process once the person proved it (their Yes in the Studio Lock box), never from an agent's request alone.
+
+PERSON_BY = "the person, confirmed on screen"
+_PERSON_LOCK = threading.Lock()
+
+
+def _run_quiet(fn, *a, **kw):
+    """(exit code, what it said) of one of Studio Lock's own commands, its printed lines kept for the page. One at a
+    time (the lines of one never mix with another's). A refusal the command makes by exiting is its answer too."""
+    import contextlib
+    import io
+    out = io.StringIO()
+    with _PERSON_LOCK:
+        try:
+            with contextlib.redirect_stdout(out):
+                code = fn(*a, **kw)
+        except SystemExit as e:
+            code, msg = (e.code, "") if isinstance(e.code, int) else (2, str(e.code or ""))
+            out.write(msg)
+    lines = [re.sub(r"^studio_lock: ", "", x).strip() for x in out.getvalue().splitlines() if x.strip()]
+    return (code or 0), " ".join(lines)
+
+
+def dashboard_rules():
+    """What the page's "Your rules" panel shows: the person's priority rules and Studio Lock's settings as they are
+    now, the rules their nudges suggest, and the jobs the memory guard paused for them."""
+    pr = load_priorities()
+    d = pr["data"]
+    pick = lambda k: dict(sorted((x, v) for x, v in (d.get(k) or {}).items() if v in LEVELS))   # noqa: E731
+    offers = [{"kind": o["kind"], "first": o["first"], "then": o["then"], "times": o["times"]}
+              for o in rule_offers(d)]
+    paused = [{x: i.get(x) for x in ("hold", "owner", "job", "why", "ask", "time")} for i in guard_status()["paused"]]
+    return alias_doc({"mode": d.get("mode", "auto"), "jobs": pick("jobs"), "owners": pick("owners"),
+                      "types": pick("types"), "hours": pick("hours"), "ready_by": d.get("ready_by"),
+                      "sizes": dict(sorted((d.get("sizes") or {}).items())),
+                      "stuck_after": d.get("stuck_beside_minutes"), "levels": list(LEVELS), "types_known": list(TYPES),
+                      "settings": {k: setting(k, pr) for k in SETTINGS}, "observe_until": (d.get("settings") or {}).get(
+                          "observe_until"), "offers": offers, "paused": paused, "ignored": pr["ignored"]})
+
+
+PERSON_PRIORITY_KINDS = ("job", "owner", "type", "hours", "ready-by", "size", "project")
+DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,40}$")
+PERSON_SETTINGS = {"guard": ("auto", "ask", "off"), "observe": ("on", "off"), "width": ("on", "off"),
+                   "presence": ("on", "off"), "intake_routing": ("on", "off")}
+
+
+def dashboard_person(body, boxed=False):
+    """(code, JSON) for one of the person's changes from the page (a page they proved: dashboard_server checks it).
+    {"do": "priority", "op": set|clear|mode|stuck-after, "words": [...]}: what `priority` takes in the terminal;
+    {"do": "setting", "name", "value"}: `guard auto|ask|off`, `observe on|off`, `width`, `presence`,
+    `intake_routing`; {"do": "guard", "op": resume|stop|allow, "id"}: a job the memory guard paused. Each is the
+    terminal command itself, so it is checked, saved, logged and audited exactly as there, by "the person"."""
+    import argparse
+    do = body.get("do") if isinstance(body, dict) else None
+    if do == "priority":
+        op, words = body.get("op"), body.get("words")
+        if set(body) - {"do", "op", "words"} or op not in ("set", "clear", "mode", "stuck-after") or \
+                not isinstance(words, list) or not 0 < len(words) <= 3 or \
+                not all(isinstance(w, str) and 0 < len(w) <= 120 and "\n" not in w for w in words):
+            return 400, '{"error":"priority: op is set, clear, mode or stuck-after, with its words"}'
+        if op in ("set", "clear") and words[0] not in PERSON_PRIORITY_KINDS or \
+                op == "mode" and words != ["auto"] and words != ["my-order"] or \
+                op == "stuck-after" and not (words == ["off"] or re.match(r"^\d{1,4}$", words[0])):
+            return 400, '{"error":"priority: not one of the choices"}'
+        a = argparse.Namespace(action=op, kind=words[0], rest=words[1:], value=words[0], first=words[0], before=None,
+                               confirmed=PERSON_BY)
+        code, said = _run_quiet(priority_command, a)
+    elif do == "setting":
+        name, value = body.get("name"), body.get("value")
+        if name == "observe" and value == "until" and set(body) == {"do", "name", "value", "until"}:
+            until = parse_time(body.get("until")) if isinstance(body.get("until"), str) else None
+            if until is None or not 0 < (until - now()).total_seconds() <= 30 * 86400:
+                return 400, '{"error":"observe until: a time within the next 30 days"}'
+            code, said = _run_quiet(setting_command, "observe", "until", until=iso(until), confirmed=PERSON_BY)
+        elif set(body) - {"do", "name", "value"} or value not in PERSON_SETTINGS.get(name, ()):
+            return 400, '{"error":"setting: not one of the choices"}'
+        else:
+            code, said = _run_quiet(setting_command, name, value, confirmed=PERSON_BY)
+    elif do == "device":
+        op, name, why = body.get("op"), body.get("name"), body.get("why")
+        if set(body) - {"do", "op", "name", "why", "process"} or op not in ("down", "up", "remove", "add") or \
+                not (isinstance(name, str) and DEVICE_NAME_RE.match(name)) or \
+                (op == "down" and not (isinstance(why, str) and 0 < len(why.strip()) <= 120)):
+            return 400, '{"error":"device: down (with a reason), up, add or remove, and a device\'s name"}'
+        code, said = _run_quiet(device_change, op, name, why=(why or "").strip() or None,
+                                process=body.get("process") if isinstance(body.get("process"), str) else None)
+    elif do == "phone":
+        op = body.get("op")
+        if set(body) - {"do", "op"} or op not in ("on", "off"):
+            return 400, '{"error":"phone: on or off"}'
+        if op == "on" and not boxed:                    # it opens a port: its own box every time (/api/act)
+            return 403, '{"error":"phone_on","text":"Turning Phone link on asks its own Studio Lock box."}'
+        import argparse as _ap
+        code, said = _run_quiet(phone_command, _ap.Namespace(action=op, target=None, port=None, host=None,
+                                                             confirmed=PERSON_BY), None)
+    elif do == "guard":
+        op, hid = body.get("op"), body.get("id")
+        if set(body) - {"do", "op", "id"} or op not in ("resume", "stop", "allow") or \
+                not (isinstance(hid, str) and 0 < len(hid) <= 80):
+            return 400, '{"error":"guard: op is resume, stop or allow, and id a paused job"}'
+        code, said = _run_quiet(guard_command, argparse.Namespace(action=op, id=hid, confirmed=PERSON_BY))
+    else:
+        return 400, '{"error":"do is priority, setting, guard, device or phone"}'
+    if code != 0:
+        return 409, json.dumps({"error": said or "not changed"})
+    return 200, json.dumps({"done": re.sub(r"^done: ", "", said or "done").rstrip(".") + "."})
+
+
+def device_change(op, name, why=None, process=None):
+    """A device or tool, from the dashboard: marked down (with why) or working again, added (optionally with a program
+    word that shows it in use) or removed from the config, exactly as `down`, `up`, `add` and `remove` do."""
+    cp = config_path()
+    if op == "down":
+        mark(check_name(name), why, by="the person (dashboard)")
+    elif op == "up":
+        mark(check_name(name), by="the person (dashboard)")
+    elif op == "add":
+        data = raw_config(cp)
+        res = data.setdefault("resources", {})
+        entry = dict(res.get(check_name(name), {}))
+        entry.pop("auto", None)
+        if process and re.match(r"^[A-Za-z0-9_.-]{1,40}$", process):
+            entry["processes"] = sorted(set(entry.get("processes", [])) | {process})
+        res[name] = entry
+        write_json(cp, data, readable=True)
+    else:
+        data = raw_config(cp)
+        gone = data.get("resources", {}).pop(check_name(name), None)
+        if gone is None:
+            print("studio_lock: %s isn't in the config" % name)
+            return 1
+        if gone.get("hw_id"):                           # a device found by itself stays removed
+            ig = data.get("ignored_hw")
+            ig = {k: "" for k in ig} if isinstance(ig, list) else dict(ig or {})
+            data["ignored_hw"] = dict(ig, **{gone["hw_id"]: name})
+        write_json(cp, data, readable=True)
+    audit("device", "%s %s (on the dashboard)" % ({"down": "marked down:", "up": "marked working:", "add": "added",
+                                                   "remove": "removed"}[op], name), by="the person")
+    log_event("device", action=op, resource=name, by="person")
+    print("studio_lock: done: %s %s." % (name, {"down": "is marked down", "up": "is marked working", "add":
+                                                "is added", "remove": "is removed"}[op]))
+    return 0
+
+
+# ---- the person's one-off actions on the page (Dec 19): each asks its own Studio Lock box, naming what it does
+
+LEFTOVER_QUESTION = ("Stop a program left running?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes "
+                     "stops %s (%s, process %d), which a job left running, and the programs it started. Nothing else "
+                     "is touched.\n\nClick No if you didn't just click Stop it on the Studio Lock page, or the words "
+                     "differ.")
+TRASH_QUESTION = ("Move this to the %s?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes moves %s "
+                  "(%s) to the %s, where you can still restore it. Nothing is deleted for good.\n\nClick No if you "
+                  "didn't just click Move to the %s on the Studio Lock page, or the words differ.")
+PHONE_ON_QUESTION = ("Turn on Phone link?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes opens "
+                     "Studio Lock's Phone link port on this computer, so phones you paired can see it on your own "
+                     "network. Off again is one click, and anyone may turn it off.\n\nClick No if you didn't just "
+                     "turn Phone link on on the Studio Lock page, or the words differ.")
+STOP_JOB_QUESTION = ("Stop this job?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes stops %s's "
+                     "job \"%s\" (project %s), which Studio Lock started, and frees its booking. Studio Lock never "
+                     "stops a job on its own: this is your choice.\n\nClick No if you didn't just click Stop this job "
+                     "on the Studio Lock page, or the words differ.")
+
+
+def trash_name():
+    return "Recycle Bin" if IS_WIN else "Trash"
+
+
+def leftover_stop(pid):
+    """(ok, text): stops one program Studio Lock lists as left running (dashboard_cleanup's leaks, looked at again
+    now), and the programs it started, never a process of a booked or running job. The person's choice, after
+    their Yes."""
+    t = proc_table()
+    if not t:
+        return False, "the list of running programs can't be read right now; try again in a moment"
+    x = next((x for x in leaks(t) if x["pid"] == pid), None)
+    if x is None:
+        return False, "that program isn't left running any more (or isn't one Studio Lock lists)"
+    try:
+        holds = load_board()["holds"]
+    except BoardError as e:
+        return False, "the board can't be read (%s); try again in a moment" % e
+    guarded = set()
+    for h in holds:
+        for k in ("pid", "job_pid", "runner_pid"):
+            if isinstance(h.get(k), int) and h[k] in t:
+                guarded |= set(subtree(t, h[k]))
+    tree = {q: (pid_start(q), _sig(t[q][3])) for q in subtree(t, pid) if q in t}
+    if pid in guarded or set(tree) & guarded:
+        return False, "it belongs to a job that is booked or running, so Studio Lock leaves it alone"
+    stopped = _stop_tree(tree)
+    log_event("cleanup", pid=pid, program=x.get("what"), by="person", why="stopped by the person from the dashboard")
+    audit("cleanup", "stopped %s (process %d), left running by a job" % (x.get("what"), pid), by="the person")
+    return True, "Stopped %s%s." % (x.get("what"), " and %d programs it started" % (len(stopped) - 1)
+                                     if len(stopped) > 1 else "")
+
+
+def _trash_linux(p):
+    """The freedesktop.org trash: the home trash when the item is on the same drive, else the drive's own
+    .Trash-UID. (True, None) or (False, why); never deletes."""
+    import urllib.parse
+    st = os.lstat(p)
+    home_trash = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "Trash")
+    cands = []
+    try:
+        os.makedirs(home_trash, mode=0o700, exist_ok=True)
+        if os.stat(home_trash).st_dev == st.st_dev:
+            cands.append((home_trash, os.path.abspath(p)))
+    except OSError:
+        pass
+    if not cands:
+        top = os.path.abspath(p)
+        while os.path.dirname(top) != top and os.stat(os.path.dirname(top)).st_dev == st.st_dev:
+            top = os.path.dirname(top)
+        cands.append((os.path.join(top, ".Trash-%d" % os.getuid()), os.path.relpath(os.path.abspath(p), top)))
+    for trash, rel in cands:
+        try:
+            files, info = os.path.join(trash, "files"), os.path.join(trash, "info")
+            os.makedirs(files, mode=0o700, exist_ok=True)
+            os.makedirs(info, mode=0o700, exist_ok=True)
+            base = os.path.basename(p.rstrip("/")) or "item"
+            for i in range(1000):                      # a name free in both files/ and info/ (the freedesktop
+                name = base if i == 0 else "%s.%d" % (base, i)   # spec): an orphan in files/ is never overwritten
+                ti, dest = os.path.join(info, name + ".trashinfo"), os.path.join(files, name)
+                if os.path.lexists(dest):
+                    continue
+                try:
+                    fd = os.open(ti, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # safe-write: O_EXCL, a new name
+                except FileExistsError:
+                    continue
+                with os.fdopen(fd, "w", encoding="utf-8") as f:   # safe-write: the O_EXCL file above
+                    f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
+                        urllib.parse.quote(rel), datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")))
+                if os.path.lexists(dest):                  # it appeared meanwhile: give the name back, try the next
+                    _remove_quiet(ti)
+                    continue
+                try:                                       # the same drive: a move, never a copy and delete
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        os.rename(p, dest)                 # a folder can't be linked: a few microseconds remain
+                    else:                                  # between the check above and this rename in which
+                        try:                               # another program could create dest (it would be lost)
+                            os.link(p, dest, follow_symlinks=False)   # a file: link, which never overwrites,
+                        except FileExistsError:            # then unlink the original
+                            _remove_quiet(ti)
+                            continue
+                        except OSError as e:               # no hard links on this drive (FAT, some network
+                            if e.errno not in (errno.EPERM, errno.EMLINK, getattr(errno, "ENOTSUP", -1),
+                                               getattr(errno, "EOPNOTSUPP", -1)):   # drives): rename, with the
+                                raise                      # same small window
+                            os.rename(p, dest)
+                        else:
+                            os.unlink(p)
+                except OSError:
+                    _remove_quiet(ti)
+                    raise
+                return True, None
+        except OSError:
+            continue
+    return False, "this drive has no Trash Studio Lock can use"
+
+
+def move_to_trash(p):
+    """(ok, why): moves one file or folder to the system's own trash (Windows Recycle Bin, macOS Trash, the
+    freedesktop.org Trash on Linux). Never deletes for good: where the trash can't take it, it is left as it is."""
+    if not os.path.lexists(p):
+        return False, "it isn't there any more"
+    try:
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32")
+            root = os.path.splitdrive(os.path.abspath(p))[0] + "\\"
+            if k32.GetDriveTypeW(ctypes.c_wchar_p(root)) != 3:   # DRIVE_FIXED: only these have a Recycle Bin
+                return False, "this drive has no Recycle Bin"
+
+            class SHFILEOPSTRUCTW(ctypes.Structure):
+                _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                            ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted",
+                                                                                      wintypes.BOOL),
+                            ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+            # FO_DELETE with FOF_ALLOWUNDO (to the Recycle Bin), FOF_NOCONFIRMATION, FOF_SILENT, FOF_NOERRORUI and
+            # FOF_WANTNUKEWARNING: if it would be deleted for good instead, Windows asks the person first
+            op = SHFILEOPSTRUCTW(None, 3, os.path.abspath(p) + "\0", None, 0x40 | 0x10 | 0x4 | 0x400 | 0x4000, False,
+                                 None, None)
+            got = ctypes.WinDLL("shell32").SHFileOperationW(ctypes.byref(op))
+            if got != 0 or op.fAnyOperationsAborted or os.path.lexists(p):
+                return False, "the Recycle Bin didn't take it (code %d)" % got
+            return True, None
+        if sys.platform == "darwin":
+            osa = "/usr/bin/osascript"
+            script = ['on run argv', 'tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)',
+                      'end run']
+            r = run_quiet([osa] + [x for line in script for x in ("-e", line)] + [os.path.abspath(p)],
+                          capture_output=True, text=True, timeout=60)
+            if r.returncode != 0 or os.path.lexists(p):
+                return False, "the Trash didn't take it (Finder said: %s)" % ((r.stderr or "").strip()[:120] or "no")
+            return True, None
+        return _trash_linux(p)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        return False, "the %s didn't take it (%s)" % (trash_name(), e)
+
+
+def trash_ok(x):
+    """May the page move this disk report item to the trash? Never a note (the folder looked in, a model folder), a
+    git worktree (git's own `worktree remove`), anything that comes with an official removal command (that tool's
+    own way keeps its records right), or a model's manifest file (moving it alone half-removes the model)."""
+    if not isinstance(x, dict) or x.get("kind") in ("note", "worktree") or x.get("command"):
+        return False
+    parts = re.split(r"[\\/]+", str(x.get("path") or ""))
+    return not (x.get("kind") in ("old model", "unused model") and "manifests" in parts)
+
+
+def disk_trash(path_):
+    """(ok, text): moves one item of "Space you could get back" (the list the page showed, looked at again) to the
+    system's trash, after the person's Yes."""
+    rep_ = (_DISK_SEEN.get("report") or (0, {}))[1] or {}
+    x = next((x for x in rep_.get("items") or [] if x.get("path") == path_), None)
+    if x is None:
+        return False, "that item isn't on the list any more; look for space again"
+    if not trash_ok(x):
+        return False, "Studio Lock doesn't move this one; it is left as it is"
+    ok, why = move_to_trash(path_)
+    if not ok:
+        return False, "Not moved: %s. It is left as it is." % why
+    with _DISK_LOCK:
+        rep2 = _DISK_SEEN.get("report")
+        if rep2:
+            rep2[1]["items"] = [y for y in rep2[1].get("items") or [] if y.get("path") != path_]
+    log_event("cleanup", action="trash", gb=x.get("gb"), item=x.get("kind"), by="person")
+    audit("cleanup", "moved %s (%.1f GB) to the %s" % (scrub_home(path_), x.get("gb") or 0, trash_name()),
+          by="the person")
+    return True, "Moved to the %s: %s. You can restore it from there." % (trash_name(), scrub_home(path_))
+
+
+def job_stop(hold_id):
+    """(ok, text): the person stops one running job that Studio Lock started (run or a ticket), after their Yes.
+    Studio Lock never does this on its own. Its run ends and frees the booking."""
+    try:
+        b = load_board()
+    except BoardError as e:
+        return False, "the board can't be read (%s); try again in a moment" % e
+    host = socket.gethostname()
+    h = next((h for h in b["holds"] if h.get("id") == hold_id), None)
+    if h is None:
+        return False, "that job isn't running any more"
+    if not _glass_ours(h, host):
+        return False, "Studio Lock didn't start this job (it was booked with claim, or runs elsewhere), so it can't stop it"
+    t = proc_table()
+    if not t:
+        return False, "the list of running programs can't be read right now; try again in a moment"
+    tks = [tk for tk in all_tickets(live_only=True) if tk.get("hold") == hold_id or tk.get("id") == h.get("ticket")]
+    tree, _ = _glass_targets([h], tks, t)
+    if not tree:
+        return False, "its processes can't be found; it may be ending already"
+    for tk in tks:
+        tk.update(state="stopped", ended=iso(), why="stopped by the person (from the dashboard)")
+        save_ticket(tk)
+    _stop_tree(tree)
+    log_event("stop_job", owner=h.get("owner"), job=h.get("job"), hold=hold_id, by="person")
+    audit("stop-job", "stopped %s's %r (from the dashboard)" % (h.get("owner"), h.get("job")), by="the person",
+          owner=h.get("owner"), job=h.get("job"))
+    return True, "Stopped %s's %s. Its booking frees itself as it ends." % (h.get("owner"), h.get("job"))
+
+
+GLASS_QUESTION = ("Break the glass?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes stops every "
+                  "job Studio Lock started, empties the line and lets nothing new start until you click Restore. "
+                  "Your own apps, the agents themselves and shared tools are not touched.\n\nClick No if you didn't "
+                  "just click Break the glass on the Studio Lock page, or the words differ.")
+RESTORE_QUESTION = ("Restore: let agents book jobs again?\n\nThe Studio Lock page that asked shows the words \"%s\"."
+                    "\n\nYes ends the lockdown. The line starts empty, and the mode you had before the glass broke "
+                    "comes back.\n\nClick No if you didn't just click Restore on the Studio Lock page, or the words "
+                    "differ.")
+
+
+def dashboard_project_combine(body):
+    """(code, JSON): the person combines two project names into one ("Same project as..."), or separates one again.
+    {"project": A, "same_as": B}: every job named A now counts as project B (its priority, Insights, Recommendations
+    and History); A's level moves to B when B has none. {"project": B, "separate": A}: undone. Kept in the signed
+    priorities file ("same_project"), so only the person's proven page changes it; logged and audited."""
+    a, b = body.get("project"), body.get("same_as") or body.get("separate")
+    if not all(isinstance(x, str) and 0 < len(x) <= PROJECT_NAME_MAX * 2 for x in (a, b)) or \
+            project_key(a) == project_key(b):
+        return 400, '{"error":"two different project names from the list"}'
+    if lockdown():
+        return 409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}'
+    try:
+        with priorities_lock():
+            d = json.loads(json.dumps(load_priorities()["data"]))
+            sp = {k: v for k, v in (d.get("same_project") or {}).items() if isinstance(v, dict)} if isinstance(
+                d.get("same_project"), dict) else {}
+            if "same_as" in body:
+                known = {project_key(n): n for n, _ in recent_projects(d)}
+                ka, kb = project_key(a), project_key(b)
+                if ka not in known or kb not in known:
+                    return 404, '{"error":"no such project lately; reload the page"}'
+                into, shown = combo_end(_combos_of(d), known[kb]), known[ka]   # B already counted as C: A goes to C
+                if project_key(into) == ka:
+                    return 400, '{"error":"that would combine a project into itself"}'
+                for k, v in list(sp.items()):           # names already combined into A now go to B as well
+                    if project_key(v["into"]) == ka:
+                        sp[k] = dict(v, into=into)
+                sp[ka] = {"into": into, "as": shown}
+                levels = {n: v for n, v in (d.get("projects") or {}).items() if v in LEVELS}
+                lv_a = (project_levels({"projects": levels}).get(ka) or (None, None))[1]
+                levels = {n: v for n, v in levels.items() if project_key(n) != ka}
+                if lv_a and not any(project_key(n) == project_key(into) for n in levels):   # the chain's end
+                    levels[into] = lv_a
+                if levels:
+                    d["projects"] = levels
+                else:
+                    d.pop("projects", None)
+                what = "project %s counts as %s (same project)" % (shown, into)
+            else:
+                kb = project_key(a)
+                gone = [k for k, v in sp.items() if project_key(k) == project_key(b) and project_key(v["into"]) == kb]
+                if not gone:
+                    return 404, '{"error":"those two names aren\'t combined"}'
+                shown = sp[gone[0]].get("as") or b
+                for k in gone:
+                    sp.pop(k)
+                what = "project %s is its own project again (not %s)" % (shown, a)
+            if sp:
+                d["same_project"] = sp
+            else:
+                d.pop("same_project", None)
+            save_priorities(d)
+    except BoardError as e:
+        return 503, json.dumps({"error": "%s; try again in a moment" % e})
+    except OSError as e:
+        return 507, json.dumps({"error": disk_full_text() if disk_full(e) else str(e)})
+    _COMBOS.clear()
+    log_event("priority", action="same_project", what=what, by="person")
+    audit("setting", "priority: %s (on the dashboard)" % what, by="the person")
+    return 200, json.dumps({"done": cap_first(what) + "."})
+
+
+def cap_first(t):
+    return t[:1].upper() + t[1:] if t else t
 
 
 def _dashboard_reorder(b, keys, moved):
@@ -8303,7 +8947,8 @@ def _dashboard_reorder(b, keys, moved):
 
 def dashboard_settings_check(d):
     """The person's dashboard choices in their one small shape, or None: which views and cards show and in what
-    order, compact or roomy, light, dark or the system's. Nothing else is ever kept."""
+    order, compact or roomy, light, dark or the system's, and whether the page closes when unused (close_after,
+    minutes; 0 never). Nothing else is ever kept."""
     if not isinstance(d, dict) or set(d) - set(DASH_DEFAULT):
         return None
     out = json.loads(json.dumps(DASH_DEFAULT))
@@ -8322,7 +8967,7 @@ def dashboard_settings_check(d):
             return None
         out[k] = list(v)
     for k, known in DASH_CHOICES.items():
-        if d.get(k, out[k]) not in known:
+        if d.get(k, out[k]) not in known or isinstance(d.get(k), bool):
             return None
         out[k] = d.get(k, out[k])
     if not set(DASH_FLOOR["views"]) <= set(out["views"]) or not set(DASH_FLOOR["cards"]) <= set(out["cards"]):
@@ -8404,6 +9049,7 @@ def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE
     waited = {r.get("hold"): _num(r.get("waited_minutes")) for r in rows if r.get("kind") == "claimed" and
               r.get("hold")}
     items, last, projects, kinds = [], {}, set(), set()
+    spelled = project_spellings((project_name(r) or str(r.get("owner"))) if r.get("owner") else None for r in rows)
     for r in rows:
         k, owner = r.get("kind"), r.get("owner")
         if k == "released":
@@ -8433,10 +9079,12 @@ def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE
                 out["ai"] = ai_fields(r, owner)["ai"]
         else:
             continue
-        if owner:
-            projects.add(str(owner))
+        pname = (project_name(r) or str(owner)) if owner else None   # the project, with the person's combinations
+        if pname:
+            pname = spelled.get(project_key(pname), pname)            # one spelling per project (project_key)
+            projects.add(pname)
         kinds.add(out["type"])
-        if (project and owner != project) or (kind and out["type"] != kind):
+        if (project and (not pname or project_key(pname) != project_key(project))) or (kind and out["type"] != kind):
             continue
         items.append(out)
     items.reverse()
@@ -8509,11 +9157,13 @@ def dashboard_details(days=7):
                             minutes=round(t["minutes"], 1), throttled_minutes=round(t["throttled_minutes"], 1)))
     by_type.sort(key=lambda x: (-(x["chip_c_avg"] or -1e9), -x["runs"]))
     proj = {}
+    spelled = project_spellings((project_name(r) or str(r.get("owner"))) if r.get("owner") else None for r in rows)
     for r in rows:
         o = r.get("owner")
         if not o:
             continue
-        p_ = proj.setdefault(str(o), {"runs": 0, "mem_runs": 0, "booked_gb": 0.0, "peak_gb": 0.0, "peak_max_gb": 0.0,
+        name = project_name(r) or str(o)
+        p_ = proj.setdefault(spelled.get(project_key(name), name), {"runs": 0, "mem_runs": 0, "booked_gb": 0.0, "peak_gb": 0.0, "peak_max_gb": 0.0,
                                       "over": 0, "core_runs": 0, "booked_cores": 0.0, "used_cores": 0.0, "types": {}})
         p_["runs"] += 1
         typ = r.get("type") if r.get("type") in TYPES else "other"
@@ -8576,7 +9226,7 @@ def dashboard_cleanup(disk=False):
                     log_event("disk_skipped", why="%s: %s" % (type(e).__name__, e))
                     got = (time.time(), {"items": [], "free_gb": None})
                 _DISK_SEEN["report"] = got
-            out["disk"] = got[1]
+            out["disk"] = dict(got[1], items=[dict(x, trash=trash_ok(x)) for x in got[1].get("items") or []])
     return out
 
 
@@ -8607,6 +9257,15 @@ PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe Studio Lock page that
                       "your phone, or the words differ, click No.")
 
 
+REORDER_QUESTION = ("Let this Studio Lock page make your changes?\n\nThe Studio Lock page that asked shows the words "
+                    "\"%s\". Click Yes only if the page you just clicked on shows these same two words.\n\nYes lets "
+                    "that one page move waiting jobs in the line and change your priorities, your Studio Lock "
+                    "settings, paused jobs and the page's own settings, until you close or reload it. Agents "
+                    "can't.\n\nClick No if you didn't just click on the Studio Lock page, or the words differ.")
+REORDER_NO_SCREEN = ("No Studio Lock box can open on this computer's screen (no desktop session here, for example over "
+                     "SSH). To reorder, run this in your own terminal; it asks you to type the words its page shows:")
+
+
 def phone_web_words(v):
     """The two words a page showed while it asked (PAIR_TAG_WORDS, as Phone link's pairing names its page), or None."""
     w = v.split() if isinstance(v, str) else []
@@ -8617,9 +9276,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                      _loopback_for_tests=False):
     """The page's server on 127.0.0.1 (not started). `person` is {"on": bool}, which lets every page of this server
     reorder the line; Studio Lock itself always passes False (a key reaches any program that can read it). Each page
-    load is its own session (a secret held only in that page's memory), and a
-    session may reorder only once the person typed that session's check code into the console of the reorder launch
-    that started this page (DashSessions; nothing over HTTP can start or answer that proof). `phone`: the dashboard's Phone link (DashPhone; the
+    load is its own session (a secret held only in that page's memory), and a session may reorder (and make the
+    person's other changes) only after the person's Yes in the Studio Lock box that named the words that page showed
+    (/api/reorder/ask, DashSessions.grant), or, with no screen, once they typed that session's check code into the
+    console of the reorder launch that started this page. `phone`: the dashboard's Phone link (DashPhone; the
     running dashboard's, for its port), or None for a page without it. `touch`: called with the session on every
     request that carries the page's key (the idle clock of a background page).
     `remote` ({"addr": IP}): the same page for paired phones' browsers (PhoneWeb), served on that private overlay
@@ -8640,7 +9300,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
         bind, hosts_ok = "127.0.0.1", ("127.0.0.1:%d" % port, "localhost:%d" % port)
         origin_ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port}
     cmd, where = ("python studio_lock.py", "") if remote else dashboard_command()   # a phone's page: no local path
-    page = DASHBOARD_HTML.replace("__TOKEN__", "" if remote else token).replace("__VERSION__", __version__).replace(
+    page = DASHBOARD_HTML.replace("__BUILD__", dash_build()).replace("__TOKEN__", "" if remote else token).replace(
+        "__VERSION__", __version__).replace(
         "__COMMAND__", json.dumps(cmd).replace("<", "\\u003c")).replace(
         "__WHERE__", json.dumps(where)).replace("__REMOTE__", "true" if remote else "false")
     phone = phone or (None if remote else _DASH_PHONE.get(port))
@@ -8757,7 +9418,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if route == "/api/status":
                 try:
                     return self.send(200, json.dumps(dict(alias_doc(snapshot(load_config(cfg_path))), dashboard={
-                        "reorder": may_reorder(self.headers), "terminal": bool(person["on"])})))
+                        "reorder": may_reorder(self.headers), "terminal": bool(person["on"]), "build": dash_build(),
+                        "console": remote is None and sessions.console_proved(self.headers.get("x-studio-session")),
+                        "session": True if remote is not None else sessions.known(
+                            self.headers.get("x-studio-session"))})))
                 except BoardError as e:
                     return self.send(503, json.dumps({"error": str(e)}))
             if route == "/api/history":
@@ -8792,6 +9456,17 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
             if route == "/api/settings":
                 return self.send(200, json.dumps(dashboard_settings()))
+            if route == "/api/session" and remote is None:   # an open tab whose page process started again (new
+                if sessions.checks:                     # code, or after the computer slept): a fresh session, as a
+                    return self.send(409, '{"error":"reload"}')   # page load would get; never on a reorder console
+                sid, _ = sessions.new()
+                if sid is None:
+                    return self.send(429, '{"error":"too many page loads; wait a minute"}')
+                return self.send(200, json.dumps({"session": sid}))
+            if route == "/api/projects":                # the project priorities (this computer's page only)
+                return self.send(200, json.dumps(dashboard_projects()))
+            if route == "/api/rules" and remote is None:   # "Your rules": the person's rules and settings (read)
+                return self.send(200, json.dumps(dashboard_rules()))
             if route == "/api/phone":
                 got = phone.view(self.headers.get("x-studio-pairing")) if phone is not None else {}
                 return self.send(200, json.dumps(dict(got, web=phone_web_view())))
@@ -8854,7 +9529,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                                                   "text": "From a phone, Studio Lock only takes less. To give "
                                                           "agents more room, use the computer."}))
             if lockdown() and mode != "paused":
-                return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+                return self.send(409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}')
             with mode_lock():
                 if mode_loosens(mode):                  # someone tightened more meanwhile
                     return self.send(409, '{"error":"changed","text":"the mode changed: ask again"}')
@@ -8879,13 +9554,16 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 if self.path not in DASH_REMOTE_POST or (self.path != "/api/web/pair" and not keyed(self.headers)):
                     return self.send(403, '{"error":"not_paired"}')
             elif self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
-                                   "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget") or \
-                    not keyed(self.headers):
+                                   "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget",
+                                   "/api/reorder/ask", "/api/projects", "/api/person", "/api/glass",
+                                   "/api/act") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
-            if self.path in ("/api/settings", "/api/order") and not may_reorder(self.headers):  # the order and the
-                #                                         page's choices: the person's (Phone link asks itself)
-                return self.send(403, '{"error":"person","how":"open Studio Lock reorder (or run dashboard --open '
-                                      '--reorder in your own terminal)"}')
+            if self.path in ("/api/settings", "/api/order", "/api/projects", "/api/person") and \
+                    not may_reorder(self.headers):
+                #                        the order, the project priorities and the page's choices: the person's.
+                #                        The page asks with the box (/api/reorder/ask), then sends this again
+                return self.send(403, '{"error":"person","text":"Click Let me reorder (or make the change again) '
+                                      'and click Yes in the Studio Lock box on your screen."}')
             if self.headers.get("transfer-encoding"):   # one plain body with its length, nothing else
                 return self.send(400, '{"error":"send a content-length"}')
             try:
@@ -8903,6 +9581,16 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.remote_post(body)
             if self.path == "/api/phone/web":           # "Open on your phone": the person says yes first
                 return self.send(*self.web_pair(body))
+            if self.path == "/api/reorder/ask":         # "Let me reorder": the person says Yes in the box
+                return self.send(*self.reorder_ask(body))
+            if self.path == "/api/projects":            # a project's priority (granted sessions only, above)
+                return self.send(*dashboard_project_level(body))
+            if self.path == "/api/person":              # the person's rules, settings and paused jobs (granted)
+                return self.send(*dashboard_person(body))
+            if self.path == "/api/glass":               # break the glass, or restore: its own box each time
+                return self.send(*self.glass(body))
+            if self.path == "/api/act":                 # stop a leftover, trash an item, stop a job: a box each time
+                return self.send(*self.act(body))
             if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
                 gone = body.get("device") if isinstance(body, dict) else None
                 if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
@@ -8934,7 +9622,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if mode not in ("normal", "using", "paused") or not set(body) <= {"mode", "undo"}:
                 return self.send(400, '{"error":"mode is normal, using or paused"}')
             if lockdown() and mode != "paused":
-                return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+                return self.send(409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}')
             if "undo" in body:
                 return self.send(*self.undo(body.get("undo"), mode))
             before, by = mode_state_now(), "dashboard"
@@ -8959,7 +9647,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 elif mode_state_now() != before:        # the Yes was for the mode the box asked about
                     return self.send(409, '{"error":"changed","text":"the mode changed while asking"}')
                 if lockdown() and mode != "paused":     # also when the glass broke while the box asked
-                    return self.send(409, '{"error":"the glass is broken: run studio_lock restore in a terminal"}')
+                    return self.send(409, '{"error":"the glass is broken: click Restore in the red banner on the Studio Lock page"}')
                 failed = []
                 o = set_mode(mode, by=by, failed=failed)
                 now_ = mode_state_now()
@@ -8974,14 +9662,15 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
 
         def web_pair(self, body=None):
             """A pairing code for a phone's browser, only on a private overlay network, and only with the person's
-            yes: a page they proved at the reorder console, or a Studio Lock box on their own screen that names the
-            two words the asking page shows (so a box another program opened doesn't match the person's page). The
-            link and its QR code go only to the page that asked, in this answer."""
+            yes: a Studio Lock box on their own screen that names the two words the asking page shows (so a box
+            another program opened doesn't match the person's page), every time; only a page the person proved by
+            typing its words at their own reorder console (no screen) skips it. A box Yes for reordering never pairs
+            a phone: that box doesn't mention phones. The link and its QR code go only to the page that asked."""
             addrs = phone_web_addresses()
             if not addrs:
                 return 409, json.dumps({"error": "no_private_network", "text": PHONE_WEB_SETUP})
-            by = "the person, on a page they proved at the reorder console"
-            if not may_reorder(self.headers):
+            by = "the person, on a page they proved by typing its words at their own reorder console"
+            if remote is not None or not sessions.console_proved(self.headers.get("x-studio-session")):
                 words = phone_web_words((body or {}).get("words") if isinstance(body, dict) else None)
                 if words is None:
                     return 400, '{"error":"words","text":"the page sends the two words it shows"}'
@@ -9005,6 +9694,134 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return 200, json.dumps({"link": link, "address": addrs[0], "seconds": PHONE_WEB_PAIR_SECONDS,
                                     "qr": ["".join("1" if c else "0" for c in r) for r in qr_matrix(
                                         link.encode("utf-8"))]})
+
+        def act(self, body):
+            """One of the person's one-off actions: {"do": "leftover", "pid"}, {"do": "trash", "path"} or {"do":
+            "stop_job", "hold"}, with the two words the page shows. Each asks its own Studio Lock box naming what it
+            does, whatever this page may already do."""
+            do = body.get("do") if isinstance(body, dict) else None
+            words = phone_web_words(body.get("words")) if isinstance(body, dict) else None
+            need = {"leftover": {"pid"}, "trash": {"path"}, "stop_job": {"hold"}, "phone_on": set()}
+            if words is None or do not in need or set(body) != {"do", "words"} | need[do]:
+                return 400, '{"error":"do is leftover (pid), trash (path), stop_job (hold) or phone_on, with the '\
+                            'page\'s words"}'
+            how = None
+            if do == "phone_on":                        # it opens a port: its own box every time, like pairing
+                question, how = PHONE_ON_QUESTION % words, "%s phone on" % re.sub(r"^pythonw\b", "python", cmd)
+            elif do == "leftover":
+                pid = body["pid"]
+                x = next((x for x in leaks() if x["pid"] == pid), None) if isinstance(pid, int) and \
+                    not isinstance(pid, bool) else None
+                if x is None:
+                    return 404, '{"error":"that program isn\'t left running any more"}'
+                question = LEFTOVER_QUESTION % (words, x["what"], "%.1f GB" % (x.get("memory_gb") or 0), pid)
+            elif do == "trash":
+                rep_ = (_DISK_SEEN.get("report") or (0, {}))[1] or {}
+                x = next((x for x in rep_.get("items") or [] if x.get("path") == body["path"]), None)
+                if x is None:
+                    return 404, '{"error":"that item isn\'t on the list any more; look for space again"}'
+                if not trash_ok(x):                     # asked before any box: these never go to the trash
+                    return 409, json.dumps(dict({"error": "not_trash", "text": "Studio Lock doesn't move this one "
+                                                 "to the %s. " % trash_name() + (
+                                                     "Run its own command instead:" if x.get("command") else
+                                                     "Remove it yourself if nothing needs it.")},
+                                                **({"how": x["command"]} if x.get("command") else {})))
+                question = TRASH_QUESTION % (trash_name(), words, x["path"], "%.1f GB" % (x.get("gb") or 0),
+                                             trash_name(), trash_name())
+            else:
+                try:
+                    h = next((h for h in load_board()["holds"] if h.get("id") == body["hold"]), None)
+                except BoardError:
+                    h = None
+                if h is None:
+                    return 404, '{"error":"that job isn\'t running any more"}'
+                question = STOP_JOB_QUESTION % (words, shown_owner(h.get("owner")), redact(shown_job(h.get("job"))),
+                                                project_name(h) or "unknown")
+            if ScreenAsk.cooling():
+                return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
+            said = ask_person_on_screen(question, YES_NO_LABELS)
+            if said == "asking":
+                return 409, '{"error":"asking","text":"another Studio Lock box is already open on the screen"}'
+            if said is None:
+                return 403, json.dumps(dict({"error": "no_screen", "text": "No Studio Lock box can open on this "
+                                             "computer's screen (no desktop session here), so this page can't do it."
+                                             + (" Run this in your own terminal instead:" if how else "")},
+                                            **({"how": how} if how else {})))
+            if said is not True:
+                ScreenAsk.said_no()
+                return 403, '{"error":"no","text":"the box on the screen said no"}'
+            if do == "phone_on":
+                return dashboard_person({"do": "phone", "op": "on"}, boxed=True)
+            ok, text = leftover_stop(body["pid"]) if do == "leftover" else disk_trash(body["path"]) \
+                if do == "trash" else job_stop(body["hold"])
+            return (200, json.dumps({"done": text})) if ok else (409, json.dumps({"error": text}))
+
+        def glass(self, body):
+            """Break the glass or Restore, from the page: each asks its own Studio Lock box on the person's screen,
+            naming the two words the page shows at the click, whatever this page may already do. Where no box can
+            open, the answer names the terminal command."""
+            do = body.get("do") if isinstance(body, dict) and set(body) <= {"do", "words"} else None
+            words = phone_web_words(body.get("words")) if do in ("break", "restore") else None
+            if words is None:
+                return 400, '{"error":"do is break or restore, with the two words the page shows"}'
+            if do == "restore" and not lockdown():
+                return 200, '{"done":"Nothing to restore: the glass is intact."}'
+            if ScreenAsk.cooling():
+                return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
+            said = ask_person_on_screen((GLASS_QUESTION if do == "break" else RESTORE_QUESTION) % words,
+                                        YES_NO_LABELS)
+            if said == "asking":
+                return 409, '{"error":"asking","text":"another Studio Lock box is already open on the screen"}'
+            if said is None:
+                return 403, json.dumps({"error": "no_screen", "how": "%s %s" % (
+                    re.sub(r"^pythonw\b", "python", cmd), "break-glass" if do == "break" else "restore")})
+            if said is not True:
+                ScreenAsk.said_no()
+                return 403, '{"error":"no","text":"the box on the screen said no"}'
+            code, said_ = _run_quiet(break_glass if do == "break" else restore, confirmed=PERSON_BY)
+            if code != 0:
+                return 409, json.dumps({"error": said_ or "that didn't work"})
+            return 200, json.dumps({"done": "Glass broken: every job Studio Lock started was stopped, the line is "
+                                            "empty, and nothing new starts until you click Restore." if do == "break"
+                                    else "Restored: agents may book jobs again."})
+
+        def reorder_ask(self, body):
+            """One click to reorder: the person's Yes in a Studio Lock box on their own screen that names the two
+            words this page shows (PAIR_TAG_WORDS, picked by the page at the click), as web_pair asks, so a box
+            another program opened doesn't match the person's page. The grant goes only to the session that asked,
+            only after Yes, and lasts while that page stays open (DashSessions.grant). One box at a time, a pause
+            after a No or no answer, and nothing while the glass is broken. Where no box can open (no desktop
+            session at this computer), the answer says so and names the reorder console, where the person types the
+            words its own page shows."""
+            sid = self.headers.get("x-studio-session")
+            if may_reorder(self.headers):
+                return 200, '{"granted":true}'
+            if not sessions.known(sid):
+                return 400, '{"error":"session","text":"Reload this page, then try again."}'
+            words = phone_web_words(body.get("words") if isinstance(body, dict) and set(body) <= {"words"} else None)
+            if words is None:
+                return 400, '{"error":"words","text":"the page sends the two words it shows"}'
+            if lockdown():
+                return 409, '{"error":"lockdown","text":"The glass is broken: click Restore in the red banner first."}'
+            if ScreenAsk.cooling():
+                return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
+            said = ask_person_on_screen(REORDER_QUESTION % words, YES_NO_LABELS)
+            if said == "asking":
+                return 409, '{"error":"asking","text":"another Studio Lock box is already open on the screen"}'
+            if said is None:
+                return 403, json.dumps({"error": "no_screen", "text": REORDER_NO_SCREEN, "how": "%s dashboard "
+                                        "--open --reorder" % re.sub(r"^pythonw\b", "python", cmd)})
+            if said is not True:
+                ScreenAsk.said_no()
+                return 403, '{"error":"no","text":"the box on the screen said no"}'
+            if lockdown():                              # the glass broke while the box asked
+                return 409, '{"error":"lockdown","text":"The glass is broken: click Restore in the red banner first."}'
+            if not sessions.grant(sid):                 # the page closed or was stopped meanwhile
+                return 409, '{"error":"session","text":"This page closed meanwhile. Reload it and try again."}'
+            audit("setting", "a dashboard page may reorder the line and set project priorities until it closes",
+                  by="the person, who clicked Yes in a Studio Lock box naming that page's words")
+            log_event("dashboard", action="reorder_granted", by="the person, confirmed on screen", port=port)
+            return 200, '{"granted":true}'
 
         def undo(self, ticket, mode):
             """Puts back the mode in force just before this page's last switch. It may give agents more room
@@ -9127,16 +9944,26 @@ def dashboard(cfg_path, port, open_browser):
 # process (no other process, no pipe), and opens the browser with only the page's key. The very first page load gets
 # two words, shown only in that page; any other load before the answer stops everything. The person types the two
 # words into the console; that one answer grants that one session, and anything else closes the page and revokes
-# everything. The page lives while the console stays open (or until 30 minutes unused). The port opens when someone
-# (the person or an agent) asks for the dashboard, only on 127.0.0.1, and closes after DASH_IDLE_SECONDS unused.
+# everything. The page lives while the console stays open. (That console is now only for a computer with no screen:
+# elsewhere the page asks with the Studio Lock box, /api/reorder/ask.) The port opens when someone
+# (the person or an agent) asks for the dashboard, only on 127.0.0.1.
+#
+# Always on (Dec 19, 2026): by default the page stays available while Studio Lock runs, and an open tab keeps
+# working (the service opens it at login on its last address and key, a page process on new code keeps them, and the
+# page reloads itself when its own code changed). The person may choose "Close the dashboard when I'm not using it"
+# (30 minutes, 2 hours or 8 hours) in Customize; the setting is the page's own (dashboard-settings.json), changed only
+# with their one-click proof. Being always on keeps every other check: only 127.0.0.1, the page's key on every
+# request, the host and origin checks, and sessions; the key never leaves Studio Lock's private files.
 
-DASH_IDLE_SECONDS = 30 * 60
+DASH_IDLE_SECONDS = 30 * 60     # the old fixed idle close; now only the shortest choice below
+DASH_CLOSE_CHOICES = (0, 30, 120, 480)  # minutes unused before the page closes; 0: never (always on, the default)
 DASH_PAGE = "dashboard-page.json"           # private: a background page agents may reuse (never a launch's)
 DASH_LAUNCH = "dashboard-launch.json"       # private: the pages launches opened, closed by a later launch
 DASH_WANT = "dashboard-want.json"           # the service is asked to open the page (holds no secret)
 DASH_LOG = "dashboard.log"
 DASH_LOG_MAX = 1 << 20
 DASH_SESSIONS_MAX = 64
+DASH_BOX_GRANTS = 8             # page sessions that may reorder at once after a Yes in the box (newest kept)
 DASH_SESSIONS_PER_MINUTE = 30
 DASH_TYPE_SECONDS = 300
 SYSTEM_PATH = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
@@ -9146,15 +9973,38 @@ CHECK_WORDS = ("acorn", "badge", "cabin", "daisy", "eagle", "fern", "garnet", "h
                "yarrow", "zinnia", "anchor", "bramble", "cobalt", "dune", "ember", "flint", "glacier")
 
 
+_DASH_CLOSE = {}
+
+
 def dash_idle_seconds():
-    """DASH_IDLE_SECONDS; a test in a throwaway home may make it shorter (STUDIO_LOCK_DASH_IDLE)."""
+    """How long the page may go unused before it closes: never (math.inf, the default), or the person's choice in
+    Customize ("close_after", minutes). Read again at most every 5 seconds. A test in a throwaway home may set its own
+    (STUDIO_LOCK_DASH_IDLE)."""
     v = os.environ.get("STUDIO_LOCK_DASH_IDLE")
     if v and os.environ.get("STUDIO_LOCK_TESTING") == "1" and _throwaway_home():
         try:
             return max(1.0, float(v))
         except ValueError:
             pass
-    return DASH_IDLE_SECONDS
+    t = time.monotonic()
+    if _DASH_CLOSE and 0 <= t - _DASH_CLOSE["t"] < 5 and _DASH_CLOSE.get("home") == home_dir():
+        return _DASH_CLOSE["v"]
+    try:
+        mins = dashboard_settings().get("close_after") or 0
+    except Exception:
+        mins = 0
+    out = mins * 60.0 if mins in DASH_CLOSE_CHOICES and mins else math.inf
+    _DASH_CLOSE.update(t=t, v=out, home=home_dir())
+    return out
+
+
+def dash_close_text():
+    """How long a page stays, in the person's words, for the lines the launch commands print."""
+    secs = dash_idle_seconds()
+    if secs == math.inf:
+        return "It stays open while Studio Lock runs"
+    words = {30: "30 minutes", 120: "2 hours", 480: "8 hours"}.get(int(secs // 60)) or fmt_minutes(secs / 60)
+    return "It closes by itself after %s unused (your choice in Customize)" % words
 
 
 def _throwaway_home():
@@ -9536,7 +10386,7 @@ class DashSessions:
 
     def _revoke(self):
         for e in self.s.values():
-            e["grant"], e["check"] = False, None
+            e["grant"], e["check"], e["box"] = False, None, None
 
     def revoke(self):
         with self.lock:
@@ -9547,6 +10397,34 @@ class DashSessions:
         with self.lock:
             e = self.s.get(self._key(sid))
             return bool(e and e["grant"])
+
+    def console_proved(self, sid):
+        """Was this session granted by the words typed at the person's own reorder console (not by a box Yes)?"""
+        with self.lock:
+            e = self.s.get(self._key(sid))
+            return bool(e and e["grant"] and not e.get("box"))
+
+    def known(self, sid):
+        """Is this a session this server gave a page (and not stopped)?"""
+        with self.lock:
+            return not self.stopped and self._key(sid) in self.s
+
+    def grant(self, sid):
+        """The person clicked Yes in the Studio Lock box that named the words this session's page showed: this one
+        session may reorder until its page closes (a reload is a new session, which asks again). At most
+        DASH_BOX_GRANTS sessions hold such a grant; a newer one takes the place of the oldest (most likely a tab
+        already closed). False when the session is unknown or the page was stopped."""
+        k = self._key(sid)
+        with self.lock:
+            e = self.s.get(k)
+            if self.stopped or e is None:
+                return False
+            e["grant"], e["box"], e["check"] = True, time.monotonic(), None
+            boxed = sorted((x for x in self.s.values() if x.get("box")), key=lambda x: x["box"])
+            for old in boxed[:max(0, len(boxed) - DASH_BOX_GRANTS)]:
+                old["grant"], old["box"] = False, None
+            self.s.move_to_end(k)
+            return True
 
     def any_grant(self):
         with self.lock:
@@ -9561,7 +10439,7 @@ class DashPage:
     def __init__(self, cfg_path, port, token, by, person=None, phone=None, idle=None, record=True):
         self.cfg_path, self.port, self.token, self.by = cfg_path, port, token, by
         self.person = person if person is not None else {"on": False}
-        self.phone, self.idle_after = phone, idle if idle is not None else dash_idle_seconds()
+        self.phone, self.idle_after = phone, idle         # None: the person's choice (dash_idle_seconds), read live
         self.record = record
         self.ended = threading.Event()
         self.sessions = DashSessions(checks=by == "reorder", on_stop=self.ended.set)
@@ -9573,7 +10451,8 @@ class DashPage:
             self.last = time.time()
 
     def idle(self):
-        return self.ended.is_set() or bool(self.sessions.stopped) or time.time() - self.last > self.idle_after
+        limit = self.idle_after if self.idle_after is not None else dash_idle_seconds()
+        return self.ended.is_set() or bool(self.sessions.stopped) or time.time() - self.last > limit
 
     def open(self):
         if getattr(self.phone, "web", None) is not None:
@@ -9691,8 +10570,9 @@ def _open_browser(url, opener=None):
         return False
 
 
-def dashboard_launch(cfg_path, port, wait=25.0, opener=None):
-    """`dashboard --open`: a fresh page of this launch's own, opened in the browser with only its key."""
+def dashboard_launch(cfg_path, port, wait=25.0, opener=None, at=""):
+    """`dashboard --open`: a fresh page of this launch's own, opened in the browser with only its key. `at`: where
+    on the page ("#reorder": the line, with Let me reorder ready)."""
     if own_script() is None:
         print("studio_lock: the dashboard wasn't opened: %s isn't yours alone (owned by you, in a folder only you "
               "can change), so Studio Lock won't start it in the background." % SCRIPT_FILE)
@@ -9718,10 +10598,9 @@ def dashboard_launch(cfg_path, port, wait=25.0, opener=None):
         return 1
     write_json(path(DASH_LAUNCH), {"pages": keep + [rec]})
     url = "http://127.0.0.1:%d/?t=%s" % (port, key)
-    shown = _open_browser(url, opener)
-    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it. It closes by itself after %d minutes "
-          "unused. Nothing to keep open.)" % (url, "opened in your browser" if shown else
-                                              "open this address in your browser", DASH_IDLE_SECONDS // 60))
+    shown = _open_browser(url + at, opener)
+    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it. %s. Nothing to keep open.)" % (
+        url, "opened in your browser" if shown else "open this address in your browser", dash_close_text()))
     sys.stdout.flush()
     return 0
 
@@ -9762,14 +10641,19 @@ REORDER_PROMPT = ("Type the two words shown on the Studio Lock page you just ope
 
 
 def dashboard_reorder_launch(cfg_path, port, opener=None, ask=None, hold=None):
-    """`dashboard --open --reorder` (the "Studio Lock reorder" shortcut): this console serves the page itself, opens
-    it in the browser and asks for the two words that page shows; only that page may then reorder, while this
-    console stays open. `ask` and `hold` stand in for the person's typing and for staying open (tests)."""
+    """`dashboard --open --reorder` (the "Studio Lock reorder" shortcut). Where a Studio Lock box can open on the
+    person's screen (screen_can_ask), it opens a fresh page as `dashboard --open` does, at the line: "Let me reorder"
+    there asks with the box, one click, nothing to type. Only where no box can open (no desktop session: a headless
+    machine, SSH) is it the reorder console of old: this console serves the page itself, opens it in the browser and
+    asks for the two words that page shows; only that page may then reorder, while this console stays open. `ask`
+    and `hold` stand in for the person's typing and for staying open (tests)."""
     agent = agent_here()
     if agent:
         print("studio_lock: not opened for reordering: this runs inside an agent (%s), and only the person at this "
               "computer reorders the line. Use the Studio Lock reorder shortcut, or run it in your own terminal." % agent)
         return 1
+    if ask is None and screen_can_ask():                # the page asks with the box itself
+        return dashboard_launch(cfg_path, port, opener=opener, at="#reorder")
     if ask is None and not (_tty(sys.stdin) and (not IS_WIN or _win_console_in())):
         print("studio_lock: not opened for reordering: it has to run in your own terminal (standard input isn't one).")
         return 1
@@ -9788,9 +10672,8 @@ def dashboard_reorder_launch(cfg_path, port, opener=None, ask=None, hold=None):
         url = "http://127.0.0.1:%d/?t=%s" % (port, key)
         shown = _open_browser(url, opener)
         print("Your Studio Lock page is at http://127.0.0.1:%d/ (%s). Keep this window open while you reorder: "
-              "closing it closes that page (it also closes after %d minutes unused).\n" % (
-                  port, "opened in your browser" if shown else "open %s in your browser" % url,
-                  DASH_IDLE_SECONDS // 60))
+              "closing it closes that page.\n" % (port, "opened in your browser" if shown else
+                                                  "open %s in your browser" % url))
         sys.stdout.flush()
         prompt = REORDER_PROMPT % port
         typed = ask(prompt, DASH_TYPE_SECONDS) if ask else _ask_until(prompt, DASH_TYPE_SECONDS, page.ended)
@@ -9870,23 +10753,28 @@ def dashboard_open(cfg_path, port, wait=25.0):
             " (port %d may be in use: try --port)" % port if "in use" in tail or "Errno 98" in tail or
             "10048" in tail else "", ("Its log says:\n" + tail) if tail else ""))
         return 1
-    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it, and only with this key. It closes by "
-          "itself after %d minutes unused. Nothing to keep open.)" % (url, how, DASH_IDLE_SECONDS // 60))
+    print("Studio Lock dashboard: %s\n  (%s; only this computer can open it, and only with this key. %s. Nothing to "
+          "keep open.)" % (url, how, dash_close_text()))
     sys.stdout.flush()
     return 0
 
 
 def dashboard_serve(cfg_path, port, launched=False):
-    """`dashboard --serve`: a background page process. It serves the page until it has been unused for
-    DASH_IDLE_SECONDS, then ends. A launched one (--launched) gets its key through its standard input from the launch
-    that started it. It never carries a grant: only a reorder console's own page can."""
+    """`dashboard --serve`: a background page process. It serves the page while Studio Lock runs (or, by the person's
+    choice, until unused for that long: dash_idle_seconds), and on a new version of this file it starts again on the
+    new code with the same address and key, so an open tab carries on. A launched one (--launched) gets its key
+    through its standard input from the launch that started it (after such a restart, from the private hand-over
+    file, as a background page does)."""
     _streams_ok()
     if launched:
-        got = _recv(sys.stdin.buffer if sys.stdin else None, 10)
+        kept = _dashboard_key_kept()
+        got = {"key": kept} if kept else _recv(sys.stdin.buffer if sys.stdin else None, 10)
         if not got or not KEY_RE.match(str(got.get("key"))):
             print("studio_lock: a launched page got no key from its launch; it ends.", flush=True)
             return 1
         token = got["key"]
+        if kept:                                        # restarted on new code: the launch's record names this
+            _launch_record_moved(port, token)           # process now, so a later launch still closes it
     else:
         if dashboard_live():
             return 0                                    # another one won the race
@@ -9912,8 +10800,6 @@ def dashboard_serve(cfg_path, port, launched=False):
                     machine_tick(_cfg_quiet(cfg_path))  # the machine rollup (once a minute, in a thread of its own)
                 except Exception:
                     _MACHINE["t"] = time.time()         # watch-only: never ends the page
-            if launched:
-                continue                                # a launch's page is never restarted
             try:
                 changed = script_changed()
             except Exception:
@@ -9933,13 +10819,40 @@ def dashboard_serve(cfg_path, port, launched=False):
     except KeyboardInterrupt:
         pass
     finally:
-        page.close("closed after %d minutes unused" % (DASH_IDLE_SECONDS // 60) if page.idle() else "closed")
+        page.close("closed after %s unused" % fmt_minutes(dash_idle_seconds() / 60) if page.idle() and
+                   dash_idle_seconds() != math.inf else "closed")
         _DASH_PHONE.pop(port, None)
         phone.stop()
     return 0
 
 
 DASH_LAST = []
+_DASH_BUILD = []
+
+
+def dash_build():
+    """A short id of the page's own code: an open tab whose server came back on new code reloads itself."""
+    if not _DASH_BUILD:
+        import hashlib
+        _DASH_BUILD.append(hashlib.sha256(DASHBOARD_HTML.encode("utf-8")).hexdigest()[:16])
+    return _DASH_BUILD[0]
+
+
+def _launch_record_moved(port, key):
+    """A launched page restarted on new code (on Windows as a new process): its entry in the launches' record names
+    this process, so the next `dashboard --open` still closes it (page_process_ok checks it as before)."""
+    try:
+        with BoardLock(path("dashboard-launch.lock"), wait=5):
+            d = _read_json(path(DASH_LAUNCH)) or {}
+            pages = d.get("pages") if isinstance(d.get("pages"), list) else []
+            me = os.getpid()
+            for x in pages:
+                if isinstance(x, dict) and x.get("port") == port and x.get("key") == key and \
+                        x.get("host") == socket.gethostname():
+                    x.update(pid=me, start=pid_start(me))
+            write_json(path(DASH_LAUNCH), {"pages": pages})
+    except (BoardError, OSError):
+        pass
 
 
 def _cfg_quiet(cfg_path):
@@ -9951,17 +10864,24 @@ def _cfg_quiet(cfg_path):
 
 
 class ServicePage:
-    """The page, hosted by the service when it runs: opened when `dashboard` asks (dashboard-want.json), closed
-    after DASH_IDLE_SECONDS unused. It never carries a grant (only a launch's page can). The service opens no port
-    otherwise."""
+    """The page, hosted by the service when it runs: opened when `dashboard` asks (dashboard-want.json), or at login
+    on the address and key of the page that was open (always on, resume); closed only when unused for the time the
+    person chose in Customize (dash_idle_seconds; never by default). A session on it may reorder after the person's
+    Yes in the box, like any page's. The service opens no port otherwise."""
 
     def __init__(self, cfg_path=None, web=None):
         self.cfg_path, self.page, self.web = cfg_path, None, web
 
     def resume(self, was_pid):
-        """After the service restarted on new code: the page it had open, with the same address and key."""
+        """After the service restarted on new code: the page it had open, with the same address and key. With the
+        dashboard always on (the default), also the background page that was open when the computer last went down
+        (its process is gone, its record is still there), on its address and key, so a tab left open reconnects. A
+        computer where nobody ever opened the dashboard has no such record, and the service opens no port."""
         d = dash_page_record()
         if d and d.get("by") == "service" and str(d.get("pid")) in (str(was_pid), str(os.getpid())):
+            self.open(d["port"], d["key"])
+        elif d and dash_idle_seconds() == math.inf and isinstance(d.get("port"), int) and \
+                1024 <= d["port"] < 65536 and not page_process_ok(d) and _port_free(d["port"]):
             self.open(d["port"], d["key"])
 
     def open(self, port, token=None):
@@ -9987,7 +10907,7 @@ class ServicePage:
             elif fresh:
                 self.page.touch()
         if self.page is not None and self.page.idle():
-            self.close("closed after %d minutes unused" % (DASH_IDLE_SECONDS // 60))
+            self.close("closed after %s unused" % fmt_minutes(dash_idle_seconds() / 60))
 
     def close(self, why="closed"):
         if self.page is not None:
@@ -15652,14 +16572,173 @@ def level_of(q, pr):
             (rb - now()).total_seconds() / 60 - float(q.get("expected_minutes") or 0)) < 60:
         return LEVELS[min(LEVELS.index(d["ready_by"]), LEVELS.index("high"))], READY_BY_WHY   # an agent picks the
         #                                                                       time: never Urgent from that alone
-    for kind, val in (("owners", q.get("owner")), ("types", q.get("type"))):
-        lvl = (d.get(kind) or {}).get(val)
-        if lvl in LEVELS:
-            return lvl, "%s %s, set by you" % (kind[:-1], val)
+    lvl = (d.get("owners") or {}).get(q.get("owner"))
+    if lvl in LEVELS:
+        return lvl, "owner %s, set by you" % q.get("owner")
+    got = project_level(q, d)
+    if got:
+        return got[1], "project %s, set by you" % got[0]
+    lvl = (d.get("types") or {}).get(q.get("type"))
+    if lvl in LEVELS:
+        return lvl, "type %s, set by you" % q.get("type")
     for span, lvl in sorted((d.get("hours") or {}).items()):
         if lvl in LEVELS and _hours_match(span, now().hour):
             return lvl, "hours %s, set by you" % span
     return "normal", None
+
+
+PROJECT_NAME_MAX = 60
+PROJECTS_SHOWN = 40             # the dashboard lists at most this many projects (the most recent first)
+
+
+_COMBOS = {}
+
+
+def project_combos(data=None):
+    """{project_key of a name: the shown name it is combined into}: the person's "Same project as..." choices, kept in
+    their signed priorities file ("same_project"), so an agent can't add or change one. Read again when the file
+    changes. `data`: the priorities' data already read."""
+    if data is None:
+        p = person_path("priorities.json")
+        try:
+            stamp = (p, os.path.getmtime(p), os.path.getsize(p))
+        except OSError:
+            stamp = (p, None, None)
+        if _COMBOS.get("stamp") == stamp:
+            return _COMBOS["map"]
+        _COMBOS.update(stamp=stamp, map=_combos_of(load_priorities()["data"]))
+        return _COMBOS["map"]
+    return _combos_of(data)
+
+
+def _combos_of(data):
+    got = (data or {}).get("same_project")
+    return {project_key(k): v["into"] for k, v in got.items() if isinstance(k, str) and isinstance(v, dict) and
+            isinstance(v.get("into"), str)} if isinstance(got, dict) else {}   # kept keys from before 4.0.0-beta.2 too
+
+
+def project_name(r, combos=None):
+    """The project a job belongs to (a waiting job, a booking or a history row), by the name the dashboard shows,
+    or None. One rule everywhere (the page's list, the line, `priority show`, level_of):
+      1. the folder its job ran in: the "project" field Studio Lock records itself (project_of: the git project's
+         folder), so every agent and owner string working in one project is one project;
+      2. else the folder after @ in an agent@folder owner (antigravity@schoolopex: schoolopex);
+      3. else a bare owner (an app's or project's name, set through STUDIO_LOCK_OWNER, or the internal kit's "app").
+    The person's owner_aliases then give it its shown name, so folders sharing one alias are one project, and names
+    that differ only in letter case, spaces or punctuation are one project (project_key). An agent chooses its folder and owner string, as it always
+    chose the owner that the "owners" setting reads: a project's level is the person's, but which jobs carry a
+    project's name is the agents' to say."""
+    if not isinstance(r, dict):
+        return None
+    p = r.get("project")
+    if isinstance(p, str) and p.strip():
+        name = shown_project(p.strip())
+    else:
+        o = r.get("owner") if r.get("owner") is not None else r.get("app")
+        if not isinstance(o, str) or not o.strip():
+            return None
+        _, at, folder = o.strip().partition("@")
+        name = shown_project(folder.strip()) if at and folder.strip() else shown_owner(o.strip())
+    name = " ".join(str(name or "").split())[:PROJECT_NAME_MAX]
+    if not name or not all(ord(c) >= 32 for c in name):
+        return None
+    combos = project_combos() if combos is None else combos
+    return combo_end(combos, name) if combos else name
+
+
+def combo_end(combos, name):
+    """The name a project's jobs count as after the person's combinations, following a chain (A into B, then B into
+    C: A counts as C), never round a loop."""
+    seen = set()
+    while project_key(name) in combos and project_key(name) not in seen and len(seen) < 16:
+        seen.add(project_key(name))
+        name = combos[project_key(name)]
+    return name
+
+
+def project_raw_name(r):
+    """project_name before the person's combinations: the name a job itself carries."""
+    return project_name(r, combos={})
+
+
+def project_key(name):
+    """One key per project name: its letters and digits in lowercase, so "Doors of Time", "doors-of-time" and
+    "doors_of_time" are one project (names that differ only in case, spaces or punctuation). A name with no letter or
+    digit keys by its own words. Names that really differ are combined only by the person ("Same project as...")."""
+    words = " ".join(str(name or "").split()).casefold()
+    return "".join(c for c in words if c.isalnum()) or words
+
+
+def project_spellings(names):
+    """{project_key: the spelling of that project seen most often in `names`} (a tie goes to the one seen last), so
+    every list shows one project under one name."""
+    count, last = {}, {}
+    for i, n in enumerate(names):
+        if isinstance(n, str) and n:
+            count.setdefault(project_key(n), collections.Counter())[n] += 1
+            last[n] = i
+    return {k: max(c, key=lambda n: (c[n], last[n])) for k, c in count.items()}
+
+
+def project_levels(data):
+    """{project_key: (shown name, level)}: the person's project levels, one per project. A file written before names
+    that differ only in case or punctuation became one project can hold two levels for one key; the file records no
+    time for them, so the highest wins, the same everywhere (the line, the page, `priority show`)."""
+    projects = (data or {}).get("projects") or {}
+    out = {}
+    if isinstance(projects, dict):
+        for name, lvl in projects.items():
+            if isinstance(name, str) and lvl in LEVELS:
+                k = project_key(name)
+                if k not in out or LEVELS.index(lvl) > LEVELS.index(out[k][1]):
+                    out[k] = (name, lvl)
+    return out
+
+
+def project_level(q, data):
+    """(the project's shown name, its level) when the person set one for this job's project, else None."""
+    levels = project_levels(data)
+    if not levels:
+        return None
+    name = project_name(q, project_combos(data))
+    return levels.get(project_key(name)) if name else None
+
+
+def recent_projects(data=None, days=7):
+    """[(shown name, level)] for the projects that used Studio Lock lately (the history of the last `days` days and
+    the board now), most recent first, at most PROJECTS_SHOWN of them, then every other project the person set a
+    level for (so a setting never hides). A project shows under the spelling seen most often (project_spellings);
+    one set by the person keeps the person's."""
+    data = data if data is not None else load_priorities()["data"]
+    seen = collections.OrderedDict()                    # project_key: shown name, the newest last
+    every = []
+
+    combos = project_combos(data)
+
+    def note(r):
+        name = project_name(r, combos)
+        if name:
+            seen.pop(project_key(name), None)
+            seen[project_key(name)] = name
+            every.append(name)
+    try:
+        rows = _dash_rows(days)
+    except Exception:
+        rows = []
+    for r in rows:
+        if isinstance(r, dict) and r.get("kind") in ("busy", "claimed", "released"):
+            note(r)
+    try:
+        b = board_now()
+        for x in list(b.get("holds") or []) + list(b.get("queue") or []):
+            note(x)
+    except Exception:
+        pass
+    set_ = project_levels(data)
+    spell = project_spellings(every)
+    out = [set_.get(k, (spell.get(k, name), "normal")) for k, name in reversed(list(seen.items()))][:PROJECTS_SHOWN]
+    have = {project_key(n) for n, _ in out}
+    return out + [x for k, x in sorted(set_.items()) if k not in have]
 
 
 def nudge_strengths(data):
@@ -16879,6 +17958,11 @@ def priority_command(a):
         for kind in ("jobs", "owners", "types", "hours"):
             for k, v in sorted((d.get(kind) or {}).items()):
                 print("  %-6s %-30s %s" % (kind[:-1], k, v))
+        projects = recent_projects(d)
+        if projects:
+            print("  Project priorities (by the names the dashboard shows; Normal unless you set one):")
+            for k, v in projects:
+                print("  %-7s %-29s %s" % ("project", k, v))
         if d.get("ready_by"):
             print("  jobs within an hour of their ready-by time: %s" % d["ready_by"])
         for k, v in sorted((d.get("sizes") or {}).items()):
@@ -16905,6 +17989,21 @@ def priority_command(a):
             key = a.rest[0]
             what = "job %s is booked at %g GB of memory, whatever its estimate" % (key, gb)
             apply = lambda: d.setdefault("sizes", {}).update({key: gb})
+        elif kind == "project":
+            if len(a.rest) != 2 or a.rest[1] not in LEVELS or not project_key(a.rest[0]) or \
+                    len(a.rest[0]) > PROJECT_NAME_MAX:
+                sys.exit("studio_lock: priority set project NAME LEVEL (low, normal, high or urgent; the name as "
+                         "`priority show` or the dashboard shows it)")
+            key, lvl = " ".join(a.rest[0].split()), a.rest[1]
+            what = "project %s becomes %s" % (key, lvl)
+
+            def apply():
+                ps = {n: v for n, v in (d.get("projects") or {}).items() if project_key(n) != project_key(key)}
+                if lvl != "normal":
+                    ps[key] = lvl
+                d["projects"] = ps
+                if not ps:
+                    d.pop("projects")
         else:
             if len(a.rest) != 2 or a.rest[1] not in LEVELS:
                 sys.exit("studio_lock: priority set %s KEY LEVEL (low, normal, high or urgent)" % kind)
@@ -16922,6 +18021,11 @@ def priority_command(a):
                 d.pop("ready_by", None)
             elif a.kind == "size":
                 (d.get("sizes") or {}).pop(a.rest[0] if a.rest else "", None)
+            elif a.kind == "project":
+                k = project_key(a.rest[0] if a.rest else "")
+                d["projects"] = {n: v for n, v in (d.get("projects") or {}).items() if project_key(n) != k}
+                if not d["projects"]:
+                    d.pop("projects")
             else:
                 (d.get({"job": "jobs", "owner": "owners", "type": "types", "hours": "hours"}[a.kind]) or {}).pop(
                     a.rest[0] if a.rest else "", None)
@@ -16947,7 +18051,7 @@ def priority_command(a):
 
         def apply():
             apply_nudge(d, qa, qb, a.first, a.before)
-    ok, why = person_confirms(what)
+    ok, why = (True, None) if getattr(a, "confirmed", None) else person_confirms(what)
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
@@ -17279,14 +18383,15 @@ def audit_once(action, text, minutes=10):
     audit(action, text, done=False)
 
 
-def setting_command(name, value, until=None):
+def setting_command(name, value, until=None, confirmed=None):
     """`guard auto|ask|off`, `observe on|off|until WHEN`, `width on|off`, `presence on|off`: confirmed at the
-    person's terminal. `observe until`: observe-only now, live by itself at that time (nobody has to do anything)."""
+    person's terminal, or (`confirmed`) on the dashboard by the person's Yes in the Studio Lock box. `observe until`:
+    observe-only now, live by itself at that time (nobody has to do anything)."""
     pr = load_priorities()
     d = json.loads(json.dumps(pr["data"]))
     what = "%s becomes %s" % (name, value) + (" %s, then Studio Lock acts by itself" % local_text(until) if until
                                               else "")
-    ok, why = person_confirms(what, does="changes this setting")
+    ok, why = (True, None) if confirmed else person_confirms(what, does="changes this setting")
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
@@ -18795,11 +19900,13 @@ def insights_intake(rows):
     layers, agents, unused, unused_by = {}, {}, 0.0, {}
     ovn = {"runs": 0, "old_unused_gb_hours": 0.0, "new_unused_gb_hours": 0.0, "old_under_runs": 0,
            "new_under_runs": 0}
-    shares = []
+    shares, with_form, with_est = [], 0, 0
     for r in rows:
         if r.get("kind") != "released" or not r.get("owner"):
             continue
         peak, held = _row_peak(r), _num(r.get("held_minutes"))
+        if held is None and _num(r.get("wall_seconds")) is not None:    # a run measured by its wall clock only
+            held = _num(r.get("wall_seconds")) / 60
         who = r.get("agent") or "unknown"
         if _num(r.get("peak_share")) is not None:
             shares.append(float(r["peak_share"]))
@@ -18810,6 +19917,8 @@ def insights_intake(rows):
             unused_by[who] = unused_by.get(who, 0.0) + gbh
         est = r.get("intake_est") if isinstance(r.get("intake_est"), dict) else {}
         form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
+        with_form += 1 if form else 0
+        with_est += 1 if est else 0
         if peak is not None and peak > 0.05 and est:
             pairs = dict((k, v) for k, v in (est.get("layers") or {}).items() if _num(v) is not None)
             pairs.update({x: est[y] for x, y in (("blend", "gb"), ("old", "old_gb")) if _num(est.get(y)) is not None})
@@ -18822,18 +19931,22 @@ def insights_intake(rows):
                 for k, x in (("old", est["old_gb"]), ("new", est["gb"])):
                     ovn["%s_unused_gb_hours" % k] += max(0.0, float(x) - peak) * held / 60
                     ovn["%s_under_runs" % k] += 1 if float(x) < peak - 1e-9 else 0
-        a = agents.setdefault(who, {"mem": [], "minutes": []}) if form else None
+        a = agents.setdefault(who, {"mem": [], "minutes": [], "gpu": []}) if form else None
         if a is not None and peak is not None and (_num(form.get("mem_gb")) or 0) > 0:
             a["mem"].append(peak / float(form["mem_gb"]))
         if a is not None and held is not None and (_num(form.get("minutes")) or 0) > 0:
             a["minutes"].append(held / float(form["minutes"]))
+        gpu_used = _num(r.get("peak_gpu_mb"))
+        if a is not None and gpu_used is not None and (_num(form.get("gpu_mem_gb")) or 0) > 0:
+            a["gpu"].append(gpu_used / 1024 / float(form["gpu_mem_gb"]))
     by_layer = {k: {"runs": len(v["err"]), "median_error_pct": r1(quantile(v["err"], 0.5)),
                     "under_share": round(v["under"] / len(v["err"]), 3)} for k, v in sorted(layers.items()) if v["err"]}
     by_agent = {k: {"mem_claims": len(v["mem"]), "mem_actual_to_claimed": med(v["mem"]),
                     "mem_claimed_under_share": round(sum(1 for x in v["mem"] if x > 1.0) / len(v["mem"]), 3)
                     if v["mem"] else None, "minutes_claims": len(v["minutes"]),
-                    "minutes_actual_to_claimed": med(v["minutes"])}
-                for k, v in sorted(agents.items()) if v["mem"] or v["minutes"]}
+                    "minutes_actual_to_claimed": med(v["minutes"]), "gpu_claims": len(v["gpu"]),
+                    "gpu_actual_to_claimed": med(v["gpu"])}
+                for k, v in sorted(agents.items()) if v["mem"] or v["minutes"] or v["gpu"]}
     blocked, claims_held = {}, {}
     for r in rows:
         if r.get("kind") != "claimed" or r.get("blocking") not in ("step", "project"):
@@ -18852,6 +19965,7 @@ def insights_intake(rows):
     for x in ("old_unused_gb_hours", "new_unused_gb_hours"):
         ovn[x] = r1(ovn[x])
     return {"estimate_accuracy": {"by_layer": by_layer, "by_agent": by_agent},
+            "runs_with_form": with_form, "runs_with_estimate": with_est,
             "old_vs_new": ovn, "booked_unused_gb_hours": {"total": r1(unused), "by_agent": {
                 k: r1(v) for k, v in sorted(unused_by.items())}},
             "blocked_minutes": {"by_project": {k: {"step": r1(v["step"]), "project": r1(v["project"]), "jobs": v["jobs"]}
@@ -19021,7 +20135,8 @@ def _run_size_runs(rows, released, by_hour, floor_gb=None):
         if busy is not None or free is not None:
             ctx = "busy" if (busy is not None and busy >= RUN_BUSY_PCT) or (
                 floor_gb and free is not None and free < RUN_BUSY_FLOOR_TIMES * floor_gb) else "quiet"
-        out.append({"project": clip(r.get("project") or "unknown", 60), "tool": run_tool_family(r.get("cmd_key")),
+        out.append({"project": clip(r.get("project") or "unknown", 60), "pname": project_name(r),
+                    "tool": run_tool_family(r.get("cmd_key")),
                     "cmd_key": r.get("cmd_key"), "commit": commit, "start": start, "end": end, "minutes": minutes,
                     "peak": _row_peak(r), "ok": ok, "then_passed": then, "timeout": timeout,
                     "signal": r.get("ended_by") in ("signal", "system_status"), "signs": signs, "context": ctx,
@@ -19255,8 +20370,10 @@ def insights_run_size(rows, released, by_hour, now_t=None, floor_gb=None):
     runs = _run_size_runs(rows, released, by_hour, floor_gb)
     cut = (now_t if now_t is not None else time.time()) - RUN_SIZE_RECENT_DAYS * 86400
     groups = {}
-    for x in runs:
-        groups.setdefault((x["project"], x["tool"]), []).append(x)
+    spelled = project_spellings(x.get("pname") or x["project"] for x in runs)
+    for x in runs:                                      # by project as the person sees it (their combinations too,
+        name = x.get("pname") or x["project"]           # one spelling per project: project_key)
+        groups.setdefault((spelled.get(project_key(name), name), x["tool"]), []).append(x)
     out = []
     for (proj, tool), g in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         e = {"project": proj, "tool": tool, "runs": len(g)}
@@ -19425,8 +20542,10 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
         if not r.get("commit"):
             no_commit += 1
             continue
-        g = groups.setdefault((r["cmd_key"], str(r["commit"])[:7]), {"runs": 0, "passed": 0, "minutes": []})
+        g = groups.setdefault((r["cmd_key"], str(r["commit"])[:7]), {"runs": 0, "passed": 0, "minutes": [],
+                                                                     "pn": set()})
         g["runs"] += 1
+        g["pn"].add(project_name(r))
         g["passed"] += 1 if r.get("outcome") == "ok" else 0
         g["minutes"].append((_ts(r.get("time")), _num(r.get("held_minutes")) or 0.0))
     rep = []
@@ -19435,7 +20554,9 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
             continue
         mins = [x[1] for x in sorted(g["minutes"])]
         rep.append({"cmd_key": ck, "commit": commit, "runs": g["runs"], "passed": g["passed"],
-                    "minutes": r1(sum(mins)), "repeat_minutes": r1(sum(mins[1:]))})
+                    "minutes": r1(sum(mins)), "repeat_minutes": r1(sum(mins[1:])),
+                    "last": max(t for t, _ in g["minutes"]) if g["minutes"] else None,
+                    "project": next(iter(g["pn"])) if len(g["pn"]) == 1 else None})
     rep.sort(key=lambda x: -x["repeat_minutes"])
     repeat_doc = {"groups": len(rep), "repeat_runs": sum(x["runs"] - 1 for x in rep),
                   "repeat_minutes": r1(sum(x["repeat_minutes"] for x in rep)),
@@ -19506,6 +20627,12 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
     recs.sort(key=lambda x: -x["minutes"])
     for i, x in enumerate(recs):
         x["rank"] = i + 1
+    try:
+        findings = insights_findings(rows, _run_size_runs(rows, released, by_hour, mem_floor_gb), rep, segs,
+                                     capacity)
+    except Exception as e:                              # the findings are extra; the insights never fail for them
+        log_event("findings_skipped", why="%s: %s" % (type(e).__name__, e))
+        findings = []
     notes = []
     if sec < 3600:
         notes.append("Less than an hour of machine readings: the service or the dashboard takes them, once a minute "
@@ -19516,7 +20643,367 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
             "from": first_day.isoformat(), "to": now_dt.date().isoformat(), "jobs_per_day": jobs_per_day,
             "jobs_finished": sum(d["finished"] for d in jobs_per_day), "capacity": capacity, "waits": waits_doc,
             "outside_load": outside_doc, "machine_days": machine_daily(hours), "repeat_work": repeat_doc,
-            "run_size": run_size_doc, "recommendations": recs, "notes": notes, "intake": insights_intake(rows)}
+            "run_size": run_size_doc, "recommendations": findings, "internal_recommendations": recs, "notes": notes,
+            "intake": insights_intake(rows)}
+
+
+# ---------------------------------------------------------------- insights: findings for the person's own AIs (Dec 19)
+# The Recommendations tab: what Studio Lock measured about the person's own projects and agents that may have a cause
+# inside a project, ranked by measured size, each with a ready-to-paste root cause prompt for that project's AI. The
+# prompt carries only what Studio Lock already records (project and tool names, redacted job names and command keys,
+# counts, durations, memory booked and peaked, waits and their causes, times, what else ran, machine size); never a
+# prompt, chat, key, token, account or a full command line. It asks the AI to check first, say how sure it is, then
+# suggest a fix; never to change Studio Lock. Studio Lock's own rule ideas stay in internal_recommendations.
+
+FINDING_MIN_RUNS = 5            # a band or group needs at least this many runs before a finding shows
+FINDING_GBH_MINUTES = 15.0      # for ranking only: one GB-hour of memory counts as 15 machine minutes
+FINDING_LEFTOVER_MINUTES = 10.0     # for ranking only: one program left running counts as 10 machine minutes
+FINDING_BURST_JOBS = 3          # this many heavy jobs of one project starting within FINDING_BURST_MINUTES...
+FINDING_BURST_MINUTES = 5.0
+FINDING_HEAVY_GB = 4.0          # ...each booking at least this much memory, is a burst
+FINDING_KINDS = {"long_runs_fail": "Long runs fail far more often than shorter ones",
+                 "same_commit_loop": "The same command ran again and again on one commit",
+                 "booked_far_above_use": "Jobs book far more memory than they use",
+                 "peaks_above_booking": "Jobs use more memory than they book",
+                 "left_running": "Programs are left running after jobs",
+                 "fails_when_busy": "Tests fail more when the computer is busy",
+                 "heavy_bursts": "Many heavy jobs start at once and others wait",
+                 "estimates_off": "The AI's time or memory guesses are far from what was measured"}
+
+
+def _when(t):
+    return datetime.datetime.fromtimestamp(t).astimezone().strftime("%b %d %H:%M") if t else "?"
+
+
+def _n(n, word, plural=None):
+    """"1 run", "3 runs"."""
+    return "%d %s" % (n, word if n == 1 else (plural or word + "s"))
+
+
+def _dur(minutes):
+    """A duration in plain words: seconds under a minute, else whole minutes, else hours."""
+    m = float(minutes or 0)
+    if m < 1:
+        return _n(max(1, int(round(m * 60))), "second")
+    if m < 120:
+        return _n(int(round(m)), "minute")
+    return "%.1f hours" % (m / 60)
+
+
+def finding_machine(rows, capacity):
+    """"16 cores, 64 GB memory" from what Studio Lock really read: the newest "machine" row of the history, else the
+    machine rollup's own readings; None when neither exists (the prompt then leaves the machine out)."""
+    for r in reversed(rows):
+        if r.get("kind") == "machine" and _num(r.get("cores")) and _num(r.get("total_memory_mb")):
+            return "%d cores, %.0f GB memory" % (int(r["cores"]), float(r["total_memory_mb"]) / 1024)
+    if (capacity.get("hours_sampled") or 0) > 0:
+        cores = (capacity.get("processor") or {}).get("cores")
+        total = (capacity.get("memory") or {}).get("total_gb")
+        if cores and total:
+            return "%d cores, %.0f GB memory" % (int(cores), float(total))
+    return None
+
+
+def _finding_prompt(f, machine):
+    """The ready-to-paste root cause prompt for one finding: neutral words any agent tool reads the same way."""
+    lines = ["I use Studio Lock to share this computer between AI agents. It measured something about this project "
+             "that may have a cause in the project itself, and I'd like you to look into it.", "",
+             "What Studio Lock saw: %s" % f["saw"], "",
+             "What it measured in %s (%s%s):" % (f["project"], f["window"],
+                                                  "; this computer: %s" % machine if machine else "")]
+    lines += ["- %s" % x for x in f["facts"]]
+    if f.get("beside"):
+        lines.append("- Also running at the same time: %s" % f["beside"])
+    lines += ["", "Possible cause, for you to confirm or rule out: %s" % f["guess"], "",
+              "Please:",
+              "1. First check whether this is real, using this repository, its logs and test output. Tell me what you "
+              "found and how sure you are.",
+              "2. If it is real, suggest a fix, and the smallest safe change to try first.",
+              "3. Don't change Studio Lock or its settings: this is about the project.",
+              "These are measurements from one computer, not a diagnosis; there is no guarantee the cause is the one "
+              "above."]
+    return "\n".join(lines)
+
+
+def _no_folder_label(text, r=None):
+    """A command or job name without the folder label a command's fingerprint starts with ("lumin core: npm test"
+    is "npm test"), so a card about one project never shows another project-looking name. The label goes when it is
+    the text's own fingerprint's (a cmd_key), the row's cmd_key's, or the row's folder or owner folder."""
+    if not isinstance(text, str):
+        return text
+    pre, sep, rest = text.partition(": ")
+    if not sep or not rest.strip() or "/" in pre or "\\" in pre:
+        return text
+    labels = {pre} if r is None else set()
+    if isinstance(r, dict):
+        for v in (str(r.get("cmd_key") or "").partition(": ")[0], os.path.basename(str(r.get("project") or "")),
+                  str(r.get("owner") or "").partition("@")[2]):
+            if v.strip():
+                labels.add(v.strip())
+    return rest if any(project_key(x) == project_key(pre) for x in labels) else text
+
+
+def _overlaps(runs, every):
+    """How often other projects' jobs ran at the same time as these runs, without naming them (a prompt is about one
+    project only): "jobs of other projects, during 3 of these runs", or None."""
+    n = sum(1 for x in runs if any(y is not x and y.get("pname") and y["pname"] != x["pname"] and
+                                   y["start"] < x["end"] and y["end"] > x["start"] for y in every))
+    return "jobs of other projects, during %d of these %s" % (n, _n(len(runs), "run")[len(str(len(runs))) + 1:]) \
+        if n else None
+
+
+FINDINGS_SHOWN = 8              # the page shows this many first (the rest behind "Show all")
+
+
+def insights_findings(rows, runs, rep, segs, capacity):
+    """[finding] for the Recommendations tab, biggest first (docs/METRICS.md): at most one per project and kind,
+    each about one project only (project_name, with the person's combinations): a run, a booking or a command whose
+    project isn't known is never put on the page, and a prompt never names another project's commands. `runs`: run
+    size's measured runs; `rep`: repeat work's groups; `segs`: the wait segments."""
+    r1 = lambda x: round(x, 1)                                       # noqa: E731
+    machine = finding_machine(rows, capacity)
+    shown = project_spellings([x.get("pname") for x in runs] + [x.get("project") for x in rep] +
+                              [project_name(r) for r in rows if isinstance(r, dict)])
+
+    def pn(name):                                       # one spelling per project (project_key), the most common
+        return shown.get(project_key(name), name) if name else None
+
+    def proj_of(r):                                     # project_name, one spelling per project
+        return pn(project_name(r))
+    released = [r for r in rows if r.get("kind") == "released" and r.get("owner")]
+    every = [dict(x, pname=pn(x.get("pname"))) for x in runs if x.get("pname")]
+    rep = [dict(x, project=pn(x.get("project"))) for x in rep]
+    out = []
+
+    def clean(x):                                       # secrets as ***, the home folder as ~, the account name as
+        return redact(scrub_home(x), names=True) if x else x   # <user>
+
+    def add(kind, project, size_label, minutes, saw, facts, guess, window_runs=None, beside=None, who=None, n=0):
+        ts = sorted(t for t in (window_runs or []) if t)
+        project, saw, facts, beside, who = scrub_home(project), clean(saw), [clean(x) for x in facts], \
+            clean(beside), clean(who)
+        out.append({"kind": kind, "title": FINDING_KINDS[kind], "project": project, "who": who, "size": size_label,
+                    "score": r1(minutes), "saw": saw, "facts": facts, "guess": guess, "beside": beside,
+                    "start": ts[0] if ts else None, "end": ts[-1] if ts else None, "n": n})
+
+    # 1. long runs fail far more often than shorter ones (suggest splitting), per project and tool
+    groups = {}
+    for x in every:
+        groups.setdefault((x["pname"], x["tool"]), []).append(x)
+    for (proj, tool), g in groups.items():
+        short = [x for x in g if x["minutes"] is not None and x["minutes"] < 20]
+        long_ = [x for x in g if x["minutes"] is not None and x["minutes"] >= 20]
+        if len(short) < FINDING_MIN_RUNS or len(long_) < FINDING_MIN_RUNS:
+            continue
+        ps, pl = sum(x["ok"] for x in short) / len(short), sum(x["ok"] for x in long_) / len(long_)
+        if pl > ps - 0.25:
+            continue
+        failed = [x for x in long_ if not x["ok"]]
+        lost = sum(x["minutes"] for x in failed)
+        keys = sorted({_no_folder_label(x["cmd_key"]) for x in failed if x.get("cmd_key")})[:3]
+        add("long_runs_fail", proj, "%s, %s of machine time" % (_n(len(failed), "failed long run"), _dur(lost)), lost,
+            "Runs of 20 minutes or more in %s (%s) passed %d%% of the time, against %d%% for shorter ones." % (
+                proj, tool, round(100 * pl), round(100 * ps)),
+            ["Tool: %s" % tool,
+             "Runs under 20 minutes: %d, passed %d" % (len(short), sum(x["ok"] for x in short)),
+             "Runs of 20 minutes or more: %d, passed %d; the failed ones took %s in all" % (
+                 len(long_), sum(x["ok"] for x in long_), _dur(lost)),
+             "Typical failed long run: %s" % _dur(quantile([x["minutes"] for x in failed], 0.5) or 0)] +
+            (["Commands as Studio Lock recorded them: %s" % "; ".join(keys)] if keys else []),
+            "the long runs may do too much at once (a suite that grew, a timeout, or a resource limit); splitting "
+            "them into smaller runs may help.", [x["end"] for x in long_], _overlaps(failed, every), who=tool,
+            n=len(long_))
+
+    # 2. the same command again and again on one commit (a loop), only where all its runs are one project's
+    loops = {}
+    for x in rep:
+        if x["runs"] >= FINDING_MIN_RUNS and x.get("project"):
+            loops.setdefault(x["project"], []).append(x)
+    for proj, xs in loops.items():
+        xs.sort(key=lambda x: -x["repeat_minutes"])
+        again = sum(x["repeat_minutes"] for x in xs)
+        add("same_commit_loop", proj, "%s, %s again" % (_n(sum(x["runs"] for x in xs), "run"), _dur(again)), again,
+            "In %s, %s ran %d or more times on the same commit." % (proj, _n(len(xs), "command"), FINDING_MIN_RUNS),
+            ["Command as Studio Lock recorded it: %s; commit %s; %s, %d passed, %s in all, %s of it repeats" % (
+                _no_folder_label(x["cmd_key"]), x["commit"], _n(x["runs"], "run"), x["passed"], _dur(x["minutes"]),
+                _dur(x["repeat_minutes"])) for x in xs[:3]],
+            "an agent may be stuck retrying the same thing (a loop), or re-running a passing command to check it "
+            "again.", [x.get("last") for x in xs], n=sum(x["runs"] for x in xs))
+
+    # 3 and 4. memory booked far above use, or peaks above the booking, per project
+    per = {}
+    for r in released:
+        mem, peak, held = _num(r.get("mem_gb")), _measured(r, "peak_mem_gb"), _num(r.get("held_minutes"))
+        proj = proj_of(r)
+        if not (mem and peak is not None and held and proj):
+            continue
+        p_ = per.setdefault(proj, {"over": [], "under": [], "runs": 0})
+        p_["runs"] += 1
+        if mem >= 3 * max(peak, 0.01) and mem - peak >= 2.0:
+            p_["over"].append((r, (mem - peak) * held / 60))
+        elif peak > mem * 1.1 and peak - mem >= 0.5:
+            p_["under"].append((r, (peak - mem) * held / 60))
+    for proj, p_ in per.items():
+        for kind, key in (("booked_far_above_use", "over"), ("peaks_above_booking", "under")):
+            hits = p_[key]
+            if len(hits) < FINDING_MIN_RUNS:
+                continue
+            gbh = sum(v for _, v in hits)
+            booked = quantile([_num(r["mem_gb"]) for r, _ in hits], 0.5)
+            peak = quantile([_measured(r, "peak_mem_gb") for r, _ in hits], 0.5)
+            jobs = sorted({_no_folder_label(redact(shown_job(r.get("job"))), r) for r, _ in hits if r.get("job")})[:3]
+            over = kind == "booked_far_above_use"
+            add(kind, proj, "%s, %.1f GB-hours %s" % (_n(len(hits), "run"), gbh, "booked and unused" if over else
+                                                      "above the booking"), gbh * FINDING_GBH_MINUTES,
+                ("In %s, %d of %d runs booked at least 3 times the memory they used." if over else
+                 "In %s, %d of %d runs used more memory than they booked.") % (proj, len(hits), p_["runs"]),
+                ["Runs: %d of %d measured" % (len(hits), p_["runs"]),
+                 "Typical booking: %.1f GB; typical measured peak: %.1f GB" % (booked or 0, peak or 0),
+                 "Memory-hours %s: %.1f GB-hours" % ("booked but not used" if over else "above the booking", gbh)] +
+                (["Jobs: %s" % "; ".join(jobs)] if jobs else []),
+                "the memory these jobs ask for (their --mem, or the estimate the agent gives) doesn't match what "
+                "they need; " + ("asking for less lets more work run side by side." if over else
+                                 "asking for too little can slow the computer or make the job fail."),
+                [_ts(r.get("time")) for r, _ in hits], n=len(hits))
+
+    # 5. programs left running after jobs
+    left = {}
+    for r in rows:
+        if r.get("kind") == "leftover" and r.get("owner") and proj_of(r):
+            left.setdefault(proj_of(r), []).append(r)
+    for proj, xs in left.items():
+        if len(xs) < 2:
+            continue
+        progs = sorted({redact(str(r.get("program") or "?"))[:40] for r in xs})[:4]
+        add("left_running", proj, _n(len(xs), "program") + " left running", len(xs) * FINDING_LEFTOVER_MINUTES,
+            "In %s, %d times a job ended and left a program running." % (proj, len(xs)),
+            ["Programs left running: %d" % len(xs), "Program names: %s" % ", ".join(progs),
+             "Jobs: %s" % "; ".join(sorted({_no_folder_label(redact(shown_job(r.get("job"))), r)
+                                           for r in xs if r.get("job")})[:3])],
+            "a dev server, watcher or test helper may be started without being stopped when the job ends.",
+            [_ts(r.get("time")) for r in xs], n=len(xs))
+
+    # 6. tests that fail more when the computer is busy or memory is tight
+    for (proj, tool), g in groups.items():
+        tests = [x for x in g if x["minutes"] is not None]
+        busy = [x for x in tests if x.get("context") == "busy"]
+        quiet = [x for x in tests if x.get("context") == "quiet"]
+        signed = [x for x in tests if not x["ok"] and x["signs"]]
+        fails = [x for x in tests if not x["ok"]]
+        rule_a = len(busy) >= FINDING_MIN_RUNS and len(quiet) >= FINDING_MIN_RUNS and \
+            sum(x["ok"] for x in busy) / len(busy) <= sum(x["ok"] for x in quiet) / len(quiet) - 0.2
+        rule_b = len(fails) >= 3 and len(signed) >= 0.5 * len(fails)
+        if not (rule_a or rule_b):
+            continue
+        hit = [x for x in fails if x.get("context") == "busy" or x["signs"]]
+        signs = {}
+        for x in signed:
+            for sg in x["signs"]:
+                signs[sg] = signs.get(sg, 0) + 1
+        facts = ["Tool: %s" % tool]
+        if busy and quiet:
+            facts.append("Started while the computer was busy: %d runs, passed %d; while it was quiet: %d runs, "
+                         "passed %d" % (len(busy), sum(x["ok"] for x in busy), len(quiet), sum(x["ok"] for x in quiet)))
+        if signed:
+            facts.append("Failures that came with a sign Studio Lock saw: %d of %d (%s)" % (
+                len(signed), len(fails), ", ".join("%s %d" % (k.replace("_", " "), v) for k, v in signs.items())))
+        lost = sum(x["minutes"] for x in hit)
+        add("fails_when_busy", proj, "%s, %s of machine time" % (_n(len(hit), "failed run"), _dur(lost)), lost,
+            "Runs in %s (%s) failed more often when the computer was busy or memory was tight." % (proj, tool), facts,
+            "a test may be flaky under load (timing, a timeout too tight for a busy machine) or assume more memory "
+            "or processor than it gets.", [x["end"] for x in hit], _overlaps(hit, every), who=tool, n=len(hit))
+
+    # 7. heavy bursts: one project starts many heavy jobs at once, and jobs then wait
+    claims = sorted((r for r in rows if r.get("kind") == "claimed" and r.get("owner")), key=lambda r: _ts(r.get("time")))
+    by_proj = {}
+    for r in claims:
+        if (_num(r.get("mem_gb")) or 0) >= FINDING_HEAVY_GB and proj_of(r):
+            by_proj.setdefault(proj_of(r), []).append(_ts(r.get("time")))
+    for proj, ts in by_proj.items():
+        bursts, i = [], 0
+        while i < len(ts):
+            j = i
+            while j + 1 < len(ts) and ts[j + 1] - ts[i] <= FINDING_BURST_MINUTES * 60:
+                j += 1
+            if j - i + 1 >= FINDING_BURST_JOBS:
+                bursts.append((ts[i], j - i + 1))
+                i = j + 1
+            else:
+                i += 1
+        if len(bursts) < 2:
+            continue
+        waited = sum((min(e, b0 + 1800) - max(a, b0)) / 60 for b0, _ in bursts for a, e, cause, _, _ in segs
+                     if cause in ("memory", "room") and a < b0 + 1800 and e > b0)
+        if waited < 10:
+            continue
+        add("heavy_bursts", proj, "%s; jobs then waited %s" % (_n(len(bursts), "burst"), _dur(waited)), waited,
+            "%d times %s started %d or more heavy jobs within %d minutes, and jobs then waited for memory." % (
+                len(bursts), proj, FINDING_BURST_JOBS, FINDING_BURST_MINUTES),
+            ["Bursts: %d (largest: %d heavy jobs at once, each booking %.0f GB or more)" % (
+                len(bursts), max(n for _, n in bursts), FINDING_HEAVY_GB),
+             "Time jobs waited for memory or room in the half hour after each burst: %s" % _dur(waited)],
+            "the agent (or its tool) may start several heavy builds or test runs in parallel; running them one after "
+            "another, or fewer at once, may finish sooner overall.", [b for b, _ in bursts], n=len(bursts))
+
+    # 8. the AI's time guesses far from what was measured (the Intake Form)
+    est = {}
+    for r in released:
+        form = r.get("intake") if isinstance(r.get("intake"), dict) else {}
+        held = _num(r.get("held_minutes"))
+        if held is None and _num(r.get("wall_seconds")) is not None:
+            held = _num(r.get("wall_seconds")) / 60
+        claim = _num(form.get("minutes"))
+        if claim and claim > 0 and held is not None and proj_of(r):
+            est.setdefault((proj_of(r), r.get("agent") or "an AI"), []).append((held, claim, _ts(r.get("time"))))
+    for (proj, agent), xs in est.items():
+        if len(xs) < FINDING_MIN_RUNS:
+            continue
+        ratio = quantile([h / c for h, c, _ in xs], 0.5)
+        if 0.5 <= ratio <= 2.0:
+            continue
+        off = sum(abs(h - c) for h, c, _ in xs)
+        add("estimates_off", proj, "%s, %s off in all" % (_n(len(xs), "guess", "guesses"), _dur(off)), off,
+            "In %s, %s's time guesses were typically %.1f times the real time." % (proj, agent, 1 / ratio)
+            if ratio < 1 else "In %s, %s's jobs typically took %.1f times as long as it guessed." % (proj, agent, ratio),
+            ["AI: %s" % agent, "Guesses compared: %d" % len(xs),
+             "Typical guess: %s; typical real time: %s" % (
+                 _dur(quantile([c for _, c, _ in xs], 0.5)), _dur(quantile([h for h, _, _ in xs], 0.5)))],
+            "the guesses may come from an old idea of how big the work is (a suite that grew or shrank); better "
+            "guesses help Studio Lock plan the line.", [t for _, _, t in xs], who=agent, n=len(xs))
+
+    # at most one card per project and kind: the parts (one per tool or AI) merged, their sizes added up
+    merged = {}
+    for f in out:
+        k = (project_key(f["project"]), f["kind"])
+        m = merged.get(k)
+        if m is None:
+            merged[k] = dict(f, parts=[f])
+            continue
+        m["parts"].append(f)
+    final = []
+    for m in merged.values():
+        parts = sorted(m.pop("parts"), key=lambda f: -f["score"])
+        top = dict(parts[0])
+        if len(parts) > 1:
+            top["score"] = r1(sum(f["score"] for f in parts))
+            top["size"] = "%s (and %d more %s)" % (parts[0]["size"], len(parts) - 1, "group" if len(parts) == 2
+                                                   else "groups")
+            top["who"] = ", ".join(sorted({clean(f["who"]) for f in parts if f.get("who")})) or None
+            top["facts"] = [x for f in parts for x in ([("%s: " % clean(f["who"])) + y for y in f["facts"]
+                                                        if not y.startswith(("Tool: ", "AI: "))] if f.get("who")
+                                                       else f["facts"])][:12]
+            top["beside"] = next((f["beside"] for f in parts if f.get("beside")), None)
+            st = [f["start"] for f in parts if f.get("start")]
+            en = [f["end"] for f in parts if f.get("end")]
+            top["start"], top["end"] = (min(st) if st else None), (max(en) if en else None)
+        top["window"] = "%s to %s" % (_when(top["start"]), _when(top["end"])) if top.get("start") else "this window"
+        top["prompt"] = _finding_prompt(top, machine)
+        final.append(top)
+    final.sort(key=lambda f: -f["score"])
+    for i, f in enumerate(final):
+        f["rank"] = i + 1
+        f.pop("n", None)
+    return final
 
 
 def insights_report(days=14):
@@ -19588,11 +21075,15 @@ def insights(days=14, as_json=False, run_size=False, project=None):
                                   ", ".join("%s %d" % kv for kv in (it.get("did") or it.get("would") or {}).items())
                                   or "nothing different"))
     if doc["recommendations"]:
-        print("  what Studio Lock could change, biggest first (by the waiting minutes each touches):")
+        print("  for your AIs to check, biggest first (the dashboard's Recommendations tab has a prompt for each):")
         for x in doc["recommendations"]:
-            print("    %d. %s (%s)" % (x["rank"], x["change"], x["measure"]))
+            print("    %d. %s: %s (%s)" % (x["rank"], x["project"], x["title"], x["size"]))
     else:
-        print("  nothing for Studio Lock to change in this window.")
+        print("  nothing for your AIs to check in this window.")
+    if doc["internal_recommendations"]:
+        print("  Studio Lock's own rules could change (for its maintainers), biggest first:")
+        for x in doc["internal_recommendations"]:
+            print("    %d. %s (%s)" % (x["rank"], x["change"], x["measure"]))
     for n in doc["notes"]:
         print("  note: " + n)
     return 0
@@ -22073,7 +23564,8 @@ def guard_command(a):
         print("studio_lock: no paused job %s (`studio_lock guard show` lists them)." % (a.id or ""))
         return 2
     what = {"resume": "resume", "stop": "STOP (end for good)", "allow": "resume, and never pause again,"}[a.action]
-    ok, why = person_confirms("%s %s's %r" % (what, x["owner"], x["job"]), does="resumes or stops a paused job")
+    ok, why = (True, None) if getattr(a, "confirmed", None) else person_confirms(
+        "%s %s's %r" % (what, x["owner"], x["job"]), does="resumes or stops a paused job")
     if not ok:
         print("studio_lock: not changed: %s." % why)
         return 1
@@ -22202,7 +23694,8 @@ def _glass_targets(holds, tickets, t):
     return tree, whose
 
 
-def break_glass():
+def break_glass(confirmed=None):
+    """`confirmed`: the person said Yes in the Studio Lock box on the dashboard (break_glass asks nothing more)."""
     try:
         b = load_board()
     except BoardError as e:
@@ -22211,7 +23704,7 @@ def break_glass():
     host = socket.gethostname()
     mine = [h for h in b["holds"] if _glass_ours(h, host)]
     wsl = [h for h in b["holds"] if h.get("stand_in")]
-    ok, why = person_confirms(
+    ok, why = (True, None) if confirmed else person_confirms(
         "BREAK THE GLASS. This stops every job Studio Lock started (%d running now), empties the line (%d waiting) "
         "and lets nothing new start until you run `studio_lock restore`. Your apps, the agents and shared daemons "
         "are not touched" % (len(mine), len(b["queue"])), does="breaks the glass")
@@ -22326,11 +23819,13 @@ def break_glass():
     return 0
 
 
-def restore():
+def restore(confirmed=None):
+    """`confirmed`: the person said Yes in the Studio Lock box on the dashboard."""
     if not lockdown():
         print("studio_lock: nothing to restore: the glass is intact.")
         return 0
-    ok, why = person_confirms("restore: agents may book jobs again (the line starts empty)", does="ends a lockdown")
+    ok, why = (True, None) if confirmed else person_confirms(
+        "restore: agents may book jobs again (the line starts empty)", does="ends a lockdown")
     if not ok:
         print("studio_lock: still locked down: %s." % why)
         return 1
@@ -23522,7 +25017,7 @@ class PhoneHost:
             if mode not in ("normal", "using", "paused"):
                 return _phone_error(rid, "bad_request", "mode is using or paused")
             if lockdown() and mode != "paused":
-                return _phone_error(rid, "lockdown", "the glass is broken: run studio_lock restore in a terminal")
+                return _phone_error(rid, "lockdown", "the glass is broken: click Restore in the red banner on the Studio Lock page")
             if mode_loosens(mode):
                 return dict(_phone_error(rid, "loosen", "only the person gives agents more room, in their own "
                                                         "terminal"), how="studio_lock mode %s" % mode)
@@ -23980,9 +25475,9 @@ def phone_command(a, cp):
         if not d["devices"]:
             print("studio_lock: no phone is paired yet: run `studio_lock phone pair` instead.")
             return 1
-        ok, no = person_confirms("Phone link turns on: this computer listens on your own network for the %d phone%s "
-                                 "you paired" % (len(d["devices"]), "" if len(d["devices"]) == 1 else "s"),
-                                 does="turns on Phone link")
+        ok, no = (True, None) if getattr(a, "confirmed", None) else person_confirms(
+            "Phone link turns on: this computer listens on your own network for the %d phone%s you paired" % (
+                len(d["devices"]), "" if len(d["devices"]) == 1 else "s"), does="turns on Phone link")
         if not ok:
             print("studio_lock: not changed: %s." % no)
             return 1
@@ -24069,6 +25564,13 @@ PAIR_TAG_WORDS = (("blue", "green", "orange", "purple", "red", "yellow", "silver
                   ("fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"))
 
 
+PHONE_LINK_QUESTION = ("Pair a phone with Studio Lock (B7 Launcher)?\n\nThe Studio Lock page that asked shows the words "
+                       "\"%s\". Click Yes only if the page you just clicked Pair a phone on shows these same two "
+                       "words.\n\nYes turns on Phone link (this computer listens on your own network, encrypted) and "
+                       "shows a code that one phone may scan in the next 10 minutes.\n\nClick No if you didn't just "
+                       "click Pair a phone, or the words differ.")
+
+
 class DashPhone:
     """The dashboard's Phone link: its listener, and the "Pair a phone" flow (asking, refused, canceled, ready,
     paired, forgotten, expired). The page that asks gets a two-word tag, and the question at the terminal shows the
@@ -24125,8 +25627,8 @@ class DashPhone:
         if cancel:
             phone_close_pairing(cancel)
             print("studio_lock: pairing canceled: two requests at once. Start again from the page.", flush=True)
-        return dict(self.view(), session=session, tag=tag, how="Type the word shown in the terminal where you "
-                                                               "started the dashboard.")
+        return dict(self.view(), session=session, tag=tag, how="Click Yes in the Studio Lock box on your screen if "
+                                                               "it shows the same two words as this page.")
 
     def current(self, gen):
         return gen == self.gen
@@ -24140,13 +25642,28 @@ class DashPhone:
             if why:
                 ok, no = False, why
             else:
-                with CONFIRM_LOCK:
-                    if not self.current(gen):
-                        return
-                    ok, no = person_confirms(
-                        "the dashboard page showing \"%s\" asks to pair a phone: Phone link turns on (this computer "
-                        "listens on your own network) and a phone may pair in the next 10 minutes" % tag,
-                        does="turns on Phone link")
+                said = None
+                if not ScreenAsk.cooling():             # first the Studio Lock box on the person's own screen
+                    with self.lock:
+                        self.pairing["where"] = "screen"
+                    said = ask_person_on_screen(PHONE_LINK_QUESTION % tag, YES_NO_LABELS)
+                if said is True:
+                    ok, no = True, None
+                elif said is False or said == "asking":
+                    if said is False:
+                        ScreenAsk.said_no()
+                    ok, no = False, ("the box on your screen said No, or got no answer" if said is False else
+                                     "another Studio Lock box was already open; click No there and try again")
+                else:                                   # no box can open here: the dashboard's own terminal
+                    with self.lock:
+                        self.pairing["where"] = "terminal"
+                    with CONFIRM_LOCK:
+                        if not self.current(gen):
+                            return
+                        ok, no = person_confirms(
+                            "the dashboard page showing \"%s\" asks to pair a phone: Phone link turns on (this "
+                            "computer listens on your own network) and a phone may pair in the next 10 minutes" % tag,
+                            does="turns on Phone link")
             with self.lock:
                 if not self.current(gen):
                     return
@@ -24194,7 +25711,8 @@ class DashPhone:
         pa = st["data"]["pairing"]
         with self.lock:
             p = dict(self.pairing)
-        out = {k: v for k, v in p.items() if k in ("state", "why", "expires", "name", "device", "at", "hosts")}
+        out = {k: v for k, v in p.items() if k in ("state", "why", "expires", "name", "device", "at", "hosts",
+                                                   "where")}
         live = p.get("state") == "ready" and pa and pa["id"] == p.get("pairing_id") and not pa["used"] and \
             time.time() < pa["expires"]
         if live and session and p.get("session") and hmac.compare_digest(
@@ -30381,8 +31899,20 @@ def bench_command(a):
         print("studio_lock: share file: %s (Studio Lock never sends it anywhere; posting it is your choice)." % dest)
         return 0
     presence = "present" if a.present else "away" if a.away else "both"
+    confirm = None
+    if getattr(a, "from_shortcut", False) and screen_can_ask() and not agent_here():   # the shortcut: the box, no typing
+        def confirm():
+            said = ask_person_on_screen(BENCH_QUESTION, YES_NO_LABELS)
+            if said is True:
+                return True, None
+            if said is None:                            # no box after all: the word, in this console
+                return person_confirms("RUN THE BENCH (it loads this whole computer with mock jobs for some "
+                                       "minutes)", does="starts the bench")
+            if said is False:
+                ScreenAsk.said_no()
+            return False, "the box on your screen said No" if said is False else "another Studio Lock box was open"
     code = bench_main(a.rounds, a.seed, a.quick, a.dry_run, a.show_workload, a.on_real_job, presence=presence,
-                      scenario=a.scenario)
+                      scenario=a.scenario, confirm=confirm)
     if getattr(a, "from_shortcut", False):              # the "Studio Lock bench" shortcut's own console window
         card = bench_newest_card()
         if card and code in (0, BUSY):
@@ -30397,6 +31927,12 @@ def bench_command(a):
         except (EOFError, OSError, KeyboardInterrupt):
             pass
     return code
+
+
+BENCH_QUESTION = ("Run the Studio Lock bench now?\n\nFor some minutes it loads this whole computer with mock jobs "
+                  "(processor and memory), with and without Studio Lock, to measure the difference. It stops at once "
+                  "if a real job asks for a turn or memory runs short. Your apps keep working, slower.\n\nClick No if "
+                  "you didn't just click Studio Lock bench.")
 
 
 def bench_newest_card():
@@ -30434,10 +31970,51 @@ def main_quiet_pipe():
         return code if code is not None else 0
 
 
+FIRST_RUN_QUESTION = ("Set up Studio Lock on this computer?\n\nYes adds Studio Lock to the AI agent tools it finds here "
+                      "(their hooks and settings, for you only), adds Studio Lock to your %s, and starts its "
+                      "background service for you only, with no administrator rights. Then the dashboard opens.\n\n"
+                      "Click No if you didn't just open studio_lock.py yourself.")
+
+
+def first_run():
+    """`studio_lock` with no command, opened by the person (a double-click): the dashboard, after setting Studio Lock
+    up the first time with their Yes in the Studio Lock box. None where no box can open (the usual usage message
+    then). Never inside an agent. What setup did goes to first-run.log in Studio Lock's home."""
+    if agent_here() or not screen_can_ask():
+        return None
+    try:
+        done = shortcut_state(shortcut_plan("open")) == "installed"
+    except (ValueError, OSError):
+        done = False
+    if not done:
+        where = "Start menu" if IS_WIN else "Applications" if sys.platform == "darwin" else "applications menu"
+        said = ask_person_on_screen(FIRST_RUN_QUESTION % where, YES_NO_LABELS)
+        if said is not True:
+            if said is False:
+                ScreenAsk.said_no()
+            return 1
+        import io
+        log = io.StringIO()
+        code = setup_command(yes=True, out=log)
+        if code != 0:                                   # no agent tool found yet: the shortcuts and the service
+            log.write(setup_shortcut()[1] + "\n")       # anyway, as setup would have made them
+            log.write(setup_service()[1] + "\n")
+        try:
+            write_bytes_safe(private_file("first-run.log", path("first-run.log")), log.getvalue().encode("utf-8"))
+        except OSError:
+            pass
+        audit("setup", "first run: set up from a double-click, after the person's Yes", by="the person")
+    return dashboard_launch(config_path(), 8765)
+
+
 def main(argv=None):
     _streams_ok()                                       # pythonw (the shortcut, a background process): no console
     safe_output()
     private_files()
+    if not (sys.argv[1:] if argv is None else argv):    # no command: a double-click (first_run), else the usage
+        got = first_run()
+        if got is not None:
+            return got
     raw = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(prog="studio_lock", formatter_class=raw, allow_abbrev=False, description=(
         "Share one computer between many AI agents and the person using it: heavy jobs take turns by memory,\n"
@@ -30552,6 +32129,7 @@ def main(argv=None):
                             "show                         the settings, and what your nudges taught\n"
                             "set job|owner|type KEY LEVEL a level for a job (its [name] or ticket), an owner or a type\n"
                             "                             (an owner or type level applies to any job that names it)\n"
+                            "set project NAME LEVEL       a level for every job of a project, as the dashboard names it\n"
                             "set hours 22-6 LEVEL         a level for jobs waiting in those hours\n"
                             "set ready-by LEVEL           a level for jobs within an hour of their ready-by time\n"
                             "set size NAME GB             pin a waiting job's memory size (wins over every estimate)\n"
@@ -30831,8 +32409,9 @@ def main(argv=None):
     if a.cmd == "priority":
         w = list(a.words)
         a.kind, a.rest, a.value, a.first = (w[0] if w else None), w[1:], (w[0] if w else None), (w[0] if w else None)
-        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "type", "hours", "ready-by", "size"):
-            ap.error("priority %s takes job, owner, type, hours, ready-by or size" % a.action)
+        if a.action in ("set", "clear") and a.kind not in ("job", "owner", "project", "type", "hours", "ready-by",
+                                                            "size"):
+            ap.error("priority %s takes job, owner, project, type, hours, ready-by or size" % a.action)
         if a.action == "mode" and a.value not in ("auto", "my-order"):
             ap.error("priority mode auto or my-order")
         if a.action == "stuck-after" and not (a.value == "off" or re.match(r"^\d+(\.\d+)?$", a.value or "")):
@@ -31115,7 +32694,7 @@ paint();
 * { box-sizing: border-box; }
 html { background: var(--paper); color: var(--ink); font-family: var(--font); font-size: 16px; line-height: 1.45;
   -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
-body { margin: 0 auto; padding: 24px clamp(14px, 4vw, 48px) 48px; max-width: 1280px; }
+body { margin: 0 auto; padding: 24px clamp(14px, 4vw, 48px) 48px; max-width: 1680px; }
 h1, h2, h3, p { margin: 0; }
 button { font: inherit; color: inherit; }
 :focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; border-radius: 10px; }
@@ -31227,11 +32806,41 @@ nav .gear { margin-left: auto; }
 .pick:first-child { border-top: 0; }
 .pick input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--ink); }
 .pick .d { grid-column: 2 / -1; }
+.pick.act { grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; }
+.pick.act .d { grid-column: 1 / -1; }
+.btn.small { margin-top: 10px; font-size: 13px; min-height: 36px; padding: 6px 14px; }
 .cmd { display: flex; align-items: center; gap: 10px; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 8px 8px 8px 14px; margin: 8px 0; }
 .cmd code { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; }
 .cmd button { border: 0; border-radius: 9px; padding: 6px 12px; min-height: 36px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
 .note { color: var(--soft); font-size: 14px; margin-top: 10px; }
 .split { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+.fs-note { margin: 0 0 6px; }
+.rulesbox { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; }
+.rulesbox summary { cursor: pointer; font-weight: 750; font-size: 16px; padding: 6px 0; min-height: 36px; }
+.rulesbox h3 { margin: 16px 0 4px; font-size: 15px; }
+.rulesbox .rows > li { align-items: center; }
+.rulesbox select, .addrule input, .qlevel { font: inherit; font-size: 15px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); min-height: 36px; }
+.rulesbox select, .qlevel { cursor: pointer; }
+.rulesbox .rows button, .offer button, .paused button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; padding: 4px 12px; min-height: 36px; cursor: pointer; font-weight: 650; font-size: 14px; }
+.rulesbox .rows button:hover, .offer button:hover, .paused button:hover { background: var(--rail); }
+.addrule { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-top: 10px; }
+.addrule input { min-width: 0; flex: 1 1 160px; }
+.offer, .paused { background: var(--paper); border-radius: 12px; padding: 10px 14px; margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.offer span, .paused span { flex: 1 1 220px; }
+.btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn.onred { background: #fff; color: var(--red); border: 0; font-weight: 750; }
+button.modepill { border: 0; cursor: pointer; min-height: 32px; }
+button.modepill:hover { filter: brightness(.95); }
+.qlevel { font-size: 14px; padding: 4px 8px; min-height: 40px; }
+.card .rulesbox h3 { margin: 18px 0 6px; font-size: 15px; }
+.card .projprio h3 { margin: 0 0 4px; font-size: 16px; }
+button.modepill { border: 1px solid var(--line); }
+.projprio { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
+.projprio h3 { margin: 0 0 2px; font-size: 16px; }
+.projprio .rows > li { align-items: center; }
+.projprio .covers { display: block; font-weight: 500; font-size: 13px; color: var(--soft); }
+.projprio select.same { font-size: 13px; padding: 2px 8px; min-height: 32px; margin-left: 6px; }
+.projprio select { font: inherit; font-size: 15px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card, transparent); color: inherit; cursor: pointer; min-height: 36px; }
 dialog { border: 1px solid var(--line); border-radius: 20px; padding: 0; max-width: min(560px, calc(100vw - 24px)); width: 100%; background: var(--surface); color: var(--ink); box-shadow: 0 30px 80px -30px rgba(0, 0, 0, .6); }
 dialog::backdrop { background: rgba(8, 14, 17, .55); }
 dialog .in { padding: 22px; display: grid; gap: 12px; }
@@ -31331,10 +32940,28 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 .phonecard .rows button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; padding: 4px 12px; min-height: 36px; cursor: pointer; font-weight: 650; font-size: 13px; }
 
 /* Insights */
-.ins { display: grid; gap: var(--gap); grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+/* the cards reflow with the window (Dec 19): as many columns as fit, at least 360px each, one on a phone */
+.ins { display: grid; gap: var(--gap); grid-template-columns: repeat(auto-fit, minmax(min(100%, max(380px, calc(50% - var(--gap)))), 1fr)); align-items: start; }
 .ins > * { min-width: 0; }
 .ins > .wide { grid-column: 1 / -1; }
-@media (max-width: 960px) { .ins { grid-template-columns: minmax(0, 1fr); } }
+/* the measured cards: independent columns (CSS multi-column), so a tall card never leaves a hole beside a short one */
+.ins.flow { display: block; columns: 3 360px; column-gap: var(--gap); }
+.ins.flow > * { display: inline-block; width: 100%; break-inside: avoid; margin: 0 0 var(--gap); vertical-align: top; }
+.ins.flow > .wide { display: block; column-span: all; }
+/* packed (Dec 19): the cards placed in columns of even height by packFlow; the multi-column above is the fallback */
+.ins.flow.packed { columns: auto; }
+.ins.flow > .flow-cols { display: flex; gap: var(--gap); align-items: flex-start; margin: 0 0 var(--gap); }
+.flow-col { flex: 1 1 0; min-width: 0; display: grid; gap: var(--gap); }
+.ins.flow.packed .flow-col > * { margin: 0; }
+.rs-tab td.best { color: var(--ok); font-weight: 750; }
+.tabwrap { overflow-x: auto; max-width: 100%; }
+.brows.two { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); column-gap: 32px; }
+.card .ins { grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); }
+.rs-tab td small { display: block; color: var(--soft); font-weight: 500; font-size: 12px; }
+.rs-tab td.none { color: var(--soft); }
+details.more { margin-top: 10px; }
+details.more summary { cursor: pointer; color: var(--soft); font-size: 14px; font-weight: 650; min-height: 32px; }
+details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
 .range { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: var(--gap); }
 .range p { color: var(--soft); }
 .range p strong { color: var(--ink); }
@@ -31433,6 +33060,16 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 .rec-grid p { font-size: 14px; color: var(--soft); overflow-wrap: anywhere; }
 .rec-grid .sug p { color: var(--ink); }
 .rec .foot { margin-top: 12px; }
+/* findings for the person's AIs (Dec 19): what we saw, the measured size, and a prompt to copy */
+.recs { grid-template-columns: minmax(0, 1100px); }
+.rec-grid.two { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+@media (max-width: 700px) { .rec-grid.two { grid-template-columns: minmax(0, 1fr); } }
+.rec-grid ul { margin: 4px 0 0; padding-left: 18px; font-size: 14px; color: var(--soft); display: grid; gap: 2px; }
+.prompt-box { margin-top: 12px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.prompt-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; background: var(--paper); }
+.prompt-top b { font-size: 14px; }
+.prompt-top button { border: 0; border-radius: 9px; padding: 6px 14px; min-height: 36px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
+.prompt-box pre { margin: 0; padding: 12px 14px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 13.5px/1.5 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; color: var(--ink); background: var(--surface); }
 .card h3.sub { font-size: 15px; font-weight: 720; margin: 0 0 8px; }
 @media (max-width: 860px) { .rec-grid { grid-template-columns: minmax(0, 1fr); } }
 
@@ -31497,6 +33134,22 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 }
 .gate { max-width: 560px; margin: 40px auto; }
 .gate p { color: var(--soft); margin-top: 8px; }
+/* run size on a phone (Dec 19): each band on one line, its runs beside its pass rate */
+@media (max-width: 700px) {
+  .rs-tab td[data-l] { display: flex; align-items: baseline; gap: 8px; }
+  .rs-tab td[data-l]::before { flex: 1; text-align: left; }
+  .rs-tab td[data-l] small { display: inline; min-width: 56px; text-align: right; }
+}
+/* the tabs on a phone (Dec 19): every tab and its count in view, on two rows if need be, never cut off */
+@media (max-width: 700px) {
+  nav.tabs, nav.tabs.more { flex-wrap: wrap; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+  nav .v { padding: 8px 10px; font-size: 14px; }
+}
+/* the line on a phone (Dec 19): its arrows and level in one row under the job */
+@media (max-width: 700px) {
+  .line > li { grid-template-areas: "g b" "p b" "t t"; grid-template-rows: auto 1fr auto; }
+  .line .tools { flex-direction: row; justify-content: flex-end; align-self: auto; }
+}
 </style>
 </head>
 <body>
@@ -31505,16 +33158,16 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
     <svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile" width="64" height="64" rx="15"/><rect x="10" y="17" width="29" height="7" rx="3.5" fill="#F2B230"/><rect x="10" y="28.5" width="19" height="7" rx="3.5" fill="#2BB3A9"/><rect x="10" y="40" width="25" height="7" rx="3.5" fill="#F07B5A"/><rect x="45" y="13" width="7" height="38" rx="3.5" fill="#F4F2EF"/></svg>
     <div><h1>Studio Lock</h1><div class="by">by B7</div><p id="host" data-tip="This computer's name, its processor cores and its memory.">Connecting to this computer...</p></div>
   </div>
-  <span class="pulse" id="pulse" data-tip="Green and pulsing: fresh data every few seconds. Red: the last update is old, or the page closed after 30 minutes unused."><i></i><span id="updated">Live</span></span>
+  <span class="pulse" id="pulse" data-tip="Green and pulsing: fresh data every few seconds. Red: the last update is old; the page reconnects by itself."><i></i><span id="updated">Live</span></span>
   <div class="modes" role="group" aria-label="The person at this computer">
     <button type="button" data-mode="normal" aria-pressed="true" data-tip="Agents share this computer as usual. Switching back to this asks you in a Studio Lock box on your own screen.">Share it</button>
     <button type="button" data-mode="using" aria-pressed="false" data-tip="You are using the computer: only light jobs start. Running jobs keep going. The page asks before it switches.">I'm using it</button>
     <button type="button" data-mode="paused" aria-pressed="false" data-tip="Nothing new starts. Running jobs finish on their own. The page asks before it switches.">Pause new jobs</button>
   </div>
-  <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog" data-tip="Shows the command that stops every job Studio Lock started. Nothing happens from this button: you confirm by typing a word in your own terminal.">Break the glass</button>
+  <button type="button" class="glass" id="glass-btn" aria-haspopup="dialog" data-tip="Stops every job Studio Lock started and lets nothing new start until you restore. It asks first, and a Studio Lock box on your screen asks you to click Yes.">Break the glass</button>
 </header>
 
-<div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. To let agents book jobs again, type this in your own terminal:</span><div class="cmd" data-cmd="restore"></div></div>
+<div class="banner" id="locked" role="alert" hidden><strong>Locked down: the glass was broken.</strong><span>Nothing new starts. When you're ready, let agents book jobs again:</span><div class="split"><button type="button" class="btn onred" id="restore-btn" data-tip="Ends the lockdown. A Studio Lock box on your screen asks you to click Yes.">Restore</button><span id="restore-msg" role="status" aria-live="polite"></span></div></div>
 
 <section class="card gate" id="gate" hidden aria-labelledby="gate-h"><h2 id="gate-h">Open Studio Lock on this phone</h2><p id="gate-p">This phone isn't paired yet. On your computer's Studio Lock page, click Open on your phone and scan the code with this phone's camera.</p></section>
 
@@ -31536,12 +33189,35 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
       <div class="legend"><span id="you-key" data-tip="Studio Lock keeps no cores or memory aside for you. It runs every agent job at lower priority, so your own apps get the processor first."><b class="you"></b><span>You come first: agent jobs run at lower priority</span></span><span><b class="l"></b>Actually in use right now</span><span id="floor-key" hidden data-tip="No job may start if it would leave less memory free than this, so the computer never runs out."><b class="k"></b>Floor: memory no job may take</span><span>Each color is one project's booked share</span></div>
       <div class="notice" id="held" hidden></div>
     </section>
-    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which project and AI, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tiles" id="running"></ul></section>
+    <section class="card" data-card="running" aria-labelledby="h-run"><h2 id="h-run" data-tip="Jobs running now: which project and AI, what they booked and how long is left by their own estimate.">Running <span id="run-n"></span></h2><ul class="tiles" id="running"></ul><p class="note" id="run-msg" role="status" aria-live="polite"></p></section>
     <section class="card linecard" data-card="line" aria-labelledby="h-queue">
-      <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><span class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line."></span></div>
+      <div class="card-top"><h2 id="h-queue" data-tip="Waiting jobs in the order they start. High and Urgent jobs, and jobs that waited over 30 minutes, go first.">The line <span id="queue-n"></span></h2><button type="button" class="modepill" id="order-mode" data-tip="Auto: Studio Lock orders the line and learns from your moves. My order: your order is the line. Click to switch."></button></div>
       <p class="lede" id="queue-how">In the order they start, and why each one waits.</p>
-      <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Shows how to open a page that may reorder the line. Only you can, from your own Studio Lock reorder shortcut or terminal.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
+      <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Lets this page reorder the line and set project priorities. A Studio Lock box opens on your screen; click Yes there. Only you can; agents can't.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
       <ol class="line" id="queue"></ol>
+      <div class="projprio" id="proj-box" hidden>
+        <h3 id="h-proj" data-tip="How each project's jobs are ordered when they wait. Normal unless you change it. Agents can't change these.">Project priorities</h3>
+        <p class="note" id="proj-how">High and Urgent jobs go ahead of lower ones when both are waiting, and a lower job may pause (never stop) to make room. Low jobs wait behind Normal ones.</p>
+        <ul class="rows" id="proj-list"></ul>
+        <p class="note" id="proj-msg" role="status" aria-live="polite"></p>
+      </div>
+      <details class="rulesbox" id="rules-box">
+        <summary data-tip="Your priority rules and how Studio Lock acts on this computer. Only you can change them; agents can't.">Your rules and settings</summary>
+        <p class="note">Changes here are yours alone: the first one asks you to click Yes in a Studio Lock box on your screen.</p>
+        <div id="rules-paused"></div>
+        <div id="rules-offers"></div>
+        <h3>Priority rules</h3>
+        <ul class="rows" id="rules-list"></ul>
+        <div class="addrule"><label>For <select id="rule-kind" aria-label="What the rule is for"><option value="owner">an owner</option><option value="type">a type of job</option><option value="hours">hours of the day</option></select></label><input id="rule-key" aria-label="Which owner, type or hours" placeholder="for example claude@app"><select id="rule-type" aria-label="Type of job" hidden></select><label>is <select id="rule-level" aria-label="Level"></select></label><button type="button" class="btn" id="rule-add" data-tip="Adds this rule. Owner: a job's owner as the line shows it. Hours: like 22-6.">Add rule</button></div>
+        <h3>How Studio Lock acts</h3>
+        <ul class="rows" id="rules-settings"></ul>
+        <h3>Pin a waiting job's memory</h3>
+        <div class="addrule"><select id="pin-job" aria-label="Waiting job"></select><input id="pin-gb" type="number" min="0.1" max="4096" step="0.1" aria-label="Memory in GB" placeholder="GB"><button type="button" class="btn" id="pin-add" data-tip="Books this job at this much memory, whatever its estimate.">Pin size</button></div>
+        <h3>Devices and tools</h3>
+        <ul class="rows" id="rules-devices"></ul>
+        <div class="addrule"><input id="dev-name" aria-label="Device or tool name" placeholder="name, for example phone"><input id="dev-proc" aria-label="Program that shows it is in use (optional)" placeholder="program word (optional)"><button type="button" class="btn" id="dev-add" data-tip="Adds a device or tool only one job may use at a time.">Add device</button></div>
+        <p class="note" id="rules-msg" role="status" aria-live="polite"></p>
+      </details>
     </section>
     <section class="card" data-card="devices" aria-labelledby="h-dev"><h2 id="h-dev" data-tip="Devices and tools only one job can use at a time, and who holds each one.">Devices and tools</h2><ul class="rows" id="devices"></ul></section>
     <section class="card" data-card="agents" aria-labelledby="h-agents"><h2 id="h-agents" data-tip="AI agent sessions on this computer and what each is doing: working, waiting for you, done or ended.">Agents <span id="agents-n"></span></h2><ul class="rows" id="agents"></ul></section>
@@ -31564,7 +33240,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
       <div class="part" id="ph-link">
         <h3>Phone link (B7 Launcher)</h3>
         <p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p>
-        <div class="split"><button type="button" class="btn" id="pair" data-tip="Turn on Phone link and show a code to scan in B7 Launcher. You confirm by typing a word in the terminal of a dashboard started with --foreground, or run phone pair there.">Pair a phone</button><button type="button" class="btn" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></div>
+        <div class="split"><button type="button" class="btn" id="pair" data-tip="Turn on Phone link and show a code to scan in B7 Launcher. A Studio Lock box on your screen asks you to click Yes first.">Pair a phone</button><button type="button" class="btn" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></div>
         <canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p class="note" id="phone-step" aria-live="polite"></p>
       </div>
     </section>
@@ -31583,18 +33259,19 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
       <h2 id="h-booked" data-tip="What each project's jobs booked against what they really used, per run.">Booked vs actually used <span>memory and cores, per run</span></h2>
       <div id="booked"><p class="empty">Loading...</p></div>
     </section>
-    <section class="card" aria-labelledby="h-clean"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock stops nothing here.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock stops nothing here: pick what you want gone and do it yourself.</p>
-      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><div id="leaks"></div></section>
-    <section class="card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could delete yourself.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Nothing is deleted from this page.</p>
-      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><div id="disk"></div></section>
-    <section class="card wide" aria-labelledby="h-picked"><h2 id="h-picked" data-tip="The commands for the items you ticked, to run yourself. This page runs none of them.">For what you picked</h2><p class="lede" id="picked-lede">Pick items above. Their own commands show here, to run in your own terminal.</p><div id="picked"></div></section>
+    <section class="card" aria-labelledby="h-clean"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock never stops one on its own.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock never stops one on its own: Stop it does, after you click Yes in the box on your screen.</p>
+      <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><p class="note" id="leaks-msg" role="status" aria-live="polite"></p><div id="leaks"></div></section>
+    <section class="card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could move to the Recycle Bin or Trash.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Each one moves to the Recycle Bin or Trash only after you click Yes in the box on your screen, and you can restore it from there. Nothing is deleted for good.</p>
+      <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><p class="note" id="disk-msg" role="status" aria-live="polite"></p><div id="disk"></div></section>
   </div>
 </section>
 
 <section data-view="recommendations" aria-label="Recommendations" hidden>
-  <div class="range"><p id="rec-range">What Studio Lock could change in its own rules, ranked by what it measured.</p></div>
-  <div class="rec-sec"><h2>Studio Lock could change these</h2><p>Changes to Studio Lock itself, each with the size it measured.</p></div>
+  <div class="range"><p id="rec-range">What Studio Lock measured about your projects, for your AI to check.</p></div>
+  <div class="rec-sec"><h2>For your AI to check</h2><p>These come from what Studio Lock measured on this computer. The cause is a suggestion for your AI to check, not a certainty.</p></div>
+  <div class="split" id="rec-tools" hidden><label class="sel"><span class="sr-tip">Project</span><select id="rec-project" aria-label="Show findings for one project"><option value="">All projects</option></select></label></div>
   <ol class="recs" id="recs"></ol>
+  <div class="split"><button type="button" class="btn" id="rec-all" hidden data-tip="Show every finding, not only the biggest ones.">Show all</button></div>
 </section>
 
 <section data-view="history" aria-label="History" hidden>
@@ -31627,11 +33304,9 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 <dialog class="danger" id="glass" aria-labelledby="glass-h"><div class="in">
   <h2 id="glass-h">Break the glass</h2>
   <p>This stops every job Studio Lock started, empties the line, and lets nothing new start until you restore. Your own apps, the agents themselves and shared tools are not touched.</p>
-  <p><strong>Only you can do this, at your own keyboard.</strong> A web page can't prove a person pressed a button, so this page never does it. Type this in your own terminal:</p>
-  <div class="cmd" data-cmd="break-glass"></div>
-  <p class="note">It asks you to type a word back to confirm. Later, to let agents book jobs again:</p>
-  <div class="cmd" data-cmd="restore"></div>
-  <div class="actions"><button type="button" class="btn primary" id="glass-close" data-tip="Close this without doing anything.">Close</button></div>
+  <p><strong>Only you can do this.</strong> When you click Break the glass below, a Studio Lock box opens on your own screen and names two words this window shows. Click Yes there only if the words match. Later, Restore on this page lets agents book jobs again.</p>
+  <p class="note" id="glass-msg" role="status" aria-live="polite"></p>
+  <div class="actions"><button type="button" class="btn" id="glass-close" data-tip="Close this without doing anything.">Cancel</button><button type="button" class="glass" id="glass-go" data-tip="Asks you with a Studio Lock box on your screen, then stops every job Studio Lock started.">Break the glass</button></div>
 </div></dialog>
 
 <dialog id="prefs" aria-labelledby="prefs-h"><form class="in" id="prefs-form" method="dialog">
@@ -31640,6 +33315,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
   <fieldset><legend>Cards on Overview, in order</legend><div id="pc"></div></fieldset>
   <fieldset><legend>Spacing</legend><div class="opt"><input type="radio" name="density" id="d-roomy" value="roomy"><label for="d-roomy">Roomy</label></div><div class="opt"><input type="radio" name="density" id="d-compact" value="compact"><label for="d-compact">Compact</label></div></fieldset>
   <fieldset><legend>Colors</legend><div class="opt"><input type="radio" name="theme" id="t-system" value="system"><label for="t-system">Follow the system</label></div><div class="opt"><input type="radio" name="theme" id="t-light" value="light"><label for="t-light">Light</label></div><div class="opt"><input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark">Dark</label></div></fieldset>
+  <fieldset id="close-box"><legend>Close the dashboard when I'm not using it</legend><p class="note fs-note">Off: the dashboard stays available while Studio Lock runs, and an open tab keeps working. On: it closes after no visit for the time you pick, and opens again when you click Studio Lock.</p><div class="opt"><input type="radio" name="close_after" id="c-0" value="0"><label for="c-0">Off (always on)</label></div><div class="opt"><input type="radio" name="close_after" id="c-30" value="30"><label for="c-30">After 30 minutes</label></div><div class="opt"><input type="radio" name="close_after" id="c-120" value="120"><label for="c-120">After 2 hours</label></div><div class="opt"><input type="radio" name="close_after" id="c-480" value="480"><label for="c-480">After 8 hours</label></div></fieldset>
   <p class="note" id="prefs-where">Kept on this computer only, in Studio Lock's own folder.</p>
   <p class="bad" id="prefs-err" role="alert"></p>
   <div class="actions"><button type="button" class="btn" id="prefs-cancel" data-tip="Close without saving.">Cancel</button><button type="submit" class="btn primary" data-tip="Keep these choices for this page, on this computer only.">Save</button></div>
@@ -31647,10 +33323,12 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 
 <script>
 "use strict";
-const TOKEN = "__TOKEN__", SESSION = "__SESSION__", CHECK = "__CHECK__";   /* this page's own session and check code: in memory only */
+const TOKEN = "__TOKEN__", CHECK = "__CHECK__", BUILD = "__BUILD__";   /* this page's own key, check code and code id: in memory only */
+let SESSION = "__SESSION__";   /* this page's session; a new one if its page process started again */
+const TRASH = /Win/.test(navigator.platform || navigator.userAgent) ? "Recycle Bin" : "Trash";
 const PAIR_WORDS = [["blue", "green", "orange", "purple", "red", "yellow", "silver", "gold"], ["fox", "owl", "bear", "hare", "wren", "seal", "lynx", "crane"]];   /* PAIR_TAG_WORDS */
 const VIEWS = { overview: "Overview", insights: "Insights", recommendations: "Recommendations", history: "History" };
-const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock could change in its own rules, ranked, each with the size it measured.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
+const VIEW_TIPS = { overview: "Everything going on now: the bench, what runs, the line of waiting jobs, devices and your phone.", insights: "Details and insights from what Studio Lock measured: heat, booked against used, leftovers and disk space.", recommendations: "What Studio Lock measured about your projects, ranked by size, each with a prompt to paste into that project's AI.", history: "Every finished job and decision, filtered by project, type and time, and the whole history as a file." };
 const FLOOR = ["overview", "running", "line"];   /* what runs and who waits can never be hidden */
 const CARDS = { bench: "The bench", running: "Running", line: "The line", devices: "Devices and tools", agents: "Agents", week: "Last 7 days", phone: "Your phone" };
 const PLACE = { bench: "ov-top", running: "ov-top", line: "ov-left" };   /* every other card goes in the side column */
@@ -31676,11 +33354,11 @@ function toast(text) { const t = $("toast"); t.textContent = text; t.classList.a
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); }
   catch (e) { const t = el("textarea"); t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0"; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
-  toast("Copied. Paste it in your own terminal.");
+  toast("Copied.");
 }
 function cmdBox(text, label) {
   const box = el("div", "cmd"), b = el("button", null, "Copy");
-  b.type = "button"; b.setAttribute("aria-label", "Copy " + (label || "the command")); b.dataset.tip = "Copy this command, to paste in your own terminal.";
+  b.type = "button"; b.setAttribute("aria-label", "Copy " + (label || "the command")); b.dataset.tip = "Copy this to the clipboard.";
   b.addEventListener("click", () => copy(text));
   box.append(el("code", null, text), b);
   return box;
@@ -31716,9 +33394,21 @@ let tipQueued = false;
 new MutationObserver(() => { if (!tipQueued) { tipQueued = true; requestAnimationFrame(() => { tipQueued = false; tips(); }); } }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-tip"] });
 /* end tooltips */
 
-/* glass: shows the person a command for their own terminal; it calls nothing */
-$("glass-btn").addEventListener("click", () => $("glass").showModal());
+/* glass: Break the glass and Restore ask their own Studio Lock box each time, naming two words the page shows */
+$("glass-btn").addEventListener("click", () => { $("glass-msg").textContent = ""; $("glass").showModal(); });
 $("glass-close").addEventListener("click", () => $("glass").close());
+$("glass-go").addEventListener("click", async () => {
+  $("glass-go").disabled = true;
+  const d = await onScreen("/api/glass", { do: "break" }, $("glass-msg"), "break-glass");
+  $("glass-go").disabled = false;
+  if (d) { $("glass").close(); toast(d.done); tick(); }
+});
+$("restore-btn").addEventListener("click", async () => {
+  $("restore-btn").disabled = true;
+  const d = await onScreen("/api/glass", { do: "restore" }, $("restore-msg"), "restore");
+  $("restore-btn").disabled = false;
+  if (d) { toast(d.done); tick(); }
+});
 /* end glass */
 
 function rail(node, total, parts, liveUsed, unit, floor) {   /* nothing is kept aside: the floor is memory no job may take */
@@ -31771,6 +33461,11 @@ function tag(j, waiting) {
   const t = el("div", "time"), i = el("i");
   i.style.width = Math.min(100, 100 * j.minutes / Math.max(1, j.expected_minutes || 1)) + "%";
   t.append(i); li.append(meta, t);
+  if (!REMOTE && j.stoppable) {   /* the person's choice only: Studio Lock never stops a job on its own */
+    const b = el("button", "btn small", "Stop this job"); b.type = "button"; b.dataset.tip = "Stops this job and frees its booking. A Studio Lock box on your screen names the job and asks first.";
+    b.addEventListener("click", async () => { b.disabled = true; const d = await onScreen("/api/act", { do: "stop_job", hold: j.hold }, $("run-msg"), "stop"); b.disabled = false; if (d) { toast(d.done); tick(); } });
+    li.append(b);
+  }
   return li;
 }
 const list = (node, items, make, empty) => node.replaceChildren(...(items.length ? items.map(make) : [el("li", "empty", empty)]));
@@ -31815,14 +33510,14 @@ function renderOverview(s) {
     const pill = el("span", "s " + st[0], st[1]); pill.dataset.tip = "Free, held by the agent named here, or marked down as broken.";
     li.append(el("span", "n", d.name), pill, el("span", "d", d.down ? d.down : d.held_by ? d.held_by.job : d.note));
     return li;
-  }, "No devices or tools yet. Run: " + CMD + " detect --write");
+  }, "No devices or tools yet. Studio Lock finds them by itself as agents book jobs.");
   const ag = s.agents || [], says = {working: "Working", waiting: "Needs you: question or permission", done: "Done, ready for you", ended: "Ended"};
   $("agents-n").textContent = ag.length || "";
   list($("agents"), ag, (a) => {
     const li = el("li"), st = says[a.state] ? a.state : "ended";
     li.append(el("span", "n", a.owner), el("span", "s " + st, says[st]), el("span", "d", a.agent + ", since " + new Date(a.since * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})));
     return li;
-  }, "No agent sessions reporting. Run: " + CMD + " setup");
+  }, "No agent sessions reporting yet. They appear once Studio Lock's setup has connected your AI tools.");
   const owners = Object.entries(s.week.owners).sort((a, b2) => b2[1].hours - a[1].hours);
   const most = Math.max(0.1, ...owners.map(([, o]) => o.hours));
   const tot = owners.reduce((t, [, o]) => ({ jobs: t.jobs + o.jobs, hours: t.hours + o.hours, waited: t.waited + o.waited_minutes, failed: t.failed + o.failed }), { jobs: 0, hours: 0, waited: 0, failed: 0 });
@@ -31866,22 +33561,28 @@ function qrow(key) {
   up.addEventListener("click", () => step(li, -1, up));
   down.addEventListener("click", () => step(li, 1, down));
   tools.append(up, down);
+  if (!REMOTE) {   /* this job's own level, the person's alone (the first change asks with the box) */
+    const lv = el("select", "qlevel"); lv.dataset.tip = "This job's priority: Low, Normal, High or Urgent.";
+    for (const x of ["low", "normal", "high", "urgent"]) { const o = el("option", null, cap(x)); o.value = x; lv.append(o); }
+    lv.addEventListener("change", async () => { const ok = await personDo({ do: "priority", op: "set", words: ["job", key, lv.value] }, $("reorder-step")); if (!ok) tick(); });
+    tools.append(lv);
+  }
   const pos = el("div", "pos"); pos.dataset.tip = "Its place in the line.";
   li.append(grip, pos, el("div", "qbody"), tools);
   qrows.set(key, li);
   return li;
 }
-function renumber() {
-  const items = [...$("queue").children], can = !!(snap && snap.dashboard && snap.dashboard.reorder);
+function renumber() {   /* this computer's page may always try: a move it may not make yet asks first (askReorder) */
+  const items = [...$("queue").children], can = !!(snap && snap.dashboard && (snap.dashboard.reorder || !REMOTE));
   items.forEach((li, i) => { li.children[1].textContent = "#" + (i + 1); li.children[0].disabled = !can; li.children[3].children[0].disabled = !can || !i; li.children[3].children[1].disabled = !can || i === items.length - 1; });
 }
 function renderQueue(s) {
   const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
   $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting, in the order they start" : "";
-  $("order-mode").textContent = s.priorities.mode === "auto" ? "Auto" : "My order";
-  $("reorder-box").hidden = can || (!s.waiting.length && !CHECK);
+  $("order-mode").textContent = s.priorities.mode === "auto" ? "Auto" : "My order"; $("order-mode").dataset.mode = s.priorities.mode; $("order-mode").disabled = REMOTE;
+  $("reorder-box").hidden = can || REMOTE || (!s.waiting.length && !CHECK && !wantReorder);
   if (CHECK && !can && !$("reorder-step").textContent) showCheck();
-  $("queue-how").textContent = !s.waiting.length ? "Nobody waits. New jobs start right away when there is room." : !can ? "In the order they start, and why each one waits. Only you can reorder the line: see Let me reorder." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
+  $("queue-how").textContent = !s.waiting.length ? "Nobody waits. New jobs start right away when there is room." : !can && REMOTE ? "In the order they start, and why each one waits." : !can ? "In the order they start, and why each one waits. To reorder, drag a job by its handle or use its arrows: the first time, a Studio Lock box on your screen asks you to click Yes." : s.priorities.mode === "auto" ? "Drag a job by its handle, or use its arrows. In Auto a move is a nudge: Studio Lock puts it ahead and learns from it." : "Drag a job by its handle, or use its arrows. In My order your order is the line.";
   if (drag || busy) return;
   if (!s.waiting.length) { qrows.clear(); ol.replaceChildren(el("li", "empty", "No one is waiting.")); return; }
   const keep = new Set(s.waiting.map((j) => j.name));
@@ -31892,10 +33593,12 @@ function renderQueue(s) {
     li.style.setProperty("--c", colorOf(j.owner));
     grip.setAttribute("aria-label", "Drag " + name + " to reorder (or arrow keys)");
     tools.children[0].setAttribute("aria-label", "Move " + name + " up"); tools.children[1].setAttribute("aria-label", "Move " + name + " down");
+    if (tools.children[2] && document.activeElement !== tools.children[2]) { tools.children[2].value = j.level || "normal"; tools.children[2].setAttribute("aria-label", "Priority of " + name); }
     const top = who(j), p = el("div", "because"), meta = el("div", "meta");
     p.append(el("b", null, "Why it waits: "), whyText(j));
     meta.append(el("span", null, "waiting " + mins(j.minutes)), el("span", null, "needs " + needs(j)));
     if (j.lane === "overnight") meta.append(el("span", null, "overnight lane"));
+    if (j.project) meta.append(el("span", null, "project " + j.project + ": " + cap(j.project_level || "normal")));
     if (j.priority) meta.append(el("span", null, "priority: " + j.priority));
     body.replaceChildren(top, el("p", "what", j.job), p, meta);
     if (ol.children[i] !== li) ol.insertBefore(li, ol.children[i] || null);
@@ -31942,30 +33645,236 @@ function send(moved) {   /* one request after the person stops moving things */
   busy = true; clearTimeout(sendT); send.moved = moved;
   sendT = setTimeout(async () => { await order([...$("queue").children].map((li) => li.dataset.key), send.moved, false); busy = false; tick(); }, 700);
 }
-async function order(keys, moved, again) {
+async function order(keys, moved, again, asked) {
   try {
     const r = await api("/api/order", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ keys, moved }) });
     const got = await r.json().catch(() => ({}));
+    if (r.status === 403 && got.error === "person" && !REMOTE && !asked) {   /* the first move asks once, then goes through */
+      if (await askReorder()) return order(keys, moved, again, true);
+      tick(); return;
+    }
     if (!r.ok && got.line && !again && got.line.includes(moved)) {   /* the line moved meanwhile: the same move on the fresh line, once */
       const i = keys.indexOf(moved), k = got.line.filter((x) => x !== moved), prev = k.indexOf(keys[i - 1]), next = k.indexOf(keys[i + 1]);
       const at = prev >= 0 ? prev + 1 : next >= 0 ? next : -1;
       if (at >= 0) { k.splice(at, 0, moved); return order(k, moved, true); }
     }
-    toast(r.ok ? got.done : got.error === "person" ? "To reorder, open Studio Lock reorder (see Let me reorder)." : cap(got.error || "that didn't work") + ".");
+    toast(r.ok ? got.done : got.error === "person" ? "Not moved: this page may not reorder yet. Click Let me reorder." : cap(got.error || "that didn't work") + ".");
     if (!r.ok) tick();
   } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
 }
 
-/* reordering: only the person's own reorder launch can let a page do it. That launch's console asks for the check
-   code this page shows; this button only says how */
-$("reorder-ask").addEventListener("click", () => {
-  const step = $("reorder-step");
-  if (CHECK) return showCheck();
-  step.textContent = step.textContent ? "" : "Open \"Studio Lock reorder\" from your Start menu, Applications or apps menu, or type " + CMD + " dashboard --open --reorder in your own terminal. It opens a page that shows two words; type them into that window.";
-});
+/* reordering, project priorities and the page's settings are the person's: one click. The page picks two words
+   (PAIR_TAG_WORDS) at the click and shows them; a Studio Lock box on the person's own screen names the same words and
+   asks Yes or No. Yes lets this page (this load only) do them until it closes or reloads; the change the person was
+   making then goes through. Only a computer with no screen at all (over SSH) falls back to the reorder console,
+   where they type its page's words (CHECK). */
+let asking = null, wantReorder = false;
+async function onScreen(route, body, m, what) {   /* asks the person with a Studio Lock box on their own screen: the answer's JSON after Yes, else null */
+  const pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
+  const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
+  m.replaceChildren("Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words ", el("strong", null, words), ".");
+  try {
+    const r = await post(route, Object.assign({}, body, { words })), d = await r.json().catch(() => ({}));
+    if (r.ok) { m.textContent = ""; return d; }
+    if (d.error === "no_screen") { if (d.how) m.replaceChildren((d.text || "No Studio Lock box can open on this computer's screen (no desktop session here, for example over SSH). Run this in your own terminal instead:") + " ", cmdBox(d.how, "the " + what + " command")); else m.textContent = d.text || "No Studio Lock box can open on this computer's screen (no desktop session here), so this page can't do it."; }
+    else m.textContent = d.error === "no" ? "Nothing changed: the box on your screen said No, or got no answer." : d.error === "cooldown" ? "Nothing changed: you said No a moment ago. Try again in " + d.seconds + " seconds." : d.error === "asking" ? "Nothing changed: another Studio Lock box is already open on your screen, and it isn't from this click. Click No there, then try again." : "Nothing changed. " + cap(d.text || d.error || "Is Studio Lock still running?");
+  } catch (e) { m.textContent = "Nothing changed. Is Studio Lock still running?"; }
+  return null;
+}
+function askReorder(say) {
+  if (CHECK) { showCheck(); return Promise.resolve(false); }
+  if (REMOTE) return Promise.resolve(false);
+  if (asking) return asking;
+  $("reorder-ask").disabled = true;
+  asking = (async () => {
+    try {
+      const d = await onScreen("/api/reorder/ask", {}, say || $("reorder-step"), "reorder");
+      if (d) { toast("Done: this page may make your changes until you close or reload it."); await tick(); return true; }
+      return false;
+    } finally { asking = null; $("reorder-ask").disabled = false; }
+  })();
+  return asking;
+}
+async function personDo(body, m, asked) {   /* one of the person's changes: the first one on a page asks with the box */
+  try {
+    const r = await post("/api/person", body), d = await r.json().catch(() => ({}));
+    if (r.status === 403 && d.error === "person" && !asked) {
+      if (await askReorder(m)) return personDo(body, m, true);
+      return false;
+    }
+    if (!r.ok) { m.textContent = "Not changed: " + cap(d.error || "that didn't work") + (/[.]$/.test(d.error || "") ? "" : "."); return false; }
+    m.textContent = ""; toast(cap(d.done)); tick(); loadRules(true); return true;
+  } catch (e) { m.textContent = "Not changed. Is Studio Lock still running?"; return false; }
+}
+async function phoneOn(m) {   /* Phone link on opens a port: its own box every time, like pairing */
+  const d = await onScreen("/api/act", { do: "phone_on" }, m, "phone link");
+  if (d) { m.textContent = ""; toast(cap(d.done)); tick(); }
+  loadRules(true);
+}
+$("reorder-ask").addEventListener("click", () => askReorder());
 function showCheck() {
   const step = $("reorder-step");
-  step.replaceChildren("To reorder, type this into the Studio Lock window: ", el("strong", null, CHECK), ". Only type it into a window you opened yourself, and don't reload this page.");
+  step.replaceChildren("This computer has no screen for a Studio Lock box, so type this into the Studio Lock reorder window: ", el("strong", null, CHECK), ". Only type it into a window you opened yourself, and don't reload this page.");
+}
+if (!REMOTE && location.hash === "#reorder") {   /* opened by the Studio Lock reorder shortcut: the line, ready */
+  history.replaceState(null, "", location.pathname + location.search);
+  wantReorder = true;
+  setTimeout(() => { $("reorder-box").hidden = false; $("h-queue").scrollIntoView({ block: "start" }); $("reorder-step").textContent = "Click Let me reorder, then Yes in the box on your screen."; $("reorder-ask").focus(); }, 300);
+}
+
+$("order-mode").addEventListener("click", () => personDo({ do: "priority", op: "mode", words: [$("order-mode").dataset.mode === "auto" ? "my-order" : "auto"] }, $("reorder-step")));
+
+/* "Your rules and settings": the person's priority rules, Studio Lock's settings, nudge suggestions and paused jobs */
+const KIND_WORD = { owners: "owner", types: "type", hours: "hours", jobs: "job" };
+const SETTING_SAYS = {
+  guard: ["Memory guard", { auto: "Auto: pauses (never stops) a growing job when memory runs critically short, and resumes it", ask: "Ask me: pauses, then waits for you here", off: "Off" }],
+  observe: ["Watch only", { on: "On: Studio Lock writes down what it would do and does nothing", off: "Off: Studio Lock acts" }],
+  width: ["Narrower starts", { on: "On: a job may start narrower when that lets it start sooner", off: "Off" }],
+  presence: ["Notice when I'm here", { on: "On: a bigger share is kept for you while you use the computer", off: "Off" }],
+  intake_routing: ["Use the AIs' own estimates", { on: "On: the AI Intake Form's estimates order the line", off: "Off: measured only" }],
+};
+let rulesLast = 0;
+function sel(choices, value, label, change) {
+  const x = el("select"); x.setAttribute("aria-label", label);
+  for (const [v, t] of choices) { const o = el("option", null, t); o.value = v; o.selected = String(v) === String(value); x.append(o); }
+  x.addEventListener("change", () => change(x.value));
+  return x;
+}
+async function loadRules(force) {
+  if (REMOTE || (!force && (!$("rules-box").open || Date.now() - rulesLast < 30000))) return;
+  rulesLast = Date.now();
+  let d;
+  try { const r = await api("/api/rules"); if (!r.ok) return; d = await r.json(); } catch (e) { return; }
+  const m = $("rules-msg"), lv = d.levels.map((x) => [x, cap(x)]);
+  $("rules-paused").replaceChildren(...d.paused.map((x) => {
+    const box = el("div", "paused"), b = el("div", "btns");
+    box.append(el("span", null, "Paused by the memory guard: " + x.owner + "'s " + x.job + (x.why ? " (" + x.why + ")" : "") + "."));
+    for (const [op, t, tip] of [["resume", "Resume", "Let it carry on now."], ["allow", "Always allow", "Resume it and never pause it again."], ["stop", "Stop it", "End this job for good."]]) {
+      const k = el("button", null, t); k.type = "button"; k.dataset.tip = tip;
+      k.addEventListener("click", () => {   /* Stop ends the job for good: a second click, on the button itself, says so */
+        if (op === "stop" && !k.dataset.sure) { k.dataset.sure = "1"; k.textContent = "Click again to stop it for good"; setTimeout(() => { delete k.dataset.sure; k.textContent = t; }, 6000); return; }
+        personDo({ do: "guard", op, id: x.hold }, m);
+      });
+      b.append(k);
+    }
+    box.append(b); return box;
+  }));
+  $("rules-offers").replaceChildren(...d.offers.map((o) => {
+    const box = el("div", "offer"), k = el("button", null, "Make it a rule");
+    box.append(el("span", null, "You moved " + o.kind + " " + o.first + "'s jobs ahead of " + o.then + "'s " + o.times + " times."));
+    k.type = "button"; k.dataset.tip = "Sets " + o.first + " to High, so its jobs go ahead without moving them by hand.";
+    k.addEventListener("click", () => personDo({ do: "priority", op: "set", words: [o.kind, o.first, "high"] }, m));
+    box.append(k); return box;
+  }));
+  const rows = [];
+  for (const kind of ["owners", "types", "hours", "jobs"]) for (const [k, v] of Object.entries(d[kind] || {})) rows.push([kind, k, v]);
+  list($("rules-list"), rows, ([kind, k, v]) => {
+    const li = el("li"), right = el("div", "btns"), rm = el("button", null, "Remove");
+    rm.type = "button"; rm.dataset.tip = "Takes this rule away (back to Normal).";
+    rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: [KIND_WORD[kind], k] }, m));
+    right.append(sel(lv, v, "Level for " + k, (x) => personDo({ do: "priority", op: "set", words: [KIND_WORD[kind], k, x] }, m)), rm);
+    li.append(el("span", "n", { owners: "Owner ", types: "Type ", hours: "Hours ", jobs: "Job " }[kind] + k), right);
+    return li;
+  }, "No rules yet. Project priorities are above.");
+  const st = [];
+  const rb = el("li"); rb.append(el("span", "n", "Jobs close to their ready-by time"), sel([["", "No rule"]].concat(lv), d.ready_by || "", "Ready-by level", (x) => personDo(x ? { do: "priority", op: "set", words: ["ready-by", x] } : { do: "priority", op: "clear", words: ["ready-by"] }, m)), el("span", "d", "A level for jobs within an hour of the time their agent said they must be ready.")); st.push(rb);
+  const sa = el("li"); sa.append(el("span", "n", "Start beside a stuck job"), sel([["off", "Never"], ["15", "After 15 min"], ["30", "After 30 min"], ["60", "After 1 hour"], ["120", "After 2 hours"]], d.stuck_after == null ? "off" : String(Math.round(d.stuck_after)), "Start beside a stuck job", (x) => personDo({ do: "priority", op: "stuck-after", words: [x] }, m)), el("span", "d", "Lets the next job start beside one that seems stuck for that long.")); st.push(sa);
+  for (const [name, [title, says]] of Object.entries(SETTING_SAYS)) {
+    if (!(name in d.settings)) continue;
+    const li = el("li"), v = d.settings[name] === "until" ? "on" : d.settings[name];
+    li.append(el("span", "n", title), sel(Object.keys(says).map((k) => [k, cap(k === "ask" ? "ask me" : k)]), v, title, (x) => personDo({ do: "setting", name, value: x }, m)), el("span", "d", says[v] || ""));
+    st.push(li);
+  }
+  if ("observe" in d.settings) {   /* watch only until a time, then Studio Lock acts by itself */
+    const li = el("li"), at = el("input"), go = el("button", null, "Watch only until"); at.type = "datetime-local"; at.setAttribute("aria-label", "Watch only until");
+    go.type = "button"; go.addEventListener("click", () => { if (!at.value) { m.textContent = "Pick a day and time first."; return; } personDo({ do: "setting", name: "observe", value: "until", until: new Date(at.value).toISOString() }, m); });
+    const right = el("div", "btns"); right.append(at, go);
+    li.append(el("span", "n", "Watch only until a time"), right, el("span", "d", d.observe_until ? "Now until " + new Date(d.observe_until).toLocaleString() + ", then Studio Lock acts by itself." : "Studio Lock writes down what it would do and acts by itself from that time."));
+    st.push(li);
+  }
+  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => x === "on" ? phoneOn(m) : personDo({ do: "phone", op: x }, m)), el("span", "d", "On: the phones you paired can see this computer, on your own network. Off: no port, nothing sent; paired phones are kept."));
+  st.push(ph);
+  for (const [k, gb] of Object.entries(d.sizes || {})) { const li = el("li"), rm = el("button", null, "Remove"); rm.type = "button"; rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: ["size", k] }, m)); li.append(el("span", "n", "Size pinned for " + k + ": " + gb + " GB"), rm); st.push(li); }
+  $("rules-settings").replaceChildren(...st);
+  $("pin-job").replaceChildren(...((snap && snap.waiting) || []).map((j) => { const o = el("option", null, j.owner + "'s " + j.job); o.value = j.name; return o; }));
+  $("pin-add").disabled = !$("pin-job").children.length;
+  list($("rules-devices"), (snap && snap.resources) || [], (r) => {
+    const li = el("li"), right = el("div", "btns"), why = el("input"), dn = el("button", null, r.down ? "Mark working" : "Mark down"), rm = el("button", null, "Remove");
+    why.placeholder = "why it's down"; why.setAttribute("aria-label", "Why " + r.name + " is down"); why.hidden = !!r.down;
+    dn.type = rm.type = "button";
+    dn.addEventListener("click", () => { if (!r.down && !why.value.trim()) { m.textContent = "Say why " + r.name + " is down first."; why.focus(); return; } personDo(r.down ? { do: "device", op: "up", name: r.name } : { do: "device", op: "down", name: r.name, why: why.value.trim() }, m); });
+    rm.addEventListener("click", () => personDo({ do: "device", op: "remove", name: r.name }, m));
+    right.append(why, dn, rm);
+    li.append(el("span", "n", r.name + (r.down ? " (down)" : "")), right, el("span", "d", r.down ? r.down : r.note || ""));
+    return li;
+  }, "No devices or tools yet. Studio Lock finds them by itself as agents book jobs; add one below.");
+  $("rule-level").replaceChildren(...lv.map(([v, t]) => { const o = el("option", null, t); o.value = v; o.selected = v === "high"; return o; }));
+  $("rule-type").replaceChildren(...d.types_known.map((t) => { const o = el("option", null, cap(t)); o.value = t; return o; }));
+}
+$("rules-box").addEventListener("toggle", () => loadRules(true));
+$("pin-add").addEventListener("click", () => { const g = Number($("pin-gb").value); if (!(g >= 0.1 && g <= 4096)) { $("rules-msg").textContent = "Give a memory size from 0.1 to 4096 GB."; return; } personDo({ do: "priority", op: "set", words: ["size", $("pin-job").value, String(g)] }, $("rules-msg")); });
+$("dev-add").addEventListener("click", () => { const n = $("dev-name").value.trim(), pr = $("dev-proc").value.trim(); if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$/.test(n)) { $("rules-msg").textContent = "A device's name is letters, numbers, dots, dashes or underscores."; return; } personDo(Object.assign({ do: "device", op: "add", name: n }, pr ? { process: pr } : {}), $("rules-msg")).then((ok) => { if (ok) { $("dev-name").value = ""; $("dev-proc").value = ""; } }); });
+$("rule-kind").addEventListener("change", () => { const t = $("rule-kind").value === "type"; $("rule-type").hidden = !t; $("rule-key").hidden = t; $("rule-key").placeholder = $("rule-kind").value === "hours" ? "for example 22-6" : "for example claude@app"; });
+$("rule-add").addEventListener("click", () => {
+  const kind = $("rule-kind").value, key = kind === "type" ? $("rule-type").value : $("rule-key").value.trim();
+  if (!key) { $("rules-msg").textContent = kind === "hours" ? "Type the hours, like 22-6." : "Type the owner's name, as the line shows it."; return; }
+  personDo({ do: "priority", op: "set", words: [kind, key, $("rule-level").value] }, $("rules-msg")).then((ok) => { if (ok) $("rule-key").value = ""; });
+});
+
+/* project priorities: each project that used Studio Lock lately, Normal unless the person changed it */
+let projLast = 0;
+async function loadProjects(force) {
+  if (REMOTE || (!force && Date.now() - projLast < 60000)) return;
+  projLast = Date.now();
+  try {
+    const r = await api("/api/projects"); if (!r.ok) return;
+    const d = await r.json(), box = $("proj-box");
+    box.hidden = !d.projects.length;
+    list($("proj-list"), d.projects, (x) => {
+      const li = el("li"), sel = el("select");
+      sel.setAttribute("aria-label", "Priority of " + x.name); sel.dataset.tip = "Low, Normal, High or Urgent for every job of " + x.name + ", whichever AI runs it.";
+      for (const lv of d.levels) { const o = el("option", null, cap(lv)); o.value = lv; o.selected = lv === x.level; sel.append(o); }
+      sel.addEventListener("change", () => setProject(x.name, sel.value, x.level, sel));
+      const nm = el("span", "n", x.name), d2 = el("span", "d", d.says[x.level] || "");
+      if (x.covers && x.covers.length) {   /* names the person combined into this one, each can be separated again */
+        const cv = el("span", "covers", "Also counts: ");
+        x.covers.forEach((c, i) => { const b = el("button", "linkish", c); b.type = "button"; b.dataset.tip = "Make " + c + " its own project again."; b.addEventListener("click", () => projCombine({ project: x.name, separate: c })); cv.append(i ? ", " : "", b); });
+        nm.append(cv);
+      }
+      const others = d.projects.filter((o) => o.name !== x.name);
+      if (others.length) {
+        const same = el("select", "same"); same.setAttribute("aria-label", "Same project as");
+        same.append(el("option", null, "Same project as..."));
+        for (const o of others) { const op = el("option", null, o.name); op.value = o.name; same.append(op); }
+        same.children[0].value = ""; same.dataset.tip = "Combine " + x.name + " into another name that is the same project. You can separate them again.";
+        same.addEventListener("change", () => { if (same.value) projCombine({ project: x.name, same_as: same.value }).then(() => { same.value = ""; }); });
+        d2.append(" ", same);
+      }
+      li.append(nm, sel, d2);
+      return li;
+    }, "No projects yet.");
+  } catch (e) { /* the dashboard is gone; the pulse says so */ }
+}
+async function projCombine(body, asked) {   /* "Same project as..." and its undo: the person's, like a level */
+  const m = $("proj-msg");
+  try {
+    const r = await post("/api/projects", body), d = await r.json().catch(() => ({}));
+    if (r.status === 403 && d.error === "person" && !asked) { if (await askReorder(m)) return projCombine(body, true); return; }
+    if (!r.ok) { m.textContent = "Not changed: " + (d.error || "that didn't work") + "."; return; }
+    m.textContent = ""; toast(d.done); loadProjects(true); tick(); if (insights) loadInsights();
+  } catch (e) { m.textContent = "Not changed. Is Studio Lock still running?"; }
+}
+async function setProject(name, level, was, sel, asked) {
+  const m = $("proj-msg");
+  try {
+    const r = await post("/api/projects", { project: name, level }), d = await r.json().catch(() => ({}));
+    if (r.status === 403 && d.error === "person" && !asked) {
+      if (await askReorder(m)) return setProject(name, level, was, sel, true);
+      sel.value = was; return;
+    }
+    if (!r.ok) { sel.value = was; m.textContent = "Not changed: " + (d.error || "that didn't work") + "."; return; }
+    m.textContent = ""; toast(d.done); loadProjects(true); tick();
+  } catch (e) { sel.value = was; m.textContent = "Not changed. Is Studio Lock still running?"; }
 }
 
 function row(text, detail, when, cls) {
@@ -31988,36 +33897,32 @@ const PAST = {
   up: (r) => [r.resource + " is working again", ""],
   ticket_canceled: (r) => [whoAi(r) + "'s \"" + r.job + "\" was canceled", ""],
 };
-const picked = new Map();
-function pickList(node, items, make, empty) {
+function actList(node, items, make, empty) {   /* one row per item, each with its own button (the box asks first) */
   node.replaceChildren();
   if (!items.length) { node.append(el("p", "empty", empty)); return; }
   for (const x of items) {
-    const [key, title, size, detail, todo] = make(x), lab = el("label", "pick"), box = el("input");
-    box.type = "checkbox"; box.checked = picked.has(key);
-    box.addEventListener("change", () => { if (box.checked) picked.set(key, [title, todo]); else picked.delete(key); renderPicked(); });
-    lab.append(box, el("span", "n", title), el("span", "s", size), el("span", "d", detail));
-    node.append(lab);
+    const [title, size, detail, label, tip, body, msgId, own] = make(x), row = el("div", "pick act");
+    let b = el("span", "s", "");   /* no button: its own command, or the person removes it themselves */
+    if (label) {
+      b = el("button", "btn", label); b.type = "button"; b.dataset.tip = tip;
+      b.addEventListener("click", async () => { b.disabled = true; const d = await onScreen("/api/act", body, $(msgId), label.toLowerCase()); b.disabled = false; if (d) { toast(d.done); loadCleanup(msgId === "disk-msg"); } });
+    }
+    row.append(el("span", "n", title), el("span", "s", size), b, el("span", "d", detail));
+    if (own) row.append(own);
+    node.append(row);
   }
-}
-function renderPicked() {
-  const out = $("picked"); out.replaceChildren();
-  $("picked-lede").textContent = picked.size ? "Run these yourself, in your own terminal or the program's own window. This page runs none of them." : "Pick items above. Their own commands show here, to run in your own terminal.";
-  const cmds = [];
-  for (const [title, todo] of picked.values()) { if (todo.cmd) cmds.push(todo.cmd); else out.append(el("p", "note", title + ": " + todo.text)); }
-  if (cmds.length) out.prepend(cmdBox(cmds.join("\n"), "the picked commands"));
 }
 async function loadCleanup(disk) {
   if (disk) { $("disk-go").disabled = true; $("disk-state").textContent = "Looking. This can take up to a minute..."; }
   try {
     const r = await api("/api/cleanup" + (disk ? "?disk=1" : "")); if (!r.ok) throw new Error(r.status);
     const c = await r.json();
-    pickList($("leaks"), c.leaks, (x) => ["p" + x.pid, x.what, x.memory_gb ? gb(x.memory_gb) : "", cap(x.class) + ", process " + x.pid + ": " + x.note, { text: "end process " + x.pid + " (" + x.note + ")" }], "Nothing left running that Studio Lock can see.");
+    actList($("leaks"), REMOTE ? [] : c.leaks, (x) => [x.what, x.memory_gb ? gb(x.memory_gb) : "", cap(x.class) + ", process " + x.pid + ": " + x.note, "Stop it", "Stops this program and the programs it started. A Studio Lock box on your screen asks first.", { do: "leftover", pid: x.pid }, "leaks-msg"], "Nothing left running that Studio Lock can see.");
     if (c.disk) {
       const items = (c.disk.items || []).filter((x) => x.kind !== "note");
       $("disk-free").textContent = c.disk.free_gb != null ? gb(c.disk.free_gb) + " free" : "";
       $("disk-state").textContent = items.length ? "Biggest first." : "";
-      pickList($("disk"), items, (x) => ["d" + x.path, x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : ""), x.command ? { cmd: x.command } : { text: "delete it yourself if nothing needs it" }], "Nothing found to reclaim.");
+      actList($("disk"), REMOTE ? [] : items, (x) => [x.path, (x.complete ? "" : "over ") + gb(x.gb), cap(x.kind) + (x.note ? ": " + x.note : "") + (x.trash ? "" : x.command ? ". Use its own command, so its tool keeps its records right:" : ". Remove it yourself if nothing needs it."), x.trash ? "Move to " + TRASH : null, "Moves it to the " + TRASH + ", where you can still restore it. Nothing is deleted for good. A Studio Lock box on your screen asks first.", { do: "trash", path: x.path }, "disk-msg", !x.trash && x.command ? cmdBox(x.command, "its own command") : null], "Nothing found to reclaim.");
     }
   } catch (e) { if (disk) $("disk-state").textContent = "That didn't work. Is Studio Lock still running?"; }
   if (disk) $("disk-go").disabled = false;
@@ -32029,19 +33934,26 @@ function render(s) {
   snap = s;
   $("host").textContent = s.host + ": " + s.machine.cores + " cores, " + gb(s.machine.memory_gb);
   $("locked").hidden = !s.lockdown;
+  if (REMOTE) { $("restore-btn").hidden = true; $("restore-msg").textContent = "Restore it on the computer's Studio Lock page."; }
   for (const btn of document.querySelectorAll(".modes button")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === s.mode.mode));
   if (view === "overview") renderOverview(s);
 }
 let gone = false;
+async function renewSession() {
+  try { const r = await api("/api/session"); if (r.ok) SESSION = (await r.json()).session; } catch (e) { /* tried again on the next tick */ }
+}
 async function tick() {
   if (REMOTE && !DEVICE) return;
   try {
     const r = await api("/api/status"); if (!r.ok) throw new Error(r.status);
-    render(await r.json()); lastOk = Date.now(); gone = false;
+    const s = await r.json();
+    if (!REMOTE && s.dashboard && s.dashboard.build && s.dashboard.build !== BUILD && !CHECK) { location.reload(); return; }   /* back on new code */
+    if (!REMOTE && s.dashboard && s.dashboard.session === false && !CHECK) await renewSession();   /* the page process started again */
+    render(s); lastOk = Date.now(); gone = false;
   } catch (e) { gone = e instanceof TypeError; /* keep the last picture; the pulse shows it's stale */ }
   const age = (Date.now() - lastOk) / 1000;
   $("pulse").className = "pulse" + (age > 15 ? " stale" : "");
-  $("updated").textContent = lastOk ? (age > 15 ? (gone ? "Closed: open Studio Lock again" : "Last update " + Math.round(age) + " s ago") : "Live") : "Waiting for data";
+  $("updated").textContent = lastOk ? (age > 15 ? (gone ? (age > 180 ? "Studio Lock isn't running. This page reconnects when it starts" : "Reconnecting...") : "Last update " + Math.round(age) + " s ago") : "Live") : "Waiting for data";
 }
 
 function show(v) {
@@ -32094,21 +34006,27 @@ function openPrefs() {
   draft = JSON.parse(JSON.stringify(SETTINGS));
   orderList($("pv"), VIEWS, "views"); orderList($("pc"), CARDS, "cards");
   $("d-" + draft.density).checked = true; $("t-" + draft.theme).checked = true; $("prefs-err").textContent = "";
+  ($("c-" + (draft.close_after || 0)) || $("c-0")).checked = true; $("close-box").hidden = REMOTE;
   $("prefs").showModal();
 }
 $("prefs-cancel").addEventListener("click", () => $("prefs").close());
 $("prefs-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const f = $("prefs-form");
-  const body = { views: draft.views, cards: draft.cards, density: f.density.value, theme: f.theme.value };
+  const body = { views: draft.views, cards: draft.cards, density: f.density.value, theme: f.theme.value, close_after: Number(f.close_after.value || 0) };
   if (!body.views.length) { $("prefs-err").textContent = "Keep at least one tab."; return; }
   if (REMOTE) {   /* a phone keeps its own look, in its own browser */
+    delete body.close_after;
     try { localStorage.setItem("studio-lock-look", JSON.stringify(body)); } catch (e) { /* the look still applies until the page reloads */ }
     Object.assign(SETTINGS, body); layout(); $("prefs").close(); toast("Saved on this phone."); return;
   }
   try {
-    const r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (r.status === 403) { $("prefs-err").textContent = "To change these, open Studio Lock reorder (see Let me reorder in the line on Overview)."; return; }
+    let r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (r.status === 403) {   /* the page's choices are the person's: one click, then saved without asking again */
+      if (!(await askReorder($("prefs-err")))) return;
+      r = await api("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      if (r.status === 403) { $("prefs-err").textContent = "Not saved: this page may not change these. Click Save to try again."; return; }
+    }
     if (!r.ok) throw new Error(r.status);
     Object.assign(SETTINGS, await r.json()); layout(); $("prefs").close(); toast("Saved on this computer.");
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
@@ -32134,7 +34052,7 @@ function modeRefused(r, d, mode) {
     : e === "asking" ? "A Studio Lock box is already asking on your screen. Answer it there."
     : e === "cooldown" ? "Not switched: you said No a moment ago. Try again in " + d.seconds + " seconds."
     : e === "changed" ? "Not switched: the mode changed while the box was asking. Try again."
-    : r.status === 409 ? "The glass is broken. Type " + CMD + " restore in your own terminal." : "That didn't work. Is Studio Lock still running?";
+    : r.status === 409 ? "The glass is broken. Click Restore at the top of the page first." : "That didn't work. Is Studio Lock still running?";
 }
 async function switchMode(mode, loosen) {
   hideModeBar();
@@ -32199,13 +34117,13 @@ function showPhone(p) {
   if (p.web) showWeb(p.web);
   $("pair").disabled = st === "asking" || st === "ready";
   $("phone-step").textContent = ({
-    asking: "Look at the terminal where you started the dashboard and type the word it shows" + (pairTag ? " (its question names this page: " + pairTag + ")" : "") + ". The code appears here only after that.",
+    asking: pa.where === "terminal" ? "No Studio Lock box can open on this screen: look at the terminal where you started the dashboard and type the word it shows" + (pairTag ? " (its question names this page: " + pairTag + ")" : "") + ". The code appears here only after that." : "Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words " + (pairTag || "this page shows") + ". The code appears here only after that.",
     canceled: "Canceled: two requests to pair came at once. Click Pair a phone to start again.",
     ready: pa.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." : "A phone is pairing now.",
     paired: "Paired: " + (pa.name || "a phone") + ", just now.",
     forgotten: "Forgotten. That phone can't connect any more.",
     expired: "The code expired unused. Pair a phone again for a new one.",
-    refused: "Not paired: " + (pa.why || "the terminal said no") + ".",
+    refused: "Not paired: " + (pa.why || "the answer was No") + ".",
   })[st] || "";
   pairedDevice = st === "paired" ? pa.device : null;
   $("not-mine").hidden = !pairedDevice;
@@ -32251,7 +34169,7 @@ function webDone(text) {
   $("web-msg").textContent = text; $("web-open").disabled = false;
 }
 $("web-open").addEventListener("click", async () => {
-  const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.reorder), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
+  const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.console), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
   const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
   $("web-open").disabled = true;
   if (proven) m.replaceChildren("Making a code...");
@@ -32323,7 +34241,6 @@ if (REMOTE) {
 let insDays = 7, insights = undefined, details = null, insBusy = false, insEver = false;
 const CAUSES = { memory: "Memory", processor: "Processor", graphics: "Graphics card", room: "Room on the bench", disk: "Disk space", queue: "Their turn in the line", overnight: "Waiting for the night", person: "You were using the PC", lockdown: "Lockdown", device_down: "A device was down", device_taken: "A device was in use", other: "Other reasons", unrecorded: "Reason not recorded" };
 const WOULD = { start: "start a job sooner", wait: "hold a job back", hold: "hold room for a blocked project", flex: "start a job narrower (--flex)", pause_other: "pause another job" };
-const REC_TITLES = { memory_waits_with_idle_processor: "Memory ran short while the processor had room", turn_waits_with_room: "Jobs waited for their turn while there was room", idle_hours_with_waiting_jobs: "Quiet hours while jobs waited", booked_far_above_use: "Jobs booked far more than they used" };
 const OUTSIDE_HEAVY = "Heavy load outside Studio Lock's measured jobs (includes claims and the agents' own tools)";
 const share = (x) => x == null ? "n/a" : Math.round(100 * x) + "%";
 const hrs = (h) => h == null ? "?" : fmt1(h) + " h";
@@ -32379,7 +34296,7 @@ function renderInsights() {
     const c = el("section", "card waiting-note"); c.append(el("strong", null, "Insights appear after a day of measurements"), el("p", null, "Jobs per day, busy and idle time, waits by cause, outside load, repeat work and the AI Intake Form show here once Studio Lock has measured a full day. Heat, booked against used, leftovers and disk space are below."));
     box.append(c); return;
   }
-  const I = insights, grid = el("div", "ins"), cap_ = I.capacity, w = I.waits, o = I.outside_load || {};
+  const I = insights, grid = el("div", "ins flow"), cap_ = I.capacity, w = I.waits, o = I.outside_load || {};
   /* jobs per day */
   const perDay = (I.jobs_per_day || []).slice(-31);
   if (perDay.length) {
@@ -32435,29 +34352,49 @@ function renderInsights() {
   }
   /* repeat work: information only */
   {
-    const rp = I.repeat_work || {}, c = card("Repeat work", "information only", "The same command on the same commit run more than once. Information only: the agents own their work, and Studio Lock never changes a job for it.");
+    const rp = I.repeat_work || {}, c = card("Repeat work", "information only", "The same command on the same commit run more than once. Information only: the agents own their work, and Studio Lock never changes a job for it."); c.classList.add("wide");
     c.append(el("p", "lede", "The same command on the same commit, run more than once. Information only: the agents own their work."));
     if (rp.groups) {
       const s2 = el("div", "split2");
       s2.append(stat("Extra runs", (rp.repeat_runs || 0).toLocaleString(), "of " + rp.groups + " commands, " + mins(rp.repeat_minutes) + " in all"), stat("Passed twice or more", String(rp.groups_passed_twice_or_more || 0), "commands that passed and ran again on the same commit"));
       const rows = (rp.top || []).map((r) => Object.assign({}, r, { __shown: r.runs + " runs", __sub: mins(r.repeat_minutes) + " again" }));
-      c.append(s2, bars(rows, (r) => r.cmd_key, (r) => r.repeat_minutes, (r) => "commit " + r.commit + ", passed " + r.passed + " of " + r.runs, () => "var(--o5)"));
+      const list = bars(rows, (r) => r.cmd_key, (r) => r.repeat_minutes, (r) => "commit " + r.commit + ", passed " + r.passed + " of " + r.runs, () => "var(--o5)"); list.classList.add("two");
+      c.append(s2, list);
     } else c.append(el("p", "empty", rp.runs_without_commit ? "Finished runs carry no commit yet, so repeat work can't be counted." : "No command ran twice on the same commit."));
     grid.append(c);
   }
   /* run size: information only */
   {
-    const rs = I.run_size || {}, c = card("Run size", "information only", "Which run lengths and memory sizes passed most often here, per project and tool. What this machine measured, never a rule.");
+    const rs = I.run_size || {}, c = card("Run size", "information only", "Which run lengths and memory sizes passed most often here, per project and tool. What this machine measured, never a rule."); c.classList.add("wide");
     const gs = (rs.groups || []).slice(0, 10);
-    if (gs.length) {
-      const t = el("table", "ho-tab"), tb = el("tbody");
-      for (const g of gs) { const tr = el("tr"); tr.append(el("td", null, g.project + " / " + g.tool + " (" + g.runs + ")"), el("td", null, g.sweet_spot.length.text)); tb.append(tr); }
-      t.append(tb); c.append(t);
-      const foot = [];
+    if (gs.length) {   /* one row per project and tool: how often each run length passed, the best band in green */
+      const BANDS = [["under_1_min", "< 1 min"], ["1_to_5_min", "1-5 min"], ["5_to_20_min", "5-20 min"], ["20_to_40_min", "20-40 min"], ["40_min_plus", "40+ min"]];
+      const used = BANDS.filter(([k]) => gs.some((g) => ((g.by_length || {})[k] || {}).runs));
+      const t = el("table", "ho-tab rs-tab"), head = el("thead"), hr = el("tr"), tb = el("tbody");
+      hr.append(el("th", null, "Project and tool"));
+      for (const [, lab] of used) hr.append(el("th", "num", lab));
+      head.append(hr); t.append(head, tb);
+      for (const g of gs) {
+        const tr = el("tr"), nm = el("td", null, g.project + " / " + g.tool), best = ((g.sweet_spot || {}).length || {}).band;
+        nm.append(el("small", null, g.runs + " runs"));
+        tr.append(nm);
+        for (const [k, lab] of used) {
+          const b = (g.by_length || {})[k] || {}, td = el("td", "num" + (k === best ? " best" : b.runs ? "" : " none"), b.runs ? Math.round(100 * (b.pass_rate || 0)) + "%" : "none");
+          td.dataset.l = lab; if (b.runs) td.append(el("small", null, b.runs + " runs")); if (k === best) td.dataset.tip = "The sweet spot: the length that passed most per hour of machine time here.";
+          tr.append(td);
+        }
+        tb.append(tr);
+      }
+      const wrap = el("div", "tabwrap"); wrap.append(t);
+      c.append(el("p", "lede", "How often runs of each length passed, per project and tool. Green: the sweet spot, once there are enough runs."), wrap);
+      const more = el("details", "more"), foot = [];
+      more.append(el("summary", null, "What this means, per project"));
+      for (const g of gs) if (((g.sweet_spot || {}).length || {}).text) foot.push(g.project + " / " + g.tool + ": " + g.sweet_spot.length.text);
       for (const [p, v] of ents(rs.loops)) if (v.loop_commits) foot.push(p + ": " + v.loop_commits + " commits run 5+ times, 5 min apart or less.");
       for (const x of (rs.trends || []).slice(0, 3)) foot.push(x.cmd_key + ": " + fmt1(x.first_half_median_minutes) + " then " + fmt1(x.second_half_median_minutes) + " min.");
       for (const x of (rs.context || []).slice(0, 3)) foot.push(cap(x.text) + ".");
-      for (const f of foot.concat("Agents: studio_lock insights --run-size.")) c.append(el("p", "note", f));
+      for (const f of foot) more.append(el("p", null, f));
+      if (foot.length) c.append(more);
     } else c.append(el("p", "empty", "No finished runs with a measured length yet."));
     grid.append(c);
   }
@@ -32465,28 +34402,75 @@ function renderInsights() {
   grid.append(intakeCard(I.intake || {}));
   if (I.notes && I.notes.length) { const n = el("div", "wide"); for (const x of I.notes) n.append(el("p", "note", x)); grid.append(n); }
   box.append(grid);
+  packFlow(grid);
 }
+function flowSplit(h, n) {   /* which column each card goes to: in reading order (down the first column, then the next) only while the columns still end within READ px of each other (or as level as any split can), else the most level split */
+  const k = h.length, READ = 60;
+  let best = null, bestSpread = Infinity, inOrder = null, orderSpread = Infinity;
+  const pick = new Array(k).fill(0), sums = new Array(n).fill(0);
+  const spread = () => Math.max(...sums) - Math.min(...sums);
+  const down = (i, c) => {   /* columns cut from the cards in their order */
+    if (c === n - 1) { let s = 0; for (let j = i; j < k; j++) { pick[j] = c; s += h[j]; } sums[c] = s; const sp = spread(); if (sp < orderSpread - 0.5) { orderSpread = sp; inOrder = pick.slice(); } sums[c] = 0; return; }
+    let s = 0;
+    for (let j = i; j <= k; j++) { sums[c] = s; down(j, c + 1); if (j < k) { pick[j] = c; s += h[j]; } }
+    sums[c] = 0;
+  };
+  down(0, 0);
+  if (k <= 9) {
+    sums.fill(0);
+    const walk = (i) => {
+      if (i === k) { const sp = spread(); if (sp < bestSpread - 0.5) { bestSpread = sp; best = pick.slice(); } return; }
+      for (let c = 0; c < n; c++) { if (c > 0 && sums[c] === 0 && sums[c - 1] === 0) break; pick[i] = c; sums[c] += h[i]; walk(i + 1); sums[c] -= h[i]; }
+    };
+    walk(0);
+  }
+  if (!best) { const s = new Array(n).fill(0); best = h.map((x) => { const c = s.indexOf(Math.min(...s)); s[c] += x; return c; }); bestSpread = Math.max(...s) - Math.min(...s); }
+  return inOrder && orderSpread <= Math.max(READ, bestSpread + 0.5) ? inOrder : best;
+}
+function packFlow(grid) {   /* the narrow cards into as many columns as fit (360 px or more, at most 3), in reading order only where the columns still end level (flowSplit) */
+  const cards = [...grid.querySelectorAll(":scope > *:not(.flow-cols), :scope > .flow-cols .flow-col > *")].filter((c) => !c.classList.contains("wide"));
+  const wide = [...grid.children].filter((c) => c.classList.contains("wide"));
+  const gap = parseFloat(getComputedStyle(grid).columnGap) || 22, w = grid.clientWidth;
+  const n = Math.max(1, Math.min(3, Math.floor((w + gap) / (360 + gap))));
+  grid.classList.remove("packed"); grid.replaceChildren(...cards, ...wide);
+  if (n < 2 || !w) return;
+  const row = el("div", "flow-cols"), cols = [];
+  for (let i = 0; i < n; i++) { const c = el("div", "flow-col"); cols.push(c); row.append(c); }
+  grid.classList.add("packed"); grid.replaceChildren(row, ...wide);
+  cols[0].append(...cards);   /* measured at the columns' own width, then split (flowSplit) */
+  const best = flowSplit(cards.map((c) => c.offsetHeight + gap), n);
+  cards.forEach((c, i) => cols[best[i]].append(c));
+}
+let packT = 0;
+addEventListener("resize", () => { clearTimeout(packT); packT = setTimeout(() => { if (view === "insights") for (const g of document.querySelectorAll(".ins.flow")) packFlow(g); }, 150); });
 function intakeCard(it) {
   const c = card("AI Intake Form", "what each AI said against what was measured", "How close each AI's own claims came to what Studio Lock measured, memory booked but not used, minutes each project was blocked, and what the Intake's routing would have done."); c.classList.add("wide");
   const acc = ents((it.estimate_accuracy || {}).by_agent), unused = it.booked_unused_gb_hours || {}, blocked = ents((it.blocked_minutes || {}).by_project);
   const would = ents(it.would), did = ents(it.did);
-  if (!acc.length && !unused.total && !blocked.length && !would.length && !did.length) { c.append(el("p", "empty", "No AI used the Intake Form in this window.")); return c; }
+  const layers = ents((it.estimate_accuracy || {}).by_layer);
+  if (!acc.length && !layers.length && !unused.total && !blocked.length && !would.length && !did.length && !it.runs_with_form) { c.append(el("p", "empty", "No AI used the Intake Form in this window.")); return c; }
   const parts = el("div", "ins");
   const sub = (title, tip) => { const s = el("div"), h = el("h3", "sub", title); if (tip) h.dataset.tip = tip; s.append(h); parts.append(s); return s; };
   /* estimate accuracy per AI */
   const a = sub("Estimate accuracy per AI", "Measured use over what each AI said (1.0x is exact). Claimed too low: runs that used more than the AI said.");
   if (acc.length) {
     const t = el("table", "ho-tab ai"), head = el("thead"), hr = el("tr"), tb = el("tbody");
-    for (const [x, cls] of [["AI"], ["Memory used vs said", "num"], ["Said too low", "num"], ["Time taken vs said", "num"]]) hr.append(el("th", cls || null, x));
+    const gpuCol = acc.some(([, v]) => v.gpu_claims);   /* graphics memory only where an AI said some */
+    for (const [x, cls] of [["AI"], ["Memory used vs said", "num"], ["Said too low", "num"], ["Time taken vs said", "num"]].concat(gpuCol ? [["Graphics memory vs said", "num"]] : [])) hr.append(el("th", cls || null, x));
     head.append(hr); t.append(head, tb);
     const ratio = (x, n) => x == null ? "no claims" : fmt1(x) + "x (" + n + (n === 1 ? " claim)" : " claims)");
     for (const [ai, v] of acc) {
       const tr = el("tr"), cell = (lab, text) => { const td = el("td", "num", text); td.dataset.l = lab; return td; };
       tr.append(el("td", null, ai), cell("Memory used vs said", ratio(v.mem_actual_to_claimed, v.mem_claims)), cell("Said too low", share(v.mem_claimed_under_share)), cell("Time taken vs said", ratio(v.minutes_actual_to_claimed, v.minutes_claims)));
+      if (gpuCol) tr.append(cell("Graphics memory vs said", ratio(v.gpu_actual_to_claimed, v.gpu_claims)));
       tb.append(tr);
     }
-    a.append(t);
-  } else a.append(el("p", "empty", "No AI gave its own memory or time yet."));
+    const wrap = el("div", "tabwrap"); wrap.append(t); a.append(wrap);
+  } else a.append(el("p", "empty", it.runs_with_form ? it.runs_with_form + (it.runs_with_form === 1 ? " run" : " runs") + " carried an AI's form, but none with a memory, time or graphics amount and a measurement to set it against yet." : "No AI gave its own memory or time yet."));
+  if (layers.length) {   /* Studio Lock's own estimates (intake_est) against the measured peak */
+    const LAYER = { blend: "Studio Lock's estimate", old: "the older estimate", learned: "learned from this job's runs", similar: "similar jobs", claim: "the AI's claim, corrected", form: "the AI's form" };
+    for (const [k, v] of layers) a.append(el("p", "note", cap(LAYER[k] || k.replace(/_/g, " ")) + " of memory: off by " + Math.round(v.median_error_pct) + "% typically, too low in " + share(v.under_share) + " of " + v.runs + " runs."));
+  }
   /* booked but unused */
   const u = sub("Booked but unused", "Memory booked but not used at its peak, times the hours it ran: a measure of how good the estimates are.");
   const ub = ents(unused.by_agent).map(([k, v]) => ({ name: k, v: v, __shown: fmt1(v) + " GB-h" }));
@@ -32505,23 +34489,41 @@ function intakeCard(it) {
   c.append(parts);
   return c;
 }
-function renderRecs() {
-  const ol = $("recs"), recs = insights ? (insights.recommendations || []).slice().sort((a, b) => a.rank - b.rank) : [];
+let recAll = false, recProject = "";
+function renderRecs() {   /* findings about the person's own projects, each with a root cause prompt for that project's AI */
+  const ol = $("recs"), all = insights ? (insights.recommendations || []).slice().sort((a, b) => a.rank - b.rank) : [];
+  const SHOWN = 8, mine = recProject ? all.filter((r) => r.project === recProject) : all, recs = recAll ? mine : mine.slice(0, SHOWN);
   const badge = document.querySelector('nav .v[data-v="recommendations"] b');
-  if (badge) badge.textContent = recs.length || "";
-  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ", biggest first by the minutes of waiting each one touches (they can overlap)." : "What Studio Lock could change in its own rules, ranked by what it measured.";
-  if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock ranks changes to its own rules by the size it measured. None yet: come back after a day of jobs.")); ol.replaceChildren(li); return; }
-  if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing to change: Studio Lock's rules look right for what it measured.")); return; }
+  if (badge) badge.textContent = Math.min(SHOWN, all.length) || "";
+  const projs = [...new Set(all.map((r) => r.project))].sort((a, b) => a.localeCompare(b));
+  $("rec-tools").hidden = projs.length < 2;
+  $("rec-project").replaceChildren(el("option", null, "All projects"), ...projs.map((p) => { const o = el("option", null, p); o.value = p; o.selected = p === recProject; return o; }));
+  $("rec-project").children[0].value = "";
+  $("rec-all").hidden = mine.length <= SHOWN || recAll;
+  $("rec-all").textContent = "Show all " + mine.length;
+  $("rec-range").textContent = insights ? "From what Studio Lock measured " + (insDays === 1 ? "in the last 24 hours" : "over the last " + insDays + " days") + ", biggest first by the machine time or memory each one touches." + (mine.length > recs.length ? " Showing the " + recs.length + " biggest of " + mine.length + "." : "") : "What Studio Lock measured about your projects, for your AI to check.";
+  if (!insights) { const li = el("li", "card waiting-note"); li.append(el("strong", null, "Recommendations appear after a day of measurements"), el("p", null, "Studio Lock looks for patterns in your projects' jobs once it has measured a day of them.")); ol.replaceChildren(li); return; }
+  if (!recs.length) { ol.replaceChildren(el("li", "empty", "Nothing for your AIs to check: no pattern in this window was big enough to show.")); return; }
   ol.replaceChildren(...recs.map((r) => {
     const li = el("li", "card rec"), head = el("div", "rec-head");
-    head.append(el("span", "rank", "#" + r.rank), el("span", "kind", "Studio Lock's own rules"));
-    const g = el("div", "rec-grid"), box = (cls, k, big, p) => { const x = el("div", cls); x.append(el("div", "k", k)); if (big) x.append(el("div", "big", big)); if (p) x.append(el("p", null, p)); return x; };
-    g.append(box("", "What we saw", null, r.measure), box("sug", "What Studio Lock could change", null, r.change), box("", "Measured size", mins(r.minutes) || "0 min", "of job waiting this touches"));
-    li.append(head, el("h3", null, REC_TITLES[r.id] || cap(String(r.id).replace(/_/g, " "))), g);
-    li.append(el("p", "foot", "A change to Studio Lock itself. Nothing changes from this page."));
+    head.append(el("span", "rank", "#" + r.rank), el("span", "kind", r.project + (r.who ? " / " + r.who : "")));
+    const g = el("div", "rec-grid two"), saw = el("div"), size = el("div"), facts = el("ul");
+    saw.append(el("div", "k", "What we saw"), el("p", null, r.saw));
+    for (const f of r.facts || []) facts.append(el("li", null, f));
+    if (r.beside) facts.append(el("li", null, "Also running then: " + r.beside));
+    size.append(el("div", "k", "Measured size"), el("div", "big", r.size), el("p", null, r.window), facts);
+    g.append(saw, size);
+    const pb = el("div", "prompt-box"), top = el("div", "prompt-top"), copyB = el("button", null, "Copy prompt");
+    copyB.type = "button"; copyB.dataset.tip = "Copies this prompt. Paste it into the AI agent that works on " + r.project + ".";
+    copyB.addEventListener("click", () => copy(r.prompt));
+    top.append(el("b", null, "Suggested prompt for " + r.project + "'s AI"), copyB);
+    pb.append(top, el("pre", null, r.prompt));
+    li.append(head, el("h3", null, r.title), g, pb);
     return li;
   }));
 }
+$("rec-all").addEventListener("click", () => { recAll = true; renderRecs(); });
+$("rec-project").addEventListener("change", () => { recProject = $("rec-project").value; renderRecs(); });
 function renderDetails() {
   const d = details, hc = $("heat-card"), bk = $("booked");
   if (!d) { hc.replaceChildren(el("p", "empty", "Not available: is Studio Lock still running?")); bk.replaceChildren(); return; }
@@ -32671,9 +34673,10 @@ pollPhone();
 layout();
 tips();
 tick();
+loadProjects(true);
 let n = 0;
 let hid = 0;
-setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); if ((view === "insights" || view === "recommendations") && ++n % 15 === 0) loadInsights(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
+setInterval(() => { if (document.hidden) { if (++hid % 75 === 0) api("/api/alive").catch(() => {}); return; } tick(); loadProjects(false); if ((view === "insights" || view === "recommendations") && ++n % 15 === 0) loadInsights(); }, 4000);   // a tab in the background asks only every 5 minutes, to keep its page open
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 </script>
 </body>
