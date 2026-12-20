@@ -7793,7 +7793,7 @@ def leftovers_now(cfg=None):
         return []
 
 
-READ_ONLY_STATUS = {"on": False, "error": None}   # `status`: a board it can't lock is still shown, read only
+READ_ONLY_STATUS = {"on": False, "error": None, "locked": False}   # `status`: a board it can't lock is still shown, read only
 
 
 def board_now():
@@ -7808,6 +7808,7 @@ def board_now():
             tidy(b)
             if json.dumps(b, sort_keys=True) != before:
                 save_board(b)
+        READ_ONLY_STATUS["locked"] = True
     except BoardError as e:
         if not READ_ONLY_STATUS["on"] or e.kind not in ("access", "stuck"):
             raise
@@ -7823,7 +7824,10 @@ def board_lock_report():
     out = dict(lock_state(lock))
     folder = os.path.dirname(os.path.abspath(board_path()))
     e = READ_ONLY_STATUS.get("error")
-    ok, why = (False, None) if e is not None and e.kind == "access" else folder_writable(folder)
+    if e is None and READ_ONLY_STATUS.get("locked"):
+        ok, why = True, None                            # board_now just took the lock there: no check file
+    else:
+        ok, why = (False, None) if e is not None and e.kind == "access" else folder_writable(folder)
     out["folder"] = folder
     out["can_write"] = ok
     if e is not None and e.kind == "access":
