@@ -16668,10 +16668,8 @@ def run_ticket(tid, command):
             code = _ticket_wsl(t, plan, command)
             if code is None:
                 plan = None                             # the Windows side can't start: book here, as `run` does
-            elif code == NO_ACCESS:                     # the Windows side can't write its folder: nothing ran
-                return _ticket_no_access(t, "the Windows side answered NO ACCESS (exit 77): Studio Lock there can't "
-                                            "write its folder; its own message names the folder and the fix")
-            elif code != BUSY:
+            elif code != BUSY:                          # a job's own exit (77 too: a Windows-side claim refused
+                #                                         for access already came back as None, and books here)
                 t.update(state="done" if code == 0 else "failed", exit_code=code, ended=iso())
                 save_ticket(t)
                 return 0
