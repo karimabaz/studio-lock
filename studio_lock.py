@@ -3351,6 +3351,8 @@ class BoardLock:
         deadline = time.time() + self.wait
         refused, last, saw = [], None, None             # refused: times this process may not make a file here;
         #                                                 saw: the last try found a lock file (a hand-off, not stuck)
+        streak = min(ACCESS_STREAK[1], max(0.0, self.wait) / 4)    # never longer than the caller's wait
+        final = False                                   # one last try after a refusal, once the wait ran out
         while True:
             tmp = self.path + ".new.%d.%s" % (os.getpid(), uuid.uuid4().hex[:6])
             try:
@@ -3361,8 +3363,8 @@ class BoardLock:
                 last, saw = e, None
                 if access_refused(e):
                     refused.append(time.time())
-                    if len(refused) >= ACCESS_STREAK[0] and refused[-1] - refused[0] >= ACCESS_STREAK[1]:
-                        self._check_access(e)           # raises when the folder itself refuses; else a moment's
+                    if len(refused) >= ACCESS_STREAK[0] and refused[-1] - refused[0] >= streak:
+                        self._check_access(e, deadline)     # raises when the folder itself refuses; else a moment's
                         refused = []                    # refusal, so it tries again
                 else:
                     refused = []
@@ -3399,17 +3401,28 @@ class BoardLock:
                         raise BoardError(disk_full_text(self.folder()), "disk")
                     last, saw = e, None                 # Windows: the lock pending delete, open elsewhere a moment
             if time.time() > deadline:
+                if last is not None and access_refused(last) and not final:
+                    final = True                        # a refusal that cleared during the checks gets its try
+                    continue
                 raise self._gave_up(last, saw)
             time.sleep(0.05)
 
     def folder(self):
         return os.path.dirname(os.path.abspath(self.path))
 
-    def _check_access(self, e):
+    def _check_access(self, e, deadline=None):
         """Raise BoardError("access") when this process can't make any file in the lock's folder (ACCESS_PROBES check
-        files over about 2.5 s, all refused): a write that is refused is never reported as a busy board, and a
-        refusal that clears within that time still takes the lock."""
-        for attempt in range(ACCESS_PROBES[0]):
+        files over about 2.5 s, all refused, or over what is left of the caller's wait when that is shorter, then a
+        single one when nothing is left): a write that is refused is never reported as a busy board, and a refusal
+        that clears within that time still takes the lock."""
+        n, now = ACCESS_PROBES[0], time.time()
+        span = (n - 1) * ACCESS_PROBES[1]
+        if deadline is not None:
+            span = min(span, max(0.0, deadline - now))
+        gap = span / (n - 1)
+        if gap <= 0.01:
+            n = 1
+        for attempt in range(n):
             ok, why = folder_writable(self.folder())
             if ok:
                 return
@@ -3417,8 +3430,8 @@ class BoardLock:
                 raise BoardError(disk_full_text(self.folder()), "disk")
             if not access_refused(why):
                 return
-            if attempt < ACCESS_PROBES[0] - 1:
-                time.sleep(ACCESS_PROBES[1])
+            if attempt < n - 1:
+                time.sleep(gap)
         log_event("board_unwritable", folder=self.folder(), error=type(why).__name__, project=project_of(),
                   agent=(agent_here() or (None,))[0])   # recorded only where the history can still be written
         raise BoardError(access_text(self.folder(), why or e), "access")
