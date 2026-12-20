@@ -3891,8 +3891,8 @@ def ask_person_on_screen(text, labels=None):
         except Exception:
             got[0] = None
         finally:
-            done.set()
-            ScreenAsk.give_back(ticket)
+            ScreenAsk.give_back(ticket)                 # closed before the answer goes out: a busy file written
+            done.set()                                  # after the answer is never taken for this box's own
     threading.Thread(target=run, daemon=True).start()
     if not done.wait(MODE_ASK_SECONDS + MODE_ASK_MARGIN):
         return False

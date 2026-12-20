@@ -232,6 +232,17 @@ class Review(ModeConfirm):
         self.assertEqual(self.post({"mode": "normal"})[0], 409)
         self.assertEqual(len(b.asked), 2)
 
+    def test_the_box_is_counted_closed_before_its_answer_goes_out(self):
+        self.box(say=False)
+        p = os.path.join(self.home, "mode-ask.busy")
+        for _ in range(20):                                       # a busy file written after the answer stays
+            self.assertIs(sl.ask_person_on_screen("Switch?"), False)
+            self.assertFalse(os.path.exists(p))
+            self.busy(until=time.time() + 60)
+            time.sleep(0.01)
+            self.assertTrue(os.path.exists(p))
+            os.remove(p)
+
     def test_a_busy_file_that_vanishes_while_looked_at(self):
         p = os.path.join(self.home, "mode-ask.busy")
         with open(p, "w") as f:
