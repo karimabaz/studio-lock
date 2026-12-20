@@ -3190,8 +3190,10 @@ def _outside(how="the way git is run"):
 
 
 SANDBOX_FIX = {
-    "codex": ("Codex's sandbox refuses it. Add %s to the sandbox's writable folders in the Codex config that applies "
-              "where Codex was opened: ~/.codex/config.toml (the person's `studio_lock setup` puts it there), or the "
+    "codex": ("Codex's sandbox refuses it. Add %s to writable_roots under [sandbox_workspace_write] (with a "
+              "permission profile instead: \"FOLDER\" = \"write\" under [permissions.NAME.filesystem]) in the Codex "
+              "config that applies where Codex was opened: ~/.codex/config.toml (the person's `studio_lock setup` "
+              "puts it there), or the "
               ".codex/config.toml of the folder Codex opened (Codex reads a project's .codex/config.toml only from "
               "the project's root down to that folder, and only in a trusted project), then start a new session." +
               _outside("through Codex's approval step, the way git is run")),
@@ -3199,7 +3201,8 @@ SANDBOX_FIX = {
                "settings (the person's `studio_lock setup` does this), then start a new session." +
                _outside("Claude Code asks first, in a prompt titled unsandboxed")),
     "antigravity": ("Antigravity's terminal sandbox refuses it. Add a write_file rule for %s to Antigravity's "
-                    "permissions." + _outside("Antigravity asks first")),
+                    "permissions (its terminal sandbox page: write_file rules mount a folder read-write)." +
+                    _outside("Antigravity asks first")),
     "gemini": ("Gemini CLI's sandbox refuses it. Mount %s read-write (SANDBOX_MOUNTS, for Docker or Podman) or use a "
                "Seatbelt profile that allows it (macOS)." + _outside()),
 }
