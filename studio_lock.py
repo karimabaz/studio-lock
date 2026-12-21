@@ -9785,8 +9785,9 @@ DASH_REMOTE_GET = ("/", "/index.html", "/api/status", "/api/history", "/api/why"
 DASH_REMOTE_POST = ("/api/mode", "/api/order", "/api/web/pair", "/api/web/forget")
 PHONE_WEB_QUESTION = ("Open Studio Lock on a phone?\n\nThe Studio Lock page that asked shows the words \"%s\". Click "
                       "Yes only if the page you just clicked Open on your phone on shows these same two words.\n\n"
-                      "The page then shows a code. A phone that scans it in the next 5 minutes can watch this computer "
-                      "and reorder the line, over your private Tailscale network.\n\nIf you didn't just click Open on "
+                      "The page then shows a code. One phone that scans it can watch this computer and reorder "
+                      "the line, over your private Tailscale network. Each code works once and for 5 minutes; the page "
+                      "shows a fresh one by itself until you close it or a phone pairs.\n\nIf you didn't just click Open on "
                       "your phone, or the words differ, click No.")
 
 
@@ -9841,6 +9842,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     web = getattr(phone, "web", None)
     pair_times = collections.deque()                    # the remote pairing trades of the last minute
     sessions = sessions if sessions is not None else DashSessions()
+    web_panel = {}                                      # the one page whose "Open on your phone" panel is open, and
+    #                                                     its pairing: {"page", "key", "id"} (in memory only)
     undo_rec = {}                                       # this page's last switch, for its Undo (never in a file)
 
     def keyed(headers):
@@ -10088,6 +10091,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(403, '{"error":"not_paired"}')
             elif self.path not in ("/api/mode", "/api/settings", "/api/order", "/api/phone/pair",
                                    "/api/phone/forget", "/api/phone/web", "/api/phone/web/forget",
+                                   "/api/phone/renew", "/api/phone/close",
                                    "/api/reorder/ask", "/api/projects", "/api/person", "/api/glass",
                                    "/api/act") or not keyed(self.headers):
                 return self.send(403, '{"error":"refused"}')
@@ -10114,6 +10118,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.remote_post(body)
             if self.path == "/api/phone/web":           # "Open on your phone": the person says yes first
                 return self.send(*self.web_pair(body))
+            if self.path in ("/api/phone/renew", "/api/phone/close"):   # that pairing's own page only
+                return self.send(*self.panel(body, self.path.endswith("renew")))
             if self.path == "/api/reorder/ask":         # "Let me reorder": the person says Yes in the box
                 return self.send(*self.reorder_ask(body))
             if self.path == "/api/projects":            # a project's priority (granted sessions only, above)
@@ -10134,7 +10140,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 if phone is None:
                     return self.send(404, '{"error":"not found"}')
                 if self.path == "/api/phone/pair":      # only asks: the yes is typed at this dashboard's terminal
-                    return self.send(200, json.dumps(phone.ask()))
+                    return self.send(200, json.dumps(phone.ask(self.page_session())))
                 gone = body.get("device") if isinstance(body, dict) else None   # "Not my phone? Forget it":
                 if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):      # asks for less, so the page may
                     return self.send(400, '{"error":"device is a paired phone\'s id"}')
@@ -10221,12 +10227,54 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             wp = phone_web_open_pairing(by)
             if wp is None:
                 return 409, json.dumps({"error": "too_many_phones", "text": PHONE_WEB_TEXT["too_many_phones"]})
+            web_panel.clear()                           # the newest code is the only one: an older panel is over
+            web_panel.update(page=self.page_session(), key=secrets.token_urlsafe(24), id=wp["id"])
+            return 200, json.dumps(self.web_code(addrs[0], wp))
+
+        def web_code(self, addr, wp):
+            """A phone's browser code for the page that asked: its link and QR code, and this pairing's own key."""
             if web is not None:
                 web.poke()
-            link = phone_web_link(addrs[0], wp["code"])
-            return 200, json.dumps({"link": link, "address": addrs[0], "seconds": PHONE_WEB_PAIR_SECONDS,
-                                    "qr": ["".join("1" if c else "0" for c in r) for r in qr_matrix(
-                                        link.encode("utf-8"))]})
+            link = phone_web_link(addr, wp["code"])
+            return {"link": link, "address": addr, "seconds": PHONE_WEB_PAIR_SECONDS, "pairing": web_panel.get("key"),
+                    "qr": ["".join("1" if c else "0" for c in r) for r in qr_matrix(link.encode("utf-8"))]}
+
+        def page_session(self):
+            """This page load's own session, or None when this server never gave it (or the page was stopped)."""
+            sid = self.headers.get("x-studio-session")
+            return sid if sessions.known(sid) else None
+
+        def panel(self, body, renew):
+            """An open pairing panel asks for its next code ({"kind": "web" or "link"}), or closes. Only the page the
+            person said Yes to can: it takes that page load's session and that pairing's own key, which only the
+            page's memory holds (the page's address and key, which a program could read, are not enough). It starts
+            nothing: no pairing open, no code."""
+            kind = body.get("kind") if isinstance(body, dict) and set(body) == {"kind"} else None
+            if kind not in ("web", "link"):
+                return 400, '{"error":"kind is web or link"}'
+            page, key = self.page_session(), str(self.headers.get("x-studio-pairing") or "")
+            no = 403, '{"error":"over","text":"That pairing is over. Click the button again for a new one."}'
+            if kind == "link":
+                ok = phone is not None and (phone.renew if renew else phone.close_panel)(page, key)
+                return (200, json.dumps(phone.view(key) if renew else {"closed": True})) if ok else no
+            mine = dict(web_panel)
+            if not (page and key and mine.get("page")) or not hmac.compare_digest(
+                    page.encode("utf-8"), mine["page"].encode("utf-8")) or not hmac.compare_digest(
+                    key.encode("utf-8"), mine["key"].encode("utf-8")):
+                return no
+            if not renew:
+                web_panel.clear()
+                phone_web_close_pairing(mine["id"])
+                return 200, '{"closed":true}'
+            addrs = phone_web_addresses()
+            wp = phone_web_renew_pairing(mine["id"]) if addrs else None
+            if wp is None:
+                return no
+            if web_panel.get("key") != mine["key"]:     # closed meanwhile
+                phone_web_close_pairing(wp["id"])
+                return no
+            web_panel["id"] = wp["id"]
+            return 200, json.dumps(self.web_code(addrs[0], wp))
 
         def act(self, body):
             """One of the person's one-off actions: {"do": "leftover", "pid"}, {"do": "trash", "path"} or {"do":
@@ -10239,6 +10287,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return 400, '{"error":"do is leftover (pid), trash (path), stop_job (hold) or phone_on, with the '\
                             'page\'s words"}'
             how = None
+            if do == "phone_on" and phone_unsupported_text():   # said before any box: a Yes couldn't turn it on
+                return 409, json.dumps({"error": "unsupported", "text": phone_unsupported_text()})
             if do == "phone_on":                        # it opens a port: its own box every time, like pairing
                 question, how = PHONE_ON_QUESTION % words, "%s phone on" % re.sub(r"^pythonw\b", "python", cmd)
             elif do == "leftover":
@@ -24713,6 +24763,8 @@ def qr_matrix(data, mask=None):
 PHONE_PORT = 47823
 PHONE_PROTOCOL = 1
 PHONE_PAIR_SECONDS = 600
+PAIR_RENEW_BEFORE = 90                    # a page's open pairing panel may ask for its next code this long before the
+                                          # old one ends (a browser wakes a tab in the background about once a minute)
 PHONE_MAX_DEVICES = 16
 PHONE_MAX_CONN = 8                        # finished handshakes at once (4 per address)
 PHONE_MAX_CONN_PER_IP = 4
@@ -24767,6 +24819,17 @@ def phone_support():
     except (ImportError, ValueError, AttributeError, OSError):
         return "Phone link needs Python 3.13 or newer, with TLS-PSK in its ssl module (this one has none)"
     return None
+
+
+def phone_unsupported_text():
+    """For the page, before anything is asked: why B7 Launcher can't pair here and what works instead, or None."""
+    why = phone_support()
+    if not why:
+        return None
+    here = "%d.%d" % sys.version_info[:2]
+    return "%s, and Studio Lock runs on Python %s here. Use Open on your phone instead: it shows this page in your " \
+           "phone's browser, needs no app, and works on this Python." % (
+               why.replace("Phone link needs", "Pairing B7 Launcher needs"), here)
 
 
 def phone_secret(label, *parts, key=None):
@@ -25731,6 +25794,33 @@ def phone_open_pairing(port=None):
     return dict(pa, port=port)
 
 
+def _pair_renewable(old, old_id):
+    """May this open code be followed by a fresh one? Only the newest, unused, and in its last PAIR_RENEW_BEFORE
+    seconds: never early (each code is short-lived), and never once it ended (a new pairing needs a new Yes)."""
+    return bool(old and old["id"] == old_id and not old["used"] and
+                0 < old["expires"] - time.time() <= PAIR_RENEW_BEFORE)
+
+
+def phone_renew_pairing(old_id):
+    """The next code of a pairing whose page still shows its panel (DashPhone.renew checked it), or None. It rides on
+    the Yes already given: it replaces that pairing's own code only, never turns Phone link back on, and keeps the
+    note of who turned it on, so it still turns off again if no phone pairs."""
+    pa = {"id": secrets.token_hex(8), "expires": int(time.time()) + PHONE_PAIR_SECONDS}
+
+    def go(d):
+        old = d.get("pairing")
+        if not d["on"] or not _pair_renewable(old, old_id):
+            return None
+        pa["turned_on"] = old["turned_on"]
+        d["pairing"] = pa
+        return d["port"]
+    port = change_phones(go)
+    if not port:
+        return None
+    log_event("phone", action="pairing_renewed", port=port)
+    return dict(pa, port=port)
+
+
 def phone_close_pairing(pairing_id):
     """End a pairing (it ran out, Ctrl+C, the dashboard stopped). If that pairing turned Phone link on and no phone is
     paired, Phone link turns off again."""
@@ -25894,8 +25984,36 @@ def phone_web_open_pairing(by="the person"):
     if not change_phones(go):
         return None
     log_event("phone", action="web_pairing_open")
-    audit("phone", "a code to open Studio Lock in a phone's browser, for 5 minutes", by=by)
+    audit("phone", "a code to open Studio Lock in a phone's browser, for 5 minutes (a fresh one while the page that "
+                   "asked keeps its panel open)", by=by)
     return dict(wp, code="%s.%s" % (wp["id"], phone_web_code_secret(wp)))
+
+
+def phone_web_renew_pairing(old_id):
+    """The next code after old_id's, for the page whose panel is still open (dashboard_server checked it), or None:
+    like phone_renew_pairing, for a phone's browser."""
+    wp = {"id": secrets.token_hex(8), "expires": int(time.time()) + PHONE_WEB_PAIR_SECONDS, "used": False}
+
+    def go(d):
+        if not _pair_renewable(d["web_pairing"], old_id) or len(d["browsers"]) >= PHONE_WEB_MAX:
+            return False
+        d["web_pairing"] = dict(wp)
+        return True
+    if not os.path.lexists(person_path("phones.json")) or not change_phones(go):
+        return None
+    log_event("phone", action="web_pairing_renewed")
+    return dict(wp, code="%s.%s" % (wp["id"], phone_web_code_secret(wp)))
+
+
+def phone_web_close_pairing(pairing_id):
+    """End a code nobody used (the page closed its panel, or went away)."""
+    def go(d):
+        if d["web_pairing"] and d["web_pairing"]["id"] == pairing_id and not d["web_pairing"]["used"]:
+            d["web_pairing"] = None
+            return True
+        return False
+    if os.path.lexists(person_path("phones.json")) and change_phones(go):
+        log_event("phone", action="web_pairing_closed")
 
 
 def phone_web_pair(code, name):
@@ -26172,7 +26290,8 @@ PAIR_TAG_WORDS = (("blue", "green", "orange", "purple", "red", "yellow", "silver
 PHONE_LINK_QUESTION = ("Pair a phone with Studio Lock (B7 Launcher)?\n\nThe Studio Lock page that asked shows the words "
                        "\"%s\". Click Yes only if the page you just clicked Pair a phone on shows these same two "
                        "words.\n\nYes turns on Phone link (this computer listens on your own network, encrypted) and "
-                       "shows a code that one phone may scan in the next 10 minutes.\n\nClick No if you didn't just "
+                       "shows a code for one phone. Each code works once and for 10 minutes; the page shows a fresh "
+                       "one by itself until you close it or a phone pairs.\n\nClick No if you didn't just "
                        "click Pair a phone, or the words differ.")
 
 
@@ -26180,7 +26299,13 @@ class DashPhone:
     """The dashboard's Phone link: its listener, and the "Pair a phone" flow (asking, refused, canceled, ready,
     paired, forgotten, expired). The page that asks gets a two-word tag, and the question at the terminal shows the
     same tag, so the person can tell which page asked. A second request while one is open cancels both: the person
-    starts again."""
+    starts again.
+
+    While that page keeps its pairing panel open it may ask for the next code shortly before the old one ends
+    (renew), as often as it takes: pairing never runs out on a person who is still setting up their phone. That
+    rides on the one Yes, so it takes what only that page holds, its page session and this pairing's own key (both in
+    its memory, in no file and on no screen), and it ends for good when the panel closes, the page goes away (the
+    last code then just runs out), a phone pairs, or anyone turns Phone link off."""
 
     def __init__(self, cfg_path):
         self.cfg_path = cfg_path
@@ -26188,6 +26313,7 @@ class DashPhone:
         self.web = PhoneWeb(cfg_path, "dashboard")       # a phone's own browser, on the private overlay network
         self.lock = threading.Lock()
         self.pairing, self.gen, self.flow_stop = {"state": None}, 0, threading.Event()
+        self.open = None                                 # the pairing whose code shows now (phone_open_pairing's)
 
     def start(self):
         self.host.start()
@@ -26213,8 +26339,59 @@ class DashPhone:
             except Exception:
                 pass
 
-    def ask(self):
-        """POST /api/phone/pair."""
+    def holds(self, page, session):
+        """Is this the page that asked for the pairing open now (self.lock is held)?"""
+        import hmac
+        p = self.pairing
+        return bool(page and session and p.get("page") and p.get("session")) and hmac.compare_digest(
+            str(page).encode("utf-8"), p["page"].encode("utf-8")) and hmac.compare_digest(
+            str(session).encode("utf-8"), p["session"].encode("utf-8"))
+
+    def renew(self, page, session):
+        """The page's panel is still open and its code ends soon: a fresh one. False when this isn't that page, or
+        that pairing is over (used, closed, run out, turned off)."""
+        with self.lock:
+            if self.pairing.get("state") != "ready" or not self.holds(page, session) or not self.open:
+                return False
+            gen, old = self.gen, self.open
+        cfg = load_config(config_path(self.cfg_path))
+        pa = phone_renew_pairing(old["id"])
+        if not pa:
+            return False
+        view = phone_pairing_view(cfg, pa)
+        with self.lock:
+            mine = self.current(gen) and self.pairing.get("state") == "ready"
+            if mine:
+                self.show(pa, view)
+        if not mine:                                    # closed or canceled meanwhile
+            phone_close_pairing(pa["id"])
+        return mine
+
+    def show(self, pa, view):
+        """This pairing's code is the one the page shows from now on (self.lock is held)."""
+        self.open = pa
+        self.pairing.update(state="ready", pairing_id=pa["id"], hosts=view["hosts"],
+                            qr=["".join("1" if c else "0" for c in r) for r in view["qr"]],
+                            expires=iso(datetime.datetime.fromtimestamp(pa["expires"]).astimezone()))
+
+    def close_panel(self, page, session):
+        """The person closed the panel, or left the page: the code ends now."""
+        with self.lock:
+            mine = self.pairing.get("state") in ("asking", "ready") and self.holds(page, session)
+        if mine:
+            self.close()
+            with self.lock:
+                self.pairing = {"state": "closed"}
+        return mine
+
+    def ask(self, page=None):
+        """POST /api/phone/pair. `page`: the asking page's own session, for the codes that follow the first."""
+        why = phone_unsupported_text()
+        if why:                                         # said at once: never a Yes for something that can't work
+            with self.lock:
+                if self.pairing.get("state") not in ("asking", "ready"):
+                    self.pairing = {"state": "refused", "why": why}
+            return dict(self.view(), session=None, tag=None)
         cancel, session, tag = None, None, None
         with self.lock:
             if self.pairing.get("state") in ("asking", "ready"):     # two requests at once: neither goes on
@@ -26227,7 +26404,7 @@ class DashPhone:
                 self.flow_stop = threading.Event()
                 session = secrets.token_urlsafe(24)    # this page's own key to its QR code (memory only)
                 tag = "%s %s" % (secrets.choice(PAIR_TAG_WORDS[0]), secrets.choice(PAIR_TAG_WORDS[1]))
-                self.pairing = {"state": "asking", "session": session, "tag": tag}
+                self.pairing = {"state": "asking", "session": session, "tag": tag, "page": page}
                 threading.Thread(target=self.flow, args=(self.gen, tag, self.flow_stop), daemon=True).start()
         if cancel:
             phone_close_pairing(cancel)
@@ -26267,7 +26444,8 @@ class DashPhone:
                             return
                         ok, no = person_confirms(
                             "the dashboard page showing \"%s\" asks to pair a phone: Phone link turns on (this "
-                            "computer listens on your own network) and a phone may pair in the next 10 minutes" % tag,
+                            "computer listens on your own network) and one phone may pair while that page keeps its "
+                            "pairing panel open (a fresh code every 10 minutes)" % tag,
                             does="turns on Phone link")
             with self.lock:
                 if not self.current(gen):
@@ -26283,12 +26461,17 @@ class DashPhone:
                 if not self.current(gen):
                     phone_close_pairing(pa["id"])
                     return
-                self.pairing.update(state="ready", pairing_id=pa["id"], hosts=view["hosts"],
-                                    qr=["".join("1" if c else "0" for c in r) for r in view["qr"]],
-                                    expires=iso(datetime.datetime.fromtimestamp(pa["expires"]).astimezone()))
+                self.show(pa, view)
             print(qr_text(view["qr"]), flush=True)
-            print("Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes.", flush=True)
-            new = phone_wait_paired(pa, before, stop=stop)
+            print("Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes; the page shows the next one.",
+                  flush=True)
+            while True:                                 # one code after another while the page's panel is open
+                new = phone_wait_paired(pa, before, stop=_Swapped(self, pa, stop))
+                with self.lock:
+                    after = self.open if self.current(gen) else pa
+                if new or stop.is_set() or after is pa:
+                    break
+                pa = after
             with self.lock:
                 mine = self.current(gen)
                 if mine:
@@ -26323,7 +26506,7 @@ class DashPhone:
         if live and session and p.get("session") and hmac.compare_digest(
                 str(session).encode("utf-8"), p["session"].encode("utf-8")):
             out["qr"] = p.get("qr")
-        return {"on": st["data"]["on"], "phones": len(st["data"]["devices"]), "support": phone_support(),
+        return {"on": st["data"]["on"], "phones": len(st["data"]["devices"]), "support": phone_unsupported_text(),
                 "pairing": out}
 
     def forget(self, device_id):
@@ -26333,6 +26516,15 @@ class DashPhone:
             if found and self.pairing.get("device") == device_id:
                 self.pairing["state"] = "forgotten"
         return found
+
+
+class _Swapped:
+    """What phone_wait_paired waits on: the flow was stopped, or its page got a fresh code after pa's."""
+    def __init__(self, dash, pa, stop):
+        self.dash, self.pa, self.stop = dash, pa, stop
+
+    def is_set(self):
+        return self.stop.is_set() or self.dash.open is not self.pa
 
 
 class PhoneWeb:
@@ -33883,9 +34075,9 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
       <div class="part" id="ph-web">
         <h3>Open on your phone</h3>
         <p id="web-line">See this page in your phone's browser, no app. Studio Lock opens nothing for it until you click.</p>
-        <div class="split"><button type="button" class="btn primary" id="web-open" data-tip="Shows a code to scan with your phone's camera. It works once, for 5 minutes, over your private Tailscale network only. A Studio Lock box on your screen asks you first.">Open on your phone</button></div>
+        <div class="split"><button type="button" class="btn primary" id="web-open" data-tip="Shows a code to scan with your phone's camera, over your private Tailscale network only. Each code works once, and a fresh one appears by itself while this is open. A Studio Lock box on your screen asks you first.">Open on your phone</button></div>
         <p class="note" id="web-msg" role="status" aria-live="polite"></p>
-        <div class="qrbox" id="web-qr-box" hidden><canvas id="web-qr" width="0" height="0" aria-label="QR code to scan with your phone's camera"></canvas><p class="note" id="web-step"></p><div id="web-link"></div></div>
+        <div class="qrbox" id="web-qr-box" hidden><canvas id="web-qr" width="0" height="0" aria-label="QR code to scan with your phone's camera"></canvas><p class="note" id="web-step"></p><div id="web-link"></div><button type="button" class="btn" id="web-close" data-tip="Close this and end its code now.">Close</button></div>
         <ul class="rows" id="web-phones"></ul>
       </div>
       <div class="part" id="ph-me" hidden>
@@ -33898,6 +34090,7 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
         <p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p>
         <div class="split"><button type="button" class="btn" id="pair" data-tip="Turn on Phone link and show a code to scan in B7 Launcher. A Studio Lock box on your screen asks you to click Yes first.">Pair a phone</button><button type="button" class="btn" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></div>
         <canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p class="note" id="phone-step" aria-live="polite"></p>
+        <button type="button" class="btn" id="pair-close" hidden data-tip="Close this and end its code now. Phone link turns off again if no phone is paired.">Close</button>
       </div>
     </section>
   </div>
@@ -34448,7 +34641,7 @@ async function loadRules(force) {
     li.append(el("span", "n", "Watch only until a time"), right, el("span", "d", d.observe_until ? "Now until " + new Date(d.observe_until).toLocaleString() + ", then Studio Lock acts by itself." : "Studio Lock writes down what it would do and acts by itself from that time."));
     st.push(li);
   }
-  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => x === "on" ? phoneOn(m) : personDo({ do: "phone", op: x }, m)), el("span", "d", "On: the phones you paired can see this computer, on your own network. Off: no port, nothing sent; paired phones are kept."));
+  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => x === "on" ? phoneOn(m) : personDo({ do: "phone", op: x }, m)), el("span", "d", lastPhone && lastPhone.support ? lastPhone.support : "On: the phones you paired can see this computer, on your own network. Off: no port, nothing sent; paired phones are kept."));
   st.push(ph);
   for (const [k, gb] of Object.entries(d.sizes || {})) { const li = el("li"), rm = el("button", null, "Remove"); rm.type = "button"; rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: ["size", k] }, m)); li.append(el("span", "n", "Size pinned for " + k + ": " + gb + " GB"), rm); st.push(li); }
   $("rules-settings").replaceChildren(...st);
@@ -34767,7 +34960,8 @@ function showPhone(p) {
   lastPhone = p;
   const pa = p.pairing || {};
   $("ph-link").hidden = REMOTE || !p.pairing;   /* no Phone link host in this page process */
-  $("phone-line").textContent = p.support ? p.support + "." : p.on ? "On: answering " + p.phones + (p.phones === 1 ? " paired phone" : " paired phones") + " on your own network, encrypted." : "Off. Studio Lock opens no port and sends nothing until you pair a phone.";
+  $("pair").hidden = !!p.support;   /* this Python can't: said here, before anything is asked */
+  $("phone-line").textContent = p.support ? p.support : p.on ? "On: answering " + p.phones + (p.phones === 1 ? " paired phone" : " paired phones") + " on your own network, encrypted." : "Off. Studio Lock opens no port and sends nothing until you pair a phone.";
   const st = pa.state;
   drawQr(st === "ready" ? pa.qr : null);
   if (p.web) showWeb(p.web);
@@ -34775,24 +34969,42 @@ function showPhone(p) {
   $("phone-step").textContent = ({
     asking: pa.where === "terminal" ? "No Studio Lock box can open on this screen: look at the terminal where you started the dashboard and type the word it shows" + (pairTag ? " (its question names this page: " + pairTag + ")" : "") + ". The code appears here only after that." : "Confirm on your screen: a Studio Lock box is asking. Click Yes only if it shows the words " + (pairTag || "this page shows") + ". The code appears here only after that.",
     canceled: "Canceled: two requests to pair came at once. Click Pair a phone to start again.",
-    ready: pa.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." : "A phone is pairing now.",
+    ready: pa.qr ? "Scan this in B7 Launcher (Connect to Studio Lock). Take your time: each code works once, and a fresh one appears here by itself until you close this." : "A phone is pairing now.",
+    closed: "Closed. That code no longer works.",
     paired: "Paired: " + (pa.name || "a phone") + ", just now.",
     forgotten: "Forgotten. That phone can't connect any more.",
-    expired: "The code expired unused. Pair a phone again for a new one.",
-    refused: "Not paired: " + (pa.why || "the answer was No") + ".",
+    expired: "That code is over and no phone paired. Click Pair a phone for a new one.",
+    refused: p.support ? "" : "Not paired: " + (pa.why || "the answer was No") + ".",
   })[st] || "";
   pairedDevice = st === "paired" ? pa.device : null;
   $("not-mine").hidden = !pairedDevice;
+  $("pair-close").hidden = !(st === "ready" && pa.qr);
+  if (st === "ready" && pa.qr && Date.parse(pa.expires) - Date.now() < RENEW_MS) renewLink();
   clearTimeout(phoneTimer);
   if (st === "asking" || st === "ready" || webOpen) phoneTimer = setTimeout(pollPhone, 1500);
+}
+/* An open pairing panel gets its next code by itself, shortly before the old one ends: with this page's own session
+   and that pairing's key, both only in this page's memory, on the Yes already given. Closing the panel, leaving the
+   page or a paired phone ends it. */
+const RENEW_MS = 80000, panelCall = (what, kind, key, more) => api("/api/phone/" + what, Object.assign({ method: "POST", headers: { "content-type": "application/json", "x-studio-pairing": key || "" }, body: JSON.stringify({ kind }) }, more || {}));
+let renewing = false;
+async function renewLink() {
+  if (renewing || !pairSession) return;
+  renewing = true;
+  try { const r = await panelCall("renew", "link", pairSession); if (r.ok) showPhone(await r.json()); } catch (e) { /* tried again on the next look, until the code ends */ } finally { renewing = false; }
 }
 async function pollPhone() {
   if (REMOTE) return;
   const h = { "x-studio-token": TOKEN }; if (pairSession) h["x-studio-pairing"] = pairSession;
   try { const r = await fetch("/api/phone", { cache: "no-store", headers: h }); if (r.ok) showPhone(await r.json()); } catch (e) { /* try again on the next tick */ }
 }
+$("pair-close").addEventListener("click", async () => {
+  const key = pairSession; pairSession = null;
+  try { await panelCall("close", "link", key); } catch (e) { /* the dashboard is gone, and its code with it */ }
+  pollPhone(); $("pair").focus();
+});
 $("pair").addEventListener("click", async () => {
-  try { const r = await fetch("/api/phone/pair", { method: "POST", headers: { "content-type": "application/json", "x-studio-token": TOKEN }, body: "{}" }); const p = await r.json(); pairSession = p.session || null; pairTag = p.tag || null; showPhone(p); } catch (e) { /* the dashboard is gone */ }
+  try { const r = await post("/api/phone/pair"); const p = await r.json(); pairSession = p.session || null; pairTag = p.tag || null; showPhone(p); } catch (e) { /* the dashboard is gone */ }
 });
 $("not-mine").addEventListener("click", async () => {
   if (!pairedDevice) return;
@@ -34800,7 +35012,7 @@ $("not-mine").addEventListener("click", async () => {
   pollPhone();
 });
 /* ---------- Open on your phone: a phone's own browser over the private overlay network (no app) ---------- */
-let webOpen = false, webUntil = 0, webBefore = null, webTimer = null;
+let webOpen = false, webUntil = 0, webBefore = null, webTimer = null, webKey = null, webRenewing = false;
 function showWeb(w) {
   if (REMOTE) return;
   const phones = w.phones || [];
@@ -34816,14 +35028,33 @@ function showWeb(w) {
     const fresh = phones.find((x) => !webBefore.has(x.id));
     if (fresh) { webDone("Paired: " + fresh.name + ", just now. Not your phone? Remove it below."); return; }
     if (w.code && w.code.used) { webDone("The code was used, but no new phone shows here. Remove any phone you don't know."); return; }
-    if (Date.now() > webUntil) webDone("The code expired unused. Click Open on your phone for a new one.");
+    if (Date.now() > webUntil) webDone("That code is over and no phone paired. Click Open on your phone for a new one.");
   }
 }
 function webDone(text) {
-  webOpen = false; clearInterval(webTimer);
+  webOpen = false; webKey = null; clearInterval(webTimer);
   $("web-qr-box").hidden = true; drawQr(null, $("web-qr")); $("web-link").replaceChildren();
   $("web-msg").textContent = text; $("web-open").disabled = false;
 }
+function webShow(d) {   /* a code, the first or a fresh one */
+  webKey = d.pairing || null; webUntil = Date.now() + (d.seconds || 300) * 1000;
+  drawQr(d.qr, $("web-qr")); $("web-qr-box").hidden = false;
+  $("web-link").replaceChildren(cmdBox(d.link, "the link for your phone"));
+}
+async function webRenew() {
+  if (webRenewing || !webOpen || !webKey || webUntil - Date.now() > RENEW_MS) return;
+  webRenewing = true;
+  try { const r = await panelCall("renew", "web", webKey); if (r.ok && webOpen) webShow(await r.json()); } catch (e) { /* tried again in a second, until the code ends */ } finally { webRenewing = false; }
+}
+$("web-close").addEventListener("click", async () => {
+  const key = webKey;
+  webDone("Closed. That code no longer works."); $("web-open").focus();
+  try { await panelCall("close", "web", key); } catch (e) { /* the dashboard is gone; the code ends by itself */ }
+});
+addEventListener("pagehide", () => {   /* the page goes away: its codes end now (or by themselves within minutes) */
+  if (webOpen && webKey) { panelCall("close", "web", webKey, { keepalive: true }).catch(() => {}); webDone(""); }
+  if (pairSession && lastPhone && ["asking", "ready"].includes((lastPhone.pairing || {}).state)) { panelCall("close", "link", pairSession, { keepalive: true }).catch(() => {}); pairSession = null; }
+});
 $("web-open").addEventListener("click", async () => {
   const m = $("web-msg"), proven = !!(snap && snap.dashboard && snap.dashboard.console), pick = (xs) => xs[crypto.getRandomValues(new Uint32Array(1))[0] % xs.length];
   const words = pick(PAIR_WORDS[0]) + " " + pick(PAIR_WORDS[1]);
@@ -34840,12 +35071,9 @@ $("web-open").addEventListener("click", async () => {
       return;
     }
     webBefore = new Set(((lastPhone && lastPhone.web && lastPhone.web.phones) || []).map((x) => x.id));
-    webOpen = true; webUntil = Date.now() + (d.seconds || 300) * 1000;
-    drawQr(d.qr, $("web-qr")); $("web-qr-box").hidden = false;
-    $("web-link").replaceChildren(cmdBox(d.link, "the link for your phone"));
-    m.textContent = "";
-    const left = () => { const s = Math.max(0, Math.round((webUntil - Date.now()) / 1000)); $("web-step").textContent = "Scan it with your phone's camera, with Tailscale on there too. It works once, for " + Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0") + " more. Only this page shows it."; if (!s && webOpen) pollPhone(); };
-    left(); clearInterval(webTimer); webTimer = setInterval(left, 1000);
+    webOpen = true; webShow(d); m.textContent = "";
+    $("web-step").textContent = "Scan it with your phone's camera, with Tailscale on there too. Take your time: each code works once, and a fresh one appears here by itself until you close this. Only this page shows it.";
+    clearInterval(webTimer); webTimer = setInterval(() => { webRenew(); if (Date.now() > webUntil) pollPhone(); }, 1000);
     pollPhone();
   } catch (e) { $("web-open").disabled = false; m.textContent = "That didn't work. Is Studio Lock still running?"; }
 });

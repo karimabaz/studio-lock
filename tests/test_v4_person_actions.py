@@ -196,6 +196,23 @@ class Acts(Click):
         self.assertEqual(stopped, [[FAKE_PID]])
         self.assertTrue(any("stopped codex@shop's 'gradle test'" in a.get("what", "") for a in self.lines("audit.jsonl")))
 
+    def phone_on_asks_its_own_box(self, mine):
+        with mock.patch.object(sl, "ask_on_screen", lambda *a, **k: None):  # no screen: the terminal command
+            code, got = self.act({"do": "phone_on"}, mine)
+        self.assertEqual((code, got["error"]), (403, "no_screen"))
+        self.assertTrue(got["how"].endswith(" phone on"))
+        b = self.box(say=False)
+        code, got = self.act({"do": "phone_on"}, mine)                     # its own box, every time
+        self.assertEqual((code, got["error"]), (403, "no"))
+        self.assertIn("Turn on Phone link?", b.asked[0][0])
+        self.assertIn('"red fox"', b.asked[0][0])
+        self.assertFalse(sl.load_phones()["data"]["on"])
+        os.remove(sl.path(sl.ScreenAsk.COOL))                             # the pause after a No
+        self.box(say=True)
+        code, got = self.act({"do": "phone_on"}, mine)                     # Yes, but no phone paired yet
+        self.assertEqual(code, 409)
+        self.assertIn("no phone is paired", got["error"])
+
     def test_the_rest_through_a_granted_page(self):
         self.board(queue=[waiting("a@one", "first", 300)])
         mine = self.session()
@@ -223,25 +240,14 @@ class Acts(Click):
             self.assertIn(x, whats)
         code, got = self.call("/api/person", {"do": "phone", "op": "on"}, mine)   # the grant never turns it on
         self.assertEqual((code, got["error"]), (403, "phone_on"))
-        with mock.patch.object(sl, "ask_on_screen", lambda *a, **k: None):  # no screen: the terminal command
-            code, got = self.act({"do": "phone_on"}, mine)
-        self.assertEqual((code, got["error"]), (403, "no_screen"))
-        self.assertTrue(got["how"].endswith(" phone on"))
         self.assertEqual(self.act({"do": "trash", "path": "x"}, mine)[0], 404)
-        b = self.box(say=False)
-        code, got = self.act({"do": "phone_on"}, mine)                     # its own box, every time
-        self.assertEqual((code, got["error"]), (403, "no"))
-        self.assertIn("Turn on Phone link?", b.asked[0][0])
-        self.assertIn('"red fox"', b.asked[0][0])
-        self.assertFalse(sl.load_phones()["data"]["on"])
-        os.remove(sl.path(sl.ScreenAsk.COOL))                             # the pause after a No
-        self.box(say=True)
-        code, got = self.act({"do": "phone_on"}, mine)                     # Yes, but no phone paired yet
-        self.assertEqual(code, 409)
-        if sys.version_info < (3, 13):                                    # it can't open its port on this Python
-            self.assertIn("Phone link needs Python 3.13 or newer", got["error"])
+        if sys.version_info < (3, 13):                                    # Phone link can't run on this Python: said
+            b = self.box(say=True)                                        # at once, before any box
+            code, got = self.act({"do": "phone_on"}, mine)
+            self.assertEqual((code, got["error"], b.asked), (409, "unsupported", []))
+            self.assertIn("needs Python 3.13 or newer", got["text"])
         else:
-            self.assertIn("no phone is paired", got["error"])
+            self.phone_on_asks_its_own_box(mine)
         self.assertFalse(sl.load_phones()["data"]["on"])
         self.assertEqual(self.act({"do": "phone_on", "op": "on"}, mine)[0], 400)
         self.assertEqual(self.call("/api/person", {"do": "setting", "name": "observe", "value": "until",
