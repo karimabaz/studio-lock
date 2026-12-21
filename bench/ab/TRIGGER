@@ -1,4 +1,5 @@
 # A push to claude/v4-ab-bench that changes this file starts one benchmark run (docs/AB-BENCHMARK.md).
 # mode: solo, learn, pilot or measured. orders: one runner per |, each a comma-separated list of arms, in order.
-mode=learn
-note=the learned history for the warm arm: each job alone, three times, through Studio Lock
+mode=measured
+orders=none,lock,lock-warm,serial,lock-warm,lock,none|lock-warm,lock,none,serial,none,lock,lock-warm|none,lock-warm,lock,serial,lock,lock-warm,none
+note=the measured set, exactly as docs/AB-BENCHMARK.md fixes it
