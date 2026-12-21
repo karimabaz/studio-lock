@@ -34251,6 +34251,9 @@ nav .gear { margin-left: auto; }
 .rulesbox summary { cursor: pointer; font-weight: 750; font-size: 16px; padding: 6px 0; min-height: 36px; }
 .rulesbox h3 { margin: 16px 0 4px; font-size: 15px; }
 .rulesbox .rows > li { align-items: center; }
+.rulesbox select, .rulesbox input { max-width: 100%; min-width: 0; }
+.rulesbox .rows input { font: inherit; font-size: 15px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); min-height: 36px; flex: 1 1 140px; }
+@media (max-width: 640px) { .rulesbox .rows > li:has(.btns input:not([hidden])) .btns { grid-column: 1 / -1; } }   /* a name keeps its line; its fields go under it */
 .rulesbox select, .addrule input, .qlevel { font: inherit; font-size: 15px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); min-height: 36px; }
 .rulesbox select, .qlevel { cursor: pointer; }
 .rulesbox .rows button, .offer button, .paused button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; padding: 4px 12px; min-height: 36px; cursor: pointer; font-weight: 650; font-size: 14px; }
@@ -34368,6 +34371,7 @@ nav.tabs.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 56px
 .phonecard canvas { background: #fff; border-radius: 10px; image-rendering: pixelated; max-width: 100%; height: auto; }
 .qrbox { display: grid; gap: 8px; justify-items: start; margin-top: 12px; }
 .qrbox .cmd { width: 100%; }
+#pair-close { margin-top: 10px; }
 .phonecard .rows { margin-top: 8px; }
 .phonecard .rows button { border: 1px solid var(--line); background: var(--surface); border-radius: 9px; padding: 4px 12px; min-height: 36px; cursor: pointer; font-weight: 650; font-size: 13px; }
 
