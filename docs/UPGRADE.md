@@ -95,7 +95,7 @@ The version starts with `4.0.0`. `status` shows what runs and waits, including j
 `setup` tells the agent tools on this computer about Studio Lock (a skill, instructions, and for Claude Code, Codex,
 Antigravity, Hermes Agent and OpenClaw a route hook that sends their heavy commands through Studio Lock; see
 [HOOKS.md](HOOKS.md)), installs the background service for your login only (no administrator), and adds the "Studio
-Lock", "Studio Lock reorder" and "Studio Lock bench" shortcuts. It shows every change first and prints how to undo
+Lock", "Studio Lock reorder" and "Studio Lock bench" shortcuts and a "Studio Lock" icon on your desktop. It shows every change first and prints how to undo
 it. Run it from your home folder, not from the folder that holds `studio_lock.py`: from there, setup doesn't let
 Codex's sandbox or Claude Code's sandbox write Studio Lock's folder. If you set `STUDIO_LOCK_V4_OWNERS`, set it before
 setup, so the background service gets the setting too.
@@ -117,8 +117,11 @@ python C:\StudioLock\studio_lock.py setup
 ```
 
 Without a terminal, double-clicking `studio_lock.py` does the same setup after you click Yes in the Studio Lock box,
-then opens the dashboard. A double-click usually starts it in the file's own folder, so it doesn't add Studio Lock's
-folder to Codex's or Claude Code's sandbox; if you use either, run setup from your home folder as above.
+then opens the dashboard. It lets Codex's and Claude Code's sandboxes write Studio Lock's folder too, wherever you opened
+it from, unless `studio_lock.py` sits inside a git project or a folder agents work in.
+
+If you only copied the file into place and never ran setup, there is no Start menu entry or desktop icon. Open the
+dashboard, then "Your rules and settings", "Setup on this computer", and click Add for each.
 
 The Studio Lock 3 rules you already gave your agents can stay; they keep working. [SETUP.md](SETUP.md) says what setup
 writes for each tool.
@@ -150,7 +153,8 @@ running. Do those, then run `revert-check` again.
 ### 2. Undo setup, while version 4 is still the file
 
 Only if you ran setup. It takes out only Studio Lock's own text from each file, the background service and the
-shortcuts, and leaves everything else as it was:
+shortcuts, and leaves everything else as it was. On the dashboard, click **Undo setup** under "Setup on this computer"
+(in "Your rules and settings"), or run:
 
 ```
 python3 ~/studio-lock/studio_lock.py setup --undo

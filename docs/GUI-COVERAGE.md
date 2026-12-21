@@ -1,4 +1,4 @@
-# What the person does, and where on the page (Dec 19, 2026)
+# What the person does, and where on the page (Dec 21, 2026)
 
 Karim, Dec 19: "get rid of this whole need to use terminal for anything... Everything is GUI and easy and polished."
 
@@ -36,7 +36,7 @@ through the page, its API or the commands.
 | Phone link on | `phone on` | Your rules and settings: Phone link | The box, each time (it opens a port) |
 | Phone link off | `phone off` | Your rules and settings: Phone link | Granted (anyone may ask for less from the terminal) |
 | Stop a program left running (cleanup) | the program's own command | Insights, Left running: Stop it (only programs Studio Lock lists as left behind; never a booked or running job's process) | The box, each time, naming the program |
-| Free disk space (cleanup) | delete it yourself | Insights, Space you could get back: Move to Recycle Bin (Trash on macOS and Linux); never deleted for good, and an item the trash can't take is left as it is. Items with their tool's own removal command (caches, worktrees, models) show that command to copy instead, and a model's manifest or the folder looked in is never moved | The box, each time, naming the item |
+| Free disk space (cleanup) | delete it yourself | Insights, Space you could get back: Move to Recycle Bin (Trash on macOS and Linux); never deleted for good: an item the trash can't keep (no Bin on the drive, too big, a network drive) is refused and left as it is, and "Moved" is said only once it was seen there. Items with their tool's own removal command (caches, worktrees, models) show that command to copy instead, and a model's manifest or the folder looked in is never moved | The box, each time, naming the item |
 | Stop one running job | (none; `ticket cancel` only cancels a waiting ticket) | Overview, Running: Stop this job (jobs Studio Lock started) | The box, each time, naming the job and project |
 | Narrower starts | `width on|off` | Your rules and settings | Granted |
 | Notice when I'm here | `presence on|off` | Your rules and settings | Granted |
@@ -47,8 +47,12 @@ through the page, its API or the commands.
 | Ask for less | `mode using|paused` | The switch at the top | The page's own confirm (anyone may ask for less) |
 | Break the glass | `break-glass` | Break the glass at the top | The box, each time |
 | Restore after a lockdown | `restore` | Restore, in the red banner | The box, each time |
-| A phone's browser | `phone web` | Overview, Your phone: Open on your phone | The box, each time |
-| Phone link (B7 Launcher) | `phone pair` | Overview, Your phone: Pair a phone | The box, each time (the dashboard's terminal only where no box can open) |
+| The Start menu entry (Applications, applications menu) | `setup` | Your rules and settings, Setup on this computer: Add, Fix or Remove | Granted |
+| The desktop icon | `setup` | Your rules and settings, Setup on this computer: Add, Fix or Remove | Granted |
+| Undo setup | `setup --undo` | Your rules and settings, Setup on this computer: Undo setup | The box, each time, naming the agent tools |
+| Link or unlink OpenClaw's plugin | `openclaw plugins install --link`, `enable`, `uninstall` | Your rules and settings, Setup on this computer (shown when setup made the plugin) | The box, each time, showing the commands |
+| A phone's browser | `phone web` | Overview, Your phone: Open on your phone (works on any Python 3.8 or newer) | The box, each time; fresh codes follow on that Yes while the panel is open |
+| Phone link (B7 Launcher) | `phone pair` | Overview, Your phone: Pair a phone (Python 3.13 or newer; an older one is told so before anything is asked) | The box, each time (the dashboard's terminal only where no box can open); fresh codes follow on that Yes while the panel is open |
 | Remove a phone | `phone forget` | Overview, Your phone: Remove | None needed (asks for less) |
 | Run the bench | `bench` | The "Studio Lock bench" shortcut | The box (the console's typed word only where no box can open) |
 | Look at history, insights, export | `history`, `insights`, `export` | History, Insights, Export everything | None needed (read only) |
@@ -58,13 +62,14 @@ through the page, its API or the commands.
 | Action | Terminal command | Why |
 |---|---|---|
 | Cancel another agent's waiting ticket | `ticket cancel ID` | It is an agent's own command for its own ticket; the person stops a running job with Stop this job, or everything with Break the glass. |
+| Go back to Studio Lock 3 | `revert-check`, then swap the file (docs/UPGRADE.md) | Not safe from this page: it is served by the file being replaced, it needs your own copy of version 3, and every running job and waiting ticket has to end first. |
 | First-time setup | `setup` (with `service install` and the shortcuts) | See "First run" in README: double-clicking studio_lock.py runs it where the system allows (below). |
 
 ### First-time setup without a terminal
 
 Double-clicking studio_lock.py (or running it with no command and no terminal) asks with the Studio Lock box, then
-runs the same setup as `setup --yes`: the agent tools' hooks for this user, the shortcuts, the background service for
-this user only (no administrator), and opens the dashboard.
+runs the same setup as `setup --yes`, from your home folder: the agent tools' hooks and sandbox folders for this user, the
+shortcuts and the desktop icon, the background service for this user only (no administrator), and opens the dashboard.
 
 - Windows: Python's installer associates .py files with the Python launcher; double-click works (a console flashes
   while setup runs). With pythonw.exe as the handler, nothing flashes.

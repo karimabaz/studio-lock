@@ -46,9 +46,9 @@ video encoders.
 
 ### The dashboard: always on, and everything you do is on it
 
-Open it with **Studio Lock** in your Start menu, in Applications in your home folder (Mac) or in your applications
-menu (Linux), or by double-clicking `studio_lock.py`. The first double-click sets Studio Lock up (see Install). No
-terminal window stays open.
+Open it with the **Studio Lock** icon on your desktop, in your Start menu, in Applications in your home folder (Mac) or
+in your applications menu (Linux), or by double-clicking `studio_lock.py`. The first double-click sets Studio Lock up
+(see Install). No terminal window stays open.
 
 - **Always on.** Once someone opens it, the page stays available while Studio Lock runs, only on this computer
   (127.0.0.1), and a tab you leave open keeps working after sleep, after you put a newer `studio_lock.py` in place
@@ -74,7 +74,8 @@ terminal window stays open.
   you can separate them again. Changing a level needs the same Yes as reordering.
 - **Your rules and settings**, under the line: priority rules for an owner, a type of job or hours of the day, the
   memory guard, watch only, narrower starts, the AIs' own estimates, pinned sizes, devices and tools, Phone link, and
-  jobs the memory guard paused (Resume, Always allow, Stop it).
+  jobs the memory guard paused (Resume, Always allow, Stop it). **Setup on this computer** there shows whether the
+  Start menu entry and the desktop icon exist and adds or removes them, links OpenClaw's plugin, and undoes setup.
 
 The four tabs:
 
@@ -85,8 +86,9 @@ The four tabs:
   booked against actually used, and heat and output (watch only). It fits the window: the cards flow into as many
   columns as fit (one on a phone, up to three on a wide screen), and tables scroll inside their card. **Left running**
   has Stop it for each program Studio Lock lists as left behind (never a booked or running job's process). **Space you
-  could get back** has Move to Recycle Bin (Trash on macOS and Linux) for each item: never deleted for good, and an
-  item the trash can't take is left as it is. Items with their tool's own removal command (caches, worktrees, models)
+  could get back** has Move to Recycle Bin (Trash on macOS and Linux) for each item: never deleted for good. What
+  the Recycle Bin wouldn't keep (no Bin on that drive, a Bin that is off, an item too big for it or for the room left,
+  paths too long, a network drive) is refused and left as it is, and "Moved" is said only once the item was seen there. Items with their tool's own removal command (caches, worktrees, models)
   show that command to copy instead. Each asks its own box, naming what it does.
 - **Recommendations:** what Studio Lock measured about your own projects and agents, biggest first: long runs that
   fail far more often than shorter ones, the same command run again and again on one commit, memory booked far above
@@ -99,8 +101,10 @@ The four tabs:
 - **History:** every job and decision, filtered by project, type and time, 50 to a page, with "Export everything" to
   a file on your computer.
 
-"Open on your phone" shows a QR code; your phone's browser opens the same dashboard over your private Tailscale
-network, no app needed. Without Tailscale it explains the setup instead and opens nothing.
+"Open on your phone" shows a QR code; your phone's browser opens the same dashboard over your own Tailscale network, at
+home or away, no app needed. Without Tailscale it explains the setup instead and opens nothing. The code never runs out
+on you: while the panel is open, a fresh one appears before the old one ends. Each code works once, and all of it ends
+when you close the panel, leave the page or a phone pairs.
 
 The switch at the top asks first. "I'm using it" and "Pause new jobs" ask on the page; going back to "Share it" gives
 agents more room, so it asks with the box on your screen. Break the glass (stop every job Studio Lock started and
@@ -138,8 +142,8 @@ unchanged: light commands, pipes, chains, loops and subshells. It never stops a 
 Windows it rewrites only programs that resolve to a real `.exe` for now. The hook never decides a permission, steps
 aside where your own Claude Code `deny` or `ask` rule or Codex `forbidden` or `prompt` rule matches the command, reads
 only the command, and lets the command run as it is if anything goes wrong. `STUDIO_LOCK_HOOK=note` or `=off` in the
-tool's environment turns it down. OpenClaw's hook is a plugin you link yourself with `openclaw plugins install
---link` (setup never edits OpenClaw's config). Each tool's format, limits and sources are in
+tool's environment turns it down. OpenClaw's hook is a plugin: click Link under "Setup on this computer" on the dashboard, and after
+your Yes Studio Lock runs OpenClaw's own commands (setup never edits OpenClaw's config). Each tool's format, limits and sources are in
 [docs/HOOKS.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/docs/HOOKS.md).
 
 ### Run size: which test and build runs pass on this machine
@@ -165,22 +169,28 @@ told not to retry and to tell you what it printed.
 ### Also new
 
 - **First run with no terminal.** Opening `studio_lock.py` with no command (a double-click) asks with the Studio Lock
-  box, sets Studio Lock up for you only (your agent tools' hooks, the shortcuts, the background service, no
-  administrator) and opens the dashboard; after that it just opens the dashboard. What setup did is written to
-  `first-run.log`.
+  box, sets Studio Lock up for you only (your agent tools' hooks and sandbox folders, the shortcuts, the background
+  service, no administrator) and opens the dashboard; after that it just opens the dashboard. What setup did is written
+  to `first-run.log`.
+- **Its own icon.** The Start menu entry and the desktop icon carry Studio Lock's own icon. On Windows the desktop is
+  found where it really is, also when OneDrive moved it.
 - **One-step setup with a clean undo.** `studio_lock setup` finds the agent tools on the computer, shows every change
   as a diff, and prints how to undo it, the route hook included. It also lets Codex's sandbox and Claude Code's optional sandbox write Studio
   Lock's shared folder, while your own settings sit in a private folder that setup keeps out of every sandbox.
 - **Which agent ran it.** The history records which AI tool ran each job (Claude Code, Codex, Antigravity, Cursor,
   Gemini CLI, GitHub Copilot, OpenCode, Amp, Cline and others), so you can compare waits, run times and failures by
-  agent and model.
+  agent and model. When neither the job nor the environment names the model or effort, those two fields come from the
+  tool's own settings file (Codex, Claude Code, Antigravity's CLI), and the history says so: `model_from` and
+  `effort_from` are `flag`, `env` or `settings`. A settings value may not be what that session is using. Unknown stays
+  blank.
 - **A background service** for your login only, with no admin rights.
 - **`studio_lock bench`** runs the same mock workload with and without Studio Lock on your computer and gives you a
   result card. It never turns Studio Lock off for your real agents. See [BENCH.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/BENCH.md).
 - **Heat and fan readings per job** (Windows for now), watch only: heat never changes whether a job runs.
 - **Dashboard integrations:** `report --format prometheus`, `report --out FILE`, and `/metrics` on the local page. See
   [INTEGRATE.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/INTEGRATE.md).
-- **Phone link** for B7 Launcher on Android, off until you turn it on (needs Python 3.13 or newer). See
+- **Phone link** for B7 Launcher on Android, off until you turn it on. It needs Python 3.13 or newer; on an older one the
+  page says so before asking anything, and "Open on your phone" works on any version. See
   [PHONE-LINK.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/PHONE-LINK.md).
 
 ## Version 4's rules are the default
@@ -207,9 +217,9 @@ of owners gives version 4's rules to those agents only.
   box. Where the file manager won't run scripts, or there is no zenity, run `python3 ~/studio-lock/studio_lock.py`
   once in a terminal instead.
 
-If you use Codex, or Claude Code with its sandbox on: a double-click usually starts Studio Lock in its own folder, and
-from there setup doesn't add Studio Lock's folder to those sandboxes. Run setup once from your home folder (below)
-to add it.
+If you use Codex, or Claude Code with its sandbox on, setup also lets those sandboxes write Studio Lock's shared folder.
+It leaves them alone when `studio_lock.py` sits inside a git project or a folder agents work in, and in a terminal when
+you run it from the folder that holds `studio_lock.py`: run it from your home folder.
 
 **In a terminal, or through your AI agent:** use a copy of `studio_lock.py` in its own folder, not a git clone (setup
 won't add sandbox folders for a file inside a git work tree, an agent's project or the folder setup runs in). From
@@ -230,6 +240,9 @@ keep working.
 
 ## Undo
 
+On the dashboard: "Your rules and settings", then "Setup on this computer", then **Undo setup**, and Yes in the Studio
+Lock box. Or in a terminal:
+
 ```
 python studio_lock.py setup --undo
 ```
@@ -244,6 +257,9 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
 - **Real Macs and real Linux machines.** Daily use is on one Windows PC. The automated test suite runs on Windows (x64
   and Arm), macOS on Apple silicon and Linux (x64 and Arm), but nobody has run version 4 on a real Mac or Linux setup
   yet. That's the main thing this beta is for.
+- **Moving an item to a real Recycle Bin on a real desktop.** The test suite moves test folders to the Recycle Bin on
+  Windows test machines, and the refusals are tested with stand-ins.
+- **Linking OpenClaw's plugin from the dashboard** was tested with a stand-in for OpenClaw, not the real program.
 - **The phone's browser link through a Windows firewall.** It hasn't been tried with Windows Firewall or other
   firewalls between the phone and the PC.
 - **NVIDIA DGX Spark and RTX Spark** are covered only by tests that feed Studio Lock their documented readings, not by
@@ -263,9 +279,8 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
   Studio Lock leaves it out there.
 - **Intel Macs aren't supported.** On a Mac, version 4 needs Apple silicon.
 - **A terminal is still needed for a few things:** the first run on a Mac without Python Launcher or a Linux desktop
-  that won't run scripts, `setup --undo`, going back to Studio Lock 3 (docs/UPGRADE.md), `STUDIO_LOCK_V4_OWNERS`, and
-  linking OpenClaw's hook plugin (`openclaw plugins install --link`). On a computer with no desktop session, every
-  confirmation is a typed word in a terminal.
+  that won't run scripts, going back to Studio Lock 3 (docs/UPGRADE.md), and `STUDIO_LOCK_V4_OWNERS`. On a computer with
+  no desktop session, every confirmation is a typed word in a terminal.
 - **Claude Code has no sandbox on native Windows**, so there setup adds only deny rules for Studio Lock's private
   folders; they keep Claude Code's edit tools out but don't hold back a command it runs.
 - **The route hook leaves some things alone:** programs you add in `catalog.json` (`studio_lock run` still knows
@@ -292,7 +307,7 @@ anywhere, so read anything you paste first and share only what you're comfortabl
   someone asks for the dashboard and then stays open while Studio Lock runs, unless you pick "Close the dashboard when
   I'm not using it" in Customize.
 - **The phone's browser view** listens only on this computer's private Tailscale address, only after you pair a phone
-  or press the button, and every request needs that phone's own key. **Phone link** is off until you turn it on,
+  or press the button, and every request needs that phone's own key. Away from home it travels over your own Tailscale. **Phone link** is off until you turn it on,
   answers only your own networks' addresses, and is encrypted with a key only your paired phone and your computer have.
 - **It never reads or stores agent tokens, API keys or model traffic.** The route hook reads only the command, never
   the prompt, chat or transcript some tools send along with it. Job names and commands it keeps are redacted
@@ -307,7 +322,9 @@ anywhere, so read anything you paste first and share only what you're comfortabl
   `studio_lock break-glass` in your own terminal, with a typed word). The one exception is cleanup: a program that a
   finished job started and left running is stopped only once it has sat idle for 15 minutes.
 - **Cleanup never deletes files.** Space you could get back goes to the Recycle Bin or Trash, after your Yes, and can
-  be restored from there.
+  be restored from there, or it stays where it is.
+- **It never reads a sign-in file.** For the model and effort it reads two named fields of the agent tool's settings file
+  and keeps nothing else from it.
 - **No admin rights.** Setup and the background service run for your login only.
 
 Free and open source under the Apache License 2.0. Studio Lock by B7. Copyright B7 Collective LLC.

@@ -32,8 +32,8 @@ You need Python 3.8 or newer. No terminal on Windows; on Mac and Linux it depend
 
 - **Windows:** 1. Install Python from python.org (its installer makes .py files open with Python). 2. Download
   `studio_lock.py` into a folder of its own, such as `C:\StudioLock`. 3. Double-click it and click Yes in the Studio
-  Lock box. A console window flashes while it sets itself up for you only (your agent tools' hooks, the Start menu
-  shortcuts, the background service, no administrator), then the dashboard opens.
+  Lock box. A console window flashes while it sets itself up for you only (your agent tools' hooks, a Start menu
+  entry and a desktop icon, the background service, no administrator), then the dashboard opens.
 - **Mac:** 1. Install Python from python.org (it brings Python Launcher). 2. Download `studio_lock.py` into
   `studio-lock` in your home folder. 3. Right-click it, Open With, Python Launcher, then click Yes in the box. If
   Python Launcher isn't there, run `python3 ~/studio-lock/studio_lock.py` once in Terminal instead.
@@ -42,13 +42,13 @@ You need Python 3.8 or newer. No terminal on Windows; on Mac and Linux it depend
   program, then open it (choose Run if your file manager asks) and click Yes in the box. Where the file manager won't
   run scripts, run `python3 ~/studio-lock/studio_lock.py` once in a terminal instead.
 
-After that, open the dashboard with **Studio Lock** in your Start menu, in Applications in your home folder (Mac) or in
-your applications menu (Linux), or double-click `studio_lock.py` again. Everything you do from then on is on the
+After that, open the dashboard with the **Studio Lock** icon on your desktop, in your Start menu, in Applications in
+your home folder (Mac) or in your applications menu (Linux), or double-click `studio_lock.py` again. Everything you do from then on is on the
 dashboard ([docs/GUI-COVERAGE.md](docs/GUI-COVERAGE.md) lists every action and where it is).
 
-If you use Codex, or Claude Code with its sandbox on: a double-click usually starts Studio Lock in its own folder, and
-from there setup doesn't add Studio Lock's folder to those sandboxes. If an agent then answers NO ACCESS (exit 77), it
-names the fix; or run setup once from your home folder as below.
+If you use Codex, or Claude Code with its sandbox on, setup also lets those sandboxes write Studio Lock's shared folder,
+so their agents can book. It leaves them alone when `studio_lock.py` sits inside a git project or a folder agents work
+in; an agent there answers NO ACCESS (exit 77) and names the fix.
 
 <p align="center"><img src="docs/screenshots/v4-reorder-click/1-overview-1280-light-after.png" alt="The dashboard's line: three waiting jobs in the order they start, each with why it waits and a Low, Normal, High or Urgent menu, the Let me reorder button asking you to click Yes in the box on your screen, and the Project priorities list" width="480"></p>
 
@@ -126,14 +126,15 @@ starts the background service for your login only and adds the shortcuts. `setup
 - **Insights** fits the window: its cards flow into as many columns as fit, one on a phone and up to three on a wide
   screen. It shows jobs per day, busy against idle, waits by cause, booked against used, heat (watch only), programs
   left running (Stop it) and space you could get back (Move to Recycle Bin, or Trash on Mac and Linux: never deleted
-  for good, and you can restore it from there). Each of these asks with the box first.
+  for good, and you can restore it from there; what the Bin can't keep is left where it is). Each of these asks with the box first.
 - **Recommendations:** what Studio Lock measured about your own projects (long runs that fail far more often, the same
   command run again and again on one commit, memory booked far above use, programs left running, tests that fail more
   when the computer is busy), biggest first, each with a prompt to copy into that project's AI. The cause is a
   suggestion for your AI to check, not a certainty. Studio Lock's own settings never change from this tab.
 - **History:** every job and decision, filtered, 50 to a page, with "Export everything".
 
-Your phone's browser can open the same page over your private Tailscale network ("Open on your phone"). Where no box
+Your phone's browser can open the same page over your own Tailscale network, at home or away ("Open on your phone").
+Take your time with the code: while its panel is open, a fresh one appears before the old one ends. Where no box
 can open (a computer with no desktop session: a headless machine, or only SSH), the page says so and shows the command
 to run instead. More in [DASHBOARD.md](DASHBOARD.md).
 

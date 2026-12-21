@@ -12,7 +12,8 @@ browser over your private Tailscale network, with no protocol to implement: see 
 
 - **Off by default.** While Phone link is off, Studio Lock opens no port and sends nothing. Only the person at the
   computer turns it on: `studio_lock phone pair` in their own terminal, or "Pair a phone" on the dashboard, which asks
-  for a word typed back at the terminal where the dashboard was started. Both are refused inside an agent.
+  with a Studio Lock box on their own screen (or, where no box can open, for a word typed back at the terminal where the
+  dashboard was started). Both are refused inside an agent.
 - **Only listening, never calling out.** No relay, no cloud, no B7 server, no account. Studio Lock answers
   connections and discovery probes; it never starts a connection.
 - **Your own network only.** It answers addresses on your own networks (below) and closes anything else before
@@ -26,7 +27,8 @@ browser over your private Tailscale network, with no protocol to implement: see 
 ## Requirements on the computer
 
 Python 3.13 or newer with TLS-PSK in its `ssl` module (every python.org build and the usual Linux packages).
-On older Python, `phone pair`, `phone on` and `phone serve` print `Phone link needs Python 3.13 or newer` and
+On older Python the dashboard's "Pair a phone" says so before asking anything and points to "Open on your phone", which
+works on 3.8 and newer; `phone pair`, `phone on` and `phone serve` print `Phone link needs Python 3.13 or newer` and
 everything else in Studio Lock keeps working on 3.8 and newer.
 
 Phone link answers while one of these runs on the computer: the dashboard, the background service
@@ -72,7 +74,8 @@ doesn't know, and must refuse a URI whose `v` it doesn't support.
 | `s` | base64url (RFC 4648 section 5) **without padding**, exactly 43 characters | The 32-byte pairing secret. Use it once, as the TLS-PSK key of the pairing connection, then forget it. |
 | `i` | `slp1:p:` followed by exactly 16 lowercase hex characters | The TLS-PSK identity of the pairing connection, used as is. |
 
-The code works once and for 10 minutes. Treat it like a password: never log it, never upload it.
+The code works once and for 10 minutes. On the dashboard a fresh code, with a new `i` and `s`, takes its place shortly
+before that while the page's pairing panel stays open; only the newest works. Treat it like a password: never log it, never upload it.
 
 Worked example (this exact string is checked by the tests; the secret is the bytes 0x00 to 0x1f):
 
@@ -170,8 +173,11 @@ A pairing that turned Phone link on, and ends with no phone paired, turns it off
 the `phone pair` command or the dashboard that opened it stops. A used code is kept 35 seconds past its end, so a
 phone still inside its 30 seconds can finish.
 
-On the dashboard, the page that clicks "Pair a phone" shows two words (for example "blue owl"), and the question at the
-terminal names the page with the same two words. A second request to pair while one is open cancels both, closes
+On the dashboard, the page that clicks "Pair a phone" shows two words (for example "blue owl"), and the question (the
+Studio Lock box, or the terminal's) names the page with the same two words. While that page keeps its panel open it gets
+the next code by itself in the last 90 seconds of the old one, on that one Yes: only with the page load's own session
+and that pairing's own key, both only in the page's memory. It ends when the panel closes, the page goes away, a phone
+pairs or Phone link is turned off. A second request to pair while one is open cancels both, closes
 any code already shown, and the page says to start again.
 
 ## Messages

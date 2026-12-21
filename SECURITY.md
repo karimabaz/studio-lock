@@ -15,7 +15,10 @@ reach you privately. Every report is credited in the changelog unless you ask us
   and only with phones you pair. With neither, the only thing that listens is the dashboard, on 127.0.0.1.
 - **No accounts, no cloud, no telemetry.** Studio Lock never starts a network connection. It has no B7 server to talk
   to and no relay.
-- **It never stops a job on its own**, and it never reads or stores agent tokens, API keys or model traffic. Job names
+- **It never stops a job on its own**, and it never reads or stores agent tokens, API keys or model traffic. When a job
+  doesn't say which model and effort it runs on, Studio Lock looks in the agent tool's own settings file (Codex's
+  config.toml, Claude Code's settings.json, Antigravity CLI's settings.json) and keeps only those two fields; it never
+  opens a sign-in file. Job names
   and commands it keeps are redacted (tokens, passwords and keys become `***`), and everything it shows on the
   dashboard or sends to a phone is redacted the same way.
 - **Your files are yours.** Its folders and files are readable by your user only (folders 0700, files 0600 on macOS
@@ -41,12 +44,13 @@ normal command or by accident:
     pinned sizes, Auto or My order, starting beside a stuck job, rules from your nudges, "Same project as..."); your
     Studio Lock settings, including turning the memory guard off and watch only (on, off or until a time), narrower
     starts, presence and the AIs' own estimates; jobs the memory guard paused (resume, always allow, stop); devices
-    and tools; Phone link off; and the page's own settings. The grant is that one page
+    and tools; Phone link off; the Start menu entry and the desktop icon; and the page's own settings. The grant is that one page
     load's, until it closes or reloads; a new page, a reload or a page process that started again asks again. With
     no desktop session at all, only the reorder console in your own terminal can grant it.
   - **Its own box every time, whatever the page may already do:** giving agents more room with the switch, Break the
     glass, Restore, "Open on your phone" and "Pair a phone", turning Phone link on (it opens a port), stopping a
-    program left running, moving an item to the Recycle Bin or Trash, and stopping a running job. The switch's Undo may put back the looser mode that was on
+    program left running, moving an item to the Recycle Bin or Trash, stopping a running job, undoing setup, and linking
+    or unlinking OpenClaw's plugin (which runs OpenClaw's own commands, shown in the box, and accepts nothing more). The switch's Undo may put back the looser mode that was on
     before its own switch only within a minute, and only while the mode files still hold exactly what that switch
     wrote.
   On Linux the box goes to your local, active desktop session as systemd-logind reports it (its X display, or its
@@ -57,6 +61,14 @@ normal command or by accident:
 - "Open on your phone" (a pairing code for a phone's browser) needs your Yes in its own Studio Lock box every time
   (a Yes you gave the page for reordering doesn't count), or a page you proved by typing its words at the reorder
   console, or `studio_lock phone web` in your own terminal (refused inside an agent).
+- **One Yes covers one pairing, for as long as its panel is open.** The page that asked gets a fresh code shortly before
+  the old one ends. That takes the page load's own session and that pairing's own key, which only that page's memory
+  holds: a program that can read the page's address and key can't start a pairing, keep one going or see a code. It ends
+  when the panel closes, the page goes away, a phone pairs or Phone link is turned off.
+- **Nothing is ever deleted for good.** On Windows, Studio Lock refuses what the Recycle Bin wouldn't keep before asking
+  Windows (no Bin on the drive, a network drive, a Bin that is off, no room, paths too long), asks only for the Recycle
+  Bin, cancels the move if Windows reports it would delete for good, and says "Moved" only after seeing the item in the
+  Bin.
 - Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`, removing a phone) is open to anyone.
 - Your settings (priorities.json) and Phone link's state (phones.json) are signed with person.key, a random key
   readable only by your user. A file edited by hand or by an agent's file tool is ignored, and `status` or
@@ -134,7 +146,8 @@ change from the page only on a page you granted with that box, exactly as the te
   screen names the same two words, so a box another program opened doesn't match your page. The code goes only to the
   page that asked, in that one answer, and sits after
   the link's `#`, which a browser never sends to any server or log. It is 8 bytes of id and a 32-byte secret derived
-  from person.key, works once, expires after 5 minutes, and a newer code replaces an older one. A phone that scans a
+  from person.key, works once, expires after 5 minutes, and a newer code replaces an older one (the page
+  shows the next one by itself while its panel is open). A phone that scans a
   used code is told so; the computer's page shows "Paired: NAME, just now" with a Remove button.
 - **Keys.** The phone's lasting key is derived from person.key (HMAC-SHA256 with its own label), so no secret is
   stored on the computer; the phone keeps it in that browser's local storage (no cookies). phones.json lists paired
@@ -146,7 +159,7 @@ change from the page only on a page you granted with that box, exactly as the te
 - **What a phone can do:** see the dashboard, reorder the line (pairing needed your yes, so a paired phone counts as
   you for the order), and ask for less ("I'm using it", "Pause new jobs"). It can't give agents more room, can't use
   Undo (it would give room back), can't break the glass and can't change the computer's page settings.
-- **Away from home:** works wherever Tailscale reaches, with no port forwarding and no B7 relay. The computer has to be
+- **Away from home:** works wherever your own Tailscale reaches, with no port forwarding and no B7 relay. The computer has to be
   on with the service or a dashboard page running.
 
 ## Phone link
@@ -166,7 +179,7 @@ The full protocol is in [PHONE-LINK.md](PHONE-LINK.md). In short:
   a client offering PSK without (EC)DHE is refused), or TLS 1.2 with `ECDHE-PSK-CHACHA20-POLY1305` only. No plain
   PSK, no session tickets, no compression, no renegotiation. No hand-written cryptography: keys are derived with
   HMAC-SHA256, and TLS is OpenSSL's.
-- **Pairing** happens once per phone: a QR code shown only after your yes at the terminal, holding a secret that
+- **Pairing** happens once per phone: a QR code shown only after your yes (the box, or the terminal), holding a secret that
   works for one connection and for 10 minutes. Inside that encrypted connection the phone gets its own key and id. On
   the dashboard the code goes only to the page that asked for it (a session key held in memory, never in a file),
   and only until it is used. Every pairing is shown as "Paired: <phone name>, just now" in the terminal and on the
@@ -174,13 +187,15 @@ The full protocol is in [PHONE-LINK.md](PHONE-LINK.md). In short:
   so. A program running as you that reads the dashboard's key could race you to the code; you would then see an
   unknown phone paired "just now" and your own phone would be told the code was used. A pairing that runs out with no
   phone paired turns Phone link off again (only if that pairing turned it on). The page that asks shows two words
-  that the terminal's question repeats, and two requests at once cancel both.
+  that the question repeats, and two requests at once cancel both.
 - **Keys.** Every phone secret is derived from person.key, so a phone's key has exactly person.key's protection and
   phones.json holds no secret. Replacing person.key unpairs every phone.
 - **What a phone can do:** read the report (redacted), ask for less ("I'm using it", "Pause new jobs") and move a
   waiting job in line, the same signed change as `priority nudge`. Moving a job is allowed from a phone because the
-  phone's key meets person.key's bar and pairing needed your word at the terminal. A phone can't give agents more
+  phone's key meets person.key's bar and pairing needed your yes. A phone can't give agents more
   room, set priority levels or change settings.
+- **A restart never unpairs a phone.** Only removing that phone or turning Phone link off tells it "revoked"; a restart
+  just closes the connection and the phone connects again. An answer line is at most 1 MiB.
 - **Revocation:** `studio_lock phone forget NAME` refuses that phone's next handshake at once and ends its open
   connection within 2 seconds; `studio_lock phone off` closes the port.
 - **Failures look alike:** an unknown identity fails exactly like a wrong key, so the handshake reveals nothing about

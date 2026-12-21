@@ -10643,7 +10643,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 question = CLAW_QUESTION % (
                     "Link" if op == "link" else "Unlink", words, "s" if len(runs) > 1 else "", ", then ".join(
                         "openclaw " + " ".join(c) for c in runs), "OpenClaw then sends heavy commands through Studio "
-                    "Lock before they run." if op == "link" else "Heavy commands in OpenClaw then run without "
+                    "Lock before they run. (--force is how OpenClaw is told you agree to a plugin from a folder on this "
+                    "computer.)" if op == "link" else "Heavy commands in OpenClaw then run without "
                     "Studio Lock's plugin.")
                 how = "openclaw " + " ".join(runs[0])
             elif do == "leftover":

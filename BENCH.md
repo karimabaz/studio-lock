@@ -3,8 +3,8 @@
 `studio_lock bench` measures what Studio Lock changes on one computer. It runs the same fixed mock workload in each
 round without Studio Lock and with it (once with you simulated away, once at the desk), and saves the numbers and a
 result card you can screenshot and share. You never have to turn Studio Lock off for your real agents: the bench
-brings its own. The "Studio Lock bench" shortcut (added by setup) runs it in a window of its own, asks your word
-there, opens the card when it is done, and waits for Enter before it closes.
+brings its own. The "Studio Lock bench" shortcut (added by setup) runs it in a window of its own after your Yes in a
+Studio Lock box, opens the card when it is done, and waits for Enter before it closes.
 
 ```
 python studio_lock.py bench --dry-run         the plan and a time estimate; runs nothing
