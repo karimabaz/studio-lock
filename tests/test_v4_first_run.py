@@ -22,6 +22,7 @@ class FirstRun(Base):
     def setUp(self):
         super().setUp()
         self.in_home()
+        self.addCleanup(os.chdir, os.getcwd())              # the first run works from the home folder
 
     def run_first(self, said=True, installed=False, agent=None, setup_code=0):
         calls = {"setup": [], "launch": [], "asked": []}

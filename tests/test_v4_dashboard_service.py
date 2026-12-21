@@ -832,12 +832,12 @@ class Shortcut(unittest.TestCase):
             sl.setup_shortcut(plans=[plan])
             f = plan["files"][0][0]
             for bad in ('"/usr/bin/python3; rm -rf ~"', '"/usr/bin/python3" "x"'):
-                with open(f) as fh:
+                with open(f, encoding="utf-8") as fh:
                     text = fh.read()
-                with open(f, "w") as fh:
+                with open(f, "w", encoding="utf-8") as fh:
                     fh.write(text.replace('"/usr/bin/python3"', bad, 1))
                 self.assertEqual(sl.shortcut_state(plan), "other", bad)
-                with open(f, "w") as fh:
+                with open(f, "w", encoding="utf-8") as fh:
                     fh.write(text)
         self.run_system("linux", go)
 
@@ -846,13 +846,13 @@ class Shortcut(unittest.TestCase):
             plan = self.plans()[0]
             sl.setup_shortcut(plans=[plan])
             f = plan["files"][0][0]
-            with open(f, "a") as fh:
+            with open(f, "a", encoding="utf-8") as fh:
                 fh.write("Icon=mine\n")
             self.assertEqual(sl.shortcut_state(plan), "other")
             self.assertIn("left alone", sl.setup_shortcut_undo(plans=[plan]))
             self.assertTrue(os.path.exists(f))
             self.assertEqual(sl.setup_shortcut(plans=[plan])[0], "other")
-            with open(f) as fh:
+            with open(f, encoding="utf-8") as fh:
                 self.assertIn("Icon=mine", fh.read())
         self.run_system("linux", go)
 
