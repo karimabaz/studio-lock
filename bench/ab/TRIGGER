@@ -1,3 +1,5 @@
 # A push to claude/v4-ab-bench that changes this file starts one benchmark run (docs/AB-BENCHMARK.md).
-mode=solo
-note=calibration 1
+# mode: solo, learn, pilot or measured. orders: one runner per |, each a comma-separated list of arms, in order.
+mode=pilot
+orders=none,lock
+note=pilot 1: checks the harness; excluded from the results
