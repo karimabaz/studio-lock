@@ -35916,19 +35916,30 @@ function flowSplit(h, n) {   /* which column each card goes to: in reading order
   if (!best) { const s = new Array(n).fill(0); best = h.map((x) => { const c = s.indexOf(Math.min(...s)); s[c] += x; return c; }); bestSpread = Math.max(...s) - Math.min(...s); }
   return inOrder && orderSpread <= Math.max(READ, bestSpread + 0.5) ? inOrder : best;
 }
-function packFlow(grid) {   /* the narrow cards into as many columns as fit (360 px or more, at most 3), in reading order only where the columns still end level (flowSplit) */
+function flowSpread(h, pick, n) {   /* how far apart the columns' bottoms end */
+  const sums = new Array(n).fill(0);
+  h.forEach((x, i) => { sums[pick[i]] += x; });
+  return Math.max(...sums) - Math.min(...sums);
+}
+function packFlow(grid) {   /* the narrow cards into as many columns as fit (360 px or more, at most 3), or into one fewer where that ends more level (one tall table can leave a hole beside it), in reading order only where the columns still end level (flowSplit) */
   const cards = [...grid.querySelectorAll(":scope > *:not(.flow-cols), :scope > .flow-cols .flow-col > *")].filter((c) => !c.classList.contains("wide"));
+  cards.forEach((c, i) => { if (!c.dataset.at) c.dataset.at = i; }); cards.sort((a, b) => a.dataset.at - b.dataset.at);   /* their own order, whatever the last layout did */
   const wide = [...grid.children].filter((c) => c.classList.contains("wide"));
   const gap = parseFloat(getComputedStyle(grid).columnGap) || 22, w = grid.clientWidth;
-  const n = Math.max(1, Math.min(3, Math.floor((w + gap) / (360 + gap))));
+  const most = Math.max(1, Math.min(3, Math.floor((w + gap) / (360 + gap))));
   grid.classList.remove("packed"); grid.replaceChildren(...cards, ...wide);
-  if (n < 2 || !w) return;
-  const row = el("div", "flow-cols"), cols = [];
-  for (let i = 0; i < n; i++) { const c = el("div", "flow-col"); cols.push(c); row.append(c); }
+  if (most < 2 || !w) return;
+  const row = el("div", "flow-cols");
   grid.classList.add("packed"); grid.replaceChildren(row, ...wide);
-  cols[0].append(...cards);   /* measured at the columns' own width, then split (flowSplit) */
-  const best = flowSplit(cards.map((c) => c.offsetHeight + gap), n);
-  cards.forEach((c, i) => cols[best[i]].append(c));
+  const lay = (n) => {   /* n columns: the cards measured at the columns' own width, then split (flowSplit) */
+    const cols = Array.from({ length: n }, () => el("div", "flow-col"));
+    row.replaceChildren(...cols); cols[0].append(...cards);
+    const h = cards.map((c) => c.offsetHeight + gap), pick = flowSplit(h, n);
+    cards.forEach((c, i) => cols[pick[i]].append(c));
+    return flowSpread(h, pick, n);
+  };
+  const LEVEL = 60, gap3 = lay(most);
+  if (most > 2 && gap3 > LEVEL && lay(most - 1) > gap3 - LEVEL) lay(most);   /* fewer columns only for a clearly better fit */
 }
 let packT = 0;
 addEventListener("resize", () => { clearTimeout(packT); packT = setTimeout(() => { if (view === "insights") for (const g of document.querySelectorAll(".ins.flow")) packFlow(g); }, 150); });
