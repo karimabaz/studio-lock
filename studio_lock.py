@@ -8950,6 +8950,11 @@ def dashboard_person(body, boxed=False):
         import argparse as _ap
         code, said = _run_quiet(phone_command, _ap.Namespace(action=op, target=None, port=None, host=None,
                                                              confirmed=PERSON_BY), None)
+    elif do == "shortcuts":
+        op, which = body.get("op"), body.get("which")
+        if set(body) != {"do", "op", "which"} or op not in ("add", "remove") or which not in ("menu", "desktop"):
+            return 400, '{"error":"shortcuts: op is add or remove, and which is menu or desktop"}'
+        code, said = _run_quiet(shortcuts_change, op, which)
     elif do == "guard":
         op, hid = body.get("op"), body.get("id")
         if set(body) - {"do", "op", "id"} or op not in ("resume", "stop", "allow") or \
@@ -8957,10 +8962,159 @@ def dashboard_person(body, boxed=False):
             return 400, '{"error":"guard: op is resume, stop or allow, and id a paused job"}'
         code, said = _run_quiet(guard_command, argparse.Namespace(action=op, id=hid, confirmed=PERSON_BY))
     else:
-        return 400, '{"error":"do is priority, setting, guard, device or phone"}'
+        return 400, '{"error":"do is priority, setting, guard, device, shortcuts or phone"}'
     if code != 0:
         return 409, json.dumps({"error": said or "not changed"})
     return 200, json.dumps({"done": re.sub(r"^done: ", "", said or "done").rstrip(".") + "."})
+
+
+SHORTCUT_PLACE = {"menu": "Start menu" if IS_WIN else "Applications" if sys.platform == "darwin" else "Applications menu",
+                  "desktop": "Desktop icon"}
+
+
+def dashboard_shortcuts(which):
+    """installed, missing, other (something that isn't Studio Lock's is in its place) or part (some are missing, or
+    were made for another place of Python or studio_lock.py), for the Start menu entry or the Desktop icon; None
+    where there is no Desktop."""
+    try:
+        states = [shortcut_state(p) for p in shortcut_plans(which)]
+    except (ValueError, OSError):
+        return None
+    if not states:
+        return None
+    return states[0] if len(set(states)) == 1 and states[0] != "stale" else "other" if "other" in states else "part"
+
+
+def dashboard_setup():
+    """What the page's "Setup on this computer" shows, read from the files themselves: the shortcuts, the AI agent
+    tools Studio Lock is set up for, its background service, and OpenClaw's plugin when setup made it."""
+    tools = []
+    try:
+        rows, _ = setup_targets(list(SETUP_TOOLS), None, every=True)
+        for p, _, who in rows:
+            if not set(who) <= set(tools) and SETUP_MARK in (_decode(_read_or(p, None)) or ""):
+                tools += [t for t in who if t not in tools and (len(who) == 1 or t in setup_tools_noted(p))]
+    except (ValueError, OSError):
+        pass
+    try:
+        service = setup_service_state(service_plan(service_env_file()))
+    except Exception:
+        service = "unknown"
+    claw = None
+    if os.path.isfile(os.path.join(_openclaw_plugin_dir(), "openclaw.plugin.json")):
+        at = (setup_manifest().get("openclaw") or {}).get("linked")
+        claw = {"linked": at if isinstance(at, str) else None, "can": bool(agent_exe("openclaw", parents=[]))}
+    return {"shortcuts": [{"which": w, "name": SHORTCUT_PLACE[w], "state": st} for w, st in
+                          ((w, dashboard_shortcuts(w)) for w in ("menu", "desktop")) if st],
+            "tools": [AGENT_LABELS.get(t, t.capitalize()) for t in SETUP_TOOLS if t in tools],
+            "service": service in ("installed", "stale"), "openclaw": claw}
+
+
+def setup_tools_noted(p):
+    """The tools the setup record says use a file several tools share."""
+    return (setup_manifest()["files"].get(_setup_key(p)) or {}).get("tools") or []
+
+
+def shortcuts_change(op, which):
+    """The person adds or removes the Start menu entry or the Desktop icon from the page. Remove takes only what is
+    exactly Studio Lock's own."""
+    try:
+        plans = shortcut_plans(which)
+    except ValueError as e:
+        print("studio_lock: %s" % e)
+        return 1
+    if not plans:
+        print("studio_lock: this computer has no Desktop folder")
+        return 1
+    if op == "add":
+        said = setup_shortcuts_recorded(plans, by=PERSON_BY)
+        ok = dashboard_shortcuts(which) == "installed"
+    else:
+        said = setup_shortcut_undo(plans=plans, by=PERSON_BY, made=(setup_manifest().get("shortcut") or {}).get(
+            "made_dirs") or [])
+        ok = dashboard_shortcuts(which) == "missing"
+    name = SHORTCUT_PLACE[which]
+    name = "The %s%s" % (name, "" if which == "desktop" else " entry")
+    if ok:
+        print("%s is %s" % (name, "there now" if op == "add" else "gone"))
+        return 0
+    print("%s was not %s: %s" % (name, "added" if op == "add" else "removed", (said or "nothing there").split(
+        "shortcuts: ", 1)[-1].split(". Click ", 1)[0]))
+    return 1
+
+
+UNDO_QUESTION = ("Undo Studio Lock's setup?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes takes Studio "
+                 "Lock's own text out of your AI agent tools' files%s, and removes its shortcuts and its background "
+                 "service. Everything else in those files stays as it is, jobs that run keep running, and your history "
+                 "and settings are kept. Agents stop using Studio Lock from their next session. To set it up again, "
+                 "open studio_lock.py.\n\nClick No if you didn't just click Undo setup on the Studio Lock page, or the "
+                 "words differ.")
+CLAW_QUESTION = ("%s Studio Lock's OpenClaw plugin?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes runs "
+                 "OpenClaw's own command%s for you: %s. %s\n\nClick No if you didn't just click this on the Studio Lock "
+                 "page, or the words differ.")
+
+
+def claw_commands(op):
+    """OpenClaw's own commands that link and turn on Studio Lock's plugin, or take it out again
+    (docs.openclaw.ai/cli/plugins); it keeps the plugin's files, which are Studio Lock's to remove."""
+    if op == "link":
+        return [["plugins", "install", "--link", _openclaw_plugin_dir(), "--force"],
+                ["plugins", "enable", OPENCLAW_PLUGIN_ID]]
+    return [["plugins", "uninstall", OPENCLAW_PLUGIN_ID, "--keep-files", "--force"]]
+
+
+def claw_change(op):
+    """(ok, text): links or unlinks Studio Lock's plugin through OpenClaw's own program, after the person's Yes. Never
+    a program from the current folder, never through a shell, and never accepting anything for the person: what
+    OpenClaw asks or refuses is shown as it says it."""
+    d, exe_ = _openclaw_plugin_dir(), agent_exe("openclaw", parents=[])
+    if not os.path.isfile(os.path.join(d, "openclaw.plugin.json")):
+        return False, "Studio Lock isn't set up for OpenClaw here"
+    if not exe_:
+        return False, "the openclaw program isn't on this computer's PATH"
+    if setup_path_problem(d) or IS_WIN and re.search(r"[&|<>^%!()\"]", d):   # openclaw.cmd reads its line again
+        return False, "the plugin's folder has a character a command can't hold safely (%s)" % d
+    for c in claw_commands(op):
+        try:
+            r = run_quiet([exe_] + c, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL,
+                          env=detached_env(), errors="replace")
+        except (OSError, subprocess.SubprocessError) as e:
+            return False, "OpenClaw's command didn't finish (%s)" % type(e).__name__
+        if r.returncode != 0:
+            said = " ".join(((r.stderr or "").strip() or (r.stdout or "").strip()).split())
+            return False, "OpenClaw said: %s" % (redact(said)[-300:] or "exit %d" % r.returncode)
+    try:
+        with setup_manifest_lock():
+            m = setup_manifest()
+            m["openclaw"] = {"linked": iso() if op == "link" else None}
+            setup_save_manifest(m)
+    except (BoardError, OSError):
+        pass
+    audit("setup", "%s Studio Lock's OpenClaw plugin" % ("linked" if op == "link" else "unlinked"), by="the person")
+    return True, "Linked: OpenClaw now sends heavy commands through Studio Lock, from its next start." if op == "link" \
+        else "Unlinked: OpenClaw no longer uses Studio Lock's plugin."
+
+
+def undo_setup():
+    """(ok, text): `setup --undo` for everything, from the page, after the person's Yes: the same exact undo. What it
+    did, file by file, goes to setup-undo.log beside the person's own files."""
+    import io
+    out, said = io.StringIO(), []
+    if (setup_manifest().get("openclaw") or {}).get("linked"):   # linked from this page: out the same way, first
+        ok, text = claw_change("unlink")
+        if not ok:
+            said.append("OpenClaw's plugin is still linked (%s)" % text)
+    code = setup_command(undo=True, yes=True, out=out)
+    log = out.getvalue()
+    try:
+        write_bytes_safe(private_file("setup-undo.log", path("setup-undo.log")), log.encode("utf-8"))
+    except OSError:
+        pass
+    for x in log.splitlines():                          # not the diffs: only what a person needs to know
+        if re.match(r"(Undone|Nothing to undo|Nothing was changed|Background service|Studio Lock shortcuts|Skipped |"
+                    r"Could not change|These (files|empty folders)|studio_lock setup:|Note:)", x):
+            said.append(x.strip().rstrip(".:"))
+    return code == 0, ". ".join(said)
 
 
 def device_change(op, name, why=None, process=None):
@@ -10152,6 +10306,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return self.send(200, json.dumps({"session": sid}))
             if route == "/api/projects":                # the project priorities (this computer's page only)
                 return self.send(200, json.dumps(dashboard_projects()))
+            if route == "/api/setup" and remote is None:   # "Setup on this computer" (read)
+                return self.send(200, json.dumps(dashboard_setup()))
             if route == "/api/rules" and remote is None:   # "Your rules": the person's rules and settings (read)
                 return self.send(200, json.dumps(dashboard_rules()))
             if route == "/api/phone":
@@ -10433,15 +10589,28 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             does, whatever this page may already do."""
             do = body.get("do") if isinstance(body, dict) else None
             words = phone_web_words(body.get("words")) if isinstance(body, dict) else None
-            need = {"leftover": {"pid"}, "trash": {"path"}, "stop_job": {"hold"}, "phone_on": set()}
+            need = {"leftover": {"pid"}, "trash": {"path"}, "stop_job": {"hold"}, "phone_on": set(),
+                    "undo_setup": set(), "openclaw_link": set(), "openclaw_unlink": set()}
             if words is None or do not in need or set(body) != {"do", "words"} | need[do]:
-                return 400, '{"error":"do is leftover (pid), trash (path), stop_job (hold) or phone_on, with the '\
-                            'page\'s words"}'
+                return 400, '{"error":"do is leftover (pid), trash (path), stop_job (hold), phone_on, undo_setup, '\
+                            'openclaw_link or openclaw_unlink, with the page\'s words"}'
             how = None
             if do == "phone_on" and phone_unsupported_text():   # said before any box: a Yes couldn't turn it on
                 return 409, json.dumps({"error": "unsupported", "text": phone_unsupported_text()})
             if do == "phone_on":                        # it opens a port: its own box every time, like pairing
                 question, how = PHONE_ON_QUESTION % words, "%s phone on" % re.sub(r"^pythonw\b", "python", cmd)
+            elif do == "undo_setup":
+                on = dashboard_setup()["tools"]
+                question = UNDO_QUESTION % (words, " (%s)" % ", ".join(on) if on else "")
+                how = "%s setup --undo" % re.sub(r"^pythonw\b", "python", cmd)
+            elif do.startswith("openclaw_"):
+                op, runs = do[len("openclaw_"):], claw_commands(do[len("openclaw_"):])
+                question = CLAW_QUESTION % (
+                    "Link" if op == "link" else "Unlink", words, "s" if len(runs) > 1 else "", ", then ".join(
+                        "openclaw " + " ".join(c) for c in runs), "OpenClaw then sends heavy commands through Studio "
+                    "Lock before they run." if op == "link" else "Heavy commands in OpenClaw then run without "
+                    "Studio Lock's plugin.")
+                how = "openclaw " + " ".join(runs[0])
             elif do == "leftover":
                 pid = body["pid"]
                 x = next((x for x in leaks() if x["pid"] == pid), None) if isinstance(pid, int) and \
@@ -10487,7 +10656,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if do == "phone_on":
                 return dashboard_person({"do": "phone", "op": "on"}, boxed=True)
             ok, text = leftover_stop(body["pid"]) if do == "leftover" else disk_trash(body["path"]) \
-                if do == "trash" else job_stop(body["hold"])
+                if do == "trash" else undo_setup() if do == "undo_setup" else claw_change(do[len("openclaw_"):]) \
+                if do.startswith("openclaw_") else job_stop(body["hold"])
             return (200, json.dumps({"done": text})) if ok else (409, json.dumps({"error": text}))
 
         def glass(self, body):
@@ -11699,67 +11869,180 @@ SHORTCUT_KINDS = ("open", "reorder", "bench")
 SHORTCUT_NAMES = {"open": SHORTCUT_NAME, "reorder": SHORTCUT_REORDER, "bench": SHORTCUT_BENCH}
 SHORTCUT_ARGS = {"open": ["dashboard", "--open"], "reorder": ["dashboard", "--open", "--reorder"],
                  "bench": ["bench", "--from-shortcut"]}
-SHORTCUT_SAYS = {"reorder": "Asks your word, then opens a dashboard page that may reorder the line",
-                 "bench": "Runs the bench (asks your word first), then opens its result card",
+SHORTCUT_SAYS = {"reorder": "Opens a dashboard page that may reorder the line, after your Yes in a Studio Lock box",
+                 "bench": "Runs the bench after your Yes in a Studio Lock box, then opens its result card",
                  "open": "Open the Studio Lock dashboard"}
+SHORTCUT_SAID = {"reorder": "Asks your word, then opens a dashboard page that may reorder the line",   # what earlier
+                 "bench": "Runs the bench (asks your word first), then opens its result card",   # builds wrote, so
+                 "open": "Open the Studio Lock dashboard"}      # setup still knows a shortcut of theirs as its own
+SHORTCUT_NAMES["desktop"], SHORTCUT_ARGS["desktop"] = SHORTCUT_NAME, SHORTCUT_ARGS["open"]
+SHORTCUT_SAYS["desktop"], SHORTCUT_SAID["desktop"] = SHORTCUT_SAYS["open"], None    # (no earlier build made one)
 _SC_SLOT = ("SCPYSLOT7Q", "SCSCRIPTSLOT7Q")
 _SC_SLOT_RX = r"[^\n\r\"'`$\\;&|<>]*"           # a path in its place, never a quote, escape or second line
 
 
-def shortcut_plan(kind="open", py=None, script=None, home=None):
-    """What a shortcut is on this system: {"files": [(path, text, mode)], "where", "dir", "home", "windows":
-    (target, arguments, window style) on Windows}. "open" runs `dashboard --open` with no window; "reorder" runs
-    `dashboard --open --reorder` in a console of its own. A path with a line break (or a quote on Windows) is
-    refused (ValueError)."""
+# Studio Lock's own icon, drawn from the same five shapes as assets/logo.svg (a test compares them), so nothing has to be
+# downloaded or kept beside this file: (x, y, width, height, corner radius, color) on a 64 by 64 square.
+ICON_SHAPES = ((0, 0, 64, 64, 15, 0x13232B), (10, 17, 29, 7, 3.5, 0xF2B230), (10, 28.5, 19, 7, 3.5, 0x2BB3A9),
+               (10, 40, 25, 7, 3.5, 0xF07B5A), (45, 13, 7, 38, 3.5, 0xF4F2EF))
+
+
+def icon_svg():
+    return ("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">" + "".join(
+        "<rect x=\"%g\" y=\"%g\" width=\"%g\" height=\"%g\" rx=\"%g\" fill=\"#%06X\"/>" % x for x in ICON_SHAPES) +
+        "</svg>\n")
+
+
+def icon_pixels(n):
+    """The icon as n rows of n (red, green, blue, alpha), with smooth edges."""
+    rows, k = [[(0, 0, 0, 0)] * n for _ in range(n)], n / 64.0
+    for x, y, w, h, rad, color in ICON_SHAPES:
+        rgb = (color >> 16, color >> 8 & 255, color & 255)
+        cx, cy, bx, by = (x + w / 2.0) * k, (y + h / 2.0) * k, (w / 2.0 - rad) * k, (h / 2.0 - rad) * k
+        for j in range(max(0, int(y * k) - 1), min(n, int((y + h) * k) + 2)):
+            qy = max(0.0, abs(j + 0.5 - cy) - by)
+            for i in range(max(0, int(x * k) - 1), min(n, int((x + w) * k) + 2)):
+                qx = max(0.0, abs(i + 0.5 - cx) - bx)
+                part = min(1.0, max(0.0, rad * k + 0.5 - (qx * qx + qy * qy) ** 0.5))   # how much of it is inside
+                if part > 0:
+                    old = rows[j][i]
+                    alpha = part + old[3] / 255.0 * (1 - part)
+                    rows[j][i] = tuple(int(round((c * part + o * old[3] / 255.0 * (1 - part)) / alpha))
+                                       for c, o in zip(rgb, old)) + (int(round(alpha * 255)),)
+    return rows
+
+
+def icon_png(n):
+    import struct
+    import zlib
+    raw = b"".join(b"\0" + bytes(v for px in row for v in px) for row in icon_pixels(n))
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(   # noqa: E731
+        ">I", zlib.crc32(kind + data) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 6, 0, 0, 0)) + chunk(
+        b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+
+
+def icon_ico():
+    """A Windows icon: 16 to 48 pixels as plain bitmaps (what the smallest places read), 256 as PNG."""
+    import struct
+    images = []
+    for n in (16, 24, 32, 48):
+        px = icon_pixels(n)
+        body = b"".join(bytes((c[2], c[1], c[0], c[3])) for row in reversed(px) for c in row)
+        images.append((n, struct.pack("<IiiHHIIiiII", 40, n, 2 * n, 1, 32, 0, len(body), 0, 0, 0, 0) + body +
+                       b"\0" * ((n + 31) // 32 * 4 * n)))
+    images.append((256, icon_png(256)))
+    at, head = 6 + 16 * len(images), struct.pack("<HHH", 0, 1, len(images))
+    for n, data in images:
+        head += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(data), at)
+        at += len(data)
+    return head + b"".join(d for _, d in images)
+
+
+def icon_icns():
+    """A Mac icon: 128 and 256 pixels, each PNG (ic07, ic08)."""
+    import struct
+    parts = [k + struct.pack(">I", len(d) + 8) + d for k, d in ((b"ic07", icon_png(128)), (b"ic08", icon_png(256)))]
+    return b"icns" + struct.pack(">I", 8 + sum(map(len, parts))) + b"".join(parts)
+
+
+def desktop_dir(home=None):
+    """The person's real Desktop folder, or None (none here, or it is the home folder itself). Windows says where it
+    is, also when OneDrive or the person moved it; Linux keeps it in user-dirs.dirs."""
+    home = os.path.abspath(home or os.path.expanduser("~"))
+    d = os.path.join(home, "Desktop")
+    if IS_WIN and os.environ.get("STUDIO_LOCK_TESTING") != "1":     # (a test never reaches the real one)
+        d = _win_known_folder("B4BFCC3A-DB2C-424C-B029-7FE99A87C641")   # FOLDERID_Desktop
+    elif not IS_WIN and sys.platform != "darwin":
+        try:
+            with open(os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"),
+                                   "user-dirs.dirs"), encoding="utf-8") as f:
+                m = re.search(r'(?m)^\s*XDG_DESKTOP_DIR="((?:[^"\\\n]|\\.)*)"', f.read(1 << 16))
+            if m:
+                d = re.sub(r"^\$HOME(?=/|$)", lambda _: home, re.sub(r"\\(.)", r"\1", m.group(1)))
+        except (OSError, UnicodeDecodeError):
+            pass
+    return d if d and os.path.isabs(d) and os.path.isdir(d) and os.path.normcase(os.path.realpath(d)) != \
+        os.path.normcase(os.path.realpath(home)) else None
+
+
+def shortcut_plan(kind="open", py=None, script=None, home=None, earlier=False):
+    """What a shortcut is on this system: {"files": [(path, text or bytes, mode)], "where", "dir", "home", "icon":
+    (path, bytes) of the icon file it names, "windows": (target, arguments, window style) on Windows}. "open" runs
+    `dashboard --open` with no window; "desktop" is the same on the person's Desktop; "reorder" and "bench" run in a
+    console of their own. `earlier`: as builds before the icon wrote it. A path with a line break (or a quote on
+    Windows) is refused, and a Desktop that isn't there (ValueError)."""
     script = script or os.path.realpath(SCRIPT_FILE)
-    home = home or os.path.expanduser("~")
+    icons = os.path.join(home, ".studio-lock-private") if home else private_dir()
+    given, home = home, home or os.path.expanduser("~")
     console = kind in ("reorder", "bench")              # a console window of its own (the person types there)
-    for x in (py, script, home):
+    says = (SHORTCUT_SAID if earlier else SHORTCUT_SAYS)[kind]
+    for x in (py, script, home, icons):
         if x is not None and ("\n" in x or "\r" in x or "\0" in x or (IS_WIN and '"' in x)):
             raise ValueError("a path with a line break or a quote can't go in a shortcut: %r" % x)
+    desk = desktop_dir(given) if kind == "desktop" else None
+    if kind == "desktop" and not desk:
+        raise ValueError("this computer has no Desktop folder")
     args = SHORTCUT_ARGS[kind]
     if IS_WIN:
         if py is None:
             py = windowless_python() if not console else os.path.join(os.path.dirname(sys.executable), "python.exe")
-        start = os.path.join(os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming"),
-                             "Microsoft", "Windows", "Start Menu", "Programs")
+        start = desk or os.path.join(os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming"),
+                                     "Microsoft", "Windows", "Start Menu", "Programs")
         f = os.path.join(start, SHORTCUT_NAMES[kind] + ".lnk")
-        return {"kind": kind, "files": [(f, None, None)], "dir": start, "home": home,
-                "where": "the Start menu (%s)" % f,
+        return {"kind": kind, "files": [(f, None, None)], "dir": start, "home": home, "says": says,
+                "where": "%s (%s)" % ("the desktop" if desk else "the Start menu", f),
+                "icon": (os.path.join(icons, "studio-lock.ico"), icon_ico),
                 "windows": (py, subprocess.list2cmdline(["-I", script] + args), 1 if console else 7)}
     py = py or sys.executable
     run = " ".join(args)
     if sys.platform == "darwin":
-        apps = os.path.join(home, "Applications")
+        apps = desk or os.path.join(home, "Applications")
         if console:
             f = os.path.join(apps, SHORTCUT_NAMES[kind] + ".command")
             text = ("#!/bin/sh\n# Studio Lock: %s (made by studio_lock setup)\nexec %s -I %s %s\n" % (
-                SHORTCUT_SAYS[kind][0].lower() + SHORTCUT_SAYS[kind][1:], shell_quote(py), shell_quote(script),
-                run))
+                says[0].lower() + says[1:], shell_quote(py), shell_quote(script), run))
             return {"kind": kind, "files": [(f, text, 0o755)], "dir": apps, "home": home,
                     "where": "Applications (%s)" % f}
         app = os.path.join(apps, SHORTCUT_NAME + ".app")
         plist = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
                  "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n"
                  "  <key>CFBundleName</key><string>%s</string>\n  <key>CFBundleIdentifier</key><string>%s</string>\n"
-                 "  <key>CFBundleExecutable</key><string>studio-lock</string>\n"
+                 "  <key>CFBundleExecutable</key><string>studio-lock</string>\n%s"
                  "  <key>CFBundlePackageType</key><string>APPL</string>\n  <key>LSUIElement</key><true/>\n"
-                 "</dict></plist>\n" % (SHORTCUT_NAME, SHORTCUT_ID))
+                 "</dict></plist>\n" % (SHORTCUT_NAME, SHORTCUT_ID + (".desktop" if desk else ""), "" if earlier else
+                                        "  <key>CFBundleIconFile</key><string>studio-lock</string>\n"))
         text = ("#!/bin/sh\n# Studio Lock: opens the dashboard (made by studio_lock setup)\nexec %s -I %s %s "
                 ">/dev/null 2>&1\n" % (shell_quote(py), shell_quote(script), run))
         return {"kind": kind, "files": [(os.path.join(app, "Contents", "Info.plist"), plist, 0o644),
-                                        (os.path.join(app, "Contents", "MacOS", "studio-lock"), text, 0o755)],
-                "dir": apps, "bundle": app, "home": home, "where": "Applications (%s)" % app}
-    apps = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), "applications")
+                                        (os.path.join(app, "Contents", "MacOS", "studio-lock"), text, 0o755)] + (
+                    [] if earlier else [(os.path.join(app, "Contents", "Resources", "studio-lock.icns"), icon_icns(),
+                                         0o644)]),
+                "dir": apps, "bundle": app, "home": home,
+                "where": "%s (%s)" % ("the desktop" if desk else "Applications", app)}
+    apps = desk or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"),
+                                "applications")
     f = os.path.join(apps, {"reorder": "studio-lock-reorder.desktop", "bench": "studio-lock-bench.desktop"}.get(
         kind, "studio-lock.desktop"))
     exec_ = "%s -I %s %s" % (_desktop_arg(py), _desktop_arg(script), run)
-    text = ("[Desktop Entry]\nType=Application\nName=%s\nComment=%s (made by studio_lock setup)\nExec=%s\n"
+    icon = os.path.join(icons, "studio-lock.svg")
+    text = ("[Desktop Entry]\nType=Application\nName=%s\nComment=%s (made by studio_lock setup)\nExec=%s\n%s"
             "Terminal=%s\nCategories=Utility;\nStartupNotify=false\n" % (
                 {"reorder": "Studio Lock: reorder", "bench": "Studio Lock: bench"}.get(kind, SHORTCUT_NAME),
-                SHORTCUT_SAYS[kind], exec_, "true" if console else "false"))
-    return {"kind": kind, "files": [(f, text, 0o644)], "dir": apps, "home": home,
-            "where": "your applications menu (%s)" % f}
+                says, exec_, "" if earlier else "Icon=%s\n" % icon.replace(os.sep, "/").replace("\\", "\\\\"),
+                "true" if console else "false"))
+    return {"kind": kind, "files": [(f, text, 0o755 if desk else 0o644)], "dir": apps, "home": home,   # (a desktop
+            "icon": (icon, lambda: icon_svg().encode("utf-8")),        # runs only a file that may be executed)
+            "where": "%s (%s)" % ("your desktop" if desk else "your applications menu", f)}
+
+
+def shortcut_plans(which=None):
+    """The shortcuts setup makes: "menu" (the Start menu, Applications or the applications menu: open, reorder and
+    bench), "desktop" (the Desktop icon, where there is a Desktop), or both."""
+    out = [shortcut_plan(k) for k in SHORTCUT_KINDS] if which in (None, "menu") else []
+    if which in (None, "desktop") and desktop_dir():
+        out.append(shortcut_plan("desktop"))
+    return out
 
 
 def shell_quote(s):
@@ -11773,111 +12056,85 @@ def _desktop_arg(a):
     return '"%s"' % a.replace("\\", "\\\\").replace("%", "%%")
 
 
-WIN_LINK_CS = r"""
-using System; using System.Text; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
-[ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IStudioLockShellLinkW {
-  void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder f, int n, IntPtr fd, uint fl);
-  void GetIDList(out IntPtr p); void SetIDList(IntPtr p);
-  void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder s, int n);
-  void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string s);
-  void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder s, int n);
-  void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string s);
-  void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder s, int n);
-  void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string s);
-  void GetHotkey(out short k); void SetHotkey(short k);
-  void GetShowCmd(out int c); void SetShowCmd(int c);
-  void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder s, int n, out int i);
-  void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string s, int i);
-  void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string s, uint r);
-  void Resolve(IntPtr w, uint fl);
-  void SetPath([MarshalAs(UnmanagedType.LPWStr)] string s);
-}
-[ComImport, Guid("00021401-0000-0000-C000-000000000046")] public class StudioLockShellLink {}
-public static class StudioLockLink {
-  public static void Write(string lnk, string target, string args, string dir, int show) {
-    IStudioLockShellLinkW l = (IStudioLockShellLinkW)new StudioLockShellLink();
-    l.SetPath(target); l.SetArguments(args); l.SetWorkingDirectory(dir); l.SetDescription("Studio Lock");
-    l.SetShowCmd(show); ((IPersistFile)l).Save(lnk, true);
-  }
-  public static string Read(string lnk) {
-    IStudioLockShellLinkW l = (IStudioLockShellLinkW)new StudioLockShellLink();
-    ((IPersistFile)l).Load(lnk, 0);
-    StringBuilder t = new StringBuilder(32768), a = new StringBuilder(32768);
-    l.GetPath(t, t.Capacity, IntPtr.Zero, 4); l.GetArguments(a, a.Capacity);
-    return t.ToString() + "\n" + a.ToString();
-  }
-}
-"""
+def _win_shortcut(action, p, target=None, args=None, style=7, icon=None, says=None):
+    """Windows: write or read a .lnk through the system's own shell link object (IShellLinkW and IPersistFile, so any
+    Unicode path works), in an apartment of its own. Read gives (target, arguments, icon file) or None."""
+    import ctypes
+    from ctypes import wintypes
+    ole, ptr, text = ctypes.WinDLL("ole32"), ctypes.c_void_p, ctypes.c_wchar_p
+    ole.CoCreateInstance.argtypes = [ptr, ptr, wintypes.DWORD, ptr, ptr]
+    ole.CoInitializeEx.argtypes = [ptr, wintypes.DWORD]
+    out = {}
 
+    def ok(code, what):
+        if code < 0:
+            raise OSError("Windows couldn't %s the link (0x%08X)" % (what, code & 0xffffffff))
 
-def _ascii(x):
-    return bool(x) and all(ord(c) < 128 for c in x)
-
-
-def _ascii_temp():
-    """A temporary folder whose path PowerShell's C# compiler can use, or None. Add-Type can't compile in a TEMP whose
-    path has letters outside plain ASCII (a Windows account named Zoe with an accent): then TEMP's short 8.3 name, or
-    that of the user's own LOCALAPPDATA\\Temp. Never a folder other users share."""
-    cands = [os.environ.get("TEMP") or os.environ.get("TMP") or ""]
-    if os.environ.get("LOCALAPPDATA"):
-        cands.append(os.path.join(os.environ["LOCALAPPDATA"], "Temp"))
-    for t in cands:
-        if _ascii(t) and os.path.isdir(t):
-            return t
+    def work():
+        started, link, disk = ole.CoInitializeEx(None, 0x2 | 0x4), ptr(), ptr()
         try:
-            import ctypes
-            buf = ctypes.create_unicode_buffer(1024)
-            if t and ctypes.windll.kernel32.GetShortPathNameW(t, buf, 1024) and _ascii(buf.value):
-                return buf.value
-        except (OSError, AttributeError, ValueError, ImportError):
-            pass
-    return None
+            clsid, iid = _com_guid("00021401-0000-0000-c000-000000000046"), _com_guid(
+                "000214f9-0000-0000-c000-000000000046")
+            ok(ole.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(link)), "make")
+            file_ = _com_guid("0000010b-0000-0000-c000-000000000046")
+            ok(_com_call(link, 0, ptr, ptr)(ctypes.byref(file_), ctypes.byref(disk)), "open")
+            if action == "write":
+                put = lambda i, v, *more: ok(_com_call(link, i, text, *[ctypes.c_int for _ in more])(   # noqa: E731
+                    v, *more), "fill in")
+                put(20, target)                         # SetPath
+                put(11, args or "")                     # SetArguments
+                put(9, os.path.dirname(target or ""))   # SetWorkingDirectory
+                put(7, says or SHORTCUT_NAME)           # SetDescription (the tip Windows shows)
+                if icon:
+                    put(17, icon, 0)                    # SetIconLocation
+                ok(_com_call(link, 15, ctypes.c_int)(int(style)), "fill in")   # SetShowCmd
+                ok(_com_call(disk, 6, text, wintypes.BOOL)(p, 1), "save")
+                return
+            ok(_com_call(disk, 5, text, wintypes.DWORD)(p, 0), "read")
+            size, i = 32768, ctypes.c_int()
+            t, a, ic = (ctypes.create_unicode_buffer(size) for _ in range(3))
+            ok(_com_call(link, 3, ptr, ctypes.c_int, ptr, wintypes.DWORD)(t, size, None, 4), "read")   # SLGP_RAWPATH
+            ok(_com_call(link, 10, ptr, ctypes.c_int)(a, size), "read")
+            ok(_com_call(link, 16, ptr, ctypes.c_int, ptr)(ic, size, ctypes.byref(i)), "read")
+            out["got"] = (t.value, a.value.strip(), ic.value) if t.value else None
+        except (OSError, ValueError) as e:
+            out["error"] = e if isinstance(e, OSError) else OSError(str(e))
+        finally:
+            for x in (disk, link):
+                if x.value:
+                    _com_call(x, 2)()                   # Release
+            if started >= 0:
+                ole.CoUninitialize()
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(30)
+    if action == "write" and (t.is_alive() or "error" in out):
+        raise out.get("error") or OSError("Windows didn't save the link in 30 seconds")
+    return out.get("got")
 
 
-def _win_shortcut(action, p, target=None, args=None, style=7):
-    """Windows: write or read a .lnk through the system's own shell link object (IShellLinkW, so any Unicode path
-    works), from the system's own PowerShell with an environment built here; the paths go in that environment, never
-    in its command line. Read gives (target, arguments) or None."""
-    ps = ("$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
-          "Add-Type -TypeDefinition $env:SL_CS; " +
-          ("[StudioLockLink]::Write($env:SL_LNK, $env:SL_TARGET, $env:SL_ARGS, $env:SL_DIR, [int]$env:SL_STYLE)"
-           if action == "write" else "[Console]::Out.Write([StudioLockLink]::Read($env:SL_LNK))"))
-    tmp, shell = _ascii_temp(), exe("powershell")
-    if not tmp or not shell:
-        if action == "write":
-            raise OSError("Windows PowerShell can't build the link writer here (%s)" % (
-                "no temporary folder with a plain ASCII path; set TEMP to one" if not tmp else
-                "PowerShell isn't in the Windows folder"))
-        return None
-    env = dict(detached_env(), SL_CS=WIN_LINK_CS, SL_LNK=p, SL_TARGET=target or "", SL_ARGS=args or "",
-               SL_DIR=os.path.dirname(target or "") or "", SL_STYLE=str(int(style)), TEMP=tmp, TMP=tmp)
-    r = run_quiet([shell, "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=120,
-                       env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    out = (r.stdout or b"").decode("utf-8", "replace").lstrip("\ufeff")
-    if action == "write":
-        if r.returncode != 0:
-            err = (r.stderr or b"").decode("utf-8", "replace").strip()
-            raise OSError("PowerShell couldn't %s the link (%s)" % (
-                "build the link writer for" if "Add-Type" in err else "save", err[:300] or "exit %d" % r.returncode))
-        return None
-    if r.returncode != 0:
-        return None
-    got = out.split("\n")
-    return (got[0].strip(), "\n".join(got[1:]).strip()) if got and got[0].strip() else None
+def _slot_texts(plan, f):
+    """What Studio Lock writes in file f, now and in its earlier builds, with slots where the Python and the file's
+    path go (same system, same home; the icon's own folder is a slot too)."""
+    out = []
+    for earlier in (False, True):
+        if earlier and SHORTCUT_SAID[plan["kind"]] is None:
+            continue
+        other = shortcut_plan(plan["kind"], *_SC_SLOT, home=plan["home"] if plan["home"] != os.path.expanduser(
+            "~") else None, earlier=earlier)
+        out += [re.sub(r"(?m)^Icon=.*$", lambda _: "Icon=%s/studio-lock.svg" % _SC_SLOT[1], t) for g, t, _ in other["files"]
+                if os.path.basename(g) == os.path.basename(f) and isinstance(t, str)]
+    return out
 
 
-def _slot_text(plan, i):
-    """The i-th file's text with slots where the Python and the file's path go (same system, same home)."""
-    return shortcut_plan(plan["kind"], *_SC_SLOT, home=plan["home"])["files"][i][1]
-
-
-def _fits_slots(text, template):
-    """True if text is exactly Studio Lock's template, line for line, with a plain path in each slot."""
-    rx = re.escape(template)
-    for slot in _SC_SLOT:
-        rx = rx.replace(re.escape(slot), _SC_SLOT_RX)
-    return re.fullmatch(rx, text or "") is not None
+def _fits_slots(text, templates):
+    """True if text is exactly one of Studio Lock's templates, line for line, with a plain path in each slot."""
+    for rx in map(re.escape, templates):
+        for slot in _SC_SLOT:
+            rx = rx.replace(re.escape(slot), _SC_SLOT_RX)
+        if re.fullmatch(rx, text or ""):
+            return True
+    return False
 
 
 def shortcut_state(plan, read=None):
@@ -11891,27 +12148,29 @@ def shortcut_state(plan, read=None):
         if not got:
             return "other"
         want = plan["windows"]
-        if (os.path.normcase(got[0]), got[1]) == (os.path.normcase(want[0]), want[1]):
-            return "installed"
+        if (os.path.normcase(got[0]), got[1]) == (os.path.normcase(want[0]), want[1]):   # an earlier build's has
+            return "installed" if os.path.normcase(got[2] if len(got) > 2 else "") == os.path.normcase(   # no icon
+                plan["icon"][0]) else "stale"
         tail = " " + " ".join(SHORTCUT_ARGS[plan["kind"]])
         ours = re.match(r"(?i)^[^\n\"]*[\\/]pythonw?\.exe$", got[0]) and \
             re.match(r'^-I (?:"[^"\n]*"|[^\s"]+)%s$' % re.escape(tail), got[1])
         return "stale" if ours else "other"
     seen, exact, ours = 0, True, True
-    for i, (f, text, mode) in enumerate(plan["files"]):
+    for f, text, mode in plan["files"]:
         if os.path.islink(f):
             return "other"                              # a link is someone's own arrangement
         try:
-            with open(f, encoding="utf-8") as fh:
+            with open(f, "rb") as fh:
                 have = fh.read()
+            have = have if isinstance(text, bytes) else have.decode("utf-8")
         except FileNotFoundError:
             continue
         except (OSError, UnicodeDecodeError):
             return "other"
         seen += 1
         if have != text:
-            exact = False
-            ours = ours and _fits_slots(have, _slot_text(plan, i))
+            exact = False                               # (an icon of another version of Studio Lock's own)
+            ours = ours and (isinstance(text, bytes) or _fits_slots(have, _slot_texts(plan, f)))
     if not seen:
         return "other" if plan.get("bundle") and os.path.lexists(plan["bundle"]) else "missing"
     if not ours:
@@ -11928,36 +12187,53 @@ def shortcut_write(plan, write=None):
         while d and not os.path.isdir(d) and d not in made:
             made.append(d)
             d = os.path.dirname(d)
+    icon = plan.get("icon")
+    if icon:                                            # the icon file it names, in Studio Lock's private folder
+        data = icon[1]()
+        try:
+            if os.path.dirname(icon[0]) == private_dir():
+                private_ready()                         # made for this user alone, as for the person's own files
+        except PrivateUnsafe as e:
+            raise OSError(str(e))
+        if _read_plain(icon[0]) != data:
+            os.makedirs(os.path.dirname(icon[0]), mode=0o700, exist_ok=True)
+            write_bytes_safe(icon[0], data)
     if IS_WIN:
         os.makedirs(plan["dir"], exist_ok=True)
-        (write or _win_shortcut)("write", plan["files"][0][0], *plan["windows"])
+        (write or _win_shortcut)("write", plan["files"][0][0], *plan["windows"], icon=icon[0], says=plan["says"])
         return sorted(made, key=len, reverse=True)
     for f, text, mode in plan["files"]:
         os.makedirs(os.path.dirname(f), exist_ok=True)
         tmp = os.path.join(os.path.dirname(f), ".%s.%s.tmp" % (os.path.basename(f), uuid.uuid4().hex))
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
         try:   # safe-write: O_EXCL and O_NOFOLLOW, a fresh name
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:   # safe-write: the O_EXCL file above
-                fh.write(text)
+            with os.fdopen(fd, "wb") as fh:             # safe-write: the O_EXCL file above
+                fh.write(text if isinstance(text, bytes) else text.encode("utf-8"))
             os.chmod(tmp, mode)
             os.replace(tmp, f)
         except BaseException:
             _remove_quiet(tmp)
             raise
+    gio = _which("gio") if plan["kind"] == "desktop" and sys.platform.startswith("linux") else None
+    if gio:                                             # GNOME's "Allow Launching", for the file just made
+        try:
+            run_quiet([gio, "set", plan["files"][0][0], "metadata::trusted", "true"], capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
     return sorted(made, key=len, reverse=True)
 
 
-def setup_shortcut(dry_run=False, plans=None, win=None):
-    """Both shortcuts, as part of setup: (state, message, folders made). Exactly like the service: something that
+def setup_shortcut(dry_run=False, plans=None, win=None, by=None):
+    """The shortcuts, as part of setup or from the dashboard's settings: (state, message, folders made). Exactly like the service: something that
     isn't Studio Lock's in a shortcut's place is left alone. state is done, installed, other, failed or refused (the
-    worst of the two)."""
+    worst of them)."""
     try:
-        plans = plans or [shortcut_plan(k) for k in SHORTCUT_KINDS]
+        plans = plans or shortcut_plans()
     except ValueError as e:
         return "refused", "Studio Lock shortcuts: not added (%s)." % e, []
     states, lines, made = [], [], []
     for plan in plans:
-        name = SHORTCUT_NAMES[plan["kind"]]
+        name = SHORTCUT_NAMES[plan["kind"]] + (" on the desktop" if plan["kind"] == "desktop" else "")
         state = shortcut_state(plan, read=win)
         if state in ("installed", "other"):
             states.append(state)
@@ -11978,25 +12254,25 @@ def setup_shortcut(dry_run=False, plans=None, win=None):
             continue
         states.append("done")
         lines.append("%s: added in %s" % (name, plan["where"]))
-        audit("setup", "add the %s shortcut (%s)" % (name, plan["where"]), by=agent_here() or "a command")
+        audit("setup", "add the %s shortcut (%s)" % (name, plan["where"]), by=by or agent_here() or "a command")
     rank = ("failed", "other", "done", "missing", "stale", "installed")
     state = min(states, key=rank.index) if states else "installed"
     return state, "Studio Lock shortcuts: %s. Click \"Studio Lock\" to open the dashboard; \"Studio Lock reorder\" " \
-                  "asks your word first and opens a page that may reorder the line; \"Studio Lock bench\" runs the " \
-                  "bench (it asks your word too) and opens its card." % "; ".join(lines), \
+                  "opens a page that may reorder the line; \"Studio Lock bench\" runs the bench and opens its card " \
+                  "(both after your Yes in a Studio Lock box)." % "; ".join(lines), \
         sorted(set(made), key=len, reverse=True)
 
 
-def setup_shortcut_undo(dry_run=False, plans=None, made=(), win=None):
+def setup_shortcut_undo(dry_run=False, plans=None, made=(), win=None, by=None):
     """Removes each shortcut only if it is exactly Studio Lock's (any Python, any file path), and the folders setup
     made for them if empty: a message, or None when there is none."""
     try:
-        plans = plans or [shortcut_plan(k) for k in SHORTCUT_KINDS]
+        whole, plans = plans is None, plans or shortcut_plans()
     except ValueError as e:
         return "Studio Lock shortcuts: left alone (%s)." % e
     lines = []
     for plan in plans:
-        name = SHORTCUT_NAMES[plan["kind"]]
+        name = SHORTCUT_NAMES[plan["kind"]] + (" on the desktop" if plan["kind"] == "desktop" else "")
         state = shortcut_state(plan, read=win)
         if state == "missing":
             continue
@@ -12009,14 +12285,22 @@ def setup_shortcut_undo(dry_run=False, plans=None, made=(), win=None):
         for f, _, _ in plan["files"]:
             _remove_quiet(f)
         if plan.get("bundle"):                          # the app's own folders, only while empty
-            for d in (os.path.join(plan["bundle"], "Contents", "MacOS"), os.path.join(plan["bundle"], "Contents"),
-                      plan["bundle"]):
+            for d in ("Contents/MacOS", "Contents/Resources", "Contents", ""):
                 try:
-                    os.rmdir(d)
+                    os.rmdir(os.path.join(plan["bundle"], *d.split("/")))
                 except OSError:
-                    break
+                    pass
         lines.append("%s: removed" % name)
-        audit("setup_undo", "remove the %s shortcut (%s)" % (name, plan["where"]), by=agent_here() or "a command")
+        audit("setup_undo", "remove the %s shortcut (%s)" % (name, plan["where"]), by=by or agent_here() or
+              "a command")
+    icon = next((p["icon"][0] for p in plans if p.get("icon")), None)
+    if icon and not dry_run:                            # its icon goes with the last shortcut that names it
+        try:
+            rest = [] if not whole and by is None else shortcut_plans()
+        except ValueError:
+            rest = []
+        if all(shortcut_state(p, read=win) in ("missing", "other") for p in plans + rest):
+            _remove_quiet(icon)
     if plans and not dry_run:
         home = os.path.normcase(os.path.abspath(plans[0]["home"]))
         for d in sorted((x for x in made or () if isinstance(x, str)), key=len, reverse=True):
@@ -19354,6 +19638,9 @@ def service_run(env_file=None, seconds=None):
                 web = page.web = PhoneWeb(None, "service").start()
                 if page.page is not None:               # the restart failed: carry on with the loaded code
                     page.open(page.page.port, page.page.token)
+            if _SERVICE_END and time.time() >= _SERVICE_END["at"]:
+                log_event("service", action="stopping", why="the person took setup back")
+                break
             if _restart.get("reverted"):                # swapped back to Studio Lock 3, which has no service
                 log_event("service", action="stopping", why="the file is now Studio Lock 3")
                 print("studio_lock: the file is now Studio Lock 3, which has no service: the service stops.")
@@ -19542,6 +19829,25 @@ def service_uninstall(plan):
         os.remove(plan["file"])                         # on Windows the task's XML copy beside Studio Lock's files
     except OSError:
         pass
+    return bad
+
+
+_SERVICE_END = {}           # {"at": when}: the service ends by itself then (its own page took setup back)
+
+
+def service_retire(plan):
+    """service_uninstall from inside the service itself (the page it hosts took setup back): the system forgets it
+    now, and this process ends by itself in a few seconds, once its page has answered. Ending the task or the unit
+    here would end this process halfway. Every definition restarts the service only after a failure, so its clean end
+    is the end."""
+    unit = "studio-lock.service"
+    cmds = [["schtasks", "/Delete", "/TN", SERVICE_TASK, "/F"]] if IS_WIN else [] if sys.platform == "darwin" else \
+        [["systemctl", "--user", "disable", unit]]
+    bad = service_run_commands(cmds)
+    _remove_quiet(plan["file"])
+    if not IS_WIN and sys.platform != "darwin":
+        bad += service_run_commands([["systemctl", "--user", "daemon-reload"]])
+    _SERVICE_END["at"] = time.time() + 5
     return bad
 
 
@@ -29323,6 +29629,9 @@ def setup_manifest():
         out["service"] = {"made_dirs": dirs if ok else []}
     elif svc is not None:
         _SETUP_BAD_HINTS.append("the service's record")
+    claw = m.get("openclaw")                            # when the page linked OpenClaw's plugin (a hint)
+    if isinstance(claw, dict) and parse_time(claw.get("linked")):
+        out["openclaw"] = {"linked": claw["linked"]}
     sc = m.get("shortcut")                              # the folders setup made for the shortcuts, like the service's
     if isinstance(sc, dict):
         dirs = sc.get("made_dirs")
@@ -29388,6 +29697,8 @@ def setup_save_manifest(m):
         out["service"] = m["service"]
     if m.get("shortcut"):
         out["shortcut"] = m["shortcut"]
+    if (m.get("openclaw") or {}).get("linked"):
+        out["openclaw"] = m["openclaw"]
     write_json(os.path.join(setup_dir(), "manifest.json"), out, readable=True)
 
 
@@ -29949,7 +30260,8 @@ def setup_service_undo(dry_run=False):
     if state == "unknown":
         return ("Background service: whether Studio Lock's task is registered can't be told right now, so it was "
                 "left as it is. Run undo again in a moment.")
-    bad = service_uninstall(plan)
+    mine = (service_alive() or {}).get("pid") == os.getpid()    # its own page asked: it can't end itself first
+    bad = service_retire(plan) if mine else service_uninstall(plan)
     made = (setup_manifest().get("service") or {}).get("made_dirs") or []
     left = [d for d in made if _inside(os.path.dirname(plan["file"]), d) and os.path.isdir(d) and not os.listdir(d)]
     audit("service", "remove the background service (%s) during setup --undo" % plan["where"],
@@ -29959,10 +30271,10 @@ def setup_service_undo(dry_run=False):
         if left else "")
 
 
-def setup_shortcuts_recorded():
-    """Adds both shortcuts as part of setup and records the folders it made for them (undo removes those only if
-    empty): the message."""
-    state, msg, made = setup_shortcut()
+def setup_shortcuts_recorded(plans=None, by=None):
+    """Adds the shortcuts as part of setup (or from the dashboard's settings) and records the folders it made for them
+    (undo removes those only if empty): the message."""
+    state, msg, made = setup_shortcut(plans=plans, by=by) if plans or by else setup_shortcut()
     if made:
         try:
             with setup_manifest_lock():
@@ -32956,7 +33268,7 @@ def main_quiet_pipe():
 
 
 FIRST_RUN_QUESTION = ("Set up Studio Lock on this computer?\n\nYes adds Studio Lock to the AI agent tools it finds here "
-                      "(their hooks and settings, for you only), adds Studio Lock to your %s, and starts its "
+                      "(their hooks and settings, for you only), adds Studio Lock to your %s and your desktop, and starts its "
                       "background service for you only, with no administrator rights. Then the dashboard opens.\n\n"
                       "Click No if you didn't just open studio_lock.py yourself.")
 
@@ -34215,6 +34527,8 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
         <h3>Devices and tools</h3>
         <ul class="rows" id="rules-devices"></ul>
         <div class="addrule"><input id="dev-name" aria-label="Device or tool name" placeholder="name, for example phone"><input id="dev-proc" aria-label="Program that shows it is in use (optional)" placeholder="program word (optional)"><button type="button" class="btn" id="dev-add" data-tip="Adds a device or tool only one job may use at a time.">Add device</button></div>
+        <h3>Setup on this computer</h3>
+        <ul class="rows" id="setup-list"></ul>
         <p class="note" id="rules-msg" role="status" aria-live="polite"></p>
       </details>
     </section>
@@ -34811,7 +35125,26 @@ async function loadRules(force) {
   $("rule-level").replaceChildren(...lv.map(([v, t]) => { const o = el("option", null, t); o.value = v; o.selected = v === "high"; return o; }));
   $("rule-type").replaceChildren(...d.types_known.map((t) => { const o = el("option", null, cap(t)); o.value = t; return o; }));
 }
-$("rules-box").addEventListener("toggle", () => loadRules(true));
+async function loadSetup() {   /* the shortcuts, the agent tools Studio Lock is set up for, OpenClaw's plugin, and Undo */
+  if (REMOTE || !$("rules-box").open) return;
+  let d;
+  try { const r = await api("/api/setup"); if (!r.ok) return; d = await r.json(); } catch (e) { return; }
+  const m = $("rules-msg"), rows = [], row = (name, says, ...btns) => { const li = el("li"), right = el("div", "btns"); right.append(...btns); li.append(el("span", "n", name), right, el("span", "d", says)); rows.push(li); };
+  const btn = (text, label, fn) => { const b = el("button", null, text); b.type = "button"; b.setAttribute("aria-label", label); b.addEventListener("click", async () => { b.disabled = true; await fn(); b.disabled = false; loadSetup(); }); return b; };
+  const SAYS = { installed: "There. Click it to open this page.", missing: "Not there.", part: "Needs a fresh start: Python or studio_lock.py moved, or part of it is missing.", other: "Something that isn't Studio Lock's has its name there, so Studio Lock leaves it alone." };
+  for (const x of d.shortcuts) {
+    const go = (op) => () => personDo({ do: "shortcuts", op, which: x.which }, m), b = [];
+    if (x.state === "missing" || x.state === "part") b.push(btn(x.state === "part" ? "Fix" : "Add", (x.state === "part" ? "Fix the " : "Add the ") + x.name, go("add")));
+    if (x.state === "installed" || x.state === "part") b.push(btn("Remove", "Remove the " + x.name, go("remove")));
+    row(x.name + (x.which === "menu" ? " entry" : ""), SAYS[x.state], ...b);
+  }
+  const box = (body, what) => async () => { const r = await onScreen("/api/act", body, m, what); if (r) { m.textContent = cap(r.done); } };
+  if (d.openclaw) row("OpenClaw plugin", d.openclaw.linked ? "Linked from here on " + new Date(d.openclaw.linked).toLocaleDateString([], { month: "short", day: "numeric" }) + "." : "Lets OpenClaw send heavy commands through Studio Lock by itself. Asks you with a Studio Lock box, then runs OpenClaw's own commands.", d.openclaw.linked ? btn("Unlink", "Unlink the OpenClaw plugin", box({ do: "openclaw_unlink" }, "OpenClaw")) : btn("Link", "Link the OpenClaw plugin", box({ do: "openclaw_link" }, "OpenClaw")));
+  const on = d.tools.length || d.service || d.shortcuts.some((x) => x.state === "installed" || x.state === "part");
+  row("AI agent tools", (d.tools.length ? "Set up for " + d.tools.join(", ") + "." : "Studio Lock's setup isn't in any agent tool here.") + (d.service ? " The background service is installed." : "") + (on ? " Undo setup takes all of it out again, the shortcuts too, and nothing else; it asks you with a Studio Lock box." : " Open studio_lock.py to set it up."), ...(on ? [btn("Undo setup", "Undo Studio Lock's setup", box({ do: "undo_setup" }, "undo"))] : []));
+  $("setup-list").replaceChildren(...rows);
+}
+$("rules-box").addEventListener("toggle", () => { loadRules(true); loadSetup(); });
 $("pin-add").addEventListener("click", () => { const g = Number($("pin-gb").value); if (!(g >= 0.1 && g <= 4096)) { $("rules-msg").textContent = "Give a memory size from 0.1 to 4096 GB."; return; } personDo({ do: "priority", op: "set", words: ["size", $("pin-job").value, String(g)] }, $("rules-msg")); });
 $("dev-add").addEventListener("click", () => { const n = $("dev-name").value.trim(), pr = $("dev-proc").value.trim(); if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$/.test(n)) { $("rules-msg").textContent = "A device's name is letters, numbers, dots, dashes or underscores."; return; } personDo(Object.assign({ do: "device", op: "add", name: n }, pr ? { process: pr } : {}), $("rules-msg")).then((ok) => { if (ok) { $("dev-name").value = ""; $("dev-proc").value = ""; } }); });
 $("rule-kind").addEventListener("change", () => { const t = $("rule-kind").value === "type"; $("rule-type").hidden = !t; $("rule-key").hidden = t; $("rule-key").placeholder = $("rule-kind").value === "hours" ? "for example 22-6" : "for example claude@app"; });

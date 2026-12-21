@@ -778,11 +778,11 @@ class Shortcut(unittest.TestCase):
             self.assertEqual([sl.shortcut_state(p) for p in plans], ["installed"] * 3)
             for plan in plans:
                 for f, text, mode in plan["files"]:
-                    with open(f) as fh:
-                        self.assertEqual(fh.read(), text)
+                    with open(f, "rb") as fh:
+                        self.assertEqual(fh.read(), text if isinstance(text, bytes) else text.encode("utf-8"))
                     if os.name != "nt":                 # Windows has no such modes
                         self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), mode)
-            runs = "".join(t for p in plans for _, t, _ in p["files"])
+            runs = "".join(t for p in plans for _, t, _ in p["files"] if isinstance(t, str))
             self.assertIn("-I '/opt/sl/studio_lock.py' dashboard --open" if name == "darwin" else
                           '-I "/opt/sl/studio_lock.py" dashboard --open', runs)
             self.assertIn("dashboard --open --reorder", runs)
@@ -884,13 +884,13 @@ class Shortcut(unittest.TestCase):
     def test_windows_start_menu_links(self):
         links = {}
 
-        def win(action, p, target=None, args=None, style=7):   # stands in for WScript.Shell
-            if action == "write":
+        def win(action, p, target=None, args=None, style=7, icon=None, says=None):   # stands in for Windows' own
+            if action == "write":                                                     # shell link object
                 with open(p, "wb") as f:
                     f.write(b"L\0\0\0")
-                links[p] = (target, args, style)
+                links[p] = (target, args, style, icon, says)
                 return None
-            return links[p][:2] if p in links else None
+            return links[p][:2] + links[p][3:4] if p in links else None
 
         def go():
             plans = self.plans(py="C:\\Python313\\pythonw.exe", script="C:\\Users\\k\\studio_lock.py")
@@ -918,33 +918,22 @@ class Shortcut(unittest.TestCase):
         self.run_system("windows", go)
 
     @unittest.skipUnless(os.name == "nt", "a real Start menu link needs Windows")
-    def test_windows_real_links_through_wscript_shell(self):
+    def test_windows_real_links_through_its_own_link_object(self):
         def go():
             plans = self.plans(py=sys.executable, script=SCRIPT)
             state, msg, made = sl.setup_shortcut(plans=plans)
             self.assertEqual(state, "done", msg)
             self.assertEqual([sl.shortcut_state(p) for p in plans], ["installed"] * 3)
+            got = sl._win_shortcut("read", plans[0]["files"][0][0])
+            self.assertEqual((os.path.normcase(got[0]), got[1]), (os.path.normcase(sys.executable),
+                                                                  plans[0]["windows"][1]))
+            self.assertEqual(os.path.normcase(got[2]), os.path.normcase(plans[0]["icon"][0]))
+            self.assertTrue(os.path.isfile(got[2]))     # Studio Lock's own icon, not Python's
             self.assertEqual(sl.setup_shortcut(plans=plans)[0], "installed")
             self.assertIn("removed", sl.setup_shortcut_undo(plans=plans, made=made))
             for p in plans:
                 self.assertFalse(os.path.exists(p["files"][0][0]))
         self.run_system("windows", go)
-
-
-class AsciiTemp(unittest.TestCase):
-    def test_a_plain_temp_is_used_as_is(self):
-        d = tempfile.mkdtemp()
-        self.addCleanup(os.rmdir, d)
-        if not all(ord(c) < 128 for c in d):
-            self.skipTest("this system's own temp folder isn't plain ASCII")
-        with mock.patch.dict(os.environ, {"TEMP": d}):
-            self.assertEqual(sl._ascii_temp(), d)
-
-    def test_never_a_shared_folder_and_none_when_nothing_plain_is_there(self):
-        with mock.patch.dict(os.environ, {"TEMP": "/nowhere/Zo\u00eb \u674e", "TMP": "", "LOCALAPPDATA": "",
-                                          "PROGRAMDATA": tempfile.gettempdir()}):
-            got = sl._ascii_temp()
-        self.assertIsNone(got)
 
 
 class Autostart(Base):
