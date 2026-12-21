@@ -5299,7 +5299,8 @@ def agent_name(v):
 
 AGENT_VERSION_TOOLS = {"claude": "claude"}      # `claude --version` (Claude Code CLI reference): prints, exits
 AGENT_VERSION_SECONDS = 8
-AGENT_SOURCES = ("env", "parent", "owner", "self", "reported")
+AGENT_SOURCES = ("env", "parent", "owner", "self", "reported", "settings")
+AGENT_FROM = ("flag", "env", "settings")        # model_from, effort_from: who said it (settings: the tool's own file)
 
 
 def _parent_programs(levels=8):
@@ -5469,6 +5470,135 @@ def agent_version(agent):
     return (agent_value(seen[agent]), "self") if seen.get(agent) else (None, None)
 
 
+# ---- the model and effort a tool's own settings file names, when neither the job nor the environment said it. Most
+# tools tell their commands who they are but not which model runs: of the tools here only Claude Code does, for the
+# effort (CLAUDE_EFFORT). Each file, key and order below is from the tool's own pages (read Dec 21, 2026):
+#   Codex: config.toml's top-level `model` and `model_reasoning_effort`; a trusted project's .codex/config.toml comes
+#     before ~/.codex/config.toml (learn.chatgpt.com/docs/config-file/config-basic). --model, --config and --profile
+#     win over both and can't be seen, and an old `profile = ` line changes both, so then nothing is taken.
+#   Claude Code: settings.json's `model`, and the effort in `modelSettings` for that model, else `effortLevel`;
+#     .claude/settings.local.json, then .claude/settings.json, then ~/.claude/settings.json (code.claude.com/docs/en/
+#     settings, .../model-config). In the user's file effortLevel is ignored for Opus, Sonnet and Haiku 5.5, Fable 5.2
+#     and newer, so there it counts only for a model named by an older version number.
+#   Antigravity's CLI: settings.json's `model` (antigravity.google/docs/settings); its IDE documents no such file.
+# Only those named fields are kept, and only these files are opened, never a sign-in file. A session may have been
+# switched to another model since, so the history says the value is from the settings (model_from).
+AGENT_MODEL_ENV = (("ANTHROPIC_MODEL", "claude"),)      # code.claude.com/docs/en/env-vars: wins over the settings
+AGENT_SETTINGS_MAX = 1 << 20
+
+
+def _settings_text(p):
+    """A settings file's text, or None (missing, a link to nowhere, over 1 MB, not text)."""
+    try:
+        with open(p, "rb") as f:
+            raw = f.read(AGENT_SETTINGS_MAX + 1)
+        return raw.decode("utf-8-sig") if len(raw) <= AGENT_SETTINGS_MAX else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _toml_strings(text, *names):
+    """{name: value} for the top-level plain-string keys named, and nothing else of the file."""
+    out = {}
+    for st in toml_statements(text):
+        if st["kind"] == "key" and len(st["path"]) == 1 and st["path"][0] in names:
+            a = st["value"][0]
+            v = _toml_string(text, a)[1] if text[a:a + 1] in ("'", '"') else None
+            out[st["path"][0]] = v if isinstance(v, str) else None
+    return out
+
+
+def _codex_trusts(text, folder):
+    """Does config.toml mark this folder trusted ([projects."FOLDER"] trust_level = "trusted")?"""
+    want = _setup_key(folder)
+    for st in toml_statements(text):
+        if st["kind"] == "key" and len(st["path"]) == 3 and st["path"][0] == "projects" and \
+                st["path"][2] == "trust_level" and _setup_key(st["path"][1]) == want:
+            a = st["value"][0]
+            return text[a:a + 1] in ("'", '"') and _toml_string(text, a)[1] == "trusted"
+    return False
+
+
+def _folders_up(here):
+    """The folder commands run in and those above it, up to the project's top (its .git), nearest first; only the
+    folder itself outside a project."""
+    top = _git_tree(os.path.join(here, "x"))
+    out, d = [here], here
+    while top and os.path.normcase(d) != os.path.normcase(top) and os.path.dirname(d) != d:
+        d = os.path.dirname(d)
+        out.append(d)
+    return out
+
+
+def _codex_settings(here):
+    text = _settings_text(os.path.join(_codex_home(), "config.toml")) or ""
+    keys = ("model", "model_reasoning_effort", "profile")
+    mine, out = _toml_strings(text, *keys), {}
+    if "profile" in mine:
+        return {}
+    folders = _folders_up(here)
+    layers = [mine]
+    if any(_codex_trusts(text, d) for d in folders):
+        for d in reversed(folders):                     # the nearest one counts last, so it wins
+            if _setup_key(os.path.join(d, ".codex")) != _setup_key(_codex_home()):
+                layers.append(_toml_strings(_settings_text(os.path.join(d, ".codex", "config.toml")) or "", *keys))
+    for layer in layers:
+        out.update({k: v for k, v in layer.items() if v})
+    return {"model": out.get("model"), "effort": out.get("model_reasoning_effort")}
+
+
+def _claude_effort_ignored(model):
+    """Does Claude Code ignore the user file's effortLevel for this model (it does for the newest ones)? A name
+    without a version (opus) means the newest."""
+    m = re.match(r"^claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)", str(model or ""))
+    return not m or (int(m.group(2)), int(m.group(3) or 0)) >= ((5, 2) if m.group(1) == "fable" else (5, 5))
+
+
+def _claude_settings(here, model=None):
+    home = os.path.abspath(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
+    top = _folders_up(here)[-1]
+    files = [] if _setup_key(os.path.join(top, ".claude")) == _setup_key(home) else [
+        (os.path.join(top, ".claude", "settings.local.json"), False),
+        (os.path.join(top, ".claude", "settings.json"), False)]
+    seen = []
+    for p, own in files + [(os.path.join(home, "settings.json"), True)]:
+        try:
+            d = json.loads(_settings_text(p) or "{}")
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(d, dict):
+            ms = d.get("modelSettings") if isinstance(d.get("modelSettings"), dict) else {}
+            seen.append((own, d.get("model"), d.get("effortLevel"),
+                         {k: v.get("effortLevel") for k, v in ms.items() if isinstance(v, dict)}))
+    text = lambda v: v if isinstance(v, str) and v and v != "default" else None   # noqa: E731
+    model = model or next((text(m) for _, m, _, _ in seen if text(m)), None)
+    plain = re.sub(r"(\[1m\]|-\d{8})+$", "", model or "")
+    effort = None
+    for own, _, level, per in seen:                     # the first file that sets one for this model decides
+        effort = text(per.get(plain)) or (text(level) if not own or not _claude_effort_ignored(plain) else None)
+        if effort:
+            break
+    return {"model": re.sub(r"\[1m\]$", "", model) if model else None, "effort": effort}   # [1m]: a bigger window,
+    #                                                                                     the same model
+
+
+def agent_settings(agent, model=None):
+    """{"model", "effort"} as the agent tool's own settings file names them, or None each. Never raises."""
+    try:
+        here = os.getcwd()
+        if agent == "codex":
+            return _codex_settings(here)
+        if agent == "claude":
+            return _claude_settings(here, model)
+        if agent == "antigravity" and any(program_of(x) == "agy" for x in parent_chain()):
+            d = json.loads(_settings_text(os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli",
+                                                        "settings.json")) or "{}")
+            return {"model": d.get("model") if isinstance(d.get("model"), str) else None}
+    except Exception:                                   # a settings file is the tool's: anything odd means unknown
+        pass
+    return {}
+
+
 FORWARDED = {}          # {"wsl": True} while a claim forwarded from Studio Lock on the WSL side is handled
 
 
@@ -5495,13 +5625,16 @@ def agent_info(owner, own=False, a=None):
     the owner's own spelling (owner, agent@folder); then what the agent reported with --agent/--model/--effort or
     STUDIO_LOCK_AGENT/_MODEL/_EFFORT (reported). A spelling or report that differs from what was detected is kept
     beside it (agent_reported, model_reported, effort_reported). Values forwarded from the other side of WSL keep the
-    sources they had there. Nothing here reads prompts, chats, accounts, keys or another tool's settings files.
-    Never raises."""
+    sources they had there. A model or effort nobody said is taken from the tool's own settings file, those two
+    fields only (agent_settings). model_from and effort_from say which it was: flag, env or settings. Nothing here
+    reads prompts, chats, accounts or keys. Never raises."""
     try:
         src = {}
         rep = {k: agent_value(getattr(a, "report_" + k, None) if a is not None else None) or
                (agent_value(os.environ.get("STUDIO_LOCK_" + k.upper())) if own else None)
                for k in ("agent", "model", "effort")}
+        flag = {k: "flag" if a is not None and agent_value(getattr(a, "report_" + k, None)) else "env"
+                for k in ("model", "effort")}           # --model, or STUDIO_LOCK_MODEL
         said = agent_name(rep["agent"]) or (agent_value(rep["agent"], lower=True) if rep["agent"] else None)
         fwd = _forwarded_src(getattr(a, "report_src", None) if a is not None else None) if (
             os.environ.get("STUDIO_LOCK_FROM_WSL") or FORWARDED.get("wsl")) else {}
@@ -5512,6 +5645,8 @@ def agent_info(owner, own=False, a=None):
                          ("model", rep["model"]), ("effort", rep["effort"])):
                 if v:
                     out[k], src[k] = v, fwd.get(k, "reported")
+                    if k in flag:
+                        out[k + "_from"] = src[k] if src[k] in AGENT_FROM else "flag"
             other = agent_name(getattr(a, "report_reported", None)) or agent_value(
                 getattr(a, "report_reported", None), lower=True)
             if other and other != out.get("agent"):
@@ -5541,13 +5676,21 @@ def agent_info(owner, own=False, a=None):
         if own:
             for k, a2 in AGENT_EFFORT_ENV:
                 if a2 == out["agent"] and os.environ.get(k) and agent_value(os.environ[k]):
-                    out["effort"], src["effort"] = agent_value(os.environ[k]), "env"
+                    out["effort"], src["effort"], out["effort_from"] = agent_value(os.environ[k]), "env", "env"
                     break
         for k in ("model", "effort"):
             if rep[k] and k not in out:
-                out[k], src[k] = rep[k], "reported"
+                out[k], src[k], out[k + "_from"] = rep[k], "reported", flag[k]
             elif rep[k] and rep[k] != out.get(k):
                 out[k + "_reported"] = rep[k]
+        if found and not (out.get("model") and out.get("effort")):   # the tool really runs this: its own files
+            for k, a2 in AGENT_MODEL_ENV:
+                named = agent_value(re.sub(r"\[1m\]$", "", os.environ.get(k) or ""))
+                if a2 == found and "model" not in out and named:
+                    out["model"], src["model"], out["model_from"] = named, "env", "env"
+            for k, v in agent_settings(found, out.get("model")).items():
+                if k not in out and agent_value(v):
+                    out[k], src[k], out[k + "_from"] = agent_value(v), "settings", "settings"
         if src:
             out["agent_src"] = src
         return out
@@ -5560,6 +5703,9 @@ AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antig
                 "cline": "Cline", "hermes": "Hermes", "openclaw": "OpenClaw", "aider": "Aider", "goose": "Goose"}
 
 
+AI_SETTINGS_NOTE = "From the tool's settings file. This session may be using another model or effort."
+
+
 def ai_fields(info, owner=None):
     """What the report and the dashboard show about the AI on a job: agent, agent_version, model, effort (each
     redacted, short, or None) and "ai", one line for people: "Codex \u00b7 gpt-5 \u00b7 high", or "AI unknown". A
@@ -5570,6 +5716,11 @@ def ai_fields(info, owner=None):
         out["agent"] = agent_value(agent_of(owner))
     name = AGENT_LABELS.get(out["agent"] or "", out["agent"]) or "AI unknown"
     out["ai"] = " \u00b7 ".join(x for x in (name, out["model"], out["effort"]) if x)
+    for k in ("model", "effort"):
+        if out[k] and info.get(k + "_from") in AGENT_FROM:
+            out[k + "_from"] = info[k + "_from"]
+            if info[k + "_from"] == "settings":         # said wherever it is shown: never as this session's fact
+                out["ai_note"] = AI_SETTINGS_NOTE
     return out
 
 
@@ -5585,7 +5736,7 @@ def agent_fields(info):
                 out[k] = src
             continue
         v = agent_value(info.get(k), lower=k in ("agent_reported",))
-        if v:
+        if v and (not k.endswith("_from") or v in AGENT_FROM):
             out[k] = v
     return out
 
@@ -9529,7 +9680,7 @@ def dashboard_why(limit=40):
             last[key] = why
         row = {k: r.get(k) for k in WHY_FIELDS if r.get(k) is not None}
         if r.get("owner"):
-            row["ai"] = ai_fields(r, r.get("owner"))["ai"]
+            row.update({k: v for k, v in ai_fields(r, r.get("owner")).items() if k in ("ai", "ai_note")})
         if "job" in row:
             row["job"] = shown_job(row["job"])
         if why:
@@ -9609,7 +9760,7 @@ def dashboard_log(days=7, project=None, kind=None, offset=0, limit=DASH_LOG_PAGE
                 why = redact(neutral(str(why)), names=True)
                 out["why"] = WHY_WORDS.get(why, why)
             if owner:
-                out["ai"] = ai_fields(r, owner)["ai"]
+                out.update({k: v for k, v in ai_fields(r, owner).items() if k in ("ai", "ai_note")})
         else:
             continue
         pname = (project_name(r) or str(owner)) if owner else None   # the project, with the person's combinations
@@ -13496,7 +13647,7 @@ AGENT_ALIASES = {"claude-code": "claude", "claudecode": "claude", "anthropic-cla
 AGENT_NAMES_LONGEST = tuple(sorted(set(AGENT_NAMES) | {"cursor-agent", "agy", "aider", "goose"},
                                    key=lambda n: (-len(n), n)))
 AGENT_INFO_KEYS = ("agent", "agent_version", "model", "effort", "agent_src", "agent_reported", "model_reported",
-                   "effort_reported")
+                   "effort_reported", "model_from", "effort_from")
 AGENT_PROGRAMS = {"claude", "codex", "gemini", "cursor-agent", "aider", "goose", "opencode", "openclaw",
                   "antigravity", "agy", "codex-command-runner", "copilot", "amp"}
 # agy: the Antigravity CLI and, in new versions, its agent backend (antigravity.google/docs/cli/reference;
@@ -34285,7 +34436,7 @@ function rail(node, total, parts, liveUsed, unit, floor) {   /* nothing is kept 
 
 function needs(j) { return j.cpu + (j.cpu === 1 ? " core" : " cores") + ", " + gb(j.memory_gb) + (j.gpu ? ", graphics" : "") + (j.resources && j.resources.length ? ", " + j.resources.join(", ") : ""); }
 function who(j) {   /* a small colored dot before the project's name (style A), then the job type and the AI */
-  const row = el("div", "idrow"), dot = el("i", "id"), w = el("div", "who2"), chips = el("span", "chips"), t = el("em", null, TYPES[j.type] || "Other"), ai = el("em", "ai", j.ai || "AI unknown");
+  const row = el("div", "idrow"), dot = el("i", "id"), w = el("div", "who2"), chips = el("span", "chips"), t = el("em", null, TYPES[j.type] || "Other"), ai = el("em", "ai", j.ai || "AI unknown"); if (j.ai_note) ai.dataset.tip = j.ai_note;
   dot.setAttribute("aria-hidden", "true");
   t.dataset.tip = "The kind of job. It sets the share a job books until Studio Lock has measured it."; ai.dataset.tip = "The AI agent that runs this job, as Studio Lock recognized it.";
   chips.append(t, ai);
@@ -35526,7 +35677,7 @@ function renderLog(rows) {
     b.lastChild.setAttribute("aria-hidden", "true");
     const det = el("ul", "hdet"), id = "hd-" + hist.offset + "-" + i; det.id = id; det.hidden = true; b.setAttribute("aria-controls", id);
     const add = (k, v) => { if (v == null || v === "") return; const l = el("li"); l.append(el("b", null, k), el("span", null, String(v))); det.append(l); };
-    add("When", new Date(x.time).toLocaleString()); add("AI", x.ai); add("Job", x.job);
+    add("When", new Date(x.time).toLocaleString()); add("AI", x.ai && x.ai_note ? x.ai + ". " + x.ai_note : x.ai); add("Job", x.job);
     if (x.kind === "job") { add("Waited", x.waited_minutes != null ? mins(x.waited_minutes) || "0 min" : "not recorded"); add("Ran", mins(x.held_minutes)); add("Memory", x.mem_gb != null ? "booked " + gb(x.mem_gb) + (x.peak_mem_gb != null ? ", peak " + gb(x.peak_mem_gb) : ", peak not measured") : null); add("Heat", x.chip_c != null ? "chip peaked at " + Math.round(x.chip_c) + " C" + (x.throttle_pct != null ? (x.throttle_pct >= 1 ? ", slowed by up to " + Math.round(x.throttle_pct) + "%" : ", full speed") : "") : "not reported by this PC"); add("Why", x.why); }
     else { add("What", what); add("Why", x.why); add("By", x.by); }
     b.addEventListener("click", () => { const open = b.getAttribute("aria-expanded") !== "true"; b.setAttribute("aria-expanded", String(open)); det.hidden = !open; });
