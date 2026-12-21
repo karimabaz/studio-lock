@@ -267,7 +267,8 @@ class LocalServer(Home):
         page = sl.DASHBOARD_HTML                                         # the page's own list is Phone link's
         line = next(x for x in page.splitlines() if x.startswith("const PAIR_WORDS = "))
         self.assertEqual(json.loads(line.split(" = ", 1)[1].split(";")[0]), [list(x) for x in sl.PAIR_TAG_WORDS])
-        self.assertIn("post(\"/api/phone/web\", { words })", page)
+        self.assertIn("post(route, Object.assign({ words }, body))", page)       # one way for both kinds of code
+        self.assertIn('webAsk("/api/phone/web")', page)
 
 
 class PhoneWebAddresses(Home):

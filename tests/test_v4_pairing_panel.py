@@ -216,6 +216,7 @@ class LinkPanel(PhoneBase):
         with mock.patch.object(sl, "PHONE_PAIR_SECONDS", 2):
             d, key = self.ready()
             self.assertTrue(self.until(lambda: d.view(key)["pairing"]["state"] == "expired", 10))
+            self.assertTrue(self.until(lambda: sl.load_phones()["data"]["pairing"] is None, 10))   # written just after
         st = sl.load_phones()["data"]
         self.assertEqual((st["on"], st["pairing"]), (False, None))
 
