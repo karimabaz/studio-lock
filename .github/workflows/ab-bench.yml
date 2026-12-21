@@ -1,0 +1,54 @@
+name: ab-bench
+# The A/B benchmark (docs/AB-BENCHMARK.md). It starts only when a push to this branch changes bench/ab/TRIGGER, and
+# uses one runner at a time, so it never crowds out the account's other work. Permissions are read only: results come
+# out as artifacts.
+on:
+  push:
+    branches: [claude/v4-ab-bench]
+    paths: [bench/ab/TRIGGER]
+permissions:
+  contents: read
+concurrency:
+  group: ab-bench
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.t.outputs.mode }}
+      matrix: ${{ steps.t.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: t
+        run: python3 bench/ab/plan.py bench/ab/TRIGGER >> "$GITHUB_OUTPUT"
+  bench:
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ needs.plan.outputs.mode }} ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      AB_ROOT: /home/runner/studio-lock-ab
+    steps:
+      - uses: actions/checkout@v4
+      - name: room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h / ; free -h ; nproc
+      - name: fetch and install everything (not timed)
+        run: python3 bench/ab/ab.py prep
+      - name: run
+        run: python3 bench/ab/ab.py ${{ matrix.args }}
+      - name: the results, also in the log
+        if: always()
+        run: cd "$AB_ROOT/results" && ls -l && echo "RESULTS-BEGIN" && tar -cJ . | base64 -w 200 && echo "RESULTS-END"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs

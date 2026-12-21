@@ -1,6 +1,7 @@
 name: tests
 on:
   push:
+    branches-ignore: [claude/v4-ab-bench]   # the benchmark branch: its pushes start only ab-bench.yml
   pull_request:
 permissions:
   contents: read
