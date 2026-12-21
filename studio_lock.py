@@ -8964,43 +8964,323 @@ def _trash_linux(p):
     return False, "this drive has no Trash Studio Lock can use"
 
 
+# Windows' Recycle Bin, and nothing but the Recycle Bin. From Microsoft's own pages (read Dec 21, 2026):
+#   - FOF_WANTNUKEWARNING (SHFileOperationW, IFileOperation) only makes Windows ASK when it would delete for good, so
+#     one more click could still lose the item. It stays set as a last net, but nothing here relies on it.
+#   - IFileOperation with FOFX_RECYCLEONDELETE (Windows 8 and newer) sends a deleted item to the Recycle Bin. Before
+#     each item Windows calls the caller's IFileOperationProgressSink::PreDeleteItem with TRANSFER_SOURCE_FLAGS;
+#     without TSF_DELETE_RECYCLE_IF_POSSIBLE in them the item would be deleted for good, and an error from there
+#     cancels that delete before it happens. After it, PostDeleteItem names the item now in the Recycle Bin, or NULL
+#     when it was deleted for good: that name, seen on the disk, is what "Moved" rests on.
+#   - "If possible" leaves cases only the Bin itself knows, so they are refused before Windows is asked: a drive that
+#     isn't a fixed one (network, USB sticks, discs), a Bin turned off or set to delete at once, an item that doesn't
+#     fit (Windows would delete it, or older things in the Bin, to make room), and paths too long for the Bin.
+BIN_POLICY = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+BIN_VOLUMES = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume"
+BIN_PATH_MAX = 259                                      # MAX_PATH (260) without its closing null
+BIN_ROOM = 80                                           # C:\$Recycle.Bin\<the user's id>\$RABCDEF.ext, about
+BIN_WAIT = 120                                          # seconds Windows gets to move one item
+TRASH_UNSURE = ("Windows hasn't finished", "Windows stopped halfway")   # never followed by "left as it is"
+BIN_FLAGS = (0x00080000 | 0x20000000 | 0x00100000 |     # FOFX_RECYCLEONDELETE, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE
+             0x0040 | 0x4000 | 0x2000 |                 # FOF_ALLOWUNDO, WANTNUKEWARNING, NO_CONNECTED_ELEMENTS
+             0x0004 | 0x0010 | 0x0400)                  # FOF_SILENT, FOF_NOCONFIRMATION, FOF_NOERRORUI
+
+
+def _tree_facts(p):
+    """{"bytes", "items", "longest" (path), "below" (the longest part of a path inside p)} of a file or folder, links
+    and junctions counted but never followed; "bytes" is None when part of it can't be read (then nobody knows
+    whether it fits)."""
+    st = os.lstat(p)
+    out = {"bytes": 0, "items": 1, "longest": len(p), "below": 0}
+    if not os.path.isdir(p) or os.path.islink(p) or getattr(st, "st_file_attributes", 0) & 0x400:
+        out["bytes"] = st.st_size
+        return out
+    stack = [p]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    out["items"] += 1
+                    out["longest"], out["below"] = max(out["longest"], len(e.path)), max(out["below"],
+                                                                                          len(e.path) - len(p))
+                    st = e.stat(follow_symlinks=False)
+                    if e.is_dir(follow_symlinks=False) and not getattr(st, "st_file_attributes", 0) & 0x400:
+                        stack.append(e.path)            # 0x400: a junction or another reparse point
+                    elif out["bytes"] is not None:
+                        out["bytes"] += st.st_size
+        except OSError:
+            out["bytes"] = None
+    return out
+
+
+def _bin_facts(p):
+    """What Windows says about the Recycle Bin for p's drive: {"fixed", "off" (turned off, by a setting or a policy),
+    "capacity" (bytes), "used" (bytes)}. A capacity the settings don't name is taken as 5% of the drive, the least
+    Windows gives a Bin by default."""
+    import ctypes
+    import winreg
+    k32, shell = ctypes.WinDLL("kernel32"), ctypes.WinDLL("shell32")
+    buf = ctypes.create_unicode_buffer(1024)
+    if not k32.GetVolumePathNameW(ctypes.c_wchar_p(p), buf, 1024):
+        return {"fixed": False}
+    root = buf.value
+    if k32.GetDriveTypeW(ctypes.c_wchar_p(root)) != 3:  # DRIVE_FIXED
+        return {"fixed": False}
+
+    def reg(hive, key, name):
+        try:
+            with winreg.OpenKey(hive, key) as k:
+                v = winreg.QueryValueEx(k, name)[0]
+                return v if isinstance(v, int) else None
+        except OSError:
+            return None
+    both = (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE)
+    guid = ctypes.create_unicode_buffer(128)
+    vol = re.search(r"\{[0-9A-Fa-f-]+\}", guid.value) if k32.GetVolumeNameForVolumeMountPointW(
+        ctypes.c_wchar_p(root), guid, 128) else None
+    mine = BIN_VOLUMES + "\\" + vol.group(0) if vol else None
+    total = ctypes.c_ulonglong(0)
+    k32.GetDiskFreeSpaceExW(ctypes.c_wchar_p(root), None, ctypes.byref(total), None)
+    cap = reg(both[0], mine, "MaxCapacity") if mine else None
+    cap = total.value // 20 if cap is None else cap * 1024 * 1024
+    for h in both:                                      # "Maximum allowed Recycle Bin size", in percent of the drive
+        pct = reg(h, BIN_POLICY, "RecycleBinSize")
+        if pct is not None:
+            cap = min(cap, total.value * max(0, pct) // 100)
+
+    class INFO(ctypes.Structure):
+        if ctypes.sizeof(ctypes.c_void_p) == 4:
+            _pack_ = 1                                  # shellapi.h packs its structures on 32-bit Windows only
+        _fields_ = [("cbSize", ctypes.c_uint32), ("i64Size", ctypes.c_int64), ("i64NumItems", ctypes.c_int64)]
+    info = INFO()
+    info.cbSize = ctypes.sizeof(INFO)
+    ok = shell.SHQueryRecycleBinW(ctypes.c_wchar_p(root), ctypes.byref(info)) == 0
+    return {"fixed": True, "capacity": cap, "used": info.i64Size if ok else cap // 2,
+            "off": bool(mine and reg(both[0], mine, "NukeOnDelete")) or
+            any(reg(h, BIN_POLICY, "NoRecycleFiles") for h in both)}
+
+
+def bin_refusal(p, bin_, tree):
+    """Why the Recycle Bin can't be trusted to keep p (in plain words), or None. Every one of these is a case where
+    Windows would delete something for good, or might."""
+    if not bin_.get("fixed"):
+        return "this drive has no Recycle Bin, so Windows would delete it for good"
+    if bin_.get("off"):
+        return "the Recycle Bin is turned off for this drive, so Windows would delete it for good"
+    if max(tree["longest"], BIN_ROOM + tree["below"]) > BIN_PATH_MAX:
+        return "a path inside it is too long for the Recycle Bin, so Windows might delete it for good"
+    if tree["bytes"] is None:
+        return "part of it can't be read, so nobody knows whether it fits in the Recycle Bin"
+    if tree["bytes"] > bin_["capacity"]:
+        return "it is %.1f GB and this drive's Recycle Bin holds %.1f GB, so Windows would delete it for good" % (
+            tree["bytes"] / 1e9, bin_["capacity"] / 1e9)
+    if tree["bytes"] + bin_["used"] > bin_["capacity"]:
+        return "this drive's Recycle Bin has no room for it (%.1f GB, with %.1f of %.1f GB used), so Windows would " \
+               "delete older things in it for good; empty the Bin or make it larger, then try again" % (
+                   tree["bytes"] / 1e9, bin_["used"] / 1e9, bin_["capacity"] / 1e9)
+    return None
+
+
+def _com_call(obj, i, *types):
+    """Method i of a COM object, as a function of its arguments (Windows)."""
+    import ctypes
+    table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    f = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *types)(table[i])
+    return lambda *a: f(obj, *a)
+
+
+def _com_guid(text):
+    import ctypes
+    return (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID(text).bytes_le)
+
+
+def _shell_name(item):
+    """An IShellItem's path on the disk, or None (IShellItem::GetDisplayName, SIGDN_FILESYSPATH)."""
+    import ctypes
+    ole, text = ctypes.WinDLL("ole32"), ctypes.c_void_p()
+    ole.CoTaskMemFree.argtypes, ole.CoTaskMemFree.restype = [ctypes.c_void_p], None
+    if not item or _com_call(item, 5, ctypes.c_int, ctypes.c_void_p)(-2147123200, ctypes.byref(text)) < 0 or \
+            not text.value:
+        return None
+    try:
+        return ctypes.wstring_at(text.value)
+    finally:
+        ole.CoTaskMemFree(text)
+
+
+def _shell_item(p):
+    """(code, IShellItem pointer) for a path."""
+    import ctypes
+    shell, item = ctypes.WinDLL("shell32"), ctypes.c_void_p()
+    shell.SHCreateItemFromParsingName.argtypes = [ctypes.c_wchar_p] + [ctypes.c_void_p] * 3
+    iid = _com_guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")
+    return shell.SHCreateItemFromParsingName(p, None, ctypes.byref(iid), ctypes.byref(item)), item
+
+
+def _bin_sink(p, out):
+    """The IFileOperationProgressSink that watches p's move and writes what happened in out: its pointer and what
+    must stay alive with it. It lets Windows recycle, and stops it before it deletes for good."""
+    import ctypes
+    from ctypes import wintypes
+    ptr, dword, hres, u32 = ctypes.c_void_p, wintypes.DWORD, ctypes.c_long, ctypes.c_uint
+    e_abort, e_nointerface, C = -2147467260, -2147467262, ctypes.WINFUNCTYPE
+    known = [uuid.UUID(x).bytes_le for x in ("00000000-0000-0000-c000-000000000046",
+                                             "04b0f1a7-9490-44bc-96e1-4296a31252e2")]
+
+    def query(this, iid, found):
+        if not found:
+            return e_nointerface
+        ok = bytes(ctypes.cast(iid, ctypes.POINTER(ctypes.c_ubyte * 16)).contents) in known
+        ctypes.cast(found, ctypes.POINTER(ptr))[0] = this if ok else None
+        return 0 if ok else e_nointerface
+
+    def before(this, flags, item):
+        if flags & 0x80:                                # TSF_DELETE_RECYCLE_IF_POSSIBLE
+            return 0
+        out["refused"] = True                           # it would be deleted for good: cancel it
+        return e_abort
+
+    def after(this, flags, item, code, kept):
+        if code < 0:
+            return 0
+        here = _shell_name(item) or p
+        if not kept:                                    # NULL: deleted for good, against everything above
+            out["lost"].append(here)
+            return e_abort
+        out["moved"].append((here, _shell_name(kept)))
+        return 0
+    fine = lambda *a: 0                                 # noqa: E731
+    methods = [C(hres, ptr, ptr, ptr)(query), C(u32, ptr)(lambda t: 2), C(u32, ptr)(lambda t: 1)]   # IUnknown
+    for args, does in (((), fine), ((hres,), fine),     # the rest in shobjidl_core.h's order: Start, Finish
+                       ((dword, ptr, ptr), fine), ((dword, ptr, ptr, hres, ptr), fine),                  # Rename
+                       ((dword, ptr, ptr, ptr), fine), ((dword, ptr, ptr, ptr, hres, ptr), fine),        # Move
+                       ((dword, ptr, ptr, ptr), fine), ((dword, ptr, ptr, ptr, hres, ptr), fine),        # Copy
+                       ((dword, ptr), before), ((dword, ptr, hres, ptr), after),                         # Delete
+                       ((dword, ptr, ptr), fine), ((dword, ptr, ptr, ptr, dword, hres, ptr), fine),      # New
+                       ((u32, u32), fine), ((), fine), ((), fine), ((), fine)):                          # progress
+        methods.append(C(hres, ptr, *args)(does))
+    table = (ptr * len(methods))(*[ctypes.cast(m, ptr) for m in methods])
+    sink = (ptr * 1)(ctypes.addressof(table))
+    return ctypes.addressof(sink), (methods, table, sink)
+
+
+def _win_recycle(p):
+    """Asks Windows (IFileOperation) to move p to the Recycle Bin, and only there: {"refused": Windows was about to
+    delete for good and was told no, "moved": [(from, to)], "lost": [paths deleted for good], "code", "ended"}. On a
+    thread of its own: the call needs its own COM apartment."""
+    import ctypes
+    from ctypes import wintypes
+    ole, ptr = ctypes.WinDLL("ole32"), ctypes.c_void_p
+    ole.CoCreateInstance.argtypes = [ptr, ptr, wintypes.DWORD, ptr, ptr]
+    ole.CoInitializeEx.argtypes = [ptr, wintypes.DWORD]
+    out = {"refused": False, "moved": [], "lost": [], "code": 0, "ended": False}
+    sink, keep = _bin_sink(p, out)
+
+    def work():
+        started = ole.CoInitializeEx(None, 0x2 | 0x4)   # an apartment of its own, without the old OLE1 DDE
+        op, item = ptr(), ptr()
+        try:
+            clsid, iid = _com_guid("3ad05575-8857-4850-9277-11b85bdb8e09"), _com_guid(
+                "947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8")
+            code = ole.CoCreateInstance(ctypes.byref(clsid), None, 0x17, ctypes.byref(iid), ctypes.byref(op))
+            if code >= 0:
+                code = _com_call(op, 5, wintypes.DWORD)(BIN_FLAGS)          # SetOperationFlags
+            if code >= 0:
+                code, item = _shell_item(p)
+            if code >= 0:
+                code = _com_call(op, 18, ptr, ptr)(item, sink)              # DeleteItem, watched by the sink
+            if code >= 0:
+                code = _com_call(op, 21)()                                  # PerformOperations
+            out["code"] = code
+        except Exception as e:                          # said to the person, never a lost traceback
+            out["code"], out["error"] = -1, "%s: %s" % (type(e).__name__, e)
+        finally:
+            for x in (item, op):
+                if x.value:
+                    _com_call(x, 2)()                   # Release
+            if started >= 0:
+                ole.CoUninitialize()
+            out["ended"] = True
+    t = threading.Thread(target=work, daemon=True, name="recycle")
+    t.start()
+    t.join(BIN_WAIT)
+    if not out["ended"]:
+        _BIN_BUSY.append((t, keep))                     # Windows still holds them: never freed under it
+    return out
+
+
+_BIN_BUSY = []
+
+
+def _trash_windows(p, facts=None, recycle=None):
+    """(ok, why) for one item, to the Recycle Bin or not at all. "Moved" is said only after the item was seen in the
+    Recycle Bin, under the name Windows gave it there, and is gone from where it was."""
+    p = os.path.abspath(p)
+    if os.path.islink(p):
+        return False, "it is a link to something else"
+    if p.startswith("\\\\"):
+        return False, "a network folder has no Recycle Bin, so Windows would delete it for good"
+    tree = _tree_facts(p)
+    why = bin_refusal(p, (facts or _bin_facts)(p), tree)
+    if why:
+        return False, why
+    got = (recycle or _win_recycle)(p)
+    here = os.path.lexists(p)
+    kept = [b for a, b in got["moved"] if b and os.path.normcase(a) == os.path.normcase(p) and os.path.lexists(b)]
+    if kept and not here:
+        return True, None
+    if not got.get("ended"):
+        return False, "Windows hasn't finished with it after %d seconds; look at any Windows question on your screen " \
+                      "(answer No if it says for good), then look again" % BIN_WAIT
+    if not here:
+        return False, "Windows took it, and Studio Lock can't find it in the Recycle Bin. Open the Recycle Bin and " \
+                      "look for it there"
+    if got["moved"] or got["lost"] or _tree_facts(p)["items"] != tree["items"]:
+        return False, "Windows stopped halfway, so part of it may be in the Recycle Bin; look there"
+    if got["refused"]:
+        return False, "the Recycle Bin can't take it, and Windows would have deleted it for good"
+    return False, "the Recycle Bin didn't take it (%s)" % (
+        got.get("error") or "Windows answered 0x%08X; a program may have it open" % (got["code"] & 0xffffffff))
+
+
+def _mac_local(p, mounts=None):
+    """Is p on a drive of this Mac's own (`mount` says "local")? Finder deletes at once on a network drive."""
+    if mounts is None:
+        mounts = run_quiet(["/sbin/mount"], capture_output=True, text=True, timeout=15).stdout or ""
+    p, best = os.path.realpath(p), ("", False)
+    for line in mounts.splitlines():
+        m = re.match(r"^.* on (/.*) \(([^()]*)\)$", line)
+        if m and (p == m.group(1) or p.startswith(m.group(1).rstrip("/") + "/")) and len(m.group(1)) > len(best[0]):
+            best = (m.group(1), "local" in [x.strip() for x in m.group(2).split(",")])
+    return best[1]
+
+
+def _trash_mac(p):
+    """(ok, why): Finder moves it to the Trash. "Moved" is said only when Finder names it in a Trash."""
+    p = os.path.abspath(p)
+    if not _mac_local(p):
+        return False, "this drive has no Trash, so Finder would delete it for good"
+    script = ['on run argv', 'set f to (POSIX file (item 1 of argv)) as alias',
+              'tell application "Finder" to set t to delete f', 'try', 'return POSIX path of (t as alias)', 'end try',
+              'return ""', 'end run']
+    r = run_quiet(["/usr/bin/osascript"] + [x for line in script for x in ("-e", line)] + [p],
+                  capture_output=True, text=True, timeout=60)
+    here = os.path.lexists(p)
+    if r.returncode != 0 or here:
+        return False, "the Trash didn't take it (Finder said: %s)" % ((r.stderr or "").strip()[:120] or "no")
+    if not re.search(r"/\.Trash(es)?/", r.stdout or ""):
+        return False, "Finder took it, and Studio Lock can't tell that it is in the Trash. Open the Trash and look " \
+                      "for it there"
+    return True, None
+
+
 def move_to_trash(p):
     """(ok, why): moves one file or folder to the system's own trash (Windows Recycle Bin, macOS Trash, the
     freedesktop.org Trash on Linux). Never deletes for good: where the trash can't take it, it is left as it is."""
     if not os.path.lexists(p):
         return False, "it isn't there any more"
     try:
-        if IS_WIN:
-            import ctypes
-            from ctypes import wintypes
-            k32 = ctypes.WinDLL("kernel32")
-            root = os.path.splitdrive(os.path.abspath(p))[0] + "\\"
-            if k32.GetDriveTypeW(ctypes.c_wchar_p(root)) != 3:   # DRIVE_FIXED: only these have a Recycle Bin
-                return False, "this drive has no Recycle Bin"
-
-            class SHFILEOPSTRUCTW(ctypes.Structure):
-                _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
-                            ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted",
-                                                                                      wintypes.BOOL),
-                            ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
-            # FO_DELETE with FOF_ALLOWUNDO (to the Recycle Bin), FOF_NOCONFIRMATION, FOF_SILENT, FOF_NOERRORUI and
-            # FOF_WANTNUKEWARNING: if it would be deleted for good instead, Windows asks the person first
-            op = SHFILEOPSTRUCTW(None, 3, os.path.abspath(p) + "\0", None, 0x40 | 0x10 | 0x4 | 0x400 | 0x4000, False,
-                                 None, None)
-            got = ctypes.WinDLL("shell32").SHFileOperationW(ctypes.byref(op))
-            if got != 0 or op.fAnyOperationsAborted or os.path.lexists(p):
-                return False, "the Recycle Bin didn't take it (code %d)" % got
-            return True, None
-        if sys.platform == "darwin":
-            osa = "/usr/bin/osascript"
-            script = ['on run argv', 'tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)',
-                      'end run']
-            r = run_quiet([osa] + [x for line in script for x in ("-e", line)] + [os.path.abspath(p)],
-                          capture_output=True, text=True, timeout=60)
-            if r.returncode != 0 or os.path.lexists(p):
-                return False, "the Trash didn't take it (Finder said: %s)" % ((r.stderr or "").strip()[:120] or "no")
-            return True, None
-        return _trash_linux(p)
+        return (_trash_windows if IS_WIN else _trash_mac if sys.platform == "darwin" else _trash_linux)(p)
     except (OSError, subprocess.TimeoutExpired, ValueError) as e:
         return False, "the %s didn't take it (%s)" % (trash_name(), e)
 
@@ -9025,8 +9305,13 @@ def disk_trash(path_):
     if not trash_ok(x):
         return False, "Studio Lock doesn't move this one; it is left as it is"
     ok, why = move_to_trash(path_)
-    if not ok:
-        return False, "Not moved: %s. It is left as it is." % why
+    if not ok and os.path.lexists(path_):
+        return False, "Not moved: %s.%s" % (why, "" if why.startswith(TRASH_UNSURE) else " It is left as it is.")
+    if not ok:                                          # taken, and not seen in the trash: never called "Moved"
+        log_event("cleanup", action="trash_unclear", gb=x.get("gb"), item=x.get("kind"), by="person")
+        audit("cleanup", "%s left its place, and was not seen in the %s" % (scrub_home(path_), trash_name()),
+              by="the person")
+        return False, "%s%s." % (why[:1].upper(), why[1:])
     with _DISK_LOCK:
         rep2 = _DISK_SEEN.get("report")
         if rep2:
