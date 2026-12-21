@@ -8,8 +8,8 @@
 # scheduler this workload is meant to overload it.
 set -e
 cd "$(dirname "$0")"
-command -v git >/dev/null && command -v curl >/dev/null && command -v cc >/dev/null && command -v c++ >/dev/null || {
-  echo "needs git, curl and a C and C++ compiler (Ubuntu: sudo apt install git curl build-essential python3-venv)"; exit 1; }
+command -v git >/dev/null && command -v curl >/dev/null && command -v rsync >/dev/null && command -v cc >/dev/null && command -v c++ >/dev/null || {
+  echo "needs git, curl, rsync and a C and C++ compiler (Ubuntu: sudo apt install git curl rsync build-essential python3-venv)"; exit 1; }
 python3 ab.py prep
 if [ "$1" = "--learn" ]; then
   python3 ab.py learn --label learn

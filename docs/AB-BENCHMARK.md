@@ -80,7 +80,8 @@ Three runners, one after another, each running all of its arms on the same machi
 Between A and B alone that is ABBA, BAAB and ABBA: 6 pairs on 3 machines. On each machine the first run of B pairs with
 the first run of A and the second with the second (the same for B2). C pairs with the mean of its machine's A runs.
 
-Before every run: leftover processes ended, build outputs removed, the file cache and swap emptied, 20 seconds of quiet.
+Before every run: leftover processes ended, every job's folder put back exactly as it was installed, build caches
+removed, the file cache and swap emptied, 20 seconds of quiet.
 
 ## What is measured
 
@@ -136,4 +137,9 @@ results are attached to the run as artifacts; put them in one folder and run `py
 
 ## Notes since the method was fixed
 
-None yet.
+- **December 21, 2026, after the pilot and before any measured run: the cleanup between runs was fixed.** In the pilot
+  `vue-check` took 9.6 seconds alone but 2.1 seconds in the second arm, because the type checker had left its own cache
+  file behind in the first arm, so the second arm had less work to do. Now every job's whole folder is put back from an
+  untouched copy before each run, instead of removing a list of build outputs, and each result file lists what changed
+  outside those folders. The workload, arms, order, measures and rules are unchanged. The pilot
+  ([numbers/ab/pilot/](../numbers/ab/pilot/)) is excluded, as planned.

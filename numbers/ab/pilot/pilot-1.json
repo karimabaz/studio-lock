@@ -1,0 +1,2751 @@
+{
+ "schema": 1,
+ "label": "pilot",
+ "workload": "2d35b316663e5cc0e50034f8a0748c6b9ee8db69416fee2ecac0f0d4e28f6910",
+ "machine": {
+  "processor": "Intel(R) Xeon(R) 6975P-C",
+  "cores": 4,
+  "memory_gb": 16.5,
+  "swap_gb": 3.2,
+  "system": "Ubuntu 24.04.5 LTS",
+  "kernel": "7.0.0-1018-aws",
+  "image": "20261129.29.1",
+  "python": "3.12.3",
+  "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "go": "go version go1.25.14 linux/amd64",
+  "node": "v22.14.0",
+  "github_run": "50907182699"
+ },
+ "studio_lock": {
+  "version": "studio_lock 4.0.0-beta.1",
+  "sha256": "27589994cbcc146a092feab2e0bbdedbb6a10565e9f4fddb6e6018943f20e9b8",
+  "commit": "3278d6e15fc49fcdea1246569832c6bb6104e46e"
+ },
+ "protected": true,
+ "order": [
+  "none",
+  "lock"
+ ],
+ "complete": true,
+ "runs": [
+  {
+   "arm": "none",
+   "number": 1,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:51:35+00:00",
+   "arrivals": [
+    [
+     0.0,
+     "ruff-build"
+    ],
+    [
+     1.3,
+     "vue-test"
+    ],
+    [
+     2.0,
+     "vue-check"
+    ],
+    [
+     3.2,
+     "prometheus-test"
+    ],
+    [
+     19.7,
+     "json-build"
+    ],
+    [
+     23.3,
+     "redis-build"
+    ],
+    [
+     23.8,
+     "prometheus-build"
+    ],
+    [
+     28.2,
+     "ruff-check"
+    ],
+    [
+     47.4,
+     "django-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 11.99,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 20106,
+    "oom_kills": 0,
+    "cpu_busy_pct": 96.4,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 620.5,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.4,
+     "memory_full_s": 0.3,
+     "io_some_s": 17.8,
+     "io_full_s": 0.3
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      945424,
+      0
+     ],
+     [
+      5.5,
+      1882572,
+      0
+     ],
+     [
+      10.5,
+      2601920,
+      0
+     ],
+     [
+      15.5,
+      2524064,
+      0
+     ],
+     [
+      20.6,
+      2583752,
+      0
+     ],
+     [
+      25.6,
+      3134060,
+      0
+     ],
+     [
+      30.6,
+      3724684,
+      0
+     ],
+     [
+      35.6,
+      3708392,
+      0
+     ],
+     [
+      40.7,
+      3908492,
+      0
+     ],
+     [
+      45.7,
+      4042684,
+      0
+     ],
+     [
+      50.7,
+      4259564,
+      0
+     ],
+     [
+      55.7,
+      4551872,
+      0
+     ],
+     [
+      60.8,
+      4832156,
+      0
+     ],
+     [
+      65.8,
+      4793664,
+      0
+     ],
+     [
+      70.8,
+      4869364,
+      0
+     ],
+     [
+      75.9,
+      4826060,
+      0
+     ],
+     [
+      80.9,
+      4717036,
+      0
+     ],
+     [
+      85.9,
+      4713324,
+      0
+     ],
+     [
+      90.9,
+      5043144,
+      0
+     ],
+     [
+      95.9,
+      5130240,
+      0
+     ],
+     [
+      101.0,
+      5095436,
+      0
+     ],
+     [
+      106.0,
+      5083328,
+      0
+     ],
+     [
+      111.0,
+      5185280,
+      0
+     ],
+     [
+      116.1,
+      5154960,
+      0
+     ],
+     [
+      121.1,
+      5631532,
+      0
+     ],
+     [
+      126.1,
+      5554280,
+      0
+     ],
+     [
+      131.1,
+      5748960,
+      0
+     ],
+     [
+      136.2,
+      4643488,
+      0
+     ],
+     [
+      141.2,
+      4929216,
+      0
+     ],
+     [
+      146.2,
+      5032228,
+      0
+     ],
+     [
+      151.2,
+      4866912,
+      0
+     ],
+     [
+      156.3,
+      5334692,
+      0
+     ],
+     [
+      161.3,
+      5166484,
+      0
+     ],
+     [
+      166.3,
+      5712108,
+      0
+     ],
+     [
+      171.4,
+      6211588,
+      0
+     ],
+     [
+      176.4,
+      6530760,
+      0
+     ],
+     [
+      181.4,
+      6884836,
+      0
+     ],
+     [
+      186.5,
+      7340520,
+      0
+     ],
+     [
+      191.5,
+      7049728,
+      0
+     ],
+     [
+      196.5,
+      6940048,
+      0
+     ],
+     [
+      201.5,
+      6463812,
+      0
+     ],
+     [
+      206.5,
+      6223024,
+      0
+     ],
+     [
+      211.6,
+      6421580,
+      0
+     ],
+     [
+      216.6,
+      6834200,
+      0
+     ],
+     [
+      221.6,
+      7170444,
+      0
+     ],
+     [
+      226.7,
+      7473028,
+      0
+     ],
+     [
+      231.7,
+      7578320,
+      0
+     ],
+     [
+      236.7,
+      8393216,
+      0
+     ],
+     [
+      241.7,
+      8223960,
+      0
+     ],
+     [
+      246.8,
+      8465888,
+      0
+     ],
+     [
+      251.8,
+      8317124,
+      0
+     ],
+     [
+      256.8,
+      8538576,
+      0
+     ],
+     [
+      261.8,
+      8664052,
+      0
+     ],
+     [
+      266.9,
+      9075948,
+      0
+     ],
+     [
+      271.9,
+      9529580,
+      0
+     ],
+     [
+      276.9,
+      9574372,
+      0
+     ],
+     [
+      281.9,
+      8221232,
+      0
+     ],
+     [
+      286.9,
+      7979408,
+      0
+     ],
+     [
+      292.0,
+      6392560,
+      0
+     ],
+     [
+      297.0,
+      6239932,
+      0
+     ],
+     [
+      302.0,
+      6228864,
+      0
+     ],
+     [
+      307.1,
+      6655568,
+      0
+     ],
+     [
+      312.1,
+      7167084,
+      0
+     ],
+     [
+      317.1,
+      7532276,
+      0
+     ],
+     [
+      322.1,
+      7513204,
+      0
+     ],
+     [
+      327.1,
+      7307412,
+      0
+     ],
+     [
+      332.2,
+      7280876,
+      0
+     ],
+     [
+      337.2,
+      7764024,
+      0
+     ],
+     [
+      342.2,
+      8115516,
+      0
+     ],
+     [
+      347.2,
+      7681692,
+      0
+     ],
+     [
+      352.3,
+      7779796,
+      0
+     ],
+     [
+      357.3,
+      8575408,
+      0
+     ],
+     [
+      362.3,
+      8842856,
+      0
+     ],
+     [
+      367.3,
+      9016892,
+      0
+     ],
+     [
+      372.4,
+      9679332,
+      0
+     ],
+     [
+      377.4,
+      9805844,
+      0
+     ],
+     [
+      382.4,
+      9466268,
+      0
+     ],
+     [
+      387.4,
+      9927736,
+      0
+     ],
+     [
+      392.4,
+      9973220,
+      0
+     ],
+     [
+      397.5,
+      10611904,
+      0
+     ],
+     [
+      402.5,
+      11115540,
+      0
+     ],
+     [
+      407.5,
+      11603476,
+      0
+     ],
+     [
+      412.5,
+      7561580,
+      0
+     ],
+     [
+      417.5,
+      7007496,
+      0
+     ],
+     [
+      422.6,
+      6559600,
+      0
+     ],
+     [
+      427.6,
+      6932588,
+      0
+     ],
+     [
+      432.6,
+      7079800,
+      0
+     ],
+     [
+      437.6,
+      7098044,
+      0
+     ],
+     [
+      442.6,
+      6878812,
+      0
+     ],
+     [
+      447.7,
+      5433292,
+      0
+     ],
+     [
+      452.7,
+      5793568,
+      0
+     ],
+     [
+      457.7,
+      5364952,
+      0
+     ],
+     [
+      462.7,
+      5650196,
+      0
+     ],
+     [
+      467.7,
+      5213776,
+      0
+     ],
+     [
+      472.7,
+      5604124,
+      0
+     ],
+     [
+      477.8,
+      5441780,
+      0
+     ],
+     [
+      482.8,
+      5688940,
+      0
+     ],
+     [
+      487.8,
+      6340396,
+      0
+     ],
+     [
+      492.8,
+      6491788,
+      0
+     ],
+     [
+      497.8,
+      5728704,
+      0
+     ],
+     [
+      502.8,
+      6143492,
+      0
+     ],
+     [
+      507.9,
+      6782608,
+      0
+     ],
+     [
+      512.9,
+      6505500,
+      0
+     ],
+     [
+      517.9,
+      5812132,
+      0
+     ],
+     [
+      522.9,
+      5694328,
+      0
+     ],
+     [
+      527.9,
+      5898672,
+      0
+     ],
+     [
+      532.9,
+      5382424,
+      0
+     ],
+     [
+      537.9,
+      5758016,
+      0
+     ],
+     [
+      542.9,
+      5799352,
+      0
+     ],
+     [
+      548.0,
+      5898248,
+      0
+     ],
+     [
+      553.0,
+      6087316,
+      0
+     ],
+     [
+      558.0,
+      6667064,
+      0
+     ],
+     [
+      563.0,
+      6350224,
+      0
+     ],
+     [
+      568.0,
+      6064320,
+      0
+     ],
+     [
+      573.0,
+      5809324,
+      0
+     ],
+     [
+      578.0,
+      5858404,
+      0
+     ],
+     [
+      583.0,
+      6042044,
+      0
+     ],
+     [
+      588.1,
+      4993344,
+      0
+     ],
+     [
+      593.1,
+      4891064,
+      0
+     ],
+     [
+      598.1,
+      4924352,
+      0
+     ],
+     [
+      603.1,
+      4918844,
+      0
+     ],
+     [
+      608.1,
+      4014460,
+      0
+     ],
+     [
+      613.1,
+      3486988,
+      0
+     ],
+     [
+      618.1,
+      3026432,
+      0
+     ],
+     [
+      623.1,
+      3263792,
+      0
+     ],
+     [
+      628.1,
+      3338900,
+      0
+     ],
+     [
+      633.1,
+      3277488,
+      0
+     ],
+     [
+      638.1,
+      3193052,
+      0
+     ],
+     [
+      643.1,
+      3258040,
+      0
+     ],
+     [
+      648.1,
+      3278424,
+      0
+     ],
+     [
+      653.1,
+      3298592,
+      0
+     ],
+     [
+      658.1,
+      3341624,
+      0
+     ],
+     [
+      663.2,
+      3330208,
+      0
+     ],
+     [
+      668.2,
+      3292740,
+      0
+     ],
+     [
+      673.2,
+      3338076,
+      0
+     ],
+     [
+      678.2,
+      3308172,
+      0
+     ],
+     [
+      683.2,
+      3300964,
+      0
+     ],
+     [
+      688.2,
+      3301380,
+      0
+     ],
+     [
+      693.2,
+      3356296,
+      0
+     ],
+     [
+      698.2,
+      3325232,
+      0
+     ],
+     [
+      703.2,
+      3538848,
+      0
+     ],
+     [
+      708.2,
+      3570840,
+      0
+     ],
+     [
+      713.2,
+      3602712,
+      0
+     ],
+     [
+      718.2,
+      3569512,
+      0
+     ],
+     [
+      723.2,
+      1504840,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 7014,
+    "late_ms_median": 0.14,
+    "late_ms_p95": 6.33,
+    "late_ms_p99": 13.86,
+    "late_ms_worst": 27.04,
+    "late_over_50ms": 0,
+    "work_ms_median": 14.91,
+    "work_ms_p95": 39.93,
+    "work_ms_worst": 59.55
+   },
+   "jobs": [
+    {
+     "job": "ruff-build",
+     "arrived_s": 0.0,
+     "started_s": 0.0,
+     "ended_s": 620.2,
+     "run_s": 620.2,
+     "exit": 0,
+     "cpu_s": 479.5,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 620.2
+    },
+    {
+     "job": "vue-test",
+     "arrived_s": 1.3,
+     "started_s": 1.3,
+     "ended_s": 330.5,
+     "run_s": 329.2,
+     "exit": 1,
+     "cpu_s": 137.0,
+     "last_output": "\ufffd |unit| packages/runtime-core/__tests__/helpers/withMemo.spec.ts (7 tests) 296ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/directives/vOn.spec.ts (8 tests) 150ms\n \u2713 |unit-jsdom| packages/vue-compat/__tests__/renderFn.spec.ts (11 tests) 231ms\n \u2713 |unit| packages/shared/__tests__/toDisplayString.spec.ts (12 tests) 213ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/patchStyle.spec.ts (17 tests) 599ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/nodeOps.spec.ts (8 tests) 547ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/patchAttrs.spec.ts (9 tests) 197ms\n \u2713 |unit-jsdom| packages/vue-compat/__tests__/compiler.spec.ts (9 tests) 692ms\n \u2713 |unit-jsdom| packages/vue-compat/__tests__/componentVModel.spec.ts (4 tests) 745ms\n   \u2713 COMPONENT_V_MODEL > basic usage  480ms\n \u2713 |unit-jsdom| packages/vue-compat/__tests__/options.spec.ts (5 tests) 432ms\n \u2713 |unit-jsdom| packages/vue/__tests__/runtimeCompilerOptions.spec.ts (8 tests) 329ms\n \u2713 |unit-jsdom| packages/vue/__tests__/mathmlNamespace.spec.ts (2 tests) 453ms\n   \u2713 MathML support > should mount elements with correct html namespace  325ms\n \u2713 |unit-jsdom| packages/vue-compat/__tests__/componentFunctional.spec.ts (2 tests) 420ms\n   \u2713 COMPONENT_FUNCTIONAL > basic usage  377ms\n \u2713 |unit-jsdom| packages/vue/__tests__/svgNamespace.spec.ts (2 tests) 414ms\n \u2713 |unit-jsdom| packages/vue-compat/__tests__/componentAsync.spec.ts (3 tests) 368ms\n \u2713 |unit-jsdom| packages/vue-compat/__tests__/globalConfig.spec.ts (4 tests) 358ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/rendererStaticNode.spec.ts (5 tests) 193ms\n \u2713 |unit| packages/compiler-dom/__tests__/decoderHtmlBrowser.spec.ts (1 test) 181ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/helpers/useCssModule.spec.ts (5 tests) 108ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/createApp.spec.ts (2 tests) 217ms\n \u2713 |unit-jsdom| packages/vue/__tests__/customElementCasing.spec.ts (1 test) 292ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/patchClass.spec.ts (3 tests) 76ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/customizedBuiltIn.spec.ts (1 test) 55ms\n \u2713 |unit-jsdom| packages/runtime-dom/__tests__/directives/vCloak.spec.ts (1 test) 184ms\n\n\u23af\u23af\u23af\u23af\u23af\u23af\u23af Failed Tests 2 \u23af\u23af\u23af\u23af\u23af\u23af\u23af\n\n FAIL  |unit| packages/reactivity/__tests__/computed.spec.ts > reactivity/computed > should not lead to exponential perf cost with deeply chained computed\nAssertionError: expected 67.47594500000014 to be less than 30\n \u276f packages/reactivity/__tests__/computed.spec.ts:1111:35\n    1109|     start.prop3.value = 2\n    1110|     start.prop4.value = 1\n    1111|     expect(performance.now() - t).toBeLessThan(process.env.CI ? 100 : \u2026\n       |                                   ^\n    1112| \n    1113|     const end = layer\n\n\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af[1/2]\u23af\n\n FAIL  |unit| packages/runtime-core/__tests__/components/Suspense.spec.ts > Suspense > combined usage (nested async + nested suspense + multiple deps)\nAssertionError: expected '<div><div>nested msg</div><div>root a\u2026' to be '<div><div>nested fallback</div><div>r\u2026' // Object.is equality\n\nExpected: \u001b[32m\"<div><div>nested \u001b[7mfallback\u001b[27m</div><div>root async</div></div>\"\u001b[39m\nReceived: \u001b[31m\"<div><div>nested \u001b[7mmsg\u001b[27m</div><div>root async</div></div>\"\u001b[39m\n\n \u276f packages/runtime-core/__tests__/components/Suspense.spec.ts:918:34\n    916|     await deps[3]\n    917|     await nextTick()\n    918|     expect(serializeInner(root)).toBe(\n       |                                  ^\n    919|       `<div><div>nested fallback</div><div>root async</div></div>`,\n    920|     )\n\n\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af[2/2]\u23af\n\n\n Test Files  2 failed | 178 passed | 1 skipped (181)\n      Tests  2 failed | 3424 passed | 6 skipped (3432)\n   Start at  21:51:38\n   Duration  326.08s (transform 35.23s, setup 4.90s, collect 315.03s, tests 74.52s, environment 229.78s, prepare 131.34s)\n\n",
+     "ok": false,
+     "wait_s": 0.0,
+     "turnaround_s": 329.2
+    },
+    {
+     "job": "vue-check",
+     "arrived_s": 2.0,
+     "started_s": 2.0,
+     "ended_s": 132.9,
+     "run_s": 130.9,
+     "exit": 0,
+     "cpu_s": 29.5,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 130.9
+    },
+    {
+     "job": "prometheus-test",
+     "arrived_s": 3.2,
+     "started_s": 3.2,
+     "ended_s": 417.2,
+     "run_s": 414.0,
+     "exit": 0,
+     "cpu_s": 253.1,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 414.0
+    },
+    {
+     "job": "json-build",
+     "arrived_s": 19.7,
+     "started_s": 19.7,
+     "ended_s": 494.1,
+     "run_s": 474.4,
+     "exit": 0,
+     "cpu_s": 336.7,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 474.4
+    },
+    {
+     "job": "redis-build",
+     "arrived_s": 23.3,
+     "started_s": 23.3,
+     "ended_s": 438.0,
+     "run_s": 414.7,
+     "exit": 0,
+     "cpu_s": 165.0,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 414.7
+    },
+    {
+     "job": "prometheus-build",
+     "arrived_s": 23.8,
+     "started_s": 23.8,
+     "ended_s": 515.3,
+     "run_s": 491.5,
+     "exit": 0,
+     "cpu_s": 442.7,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 491.5
+    },
+    {
+     "job": "ruff-check",
+     "arrived_s": 28.2,
+     "started_s": 28.2,
+     "ended_s": 595.9,
+     "run_s": 567.7,
+     "exit": 0,
+     "cpu_s": 328.3,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 567.7
+    },
+    {
+     "job": "django-test",
+     "arrived_s": 47.4,
+     "started_s": 47.4,
+     "ended_s": 724.3,
+     "run_s": 676.9,
+     "exit": 0,
+     "cpu_s": 587.0,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 676.9
+    }
+   ],
+   "finish_s": 724.3,
+   "mean_turnaround_s": 457.7,
+   "mean_wait_s": 0.0,
+   "failed": [
+    "vue-test"
+   ]
+  },
+  {
+   "arm": "lock",
+   "number": 2,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T22:04:02+00:00",
+   "arrivals": [
+    [
+     0.0,
+     "ruff-build"
+    ],
+    [
+     1.3,
+     "vue-test"
+    ],
+    [
+     2.0,
+     "vue-check"
+    ],
+    [
+     3.2,
+     "prometheus-test"
+    ],
+    [
+     19.7,
+     "json-build"
+    ],
+    [
+     23.3,
+     "redis-build"
+    ],
+    [
+     23.8,
+     "prometheus-build"
+    ],
+    [
+     28.2,
+     "ruff-check"
+    ],
+    [
+     47.4,
+     "django-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 5.76,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 15443,
+    "oom_kills": 0,
+    "cpu_busy_pct": 88.8,
+    "cpu_stolen_pct": 0.01,
+    "pressure": {
+     "cpu_some_s": 220.4,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 6.0,
+     "io_full_s": 3.0
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1130396,
+      0
+     ],
+     [
+      5.5,
+      1585720,
+      0
+     ],
+     [
+      10.5,
+      1756000,
+      0
+     ],
+     [
+      15.5,
+      1497340,
+      0
+     ],
+     [
+      20.5,
+      1869236,
+      0
+     ],
+     [
+      25.5,
+      2174196,
+      0
+     ],
+     [
+      30.5,
+      1922188,
+      0
+     ],
+     [
+      35.5,
+      1528540,
+      0
+     ],
+     [
+      40.5,
+      1768688,
+      0
+     ],
+     [
+      45.5,
+      1955228,
+      0
+     ],
+     [
+      50.5,
+      2385684,
+      0
+     ],
+     [
+      55.6,
+      2494164,
+      0
+     ],
+     [
+      60.6,
+      3033628,
+      0
+     ],
+     [
+      65.6,
+      3555360,
+      0
+     ],
+     [
+      70.6,
+      4081116,
+      0
+     ],
+     [
+      75.6,
+      4281180,
+      0
+     ],
+     [
+      80.6,
+      4062492,
+      0
+     ],
+     [
+      85.6,
+      4278944,
+      0
+     ],
+     [
+      90.6,
+      4724368,
+      0
+     ],
+     [
+      95.6,
+      4133504,
+      0
+     ],
+     [
+      100.6,
+      4046332,
+      0
+     ],
+     [
+      105.6,
+      3556368,
+      0
+     ],
+     [
+      110.6,
+      3037488,
+      0
+     ],
+     [
+      115.6,
+      2015776,
+      0
+     ],
+     [
+      120.6,
+      1858884,
+      0
+     ],
+     [
+      125.6,
+      1819148,
+      0
+     ],
+     [
+      130.6,
+      1866508,
+      0
+     ],
+     [
+      135.6,
+      1734120,
+      0
+     ],
+     [
+      140.6,
+      1943960,
+      0
+     ],
+     [
+      145.6,
+      1995628,
+      0
+     ],
+     [
+      150.6,
+      2029704,
+      0
+     ],
+     [
+      155.6,
+      1622372,
+      0
+     ],
+     [
+      160.7,
+      1695880,
+      0
+     ],
+     [
+      165.7,
+      1726928,
+      0
+     ],
+     [
+      170.7,
+      1792184,
+      0
+     ],
+     [
+      175.7,
+      1632016,
+      0
+     ],
+     [
+      180.7,
+      1690036,
+      0
+     ],
+     [
+      185.7,
+      1873324,
+      0
+     ],
+     [
+      190.7,
+      1811840,
+      0
+     ],
+     [
+      195.7,
+      1845064,
+      0
+     ],
+     [
+      200.7,
+      1888344,
+      0
+     ],
+     [
+      205.7,
+      1768140,
+      0
+     ],
+     [
+      210.7,
+      1893860,
+      0
+     ],
+     [
+      215.7,
+      1753176,
+      0
+     ],
+     [
+      220.7,
+      2435576,
+      0
+     ],
+     [
+      225.7,
+      3022132,
+      0
+     ],
+     [
+      230.7,
+      1865156,
+      0
+     ],
+     [
+      235.7,
+      1695708,
+      0
+     ],
+     [
+      240.7,
+      2581236,
+      0
+     ],
+     [
+      245.7,
+      2876840,
+      0
+     ],
+     [
+      250.7,
+      2484556,
+      0
+     ],
+     [
+      255.7,
+      2627812,
+      0
+     ],
+     [
+      260.7,
+      2779872,
+      0
+     ],
+     [
+      265.8,
+      2833636,
+      0
+     ],
+     [
+      270.8,
+      2774468,
+      0
+     ],
+     [
+      275.8,
+      2570608,
+      0
+     ],
+     [
+      280.8,
+      2441220,
+      0
+     ],
+     [
+      285.8,
+      2500156,
+      0
+     ],
+     [
+      290.8,
+      2997904,
+      0
+     ],
+     [
+      295.8,
+      2528596,
+      0
+     ],
+     [
+      300.8,
+      2248080,
+      0
+     ],
+     [
+      305.8,
+      2031948,
+      0
+     ],
+     [
+      310.8,
+      1869208,
+      0
+     ],
+     [
+      315.8,
+      1660256,
+      0
+     ],
+     [
+      320.8,
+      1750172,
+      0
+     ],
+     [
+      325.8,
+      1742768,
+      0
+     ],
+     [
+      330.8,
+      1685744,
+      0
+     ],
+     [
+      335.8,
+      1659996,
+      0
+     ],
+     [
+      340.8,
+      1923788,
+      0
+     ],
+     [
+      345.8,
+      1655968,
+      0
+     ],
+     [
+      350.8,
+      1745900,
+      0
+     ],
+     [
+      355.8,
+      1711228,
+      0
+     ],
+     [
+      360.8,
+      1733628,
+      0
+     ],
+     [
+      365.8,
+      1695000,
+      0
+     ],
+     [
+      370.8,
+      1643268,
+      0
+     ],
+     [
+      375.8,
+      2064072,
+      0
+     ],
+     [
+      380.9,
+      3434192,
+      0
+     ],
+     [
+      385.9,
+      3349236,
+      0
+     ],
+     [
+      390.9,
+      3701404,
+      0
+     ],
+     [
+      395.9,
+      4466260,
+      0
+     ],
+     [
+      400.9,
+      5403140,
+      0
+     ],
+     [
+      405.9,
+      4708576,
+      0
+     ],
+     [
+      410.9,
+      3970948,
+      0
+     ],
+     [
+      415.9,
+      4454352,
+      0
+     ],
+     [
+      420.9,
+      4494712,
+      0
+     ],
+     [
+      425.9,
+      4488576,
+      0
+     ],
+     [
+      430.9,
+      4920872,
+      0
+     ],
+     [
+      435.9,
+      1618352,
+      0
+     ],
+     [
+      440.9,
+      1826364,
+      0
+     ],
+     [
+      445.9,
+      1687704,
+      0
+     ],
+     [
+      450.9,
+      1627992,
+      0
+     ],
+     [
+      455.9,
+      1839868,
+      0
+     ],
+     [
+      460.9,
+      2357980,
+      0
+     ],
+     [
+      466.0,
+      1907928,
+      0
+     ],
+     [
+      471.0,
+      1617940,
+      0
+     ],
+     [
+      476.0,
+      1682056,
+      0
+     ],
+     [
+      481.0,
+      1630220,
+      0
+     ],
+     [
+      486.0,
+      1594616,
+      0
+     ],
+     [
+      491.0,
+      1901900,
+      0
+     ],
+     [
+      496.0,
+      2108372,
+      0
+     ],
+     [
+      501.0,
+      2464948,
+      0
+     ],
+     [
+      506.0,
+      2103244,
+      0
+     ],
+     [
+      511.0,
+      2593208,
+      0
+     ],
+     [
+      516.0,
+      2262788,
+      0
+     ],
+     [
+      521.0,
+      2412424,
+      0
+     ],
+     [
+      526.0,
+      2017320,
+      0
+     ],
+     [
+      531.0,
+      2055460,
+      0
+     ],
+     [
+      536.0,
+      1744264,
+      0
+     ],
+     [
+      541.0,
+      1691756,
+      0
+     ],
+     [
+      546.0,
+      1673204,
+      0
+     ],
+     [
+      551.0,
+      2072484,
+      0
+     ],
+     [
+      556.0,
+      2282260,
+      0
+     ],
+     [
+      561.0,
+      2284128,
+      0
+     ],
+     [
+      566.0,
+      2298800,
+      0
+     ],
+     [
+      571.0,
+      2306496,
+      0
+     ],
+     [
+      576.0,
+      2407348,
+      0
+     ],
+     [
+      581.1,
+      2342240,
+      0
+     ],
+     [
+      586.1,
+      2377288,
+      0
+     ],
+     [
+      591.1,
+      2381320,
+      0
+     ],
+     [
+      596.1,
+      2393344,
+      0
+     ],
+     [
+      601.1,
+      2436308,
+      0
+     ],
+     [
+      606.1,
+      2690292,
+      0
+     ],
+     [
+      611.1,
+      2857540,
+      0
+     ],
+     [
+      616.1,
+      3015604,
+      0
+     ],
+     [
+      621.1,
+      3053768,
+      0
+     ],
+     [
+      626.1,
+      3039972,
+      0
+     ],
+     [
+      631.1,
+      3096084,
+      0
+     ],
+     [
+      636.1,
+      3126156,
+      0
+     ],
+     [
+      641.1,
+      3236712,
+      0
+     ],
+     [
+      646.1,
+      3216496,
+      0
+     ],
+     [
+      651.1,
+      3211544,
+      0
+     ],
+     [
+      656.1,
+      3242764,
+      0
+     ],
+     [
+      661.1,
+      3290680,
+      0
+     ],
+     [
+      666.1,
+      3274696,
+      0
+     ],
+     [
+      671.1,
+      3251708,
+      0
+     ],
+     [
+      676.1,
+      3369448,
+      0
+     ],
+     [
+      681.1,
+      3340516,
+      0
+     ],
+     [
+      686.1,
+      3372664,
+      0
+     ],
+     [
+      691.1,
+      3411224,
+      0
+     ],
+     [
+      696.1,
+      3468956,
+      0
+     ],
+     [
+      701.1,
+      3567236,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 6990,
+    "late_ms_median": 0.09,
+    "late_ms_p95": 1.7,
+    "late_ms_p99": 2.89,
+    "late_ms_worst": 142.18,
+    "late_over_50ms": 1,
+    "work_ms_median": 5.08,
+    "work_ms_p95": 8.14,
+    "work_ms_worst": 11.05
+   },
+   "studio_lock_events": [
+    {
+     "time": "2026-12-21T22:04:03+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-21T22:04:13+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-21T22:04:13+00:00",
+     "kind": "claimed",
+     "job": "ruff-build: cargo build --bin ruff",
+     "waited_minutes": 0.0,
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 14540
+    },
+    {
+     "time": "2026-12-21T22:04:14+00:00",
+     "kind": "busy",
+     "job": "vue-test: npx vitest run --project unit*",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.9 GB is free now, this job may use 5.7 GB; free memory fell 0.4 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14233
+    },
+    {
+     "time": "2026-12-21T22:04:15+00:00",
+     "kind": "busy",
+     "job": "vue-check: npx tsc --noEmit",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 7.7 GB; free memory fell 0.6 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:04:16+00:00",
+     "kind": "busy",
+     "job": "prometheus-test: go test ... ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 5.7 GB; free memory fell 0.6 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:04:33+00:00",
+     "kind": "busy",
+     "job": "json-build: cmake --build build",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.6 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:04:36+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.4 GB is free now, this job may use 7.7 GB; free memory fell 0.6 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13721
+    },
+    {
+     "time": "2026-12-21T22:04:37+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.3 GB is free now, this job may use 7.7 GB; free memory fell 0.7 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13619
+    },
+    {
+     "time": "2026-12-21T22:04:41+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:05:00+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.3 GB is free now, this job may use 5.7 GB; free memory fell 0.6 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13619
+    },
+    {
+     "time": "2026-12-21T22:05:57+00:00",
+     "kind": "busy",
+     "job": "vue-test: npx vitest run --project unit*",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 11.9 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12185
+    },
+    {
+     "time": "2026-12-21T22:05:57+00:00",
+     "kind": "busy",
+     "job": "vue-check: npx tsc --noEmit",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 11.9 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12185
+    },
+    {
+     "time": "2026-12-21T22:05:57+00:00",
+     "kind": "busy",
+     "job": "prometheus-test: go test ... ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 11.9 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12185
+    },
+    {
+     "time": "2026-12-21T22:05:57+00:00",
+     "kind": "busy",
+     "job": "json-build: cmake --build build",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 11.9 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12185
+    },
+    {
+     "time": "2026-12-21T22:05:57+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 11.9 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12185
+    },
+    {
+     "time": "2026-12-21T22:05:57+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 11.9 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12185
+    },
+    {
+     "time": "2026-12-21T22:05:57+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 11.9 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12185
+    },
+    {
+     "time": "2026-12-21T22:05:57+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 11.9 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12185
+    },
+    {
+     "time": "2026-12-21T22:06:05+00:00",
+     "kind": "busy",
+     "job": "vue-test: npx vitest run --project unit*",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.4 GB is free now, this job may use 5.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12697
+    },
+    {
+     "time": "2026-12-21T22:06:05+00:00",
+     "kind": "busy",
+     "job": "vue-check: npx tsc --noEmit",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.4 GB is free now, this job may use 7.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12697
+    },
+    {
+     "time": "2026-12-21T22:06:05+00:00",
+     "kind": "busy",
+     "job": "prometheus-test: go test ... ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.4 GB is free now, this job may use 5.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12697
+    },
+    {
+     "time": "2026-12-21T22:06:05+00:00",
+     "kind": "busy",
+     "job": "json-build: cmake --build build",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.4 GB is free now, this job may use 7.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12697
+    },
+    {
+     "time": "2026-12-21T22:06:05+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.4 GB is free now, this job may use 7.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12697
+    },
+    {
+     "time": "2026-12-21T22:06:06+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.4 GB is free now, this job may use 7.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12697
+    },
+    {
+     "time": "2026-12-21T22:06:06+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.4 GB is free now, this job may use 5.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12697
+    },
+    {
+     "time": "2026-12-21T22:06:06+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.4 GB is free now, this job may use 5.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (ruff-build's 'ruff-build: cargo build --bin ruff'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 12697
+    },
+    {
+     "time": "2026-12-21T22:06:09+00:00",
+     "kind": "released",
+     "job": "ruff-build: cargo build --bin ruff",
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 116.5,
+     "tree_peak_gb": 3.63,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:06:10+00:00",
+     "kind": "busy",
+     "job": "vue-check: npx tsc --noEmit",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:10+00:00",
+     "kind": "busy",
+     "job": "prometheus-test: go test ... ...",
+     "why": "waiting for memory: starting now would leave 2.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:10+00:00",
+     "kind": "busy",
+     "job": "json-build: cmake --build build",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:10+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:10+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:10+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 2.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:10+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 2.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:10+00:00",
+     "kind": "claimed",
+     "job": "vue-test: npx vitest run --project unit*",
+     "waited_minutes": 1.9,
+     "mem_gb": 5.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 14233
+    },
+    {
+     "time": "2026-12-21T22:06:14+00:00",
+     "kind": "busy",
+     "job": "vue-check: npx tsc --noEmit",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:14+00:00",
+     "kind": "busy",
+     "job": "prometheus-test: go test ... ...",
+     "why": "waiting for memory: starting now would leave 2.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:14+00:00",
+     "kind": "busy",
+     "job": "json-build: cmake --build build",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:14+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:14+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:14+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 2.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:14+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 2.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (vue-test's 'vue-test: npx vitest run --project unit*'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:46+00:00",
+     "kind": "released",
+     "job": "vue-test: npx vitest run --project unit*",
+     "mem_gb": 5.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 35.7,
+     "tree_peak_gb": 0.69,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:06:46+00:00",
+     "kind": "busy",
+     "job": "vue-check: npx tsc --noEmit",
+     "why": "letting prometheus-test ('prometheus-test: go test ... ...') start first: its agent is waiting on it; yours starts in about 10 min (Studio Lock 4 planner); measured: 9.5 GB of memory free above the 4.0 GB floor",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:46+00:00",
+     "kind": "busy",
+     "job": "json-build: cmake --build build",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:46+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:46+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:46+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 2.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:46+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 2.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:06:47+00:00",
+     "kind": "claimed",
+     "job": "prometheus-test: go test ... ...",
+     "waited_minutes": 2.5,
+     "mem_gb": 5.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:06:50+00:00",
+     "kind": "busy",
+     "job": "vue-check: npx tsc --noEmit",
+     "why": "waiting for memory: starting now would leave 0.3 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.8 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14131
+    },
+    {
+     "time": "2026-12-21T22:06:50+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 2.5 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.9 GB is free now, this job may use 5.7 GB; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14233
+    },
+    {
+     "time": "2026-12-21T22:06:50+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 2.5 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.9 GB is free now, this job may use 5.7 GB; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14233
+    },
+    {
+     "time": "2026-12-21T22:06:54+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 2.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:06:54+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 2.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (prometheus-test's 'prometheus-test: go test ... ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:08:01+00:00",
+     "kind": "released",
+     "job": "prometheus-test: go test ... ...",
+     "mem_gb": 5.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 73.8,
+     "tree_peak_gb": 1.32,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:08:03+00:00",
+     "kind": "busy",
+     "job": "json-build: cmake --build build",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (vue-check's 'vue-check: npx tsc --noEmit'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:08:03+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (vue-check's 'vue-check: npx tsc --noEmit'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:08:03+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (vue-check's 'vue-check: npx tsc --noEmit'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:08:03+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (vue-check's 'vue-check: npx tsc --noEmit'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:08:03+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (vue-check's 'vue-check: npx tsc --noEmit'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:08:04+00:00",
+     "kind": "claimed",
+     "job": "vue-check: npx tsc --noEmit",
+     "waited_minutes": 3.8,
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:08:06+00:00",
+     "kind": "released",
+     "job": "vue-check: npx tsc --noEmit",
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 2.1,
+     "tree_peak_gb": 0.48,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:08:07+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:08:07+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:08:07+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.3 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:08:07+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.3 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:08:08+00:00",
+     "kind": "claimed",
+     "job": "json-build: cmake --build build",
+     "waited_minutes": 3.6,
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:08:11+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 7.7 GB; free memory fell 0.7 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:08:11+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 7.7 GB; free memory fell 0.7 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:08:11+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 5.7 GB; free memory fell 0.7 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:08:11+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 5.7 GB; free memory fell 0.7 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:08:52+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:08:52+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:08:52+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:08:52+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:08:56+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.7 GB is free now, this job may use 7.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13004
+    },
+    {
+     "time": "2026-12-21T22:08:56+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.7 GB is free now, this job may use 7.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13004
+    },
+    {
+     "time": "2026-12-21T22:08:56+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.7 GB is free now, this job may use 5.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13004
+    },
+    {
+     "time": "2026-12-21T22:08:56+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 12.7 GB is free now, this job may use 5.7 GB; free memory fell 0.3 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13004
+    },
+    {
+     "time": "2026-12-21T22:09:12+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:09:12+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:09:12+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:09:12+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.0 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13312
+    },
+    {
+     "time": "2026-12-21T22:09:16+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.1 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13414
+    },
+    {
+     "time": "2026-12-21T22:09:16+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.1 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13414
+    },
+    {
+     "time": "2026-12-21T22:09:16+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.1 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13414
+    },
+    {
+     "time": "2026-12-21T22:09:16+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.1 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13414
+    },
+    {
+     "time": "2026-12-21T22:09:20+00:00",
+     "kind": "busy",
+     "job": "redis-build: make -j#",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.5 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13824
+    },
+    {
+     "time": "2026-12-21T22:09:20+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.5 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13824
+    },
+    {
+     "time": "2026-12-21T22:09:20+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.5 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13824
+    },
+    {
+     "time": "2026-12-21T22:09:20+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.5 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (json-build's 'json-build: cmake --build build'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13824
+    },
+    {
+     "time": "2026-12-21T22:09:21+00:00",
+     "kind": "released",
+     "job": "json-build: cmake --build build",
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 73.0,
+     "tree_peak_gb": 1.42,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:09:24+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 7.7 GB; 7.7 GB is counted for 1 job that just started (redis-build's 'redis-build: make -j#'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:09:24+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (redis-build's 'redis-build: make -j#'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:09:24+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.2 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.6 GB is free now, this job may use 5.7 GB; 7.7 GB is counted for 1 job that just started (redis-build's 'redis-build: make -j#'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:09:25+00:00",
+     "kind": "claimed",
+     "job": "redis-build: make -j#",
+     "waited_minutes": 4.8,
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 13721
+    },
+    {
+     "time": "2026-12-21T22:09:32+00:00",
+     "kind": "busy",
+     "job": "prometheus-build: go build ...",
+     "why": "waiting for memory: starting now would leave 0.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 7.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (redis-build's 'redis-build: make -j#'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:09:32+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (redis-build's 'redis-build: make -j#'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:09:32+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.7 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (redis-build's 'redis-build: make -j#'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14028
+    },
+    {
+     "time": "2026-12-21T22:10:04+00:00",
+     "kind": "released",
+     "job": "redis-build: make -j#",
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 39.7,
+     "tree_peak_gb": 0.62,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:10:05+00:00",
+     "kind": "busy",
+     "job": "ruff-check: cargo check --workspace",
+     "why": "waiting for memory: starting now would leave 0.4 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.8 GB is free now, this job may use 5.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (prometheus-build's 'prometheus-build: go build ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14131
+    },
+    {
+     "time": "2026-12-21T22:10:05+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 0.4 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.8 GB is free now, this job may use 5.7 GB; free memory fell 0.0 GB in the last 20 s, so as much again is kept in hand; 7.7 GB is counted for 1 job that just started (prometheus-build's 'prometheus-build: go build ...'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 14131
+    },
+    {
+     "time": "2026-12-21T22:10:05+00:00",
+     "kind": "claimed",
+     "job": "prometheus-build: go build ...",
+     "waited_minutes": 5.5,
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 13619
+    },
+    {
+     "time": "2026-12-21T22:11:52+00:00",
+     "kind": "released",
+     "job": "prometheus-build: go build ...",
+     "mem_gb": 7.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 106.7,
+     "tree_peak_gb": 3.93,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:11:54+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 1.0 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.1 GB is free now, this job may use 5.7 GB; free memory fell 0.7 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (ruff-check's 'ruff-check: cargo check --workspace'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13414
+    },
+    {
+     "time": "2026-12-21T22:11:54+00:00",
+     "kind": "claimed",
+     "job": "ruff-check: cargo check --workspace",
+     "waited_minutes": 7.2,
+     "mem_gb": 5.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 13926
+    },
+    {
+     "time": "2026-12-21T22:12:54+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 2.1 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.5 GB is free now, this job may use 5.7 GB; 5.7 GB is counted for 1 job that just started (ruff-check's 'ruff-check: cargo check --workspace'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13824
+    },
+    {
+     "time": "2026-12-21T22:12:58+00:00",
+     "kind": "busy",
+     "job": "django-test: python runtests.py",
+     "why": "waiting for memory: starting now would leave 1.9 GB of memory free, below the 4.0 GB floor (10% of 15 GB or 4 GB, the larger); 13.4 GB is free now, this job may use 5.7 GB; free memory fell 0.1 GB in the last 20 s, so as much again is kept in hand; 5.7 GB is counted for 1 job that just started (ruff-check's 'ruff-check: cargo check --workspace'), at its booking until its first reading and its first 2 minutes, or until its reading reaches half its booking",
+     "avail_mb": 13721
+    },
+    {
+     "time": "2026-12-21T22:13:10+00:00",
+     "kind": "released",
+     "job": "ruff-check: cargo check --workspace",
+     "mem_gb": 5.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 75.7,
+     "tree_peak_gb": 1.67,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:13:11+00:00",
+     "kind": "claimed",
+     "job": "django-test: python runtests.py",
+     "waited_minutes": 8.2,
+     "mem_gb": 5.7,
+     "cpu": 4,
+     "cost_source": "default",
+     "avail_mb": 13619
+    },
+    {
+     "time": "2026-12-21T22:15:57+00:00",
+     "kind": "released",
+     "job": "django-test: python runtests.py",
+     "mem_gb": 5.7,
+     "cpu": 4,
+     "width": 4,
+     "wall_seconds": 165.2,
+     "tree_peak_gb": 2.7,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-21T22:15:58+00:00",
+     "kind": "service"
+    }
+   ],
+   "jobs": [
+    {
+     "job": "ruff-build",
+     "arrived_s": 0.0,
+     "ticket": "tf5fdd2d7",
+     "started_s": 0.7,
+     "ended_s": 117.4,
+     "exit": 0,
+     "run_s": 116.5,
+     "cpu_s": 418.2,
+     "cores_given": 4,
+     "memory_booked_gb": 7.7,
+     "memory_peak_gb": 3.63,
+     "ok": true,
+     "wait_s": 0.7,
+     "turnaround_s": 117.4
+    },
+    {
+     "job": "vue-test",
+     "arrived_s": 1.3,
+     "ticket": "t56dbdc56",
+     "started_s": 117.7,
+     "ended_s": 153.8,
+     "exit": 0,
+     "run_s": 35.7,
+     "cpu_s": 110.6,
+     "cores_given": 4,
+     "memory_booked_gb": 5.7,
+     "memory_peak_gb": 0.69,
+     "ok": true,
+     "wait_s": 116.4,
+     "turnaround_s": 152.5
+    },
+    {
+     "job": "vue-check",
+     "arrived_s": 2.0,
+     "ticket": "tb4347550",
+     "started_s": 231.4,
+     "ended_s": 233.9,
+     "exit": 0,
+     "run_s": 2.1,
+     "cpu_s": 4.2,
+     "cores_given": 4,
+     "memory_booked_gb": 7.7,
+     "memory_peak_gb": 0.48,
+     "ok": true,
+     "wait_s": 229.4,
+     "turnaround_s": 231.9
+    },
+    {
+     "job": "prometheus-test",
+     "arrived_s": 3.2,
+     "ticket": "t65706427",
+     "started_s": 154.7,
+     "ended_s": 228.9,
+     "exit": 0,
+     "run_s": 73.8,
+     "cpu_s": 220.4,
+     "cores_given": 4,
+     "memory_booked_gb": 5.7,
+     "memory_peak_gb": 1.32,
+     "ok": true,
+     "wait_s": 151.5,
+     "turnaround_s": 225.7
+    },
+    {
+     "job": "json-build",
+     "arrived_s": 19.7,
+     "ticket": "t894256f5",
+     "started_s": 235.6,
+     "ended_s": 308.5,
+     "exit": 0,
+     "run_s": 73.0,
+     "cpu_s": 281.4,
+     "cores_given": 4,
+     "memory_booked_gb": 7.7,
+     "memory_peak_gb": 1.42,
+     "ok": true,
+     "wait_s": 215.9,
+     "turnaround_s": 288.8
+    },
+    {
+     "job": "redis-build",
+     "arrived_s": 23.3,
+     "ticket": "t432e7fcc",
+     "started_s": 312.6,
+     "ended_s": 352.8,
+     "exit": 0,
+     "run_s": 39.7,
+     "cpu_s": 141.3,
+     "cores_given": 4,
+     "memory_booked_gb": 7.7,
+     "memory_peak_gb": 0.62,
+     "ok": true,
+     "wait_s": 289.3,
+     "turnaround_s": 329.5
+    },
+    {
+     "job": "prometheus-build",
+     "arrived_s": 23.8,
+     "ticket": "t663b4e90",
+     "started_s": 353.3,
+     "ended_s": 460.7,
+     "exit": 0,
+     "run_s": 106.7,
+     "cpu_s": 401.4,
+     "cores_given": 4,
+     "memory_booked_gb": 7.7,
+     "memory_peak_gb": 3.93,
+     "ok": true,
+     "wait_s": 329.5,
+     "turnaround_s": 436.9
+    },
+    {
+     "job": "ruff-check",
+     "arrived_s": 28.2,
+     "ticket": "t5e036a6a",
+     "started_s": 461.9,
+     "ended_s": 538.0,
+     "exit": 0,
+     "run_s": 75.7,
+     "cpu_s": 278.5,
+     "cores_given": 4,
+     "memory_booked_gb": 5.7,
+     "memory_peak_gb": 1.67,
+     "ok": true,
+     "wait_s": 433.7,
+     "turnaround_s": 509.8
+    },
+    {
+     "job": "django-test",
+     "arrived_s": 47.4,
+     "ticket": "tcafb191e",
+     "started_s": 539.3,
+     "ended_s": 705.1,
+     "exit": 0,
+     "run_s": 165.2,
+     "cpu_s": 544.8,
+     "cores_given": 4,
+     "memory_booked_gb": 5.7,
+     "memory_peak_gb": 2.7,
+     "ok": true,
+     "wait_s": 491.9,
+     "turnaround_s": 657.7
+    }
+   ],
+   "finish_s": 705.1,
+   "mean_turnaround_s": 327.8,
+   "mean_wait_s": 250.9,
+   "failed": []
+  }
+ ]
+}

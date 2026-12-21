@@ -48,6 +48,10 @@ def job_dir(j):
     return p("jobs", j["id"])
 
 
+def pristine(j):
+    return p("pristine", j["id"])
+
+
 def job_env(j=None, offline=True):
     """A plain developer's environment: none of the CI's own variables, and nothing that sets a worker count."""
     e = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR",
@@ -97,7 +101,7 @@ def fetch(url, sha, dest):
 
 def prep():
     t = W["tools"]
-    for d in ("tools", "cache", "jobs", "results"):
+    for d in ("tools", "cache", "jobs", "pristine", "results"):
         os.makedirs(p(d), exist_ok=True)
     for name in ("go", "node"):
         if not os.path.isdir(p("tools", name)):
@@ -119,20 +123,24 @@ def prep():
     if not os.path.exists(p("tools", "node", "bin", "pnpm")):
         sh(["npm", "install", "-g", "--silent", "pnpm@" + t["pnpm"]], env=env)
     sh(["uv", "python", "install", "-q", t["python"]], env=env)
+    py = subprocess.run(["uv", "python", "find", "--managed-python", t["python"]], env=env, capture_output=True,
+                        text=True, check=True).stdout.strip()   # its library compiled now, not by the first run
+    subprocess.run([py, "-m", "compileall", "-q", os.path.join(os.path.dirname(os.path.dirname(
+        os.path.realpath(py))), "lib")], stdout=subprocess.DEVNULL)
     for j in W["jobs"]:
         d, pr = job_dir(j), W["projects"][j["project"]]
-        if os.path.exists(os.path.join(d, ".ab-ready")):
+        if os.path.exists(pristine(j)):
             continue
         shutil.rmtree(d, ignore_errors=True)
         sh(["git", "clone", "-q", "--depth", "1", "--branch", pr["tag"], pr["repo"], d])
         got = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         if got != pr["commit"]:
             sys.exit("%s: tag %s is commit %s, expected %s" % (pr["repo"], pr["tag"], got, pr["commit"]))
-        with open(os.path.join(d, ".git", "info", "exclude"), "a") as f:
-            f.write("\n.ab-ready\n")
         for c in j["prep"]:
             sh(fill(c, j), cwd=d, env=job_env(j, offline=False))
-        open(os.path.join(d, ".ab-ready"), "w").close()
+        # An untouched copy, put back before every run (reset): nothing a job writes is there for the next run.
+        sh(["cp", "-a", d, pristine(j) + ".part"])
+        os.rename(pristine(j) + ".part", pristine(j))
     print("ready: %s" % ROOT)
 
 
@@ -251,15 +259,35 @@ def clear_strays():
 
 
 def reset():
-    """The same start for every arm: build outputs gone, file cache empty, swap empty, 20 quiet seconds."""
+    """The same start for every arm: every job's folder put back exactly as it was installed, its build cache gone,
+    file cache empty, swap empty, 20 quiet seconds."""
     left = clear_strays()
     for j in W["jobs"]:
+        subprocess.run(["rsync", "-a", "--delete", pristine(j) + "/", job_dir(j) + "/"], check=True)
         for c in j["clean"]:
             subprocess.run(fill(c, j), cwd=job_dir(j), env=job_env(j), check=True, stdout=subprocess.DEVNULL)
     ok = sudo("sync; echo 3 > /proc/sys/vm/drop_caches")
     swap = sudo("swapoff -a && swapon -a")
     time.sleep(SETTLE)
     return {"cache_dropped": ok, "swap_emptied": swap, "leftover_processes_ended": left}
+
+
+def changed_outside(since):
+    """How many files outside the job folders changed during a run (tool caches in the home folder and here): anything
+    a later run could find already done. In the raw results, so state leaking between runs can be seen."""
+    n, names = 0, []
+    skip = {p(x) for x in ("jobs", "pristine", "logs", "homes", "results")}
+    for top in (p(), os.path.expanduser("~/.cache"), os.path.expanduser("~/.cargo"), os.path.expanduser("~/.rustup")):
+        for d, ds, fs in os.walk(top):
+            ds[:] = [x for x in ds if os.path.join(d, x) not in skip and not x.startswith("go-build-")]
+            for f in fs:
+                try:
+                    if os.lstat(os.path.join(d, f)).st_mtime > since:
+                        n += 1
+                        names.append(os.path.join(d, f).replace(os.path.expanduser("~"), "~"))
+                except OSError:
+                    pass
+    return {"files": n, "first": names[:20]}
 
 
 def arrivals():
@@ -452,6 +480,7 @@ def arm(name, n, jobs=None):
                 "width", "wall_seconds", "tree_peak_gb", "outcome", "exit_code", "avail_mb", "reason", "task")
         res["studio_lock_events"] = [{k: r[k] for k in keep if k in r} for r in rows(home)
                                      if r.get("kind") not in ("ticket",)]
+    res["changed_outside"] = changed_outside(since)
     res["jobs"] = recs
     res["finish_s"] = round(max([r["ended_s"] for r in recs if r.get("ended_s") is not None] or [0]), 1)
     ts = [r["turnaround_s"] for r in recs if r["turnaround_s"] is not None]
