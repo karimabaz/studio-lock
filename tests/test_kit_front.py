@@ -521,6 +521,33 @@ class KitV3Habits(KitBase):
         hist = [r for r in self.rows("studio_history.jsonl") if r.get("kind") in ("claimed", "released")]
         self.assertEqual({r["resource"] for r in hist}, {"phone"})
 
+    def test_a_job_naming_another_owner_still_goes_to_its_launchers_wait_log(self):
+        cmd = [sys.executable, "-c", "import os; print('STUDIO_LOCK_KIT_NAMED' in os.environ)"]
+        code, out = self.cli("run", "--owner", "codex@shop", "--job", "t", "--minutes", "1", "--", *cmd, app="Lap Pals")
+        self.assertEqual(code, 0, out)                                      # never blocked
+        self.assertIn("False", out)                                         # and the job itself sees nothing of it
+        self.assertEqual(out.count("this job says --owner codex@shop, but Lap Pals started it"), 1, out)
+        log = self.rows("waits.jsonl")
+        self.assertEqual([(r["app"], r["kind"], r.get("named_owner")) for r in log],
+                         [("Lap Pals", "claimed", "codex@shop"), ("Lap Pals", "released", "codex@shop")])
+        hist = [r for r in self.rows("studio_history.jsonl") if r.get("kind") == "claimed"]
+        self.assertEqual(hist[0]["owner"], "codex@shop")                    # the board and history: as it said
+        code, out = self.cli("start", "--owner=codex@shop", "--job", "u", "--minutes", "1", "--", *cmd, app="Lap Pals")
+        tid = out.split("ticket ")[1].split()[0].strip(".,:()")
+        for _ in range(4):
+            code, out = self.cli("ticket", "status", tid, "--wait", "30", app="Lap Pals")
+            if code != 75:
+                break
+        self.assertEqual(code, 0, out)
+        self.assertEqual([(r["app"], r["kind"], r["job"]) for r in self.rows("waits.jsonl")][2:],   # its runner too
+                         [("Lap Pals", "claimed", "u"), ("Lap Pals", "released", "u")])
+        code, out = self.cli("run", "--owner", "Lap Pals", "--job", "v", "--minutes", "1", "--", *cmd, app="Lap Pals")
+        self.assertNotIn("this job says", out)
+        self.assertNotIn("named_owner", self.rows("waits.jsonl")[-1])
+        n = len(self.rows("waits.jsonl"))
+        self.assertEqual(self.cli("run", "--owner", "codex@shop", "--job", "w", "--minutes", "1", "--", *cmd)[0], 0)
+        self.assertEqual(len(self.rows("waits.jsonl")), n)                  # no launcher: BASE's log stays BASE's
+
     def test_down_and_up_are_written_down_only(self):
         code, out = self.cli("--for", "phone", "down", "--why", "cable", app="Lap Pals")
         self.assertEqual(code, 0, out)
