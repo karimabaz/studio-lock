@@ -9039,10 +9039,51 @@ def dashboard_setup():
     if os.path.isfile(os.path.join(_openclaw_plugin_dir(), "openclaw.plugin.json")):
         at = (setup_manifest().get("openclaw") or {}).get("linked")
         claw = {"linked": at if isinstance(at, str) else None, "can": bool(agent_exe("openclaw", parents=[]))}
-    return {"shortcuts": [{"which": w, "name": SHORTCUT_PLACE[w], "state": st} for w, st in
-                          ((w, dashboard_shortcuts(w)) for w in ("menu", "desktop")) if st],
-            "tools": [AGENT_LABELS.get(t, t.capitalize()) for t in SETUP_TOOLS if t in tools],
-            "service": service in ("installed", "stale"), "openclaw": claw}
+    out = {"shortcuts": [{"which": w, "name": SHORTCUT_PLACE[w], "state": st} for w, st in
+                         ((w, dashboard_shortcuts(w)) for w in ("menu", "desktop")) if st],
+           "tools": [AGENT_LABELS.get(t, t.capitalize()) for t in SETUP_TOOLS if t in tools],
+           "service": service in ("installed", "stale"), "openclaw": claw}
+    return dict(out, rows=_setup_rows(out))
+
+
+SHORTCUT_STATE_SAYS = {"installed": "There. Click it to open this page.", "missing": "Not there.",
+                       "part": "Needs a fresh start: Python or studio_lock.py moved, or part of it is missing.",
+                       "other": "Something that isn't Studio Lock's has its name there, so Studio Lock leaves it alone."}
+
+
+def _setup_rows(d):
+    """The page's rows for dashboard_setup's answer: each a name, what it says, and its buttons ("box": asks its own
+    Studio Lock box every time; else a change on a page the person granted)."""
+    rows = []
+
+    def button(text, label, body, box=False):
+        return {"text": text, "label": label, "body": body, "box": box}
+    for x in d["shortcuts"]:
+        st, name, b = x["state"], x["name"], []
+        body = {"do": "shortcuts", "which": x["which"]}
+        if st in ("missing", "part"):
+            word = "Add" if st == "missing" else "Fix"
+            b.append(button(word, "%s the %s" % (word, name), dict(body, op="add")))
+        if st in ("installed", "part"):
+            b.append(button("Remove", "Remove the %s" % name, dict(body, op="remove")))
+        rows.append({"name": name + (" entry" if x["which"] == "menu" else ""), "says": SHORTCUT_STATE_SAYS[st],
+                     "buttons": b})
+    claw = d["openclaw"]
+    if claw:
+        at, word = claw["linked"], "Unlink" if claw["linked"] else "Link"
+        rows.append({"name": "OpenClaw plugin", "says": "Linked from here on %s." % local_text(at) if at else
+                     "Lets OpenClaw send heavy commands through Studio Lock by itself. Asks you with a Studio Lock box, "
+                     "then runs OpenClaw's own commands.",
+                     "buttons": [button(word, word + " the OpenClaw plugin", {"do": "openclaw_" + word.lower()}, True)]})
+    on = d["tools"] or d["service"] or any(x["state"] in ("installed", "part") for x in d["shortcuts"])
+    says = "Set up for %s." % ", ".join(d["tools"]) if d["tools"] else \
+        "Studio Lock's setup isn't in any agent tool here."
+    says += " The background service is installed." if d["service"] else ""
+    says += " Undo setup takes all of it out again, the shortcuts too, and nothing else; it asks you with a Studio Lock " \
+            "box." if on else " Open studio_lock.py to set it up."
+    rows.append({"name": "AI agent tools", "says": says, "buttons": [
+        button("Undo setup", "Undo Studio Lock's setup", {"do": "undo_setup"}, True)] if on else []})
+    return rows
 
 
 def setup_tools_noted(p):
@@ -35251,24 +35292,20 @@ async function loadRules(force) {
   $("rule-level").replaceChildren(...lv.map(([v, t]) => { const o = el("option", null, t); o.value = v; o.selected = v === "high"; return o; }));
   $("rule-type").replaceChildren(...d.types_known.map((t) => { const o = el("option", null, cap(t)); o.value = t; return o; }));
 }
-async function loadSetup() {   /* the shortcuts, the agent tools Studio Lock is set up for, OpenClaw's plugin, and Undo */
+async function loadSetup() {   /* "Setup on this computer": the rows and buttons /api/setup gives */
   if (REMOTE || !$("rules-box").open) return;
   let d;
   try { const r = await api("/api/setup"); if (!r.ok) return; d = await r.json(); } catch (e) { return; }
-  const m = $("rules-msg"), rows = [], row = (name, says, ...btns) => { const li = el("li"), right = el("div", "btns"); right.append(...btns); li.append(el("span", "n", name), right, el("span", "d", says)); rows.push(li); };
-  const btn = (text, label, fn) => { const b = el("button", null, text); b.type = "button"; b.setAttribute("aria-label", label); b.addEventListener("click", async () => { b.disabled = true; await fn(); b.disabled = false; loadSetup(); }); return b; };
-  const SAYS = { installed: "There. Click it to open this page.", missing: "Not there.", part: "Needs a fresh start: Python or studio_lock.py moved, or part of it is missing.", other: "Something that isn't Studio Lock's has its name there, so Studio Lock leaves it alone." };
-  for (const x of d.shortcuts) {
-    const go = (op) => () => personDo({ do: "shortcuts", op, which: x.which }, m), b = [];
-    if (x.state === "missing" || x.state === "part") b.push(btn(x.state === "part" ? "Fix" : "Add", (x.state === "part" ? "Fix the " : "Add the ") + x.name, go("add")));
-    if (x.state === "installed" || x.state === "part") b.push(btn("Remove", "Remove the " + x.name, go("remove")));
-    row(x.name + (x.which === "menu" ? " entry" : ""), SAYS[x.state], ...b);
-  }
-  const box = (body, what) => async () => { const r = await onScreen("/api/act", body, m, what); if (r) { m.textContent = cap(r.done); } };
-  if (d.openclaw) row("OpenClaw plugin", d.openclaw.linked ? "Linked from here on " + new Date(d.openclaw.linked).toLocaleDateString([], { month: "short", day: "numeric" }) + "." : "Lets OpenClaw send heavy commands through Studio Lock by itself. Asks you with a Studio Lock box, then runs OpenClaw's own commands.", d.openclaw.linked ? btn("Unlink", "Unlink the OpenClaw plugin", box({ do: "openclaw_unlink" }, "OpenClaw")) : btn("Link", "Link the OpenClaw plugin", box({ do: "openclaw_link" }, "OpenClaw")));
-  const on = d.tools.length || d.service || d.shortcuts.some((x) => x.state === "installed" || x.state === "part");
-  row("AI agent tools", (d.tools.length ? "Set up for " + d.tools.join(", ") + "." : "Studio Lock's setup isn't in any agent tool here.") + (d.service ? " The background service is installed." : "") + (on ? " Undo setup takes all of it out again, the shortcuts too, and nothing else; it asks you with a Studio Lock box." : " Open studio_lock.py to set it up."), ...(on ? [btn("Undo setup", "Undo Studio Lock's setup", box({ do: "undo_setup" }, "undo"))] : []));
-  $("setup-list").replaceChildren(...rows);
+  const m = $("rules-msg");
+  $("setup-list").replaceChildren(...d.rows.map((x) => {
+    const li = el("li"), right = el("div", "btns");
+    for (const k of x.buttons) {
+      const b = el("button", null, k.text); b.type = "button"; b.setAttribute("aria-label", k.label);
+      b.addEventListener("click", async () => { b.disabled = true; if (k.box) { const g = await onScreen("/api/act", k.body, m, k.text); if (g) m.textContent = cap(g.done); } else await personDo(k.body, m); b.disabled = false; loadSetup(); });
+      right.append(b);
+    }
+    li.append(el("span", "n", x.name), right, el("span", "d", x.says)); return li;
+  }));
 }
 $("rules-box").addEventListener("toggle", () => { loadRules(true); loadSetup(); });
 $("pin-add").addEventListener("click", () => { const g = Number($("pin-gb").value); if (!(g >= 0.1 && g <= 4096)) { $("rules-msg").textContent = "Give a memory size from 0.1 to 4096 GB."; return; } personDo({ do: "priority", op: "set", words: ["size", $("pin-job").value, String(g)] }, $("rules-msg")); });
@@ -35593,9 +35630,7 @@ function showPhone(p) {
   clearTimeout(phoneTimer);
   if (st === "asking" || st === "ready" || webOpen) phoneTimer = setTimeout(pollPhone, 1500);
 }
-/* An open pairing panel gets its next code by itself, shortly before the old one ends: with this page's own session
-   and that pairing's key, both only in this page's memory, on the Yes already given. Closing the panel, leaving the
-   page or a paired phone ends it. */
+/* an open pairing panel gets its next code by itself, on the Yes already given (DashPhone.renew) */
 const RENEW_MS = 80000, panelCall = (what, kind, key, more) => api("/api/phone/" + what, Object.assign({ method: "POST", headers: { "content-type": "application/json", "x-studio-pairing": key || "" }, body: JSON.stringify({ kind }) }, more || {}));
 let renewing = false;
 async function renewLink() {

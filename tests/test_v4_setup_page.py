@@ -255,7 +255,10 @@ class SetupPage(SandboxSetupBase):
     def test_shortcuts_show_and_change_only_on_a_granted_page(self):
         os.makedirs(self.h("Desktop"))
         with mock.patch.object(sl, "shortcut_state", self.state):
-            got = self.call("/api/setup")[1]["shortcuts"]
+            got = self.call("/api/setup")[1]
+            self.assertEqual([[b["text"] for b in x["buttons"]] for x in got["rows"]], [["Add"], ["Add"], []])
+            self.assertEqual(got["rows"][1]["buttons"][0]["body"], {"do": "shortcuts", "op": "add", "which": "desktop"})
+            got = got["shortcuts"]
             self.assertEqual([(x["which"], x["state"]) for x in got], [("menu", "missing"), ("desktop", "missing")])
             mine, body = self.session(), {"do": "shortcuts", "op": "add", "which": "desktop"}
             self.assertEqual(self.call("/api/person", body, mine)[0], 403)      # the page's key alone changes nothing
@@ -281,6 +284,9 @@ class SetupPage(SandboxSetupBase):
             self.assertNotEqual(tree_home(self.home), before)
             got = self.call("/api/setup")[1]
             self.assertEqual(got["tools"], ["Claude Code", "Codex"])
+            undo = got["rows"][-1]["buttons"]
+            self.assertEqual([(b["text"], b["body"], b["box"]) for b in undo],
+                             [("Undo setup", {"do": "undo_setup"}, True)])
             mine = self.session()
             self.box_ = Box(say=False)
             self.assertEqual(self.act("undo_setup", mine)[1]["error"], "no")
@@ -353,7 +359,10 @@ class SetupPage(SandboxSetupBase):
         self.assertTrue(all(c[1] == subprocess.DEVNULL for c in calls))           # it can ask nothing and accept nothing
         self.assertNotIn("--accept", json.dumps([c[0] for c in calls]))
         self.assertIn("openclaw plugins install --link", self.box_.asked[0][0])
-        self.assertTrue(self.call("/api/setup")[1]["openclaw"]["linked"])
+        got = self.call("/api/setup")[1]
+        self.assertTrue(got["openclaw"]["linked"])
+        self.assertEqual([b["body"] for x in got["rows"] if x["name"] == "OpenClaw plugin" for b in x["buttons"]],
+                         [{"do": "openclaw_unlink"}])
         del calls[:]
         with mock.patch.object(sl, "shortcut_state", self.state):
             self.assertEqual(self.act("undo_setup", mine)[0], 200)                # undo takes the link out too
