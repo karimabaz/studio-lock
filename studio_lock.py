@@ -32601,6 +32601,10 @@ def first_run():
             return 1
         import io
         log = io.StringIO()
+        try:                                            # a double-click starts in the file's own folder, which
+            os.chdir(os.path.expanduser("~"))           # setup would take for a folder agents work in (like a
+        except OSError:                                 # terminal's), and then leave their sandboxes without the
+            pass                                        # board's folder: every command there answered NO ACCESS
         code = setup_command(yes=True, out=log)
         if code != 0:                                   # no agent tool found yet: the shortcuts and the service
             log.write(setup_shortcut()[1] + "\n")       # anyway, as setup would have made them
