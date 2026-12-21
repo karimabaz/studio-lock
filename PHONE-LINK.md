@@ -180,6 +180,10 @@ After the handshake, both sides send **one JSON object per line** (UTF-8, `\n` e
 client sends requests; the server answers each in order, one line each. The only line the server sends unasked is the
 revocation notice.
 
+A request line is at most 16 KB. An answer line is at most 1 MiB (1,048,576 bytes, its `\n` included), so a client may
+stop reading there. A report that would be longer has its longest lists cut short, and names them in the report's `cut`
+(for example `"cut":["waiting"]`); an answer that still doesn't fit is the error `too_large`, and the connection goes on.
+
 Request: `{"op":"<name>","id":<number or string, at most 64 characters, optional>, ...}`
 
 Answer: `{"v":1,"id":<the request's id>,"ok":true, ...}` or
@@ -199,8 +203,8 @@ is computed at most every 2 seconds for all phones together. `etag` ignores `tim
 memory now), so `watch` answers when something a person would notice changed; poll `report` every 10 to 30 seconds
 when the live numbers matter.
 
-Error codes: `bad_request` (not JSON, no op, wrong fields), `unknown_op`, `too_large` (a line over 16 KB; the
-connection then ends), `slow_down` (see limits), `busy` (Studio Lock's board is busy; ask again in a second),
+Error codes: `bad_request` (not JSON, no op, wrong fields), `unknown_op`, `too_large` (a request line over 16 KB, and the
+connection then ends; or an answer that would be over 1 MiB, and it goes on), `slow_down` (see limits), `busy` (Studio Lock's board is busy; ask again in a second),
 `unavailable` (the computer's config is broken), `loosen` (with `how`: the command the person types, for example
 `studio_lock mode normal`; a phone can't give agents more room), `lockdown` (the person broke the glass; only
 `paused` is allowed until they run `studio_lock restore`), `not_waiting` (that job started or left the line),
@@ -209,10 +213,15 @@ connection then ends), `slow_down` (see limits), `busy` (Studio Lock's board is 
 The `id` of a request is echoed only when it is a string of at most 64 characters or a whole number up to 2^53;
 anything else comes back as `null`. A request nested too deeply to read is a `bad_request`.
 
-**Revocation.** When the phone is forgotten or Phone link is turned off, a connected phone gets
+**Revocation.** When this phone is removed, or Phone link is turned off, a connected phone gets
 `{"v":1,"ok":false,"event":"revoked","error":"revoked","message":"..."}` and the connection closes within 2
 seconds (a `watch` in progress ends the same way). New handshakes fail at once. The app should say the computer
 forgot this phone and offer to pair again.
+
+**A closed connection means reconnect.** `revoked` is sent for those two reasons only. When Studio Lock stops, restarts
+or updates, or the computer sleeps, the connection simply closes with no event, in the middle of a `watch` too. Keep
+the key and connect again: at once, then after 1, 2, 4 and up to 30 seconds. Never forget a pairing because a
+connection closed or a handshake failed; only `revoked`, or the person, ends it.
 
 ## Limits
 
@@ -224,7 +233,7 @@ forgot this phone and offer to pair again.
 - 3 seconds to finish the TLS handshake.
 - Finished connections: 8 at once, 4 per address; over that, a new one is closed. A connection idle for 120 seconds is
   closed (a `watch` counts as activity).
-- 16 KB per request line; over that, `too_large` and the connection ends.
+- 16 KB per request line; over that, `too_large` and the connection ends. 1 MiB per answer line ("Messages").
 - 20 requests at once, then 1 per second (a token bucket); over that, `slow_down`.
 - An address with 10 failed handshakes in a minute is refused for a minute. Only a handshake that named an identity
   and failed counts: a connection closed to make room, or one that timed out without saying who it was, never does. An address that several paired phones

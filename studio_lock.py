@@ -24721,7 +24721,8 @@ PHONE_MAX_HALF_OPEN_PER_IP = 8            # oldest one of the busiest address is
 PHONE_HANDSHAKE_SECONDS = 3
 PHONE_IDLE_SECONDS = 120
 PHONE_WATCH_SECONDS = 30
-PHONE_LINE_MAX = 16 * 1024
+PHONE_LINE_MAX = 16 * 1024                 # a request line
+PHONE_ANSWER_MAX = 1024 * 1024            # an answer line, its line break included: what a client must be ready to read
 PHONE_BURST, PHONE_PER_SECOND = 20, 1.0
 PHONE_FAILS = (10, 60.0)                  # this many failed handshakes from one address in this many seconds: refused
 PHONE_BANNED_MAX = 1024
@@ -25431,7 +25432,7 @@ class PhoneHost:
             yield None
 
     def send(self, s, obj):
-        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        data = _phone_line(obj)
         s.settimeout(10)
         s.sendall(data)
         s.settimeout(0.5)
@@ -25512,8 +25513,8 @@ class PhoneHost:
         dev = self.device(device_id) or {"name": "phone"}
         self.seen(device_id)
         for line in self.lines(s, lambda: last_req + PHONE_IDLE_SECONDS):
-            if not self.device(device_id) or not self.state["on"]:
-                return self.revoked(s)
+            if self.gone(device_id):
+                return self.leave(s, device_id)
             if line is None:
                 continue
             t = time.time()
@@ -25534,12 +25535,24 @@ class PhoneHost:
                 out = _phone_error(rid, "busy", "%s; ask again in a moment" % e)
             except SystemExit as e:                     # a broken config.json
                 out = _phone_error(rid, "unavailable", str(e.code))
-            if out is None:                             # revoked while watching
-                return self.revoked(s)
+            if out is None:                             # forgotten, turned off or stopping while watching
+                return self.leave(s, device_id)
             self.send(s, out)
             self.seen(device_id)
 
-    def revoked(self, s):
+    def gone(self, device_id):
+        return not self.device(device_id) or not self.state["on"]
+
+    def leave(self, s, device_id):
+        """End a phone's connection. It is told "revoked" only when phones.json itself, read again now and signed by
+        this computer, says so: this phone was removed, or Phone link was turned off. Anything else (this host is
+        stopping for a restart or an update, the file can't be read for a moment) just closes: the phone connects
+        again with the key it has. An app that hears "revoked" throws that key away."""
+        got = load_phones()
+        if got["ignored"] or not os.path.lexists(person_path("phones.json")):
+            return
+        if got["data"]["on"] and any(x["id"] == device_id for x in got["data"]["devices"]):
+            return
         try:
             self.send(s, {"v": PHONE_PROTOCOL, "ok": False, "event": "revoked", "error": "revoked",
                           "message": "this phone was forgotten or Phone link was turned off"})
@@ -25579,7 +25592,7 @@ class PhoneHost:
                 if time.time() >= end:
                     return {"v": PHONE_PROTOCOL, "id": rid, "ok": True, "changed": False, "etag": etag}
                 self.stop_ev.wait(0.5)
-                if self.stop_ev.is_set() or not self.device(device_id) or not self.state["on"]:
+                if self.stop_ev.is_set() or self.gone(device_id):
                     return None
         if op == "mode":
             mode = req.get("mode")
@@ -25665,6 +25678,29 @@ def _phone_rid(req):
             abs(rid) <= 2 ** 53:
         return rid
     return None
+
+
+def _phone_line(obj):
+    """One answer as its line, never over PHONE_ANSWER_MAX. A report too big for that (thousands of waiting jobs) has
+    its longest lists cut short, named in the report's "cut"; anything that still doesn't fit is an error."""
+    pack = lambda o: (json.dumps(o, separators=(",", ":")) + "\n").encode("utf-8")   # noqa: E731
+    data = pack(obj)
+    if len(data) <= PHONE_ANSWER_MAX:
+        return data
+    rep_ = obj.get("report")
+    if isinstance(rep_, dict):
+        rep_ = dict(rep_, cut=[])
+        for _ in range(200):
+            lists = [(len(json.dumps(v)), k) for k, v in rep_.items() if isinstance(v, list) and v and k != "cut"]
+            if not lists:
+                break
+            k = max(lists)[1]
+            rep_[k] = rep_[k][:len(rep_[k]) // 2]
+            rep_["cut"] = sorted(set(rep_["cut"]) | {k})
+            data = pack(dict(obj, report=rep_))
+            if len(data) <= PHONE_ANSWER_MAX:
+                return data
+    return pack(_phone_error(_phone_rid(obj), "too_large", "this answer is over 1 MB"))
 
 
 def _phone_error(rid, code, message):
