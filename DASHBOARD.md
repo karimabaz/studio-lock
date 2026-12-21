@@ -2,8 +2,9 @@
 
 ## Open it
 
-Click **Studio Lock** in your Start menu (Windows), Applications folder (Mac) or applications menu (Linux). Setup puts
-it there when your AI agent sets up Studio Lock. No terminal, nothing to keep open.
+Click **Studio Lock** in your Start menu (Windows), Applications in your home folder (Mac) or applications menu
+(Linux), or double-click `studio_lock.py`. Setup puts the shortcut there, whether you ran it by double-clicking
+`studio_lock.py` the first time or your AI agent ran `setup`. No terminal, nothing to keep open.
 
 Or type:
 
@@ -31,7 +32,8 @@ opens, or a new one. Such a page never lets anyone reorder the line.
 
 **The background service starts by itself.** The first time an agent books a job on a computer where the service
 isn't running, Studio Lock starts it in the background, for this login only: no login item, no scheduled task, no
-admin. `studio_lock service install` (yours, at your own terminal) still makes it start at every login. It follows your
+admin. Setup (and the first-run double-click) makes it start at every login; `studio_lock service install` does only
+that. It follows your
 own `config.json` in Studio Lock's home: `"service_autostart": false` turns it off, and nothing starts when an agent
 points Studio Lock at another home, config, board or history. The service decides nothing new: it runs the same turns,
 memory guard and leftover checks every Studio Lock command already runs, on a steady clock.
@@ -59,7 +61,11 @@ Choices saved before the four tabs get their new names by themselves):
   and the heat reading sit above the bars. Then what runs, the line in the order it starts (with why each job waits,
   in plain words, and for how long, reorderable right there under the rules below), devices and tools, the AI agent
   sessions (working, needs you, done or ended; from `setup`'s agent state hooks), the last 7 days, and your phone.
-- **Insights:** details from what Studio Lock measured, over 24 hours, 3 days or 7 days. From `/api/insights`, once a
+  Each running job that Studio Lock started has **Stop this job**: a Studio Lock box on your screen names the job and
+  its project, and only Yes there stops it and frees its booking. Studio Lock never stops a job on its own.
+- **Insights:** details from what Studio Lock measured, over 24 hours, 3 days or 7 days. The cards flow into as many
+  columns as fit the window (one on a phone, up to three on a wide screen), long cards span the width, and tables
+  scroll inside their card instead of widening the page. From `/api/insights`, once a
   day of measurements exists (until then the tab says so): jobs per day, busy vs idle (processor and memory, and how
   much of what jobs booked they used), waits by cause, outside load ("heavy load outside Studio Lock's measured jobs",
   which includes claims and the agents' own tools, so it is an upper bound), day by day, repeat work (information only:
@@ -67,8 +73,13 @@ Choices saved before the four tabs get their new names by themselves):
   each project was blocked, and what the Intake's routing would have done while it is off). Heat and output (watch
   only: which kinds of job run the chip hottest, how many runs slowed for heat or power and how far, failures when hot
   against otherwise; every reading this PC doesn't give is shown as not reported, never as zero), booked against
-  actually used per project, programs agents left running and space you could get back (pick items to see their own
-  commands to run yourself; the page stops and deletes nothing).
+  actually used per project, **Left running** and **Space you could get back**. Left running lists programs agents
+  left behind, with their memory, and Stop it for each (never a booked or running job's process). Space you could get
+  back lists build folders, caches and unused models, with Move to Recycle Bin (Trash on macOS and Linux) for each:
+  nothing is deleted for good, you can restore it from there, and an item the trash can't take is left as it is.
+  Items with their tool's own removal command (caches, git worktrees, models) show that command to copy instead, and
+  the folder looked in or a model's manifest is never moved. Each Stop it and each move asks its own Studio Lock box
+  on your screen, naming the program or the item.
 - **Recommendations:** what Studio Lock measured about your own projects and agents that may have a cause inside
   a project, biggest first by the machine time or memory it touches: long runs that fail far more often than shorter
   ones, the same command run again and again on one commit, jobs booking far more memory than they use (or more than
@@ -202,8 +213,9 @@ Homepage, Uptime Kuma and hosted dashboards.
 
 `GET /api/insights?days=14` (the same key, or on a paired phone its own key; other websites refused) returns the insights document that `python
 studio_lock.py insights --json` prints: jobs finished per day, busy and idle capacity, waits by cause, load from
-outside Studio Lock, repeat work and a ranked list of Studio Lock changes that could raise output, computed on this
-computer from the history and the machine rollup. Its fields, and every other measured field: [docs/METRICS.md](
+outside Studio Lock, repeat work, the findings the Recommendations tab shows (`recommendations`, each with its
+prompt) and, for Studio Lock's maintainers, Studio Lock's own rule ideas (`internal_recommendations`), computed on
+this computer from the history and the machine rollup. Its fields, and every other measured field: [docs/METRICS.md](
 docs/METRICS.md).
 
 **For other programs, use `report`.** It is the supported way to read Studio Lock (a several-computer view, a
