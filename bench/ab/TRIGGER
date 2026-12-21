@@ -1,0 +1,3 @@
+# A push to claude/v4-ab-bench that changes this file starts one benchmark run (docs/AB-BENCHMARK.md).
+mode=solo
+note=calibration 1
