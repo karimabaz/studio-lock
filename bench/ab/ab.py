@@ -32,7 +32,7 @@ WORKLOAD = os.environ.get("AB_WORKLOAD") or os.path.join(HERE, "workload.json") 
 W = json.load(open(WORKLOAD, encoding="utf-8"))
 ROOT = os.path.abspath(os.path.expanduser(os.environ.get("AB_ROOT") or "~/studio-lock-ab"))
 OUT = os.path.join(ROOT, "results")
-HISTORY = os.path.join(HERE, "learned-history.jsonl")
+HISTORY = os.environ.get("AB_HISTORY") or os.path.join(HERE, "learned-history.jsonl")
 ARMS = {"none": "No scheduler", "lock": "Studio Lock, first day (nothing learned yet)",
         "lock-warm": "Studio Lock, after it has seen each job three times", "serial": "One job at a time"}
 RUN_LIMIT = 45 * 60             # an arm that takes longer is cut off, and says so

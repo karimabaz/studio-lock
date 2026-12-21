@@ -1,0 +1,1168 @@
+{
+ "schema": 1,
+ "label": "solo",
+ "workload": "7a4a00f3759979bb9f91ace155686f9ce80c5779fc89d79160843c0b498c91e8",
+ "machine": {
+  "processor": "AMD EPYC 9V45 96-Core Processor",
+  "cores": 4,
+  "memory_gb": 16.8,
+  "swap_gb": 3.2,
+  "system": "Ubuntu 24.04.5 LTS",
+  "kernel": "7.0.0-1020-azure",
+  "image": "20261129.29.1",
+  "python": "3.12.3",
+  "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "go": "go version go1.25.14 linux/amd64",
+  "node": "v22.14.0",
+  "github_run": "50903750168"
+ },
+ "studio_lock": {
+  "version": "studio_lock 4.0.0-beta.1",
+  "sha256": "27589994cbcc146a092feab2e0bbdedbb6a10565e9f4fddb6e6018943f20e9b8",
+  "commit": "733616837374997db3cb92a703c6f7c768d67ee9"
+ },
+ "protected": true,
+ "runs": [
+  {
+   "arm": "solo",
+   "number": 100,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:34:13+00:00",
+   "arrivals": [
+    [
+     0,
+     "json-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 3.7,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 2244,
+    "oom_kills": 0,
+    "cpu_busy_pct": 99.2,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 54.3,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.9,
+     "io_full_s": 0.4
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      974452,
+      0
+     ],
+     [
+      5.5,
+      2164908,
+      0
+     ],
+     [
+      10.5,
+      2848196,
+      0
+     ],
+     [
+      15.5,
+      3110984,
+      0
+     ],
+     [
+      20.5,
+      3097640,
+      0
+     ],
+     [
+      25.5,
+      2521304,
+      0
+     ],
+     [
+      30.5,
+      3216764,
+      0
+     ],
+     [
+      35.6,
+      2921060,
+      0
+     ],
+     [
+      40.6,
+      2599016,
+      0
+     ],
+     [
+      45.6,
+      2298772,
+      0
+     ],
+     [
+      50.6,
+      2611548,
+      0
+     ],
+     [
+      55.6,
+      2947500,
+      0
+     ],
+     [
+      60.6,
+      3476744,
+      0
+     ],
+     [
+      65.6,
+      2052248,
+      0
+     ],
+     [
+      70.6,
+      1369760,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 703,
+    "late_ms_median": 0.09,
+    "late_ms_p95": 2.84,
+    "late_ms_p99": 4.3,
+    "late_ms_worst": 6.34,
+    "late_over_50ms": 0,
+    "work_ms_median": 7.13,
+    "work_ms_p95": 11.4,
+    "work_ms_worst": 15.13
+   },
+   "jobs": [
+    {
+     "job": "json-build",
+     "arrived_s": 0,
+     "started_s": 0.0,
+     "ended_s": 71.2,
+     "run_s": 71.2,
+     "exit": 0,
+     "cpu_s": 278.7,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 71.2
+    }
+   ],
+   "finish_s": 71.2,
+   "mean_turnaround_s": 71.2,
+   "mean_wait_s": 0.0,
+   "failed": []
+  },
+  {
+   "arm": "solo",
+   "number": 101,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:35:47+00:00",
+   "arrivals": [
+    [
+     0,
+     "ruff-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 4.47,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 9240,
+    "oom_kills": 0,
+    "cpu_busy_pct": 94.9,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 43.8,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 4.1,
+     "io_full_s": 1.3
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      929904,
+      0
+     ],
+     [
+      5.5,
+      1631408,
+      0
+     ],
+     [
+      10.5,
+      1297396,
+      0
+     ],
+     [
+      15.5,
+      1295352,
+      0
+     ],
+     [
+      20.5,
+      1682860,
+      0
+     ],
+     [
+      25.5,
+      1559240,
+      0
+     ],
+     [
+      30.5,
+      1249136,
+      0
+     ],
+     [
+      35.5,
+      1486356,
+      0
+     ],
+     [
+      40.5,
+      1474040,
+      0
+     ],
+     [
+      45.5,
+      1882620,
+      0
+     ],
+     [
+      50.6,
+      2314748,
+      0
+     ],
+     [
+      55.6,
+      2955800,
+      0
+     ],
+     [
+      60.6,
+      3581332,
+      0
+     ],
+     [
+      65.6,
+      3945584,
+      0
+     ],
+     [
+      70.6,
+      3773376,
+      0
+     ],
+     [
+      75.6,
+      3852920,
+      0
+     ],
+     [
+      80.6,
+      3964256,
+      0
+     ],
+     [
+      85.6,
+      4367200,
+      0
+     ],
+     [
+      90.6,
+      3757864,
+      0
+     ],
+     [
+      95.6,
+      3201664,
+      0
+     ],
+     [
+      100.6,
+      2758968,
+      0
+     ],
+     [
+      105.6,
+      2833432,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 1073,
+    "late_ms_median": 0.09,
+    "late_ms_p95": 2.21,
+    "late_ms_p99": 2.98,
+    "late_ms_worst": 5.91,
+    "late_over_50ms": 0,
+    "work_ms_median": 6.64,
+    "work_ms_p95": 9.13,
+    "work_ms_worst": 12.99
+   },
+   "jobs": [
+    {
+     "job": "ruff-build",
+     "arrived_s": 0,
+     "started_s": 0.0,
+     "ended_s": 108.4,
+     "run_s": 108.4,
+     "exit": 0,
+     "cpu_s": 403.7,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 108.4
+    }
+   ],
+   "finish_s": 108.4,
+   "mean_turnaround_s": 108.4,
+   "mean_wait_s": 0.0,
+   "failed": []
+  },
+  {
+   "arm": "solo",
+   "number": 102,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:38:00+00:00",
+   "arrivals": [
+    [
+     0,
+     "prometheus-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 5.63,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 2478,
+    "oom_kills": 0,
+    "cpu_busy_pct": 94.5,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 80.1,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 3.2,
+     "io_full_s": 1.5
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      945052,
+      0
+     ],
+     [
+      5.5,
+      1217900,
+      0
+     ],
+     [
+      10.5,
+      1319388,
+      0
+     ],
+     [
+      15.5,
+      1312576,
+      0
+     ],
+     [
+      20.5,
+      1321408,
+      0
+     ],
+     [
+      25.6,
+      1930860,
+      0
+     ],
+     [
+      30.6,
+      3277692,
+      0
+     ],
+     [
+      35.6,
+      3012824,
+      0
+     ],
+     [
+      40.6,
+      3474856,
+      0
+     ],
+     [
+      45.6,
+      4195988,
+      0
+     ],
+     [
+      50.6,
+      5215052,
+      0
+     ],
+     [
+      55.6,
+      3694236,
+      0
+     ],
+     [
+      60.6,
+      3710664,
+      0
+     ],
+     [
+      65.7,
+      3844356,
+      0
+     ],
+     [
+      70.7,
+      4064928,
+      0
+     ],
+     [
+      75.7,
+      4365508,
+      0
+     ],
+     [
+      80.7,
+      4793532,
+      0
+     ],
+     [
+      85.7,
+      1556472,
+      0
+     ],
+     [
+      90.7,
+      1687692,
+      0
+     ],
+     [
+      95.7,
+      1429700,
+      0
+     ],
+     [
+      100.7,
+      1479536,
+      0
+     ],
+     [
+      105.7,
+      1744348,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 1069,
+    "late_ms_median": 0.09,
+    "late_ms_p95": 2.98,
+    "late_ms_p99": 5.16,
+    "late_ms_worst": 8.82,
+    "late_over_50ms": 0,
+    "work_ms_median": 7.17,
+    "work_ms_p95": 16.38,
+    "work_ms_worst": 23.91
+   },
+   "jobs": [
+    {
+     "job": "prometheus-build",
+     "arrived_s": 0,
+     "started_s": 0.0,
+     "ended_s": 108.6,
+     "run_s": 108.6,
+     "exit": 0,
+     "cpu_s": 402.8,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 108.6
+    }
+   ],
+   "finish_s": 108.6,
+   "mean_turnaround_s": 108.6,
+   "mean_wait_s": 0.0,
+   "failed": []
+  },
+  {
+   "arm": "solo",
+   "number": 103,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:40:12+00:00",
+   "arrivals": [
+    [
+     0,
+     "prometheus-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 2.42,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1815,
+    "oom_kills": 0,
+    "cpu_busy_pct": 69.5,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 30.7,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 5.9,
+     "io_full_s": 3.9
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1219244,
+      0
+     ],
+     [
+      5.5,
+      1234940,
+      0
+     ],
+     [
+      10.5,
+      1361688,
+      0
+     ],
+     [
+      15.5,
+      1435804,
+      0
+     ],
+     [
+      20.5,
+      1346060,
+      0
+     ],
+     [
+      25.6,
+      1389180,
+      0
+     ],
+     [
+      30.6,
+      1363724,
+      0
+     ],
+     [
+      35.6,
+      1330948,
+      0
+     ],
+     [
+      40.6,
+      1320740,
+      0
+     ],
+     [
+      45.6,
+      1388708,
+      0
+     ],
+     [
+      50.6,
+      1558524,
+      0
+     ],
+     [
+      55.6,
+      1402160,
+      0
+     ],
+     [
+      60.6,
+      1349436,
+      0
+     ],
+     [
+      65.6,
+      1557660,
+      0
+     ],
+     [
+      70.6,
+      2226596,
+      0
+     ],
+     [
+      75.6,
+      2367548,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 790,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 2.29,
+    "late_ms_p99": 3.77,
+    "late_ms_worst": 5.85,
+    "late_over_50ms": 0,
+    "work_ms_median": 5.13,
+    "work_ms_p95": 13.66,
+    "work_ms_worst": 16.14
+   },
+   "jobs": [
+    {
+     "job": "prometheus-test",
+     "arrived_s": 0,
+     "started_s": 0.0,
+     "ended_s": 79.8,
+     "run_s": 79.8,
+     "exit": 0,
+     "cpu_s": 215.2,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 79.8
+    }
+   ],
+   "finish_s": 79.8,
+   "mean_turnaround_s": 79.8,
+   "mean_wait_s": 0.0,
+   "failed": []
+  },
+  {
+   "arm": "solo",
+   "number": 104,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:41:55+00:00",
+   "arrivals": [
+    [
+     0,
+     "django-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 3.52,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 751,
+    "oom_kills": 0,
+    "cpu_busy_pct": 77.7,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 25.4,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.7,
+     "io_full_s": 0.6
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      949836,
+      0
+     ],
+     [
+      5.5,
+      1209356,
+      0
+     ],
+     [
+      10.5,
+      1763056,
+      0
+     ],
+     [
+      15.5,
+      2044384,
+      0
+     ],
+     [
+      20.5,
+      2289956,
+      0
+     ],
+     [
+      25.5,
+      2495988,
+      0
+     ],
+     [
+      30.5,
+      2569140,
+      0
+     ],
+     [
+      35.5,
+      2654580,
+      0
+     ],
+     [
+      40.5,
+      2636560,
+      0
+     ],
+     [
+      45.5,
+      2781788,
+      0
+     ],
+     [
+      50.6,
+      2712404,
+      0
+     ],
+     [
+      55.6,
+      2859132,
+      0
+     ],
+     [
+      60.6,
+      3027512,
+      0
+     ],
+     [
+      65.6,
+      3163160,
+      0
+     ],
+     [
+      70.6,
+      3090720,
+      0
+     ],
+     [
+      75.6,
+      3097396,
+      0
+     ],
+     [
+      80.6,
+      3118200,
+      0
+     ],
+     [
+      85.6,
+      3423676,
+      0
+     ],
+     [
+      90.6,
+      3344716,
+      0
+     ],
+     [
+      95.6,
+      3276448,
+      0
+     ],
+     [
+      100.6,
+      3224016,
+      0
+     ],
+     [
+      105.6,
+      3288616,
+      0
+     ],
+     [
+      110.6,
+      3263776,
+      0
+     ],
+     [
+      115.6,
+      3396800,
+      0
+     ],
+     [
+      120.6,
+      3436340,
+      0
+     ],
+     [
+      125.6,
+      3369120,
+      0
+     ],
+     [
+      130.6,
+      3305968,
+      0
+     ],
+     [
+      135.7,
+      3418376,
+      0
+     ],
+     [
+      140.7,
+      3396168,
+      0
+     ],
+     [
+      145.7,
+      3401416,
+      0
+     ],
+     [
+      150.7,
+      1327228,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 1498,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 1.0,
+    "late_ms_p99": 2.88,
+    "late_ms_worst": 5.76,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.98,
+    "work_ms_p95": 8.18,
+    "work_ms_worst": 11.51
+   },
+   "jobs": [
+    {
+     "job": "django-test",
+     "arrived_s": 0,
+     "started_s": 0.0,
+     "ended_s": 151.0,
+     "run_s": 151.0,
+     "exit": 0,
+     "cpu_s": 455.2,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 151.0
+    }
+   ],
+   "finish_s": 151.0,
+   "mean_turnaround_s": 151.0,
+   "mean_wait_s": 0.0,
+   "failed": []
+  },
+  {
+   "arm": "solo",
+   "number": 105,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:44:48+00:00",
+   "arrivals": [
+    [
+     0,
+     "vue-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.69,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 989,
+    "oom_kills": 0,
+    "cpu_busy_pct": 81.8,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 8.8,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.3,
+     "io_full_s": 0.3
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      935876,
+      0
+     ],
+     [
+      5.5,
+      1432364,
+      0
+     ],
+     [
+      10.5,
+      1376164,
+      0
+     ],
+     [
+      15.5,
+      1333536,
+      0
+     ],
+     [
+      20.5,
+      1353660,
+      0
+     ],
+     [
+      25.5,
+      1587100,
+      0
+     ],
+     [
+      30.5,
+      1543192,
+      0
+     ],
+     [
+      35.6,
+      1521228,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 359,
+    "late_ms_median": 0.09,
+    "late_ms_p95": 2.08,
+    "late_ms_p99": 4.43,
+    "late_ms_worst": 5.02,
+    "late_over_50ms": 0,
+    "work_ms_median": 5.03,
+    "work_ms_p95": 8.58,
+    "work_ms_worst": 9.68
+   },
+   "jobs": [
+    {
+     "job": "vue-test",
+     "arrived_s": 0,
+     "started_s": 0.0,
+     "ended_s": 36.3,
+     "run_s": 36.3,
+     "exit": 0,
+     "cpu_s": 111.6,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 36.3
+    }
+   ],
+   "finish_s": 36.3,
+   "mean_turnaround_s": 36.3,
+   "mean_wait_s": 0.0,
+   "failed": []
+  },
+  {
+   "arm": "solo",
+   "number": 106,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:45:47+00:00",
+   "arrivals": [
+    [
+     0,
+     "vue-check"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.78,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 787,
+    "oom_kills": 0,
+    "cpu_busy_pct": 45.2,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 0.3,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.3,
+     "io_full_s": 0.3
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      940820,
+      0
+     ],
+     [
+      5.5,
+      1516640,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 96,
+    "late_ms_median": 0.09,
+    "late_ms_p95": 0.83,
+    "late_ms_p99": 2.32,
+    "late_ms_worst": 2.32,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.04,
+    "work_ms_p95": 7.89,
+    "work_ms_worst": 7.89
+   },
+   "jobs": [
+    {
+     "job": "vue-check",
+     "arrived_s": 0,
+     "started_s": 0.0,
+     "ended_s": 9.6,
+     "run_s": 9.6,
+     "exit": 0,
+     "cpu_s": 17.1,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 9.6
+    }
+   ],
+   "finish_s": 9.6,
+   "mean_turnaround_s": 9.6,
+   "mean_wait_s": 0.0,
+   "failed": []
+  },
+  {
+   "arm": "solo",
+   "number": 107,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-21T21:46:19+00:00",
+   "arrivals": [
+    [
+     0,
+     "redis-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.46,
+    "peak_swap_gb": 0.0,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 2735,
+    "oom_kills": 0,
+    "cpu_busy_pct": 85.9,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 10.6,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 1.0,
+     "io_full_s": 0.9
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      906292,
+      0
+     ],
+     [
+      5.5,
+      988964,
+      0
+     ],
+     [
+      10.5,
+      1231420,
+      0
+     ],
+     [
+      15.5,
+      1159620,
+      0
+     ],
+     [
+      20.5,
+      1286740,
+      0
+     ],
+     [
+      25.5,
+      1229788,
+      0
+     ],
+     [
+      30.5,
+      1243164,
+      0
+     ],
+     [
+      35.5,
+      1157396,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 369,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 1.53,
+    "late_ms_p99": 3.0,
+    "late_ms_worst": 4.82,
+    "late_over_50ms": 0,
+    "work_ms_median": 6.18,
+    "work_ms_p95": 13.03,
+    "work_ms_worst": 13.09
+   },
+   "jobs": [
+    {
+     "job": "redis-build",
+     "arrived_s": 0,
+     "started_s": 0.0,
+     "ended_s": 37.3,
+     "run_s": 37.3,
+     "exit": 0,
+     "cpu_s": 127.0,
+     "ok": true,
+     "wait_s": 0.0,
+     "turnaround_s": 37.3
+    }
+   ],
+   "finish_s": 37.3,
+   "mean_turnaround_s": 37.3,
+   "mean_wait_s": 0.0,
+   "failed": []
+  }
+ ]
+}
