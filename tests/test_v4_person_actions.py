@@ -26,7 +26,10 @@ class Acts(Click):
         x = {"class": "dev server", "pid": FAKE_PID, "what": "node on port 5173", "memory_gb": 0.4, "note": "idle"}
         table = {FAKE_PID: (1, None, 0.4, "node server.js"), FAKE_PID + 1: (FAKE_PID, None, 0.1, "node child.js")}
         stopped = []
+        real = sl.pid_start                              # Windows: subtree() counts a child only if it started after
+        starts = {FAKE_PID: 100.0, FAKE_PID + 1: 101.0}   # its parent, and these two processes don't exist
         ps = [mock.patch.object(sl, "leaks", lambda t=None: [x]), mock.patch.object(sl, "proc_table", lambda: table),
+              mock.patch.object(sl, "pid_start", lambda p: starts[p] if p in starts else real(p)),
               mock.patch.object(sl, "_stop_tree", lambda tree: stopped.append(sorted(tree)) or list(tree))]
         for p in ps:
             p.start()
@@ -234,7 +237,11 @@ class Acts(Click):
         self.box(say=True)
         code, got = self.act({"do": "phone_on"}, mine)                     # Yes, but no phone paired yet
         self.assertEqual(code, 409)
-        self.assertIn("no phone is paired", got["error"])
+        if sys.version_info < (3, 13):                                    # it can't open its port on this Python
+            self.assertIn("Phone link needs Python 3.13 or newer", got["error"])
+        else:
+            self.assertIn("no phone is paired", got["error"])
+        self.assertFalse(sl.load_phones()["data"]["on"])
         self.assertEqual(self.act({"do": "phone_on", "op": "on"}, mine)[0], 400)
         self.assertEqual(self.call("/api/person", {"do": "setting", "name": "observe", "value": "until",
                                                    "until": "2000-01-01T00:00:00"}, mine)[0], 400)

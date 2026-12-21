@@ -10560,6 +10560,7 @@ class DashSessions:
         self.s = collections.OrderedDict()
         self.made = collections.deque()
         self.checks, self.loads, self.answered, self.stopped = checks, 0, False, None
+        self.grants = 0                                 # box grants given so far: their order (a clock can tie)
         self.on_stop = on_stop                          # called once something stops the page (it closes)
 
     def _stop(self, why):
@@ -10667,7 +10668,8 @@ class DashSessions:
             e = self.s.get(k)
             if self.stopped or e is None:
                 return False
-            e["grant"], e["box"], e["check"] = True, time.monotonic(), None
+            self.grants += 1
+            e["grant"], e["box"], e["check"] = True, self.grants, None
             boxed = sorted((x for x in self.s.values() if x.get("box")), key=lambda x: x["box"])
             for old in boxed[:max(0, len(boxed) - DASH_BOX_GRANTS)]:
                 old["grant"], old["box"] = False, None

@@ -40,7 +40,9 @@ def refused_for(folder, seconds):
 @contextlib.contextmanager
 def refused(folder, times=None, probe=True, err=None):
     """New files in folder are refused (PermissionError, as Codex's Windows sandbox answers), every time or for the
-    first `times` lock files only. probe=False lets Studio Lock's own check file through (a moment's refusal)."""
+    first `times` new files only (lock files and check files alike: on a slow computer Studio Lock starts checking
+    after three refused lock files, and a refusal that clears must clear for its check files too, or it would last
+    forever). probe=False lets Studio Lock's own check file through (a moment's refusal)."""
     folder = os.path.normcase(os.path.abspath(folder))
     count = {"lock": 0, "probe": 0}
 
@@ -51,7 +53,7 @@ def refused(folder, times=None, probe=True, err=None):
             count[kind] += 1
             if kind == "probe" and not probe:
                 return REAL_OPEN(p, flags, *a, **k)
-            if times is None or count["lock"] <= times:
+            if times is None or count["lock"] + (count["probe"] if probe else 0) <= times:
                 raise err or PermissionError(errno.EACCES, "Access is denied", str(p))
         return REAL_OPEN(p, flags, *a, **k)
     with mock.patch.object(sl.os, "open", fake):
@@ -99,7 +101,17 @@ class BoardAccess(Base):
         with refused(self.home, times=5) as n:                  # Windows: pending delete, open elsewhere a moment
             with sl.BoardLock(wait=30) as lk:
                 self.assertEqual(sl.BoardLock._read(self.lock), lk.token)
-        self.assertGreaterEqual(n["lock"], 6)
+        self.assertGreaterEqual(n["lock"] + n["probe"], 6)      # all five refusals, then the try that worked
+        self.assertFalse(os.path.exists(self.lock))
+
+    def test_a_moments_refusal_that_clears_takes_the_lock_on_a_slow_computer_too(self):
+        real = time.sleep                                       # a busy Mac: 50 ms naps take 200 ms, so the streak
+        with mock.patch.object(sl.time, "sleep", lambda s: real(max(s, 0.2))):   # is long enough to start checking
+            with refused(self.home, times=5) as n:
+                with sl.BoardLock(wait=30) as lk:
+                    self.assertEqual(sl.BoardLock._read(self.lock), lk.token)
+        self.assertGreaterEqual(n["probe"], 1)                  # it did check the folder, and the check cleared
+        self.assertGreaterEqual(n["lock"] + n["probe"], 6)
         self.assertFalse(os.path.exists(self.lock))
 
     def test_refusals_of_half_a_second_one_and_two_seconds_that_clear_still_take_the_lock(self):
