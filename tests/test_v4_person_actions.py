@@ -325,6 +325,16 @@ class RecycleBin(Click):
             if words:
                 self.assertIn(words, got[1], how)
 
+    def test_an_item_windows_names_another_way_is_still_seen_in_the_bin(self):
+        p = self.item()
+        go, long_ = self.recycler([], "bin"), os.path.join(self.home, "Long Name", "build")   # RUNNER~1 written long
+
+        def named_long(q):
+            out = go(q)
+            return dict(out, moved=[(long_, out["moved"][0][1])])
+        with mock.patch.object(sl, "_win_names", lambda q: {os.path.normcase(q), os.path.normcase(long_)}):
+            self.assertEqual(sl._trash_windows(p, lambda q: roomy(), named_long), (True, None))
+
     def test_the_page_never_says_moved_or_left_as_it_is_when_that_isnt_so(self):
         for how, says, never in (("lost", "can't find it in the Recycle Bin", "left as it is"),
                                  ("half", "stopped halfway", "left as it is"),
@@ -360,7 +370,7 @@ class RecycleBin(Click):
         code, item = sl._shell_item(p)
         self.assertGreaterEqual(code, 0)
         self.addCleanup(lambda: sl._com_call(item, 2)())
-        self.assertEqual(os.path.normcase(sl._shell_name(item)), os.path.normcase(p))
+        self.assertIn(os.path.normcase(sl._shell_name(item)), sl._win_names(p))    # a short 8.3 name comes back long
         out = {"refused": False, "moved": [], "lost": []}
         sink, keep = sl._bin_sink(p, out)
         found = ptr()
@@ -374,7 +384,8 @@ class RecycleBin(Click):
         self.assertEqual((before(0x80, item), out["refused"]), (0, False))
         self.assertEqual((before(0, item), out["refused"]), (-2147467260, True))         # E_ABORT: no delete for good
         self.assertEqual(after(0x80, item, 0, item), 0)
-        self.assertEqual([os.path.normcase(b) for a, b in out["moved"]], [os.path.normcase(p)])
+        self.assertEqual(len(out["moved"]), 1)
+        self.assertIn(os.path.normcase(out["moved"][0][1]), sl._win_names(p))
         self.assertLess(after(0x80, item, 0, None), 0)
         self.assertEqual(len(out["lost"]), 1)
         self.assertEqual(sl._com_call(sink, 3)(), 0)

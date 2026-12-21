@@ -9593,6 +9593,18 @@ def _win_recycle(p):
 _BIN_BUSY = []
 
 
+def _win_names(p):
+    """The names Windows may use for one existing path: as given, with its short 8.3 parts (C:/Users/SOMEON~1) written
+    long, and through its links. Taken before the item moves."""
+    out = {p, os.path.realpath(p)}
+    if IS_WIN:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        if ctypes.WinDLL("kernel32").GetLongPathNameW(ctypes.c_wchar_p(p), buf, 32768):
+            out.add(buf.value)
+    return {os.path.normcase(x) for x in out}
+
+
 def _trash_windows(p, facts=None, recycle=None):
     """(ok, why) for one item, to the Recycle Bin or not at all. "Moved" is said only after the item was seen in the
     Recycle Bin, under the name Windows gave it there, and is gone from where it was."""
@@ -9605,9 +9617,10 @@ def _trash_windows(p, facts=None, recycle=None):
     why = bin_refusal(p, (facts or _bin_facts)(p), tree)
     if why:
         return False, why
+    names = _win_names(p)
     got = (recycle or _win_recycle)(p)
     here = os.path.lexists(p)
-    kept = [b for a, b in got["moved"] if b and os.path.normcase(a) == os.path.normcase(p) and os.path.lexists(b)]
+    kept = [b for a, b in got["moved"] if b and os.path.normcase(a) in names and os.path.lexists(b)]
     if kept and not here:
         return True, None
     if not got.get("ended"):
