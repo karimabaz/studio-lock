@@ -32,6 +32,7 @@ import argparse
 import collections
 import datetime
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -459,8 +460,40 @@ def log_event(kind, **row):
         pass
 
 
+HISTORY_STEP = 1 << 20          # how far read_history jumps back at a time while it looks for a window's start
+HISTORY_SLACK_DAYS = 1.0        # it reads this much more than it needs, for rows a corrected clock wrote out of order
+
+
+def _history_from(f, size, least, since):
+    """Where to start reading a history file for rows from `since` on: a byte offset, never before `least`. Rows are
+    written in time order, so it looks at one row every HISTORY_STEP back from the end and stops at one that is
+    older than `since` by more than HISTORY_SLACK_DAYS: a file of months costs no more than the days asked for."""
+    stop, at = since - datetime.timedelta(days=HISTORY_SLACK_DAYS), size
+    while at > least:
+        at = max(least, at - HISTORY_STEP)
+        if at <= least:
+            break
+        f.seek(at)
+        f.readline()                                    # the rest of a row: the next one is whole
+        for _ in range(20):                             # a row it can't read says nothing; the next one may
+            start = f.tell()
+            line = f.readline()
+            if not line:
+                break
+            try:
+                t = parse_time(json.loads(line.decode("utf-8")).get("time"))
+            except (ValueError, AttributeError):
+                continue
+            if t is not None:
+                if t < stop:
+                    return start
+                break
+    return least
+
+
 def read_history(days=None, tail_bytes=8_000_000):
-    """The newest tail_bytes of the history, reaching into the previous file (history.jsonl.1) when needed."""
+    """The newest tail_bytes of the history, reaching into the previous file (history.jsonl.1) when needed; with
+    `days`, the rows of those days only, read from where they start (_history_from)."""
     rows, since = [], (now() - datetime.timedelta(days=days)) if days else None
     hp = history_path()
     try:
@@ -474,8 +507,10 @@ def read_history(days=None, tail_bytes=8_000_000):
             with open(p, "rb") as f:
                 f.seek(0, 2)
                 size = f.tell()
-                f.seek(max(0, size - budget))
-                if size > budget:
+                least = max(0, size - budget)
+                start = least if since is None else _history_from(f, size, least, since)
+                f.seek(start)
+                if start == least and size > budget:
                     f.readline()
                 for line in f:
                     try:
@@ -16558,6 +16593,12 @@ def redact(text, names=False, pieces=True, limit=REDACT_MAX):
     first, so this stays fast (`limit`: how long; None: never cut, for setup's diffs). `pieces`: False skips the piece
     rule, "model" reads pieces as a model's own name (agent_value). Studio Lock's one set of rules, for job names,
     logs, the dashboard, a phone and setup's diffs alike; prose stays as it is ("the token limit", "author: ...")."""
+    if isinstance(text, str):
+        return _once(("redact", text, names, pieces, limit), _redact, text, names, pieces, limit)
+    return _redact(text, names, pieces, limit)
+
+
+def _redact(text, names, pieces, limit):
     full, tag = _tag_split(text)
     if tag:                                             # a job's tag is never taken for a secret
         return redact(full, names=names, pieces=pieces, limit=limit) + tag
@@ -17616,21 +17657,50 @@ PROJECTS_SHOWN = 40             # the dashboard lists at most this many projects
 _COMBOS = {}
 
 
+_ONCE = threading.local()
+
+
+class reading_once:
+    """While one report is worked out (insights), what the person set (aliases, combined projects) and what a text or
+    a row reads as are worked out once and kept until it is done, never between reports: one report over 25,000 rows
+    asked the disk the same question 90,000 times, and redacted the same command thousands of times."""
+    def __enter__(self):
+        self.mine = getattr(_ONCE, "seen", None) is None
+        if self.mine:
+            _ONCE.seen = {}
+        return self
+
+    def __exit__(self, *exc):
+        if self.mine:
+            _ONCE.seen = None
+
+
+def _once(key, fn, *a, **kw):
+    seen = getattr(_ONCE, "seen", None)
+    if seen is None:
+        return fn(*a, **kw)
+    if key not in seen:
+        seen[key] = fn(*a, **kw)
+    return seen[key]
+
+
 def project_combos(data=None):
     """{project_key of a name: the shown name it is combined into}: the person's "Same project as..." choices, kept in
     their signed priorities file ("same_project"), so an agent can't add or change one. Read again when the file
     changes. `data`: the priorities' data already read."""
-    if data is None:
-        p = person_path("priorities.json")
-        try:
-            stamp = (p, os.path.getmtime(p), os.path.getsize(p))
-        except OSError:
-            stamp = (p, None, None)
-        if _COMBOS.get("stamp") == stamp:
-            return _COMBOS["map"]
-        _COMBOS.update(stamp=stamp, map=_combos_of(load_priorities()["data"]))
+    return _once(("combos",), _combos_now) if data is None else _combos_of(data)
+
+
+def _combos_now():
+    p = person_path("priorities.json")
+    try:
+        stamp = (p, os.path.getmtime(p), os.path.getsize(p))
+    except OSError:
+        stamp = (p, None, None)
+    if _COMBOS.get("stamp") == stamp:
         return _COMBOS["map"]
-    return _combos_of(data)
+    _COMBOS.update(stamp=stamp, map=_combos_of(load_priorities()["data"]))
+    return _COMBOS["map"]
 
 
 def _combos_of(data):
@@ -17653,11 +17723,18 @@ def project_name(r, combos=None):
     if not isinstance(r, dict):
         return None
     p = r.get("project")
-    if isinstance(p, str) and p.strip():
+    p = p if isinstance(p, str) and p.strip() else None
+    o = None if p else r.get("owner") if r.get("owner") is not None else r.get("app")
+    if not p and not isinstance(o, str):
+        return None
+    return _once(("project", p, o), _project_name, p, o, None) if combos is None else _project_name(p, o, combos)
+
+
+def _project_name(p, o, combos):
+    if p:
         name = shown_project(p.strip())
     else:
-        o = r.get("owner") if r.get("owner") is not None else r.get("app")
-        if not isinstance(o, str) or not o.strip():
+        if not o.strip():
             return None
         _, at, folder = o.strip().partition("@")
         name = shown_project(folder.strip()) if at and folder.strip() else shown_owner(o.strip())
@@ -17687,7 +17764,12 @@ def project_key(name):
     """One key per project name: its letters and digits in lowercase, so "Doors of Time", "doors-of-time" and
     "doors_of_time" are one project (names that differ only in case, spaces or punctuation). A name with no letter or
     digit keys by its own words. Names that really differ are combined only by the person ("Same project as...")."""
-    words = " ".join(str(name or "").split()).casefold()
+    return _project_key(str(name or ""))
+
+
+@functools.lru_cache(maxsize=4096)
+def _project_key(name):
+    words = " ".join(name.split()).casefold()
     return "".join(c for c in words if c.isalnum()) or words
 
 
@@ -21819,11 +21901,40 @@ def _no_folder_label(text, r=None):
     return rest if any(project_key(x) == project_key(pre) for x in labels) else text
 
 
+def _spans(every):
+    """`every` run by start time, for _other_project_ran: (starts, best), best[i] holding the latest end among the
+    first i + 1 runs and the latest end among those of any other project than that one's: ((end, project), (end,
+    project) or None)."""
+    named = sorted((y for y in every if y.get("pname")), key=lambda y: y["start"])
+    best, one, two = [], None, None
+    for y in named:
+        e = (y["end"], y["pname"])
+        if one is None or one[1] == e[1]:
+            one = e if one is None or e[0] > one[0] else one
+        elif e[0] > one[0]:
+            one, two = e, one
+        elif two is None or e[0] > two[0]:
+            two = e
+        best.append((one, two))
+    return [y["start"] for y in named], best, every     # (kept with it, so its id names no other list meanwhile)
+
+
+def _other_project_ran(x, spans):
+    """Did a job of another project run at some moment of x? (y starts before x ends, and ends after x starts.)"""
+    import bisect
+    starts, best, _ = spans
+    i = bisect.bisect_left(starts, x["end"])
+    if not i:
+        return False
+    one, two = best[i - 1]
+    top = one if one[1] != x["pname"] else two
+    return top is not None and top[0] > x["start"]
+
+
 def _overlaps(runs, every):
     """How often other projects' jobs ran at the same time as these runs, without naming them (a prompt is about one
     project only): "jobs of other projects, during 3 of these runs", or None."""
-    n = sum(1 for x in runs if any(y is not x and y.get("pname") and y["pname"] != x["pname"] and
-                                   y["start"] < x["end"] and y["end"] > x["start"] for y in every))
+    n = sum(1 for x in runs if _other_project_ran(x, _once(("spans", id(every)), _spans, every)))
     return "jobs of other projects, during %d of these %s" % (n, _n(len(runs), "run")[len(str(len(runs))) + 1:]) \
         if n else None
 
@@ -21952,7 +22063,7 @@ def insights_findings(rows, runs, rep, segs, capacity):
             continue
         progs = sorted({redact(str(r.get("program") or "?"))[:40] for r in xs})[:4]
         add("left_running", proj, _n(len(xs), "program") + " left running", len(xs) * FINDING_LEFTOVER_MINUTES,
-            "In %s, %d times a job ended and left a program running." % (proj, len(xs)),
+            "In %s, %s a job ended and left a program running." % (proj, _n(len(xs), "time")),
             ["Programs left running: %d" % len(xs), "Program names: %s" % ", ".join(progs),
              "Jobs: %s" % "; ".join(sorted({_no_folder_label(redact(shown_job(r.get("job"))), r)
                                            for r in xs if r.get("job")})[:3])],
@@ -21978,8 +22089,8 @@ def insights_findings(rows, runs, rep, segs, capacity):
                 signs[sg] = signs.get(sg, 0) + 1
         facts = ["Tool: %s" % tool]
         if busy and quiet:
-            facts.append("Started while the computer was busy: %d runs, passed %d; while it was quiet: %d runs, "
-                         "passed %d" % (len(busy), sum(x["ok"] for x in busy), len(quiet), sum(x["ok"] for x in quiet)))
+            facts.append("Started while the computer was busy: %s, passed %d; while it was quiet: %s, passed %d" % (
+                _n(len(busy), "run"), sum(x["ok"] for x in busy), _n(len(quiet), "run"), sum(x["ok"] for x in quiet)))
         if signed:
             facts.append("Failures that came with a sign Studio Lock saw: %d of %d (%s)" % (
                 len(signed), len(fails), ", ".join("%s %d" % (k.replace("_", " "), v) for k, v in signs.items())))
@@ -21995,6 +22106,7 @@ def insights_findings(rows, runs, rep, segs, capacity):
     for r in claims:
         if (_num(r.get("mem_gb")) or 0) >= FINDING_HEAVY_GB and proj_of(r):
             by_proj.setdefault(proj_of(r), []).append(_ts(r.get("time")))
+    tight = [(a, e) for a, e, cause, _, _ in segs if cause in ("memory", "room")]
     for proj, ts in by_proj.items():
         bursts, i = [], 0
         while i < len(ts):
@@ -22008,8 +22120,8 @@ def insights_findings(rows, runs, rep, segs, capacity):
                 i += 1
         if len(bursts) < 2:
             continue
-        waited = sum((min(e, b0 + 1800) - max(a, b0)) / 60 for b0, _ in bursts for a, e, cause, _, _ in segs
-                     if cause in ("memory", "room") and a < b0 + 1800 and e > b0)
+        waited = sum((min(e, b0 + 1800) - max(a, b0)) / 60 for b0, _ in bursts for a, e in tight
+                     if a < b0 + 1800 and e > b0)
         if waited < 10:
             continue
         add("heavy_bursts", proj, "%s; jobs then waited %s" % (_n(len(bursts), "burst"), _dur(waited)), waited,
@@ -22083,6 +22195,11 @@ def insights_findings(rows, runs, rep, segs, capacity):
 
 
 def insights_report(days=14):
+    with reading_once():
+        return _insights_report(days)
+
+
+def _insights_report(days):
     """The insights for the last `days` days, from this computer's history and machine rollup (run size also reads
     back to twice its recent window, for its earlier sweet spot)."""
     days = max(1, min(366, int(days)))
@@ -31159,6 +31276,10 @@ def shown_rows(rows):
 def owner_aliases():
     """{folder name: what to show instead} from config.json's optional "owner_aliases" (off unless set), applied only
     where owners are shown, never to who owns a job. Read again when the file changes."""
+    return _once(("aliases",), _owner_aliases)
+
+
+def _owner_aliases():
     p = config_path()
     try:
         key = (p, os.path.getmtime(p))
