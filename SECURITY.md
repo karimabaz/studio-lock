@@ -12,9 +12,12 @@ reach you privately. Every report is credited in the changelog unless you ask us
   phone's browser ("Open on your phone"), Studio Lock opens a second listener only on this computer's own private
   overlay network address (Tailscale), only after you paired a phone or clicked the button, and every request there
   needs a paired phone's key. Turn on Phone link to see Studio Lock in B7 Launcher: encrypted, on your own network,
-  and only with phones you pair. With neither, the only thing that listens is the dashboard, on 127.0.0.1.
-- **No accounts, no cloud, no telemetry.** Studio Lock never starts a network connection. It has no B7 server to talk
-  to and no relay.
+  and only with phones you pair. With neither, the only thing that listens is the dashboard, on 127.0.0.1. Both answer
+  private networks only, unless you turn on the override, "Connect directly over the internet (owner's switch)": see
+  "The owner's switch" below for what that exposes.
+- **No accounts, no cloud, no telemetry.** Studio Lock never starts a network connection, with one exception: only
+  while the owner's switch is on, it asks your own router (your computer's default gateway, nothing else) to let your
+  phone in. It has no B7 server to talk to and no relay, and looks nothing up on the internet.
 - **It never stops a job on its own**, and it never reads or stores agent tokens, API keys or model traffic. When a job
   doesn't say which model and effort it runs on, Studio Lock looks in the agent tool's own settings file (Codex's
   config.toml, Claude Code's settings.json, Antigravity CLI's settings.json) and keeps only those two fields; it never
@@ -48,7 +51,8 @@ normal command or by accident:
     load's, until it closes or reloads; a new page, a reload or a page process that started again asks again. With
     no desktop session at all, only the reorder console in your own terminal can grant it.
   - **Its own box every time, whatever the page may already do:** giving agents more room with the switch, Break the
-    glass, Restore, "Open on your phone" and "Pair a phone", turning Phone link on (it opens a port), stopping a
+    glass, Restore, "Open on your phone" and "Pair a phone", turning Phone link on (it opens a port), turning on the
+    direct connection over the internet (the owner's switch), stopping a
     program left running, moving an item to the Recycle Bin or Trash, stopping a running job, undoing setup, and linking
     or unlinking OpenClaw's plugin (which runs OpenClaw's own commands, shown in the box, and accepts nothing more). The switch's Undo may put back the looser mode that was on
     before its own switch only within a minute, and only while the mode files still hold exactly what that switch
@@ -69,7 +73,9 @@ normal command or by accident:
   Windows (no Bin on the drive, a network drive, a Bin that is off, no room, paths too long), asks only for the Recycle
   Bin, cancels the move if Windows reports it would delete for good, and says "Moved" only after seeing the item in the
   Bin.
-- Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`, removing a phone) is open to anyone.
+- Asking for less (`mode using` or `paused`, Phone link `off`, `phone forget`, removing a phone, the owner's switch off)
+  is open to anyone, and so is putting back Studio Lock's own missing shortcut from the page (a fixed file in a fixed
+  place; it never replaces something else). Taking one out still needs a page you granted.
 - Your settings (priorities.json) and Phone link's state (phones.json) are signed with person.key, a random key
   readable only by your user. A file edited by hand or by an agent's file tool is ignored, and `status` or
   `phone list` says so.
@@ -129,7 +135,7 @@ change from the page only on a page you granted with that box, exactly as the te
 
 "Open on your phone" shows the same dashboard in a phone's browser. In short:
 
-- **Only a private overlay network.** Studio Lock looks for this computer's own Tailscale address (an address in
+- **Only a private overlay network, unless you turn on the override (the owner's switch, below).** Studio Lock looks for this computer's own Tailscale address (an address in
   `fd7a:115c:a1e0::/48`, or in `100.64.0.0/10` only when the computer shows Tailscale's interface or IPv6 address and
   that address is the source of the route to Tailscale's own resolver, 100.100.100.100, and not also the default
   route's source, so a carrier's or hotspot's 100.x address is never used; found from the system's own address list
@@ -162,12 +168,81 @@ change from the page only on a page you granted with that box, exactly as the te
 - **Away from home:** works wherever your own Tailscale reaches, with no port forwarding and no B7 relay. The computer has to be
   on with the service or a dashboard page running.
 
+## The owner's switch: a direct connection over the internet
+
+It is your computer, so you can lift the private-network limit: "Connect directly over the internet (owner's switch)",
+under Your phone. It is off by default. We advise using something like Tailscale instead, because a direct connection from your phone's
+browser isn't encrypted. Phone link (B7 Launcher) stays encrypted either way.
+
+**What it exposes while it is on**
+
+- Anyone on the internet who finds the address and port can try to connect.
+- In a phone's browser the page travels as plain HTTP. The networks between your phone and your computer (a cafe's Wi-Fi,
+  the mobile provider, the internet providers) can read what the page shows: project and job names, agents, times,
+  history. They can also copy that phone's key, or change the page on its way.
+- Someone with a copied key can do what that phone can, until you remove the phone: see the dashboard, reorder the
+  line, switch to "I'm using it" or "Pause new jobs", and remove that phone. They can't give agents more room, break the
+  glass, change settings, pair another phone, run anything or read files.
+- Your router gives out your home's public address to whoever you show the QR code to.
+
+**What stays**
+
+- A phone still needs your Yes to pair, a code that works once and for minutes, and its own key on every request. There
+  is never an open page without a key.
+- Before that key is checked nothing says what the program or its version is: a visitor gets a plain page that names
+  nothing, errors without a server name, and no hint whether a code was close. A wrong code costs one look at a file and
+  is never written down, so guessing (256 random bits) or flooding doesn't use up your own phone's tries.
+- Only the exact public address and port, or this computer's own addresses, are accepted as the Host and the Origin:
+  never a name. A program on this computer is refused, as before, unless your router sends its request back in as if
+  it came from outside; it still has no key and no code.
+- Strangers share their own room: at most 32 browser connections without a key (8 per address), each closed after 10
+  seconds however slowly it sends; the oldest of the busiest address makes room. Phones with a key have 32 of their
+  own. Phone link keeps its limits (below), and takes at most 1,000 new connections in 10 seconds from
+  internet addresses no paired phone has used. A large enough flood can still fill your internet line.
+- Everything a phone sees is redacted, and what it may do is the same, on any network.
+
+**Who can turn it on and off**
+
+- On: only you, with its own Yes in a Studio Lock box that names your page's two words. That Yes never comes with any other
+  permission, and it also shows the first code. There is no command, setting, environment variable, config entry or MCP
+  tool that turns it on, and a paired phone can't.
+- It is kept in phones.json, signed with person.key: a file that was edited, or whose signature or key is missing, reads as off.
+- Off: anyone, at once, on the page or with `studio_lock phone direct off`. Connections from outside are closed and the
+  router is asked to forget the port. Break the glass turns it off too, and Restore doesn't turn it back on.
+- On, off and a changed public address each leave one line in audit.jsonl, without the address.
+
+**What it asks your router**
+
+- Only while the switch is on, and only while a phone is paired or a code shows. It talks to your computer's default
+  gateway and to no other address: PCP (RFC 6887), then NAT-PMP (RFC 6886), then UPnP IGD, for one port each for the
+  browser page and Phone link; for a public IPv6 address, a PCP or UPnP opening. The UPnP search is sent to the
+  gateway alone, and an answer that points anywhere else is ignored.
+- The port is asked for 10 minutes at a time and renewed about every 5, so a crash leaves nothing open for long (up to
+  2 hours on a router that gives longer than asked). A router that opens ports only for good isn't used.
+- A port someone else has (another computer, a rule you made) is never changed or removed.
+- Every answer is treated as hostile: size and time limits, each field checked, no XML document types or entities, no redirects.
+- The address must be really public. Behind a provider's shared address (carrier NAT) or a second router there is no
+  way in; the page says "Not connected" and shows no code.
+- Studio Lock believes the address its own router gives. A router someone else controls could give a wrong one, as it could
+  already redirect any of your traffic.
+
+**Limits to know**
+
+- When your public address changes, a phone paired in its browser is left behind: its page was at the old address. Show a
+  new code and pair again. Phone link phones connect again at home, or by Tailscale, but not at the new address.
+- At home on your own Wi-Fi, some routers don't let a phone use the public address. The browser page then opens only on
+  mobile data; Phone link also carries your home addresses, so it works.
+- On Windows, the firewall decides by program. If Python is already allowed (Phone link asks for the same), nothing new is
+  asked. If not, Windows shows its own question the first time a phone listener opens, and allowing it may need an
+  administrator; Studio Lock can't answer it and never asks for administrator rights. If Python was blocked there before,
+  the page says so.
+
 ## Phone link
 
 The full protocol is in [PHONE-LINK.md](PHONE-LINK.md). In short:
 
 - **Off by default.** Off, it opens no port and sends nothing. On, it listens on port 47823 (TCP, plus UDP for
-  discovery) and answers only your own networks' addresses: private ranges, link-local, loopback, unique local
+  discovery) and answers only your own networks' addresses, unless you turn on the override (the owner's switch, above): private ranges, link-local, loopback, unique local
   (including Tailscale's `fd7a:115c:a1e0::/48`), `100.64.0.0/10` only when this computer runs Tailscale (internet
   providers also use that range for carrier-grade NAT, shared with their other customers), and up to 16 ranges you add
   to config.json, each inside a private, link-local, shared or unique local range: config.json can never add a
@@ -206,4 +281,4 @@ The full protocol is in [PHONE-LINK.md](PHONE-LINK.md). In short:
   (counted per identity on an address several paired phones share). Discovery answers only a probe that proves a
   paired phone's key, once per nonce, at most 50 answers in 10 seconds, and never announces the computer.
 - **Away from home:** your own VPN (Tailscale works as is). There is no B7 relay. Don't forward the port on your
-  router; public addresses are refused anyway.
+  router; public addresses are refused anyway, unless you turn on the override (the owner's switch, above).

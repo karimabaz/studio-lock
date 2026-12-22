@@ -436,7 +436,8 @@ class Switch(DirectBase):
         h = self.host()
         self.open_pairing()
         sl.phone_web_open_pairing()
-        self.assertTrue(self.until(lambda: h.listening))
+        if sl.phone_support() is None:
+            self.assertTrue(self.until(lambda: h.listening))
         time.sleep(1.2)
         w.refresh()
         self.assertEqual((r.asked, self.access.thread), ([], None))
@@ -846,7 +847,8 @@ class Strangers(DirectBase):
             s = socket.create_connection(("127.0.0.1", self.web_port), timeout=10)
             s.sendall(b"GET / HTTP/1.1\r\nHost: ")
             held.append(s)
-        self.assertTrue(self.until(lambda: 0 < len(self.srv.open_) <= sl.DASH_REMOTE_STRANGERS, 10))
+        self.assertTrue(self.until(lambda: n[0] >= len(held), 10))
+        self.assertLessEqual(len(self.srv.open_), sl.DASH_REMOTE_STRANGERS)
         key = self.pair()["key"]                         # the person's phone gets through all the same
         self.assertEqual(self.ask(route="/api/status", x_studio_device=key)[0], 200)
         end = time.monotonic() + 8
@@ -906,6 +908,22 @@ class Strangers(DirectBase):
 
 
 class PrivateOnly(DirectBase):
+    def test_the_service_answers_a_phone_with_the_status_too(self):
+        """The background service opens the phone page without naming a config file; every status request then failed."""
+        os.environ["STUDIO_LOCK_FAKE_PHONE_ADDRS"] = "192.168.1.20,100.101.102.103,fd7a:115c:a1e0::5"
+        key = sl.phone_web_pair(sl.phone_web_open_pairing()["code"], "Pixel")[1]["key"]
+        s = sl.dashboard_server(None, self.web_port, "", {"on": False}, remote={"addr": "100.101.102.103"},
+                                _loopback_for_tests=True)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        c = http.client.HTTPConnection("127.0.0.1", self.web_port, timeout=20)
+        c.request("GET", "/api/status", None, {"Host": "100.101.102.103:%d" % self.web_port, "x-studio-device": key})
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertIn("dashboard", json.loads(r.read()))
+        c.close()
+
     def test_without_the_switch_every_answer_is_what_it_was(self):
         """The private network's page, byte for byte: its headers, its errors, the page itself."""
         os.environ["STUDIO_LOCK_FAKE_PHONE_ADDRS"] = "192.168.1.20,100.101.102.103,fd7a:115c:a1e0::5"

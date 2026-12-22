@@ -10308,7 +10308,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     import http.server
     import socketserver
     import urllib.parse
-    strict = bool(remote and remote.get("outside"))
+    strict, cfg_path = bool(remote and remote.get("outside")), config_path(cfg_path)   # (the service gives no path)
     if remote is not None:
         bind = "127.0.0.1" if _loopback_for_tests else remote["addr"]
         if not (_loopback_for_tests or strict and bind in PHONE_WEB_ANY and phone_outside() or phone_web_addr_ok(bind)):
@@ -11028,6 +11028,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     class Server(http.server.ThreadingHTTPServer):
         allow_reuse_address = not IS_WIN                # Windows: no other program may bind the page's port too
         address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+        request_queue_size = 128 if strict else 5       # a burst of strangers never fills the system's own queue
         open_, open_lock = {}, threading.Lock()         # strict: {socket: {"ip", "t", "key": a phone's key was shown}}
 
         def admit(self, request, ip):
@@ -12472,8 +12473,7 @@ def _fits_slots(text, templates):
 
 def shortcut_paths(plan, read=None):
     """(Python, studio_lock.py) that a shortcut of Studio Lock's own in this place names, or None."""
-    f = next((x for x in plan["files"] if IS_WIN or isinstance(x[1], str) and "exec" in x[1].lower() and
-              SHORTCUT_ARGS[plan["kind"]][0] in x[1]), (None,))[0]
+    f = next((x for x in plan["files"] if IS_WIN or isinstance(x[1], str) and " -I " in x[1]), (None,))[0]
     if IS_WIN:
         got = (read or _win_shortcut)("read", f) if f and os.path.lexists(f) else None
         m = re.match(r'^-I (?:"([^"\n]*)"|([^\s"]+)) ', got[1]) if got else None
@@ -27037,8 +27037,7 @@ def phone_web_view():
             "line": "See this page in your phone's browser, no app, over a direct connection to this computer." if direct
             else "See this page in your phone's browser, no app. It needs Tailscale on this computer and your phone "
                  "(one-time setup; click to see how)." if not addrs else
-            "Your paired phones open this page over your private Tailscale network (%s). Studio Lock listens there only, "
-            "never on your Wi-Fi or the internet." % addrs[0] if d["browsers"] else
+            "Your paired phones open this page over your private Tailscale network (%s). Studio Lock listens there only." % addrs[0] if d["browsers"] else
             "See this page in your phone's browser, no app, over your private Tailscale network. Studio Lock listens "
             "there only after you click.",
             "direct": {"on": st != "off", "state": st, "label": OUTSIDE_LABEL, "says": OUTSIDE_SAYS,
@@ -28462,8 +28461,8 @@ def phone_web_cli(cp):
         web.stop()
 
 
-PHONE_WEB_SETUP = ("No private network found on this computer, so Studio Lock won't open a link to it (it never "
-                   "opens one on your Wi-Fi or the internet). One-time setup: install Tailscale on this computer and "
+PHONE_WEB_SETUP = ("No private network found on this computer, so Studio Lock won't open a link to it (it opens "
+                   "none on your Wi-Fi or the internet unless you turn that on). One-time setup: install Tailscale on this computer and "
                    "on your phone and sign in to the same account on both (tailscale.com). Then try again.")
 
 
@@ -36503,7 +36502,7 @@ async function loadRules(force) {
     li.append(el("span", "n", "Watch only until a time"), right, el("span", "d", d.observe_until ? "Now until " + new Date(d.observe_until).toLocaleString() + ", then Studio Lock acts by itself." : "Studio Lock writes down what it would do and acts by itself from that time."));
     st.push(li);
   }
-  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => x === "on" ? phoneOn(m) : personDo({ do: "phone", op: x }, m)), el("span", "d", lastPhone && lastPhone.support ? lastPhone.support : "On: the phones you paired can see this computer, on your own network. Off: no port, nothing sent; paired phones are kept."));
+  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => x === "on" ? phoneOn(m) : personDo({ do: "phone", op: x }, m)), el("span", "d", lastPhone && lastPhone.support ? lastPhone.support : "On: the phones you paired can see this computer, encrypted. Off: no port, nothing sent; paired phones are kept."));
   st.push(ph);
   for (const [k, gb] of Object.entries(d.sizes || {})) { const li = el("li"), rm = el("button", null, "Remove"); rm.type = "button"; rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: ["size", k] }, m)); li.append(el("span", "n", "Size pinned for " + k + ": " + gb + " GB"), rm); st.push(li); }
   $("rules-settings").replaceChildren(...st);
@@ -36837,7 +36836,7 @@ function showPhone(p) {
   const pa = p.pairing || {};
   $("ph-link").hidden = REMOTE || !p.pairing;   /* no Phone link host in this page process */
   $("pair").hidden = !!p.support;   /* this Python can't: said here, before anything is asked */
-  $("phone-line").textContent = p.support ? p.support : p.on ? "On: answering " + p.phones + (p.phones === 1 ? " paired phone" : " paired phones") + " on your own network, encrypted." : "Off. Studio Lock opens no port and sends nothing until you pair a phone.";
+  $("phone-line").textContent = p.support ? p.support : p.on ? "On: answering " + p.phones + (p.phones === 1 ? " paired phone" : " paired phones") + ", encrypted." : "Off. Studio Lock opens no port and sends nothing until you pair a phone.";
   const st = pa.state;
   drawQr(st === "ready" ? pa.qr : null);
   if (p.web) showWeb(p.web);

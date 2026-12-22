@@ -21,6 +21,7 @@ from test_v4_m5_setup import tree_home  # noqa: E402
 from test_v4_reorder_click import Box  # noqa: E402
 from test_v4_sandboxes import SandboxSetupBase, sl  # noqa: E402
 os.environ["STUDIO_LOCK_TESTING"] = "1"
+REAL = sl.setup_shortcut, sl.setup_shortcut_undo            # (the sandboxes' base puts stand-ins in their place)
 
 
 def png_rows(data):
@@ -383,6 +384,175 @@ class SetupPage(SandboxSetupBase):
         self.assertNotIn("/api/setup", sl.DASH_REMOTE_GET)
         self.assertFalse({"/api/person", "/api/act"} & set(sl.DASH_REMOTE_POST))
         self.assertIn('id="setup-list"', sl.DASHBOARD_HTML)
+
+
+class Missing(SandboxSetupBase):
+    """The Overview's quiet line when a shortcut went missing, and shortcuts brought up to date by themselves
+    (Dec 21, 2026)."""
+    def setUp(self):
+        super().setUp()
+        for name, value in (("_win_shortcut", self.link), ("agent_here", lambda *a: None), ("SCRIPT_FILE", self.h("sl", "studio_lock.py")),
+                            ("setup_shortcut", REAL[0]), ("setup_shortcut_undo", REAL[1]), ("_which", lambda n: None)):
+            p = mock.patch.object(sl, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.dict(os.environ, {"APPDATA": self.h("AppData", "Roaming")})
+        p.start()
+        self.addCleanup(p.stop)
+        self.write(sl.SCRIPT_FILE, "# studio_lock\n")
+        os.makedirs(self.h("Desktop"), exist_ok=True)
+        self.port = free_port()
+        self.server = sl.dashboard_server(None, self.port, TOKEN, {"on": False}, sessions=sl.DashSessions())
+        import threading
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        p = mock.patch.object(sl, "ask_on_screen", side_effect=AssertionError("a box was asked for"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    call, session = SetupPage.call, SetupPage.session
+
+    @staticmethod
+    def link(action, p, target=None, args=None, style=7, icon=None, says=None):
+        """A Windows link's stand-in: a small JSON file."""
+        if action == "write":
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump([target, args, icon or ""], f)
+            return None
+        with open(p, encoding="utf-8") as f:
+            return tuple(json.load(f))
+
+    def says(self):
+        return self.call("/api/shortcuts")[1]["text"]
+
+    def files(self, which):
+        return [f for p in sl.shortcut_plans(which) for f, _, _ in p["files"]]
+
+    def gone(self, which):
+        for p in sl.shortcut_plans(which):
+            for f, _, _ in p["files"]:
+                os.remove(f)
+            if p.get("bundle"):
+                import shutil
+                shutil.rmtree(p["bundle"])
+
+    def press(self, op, session=None):
+        return self.call("/api/shortcuts", {"op": op}, session or self.session())
+
+    def test_the_line_names_what_is_missing_and_one_click_puts_it_back(self):
+        entry = sl.SHORTCUT_MISSING["menu"]
+        self.assertEqual(self.says(), "Your Studio Lock desktop icon and %s are missing." % entry)
+        code, got = self.press("add")
+        self.assertEqual(code, 200, got)
+        self.assertTrue(all(os.path.isfile(f) for f in self.files(None)))
+        self.assertIsNone(self.says())                      # there: nothing shows
+        self.gone("desktop")
+        self.assertEqual(self.says(), "Your Studio Lock desktop icon is missing.")
+        self.assertEqual(self.press("add"), (200, {"done": "The Desktop icon is there now."}))
+        self.gone("menu")
+        self.assertEqual(self.says(), "Your Studio Lock %s is missing." % entry)
+        self.assertEqual(self.press("add")[0], 200)
+        self.assertIsNone(self.says())
+
+    def test_only_an_open_page_and_only_adding(self):
+        for body in ({"op": "remove"}, {"op": "add", "which": "menu"}, {"op": "add", "path": "/x"}, {}, [], {"op": None}):
+            self.assertEqual(self.call("/api/shortcuts", body, self.session())[0], 400, body)
+        self.assertEqual(self.call("/api/shortcuts", {"op": "add"})[0], 400)            # no page session
+        self.assertEqual(self.call("/api/shortcuts", {"op": "add"}, "made-up")[0], 400)
+        self.assertFalse([f for f in self.files(None) if os.path.lexists(f)])
+        self.assertEqual(self.call("/api/person", {"do": "shortcuts", "op": "remove", "which": "desktop"},
+                                   self.session())[0], 403)                             # removing: as before
+        self.assertNotIn("/api/shortcuts", sl.DASH_REMOTE_GET + sl.DASH_REMOTE_POST)    # never on a phone
+        import urllib.error
+        import urllib.request
+        with self.assertRaises(urllib.error.HTTPError):                                 # nor without the page's key
+            urllib.request.urlopen("http://127.0.0.1:%d/api/shortcuts" % self.port, timeout=10)
+
+    def test_no_thanks_is_for_good_until_it_is_there_again(self):
+        self.assertEqual(self.press("hide")[0], 200)
+        self.assertIsNone(self.says())
+        self.assertFalse([f for f in self.files(None) if os.path.lexists(f)])
+        self.assertEqual(sl._run_quiet(sl.shortcuts_change, "add", "desktop")[0], 0)    # from Settings, later
+        self.assertIsNone(self.says())
+        self.gone("desktop")
+        self.assertEqual(self.says(), "Your Studio Lock desktop icon is missing.")      # the menu's No thanks stays
+
+    def test_taking_it_out_on_the_page_counts_as_no_thanks(self):
+        self.press("add")
+        self.assertEqual(sl._run_quiet(sl.shortcuts_change, "remove", "desktop")[0], 0)
+        self.assertFalse([f for f in self.files("desktop") if os.path.lexists(f)])
+        self.assertIsNone(self.says())
+        self.gone("menu")
+        self.assertEqual(self.says(), "Your Studio Lock %s is missing." % sl.SHORTCUT_MISSING["menu"])
+        ok, _ = sl.undo_setup()
+        self.assertIsNone(self.says())
+
+    def test_something_else_with_its_name_is_left_alone(self):
+        f = self.files("desktop")[-1]
+        self.press("add")
+        self.gone("desktop")
+        self.assertIn("desktop icon", self.says())
+        self.write(f, '["C:\\\\cat.exe", "", ""]' if sl.IS_WIN else "mine\n")          # it came meanwhile
+        with mock.patch.object(sl, "shortcuts_missing", lambda: ["desktop"]):
+            code, got = self.press("add")
+        self.assertEqual(code, 409)
+        self.assertIn("isn't Studio Lock's", got["error"])
+        with open(f, encoding="utf-8") as fh:
+            self.assertRegex(fh.read(), "mine|cat")
+        self.assertIsNone(self.says())                      # not missing: something is there
+
+    def test_no_desktop_no_line_about_one(self):
+        os.rmdir(self.h("Desktop"))
+        self.assertEqual(self.says(), "Your Studio Lock %s is missing." % sl.SHORTCUT_MISSING["menu"])
+
+    def test_an_older_one_of_ours_is_brought_up_to_date_as_the_page_opens(self):
+        """Its icon and a moved file; never one that opens another copy that is still there."""
+        here = sl.shortcut_plan("desktop")
+        old = sl.shortcut_plan("desktop", script=self.h("gone", "studio_lock.py"))
+        sl.shortcut_write(old)
+        self.assertEqual(sl.shortcut_state(here), "stale")
+        self.says()
+        self.assertEqual(sl.shortcut_state(here), "installed")
+        self.write(self.h("copy", "studio_lock.py"), "# another copy, still there\n")
+        sl.shortcut_write(sl.shortcut_plan("desktop", script=self.h("copy", "studio_lock.py")))
+        self.says()
+        self.assertEqual(sl.shortcut_state(here), "stale")   # someone's choice: not ours to change
+        self.assertEqual(sl.shortcut_paths(here)[1], self.h("copy", "studio_lock.py"))
+        py = self.h("py", "pythonw.exe" if sl.IS_WIN else "python3")
+        self.write(py, "")
+        sl.shortcut_write(sl.shortcut_plan("desktop", py=py))
+        self.says()
+        self.assertEqual(sl.shortcut_paths(here)[0], py)   # its own Python works: kept
+
+    def test_the_one_made_by_hand_on_windows(self):
+        """pythonw.exe -I "<path>\\studio_lock.py" dashboard --open, with studio_lock.ico beside the script."""
+        script = sl.SCRIPT_FILE
+        py = self.h("Python312", "pythonw.exe")
+        self.write(py, "")
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "windowless_python", lambda: py), \
+                mock.patch.object(sl.os.path, "normcase", lambda x: x.lower().replace("/", "\\")):
+            plan = sl.shortcut_plan("desktop")
+            f = plan["files"][0][0]
+            self.assertTrue(f.endswith("Studio Lock.lnk"))
+            self.link("write", f, py, '-I "%s" dashboard --open' % script, icon=os.path.join(os.path.dirname(script),
+                                                                                             "studio_lock.ico"))
+            self.assertEqual(sl.shortcut_state(plan), "stale")
+            self.assertEqual(sl.shortcut_paths(plan), (py, script))
+            self.assertIn("desktop", sl.shortcuts_refresh())
+            self.assertEqual(sl.shortcut_state(plan), "installed")
+            self.assertEqual(self.link("read", f), (py, plan["windows"][1], plan["icon"][0]))
+            self.assertEqual(sl.shortcuts_refresh(), [])                    # once
+            self.link("write", f, py, '-I "%s" dashboard --open' % script + " --port 1", icon="")
+            self.assertEqual(sl.shortcuts_refresh(), [])                    # changed by the person: theirs
+            self.assertEqual(self.link("read", f)[1][-1], "1")
+
+    def test_the_page_asks_as_it_loads_and_comes_back_not_on_every_refresh(self):
+        page = sl.DASHBOARD_HTML
+        self.assertIn('if (!document.hidden) { tick(); checkIcon(); }', page)
+        self.assertEqual(page.count("checkIcon()"), 4)      # its own definition, on load, on return, after a click
+        self.assertIn("if (REMOTE) return;", page[page.index("async function checkIcon"):][:160])
+        self.assertLess(page.index('id="sc-note"'), page.index('id="ov"'))     # near the top of Overview
 
 
 del ShortcutBase                                            # its own tests run in its own file

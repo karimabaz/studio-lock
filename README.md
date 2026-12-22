@@ -4,7 +4,7 @@
 <p align="center"><sub>by B7</sub></p>
 
 <p align="center"><b>Run several AI coding agents on one computer without them fighting for memory, choking the machine, or grabbing the same test phone.</b><br>
-Free and open source. One Python file. No account, no telemetry: nothing is sent anywhere.</p>
+Free and open source. One Python file. No account, no telemetry: nothing is sent to us or anyone else.</p>
 
 <p align="center">
   <a href="#install-in-three-steps"><b>Install in three steps</b></a> &nbsp;·&nbsp;
@@ -134,6 +134,10 @@ starts the background service for your login only and adds the shortcuts. `setup
 - **History:** every job and decision, filtered, 50 to a page, with "Export everything".
 
 Your phone's browser can open the same page over your own Tailscale network, at home or away ("Open on your phone").
+Phones reach Studio Lock on private networks only, unless you turn on the override: "Connect directly over the internet
+(owner's switch)" is off by default, and we advise using something like Tailscale instead, because a direct connection
+from your phone's browser isn't encrypted. Only while that switch is on does Studio Lock talk to your router (and to nothing
+else) to let your phone in; [SECURITY.md](SECURITY.md) says what it exposes.
 Take your time with the code: while its panel is open, a fresh one appears before the old one ends. Where no box
 can open (a computer with no desktop session: a headless machine, or only SSH), the page says so and shows the command
 to run instead. More in [DASHBOARD.md](DASHBOARD.md).

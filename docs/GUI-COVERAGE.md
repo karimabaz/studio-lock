@@ -34,6 +34,8 @@ through the page, its API or the commands.
 | Pin a waiting job's memory | `priority set size NAME GB` | Your rules and settings: Pin size (and Remove) | Granted |
 | A device or tool: down, working, add, remove | `down`, `up`, `add`, `remove` | Your rules and settings: Devices and tools | Granted |
 | Phone link on | `phone on` | Your rules and settings: Phone link | The box, each time (it opens a port) |
+| Connect directly over the internet, on (the owner's switch) | (none: only the page) | Overview, Your phone | The box, each time; it also shows the first code |
+| Connect directly over the internet, off | `phone direct off` | Overview, Your phone | None needed (asks for less) |
 | Phone link off | `phone off` | Your rules and settings: Phone link | Granted (anyone may ask for less from the terminal) |
 | Stop a program left running (cleanup) | the program's own command | Insights, Left running: Stop it (only programs Studio Lock lists as left behind; never a booked or running job's process) | The box, each time, naming the program |
 | Free disk space (cleanup) | delete it yourself | Insights, Space you could get back: Move to Recycle Bin (Trash on macOS and Linux); never deleted for good: an item the trash can't keep (no Bin on the drive, too big, a network drive) is refused and left as it is, and "Moved" is said only once it was seen there. Items with their tool's own removal command (caches, worktrees, models) show that command to copy instead, and a model's manifest or the folder looked in is never moved | The box, each time, naming the item |
@@ -49,6 +51,7 @@ through the page, its API or the commands.
 | Restore after a lockdown | `restore` | Restore, in the red banner | The box, each time |
 | The Start menu entry (Applications, applications menu) | `setup` | Your rules and settings, Setup on this computer: Add, Fix or Remove | Granted |
 | The desktop icon | `setup` | Your rules and settings, Setup on this computer: Add, Fix or Remove | Granted |
+| Put back a missing icon or entry | `setup` | Overview, the line at the top: Put it back, or No thanks | None needed (only adds Studio Lock's own) |
 | Undo setup | `setup --undo` | Your rules and settings, Setup on this computer: Undo setup | The box, each time, naming the agent tools |
 | Link or unlink OpenClaw's plugin | `openclaw plugins install --link`, `enable`, `uninstall` | Your rules and settings, Setup on this computer (shown when setup made the plugin) | The box, each time, showing the commands |
 | A phone's browser | `phone web` | Overview, Your phone: Open on your phone (works on any Python 3.8 or newer) | The box, each time; fresh codes follow on that Yes while the panel is open |

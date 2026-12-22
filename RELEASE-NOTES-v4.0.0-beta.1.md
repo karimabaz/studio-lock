@@ -106,6 +106,14 @@ home or away, no app needed. Without Tailscale it explains the setup instead and
 on you: while the panel is open, a fresh one appears before the old one ends. Each code works once, and all of it ends
 when you close the panel, leave the page or a phone pairs.
 
+It is your computer, so there is also an owner's switch: "Connect directly over the internet". It is off by default. We
+advise using something like Tailscale instead, because a direct connection from your phone's browser isn't encrypted. Turn
+it on, click Yes, and the code appears: Studio Lock asks your router for the way in by itself. If your connection doesn't
+allow it, the page says so. SECURITY.md says what it exposes. No real router was part of our tests, only stand-ins, so
+please tell us how yours does.
+
+If the desktop icon or the Start menu entry goes missing, one line on the Overview offers to put it back.
+
 The switch at the top asks first. "I'm using it" and "Pause new jobs" ask on the page; going back to "Share it" gives
 agents more room, so it asks with the box on your screen. Break the glass (stop every job Studio Lock started and
 empty the line) and Restore ask with the box every time.
@@ -301,14 +309,15 @@ anywhere, so read anything you paste first and share only what you're comfortabl
 
 ## Privacy
 
-- **No account, no cloud, no telemetry.** Studio Lock never starts a network connection. There is no B7 server and no
-  relay.
+- **No account, no cloud, no telemetry.** Studio Lock never starts a network connection, except to your own router while the
+  owner's switch ("Connect directly over the internet") is on. There is no B7 server and no relay.
 - **The dashboard listens only on 127.0.0.1**, and every request needs the page's key. Its port opens the first time
   someone asks for the dashboard and then stays open while Studio Lock runs, unless you pick "Close the dashboard when
   I'm not using it" in Customize.
-- **The phone's browser view** listens only on this computer's private Tailscale address, only after you pair a phone
+- **The phone's browser view** listens only on this computer's private Tailscale address (unless you turn on the
+  override, the owner's switch), only after you pair a phone
   or press the button, and every request needs that phone's own key. Away from home it travels over your own Tailscale. **Phone link** is off until you turn it on,
-  answers only your own networks' addresses, and is encrypted with a key only your paired phone and your computer have.
+  answers only your own networks' addresses (unless you turn on the override), and is encrypted with a key only your paired phone and your computer have.
 - **It never reads or stores agent tokens, API keys or model traffic.** The route hook reads only the command, never
   the prompt, chat or transcript some tools send along with it. Job names and commands it keeps are redacted
   (anything that looks like a token, password or key becomes `***`).

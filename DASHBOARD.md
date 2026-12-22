@@ -120,6 +120,10 @@ Choices saved before the four tabs get their new names by themselves):
   line's mode. These are the same as the `priority`, `guard`, `observe`, `width`, `presence` and `intake` commands,
   saved, logged and audited the same way; the page's first change asks with the box (as reordering does). Turning
   Phone link on opens a port, so it asks its own box every time; Off needs only the page's Yes.
+- **A missing shortcut:** when Studio Lock's desktop icon or Start menu entry is gone, one line at the top of Overview says so,
+  with **Put it back** (one click, no box: it only writes Studio Lock's own shortcut) and **No thanks** (hides the line for good on
+  this computer; so does taking it out with Remove). It shows only on this computer's own page. An older shortcut of Studio
+  Lock's own is brought up to date by itself when the page opens.
 - **Setup on this computer:** at the end of the same panel. It shows whether the Start menu entry (Applications, or the
   applications menu) and the desktop icon exist, with Add or Remove, or Fix when Python or `studio_lock.py` moved. Remove
   takes only what is exactly Studio Lock's own. It also names the agent tools Studio Lock is set up for, with **Undo
@@ -160,6 +164,11 @@ Choices saved before the four tabs get their new names by themselves):
   your phone's browser opens this page over your own Tailscale network, at home or away. No app, and any Python 3.8 or
   newer will do. While the panel is open a fresh code appears before the old one ends, so there is no hurry; each code
   works once, for 5 minutes at most. Close, leaving the page, or a phone that pairs ends it.
+- **Connect directly over the internet (owner's switch):** off by default. We advise using something like Tailscale
+  instead, because a direct connection from your phone's browser isn't encrypted. Turning it on asks one Yes in a Studio
+  Lock box; Studio Lock then asks your router for a way in by itself and the code to scan appears, with nothing to set up. After that,
+  "Open on your phone" and "Pair a phone" show codes that work from anywhere. If your connection doesn't allow it, the
+  switch says "Not connected" and no code shows. Off works at once. What it exposes: [SECURITY.md](SECURITY.md), "The owner's switch".
 - **Phone link:** off, or on with how many phones are paired. It needs Python 3.13 or newer: on an older one the page says
   so at once, asks nothing, and points to "Open on your phone". "Pair a phone" opens a Studio Lock box on your screen
   that names the two words the page shows (for example "blue owl"), so you can tell which page asked. Only after Yes
@@ -202,12 +211,13 @@ an agent running as you, which can edit your files. These checks keep honest age
 visible in the History tab and `audit.jsonl`; they are not a wall against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
-Nothing sent anywhere. The page listens only on this computer (127.0.0.1), from when someone asks for it while Studio
+Nothing sent anywhere, except to your own router while the owner's switch is on. The page listens only on this computer (127.0.0.1), from when someone asks for it while Studio
 Lock runs (or until unused for the time you chose in Customize); the background service opens no port of its own, except one: once you pair a phone's browser
 ("Open on your phone"), the service or the page also serves the page on this computer's private Tailscale address
-only, port 47824, to paired phones only (each request needs that phone's key; see SECURITY.md). Turn on Phone
+only (unless you turn on the override, the owner's switch), port 47824, to paired phones only (each request needs that phone's key; see SECURITY.md). Turn on Phone
 link to see Studio Lock in B7 Launcher: encrypted, on your own network, and only with phones you pair. While the
-dashboard or the service runs it also answers paired phones (on port 47823, only from your own network's addresses);
+dashboard or the service runs it also answers paired phones (on port 47823, only from your own network's addresses
+unless you turn on the override);
 with Phone link off nothing listens but the page itself, and only while it is open.
 The phone protocol is in [PHONE-LINK.md](PHONE-LINK.md).
 

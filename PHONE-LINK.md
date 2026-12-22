@@ -15,9 +15,10 @@ browser over your private Tailscale network, with no protocol to implement: see 
   with a Studio Lock box on their own screen (or, where no box can open, for a word typed back at the terminal where the
   dashboard was started). Both are refused inside an agent.
 - **Only listening, never calling out.** No relay, no cloud, no B7 server, no account. Studio Lock answers
-  connections and discovery probes; it never starts a connection.
-- **Your own network only.** It answers addresses on your own networks (below) and closes anything else before
-  reading a byte.
+  connections and discovery probes; it never starts a connection, except to the person's own router while the owner's
+  switch is on (below).
+- **Your own network only, unless you turn on the override.** It answers addresses on your own networks (below) and
+  closes anything else before reading a byte. The owner's switch on the dashboard lifts that limit: see "The owner's switch".
 - **Encrypted, for phones you paired.** TLS with a pre-shared key that only that phone and that computer have.
 - **Never more than the report.** A phone reads the same document as `studio_lock report`, with every text in it
   redacted the way the report is. Studio Lock never has agent tokens, API keys or model traffic, so it can't send them.
@@ -69,7 +70,7 @@ doesn't know, and must refuse a URI whose `v` it doesn't support.
 | `v` | decimal integer, `1` | Protocol version. Refuse anything else (tell the person to update the app). |
 | `id` | exactly 32 lowercase hex characters (`[0-9a-f]{32}`) | The computer's lasting id, the report's `machine.id`. Group and remember computers by it. |
 | `n` | percent-encoded UTF-8 (RFC 3986, every byte outside `A-Z a-z 0-9 - . _ ~` encoded, a space as `%20`), at most 64 characters encoded | The computer's name to show (`machine.name`). Display only; may be cut short. |
-| `h` | comma-separated list of 0 to 8 addresses, no spaces | Addresses to try, in this order: home network IPv4, then Tailscale (or another VPN range from config) IPv4, then IPv6. IPv4 in dotted decimal (`192.168.1.20`). IPv6 in RFC 5952 compressed form, **without brackets** and without a zone (`fd7a:115c:a1e0::5`). Link-local and loopback addresses are never listed. May be empty (then the person types an address). |
+| `h` | comma-separated list of 0 to 8 addresses, no spaces | Addresses to try, in this order: home network IPv4, then Tailscale (or another VPN range from config) IPv4, then IPv6, and last, only while the owner's switch is on and the router let it in, one public IPv4 or IPv6 address. IPv4 in dotted decimal (`192.168.1.20`). IPv6 in RFC 5952 compressed form, **without brackets** and without a zone (`fd7a:115c:a1e0::5`). Link-local and loopback addresses are never listed. May be empty (then the person types an address). |
 | `p` | decimal integer, 1024 to 65535 | TCP port for the link and UDP port for discovery. Default 47823. |
 | `s` | base64url (RFC 4648 section 5) **without padding**, exactly 43 characters | The 32-byte pairing secret. Use it once, as the TLS-PSK key of the pairing connection, then forget it. |
 | `i` | `slp1:p:` followed by exactly 16 lowercase hex characters | The TLS-PSK identity of the pairing connection, used as is. |
@@ -256,7 +257,8 @@ Try, in order, each with a short timeout (2 to 3 seconds) and stop at the first 
 1. The address that worked last time.
 2. On the home Wi-Fi: the home network addresses from the QR code. Away from home (mobile data, other Wi-Fi):
    the Tailscale addresses first (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
-3. The other addresses from the QR code.
+3. The other addresses from the QR code. The last one may be a public address (the owner's switch, below); the same
+   handshake protects it, so an app needs no special case, and must not refuse it.
 4. Discovery (below), on the home Wi-Fi only.
 
 **Discovery** finds the computer after its home network address changed. It works only on the local network
@@ -281,7 +283,7 @@ tries each paired phone's key.
 Studio Lock listens on every interface while Phone link is on, but answers only these source addresses:
 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `127.0.0.0/8`, `::1`, `fc00::/7` (includes
 Tailscale's `fd7a:115c:a1e0::/48`), `fe80::/10`, and `100.64.0.0/10` only when this computer runs Tailscale. Anything
-else is closed before a byte is read.
+else is closed before a byte is read, unless the owner's switch is on (below).
 
 What `100.64.0.0/10` means: it is Tailscale's address range, but it is also the "shared address space" internet
 providers use for carrier-grade NAT, where other customers of the same provider can have addresses in it. So Studio
@@ -302,7 +304,23 @@ Each range must lie inside a private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.
 (`100.64.0.0/10`) or unique local (`fc00::/7`) range; anything public (any range the internet routes, including
 `0.0.0.0/0`) is ignored, and at most 16 ranges count. So config.json can never open Phone link to the internet. The
 person can also put the VPN address in the code with `studio_lock phone pair --host 10.147.17.5`. Never forward the
-port on your router: public addresses are refused anyway, and there is nothing to gain.
+port on your router: public addresses are refused anyway, unless you turn on the override below, which asks the router
+by itself.
+
+### The owner's switch
+
+"Connect directly over the internet (owner's switch)", under Your phone on the dashboard, is off by default and only the
+person turns it on, with its own Yes in a Studio Lock box. We advise using something like Tailscale instead. While it is on:
+
+- Studio Lock asks the router for TCP port `p` (PCP, NAT-PMP or UPnP, 10 minutes at a time, renewed) and puts the public address
+  last in `h`. If the router can't give exactly that port, or has no public address, `h` is as always.
+- Connections from outside the networks above get as far as the TLS handshake. Everything here stays: a paired phone's key,
+  codes that work once, the limits, revocation. Discovery probes from outside are never answered.
+- Turning it off closes outside connections at once, without "revoked": the phone keeps its key and connects again
+  from a private network.
+- A changed public address isn't told to paired phones. They still connect at home and by Tailscale.
+
+What it exposes is in [SECURITY.md](SECURITY.md), "The owner's switch".
 
 What Studio Lock can and can't tell: Python's standard library can't tell which network interface is public, so
 Studio Lock judges each connection by its source address, not by the interface it came in on. On a network you share
