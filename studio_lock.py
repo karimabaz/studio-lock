@@ -13003,6 +13003,9 @@ def _forward_signals(pid):
             pass
 
 
+JOB_NICE = 10       # Linux and Mac: with 5, crowded jobs left a busy program of the person's half a core (docs/CORES.md)
+
+
 def _job_preexec(own_group=False):
     """POSIX, in the job's process just before it starts: lower priority, the caller's own umask, and (for an agent's
     call) its own process group."""
@@ -13013,7 +13016,7 @@ def _job_preexec(own_group=False):
             os.setpgid(0, 0)
         except OSError:
             pass
-    os.nice(5)
+    os.nice(JOB_NICE)
 
 
 def safe_output():
@@ -14693,30 +14696,26 @@ def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
     """The job's learned memory peak if it ran `width` cores wide, or None: from the most specific match with 3 or
     more runs (as learned_v4), each run's peak scaled by `width` over the width it ran at (its history row's
     "width"; a run recorded without one is taken as run at `old_width`, the width the old rule gives it now: the
-    cores divided by the jobs running), then learned_v4's quantile and margin. Once it has run at least `width` wide,
-    a narrower run counts for no more than the highest peak measured there (docs/CORES.md)."""
+    cores divided by the jobs running), then learned_v4's quantile and margin. Once it has run at least `width` wide
+    twice or more, a narrower run is multiplied up to no more than the highest peak measured there. No run ever counts
+    for less than its own peak (docs/CORES.md)."""
     learn = learned_stats().get("learn", {})
     for key in learn_keys(owner, task_type, job, cmd_key):
         rows = [r for r in learn.get(key, []) if r[0] is not None and len(r) > 9 and r[9]][-10:]
         if len(rows) < 3:                               # only runs that recorded their width: a run without one may
             continue                                    # have run narrower than today's divided width (Dec 18 review)
-        seen = max([float(r[0]) for r in rows if r[9] >= width] or [float("inf")])
-        mems = [min(seen, float(r[0]) * width / float(r[9])) for r in rows]
+        wide = [float(r[0]) for r in rows if r[9] >= width]
+        seen = max(wide) if len(wide) >= 2 else float("inf")   # one run may have had nothing to do
+        mems = [max(float(r[0]), min(seen, float(r[0]) * width / float(r[9]))) for r in rows]
         return max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2)
     return None
 
 
-FIRST_GUESS_SHARE = 0.25        # docs/CORES.md; the memory floor and the memory guard stay the safety net
-
-
 def type_default(task_type, m):
-    """A type's default (cores, memory GB, graphics), scaled down on machines with 16 GB or less; without graphics,
-    at most FIRST_GUESS_SHARE of the memory, so a small computer's first day doesn't run one job at a time."""
+    """A type's default (cores, memory GB, graphics), scaled down on machines with 16 GB or less."""
     cpu, mem, gpu = TYPES.get(task_type, TYPES["other"])
     if m["memory_gb"] <= 16:
         mem = max(1.0, round(mem * m["memory_gb"] / 16, 1))
-    if not gpu:
-        mem = min(mem, max(1.0, round(FIRST_GUESS_SHARE * m["memory_gb"], 1)))
     return cpu, mem, gpu
 
 
@@ -24302,10 +24301,10 @@ def disk_items(roots=(), unused_days=30):
 
 # ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
 # Most tools start one worker per processor thread, so five agents' jobs each try to take the whole computer. A gated
-# owner's job gets every core and the operating system shares them (jobs run below normal priority, so the person's
-# apps still come first): tools read these settings once, at start, so a job narrowed by a crowd would keep its few
-# cores after the crowd is gone (docs/CORES.md, Dec 22, 2026). Only a job whose learned peak at full width doesn't fit
-# the memory gets the cores divided by the jobs running. Settings these tools already read by themselves carry the
+# owner's job is sized when it starts, because tools read these settings once: every core when it runs alone, or when
+# its learned peak at that width fits what it booked or the memory free now; otherwise the cores divided by the jobs
+# running (so always for a job never seen before that starts in a crowd: docs/CORES.md). None are kept aside: jobs run
+# below normal priority, so the person's apps still come first. Settings these tools already read by themselves carry the
 # width. Only defaults: a variable the caller set is left
 # alone, the command line is never touched, every setting is shown in the job's own output, and `width off` turns it
 # all off. The make jobserver is one pool for the whole computer: a named pipe (fifo) in Studio Lock's folder on
@@ -24475,7 +24474,7 @@ def job_width(cfg, h, command=None):
     # else this process's logical processors (usable_cores). Full width and the divided width use that one count, so
     # "every core" never means logical processors on one path and physical cores on the other.
     divided = max(1, m["cores"] // n)                   # the cores spread over the jobs running now
-    width, full_by_room = m["cores"], False             # every core; narrower only for memory
+    width, full_by_room = m["cores"], False             # every core, unless its memory isn't known to fit
     if b is not None and divided < m["cores"]:
         fits_full = False
         try:
@@ -24501,15 +24500,12 @@ def job_width(cfg, h, command=None):
 
 
 def width_booked(h, width, old_width):
-    """True when the memory this job was just let in with covers it `width` cores wide: its learned peak at that width
-    (learned_peak_at), or, with nothing learned at all, its booking is the guess for any width. Free memory isn't
-    read a second time: a job that waited for memory starts just as it fits, so a second reading was a coin toss that
-    narrowed some jobs for their whole run. Peaks learned only from runs without a recorded width say nothing about
-    this width: False."""
+    """True when the memory this job was just let in with covers its learned peak at `width` cores (learned_peak_at).
+    Free memory isn't read a second time for it: a job that waited for memory starts just as it fits, so a second
+    reading was a coin toss that narrowed some jobs for their whole run. Nothing learned: False, whatever its agent
+    claimed. A guess is no proof that every core fits, so a first-time job in a crowd is still divided (docs/CORES.md)."""
     need = learned_peak_at(h.get("owner"), h.get("type"), h.get("job"), h.get("cmd_key"), width, old_width)
-    if need is None:
-        return learned_v4(h.get("owner"), h.get("type"), h.get("job"), h.get("cmd_key")) is None
-    return need <= float(h.get("mem_gb") or 0) + 1e-9
+    return need is not None and need <= float(h.get("mem_gb") or 0) + 1e-9
 
 
 def width_room_fits(m, b, h, width, old_width):
@@ -33943,9 +33939,9 @@ BENCH_SPEC = {
         "with: each job asks Studio Lock for a turn when it arrives (declaring its cores and its memory plus a "
         "quarter GB), then again every 4 seconds (the background service's turn pass); when booked it starts "
         "below normal priority with the worker count Studio Lock's right-sizing gives (short jobs: one)",
-        "with: Studio Lock's real default rules (never slower, Dec 17, 2026): no cores kept aside, every job "
-        "gets every core and the system shares them (Dec 22, 2026); a job waits only when starting it would leave memory or the commit limit "
-        "below the floor (10% of the memory or 4 GB, the larger, plus a spike margin), or, with the person at the "
+        "with: Studio Lock's real default rules: no cores kept aside; the cores are divided by the jobs "
+        "running when a job starts (nothing is learned about the mock jobs; a job it has measured gets every core when "
+        "its peak fits); a job waits only when starting it would leave memory or the commit limit below the floor (10% of the memory or 4 GB, the larger, plus a spike margin), or, with the person at the "
         "desk, while the processor or disk has been saturated for 10 seconds; on a board of the bench's own",
         "presence: the with arm runs twice, once with the person simulated away and once at the desk (a moving "
         "mouse never changes the result)",
@@ -34338,11 +34334,10 @@ def _bench_priority(up):
 
 
 def _bench_lower(pid):
-    """POSIX: a "with" mock 5 steps lower in priority than it started (it inherits the bench's), as `run` starts a job
-    (os.nice(5) in the job's process). Never an absolute nice 5: from a bench started at -10 (a macOS runner) that is
-    15 steps, more than a job gets."""
+    """POSIX: a "with" mock JOB_NICE steps lower in priority than it started (it inherits the bench's), as `run` starts
+    a job. Never an absolute nice value: from a bench started at -10 (a macOS runner) that is more than a job gets."""
     try:
-        os.setpriority(os.PRIO_PROCESS, pid, min(19, os.getpriority(os.PRIO_PROCESS, pid) + 5))
+        os.setpriority(os.PRIO_PROCESS, pid, min(19, os.getpriority(os.PRIO_PROCESS, pid) + JOB_NICE))
     except (OSError, AttributeError):
         pass
 
@@ -35157,8 +35152,8 @@ def bench_method(res):
     back = " ".join(reversed(order.split()))
     return ("The same %d mock jobs (%s), seed %s, %d round%s per arm, in mirrored order (%s, then %s) so each arm "
             "gets the same share of warm starts. Without: every job starts on arrival using every core at normal "
-            "priority. With: Studio Lock's real default rules (never slower): no cores kept aside, every core shared "
-            "over the running jobs at below-normal priority; a job waits only when memory or the commit limit would "
+            "priority. With: Studio Lock's real default rules: no cores kept aside, the cores divided by the jobs "
+            "running when a job starts, below-normal priority; a job waits only when memory or the commit limit would "
             "fall below the floor, or, with you at the desk, while the processor or disk has been saturated for 10 "
             "seconds. Mock jobs, not real agents; graphics load, disk and network not simulated; default settings, "
             "not yours; one computer." % (len(spec["jobs"]), mix, spec["seed"], rounds, "" if rounds == 1 else "s",
@@ -35882,7 +35877,7 @@ def main(argv=None):
         p.add_argument("--type", dest="task_type", choices=sorted(TYPES), default=None if zero else "other",
                        help="the kind of job" + (" (default: worked out from the command)" if zero else ""))
         p.add_argument("--cpu", type=_count(int, "--cpu", 1), help="cores, if the job needs more than its type's "
-                       "default")
+                       "default: what it is counted as (2 or fewer is a light job), not a limit on what it may use")
         p.add_argument("--mem", type=_count(float, "--mem", 0.0), help="memory in GB, if the job needs more than its "
                        "type's default")
         p.add_argument("--gpu", action="store_true", help="the job needs the graphics card")
@@ -36118,7 +36113,7 @@ def main(argv=None):
                         "result card to share (the person starts it; confirmed at your terminal)",
                         description="Runs one fixed, documented mock workload (build-like, test-like, AI-model-like "
                         "and short jobs) without Studio Lock (every job starts at once, sized to every core) and with "
-                        "it (its own never-slower booking, line and right-sizing, with you simulated away and at the "
+                        "it (its own booking, line and right-sizing, with you simulated away and at the "
                         "desk, on a board of the bench's own, never the real one), in mirrored order. Measures total "
                         "time, each job's wait and "
                         "run, a responsiveness probe, memory, paging and heat. Refuses while a real job runs or "

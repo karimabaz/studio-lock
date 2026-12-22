@@ -1,7 +1,7 @@
 """Studio Lock 4, the release candidate's independent review (Dec 18, 2026): (a) a job that just started counts at its
 booking until it has a reading and has run COMING_FRESH_MINUTES, or its reading reaches half its booking; (b) a job
-gets every core unless its learned peak scaled to that width fits neither its booking nor the memory measured free
-(docs/CORES.md, Dec 22, 2026: before, also when nothing was learned);
+gets every core when it runs alone, or when its booking (Dec 22, 2026) or the memory measured
+free covers its learned peak scaled to that width;
 history rows record the width so peaks are learned per width; (c) widths count the cores the old rule counted
 (STUDIO_LOCK_CORES when set, as the kit's physical count, else this process's logical processors), the same for the
 full width and for the divided one. Each test failed before its fix. Run: python -m unittest discover tests."""
@@ -125,9 +125,9 @@ class Width(Base):
         me = self.two_running()
         self.assertEqual(self.width(me, 6.4 + 4.0)["n"], 8)               # 4 GB of room, the scaled peak needs more
 
-    def test_nothing_learned_gives_every_core(self):
-        me = self.two_running()                                             # let in with its booking: the guess for
-        self.assertEqual(self.width(me, 60.0)["n"], 16)                     # any width (docs/CORES.md)
+    def test_no_learned_peak_keeps_the_divided_width(self):
+        me = self.two_running()
+        self.assertEqual(self.width(me, 60.0)["n"], 8)
 
     def test_peaks_learned_without_a_width_never_give_full_width(self):
         history(self.home, runs("me", "build it", 9.0))                    # no width: it may have run narrower than
@@ -152,7 +152,7 @@ class Width(Base):
     def test_c_full_width_counts_the_cores_the_old_rule_counted(self):
         history(self.home, runs("me", "build it", 1.0, width=3))
         os.environ["STUDIO_LOCK_CORES"] = "6"                              # the kit: its physical count
-        me = self.two_running(mem=0.5)                                      # a booking that doesn't cover its peak
+        me = self.two_running(mem=0.5)                                      # (its booking doesn't cover its peak)
         w = self.width(me, 60.0)
         self.assertEqual((w["n"], w["of"]), (6, 6))                        # every core, in the old rule's count
         os.environ.pop("STUDIO_LOCK_CORES")                                # no pin: this process's processors

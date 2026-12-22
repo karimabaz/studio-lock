@@ -373,16 +373,16 @@ class SmallMachine(Base):
         m = sl.machine(cfg, v4=True)
         self.assertEqual((m["keep_memory_gb"], m["budget_memory_gb"]), (4.0, 4.0))
         self.assertEqual(sl.machine(cfg)["keep_memory_gb"], 1.0)        # outside the gate: as configured (v3)
-        self.assertEqual(sl.type_default("test", m)[1], 2.0)            # a quarter of the memory at most
-        self.assertEqual(sl.type_default("build", m)[1], 2.0)
+        self.assertEqual(sl.type_default("test", m)[1], 3.0)            # 6 GB on 16 GB and up, 3 GB here
+        self.assertEqual(sl.type_default("build", m)[1], 4.0)
         self.assertEqual(self.claim("a", "unit tests", "--type", "test",          # 7.5 GB free: 4.5 GB left
                                     env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=7.5"))[0], 0)
         self.age_holds()
         os.remove(os.path.join(self.home, "guard.json"))                # (no recent fall: test_v4_never_slower)
-        code, out = self.claim("b", "unit tests", "--type", "test",               # 4.5 GB measured free
+        code, out = self.claim("b", "unit tests", "--type", "test",               # a took its 3 GB: 4.5 measured
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=10,avail=4.5"))
         self.assertEqual(code, 75)
-        self.assertIn("would leave 2.5 GB of memory free, below the 4.0 GB floor", out)
+        self.assertIn("would leave 1.5 GB of memory free, below the 4.0 GB floor", out)
 
     def test_learned_peaks_let_two_run(self):
         write_rows(os.path.join(self.home, "history.jsonl"), released("a", "unit tests", 1.0) +
