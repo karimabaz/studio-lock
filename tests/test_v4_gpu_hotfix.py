@@ -158,7 +158,8 @@ class Graphics(Base):
 
     def test_who_still_waits_keeps_the_turn(self):
         me = os.getpid()
-        for name, q in (("asked lately", self.waiting("j", 66, 2)),
+        self.assertTrue(sl.waiter_gone(self.waiting("j", 66, 16)))
+        for name, q in (("asked lately", self.waiting("j", 66, 14)),
                         ("its process waits", self.waiting("j", 66, 40, wait_pid=me, wait_pid_start=sl.pid_start(me))),
                         ("a ticket", self.waiting("j", 66, 40, ticket="t1", runner_pid=me,
                                                   runner_start=sl.pid_start(me))),
@@ -168,6 +169,24 @@ class Graphics(Base):
         ok, why = self.book("tap test", gpu=False, names=["phone"], cpu=8)
         self.assertFalse(ok)
         self.assertIn("waiting behind", why)
+
+    def test_an_agent_that_asks_every_10_minutes_still_gets_a_contested_device(self):
+        """Another agent asks for the same phone every minute, for 6 minute jobs, and finds it free first."""
+        self.put()
+        t0, at, ends = sl.now(), [0], None
+        with mock.patch.object(sl, "now", lambda: t0 + datetime.timedelta(minutes=at[0])), \
+                mock.patch.object(sl, "awake_minutes_since", lambda t, clock=None: sl.minutes_since(t)):
+            for at[0] in range(0, 121):
+                if ends == at[0]:
+                    b = sl.load_board()
+                    sl.write_json(os.path.join(self.home, "board.json"), dict(b, holds=[]))
+                if at[0] % 10 == 3 and self.book("slow asker", owner="w", gpu=False, names=["phone"], cpu=8)[0]:
+                    break
+                if self.book("tap test %d" % (at[0] // 6), owner="a", gpu=False, names=["phone"], cpu=8)[0]:
+                    ends = at[0] + 6
+            else:
+                self.fail("it never got the phone in 2 hours")
+        self.assertLessEqual(at[0], 65)
 
     def test_an_agent_that_comes_back_has_its_old_place(self):
         since = ago(66)

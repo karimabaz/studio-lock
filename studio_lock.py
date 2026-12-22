@@ -4714,17 +4714,19 @@ def queued_at(q):
 
 
 WAITER_GONE_MINUTES = 5         # a waiter whose process ended keeps its turn this long (time to ask again)
+ASKER_GONE_MINUTES = 15         # an agent that asks now and then, with nothing waiting for it, keeps it this long
 
 
 def waiter_gone(q):
     """A job that nothing waits for (its waiting process ended, or its agent asked once and has neither that nor a
-    ticket) and that hasn't asked again for a few minutes: it no longer holds others back (its entry is forgotten
+    ticket) and that hasn't asked again for a while: it no longer holds others back (its entry is forgotten
     later, as before, so an agent that asks again has its old place)."""
     if q.get("ticket") or q.get("host") not in (None, socket.gethostname()):
         return False
     age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
-    return (age is None or age >= WAITER_GONE_MINUTES) and (
-        not q.get("wait_pid") or bool(proc_gone(q["wait_pid"], q.get("wait_pid_start"))))
+    if not q.get("wait_pid"):
+        return age is None or age >= ASKER_GONE_MINUTES
+    return (age is None or age >= WAITER_GONE_MINUTES) and bool(proc_gone(q["wait_pid"], q.get("wait_pid_start")))
 
 
 def elders_before(b, me):
