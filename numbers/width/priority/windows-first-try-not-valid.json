@@ -1,0 +1,150 @@
+{
+ "system": "Windows-2025Server-10.0.26100-SP0",
+ "cores": 4,
+ "rows": [
+  {
+   "round": 1,
+   "threads_per_core": 1,
+   "steps": 0,
+   "person_share": 0.01,
+   "late_ms_p95": 0.6,
+   "work_alone": 703733
+  },
+  {
+   "round": 1,
+   "threads_per_core": 1,
+   "steps": 1,
+   "person_share": 0.72,
+   "late_ms_p95": 16.6,
+   "work_alone": 703465
+  },
+  {
+   "round": 1,
+   "threads_per_core": 2,
+   "steps": 0,
+   "person_share": 0.01,
+   "late_ms_p95": 0.9,
+   "work_alone": 1342128
+  },
+  {
+   "round": 1,
+   "threads_per_core": 2,
+   "steps": 1,
+   "person_share": 0.43,
+   "late_ms_p95": 50.8,
+   "work_alone": 705885
+  },
+  {
+   "round": 1,
+   "threads_per_core": 4,
+   "steps": 0,
+   "person_share": 0.53,
+   "late_ms_p95": 0.6,
+   "work_alone": 716072
+  },
+  {
+   "round": 1,
+   "threads_per_core": 4,
+   "steps": 1,
+   "person_share": 0.23,
+   "late_ms_p95": 115.3,
+   "work_alone": 711616
+  },
+  {
+   "round": 2,
+   "threads_per_core": 1,
+   "steps": 1,
+   "person_share": 0.78,
+   "late_ms_p95": 14.3,
+   "work_alone": 703852
+  },
+  {
+   "round": 2,
+   "threads_per_core": 1,
+   "steps": 0,
+   "person_share": 0.01,
+   "late_ms_p95": 0.6,
+   "work_alone": 702106
+  },
+  {
+   "round": 2,
+   "threads_per_core": 2,
+   "steps": 1,
+   "person_share": 0.43,
+   "late_ms_p95": 50.7,
+   "work_alone": 707089
+  },
+  {
+   "round": 2,
+   "threads_per_core": 2,
+   "steps": 0,
+   "person_share": 0.0,
+   "late_ms_p95": 0.7,
+   "work_alone": 1406377
+  },
+  {
+   "round": 2,
+   "threads_per_core": 4,
+   "steps": 1,
+   "person_share": 0.23,
+   "late_ms_p95": 112.1,
+   "work_alone": 721023
+  },
+  {
+   "round": 2,
+   "threads_per_core": 4,
+   "steps": 0,
+   "person_share": 0.01,
+   "late_ms_p95": 0.7,
+   "work_alone": 2769463
+  },
+  {
+   "round": 3,
+   "threads_per_core": 1,
+   "steps": 0,
+   "person_share": 0.0,
+   "late_ms_p95": 0.6,
+   "work_alone": 705239
+  },
+  {
+   "round": 3,
+   "threads_per_core": 1,
+   "steps": 1,
+   "person_share": 0.78,
+   "late_ms_p95": 14.5,
+   "work_alone": 704689
+  },
+  {
+   "round": 3,
+   "threads_per_core": 2,
+   "steps": 0,
+   "person_share": 0.01,
+   "late_ms_p95": 0.6,
+   "work_alone": 1413900
+  },
+  {
+   "round": 3,
+   "threads_per_core": 2,
+   "steps": 1,
+   "person_share": 0.43,
+   "late_ms_p95": 67.3,
+   "work_alone": 670297
+  },
+  {
+   "round": 3,
+   "threads_per_core": 4,
+   "steps": 0,
+   "person_share": 0.01,
+   "late_ms_p95": 0.7,
+   "work_alone": 2822359
+  },
+  {
+   "round": 3,
+   "threads_per_core": 4,
+   "steps": 1,
+   "person_share": 0.22,
+   "late_ms_p95": 151.6,
+   "work_alone": 654225
+  }
+ ]
+}
