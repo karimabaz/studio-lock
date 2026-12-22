@@ -19004,17 +19004,17 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
             why=why, exit_code=BUSY)
         return None
     who = agent_info(a.owner, own=True, a=a)            # before the lock: it may ask the agent's --version
+    new = []                                            # its runner's process, when a ticket was made just now
     try:
         try:
             with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
-                t, new = _start_ticket(cfg, a, command, cmd_key, who)
+                t = _start_ticket(cfg, a, command, cmd_key, busy_why, who, new)
         except BoardError as e:
             if e.kind == "disk":
                 raise OSError(errno.ENOSPC, str(e))
             if e.kind == "access":
                 raise                                   # main says so: never "busy"
-            t, new = _start_ticket(cfg, a, command, cmd_key, who)
-        return ticket_queued(runner_seen(t, new[0]), busy_why) if new else t   # (the lock isn't held while it waits)
+            t = _start_ticket(cfg, a, command, cmd_key, busy_why, who, new)
     except OSError as e:
         if access_refused(e):                           # the tickets' folder refuses this process (a sandbox)
             d = path("tickets") if os.path.isdir(path("tickets")) else home_dir()
@@ -19025,18 +19025,20 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
         say("BUSY, %s. Nothing was queued. Next: run it with `studio_lock run -- ...`, or try again later." % why,
             state="busy", why=why, exit_code=BUSY)
         return None
+    return ticket_queued(runner_seen(t, new[0]), busy_why) if new else t   # (the lock isn't held while it waits)
 
 
 TICKETS_PER_OWNER = 8           # live (waiting or running) tickets one owner may have
 TICKETS_TOTAL = 64              # and everyone together: each is a process of its own
 
 
-def _start_ticket(cfg, a, command, cmd_key, who=None):
-    """(the ticket or None, (its runner's process,) when it was made just now; else all is said already)."""
+def _start_ticket(cfg, a, command, cmd_key, busy_why=None, who=None, new=None):
+    """The ticket, or None. When it was made just now, its runner's process is added to `new`, and what to say of it is left
+    to the caller (start_ticket, once the runner answered); else all is said already."""
     cwd = os.getcwd()
     t = live_ticket(a.owner, command)
     if t:
-        return t, None
+        return t
     live = [x for x in (ticket_check(x) for x in all_tickets(live_only=True)) if x and x.get("state") in TICKET_LIVE]
     mine = [x for x in live if x.get("owner") == a.owner]
     if len(mine) >= TICKETS_PER_OWNER or len(live) >= TICKETS_TOTAL:
@@ -19046,7 +19048,7 @@ def _start_ticket(cfg, a, command, cmd_key, who=None):
         say("BUSY, %s. Nothing was queued. Do other work, then try again when one of yours is done (`studio_lock "
             "ticket list`)." % why, state="busy", why=why, exit_code=BUSY)
         log_event("busy", owner=a.owner, job=a.job, why="ticket cap")
-        return None, None
+        return None
     gpu = bool(a.gpu) or "gpu" in (a.resources or [])
     names = sorted(set(check_name(n) for n in (a.resources or []) if n != "gpu"))
     t = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": a.owner, "job": a.job, "type": a.task_type,
@@ -19078,13 +19080,15 @@ def _start_ticket(cfg, a, command, cmd_key, who=None):
               **dict(agent_fields(t["agent_info"]),
                      **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {})))
     try:
-        return t, (spawn_runner(t, command),)
+        p = spawn_runner(t, command)
+        if new is not None:
+            new.append(p)
     except OSError as e:
         t.update(state="lost", ended=iso(), why="its runner could not start (%s)" % e)
         save_ticket(t)
         log_ticket_lost(t)
         ticket_not_started(t)
-        return t, None
+    return t
 
 
 RUNNER_SEEN_SECONDS = 20.0      # `start` waits this long for the runner's first word: usually under a second or two
@@ -19107,7 +19111,10 @@ def runner_seen(t, p):
                     _read_json(ticket_file(t["id"], "start"), {}) or {}, runner_exit=code))
             except OSError:
                 pass
-            save_ticket(t)
+            try:
+                save_ticket(t)
+            except OSError:                             # a full disk: it is said all the same
+                pass
             log_ticket_lost(t)
             return t
         if time.monotonic() >= end:
