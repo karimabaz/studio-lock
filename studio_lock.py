@@ -14712,8 +14712,8 @@ def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
     more runs (as learned_v4), each run's peak scaled by `width` over the width it ran at (its history row's
     "width"; a run recorded without one is taken as run at `old_width`, the width the old rule gives it now: the
     cores divided by the jobs running), then learned_v4's quantile and margin. Once it has run at least `width` wide
-    twice or more, a narrower run is multiplied up to no more than the highest peak measured there. No run ever counts
-    for less than its own peak (docs/CORES.md)."""
+    twice or more, a narrower run is multiplied up to no more than the highest peak measured there, and never to less
+    than its own peak (docs/CORES.md). A wider run is scaled down to `width`, as before (--flex)."""
     learn = learned_stats().get("learn", {})
     for key in learn_keys(owner, task_type, job, cmd_key):
         rows = [r for r in learn.get(key, []) if r[0] is not None and len(r) > 9 and r[9]][-10:]
@@ -14721,7 +14721,8 @@ def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
             continue                                    # have run narrower than today's divided width (Dec 18 review)
         wide = [float(r[0]) for r in rows if r[9] >= width]
         seen = max(wide) if len(wide) >= 2 else float("inf")   # one run may have had nothing to do
-        mems = [max(float(r[0]), min(seen, float(r[0]) * width / float(r[9]))) for r in rows]
+        mems = [float(r[0]) * width / float(r[9]) if r[9] >= width else
+                max(float(r[0]), min(seen, float(r[0]) * width / float(r[9]))) for r in rows]
         return max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2)
     return None
 

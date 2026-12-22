@@ -1,8 +1,8 @@
 # How many cores a job gets: what was wrong, and the rule now
 
 Written December 22, 2026, before the change was built; rewritten the same day after an independent review of the first
-version found it unsafe (below). The question: why did Studio Lock 4 not finish a burst of work
-sooner than starting everything at once ([the A/B benchmark](https://github.com/karimabaz/studio-lock/blob/claude/v4-ab-bench/numbers/ab/README.md)),
+version found it unsafe (below). The question: why did Studio Lock 4 not finish a burst of work sooner than starting
+everything at once ([the A/B benchmark](https://github.com/karimabaz/studio-lock/blob/claude/v4-ab-bench/numbers/ab/README.md)),
 and what is the simplest fix?
 
 ## What was wrong
@@ -68,7 +68,7 @@ memory. At 2 GB a core there was almost no speed left to win. A guess can't be b
 2. **A job never seen before is sized as before:** every core when it runs alone, otherwise the cores divided by the jobs
    running, whatever its agent claims.
 3. **What a run really took is never explained away.** A peak from a narrow run is still multiplied up to full width,
-   until two or more runs at full width show what it takes there; no estimate is ever below a run's own peak.
+   until two or more runs at full width show what it takes there, and never to less than that run's own peak.
 4. **The service looks for the next job as soon as one ends.**
 5. **On Mac and Linux jobs run 10 steps below normal priority**, not 5, so a busy program of the person's keeps more of a
    core when jobs fill the processor. On Windows they run "below normal", as before.
@@ -98,6 +98,11 @@ finish everything, divided by the time with no scheduler; 30 workloads per line,
 **What is still slower than no scheduler:** a burst of jobs nobody has seen before. A long one that starts in the crowd
 keeps its few cores, and this change doesn't fix that. And no rule makes a full processor faster than one job at a time
 when every job alone fills it.
+
+**A weakness that was there before and still is:** a job that has only ever run narrow, and is widened because the memory
+free now covers its multiplied-up peak, keeps its smaller booking. Several started close together are each held against
+the same free memory. Eight such builds at 0.8 GB per core, growing slowly, run a simulated 64 GB computer out of memory
+with the old rule and with this one. The memory guard is what stands behind it.
 
 Rejected, from a lighter simulation of 120 workloads per size:
 
