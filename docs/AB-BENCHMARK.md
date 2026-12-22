@@ -143,3 +143,7 @@ results are attached to the run as artifacts; put them in one folder and run `py
   untouched copy before each run, instead of removing a list of build outputs, and each result file lists what changed
   outside those folders. The workload, arms, order, measures and rules are unchanged. The pilot
   ([numbers/ab/pilot/](../numbers/ab/pilot/)) is excluded, as planned.
+- **December 22, 2026, after the measured runs: nothing in the method was changed.** The results are in
+  [numbers/ab/](../numbers/ab/README.md). One thing the workload turned out not to do: the jobs' separate memory peaks
+  add up to more than the machine has, but the most ever in use at once was 12.8 of 16.8 GB, so these runs test
+  contention for the processor and not running out of memory. All three runners finished; no run was dropped or repeated.

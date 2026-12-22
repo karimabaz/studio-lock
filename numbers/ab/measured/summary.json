@@ -1,0 +1,454 @@
+{
+ "schema": 1,
+ "files": [
+  "runner-1.json",
+  "runner-2.json",
+  "runner-3.json"
+ ],
+ "arms": {
+  "none": {
+   "runs": 6,
+   "jobs": 54,
+   "failed_jobs": 7,
+   "runs_with_a_failure": 6,
+   "oom_kills": 0,
+   "Time to finish everything": {
+    "median": 846.1,
+    "lowest": 823.3,
+    "highest": 1038.5,
+    "unit": "s"
+   },
+   "Mean time from asking to result, per job": {
+    "median": 560.2,
+    "lowest": 544.9,
+    "highest": 698.8,
+    "unit": "s"
+   },
+   "Mean wait to start": {
+    "median": 0.0,
+    "lowest": 0.0,
+    "highest": 0.0,
+    "unit": "s"
+   },
+   "Peak memory in use": {
+    "median": 11.99,
+    "lowest": 11.67,
+    "highest": 12.8,
+    "unit": "GB"
+   },
+   "Written to swap": {
+    "median": 0.0,
+    "lowest": 0.0,
+    "highest": 0.0,
+    "unit": "GB"
+   },
+   "Timer lateness, 99th percentile": {
+    "median": 14.29,
+    "lowest": 13.5,
+    "highest": 14.75,
+    "unit": "ms"
+   },
+   "Timer lateness, worst": {
+    "median": 27.29,
+    "lowest": 24.55,
+    "highest": 41.65,
+    "unit": "ms"
+   },
+   "Small piece of work, 95th percentile": {
+    "median": 33.19,
+    "lowest": 29.74,
+    "highest": 50.07,
+    "unit": "ms"
+   }
+  },
+  "lock": {
+   "runs": 6,
+   "jobs": 54,
+   "failed_jobs": 5,
+   "runs_with_a_failure": 5,
+   "oom_kills": 0,
+   "Time to finish everything": {
+    "median": 862.2,
+    "lowest": 810.7,
+    "highest": 1102.8,
+    "unit": "s"
+   },
+   "Mean time from asking to result, per job": {
+    "median": 411.55,
+    "lowest": 385.9,
+    "highest": 516.2,
+    "unit": "s"
+   },
+   "Mean wait to start": {
+    "median": 313.85,
+    "lowest": 292.2,
+    "highest": 380.9,
+    "unit": "s"
+   },
+   "Peak memory in use": {
+    "median": 5.38,
+    "lowest": 5.25,
+    "highest": 5.75,
+    "unit": "GB"
+   },
+   "Written to swap": {
+    "median": 0.0,
+    "lowest": 0.0,
+    "highest": 0.0,
+    "unit": "GB"
+   },
+   "Timer lateness, 99th percentile": {
+    "median": 2.89,
+    "lowest": 2.87,
+    "highest": 2.92,
+    "unit": "ms"
+   },
+   "Timer lateness, worst": {
+    "median": 6.18,
+    "lowest": 5.68,
+    "highest": 8.87,
+    "unit": "ms"
+   },
+   "Small piece of work, 95th percentile": {
+    "median": 7.76,
+    "lowest": 7.75,
+    "highest": 9.44,
+    "unit": "ms"
+   }
+  },
+  "lock-warm": {
+   "runs": 6,
+   "jobs": 54,
+   "failed_jobs": 7,
+   "runs_with_a_failure": 6,
+   "oom_kills": 0,
+   "Time to finish everything": {
+    "median": 919.4,
+    "lowest": 845.9,
+    "highest": 1102.6,
+    "unit": "s"
+   },
+   "Mean time from asking to result, per job": {
+    "median": 456.5,
+    "lowest": 444.7,
+    "highest": 593.8,
+    "unit": "s"
+   },
+   "Mean wait to start": {
+    "median": 129.15,
+    "lowest": 113.1,
+    "highest": 149.9,
+    "unit": "s"
+   },
+   "Peak memory in use": {
+    "median": 7.55,
+    "lowest": 6.58,
+    "highest": 9.45,
+    "unit": "GB"
+   },
+   "Written to swap": {
+    "median": 0.0,
+    "lowest": 0.0,
+    "highest": 0.0,
+    "unit": "GB"
+   },
+   "Timer lateness, 99th percentile": {
+    "median": 3.0,
+    "lowest": 2.99,
+    "highest": 3.03,
+    "unit": "ms"
+   },
+   "Timer lateness, worst": {
+    "median": 6.47,
+    "lowest": 5.59,
+    "highest": 12.33,
+    "unit": "ms"
+   },
+   "Small piece of work, 95th percentile": {
+    "median": 7.86,
+    "lowest": 7.76,
+    "highest": 10.53,
+    "unit": "ms"
+   }
+  },
+  "serial": {
+   "runs": 3,
+   "jobs": 27,
+   "failed_jobs": 0,
+   "runs_with_a_failure": 0,
+   "oom_kills": 0,
+   "Time to finish everything": {
+    "median": 824.8,
+    "lowest": 794.5,
+    "highest": 964.6,
+    "unit": "s"
+   },
+   "Mean time from asking to result, per job": {
+    "median": 377.4,
+    "lowest": 363.4,
+    "highest": 445.2,
+    "unit": "s"
+   },
+   "Mean wait to start": {
+    "median": 285.7,
+    "lowest": 275.1,
+    "highest": 338.1,
+    "unit": "s"
+   },
+   "Peak memory in use": {
+    "median": 5.25,
+    "lowest": 5.13,
+    "highest": 5.52,
+    "unit": "GB"
+   },
+   "Written to swap": {
+    "median": 0.0,
+    "lowest": 0.0,
+    "highest": 0.0,
+    "unit": "GB"
+   },
+   "Timer lateness, 99th percentile": {
+    "median": 4.02,
+    "lowest": 3.98,
+    "highest": 4.07,
+    "unit": "ms"
+   },
+   "Timer lateness, worst": {
+    "median": 12.09,
+    "lowest": 10.88,
+    "highest": 13.63,
+    "unit": "ms"
+   },
+   "Small piece of work, 95th percentile": {
+    "median": 11.16,
+    "lowest": 10.87,
+    "highest": 14.44,
+    "unit": "ms"
+   }
+  }
+ },
+ "against_none": {
+  "lock": {
+   "Time to finish everything": {
+    "median_difference": 17.5,
+    "median_difference_pct": 2.0,
+    "pairs": 6,
+    "pairs_lower": 2,
+    "pairs_higher": 4,
+    "verdict": "too close to call",
+    "median_without": 846.1
+   },
+   "Mean time from asking to result, per job": {
+    "median_difference": -155.7,
+    "median_difference_pct": -26.1,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 560.2
+   },
+   "Mean wait to start": {
+    "median_difference": 313.85,
+    "median_difference_pct": null,
+    "pairs": 6,
+    "pairs_lower": 0,
+    "pairs_higher": 6,
+    "verdict": "higher",
+    "median_without": 0.0
+   },
+   "Peak memory in use": {
+    "median_difference": -6.6,
+    "median_difference_pct": -55.0,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 11.99
+   },
+   "Written to swap": {
+    "median_difference": 0.0,
+    "median_difference_pct": null,
+    "pairs": 6,
+    "pairs_lower": 0,
+    "pairs_higher": 0,
+    "verdict": "too close to call",
+    "median_without": 0.0
+   },
+   "Timer lateness, 99th percentile": {
+    "median_difference": -11.39,
+    "median_difference_pct": -79.7,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 14.29
+   },
+   "Timer lateness, worst": {
+    "median_difference": -21.55,
+    "median_difference_pct": -79.0,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 27.29
+   },
+   "Small piece of work, 95th percentile": {
+    "median_difference": -25.43,
+    "median_difference_pct": -76.6,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 33.19
+   }
+  },
+  "lock-warm": {
+   "Time to finish everything": {
+    "median_difference": 42.8,
+    "median_difference_pct": 4.7,
+    "pairs": 6,
+    "pairs_lower": 1,
+    "pairs_higher": 5,
+    "verdict": "too close to call",
+    "median_without": 846.1
+   },
+   "Mean time from asking to result, per job": {
+    "median_difference": -102.05,
+    "median_difference_pct": -18.3,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 560.2
+   },
+   "Mean wait to start": {
+    "median_difference": 129.15,
+    "median_difference_pct": null,
+    "pairs": 6,
+    "pairs_lower": 0,
+    "pairs_higher": 6,
+    "verdict": "higher",
+    "median_without": 0.0
+   },
+   "Peak memory in use": {
+    "median_difference": -4.29,
+    "median_difference_pct": -36.3,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 11.99
+   },
+   "Written to swap": {
+    "median_difference": 0.0,
+    "median_difference_pct": null,
+    "pairs": 6,
+    "pairs_lower": 0,
+    "pairs_higher": 0,
+    "verdict": "too close to call",
+    "median_without": 0.0
+   },
+   "Timer lateness, 99th percentile": {
+    "median_difference": -11.27,
+    "median_difference_pct": -78.9,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 14.29
+   },
+   "Timer lateness, worst": {
+    "median_difference": -20.41,
+    "median_difference_pct": -76.4,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 27.29
+   },
+   "Small piece of work, 95th percentile": {
+    "median_difference": -25.34,
+    "median_difference_pct": -76.3,
+    "pairs": 6,
+    "pairs_lower": 6,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 33.19
+   }
+  },
+  "serial": {
+   "Time to finish everything": {
+    "median_difference": -33.6,
+    "median_difference_pct": -4.1,
+    "pairs": 3,
+    "pairs_lower": 3,
+    "pairs_higher": 0,
+    "verdict": "too close to call",
+    "median_without": 846.1
+   },
+   "Mean time from asking to result, per job": {
+    "median_difference": -184.7,
+    "median_difference_pct": -33.7,
+    "pairs": 3,
+    "pairs_lower": 3,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 560.2
+   },
+   "Mean wait to start": {
+    "median_difference": 285.7,
+    "median_difference_pct": null,
+    "pairs": 3,
+    "pairs_lower": 0,
+    "pairs_higher": 3,
+    "verdict": "higher",
+    "median_without": 0.0
+   },
+   "Peak memory in use": {
+    "median_difference": -6.86,
+    "median_difference_pct": -55.7,
+    "pairs": 3,
+    "pairs_lower": 3,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 11.99
+   },
+   "Written to swap": {
+    "median_difference": 0.0,
+    "median_difference_pct": null,
+    "pairs": 3,
+    "pairs_lower": 0,
+    "pairs_higher": 0,
+    "verdict": "too close to call",
+    "median_without": 0.0
+   },
+   "Timer lateness, 99th percentile": {
+    "median_difference": -10.12,
+    "median_difference_pct": -71.6,
+    "pairs": 3,
+    "pairs_lower": 3,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 14.14
+   },
+   "Timer lateness, worst": {
+    "median_difference": -16.08,
+    "median_difference_pct": -58.2,
+    "pairs": 3,
+    "pairs_lower": 3,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 28.17
+   },
+   "Small piece of work, 95th percentile": {
+    "median_difference": -21.37,
+    "median_difference_pct": -66.3,
+    "pairs": 3,
+    "pairs_lower": 3,
+    "pairs_higher": 0,
+    "verdict": "lower",
+    "median_without": 32.23
+   }
+  }
+ }
+}
