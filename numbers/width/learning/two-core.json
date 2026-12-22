@@ -1,0 +1,8502 @@
+{
+ "schema": 1,
+ "label": "learn",
+ "limits": "2 processor cores (0 and 2) and 8 GB, by a control group around the whole benchmark (small.sh)",
+ "workload": "2f650c3f9dc0993f277c05bd87fe4732117addd76a14fb3f9c73162119a9d984",
+ "machine": {
+  "processor": "AMD EPYC 9V74 80-Core Processor",
+  "cores": 2,
+  "memory_gb": 16.8,
+  "swap_gb": 3.2,
+  "system": "Ubuntu 24.04.5 LTS",
+  "kernel": "7.0.0-1020-azure",
+  "image": "20261129.29.1",
+  "python": "3.12.3",
+  "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "go": "go version go1.25.14 linux/amd64",
+  "node": "v22.14.0",
+  "github_run": "51041020672"
+ },
+ "studio_lock": {
+  "version": "studio_lock 4.0.0-beta.1",
+  "sha256": "6a89ed88ef53ec5e4a21c6c8a767a4dd2c8ede86415e8b4e95fad44b34fb275a",
+  "commit": "baad6d5bb10022f0271fe8ef8f6251327b11b067",
+  "before": {
+   "commit": "9711a86bfe5ca35f5184246d3c00501a35ffb6d0",
+   "sha256": "271586ff1ab858ecca5fd24afabe781c7e434146a6b42279b9ac381db7e119de"
+  }
+ },
+ "protected": true,
+ "runs": [
+  {
+   "arm": "learn",
+   "number": 200,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:30:56+00:00",
+   "arrivals": [
+    [
+     0,
+     "fmt-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 2.02,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 14.74,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 2334,
+    "oom_kills": 0,
+    "cpu_busy_pct": 49.5,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 1.4,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 1.3,
+     "io_full_s": 1.3
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1236936,
+      0
+     ],
+     [
+      5.5,
+      1330196,
+      0
+     ],
+     [
+      10.5,
+      1512352,
+      0
+     ],
+     [
+      15.5,
+      1839200,
+      0
+     ],
+     [
+      20.5,
+      1678704,
+      0
+     ],
+     [
+      25.5,
+      1903424,
+      0
+     ],
+     [
+      30.5,
+      1696856,
+      0
+     ],
+     [
+      35.5,
+      1750096,
+      0
+     ],
+     [
+      40.5,
+      1415760,
+      0
+     ],
+     [
+      45.5,
+      1498588,
+      0
+     ],
+     [
+      50.5,
+      1584156,
+      0
+     ],
+     [
+      55.5,
+      1789700,
+      0
+     ],
+     [
+      60.5,
+      1674660,
+      0
+     ],
+     [
+      65.5,
+      1278228,
+      0
+     ],
+     [
+      70.5,
+      1425428,
+      0
+     ],
+     [
+      75.5,
+      1571912,
+      0
+     ],
+     [
+      80.5,
+      1389608,
+      0
+     ],
+     [
+      85.5,
+      1502912,
+      0
+     ],
+     [
+      90.5,
+      1633068,
+      0
+     ],
+     [
+      95.6,
+      1316252,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 968,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 0.09,
+    "late_ms_p99": 0.22,
+    "late_ms_worst": 2.9,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.66,
+    "work_ms_p95": 7.67,
+    "work_ms_worst": 9.68
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "fmt-build",
+     "arrived_s": 0,
+     "ticket": "td6323a34",
+     "started_s": 0.6,
+     "ended_s": 97.4,
+     "exit": 0,
+     "run_s": 96.4,
+     "cpu_s": 186.6,
+     "cores_given": 2,
+     "memory_booked_gb": 4.0,
+     "memory_peak_gb": 0.99,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 97.4
+    }
+   ],
+   "finish_s": 97.4,
+   "mean_turnaround_s": 97.4,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 201,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:33:09+00:00",
+   "arrivals": [
+    [
+     0,
+     "zstd-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.25,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.51,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1998,
+    "oom_kills": 0,
+    "cpu_busy_pct": 25.7,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 3.9,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.7,
+     "io_full_s": 0.7
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1224320,
+      0
+     ],
+     [
+      5.5,
+      1133136,
+      0
+     ],
+     [
+      10.5,
+      1092640,
+      0
+     ],
+     [
+      15.5,
+      1178668,
+      0
+     ],
+     [
+      20.5,
+      1020896,
+      0
+     ],
+     [
+      25.5,
+      1003880,
+      0
+     ],
+     [
+      30.5,
+      1028600,
+      0
+     ],
+     [
+      35.5,
+      1103756,
+      0
+     ],
+     [
+      40.5,
+      1035416,
+      0
+     ],
+     [
+      45.5,
+      1088116,
+      0
+     ],
+     [
+      50.5,
+      1009240,
+      0
+     ],
+     [
+      55.5,
+      1093544,
+      0
+     ],
+     [
+      60.5,
+      1027916,
+      0
+     ],
+     [
+      65.5,
+      993028,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 694,
+    "late_ms_median": 0.1,
+    "late_ms_p95": 0.12,
+    "late_ms_p99": 0.24,
+    "late_ms_worst": 2.01,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.66,
+    "work_ms_p95": 5.09,
+    "work_ms_worst": 7.65
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "zstd-build",
+     "arrived_s": 0,
+     "ticket": "t757b9964",
+     "started_s": 0.6,
+     "ended_s": 69.7,
+     "exit": 0,
+     "run_s": 68.6,
+     "cpu_s": 67.7,
+     "cores_given": 2,
+     "memory_booked_gb": 4.0,
+     "memory_peak_gb": 0.2,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 69.7
+    }
+   ],
+   "finish_s": 69.7,
+   "mean_turnaround_s": 69.7,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 202,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:34:53+00:00",
+   "arrivals": [
+    [
+     0,
+     "caddy-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.48,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.28,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1153,
+    "oom_kills": 0,
+    "cpu_busy_pct": 48.3,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 36.6,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 1.9,
+     "io_full_s": 1.6
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1245740,
+      0
+     ],
+     [
+      5.5,
+      1187648,
+      0
+     ],
+     [
+      10.5,
+      1130180,
+      0
+     ],
+     [
+      15.5,
+      1167172,
+      0
+     ],
+     [
+      20.5,
+      1283980,
+      0
+     ],
+     [
+      25.5,
+      1155432,
+      0
+     ],
+     [
+      30.5,
+      1211636,
+      0
+     ],
+     [
+      35.5,
+      1251284,
+      0
+     ],
+     [
+      40.5,
+      1217328,
+      0
+     ],
+     [
+      45.5,
+      1265164,
+      0
+     ],
+     [
+      50.5,
+      1264188,
+      0
+     ],
+     [
+      55.5,
+      1179684,
+      0
+     ],
+     [
+      60.5,
+      1179304,
+      0
+     ],
+     [
+      65.6,
+      1420696,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 653,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 2.0,
+    "late_ms_p99": 2.83,
+    "late_ms_worst": 3.59,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.68,
+    "work_ms_p95": 6.3,
+    "work_ms_worst": 6.82
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 1,
+    "first": [
+     "~/studio-lock-ab/cache/gopath/pkg/mod/cache/download/github.com/caddyserver/caddy/v2/@v/v2.10.2.info"
+    ]
+   },
+   "jobs": [
+    {
+     "job": "caddy-build",
+     "arrived_s": 0,
+     "ticket": "tc9c84cfa",
+     "started_s": 0.6,
+     "ended_s": 65.8,
+     "exit": 0,
+     "run_s": 65.0,
+     "cpu_s": 121.9,
+     "cores_given": 2,
+     "memory_booked_gb": 4.0,
+     "memory_peak_gb": 0.43,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 65.8
+    }
+   ],
+   "finish_s": 65.8,
+   "mean_turnaround_s": 65.8,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 203,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:36:34+00:00",
+   "arrivals": [
+    [
+     0,
+     "cobra-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.27,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.49,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1204,
+    "oom_kills": 0,
+    "cpu_busy_pct": 43.7,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 6.3,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.5,
+     "io_full_s": 0.3
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1244356,
+      0
+     ],
+     [
+      5.5,
+      1143436,
+      0
+     ],
+     [
+      10.5,
+      1168664,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 151,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 1.89,
+    "late_ms_p99": 2.69,
+    "late_ms_worst": 2.7,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.68,
+    "work_ms_p95": 6.66,
+    "work_ms_worst": 6.66
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "cobra-test",
+     "arrived_s": 0,
+     "ticket": "tda6b1c2c",
+     "started_s": 0.6,
+     "ended_s": 15.2,
+     "exit": 0,
+     "run_s": 13.8,
+     "cpu_s": 24.8,
+     "cores_given": 2,
+     "memory_booked_gb": 3.0,
+     "memory_peak_gb": 0.15,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 15.2
+    }
+   ],
+   "finish_s": 15.2,
+   "mean_turnaround_s": 15.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 204,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:37:24+00:00",
+   "arrivals": [
+    [
+     0,
+     "ripgrep-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.36,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.4,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 5742,
+    "oom_kills": 0,
+    "cpu_busy_pct": 43.9,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 5.7,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 1.5,
+     "io_full_s": 1.4
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1128136,
+      0
+     ],
+     [
+      5.5,
+      1306960,
+      0
+     ],
+     [
+      10.5,
+      1165376,
+      0
+     ],
+     [
+      15.5,
+      1275756,
+      0
+     ],
+     [
+      20.5,
+      1293184,
+      0
+     ],
+     [
+      25.5,
+      1266644,
+      0
+     ],
+     [
+      30.5,
+      1190136,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 320,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 0.28,
+    "late_ms_p99": 1.81,
+    "late_ms_worst": 2.34,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.7,
+    "work_ms_p95": 6.69,
+    "work_ms_worst": 7.67
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 1,
+    "first": [
+     "~/.cargo/.global-cache"
+    ]
+   },
+   "jobs": [
+    {
+     "job": "ripgrep-test",
+     "arrived_s": 0,
+     "ticket": "tea2da78c",
+     "started_s": 0.6,
+     "ended_s": 32.2,
+     "exit": 0,
+     "run_s": 31.2,
+     "cpu_s": 54.4,
+     "cores_given": 2,
+     "memory_booked_gb": 3.0,
+     "memory_peak_gb": 0.6,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 32.2
+    }
+   ],
+   "finish_s": 32.2,
+   "mean_turnaround_s": 32.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 205,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:38:32+00:00",
+   "arrivals": [
+    [
+     0,
+     "tornado-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.24,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.52,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 546,
+    "oom_kills": 0,
+    "cpu_busy_pct": 12.1,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 0.1,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.1,
+     "io_full_s": 0.1
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1207328,
+      0
+     ],
+     [
+      5.5,
+      1149400,
+      0
+     ],
+     [
+      10.5,
+      1085056,
+      0
+     ],
+     [
+      15.5,
+      1048840,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 191,
+    "late_ms_median": 0.1,
+    "late_ms_p95": 0.11,
+    "late_ms_p99": 0.16,
+    "late_ms_worst": 2.87,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.66,
+    "work_ms_p95": 5.81,
+    "work_ms_worst": 5.81
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "tornado-test",
+     "arrived_s": 0,
+     "ticket": "t62cfaba2",
+     "started_s": 0.6,
+     "ended_s": 19.2,
+     "exit": 0,
+     "run_s": 17.7,
+     "cpu_s": 7.5,
+     "cores_given": 2,
+     "memory_booked_gb": 3.0,
+     "memory_peak_gb": 0.07,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 19.2
+    }
+   ],
+   "finish_s": 19.2,
+   "mean_turnaround_s": 19.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 206,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:39:26+00:00",
+   "arrivals": [
+    [
+     0,
+     "fmt-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 2.02,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 14.74,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 2340,
+    "oom_kills": 0,
+    "cpu_busy_pct": 49.7,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 1.4,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.4,
+     "io_full_s": 0.3
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1221372,
+      0
+     ],
+     [
+      5.5,
+      1436192,
+      0
+     ],
+     [
+      10.5,
+      1523456,
+      0
+     ],
+     [
+      15.5,
+      1839556,
+      0
+     ],
+     [
+      20.5,
+      1668912,
+      0
+     ],
+     [
+      25.5,
+      1956580,
+      0
+     ],
+     [
+      30.5,
+      1726440,
+      0
+     ],
+     [
+      35.5,
+      1699324,
+      0
+     ],
+     [
+      40.5,
+      1332980,
+      0
+     ],
+     [
+      45.5,
+      1617092,
+      0
+     ],
+     [
+      50.5,
+      1708324,
+      0
+     ],
+     [
+      55.5,
+      1575164,
+      0
+     ],
+     [
+      60.5,
+      1766312,
+      0
+     ],
+     [
+      65.5,
+      1386012,
+      0
+     ],
+     [
+      70.5,
+      1361504,
+      0
+     ],
+     [
+      75.5,
+      1650868,
+      0
+     ],
+     [
+      80.5,
+      1303524,
+      0
+     ],
+     [
+      85.5,
+      1601344,
+      0
+     ],
+     [
+      90.6,
+      1610344,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 948,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 0.09,
+    "late_ms_p99": 0.31,
+    "late_ms_worst": 5.16,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.66,
+    "work_ms_p95": 7.66,
+    "work_ms_worst": 7.68
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "fmt-build",
+     "arrived_s": 0,
+     "ticket": "t06ac302a",
+     "started_s": 0.6,
+     "ended_s": 95.4,
+     "exit": 0,
+     "run_s": 94.3,
+     "cpu_s": 184.4,
+     "cores_given": 2,
+     "memory_booked_gb": 2.62,
+     "memory_peak_gb": 0.84,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 95.4
+    }
+   ],
+   "finish_s": 95.4,
+   "mean_turnaround_s": 95.4,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 207,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:41:36+00:00",
+   "arrivals": [
+    [
+     0,
+     "zstd-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.26,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.5,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1971,
+    "oom_kills": 0,
+    "cpu_busy_pct": 25.5,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 0.1,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.4,
+     "io_full_s": 0.4
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1226264,
+      0
+     ],
+     [
+      5.5,
+      1131580,
+      0
+     ],
+     [
+      10.5,
+      1091956,
+      0
+     ],
+     [
+      15.5,
+      1178624,
+      0
+     ],
+     [
+      20.5,
+      1068792,
+      0
+     ],
+     [
+      25.5,
+      1032520,
+      0
+     ],
+     [
+      30.5,
+      1049604,
+      0
+     ],
+     [
+      35.5,
+      1098928,
+      0
+     ],
+     [
+      40.5,
+      1042240,
+      0
+     ],
+     [
+      45.5,
+      1063440,
+      0
+     ],
+     [
+      50.5,
+      1024968,
+      0
+     ],
+     [
+      55.5,
+      1108852,
+      0
+     ],
+     [
+      60.5,
+      1018304,
+      0
+     ],
+     [
+      65.5,
+      1000116,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 693,
+    "late_ms_median": 0.1,
+    "late_ms_p95": 0.12,
+    "late_ms_p99": 0.18,
+    "late_ms_worst": 1.5,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.65,
+    "work_ms_p95": 7.47,
+    "work_ms_worst": 7.69
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "zstd-build",
+     "arrived_s": 0,
+     "ticket": "tb23b47e3",
+     "started_s": 0.6,
+     "ended_s": 69.7,
+     "exit": 0,
+     "run_s": 68.6,
+     "cpu_s": 67.8,
+     "cores_given": 2,
+     "memory_booked_gb": 2.17,
+     "memory_peak_gb": 0.14,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 69.7
+    }
+   ],
+   "finish_s": 69.7,
+   "mean_turnaround_s": 69.7,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 208,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:43:21+00:00",
+   "arrivals": [
+    [
+     0,
+     "caddy-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.54,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.22,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1139,
+    "oom_kills": 0,
+    "cpu_busy_pct": 47.8,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 35.5,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 1.9,
+     "io_full_s": 1.7
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1226496,
+      0
+     ],
+     [
+      5.5,
+      1193416,
+      0
+     ],
+     [
+      10.5,
+      1196272,
+      0
+     ],
+     [
+      15.5,
+      1266688,
+      0
+     ],
+     [
+      20.5,
+      1249984,
+      0
+     ],
+     [
+      25.5,
+      1246720,
+      0
+     ],
+     [
+      30.5,
+      1272648,
+      0
+     ],
+     [
+      35.5,
+      1259564,
+      0
+     ],
+     [
+      40.5,
+      1294352,
+      0
+     ],
+     [
+      45.5,
+      1195276,
+      0
+     ],
+     [
+      50.5,
+      1234556,
+      0
+     ],
+     [
+      55.5,
+      1269792,
+      0
+     ],
+     [
+      60.5,
+      1231152,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 644,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 1.21,
+    "late_ms_p99": 2.83,
+    "late_ms_worst": 2.97,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.68,
+    "work_ms_p95": 6.68,
+    "work_ms_worst": 7.57
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 1,
+    "first": [
+     "~/studio-lock-ab/cache/gopath/pkg/mod/cache/download/github.com/caddyserver/caddy/v2/@v/v2.10.2.info"
+    ]
+   },
+   "jobs": [
+    {
+     "job": "caddy-build",
+     "arrived_s": 0,
+     "ticket": "t1d0697d5",
+     "started_s": 0.6,
+     "ended_s": 64.8,
+     "exit": 0,
+     "run_s": 64.0,
+     "cpu_s": 119.8,
+     "cores_given": 2,
+     "memory_booked_gb": 2.57,
+     "memory_peak_gb": 0.47,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 64.8
+    }
+   ],
+   "finish_s": 64.8,
+   "mean_turnaround_s": 64.8,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 209,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:45:00+00:00",
+   "arrivals": [
+    [
+     0,
+     "cobra-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.25,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.51,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1220,
+    "oom_kills": 0,
+    "cpu_busy_pct": 44.1,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 6.5,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.4,
+     "io_full_s": 0.3
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1225384,
+      0
+     ],
+     [
+      5.5,
+      1124588,
+      0
+     ],
+     [
+      10.5,
+      1144240,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 151,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 0.99,
+    "late_ms_p99": 2.21,
+    "late_ms_worst": 2.79,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.72,
+    "work_ms_p95": 7.68,
+    "work_ms_worst": 7.68
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "cobra-test",
+     "arrived_s": 0,
+     "ticket": "t9db954af",
+     "started_s": 0.6,
+     "ended_s": 15.2,
+     "exit": 0,
+     "run_s": 13.8,
+     "cpu_s": 25.0,
+     "cores_given": 2,
+     "memory_booked_gb": 1.81,
+     "memory_peak_gb": 0.13,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 15.2
+    }
+   ],
+   "finish_s": 15.2,
+   "mean_turnaround_s": 15.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 210,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:45:51+00:00",
+   "arrivals": [
+    [
+     0,
+     "ripgrep-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.37,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.39,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 5833,
+    "oom_kills": 0,
+    "cpu_busy_pct": 44.4,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 5.6,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.9,
+     "io_full_s": 0.8
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1241360,
+      0
+     ],
+     [
+      5.5,
+      1318304,
+      0
+     ],
+     [
+      10.5,
+      1324664,
+      0
+     ],
+     [
+      15.5,
+      1303288,
+      0
+     ],
+     [
+      20.5,
+      1314072,
+      0
+     ],
+     [
+      25.5,
+      1225124,
+      0
+     ],
+     [
+      30.5,
+      1136832,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 320,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 0.48,
+    "late_ms_p99": 2.25,
+    "late_ms_worst": 3.25,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.68,
+    "work_ms_p95": 7.81,
+    "work_ms_worst": 9.75
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:52+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "claimed",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:46:32+00:00",
+     "kind": "released",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 30.9,
+     "tree_peak_gb": 0.49,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:46:33+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 1,
+    "first": [
+     "~/.cargo/.global-cache"
+    ]
+   },
+   "jobs": [
+    {
+     "job": "ripgrep-test",
+     "arrived_s": 0,
+     "ticket": "t2321208f",
+     "started_s": 0.6,
+     "ended_s": 32.2,
+     "exit": 0,
+     "run_s": 30.9,
+     "cpu_s": 55.0,
+     "cores_given": 2,
+     "memory_booked_gb": 1.9,
+     "memory_peak_gb": 0.49,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 32.2
+    }
+   ],
+   "finish_s": 32.2,
+   "mean_turnaround_s": 32.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 211,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:46:58+00:00",
+   "arrivals": [
+    [
+     0,
+     "tornado-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.25,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.51,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 249,
+    "oom_kills": 0,
+    "cpu_busy_pct": 12.0,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 0.1,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.1,
+     "io_full_s": 0.1
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1217580,
+      0
+     ],
+     [
+      5.5,
+      1199060,
+      0
+     ],
+     [
+      10.5,
+      1122104,
+      0
+     ],
+     [
+      15.5,
+      1110248,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 191,
+    "late_ms_median": 0.1,
+    "late_ms_p95": 0.12,
+    "late_ms_p99": 0.97,
+    "late_ms_worst": 2.67,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.65,
+    "work_ms_p95": 4.69,
+    "work_ms_worst": 4.69
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:52+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "claimed",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:46:32+00:00",
+     "kind": "released",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 30.9,
+     "tree_peak_gb": 0.49,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:46:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "claimed",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:47:27+00:00",
+     "kind": "released",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.8,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:47:28+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "tornado-test",
+     "arrived_s": 0,
+     "ticket": "te9883ab6",
+     "started_s": 0.6,
+     "ended_s": 19.2,
+     "exit": 0,
+     "run_s": 17.8,
+     "cpu_s": 7.6,
+     "cores_given": 2,
+     "memory_booked_gb": 1.66,
+     "memory_peak_gb": 0.07,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 19.2
+    }
+   ],
+   "finish_s": 19.2,
+   "mean_turnaround_s": 19.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 212,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:47:52+00:00",
+   "arrivals": [
+    [
+     0,
+     "fmt-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 2.03,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 14.73,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 2343,
+    "oom_kills": 0,
+    "cpu_busy_pct": 49.7,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 1.4,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.4,
+     "io_full_s": 0.4
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1263412,
+      0
+     ],
+     [
+      5.5,
+      1439400,
+      0
+     ],
+     [
+      10.5,
+      1461780,
+      0
+     ],
+     [
+      15.5,
+      1846544,
+      0
+     ],
+     [
+      20.5,
+      1618880,
+      0
+     ],
+     [
+      25.5,
+      1935628,
+      0
+     ],
+     [
+      30.5,
+      1701560,
+      0
+     ],
+     [
+      35.5,
+      1756696,
+      0
+     ],
+     [
+      40.5,
+      1411108,
+      0
+     ],
+     [
+      45.5,
+      1495304,
+      0
+     ],
+     [
+      50.5,
+      1573140,
+      0
+     ],
+     [
+      55.5,
+      1773288,
+      0
+     ],
+     [
+      60.5,
+      1683296,
+      0
+     ],
+     [
+      65.5,
+      1299708,
+      0
+     ],
+     [
+      70.5,
+      1420844,
+      0
+     ],
+     [
+      75.5,
+      1560968,
+      0
+     ],
+     [
+      80.5,
+      1421128,
+      0
+     ],
+     [
+      85.6,
+      1501056,
+      0
+     ],
+     [
+      90.6,
+      1634640,
+      0
+     ],
+     [
+      95.6,
+      1344580,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 968,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 0.09,
+    "late_ms_p99": 0.37,
+    "late_ms_worst": 3.99,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.66,
+    "work_ms_p95": 7.67,
+    "work_ms_worst": 7.71
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:52+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "claimed",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:46:32+00:00",
+     "kind": "released",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 30.9,
+     "tree_peak_gb": 0.49,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:46:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "claimed",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:47:27+00:00",
+     "kind": "released",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.8,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:47:28+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "claimed",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:49:39+00:00",
+     "kind": "released",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.1,
+     "tree_peak_gb": 1.0,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:49:40+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "fmt-build",
+     "arrived_s": 0,
+     "ticket": "t8e3eccbc",
+     "started_s": 0.6,
+     "ended_s": 97.4,
+     "exit": 0,
+     "run_s": 96.1,
+     "cpu_s": 188.0,
+     "cores_given": 2,
+     "memory_booked_gb": 2.16,
+     "memory_peak_gb": 1.0,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 97.4
+    }
+   ],
+   "finish_s": 97.4,
+   "mean_turnaround_s": 97.4,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 213,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:50:05+00:00",
+   "arrivals": [
+    [
+     0,
+     "zstd-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.23,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.53,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1971,
+    "oom_kills": 0,
+    "cpu_busy_pct": 25.5,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 0.1,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.4,
+     "io_full_s": 0.4
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1198904,
+      0
+     ],
+     [
+      5.5,
+      1083252,
+      0
+     ],
+     [
+      10.5,
+      1054284,
+      0
+     ],
+     [
+      15.5,
+      1159632,
+      0
+     ],
+     [
+      20.5,
+      1028504,
+      0
+     ],
+     [
+      25.5,
+      1012292,
+      0
+     ],
+     [
+      30.5,
+      1031160,
+      0
+     ],
+     [
+      35.5,
+      1082288,
+      0
+     ],
+     [
+      40.5,
+      1032032,
+      0
+     ],
+     [
+      45.5,
+      1094756,
+      0
+     ],
+     [
+      50.5,
+      1072548,
+      0
+     ],
+     [
+      55.5,
+      1126052,
+      0
+     ],
+     [
+      60.5,
+      1038816,
+      0
+     ],
+     [
+      65.5,
+      989116,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 693,
+    "late_ms_median": 0.1,
+    "late_ms_p95": 0.13,
+    "late_ms_p99": 0.25,
+    "late_ms_worst": 2.11,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.65,
+    "work_ms_p95": 7.48,
+    "work_ms_worst": 7.68
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:52+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "claimed",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:46:32+00:00",
+     "kind": "released",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 30.9,
+     "tree_peak_gb": 0.49,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:46:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "claimed",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:47:27+00:00",
+     "kind": "released",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.8,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:47:28+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "claimed",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:49:39+00:00",
+     "kind": "released",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.1,
+     "tree_peak_gb": 1.0,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:49:40+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "claimed",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:51:24+00:00",
+     "kind": "released",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.5,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:51:25+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "zstd-build",
+     "arrived_s": 0,
+     "ticket": "t66b2b456",
+     "started_s": 0.6,
+     "ended_s": 69.7,
+     "exit": 0,
+     "run_s": 68.5,
+     "cpu_s": 67.8,
+     "cores_given": 2,
+     "memory_booked_gb": 1.57,
+     "memory_peak_gb": 0.2,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 69.7
+    }
+   ],
+   "finish_s": 69.7,
+   "mean_turnaround_s": 69.7,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 214,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:51:49+00:00",
+   "arrivals": [
+    [
+     0,
+     "caddy-build"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.5,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.26,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1171,
+    "oom_kills": 0,
+    "cpu_busy_pct": 47.6,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 35.5,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 2.0,
+     "io_full_s": 1.7
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1200232,
+      0
+     ],
+     [
+      5.5,
+      1206652,
+      0
+     ],
+     [
+      10.5,
+      1189116,
+      0
+     ],
+     [
+      15.5,
+      1200868,
+      0
+     ],
+     [
+      20.5,
+      1210788,
+      0
+     ],
+     [
+      25.5,
+      1213312,
+      0
+     ],
+     [
+      30.5,
+      1225856,
+      0
+     ],
+     [
+      35.5,
+      1303628,
+      0
+     ],
+     [
+      40.5,
+      1249524,
+      0
+     ],
+     [
+      45.5,
+      1227676,
+      0
+     ],
+     [
+      50.5,
+      1236704,
+      0
+     ],
+     [
+      55.5,
+      1304308,
+      0
+     ],
+     [
+      60.5,
+      1250704,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 644,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 1.49,
+    "late_ms_p99": 2.69,
+    "late_ms_worst": 3.99,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.68,
+    "work_ms_p95": 5.22,
+    "work_ms_worst": 6.72
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:52+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "claimed",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:46:32+00:00",
+     "kind": "released",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 30.9,
+     "tree_peak_gb": 0.49,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:46:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "claimed",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:47:27+00:00",
+     "kind": "released",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.8,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:47:28+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "claimed",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:49:39+00:00",
+     "kind": "released",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.1,
+     "tree_peak_gb": 1.0,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:49:40+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "claimed",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:51:24+00:00",
+     "kind": "released",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.5,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:51:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:51:51+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:52:00+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:52:00+00:00",
+     "kind": "claimed",
+     "hold": "335f61e7c3",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.11,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:53:04+00:00",
+     "kind": "released",
+     "hold": "335f61e7c3",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.11,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 63.9,
+     "tree_peak_gb": 0.51,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:53:04+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 1,
+    "first": [
+     "~/studio-lock-ab/cache/gopath/pkg/mod/cache/download/github.com/caddyserver/caddy/v2/@v/v2.10.2.info"
+    ]
+   },
+   "jobs": [
+    {
+     "job": "caddy-build",
+     "arrived_s": 0,
+     "ticket": "t6c2f681e",
+     "started_s": 0.6,
+     "ended_s": 64.8,
+     "exit": 0,
+     "run_s": 63.9,
+     "cpu_s": 119.3,
+     "cores_given": 2,
+     "memory_booked_gb": 2.11,
+     "memory_peak_gb": 0.51,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 64.8
+    }
+   ],
+   "finish_s": 64.8,
+   "mean_turnaround_s": 64.8,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 215,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:53:29+00:00",
+   "arrivals": [
+    [
+     0,
+     "cobra-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.27,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.49,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 1212,
+    "oom_kills": 0,
+    "cpu_busy_pct": 44.3,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 6.4,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.6,
+     "io_full_s": 0.4
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1241744,
+      0
+     ],
+     [
+      5.5,
+      1129920,
+      0
+     ],
+     [
+      10.5,
+      1193628,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 151,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 2.26,
+    "late_ms_p99": 2.72,
+    "late_ms_worst": 2.88,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.68,
+    "work_ms_p95": 6.69,
+    "work_ms_worst": 6.69
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:52+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "claimed",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:46:32+00:00",
+     "kind": "released",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 30.9,
+     "tree_peak_gb": 0.49,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:46:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "claimed",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:47:27+00:00",
+     "kind": "released",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.8,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:47:28+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "claimed",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:49:39+00:00",
+     "kind": "released",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.1,
+     "tree_peak_gb": 1.0,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:49:40+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "claimed",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:51:24+00:00",
+     "kind": "released",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.5,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:51:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:51:51+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:52:00+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:52:00+00:00",
+     "kind": "claimed",
+     "hold": "335f61e7c3",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.11,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:53:04+00:00",
+     "kind": "released",
+     "hold": "335f61e7c3",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.11,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 63.9,
+     "tree_peak_gb": 0.51,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:53:04+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:53:30+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:53:39+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:53:39+00:00",
+     "kind": "claimed",
+     "hold": "d72df29e4b",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.41,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:53:54+00:00",
+     "kind": "released",
+     "hold": "d72df29e4b",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.41,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 14.1,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:53:54+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "cobra-test",
+     "arrived_s": 0,
+     "ticket": "tf676aab2",
+     "started_s": 0.6,
+     "ended_s": 15.2,
+     "exit": 0,
+     "run_s": 14.1,
+     "cpu_s": 25.1,
+     "cores_given": 2,
+     "memory_booked_gb": 1.41,
+     "memory_peak_gb": 0.14,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 15.2
+    }
+   ],
+   "finish_s": 15.2,
+   "mean_turnaround_s": 15.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 216,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:54:19+00:00",
+   "arrivals": [
+    [
+     0,
+     "ripgrep-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.39,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.37,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 5807,
+    "oom_kills": 0,
+    "cpu_busy_pct": 45.1,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 5.8,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 1.5,
+     "io_full_s": 1.4
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1216340,
+      0
+     ],
+     [
+      5.5,
+      1358368,
+      0
+     ],
+     [
+      10.5,
+      1244780,
+      0
+     ],
+     [
+      15.5,
+      1189104,
+      0
+     ],
+     [
+      20.5,
+      1317500,
+      0
+     ],
+     [
+      25.5,
+      1191836,
+      0
+     ],
+     [
+      30.5,
+      1156240,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 320,
+    "late_ms_median": 0.08,
+    "late_ms_p95": 0.14,
+    "late_ms_p99": 1.22,
+    "late_ms_worst": 2.49,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.7,
+    "work_ms_p95": 7.66,
+    "work_ms_worst": 7.68
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:52+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "claimed",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:46:32+00:00",
+     "kind": "released",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 30.9,
+     "tree_peak_gb": 0.49,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:46:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "claimed",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:47:27+00:00",
+     "kind": "released",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.8,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:47:28+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "claimed",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:49:39+00:00",
+     "kind": "released",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.1,
+     "tree_peak_gb": 1.0,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:49:40+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "claimed",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:51:24+00:00",
+     "kind": "released",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.5,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:51:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:51:51+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:52:00+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:52:00+00:00",
+     "kind": "claimed",
+     "hold": "335f61e7c3",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.11,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:53:04+00:00",
+     "kind": "released",
+     "hold": "335f61e7c3",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.11,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 63.9,
+     "tree_peak_gb": 0.51,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:53:04+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:53:30+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:53:39+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:53:39+00:00",
+     "kind": "claimed",
+     "hold": "d72df29e4b",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.41,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:53:54+00:00",
+     "kind": "released",
+     "hold": "d72df29e4b",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.41,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 14.1,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:53:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:54:20+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:54:29+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:54:29+00:00",
+     "kind": "claimed",
+     "hold": "b19d177fee",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.53,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:55:01+00:00",
+     "kind": "released",
+     "hold": "b19d177fee",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.53,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.6,
+     "tree_peak_gb": 0.59,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:55:01+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 1,
+    "first": [
+     "~/.cargo/.global-cache"
+    ]
+   },
+   "jobs": [
+    {
+     "job": "ripgrep-test",
+     "arrived_s": 0,
+     "ticket": "t88fd67b2",
+     "started_s": 0.6,
+     "ended_s": 32.2,
+     "exit": 0,
+     "run_s": 31.6,
+     "cpu_s": 55.9,
+     "cores_given": 2,
+     "memory_booked_gb": 1.53,
+     "memory_peak_gb": 0.59,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 32.2
+    }
+   ],
+   "finish_s": 32.2,
+   "mean_turnaround_s": 32.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  },
+  {
+   "arm": "learn",
+   "number": 217,
+   "reset": {
+    "cache_dropped": true,
+    "swap_emptied": true,
+    "leftover_processes_ended": 0
+   },
+   "began": "2026-12-22T11:55:27+00:00",
+   "arrivals": [
+    [
+     0,
+     "tornado-test"
+    ]
+   ],
+   "machine_during": {
+    "peak_memory_gb": 1.26,
+    "peak_swap_gb": 0.0,
+    "lowest_free_gb": 15.5,
+    "swap_out_gb": 0.0,
+    "swap_in_gb": 0.0,
+    "major_faults": 250,
+    "oom_kills": 0,
+    "cpu_busy_pct": 12.0,
+    "cpu_stolen_pct": 0.0,
+    "pressure": {
+     "cpu_some_s": 0.1,
+     "cpu_full_s": 0.0,
+     "memory_some_s": 0.0,
+     "memory_full_s": 0.0,
+     "io_some_s": 0.2,
+     "io_full_s": 0.2
+    },
+    "timeline_s_usedKB_swapKB": [
+     [
+      0.5,
+      1234512,
+      0
+     ],
+     [
+      5.5,
+      1191816,
+      0
+     ],
+     [
+      10.5,
+      1120108,
+      0
+     ],
+     [
+      15.5,
+      1113316,
+      0
+     ]
+    ]
+   },
+   "probe": {
+    "wakes": 191,
+    "late_ms_median": 0.1,
+    "late_ms_p95": 0.13,
+    "late_ms_p99": 0.15,
+    "late_ms_worst": 0.33,
+    "late_over_50ms": 0,
+    "work_ms_median": 4.66,
+    "work_ms_p95": 5.48,
+    "work_ms_worst": 5.48
+   },
+   "every_job_paused_s": 0,
+   "studio_lock_events": [
+    {
+     "time": "2026-12-22T11:30:58+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:31:07+00:00",
+     "kind": "claimed",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:32:43+00:00",
+     "kind": "released",
+     "hold": "64a7892d62",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.4,
+     "tree_peak_gb": 0.99,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:32:44+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:10+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:33:19+00:00",
+     "kind": "claimed",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:34:28+00:00",
+     "kind": "released",
+     "hold": "392f88de51",
+     "job": "zstd-build: make",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:34:29+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:34:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:35:04+00:00",
+     "kind": "claimed",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "released",
+     "hold": "1482f35133",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 4.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 65.0,
+     "tree_peak_gb": 0.43,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:09+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:35+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:36:44+00:00",
+     "kind": "claimed",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:36:58+00:00",
+     "kind": "released",
+     "hold": "a6d71e48b1",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.15,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:36:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:37:34+00:00",
+     "kind": "claimed",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:38:05+00:00",
+     "kind": "released",
+     "hold": "cc0a28a5e4",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.2,
+     "tree_peak_gb": 0.6,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:38:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:38:43+00:00",
+     "kind": "claimed",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "cost_source": "default",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:39:00+00:00",
+     "kind": "released",
+     "hold": "781db88f78",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 3.0,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.7,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:39:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:27+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:39:37+00:00",
+     "kind": "claimed",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:41:11+00:00",
+     "kind": "released",
+     "hold": "d2ebc7115e",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.62,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 94.3,
+     "tree_peak_gb": 0.84,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:41:12+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:37+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:41:47+00:00",
+     "kind": "claimed",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:42:55+00:00",
+     "kind": "released",
+     "hold": "828dc7b79b",
+     "job": "zstd-build: make",
+     "mem_gb": 2.17,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.6,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:42:56+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:22+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:43:31+00:00",
+     "kind": "claimed",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:44:35+00:00",
+     "kind": "released",
+     "hold": "01d83f5dc5",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 64.0,
+     "tree_peak_gb": 0.47,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:44:36+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:45:11+00:00",
+     "kind": "claimed",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:45:25+00:00",
+     "kind": "released",
+     "hold": "08ec161112",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.81,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 13.8,
+     "tree_peak_gb": 0.13,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:45:26+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:45:52+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:46:01+00:00",
+     "kind": "claimed",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:46:32+00:00",
+     "kind": "released",
+     "hold": "d732e527bb",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.9,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 30.9,
+     "tree_peak_gb": 0.49,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:46:33+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:46:59+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:47:09+00:00",
+     "kind": "claimed",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:47:27+00:00",
+     "kind": "released",
+     "hold": "23cd445c02",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 1.66,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.8,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:47:28+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:47:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:48:03+00:00",
+     "kind": "claimed",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:49:39+00:00",
+     "kind": "released",
+     "hold": "5b3299eee3",
+     "job": "fmt-build: cmake --build build",
+     "mem_gb": 2.16,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 96.1,
+     "tree_peak_gb": 1.0,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:49:40+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:06+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:50:15+00:00",
+     "kind": "claimed",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:51:24+00:00",
+     "kind": "released",
+     "hold": "f4390cb709",
+     "job": "zstd-build: make",
+     "mem_gb": 1.57,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 68.5,
+     "tree_peak_gb": 0.2,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:51:25+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:51:51+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:52:00+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:52:00+00:00",
+     "kind": "claimed",
+     "hold": "335f61e7c3",
+     "job": "caddy-build: go build ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 2.11,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:53:04+00:00",
+     "kind": "released",
+     "hold": "335f61e7c3",
+     "job": "caddy-build: go build ...",
+     "mem_gb": 2.11,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 63.9,
+     "tree_peak_gb": 0.51,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:53:04+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:53:30+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:53:39+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:53:39+00:00",
+     "kind": "claimed",
+     "hold": "d72df29e4b",
+     "job": "cobra-test: go test ...",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.41,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:53:54+00:00",
+     "kind": "released",
+     "hold": "d72df29e4b",
+     "job": "cobra-test: go test ...",
+     "mem_gb": 1.41,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 14.1,
+     "tree_peak_gb": 0.14,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:53:54+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:54:20+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:54:29+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:54:29+00:00",
+     "kind": "claimed",
+     "hold": "b19d177fee",
+     "job": "ripgrep-test: cargo test --workspace",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.53,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:55:01+00:00",
+     "kind": "released",
+     "hold": "b19d177fee",
+     "job": "ripgrep-test: cargo test --workspace",
+     "mem_gb": 1.53,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 31.6,
+     "tree_peak_gb": 0.59,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:55:01+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:55:28+00:00",
+     "kind": "service"
+    },
+    {
+     "time": "2026-12-22T11:55:37+00:00",
+     "kind": "machine"
+    },
+    {
+     "time": "2026-12-22T11:55:37+00:00",
+     "kind": "claimed",
+     "hold": "f23c03dd94",
+     "job": "tornado-test: python -m tornado.test",
+     "waited_minutes": 0.0,
+     "mem_gb": 1.22,
+     "cpu": 2,
+     "cost_source": "similar",
+     "avail_mb": 7987
+    },
+    {
+     "time": "2026-12-22T11:55:55+00:00",
+     "kind": "released",
+     "hold": "f23c03dd94",
+     "job": "tornado-test: python -m tornado.test",
+     "mem_gb": 1.22,
+     "cpu": 2,
+     "width": 2,
+     "wall_seconds": 17.9,
+     "tree_peak_gb": 0.07,
+     "outcome": "ok",
+     "exit_code": 0
+    },
+    {
+     "time": "2026-12-22T11:55:56+00:00",
+     "kind": "service"
+    }
+   ],
+   "changed_outside": {
+    "files": 0,
+    "first": []
+   },
+   "jobs": [
+    {
+     "job": "tornado-test",
+     "arrived_s": 0,
+     "ticket": "t0f121c46",
+     "started_s": 0.6,
+     "ended_s": 19.2,
+     "exit": 0,
+     "run_s": 17.9,
+     "cpu_s": 7.7,
+     "cores_given": 2,
+     "memory_booked_gb": 1.22,
+     "memory_peak_gb": 0.07,
+     "ok": true,
+     "wait_s": 0.6,
+     "turnaround_s": 19.2
+    }
+   ],
+   "finish_s": 19.2,
+   "mean_turnaround_s": 19.2,
+   "mean_wait_s": 0.6,
+   "failed": []
+  }
+ ]
+}

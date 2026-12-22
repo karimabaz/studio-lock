@@ -1,6 +1,6 @@
 # A push to claude/v4-width-bench that changes this file starts one benchmark run (docs/WIDTH-BENCHMARK.md).
 # mode: solo, learn, pilot or measured. orders: one runner per |, each a comma-separated list of arms, in order.
-# parallel: how many runners at once, at most 3. prio: with mode=learn, also the priority check on these systems.
+# parallel: how many runners at once, at most 3. prio: also the priority check on these systems.
 workload=two-core.json|memory.json
 mode=learn
 parallel=2

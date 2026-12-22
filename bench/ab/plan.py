@@ -5,7 +5,7 @@ import sys
 
 d = dict(x.split("=", 1) for x in (y.strip() for y in open(sys.argv[1], encoding="utf-8")) if "=" in x and x[0] != "#")
 mode, works, inc = d["mode"], d.get("workload", "workload.json").split("|"), []
-if mode == "learn" and d.get("prio"):                   # the priority check, on each system named
+if d.get("prio"):                                       # the priority check, on each system named
     inc += [{"name": "prio-" + x, "os": x, "workload": works[0], "wrap": "", "args": ""} for x in d["prio"].split("|")]
 for work in works:                                      # several workloads: one after another, each with every order
     if mode in ("solo", "learn"):

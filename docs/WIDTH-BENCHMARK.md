@@ -81,6 +81,9 @@ Windows jobs run in the "below normal" class, which this change doesn't touch; i
   the first version; they say nothing about the version being released. Its parts 2 and 3 were planned, never started and
   are replaced by the ones above. What changed in the plan: warm runs were added to both, and part 3's jobs were replaced,
   because replays showed the first ones could not have brought out the first version's own memory trouble.
+- **December 22, 2026: the first priority check on Windows measured the wrong thing and is run again.** The program that
+  stands in for the person's was taken to run at normal priority. Its numbers only make sense if GitHub's Windows runner
+  starts programs in a lower class. It now sets the normal class itself and records the class it was started in.
 - **December 22, 2026: one look at part 2's jobs before it was measured.** To test the harness, part 2's jobs ran on a
   2-core cloud workspace that other work was disturbing: the first version finished in 774 s and the build before it in
   796 s, one run each; then it was stopped. No job or rule of part 2 was changed because of it, and it isn't in the

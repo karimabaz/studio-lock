@@ -37,7 +37,15 @@ def person(ps, secs):
     return round(share, 2), round(sorted(late)[142], 1)
 
 
-out = {"system": platform.platform(), "cores": CORES, "rows": []}
+if WIN:                                                 # a person's program runs in the normal class, whatever started this
+    import ctypes
+    k = ctypes.windll.kernel32
+    k.GetCurrentProcess.restype = ctypes.c_void_p
+    k.GetPriorityClass.argtypes, k.SetPriorityClass.argtypes = [ctypes.c_void_p], [ctypes.c_void_p, ctypes.c_uint32]
+    was = k.GetPriorityClass(k.GetCurrentProcess())
+    k.SetPriorityClass(k.GetCurrentProcess(), 0x20)
+    print("this process's priority class: %#x, now %#x" % (was, k.GetPriorityClass(k.GetCurrentProcess())), flush=True)
+out = {"system": platform.platform(), "cores": CORES, "started_in_class": hex(was) if WIN else None, "rows": []}
 levels = (0, 1) if WIN else (0, 5, 10)
 for r in range(3):
     for per in (1, 2, 4):
