@@ -27328,7 +27328,7 @@ def phone_web_view():
                 direct or addrs) else "Only this computer can open this page.",
             "direct": {"on": st != "off", "state": st, "label": OUTSIDE_LABEL, "says": OUTSIDE_SAYS,
                        "word": DIRECT_WORDS.get(st, "On"), "line": DIRECT_LINES.get(st, "") or direct_left_text()},
-            "phones": [dict(x) for x in d["browsers"]],
+            "phones": [dict(x, direct=bool(x.get("direct"))) for x in d["browsers"]],
             "code": {"open": bool(wp and not wp["used"] and time.time() < wp["expires"]),
                      "used": bool(wp and wp["used"]),
                      "expires": iso(datetime.datetime.fromtimestamp(wp["expires"]).astimezone()) if wp else None}}
