@@ -62,20 +62,27 @@ class Cores(Board):
         self.put([me])
         self.assertEqual(self.width(me, 60.0)["n"], 16)     # alone: every core
 
-    def test_one_small_run_at_full_width_hides_nothing(self):
-        history(self.home, runs("me", "build it", 3.0, n=9, width=2) + runs("me", "build it", 0.3, n=1, width=16))
-        self.assertGreaterEqual(self.peak(16), self.peak(2))
-        self.assertEqual(self.peak(16), 28.0)               # one run may have had nothing to do: 3 GB x 8, as before
-        self.assertEqual(self.width(self.crowd(4.0), 6.5)["n"], 4)
+    def test_quick_runs_at_full_width_dont_hide_what_narrow_runs_took(self):
+        """The same command can be a full build one day and have almost nothing to do the next. Quick runs beside real
+        narrow ones (among its last 10) don't lower the estimate (docs/CORES.md, the second review)."""
+        for quick in (1, 2, 4):
+            history(self.home, runs("me", "build %d" % quick, 3.0, n=4, width=2) +
+                    runs("me", "build %d" % quick, 0.3, n=quick, width=16))
+            self.assertEqual(sl.learned_peak_at("me", "build", "build %d" % quick, None, 16, 4), 28.0, quick)  # 3 x 8
 
-    def test_two_small_runs_at_full_width_never_push_it_below_what_a_run_really_took(self):
-        history(self.home, runs("me", "build it", 3.0, n=7, width=2) + runs("me", "build it", 0.3, n=2, width=16))
-        self.assertEqual(self.peak(16), self.peak(2))
-
-    def test_a_peak_measured_twice_at_full_width_beats_one_multiplied_up_from_a_narrow_run(self):
-        history(self.home, runs("me", "build it", 3.0, n=2, width=16) + runs("me", "build it", 3.0, n=2, width=2))
-        self.assertEqual(self.peak(16), 4.0)                # was 28 GB
-        self.assertEqual(self.width(self.crowd(4.0), 6.5)["n"], 16)
+    def test_a_job_that_mostly_ran_narrow_needs_the_free_memory_for_every_core(self):
+        """The second review's case: 8 cores, 16 GB, two builds of 6.8 GB. Each ran 4 times 2 cores wide (2 GB) and then
+        twice at full width with a fifth of the work (1.4 GB). It books 3 GB, and that says nothing about 8 cores."""
+        os.environ.update(STUDIO_LOCK_CORES="8", STUDIO_LOCK_MEMORY_GB="16")
+        history(self.home, runs("me", "build it", 2.0, n=4, width=2) + runs("me", "build it", 1.36, n=2, width=8))
+        booked = sl.learned_v4("me", "build", "build it", None)["mem_gb"]
+        self.assertEqual(booked, 3.0)
+        me = hold(1, booked, 0.0, owner="me", job="build it", type="build", cost_source="measured")
+        self.put([me, hold(2, booked, 5.0, mem_now_gb=3.0)])
+        self.assertFalse(sl.width_booked(me, 8, 4))
+        self.assertEqual(self.width(me, 10.0)["n"], 4)      # 6 GB above the 4 GB floor; its peak may be 9.5
+        w = self.width(me, 14.0)
+        self.assertEqual((w["n"], w["full_by_room"]), (8, True))    # it fits the memory measured free: every core
 
     def test_a_wide_run_is_still_scaled_down_for_a_narrower_one(self):
         """--flex asks what the job takes 4 cores wide; its full-width peak must not be the answer."""
@@ -109,6 +116,15 @@ class Priority(Board):
                              env=self.v4())
         self.assertEqual(code, 0, out)
         want = 0x4000 if sl.IS_WIN else min(19, os.getpriority(os.PRIO_PROCESS, 0) + 10)   # below normal; 10 steps
+        self.assertIn("PRIO %d" % want, out)
+
+    def test_a_run_inside_a_run_is_not_lowered_again(self):
+        me = os.path.abspath(sl.__file__)
+        code, out = self.cli("run", "--owner", "a", "--job", "outer", "--", sys.executable, me, "run", "--owner", "a",
+                             "--job", "inner", "--", sys.executable, "-c", self.WIN if sl.IS_WIN else self.SHOW,
+                             env=self.v4())
+        self.assertEqual(code, 0, out)
+        want = 0x4000 if sl.IS_WIN else min(19, os.getpriority(os.PRIO_PROCESS, 0) + 10)
         self.assertIn("PRIO %d" % want, out)
 
 

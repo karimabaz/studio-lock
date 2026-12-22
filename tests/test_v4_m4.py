@@ -274,7 +274,7 @@ class Urgent(Jobs):
         self.assertFalse(ok)
         self.assertIn("vip", why)                         # the planner (Auto) or the hold says so
         me = {"owner": "b", "job": "tests", "mem_gb": 6, "gpu": False, "resources": []}
-        b = sl.load_board()                              # the room is measured (never slower, Dec 17)
+        b = sl.load_board()                              # the room is measured (Dec 17)
         m = sl.live_memory_m(sl.machine(self.cfg, v4=True), sl.live_v4(), b, me)
         why = sl.urgent_refusal(b, me, m, sl.load_priorities())
         self.assertIn("holding new starts for vip's 'release' (Urgent, set by the person)", why)
@@ -396,7 +396,7 @@ class Presence(Base):
     def test_while_you_are_here_jobs_still_start_and_none_is_touched(self):
         cfg = sl.load_config(os.path.join(self.home, "config.json"))
         away, here = sl.machine(cfg, v4=True), sl.machine(cfg, v4=True, present=True)
-        self.assertEqual(here["budget_memory_gb"], away["budget_memory_gb"])   # never slower (Dec 17): the same
+        self.assertEqual(here["budget_memory_gb"], away["budget_memory_gb"])   # Dec 17: the same
         self.assertEqual((here["busy_cpu"], away["busy_cpu"]), (95, None))     # floor; only a saturated processor
         self.board()
         p = mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=60,gpu=0"})

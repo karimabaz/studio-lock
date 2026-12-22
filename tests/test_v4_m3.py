@@ -96,7 +96,7 @@ class Base(unittest.TestCase):
     def hold(self, mem, **more):
         """A running booking. Its peak is a measured one (cost_source "measured"), and its process (this test's) uses
         far less now, so Studio Lock 4 counts the rest of its peak as still to come: the measured stand-in for a big
-        job taking its memory (never slower, Dec 17: a booking alone is never a reason to wait)."""
+        job taking its memory (Dec 17: a booking alone is never a reason to wait)."""
         return dict({"id": "big", "owner": "other", "job": "export", "type": "build", "resources": [], "cpu": 0,
                      "mem_gb": mem, "gpu": False, "started": ago(10), "expected_minutes": 30, "pid": os.getpid(),
                      "host": socket.gethostname(), "cost_source": "measured"}, **more)

@@ -309,7 +309,7 @@ class OwnerGate(Base):
         with open(os.path.join(self.home, "board.json"), "w") as f:
             json.dump(b, f)
 
-    def mine(self, owners):     # 24 GB measured free (floor 6.4): room for one 10 GB job, not two (never slower)
+    def mine(self, owners):     # 24 GB measured free (floor 6.4): room for one 10 GB job, not two
         return self.cli("claim", "--owner", "me", "--job", "long export", "--minutes", "60", "--pid", self.pid,
                         "--cpu", "6", "--mem", "10", env={"STUDIO_LOCK_V4_OWNERS": owners,
                                                           "STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=24,gpu=0"})
