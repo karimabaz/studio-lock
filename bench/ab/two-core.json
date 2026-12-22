@@ -1,0 +1,201 @@
+{
+ "name": "studio-lock-two-core",
+ "version": 1,
+ "seed": 7,
+ "arrival_window_seconds": 60,
+ "limits": "2 processor cores (0 and 2) and 8 GB, by a control group around the whole benchmark (small.sh)",
+ "tools": {
+  "go": {
+   "url": "https://go.dev/dl/go1.25.14.linux-amd64.tar.gz",
+   "sha256": "a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712"
+  },
+  "node": {
+   "url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz",
+   "sha256": "69b09dba5c8dcb05c4e4273a4340db1005abeafe3927efda2bc5b249e80437ec"
+  },
+  "rustup": {
+   "url": "https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init",
+   "sha256": "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c"
+  },
+  "pip": [
+   "uv==0.9.11",
+   "cmake==3.31.10",
+   "ninja==1.13.0"
+  ],
+  "pnpm": "10.20.0",
+  "python": "3.13",
+  "python_packages_as_of": "2025-11-20"
+ },
+ "projects": {
+  "fmt": {
+   "repo": "https://github.com/fmtlib/fmt",
+   "tag": "12.2.1",
+   "commit": "208219daff58f2a7438f6931cc2ddc358acf33ef",
+   "license": "MIT"
+  },
+  "zstd": {
+   "repo": "https://github.com/facebook/zstd",
+   "tag": "v1.5.7",
+   "commit": "f8745da6ff1ad1e7bab384bd1f9d742439278e99",
+   "license": "BSD-3-Clause or GPL-2.0"
+  },
+  "caddy": {
+   "repo": "https://github.com/caddyserver/caddy",
+   "tag": "v2.10.2",
+   "commit": "551f793700fe1550845c824470b623fd1aa03d36",
+   "license": "Apache-2.0"
+  },
+  "cobra": {
+   "repo": "https://github.com/spf13/cobra",
+   "tag": "v1.10.2",
+   "commit": "88b30ab89da2d0d0abb153818746c5a2d30eccec",
+   "license": "Apache-2.0"
+  },
+  "ripgrep": {
+   "repo": "https://github.com/BurntSushi/ripgrep",
+   "tag": "16.0.0",
+   "commit": "669cb4c755db20b26c3af3d923c042ae224c7496",
+   "license": "MIT or Unlicense"
+  },
+  "tornado": {
+   "repo": "https://github.com/tornadoweb/tornado",
+   "tag": "v6.5.10",
+   "commit": "143a06bad00bc49ee00dbf61c0b63cc3d23a52a7",
+   "license": "Apache-2.0"
+  }
+ },
+ "jobs": [
+  {
+   "id": "fmt-build",
+   "project": "fmt",
+   "what": "C++: build the library and its tests",
+   "prep": [
+    [
+     "cmake",
+     "-S",
+     ".",
+     "-B",
+     "build",
+     "-G",
+     "Ninja"
+    ]
+   ],
+   "clean": [],
+   "command": [
+    "cmake",
+    "--build",
+    "build"
+   ]
+  },
+  {
+   "id": "zstd-build",
+   "project": "zstd",
+   "what": "C: a bare make, which uses one core",
+   "prep": [],
+   "clean": [],
+   "command": [
+    "make"
+   ]
+  },
+  {
+   "id": "caddy-build",
+   "project": "caddy",
+   "what": "Go: build every package",
+   "prep": [
+    [
+     "go",
+     "mod",
+     "download"
+    ]
+   ],
+   "clean": [
+    [
+     "rm",
+     "-rf",
+     "{gocache}"
+    ]
+   ],
+   "command": [
+    "go",
+    "build",
+    "./..."
+   ]
+  },
+  {
+   "id": "cobra-test",
+   "project": "cobra",
+   "what": "Go: a short test suite",
+   "prep": [
+    [
+     "go",
+     "mod",
+     "download"
+    ]
+   ],
+   "clean": [
+    [
+     "rm",
+     "-rf",
+     "{gocache}"
+    ]
+   ],
+   "command": [
+    "go",
+    "test",
+    "./..."
+   ]
+  },
+  {
+   "id": "ripgrep-test",
+   "project": "ripgrep",
+   "what": "Rust: build and run every test",
+   "prep": [
+    [
+     "cargo",
+     "fetch",
+     "--locked"
+    ]
+   ],
+   "clean": [],
+   "command": [
+    "cargo",
+    "test",
+    "--workspace"
+   ]
+  },
+  {
+   "id": "tornado-test",
+   "project": "tornado",
+   "what": "Python: a network library's tests, which mostly wait",
+   "prep": [
+    [
+     "uv",
+     "venv",
+     "-q",
+     "--clear",
+     "--python",
+     "{python}",
+     ".venv"
+    ],
+    [
+     "uv",
+     "pip",
+     "install",
+     "-q",
+     "--exclude-newer",
+     "{as_of}",
+     "--python",
+     ".venv/bin/python",
+     "-e",
+     "."
+    ]
+   ],
+   "clean": [],
+   "command": [
+    ".venv/bin/python",
+    "-m",
+    "tornado.test"
+   ]
+  }
+ ]
+}

@@ -553,7 +553,7 @@ def save(name, d):
 
 
 def head(label, **kw):
-    return dict({"schema": 1, "label": label, "workload": hashlib.sha256(open(WORKLOAD, "rb").read()).hexdigest(),
+    return dict({"schema": 1, "label": label, "limits": W.get("limits"), "workload": hashlib.sha256(open(WORKLOAD, "rb").read()).hexdigest(),
                  "machine": machine(), "studio_lock": studio_lock_version(), "protected": protect()}, **kw)
 
 
@@ -690,7 +690,8 @@ def report(d):
                 if ps:
                     s["against_before"][a][name] = verdict(ps, least)
     t = ["# Results", "", "Made by `bench/ab/ab.py report` from the raw files beside this one. The method, fixed before "
-         "these runs, is [docs/AB-BENCHMARK.md](../../../docs/AB-BENCHMARK.md).", "",
+         "these runs, is [docs/AB-BENCHMARK.md](../../../docs/AB-BENCHMARK.md) with "
+         "[docs/WIDTH-BENCHMARK.md](../../../docs/WIDTH-BENCHMARK.md).", "",
          "Each cell: median (lowest to highest) over that arm's runs.", "",
          "| Measure | " + " | ".join(ARMS[a] for a in arms) + " |", "|---|" + "---:|" * len(arms)]
     t.append("| Runs | " + " | ".join(str(s["arms"][a]["runs"]) for a in arms) + " |")
@@ -745,6 +746,8 @@ def report(d):
             c.append("%s, %s" % (fmt(statistics.median(ws)) if ws else "n/a", fmt(statistics.median(rs)) if rs else
                                  "n/a"))
         t.append("| %s | %s |" % (j["id"], " | ".join(c)))
+    if W.get("limits"):
+        t += ["", "Every run used %s." % W["limits"]]
     t += ["", "## The machines", "", "| Machine | Processor | Cores | Memory (GB) | Swap (GB) | System | Runner image |",
           "|---|---|---:|---:|---:|---|---|"]
     for f in files:
