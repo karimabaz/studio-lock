@@ -3,13 +3,17 @@ graphics job, a job of no known size books a small part of the card, and a waiti
 back. Run: python -m unittest discover tests. Every number here is made up."""
 import datetime
 import os
+import shutil
 import socket
+import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from test_kit_front import KitBase, ROOT, kit_text, mk  # noqa: E402
 from test_v4_m2 import Base, sl  # noqa: E402
 os.environ["STUDIO_LOCK_TESTING"] = "1"   # the STUDIO_LOCK_FAKE_* readings count only in tests
 
@@ -174,6 +178,87 @@ class Graphics(Base):
         q = self.board()["queue"][0]
         self.assertEqual(q["since"], since)
         self.assertFalse(sl.waiter_gone(q))
+
+
+class KitBuilds(KitBase):
+    """The kit file for every chat (--owners "*"), and the build before this change (fde60a0) swapped with it while
+    jobs run, both ways."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["STUDIO_LOCK_FAKE_GPU"] = "nv0:24:1:Card"
+        self.procs = []
+        self.addCleanup(self.let_go)
+
+    def put(self, text):
+        with open(self.file + ".new", "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        for _ in range(100):                                # Windows: open elsewhere for a moment
+            try:
+                return os.replace(self.file + ".new", self.file)
+            except PermissionError:
+                time.sleep(0.05)
+        self.fail("the file could not be swapped")
+
+    def old_text(self):
+        git = shutil.which("git")
+        got = [subprocess.run([git, "show", "fde60a0:" + f], cwd=ROOT, capture_output=True) for f in (
+            "studio_lock.py", "rollout/kit/kit_front.py")] if git else []
+        if not got or any(p.returncode for p in got):
+            self.skipTest("the build before this change is not in this copy's git history")
+        return mk.build(*[p.stdout.decode("utf-8").replace("\r\n", "\n") for p in got], "*")
+
+    def start(self, name):
+        """A graphics job through the kit's command line that runs until let_go; back once it has started."""
+        up, stop = os.path.join(self.dir, name + ".up"), os.path.join(self.dir, "stop")
+        body = ("import os, time; open(%r, 'w').close(); t = time.time()\n"
+                "while not os.path.exists(%r) and time.time() - t < 90: time.sleep(0.1)" % (up, stop))
+        p = subprocess.Popen([sys.executable, "-I", self.file, "--for", "pc", "run", "--job", name, "--type", "test",
+                              "--gpu", "--mem", "1", "--minutes", "5", "--", sys.executable, "-c", body],
+                             env=dict(self.env, STUDIO_APP="App " + name), cwd=self.dir, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(p)
+        t = time.time()
+        while not os.path.exists(up) and p.poll() is None and time.time() - t < 60:
+            time.sleep(0.1)
+        return os.path.exists(up)
+
+    def let_go(self):
+        open(os.path.join(self.dir, "stop"), "w").close()
+        return [p.wait(60) for p in self.procs]
+
+    def holds(self):
+        return {h["job"]: (h.get("gpu_gb"), h.get("gpu_whole")) for h in self.board()["holds"]}
+
+    def test_the_kit_build_starts_books_runs_and_releases(self):
+        self.put(kit_text("*"))
+        self.assertTrue(self.start("one") and self.start("two"))
+        self.assertEqual(self.holds(), {"one": (1.0, None), "two": (1.0, None)})
+        self.assertEqual(self.let_go(), [0, 0])
+        self.assertEqual((self.board()["holds"], self.board()["queue"]), ([], []))
+
+    def test_this_build_put_in_while_the_old_one_runs_a_job(self):
+        self.put(self.old_text())
+        self.assertTrue(self.start("old"))
+        self.assertEqual(self.holds(), {"old": (None, True)})   # the whole card
+        self.put(kit_text("*"))
+        self.assertTrue(self.start("new"))
+        self.assertEqual(self.holds(), {"old": (1.0, None), "new": (1.0, None)})
+        self.assertEqual(self.let_go(), [0, 0])
+        self.assertEqual((self.board()["holds"], self.board()["queue"]), ([], []))
+
+    def test_the_old_build_put_back_while_this_one_runs_jobs(self):
+        old = self.old_text()
+        self.put(kit_text("*"))
+        self.assertTrue(self.start("one") and self.start("two"))
+        self.put(old)
+        self.assertFalse(self.start("three"))               # the old build wants the whole card: it waits its turn
+        self.assertEqual(self.holds(), {"one": (1.0, None), "two": (1.0, None)})
+        self.assertEqual(self.let_go()[:2], [0, 0])
+        os.remove(os.path.join(self.dir, "stop"))
+        self.assertTrue(self.start("three"))
+        self.assertEqual(self.let_go()[-1], 0)
+        self.assertEqual((self.board()["holds"], self.board()["queue"]), ([], []))
 
 
 if __name__ == "__main__":
