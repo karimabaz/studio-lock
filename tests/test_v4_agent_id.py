@@ -367,8 +367,8 @@ class Dashboard(Rows):
         self.assertEqual(code, 0, out)
         s = self.report()
         run = s["running"][0]
-        self.assertEqual((run["agent"], run["model"], run["effort"]), ("codex", self.HOSTILE, "high"))
-        self.assertEqual(run["ai"], "Codex \u00b7 %s \u00b7 high" % self.HOSTILE)   # kept as text: the page escapes
+        self.assertEqual((run["agent"], run["model"], run["effort"]), ("codex", None, "high"))
+        self.assertEqual(run["ai"], "Codex \u00b7 high")                 # only a plain model name is kept (Dec 22)
         self.assertEqual(s["schema"], 1)
         tk = [t for t in s["tickets"] if t["owner"] == "Hail Caesar"]      # saved before its runner starts
         self.assertEqual((tk[0]["agent"], tk[0]["ai"]), ("cursor", "Cursor"))
@@ -554,7 +554,8 @@ class ReviewFixes(unittest.TestCase):
         groups = sl.metrics_compute(rows, "agent")["groups"]
         self.assertEqual(list(groups), [("xy " + long)[:40].strip()])
         self.assertEqual(list(sl.metrics_compute(rows, "model")["groups"]), ["m"])
-        self.assertEqual(sl.agent_fields({"agent": "a\u202eb", "model": long})["model"], long[:40].strip())
+        self.assertEqual(sl.agent_fields({"agent": "a\u202eb", "model": "word " * 9})["model"], ("word " * 8).strip())
+        self.assertNotIn("model", sl.agent_fields({"agent": "x", "model": long}))    # no model is named like that
         self.assertEqual(sl.agent_fields({"agent": "a\u202eb"})["agent"], "ab")
 
     def test_6_a_hidden_character_cannot_split_a_key(self):

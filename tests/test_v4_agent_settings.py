@@ -165,5 +165,36 @@ class FromSettings(unittest.TestCase):
                              ("codex", "gpt-6.1-sol", "medium", "settings", "settings"))
 
 
+class NoAccounts(unittest.TestCase):
+    """A cloud provider's address for a model names the account or project it belongs to: never kept (Dec 22, 2026)."""
+    setUp, put, info = FromSettings.setUp, FromSettings.put, FromSettings.info
+    ARN = "arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/abcd1234"
+    BAD = (ARN, "projects/my-project-77/locations/us/publishers/x/models/y", "123456789012", "acct-123456789012-opus",
+           "me@corp.example", "https://x.example/v1", "a" * 65, "", "opus;rm")
+
+    def test_only_a_plain_name_is_a_model(self):
+        for v in self.BAD:
+            self.assertIsNone(sl.plain_model(v), v)
+        for v in ("opus", "opusplan", "claude-opus-5-6", "claude-sonnet-4-5-20250929", "gpt-6.1-sol", "Gemini 3 Pro",
+                  "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-opus-4@20250929", "o3"):
+            self.assertEqual(sl.plain_model(v), v)
+
+    def test_an_account_never_reaches_the_history_by_any_way_in(self):
+        env = CLAUDE
+        for v in self.BAD[:2]:
+            self.put(os.path.join(self.home, ".claude", "settings.json"), {"model": v, "effortLevel": "high"})
+            self.assertNotIn("model", self.info(env))
+            self.assertNotIn("model", self.info(dict(env, ANTHROPIC_MODEL=v)))
+            self.assertNotIn("model", self.info(dict(env, STUDIO_LOCK_MODEL=v)))
+            old = {"agent": "claude", "model": v, "model_reported": v}         # a booking an earlier build made
+            self.assertNotRegex(json.dumps([sl.agent_fields(old), sl.ai_fields(old)]), "1234|my-project")
+
+    def test_max_is_not_a_level_the_file_can_set(self):
+        """code.claude.com/docs/en/model-config: effortLevel takes low, medium, high or xhigh, and not max."""
+        for level, want in (("max", None), ("xhigh", "xhigh"), ("ultracode", None)):
+            self.put(os.path.join(self.home, ".claude", "settings.json"), {"model": "claude-opus-4-6", "effortLevel": level})
+            self.assertEqual(self.info(CLAUDE).get("effort"), want)
+
+
 if __name__ == "__main__":
     unittest.main()

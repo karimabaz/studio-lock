@@ -202,6 +202,10 @@ class DirectBase(PhoneBase):
         self.patch("dashboard_server", self.server)
         self.addCleanup(self.stop_all)
         self.webs = []
+        os.environ["STUDIO_LOCK_FAKE_GATEWAY"] = FAKE
+        self.addCleanup(os.environ.pop, "STUDIO_LOCK_FAKE_GATEWAY", None)
+        self.patch("DIRECT_PORTS", {"pcp": free_port(), "ssdp": free_port()})   # nobody answers there
+        sl.Strangers.KNOWN.clear()
 
     @staticmethod
     def server(*a, **kw):
@@ -227,8 +231,6 @@ class DirectBase(PhoneBase):
         r = Router(speaks, **kw)
         self.addCleanup(r.close)
         self.patch("DIRECT_PORTS", r.ports)
-        os.environ["STUDIO_LOCK_FAKE_GATEWAY"] = FAKE   # put back by in_home's cleanup of the environment
-        self.addCleanup(os.environ.pop, "STUDIO_LOCK_FAKE_GATEWAY", None)
         return r
 
     def on(self):
@@ -408,6 +410,7 @@ class Ways(DirectBase):
             got = find(v6)
             if got is not None:
                 self.assertEqual(ipaddress.ip_address(got.split("%")[0]).version, 6 if v6 else 4)
+        os.environ.pop("STUDIO_LOCK_FAKE_GATEWAY")
         self.assertEqual(sl.direct_net(), {"gw": None, "me": None, "gw6": None, "me6": None})   # never in a test
 
     def test_linux_route_tables(self):
@@ -426,7 +429,12 @@ class Ways(DirectBase):
         exe = os.path.join("C:\\Py", "pythonw.exe")
         rule = "v2.31|Action=%s|Active=%s|Dir=In|Protocol=%s|Profile=Private|App=" + exe + "|Name=Python|"
         block, allow = rule % ("Block", "TRUE", 6), rule % ("Allow", "TRUE", 6)
-        for rules, want in (([], None), ([block], "block"), ([block, allow], None), ([allow], None),
+        both = block.replace("Private", "Public")                        # what Windows keeps when only private ones are ticked
+        for rules, on, want in (([both, allow], ("Private",), None), ([both, allow], ("Public",), "block"),
+                                ([both, allow], (), None), ([both, allow], ("Private", "Public"), "block"),
+                                ([block.replace("Profile=Private|", "")], ("Domain",), "block")):
+            self.assertEqual(sl.firewall_says(rules, exe, on), want, (rules, on))
+        for rules, want in (([], None), ([block], "block"), ([block, allow], "block"), ([allow], None),
                             ([rule % ("Block", "FALSE", 6)], None), ([rule % ("Block", "TRUE", 17)], None),
                             ([block.replace("Dir=In", "Dir=Out")], None), ([block.replace("Py", "Other")], None)):
             self.assertEqual(sl.firewall_says(rules, exe), want, rules)
@@ -498,12 +506,15 @@ class Switch(DirectBase):
             self.assertFalse(sl.phone_outside(), str(bad)[:60])
         with open(p, "w", encoding="utf-8") as f:
             json.dump(good, f)
+        self.assertFalse(sl.phone_outside())                             # its own old, rightly signed copy: off is off
+        self.on()
         self.assertTrue(sl.phone_outside())
         os.remove(sl.person_path("person.key"))
         self.assertFalse(sl.phone_outside())
 
     def test_only_true_counts(self):
-        for v in (1, "true", "on", [1], None, False):
+        for v in (1, True, "true", "on", [1], None, False, {"id": "x"}, {"id": "0" * 32}, {"id": "0" * 32, "mark": [1]},
+                  {"id": "0" * 32, "mark": [True, 1]}):
             self.assertNotIn("outside", sl._phone_clean({"outside": v}))
 
     def test_no_agent_route_turns_it_on(self):
@@ -629,7 +640,7 @@ class Kept(DirectBase):
         addr, port = self.go()
         nonce = self.access.routes["web"]["nonce"]
         self.access.users.clear()
-        with mock.patch.object(sl, "direct_close", lambda r: None), mock.patch.object(self.access, "note", lambda *a: None):
+        with mock.patch.object(self.access, "end", self.access.let_go):   # (the system frees the lock)
             self.access.wake.set()
             self.access.thread.join(10)                                  # it ended without a word
         self.assertTrue(r.maps)
@@ -662,6 +673,373 @@ class Kept(DirectBase):
             self.assertIsNone(self.go())
             self.assertEqual(sl.phone_web_view()["direct"]["line"], sl.OUTSIDE_BLOCKED)
         self.assertEqual(r.maps, {})
+
+
+class Off(DirectBase):
+    """Off always wins (review of Dec 22, 2026)."""
+
+    def hold_the_lock(self):
+        """Another live process holds phones.json's lock for as long as this test runs."""
+        p = sl.person_path("phones.json") + ".lock"
+        with open(p, "w") as f:
+            f.write("%d deadbeef" % os.getppid())
+        self.addCleanup(lambda: os.path.exists(p) and os.remove(p))
+
+    def test_off_is_at_once_even_while_the_file_is_locked(self):
+        self.on()
+        self.hold_the_lock()
+        t = time.monotonic()
+        self.assertTrue(sl.phone_outside_set(False, by="an agent"))
+        self.assertLess(time.monotonic() - t, 3)
+        self.assertFalse(sl.phone_outside())
+        self.assertEqual([x["what"].split(": ")[1] for x in self.audit_rows()], ["on", "off"])
+
+    def test_restore_never_brings_it_back(self):
+        self.on()
+        self.hold_the_lock()
+        with mock.patch.object(sl, "proc_table", lambda *a, **k: {os.getpid(): (1, 0, 0, "python")}):
+            code, said = sl._run_quiet(sl.break_glass, confirmed="the person")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(sl._run_quiet(sl.restore, confirmed="the person")[0], 0)
+        self.assertFalse(sl.phone_outside())
+        self.assertEqual([x["state"] for x in self.audit_rows()], ["on", "off"])
+
+    def test_restore_itself_turns_it_off_whatever_happened_meanwhile(self):
+        sl.write_json(sl.person_path("lockdown.json"), {"since": "2026-12-22T00:00:00", "by": "the person"})
+        with mock.patch.object(sl, "lockdown", lambda: None):
+            self.on()
+            self.assertTrue(sl.phone_outside())
+        self.assertEqual(sl._run_quiet(sl.restore, confirmed="the person")[0], 0)
+        self.assertFalse(sl.phone_outside())
+
+    def test_old_copies_put_back_stay_off(self):
+        import shutil
+        files = [sl.person_path(n) for n in ("phones.json", sl.OUTSIDE_MARK)]
+        self.on()
+        for p in files:
+            shutil.copy2(p, p + ".old")
+        sl.phone_outside_set(False, by="the test")
+        shutil.copy2(files[0] + ".old", files[0])                        # the signed "on" alone
+        self.assertFalse(sl.phone_outside())
+        shutil.copy2(files[1] + ".old", files[1])                        # both, written into the files that are there
+        self.assertEqual(sl._outside_mark()[0], sl.load_phones()["data"]["outside"]["id"])
+        self.assertFalse(sl.phone_outside())
+        for p in files:                                                  # both, moved over them
+            shutil.copy2(p, p + ".new")
+            os.replace(p + ".new", p)
+        self.assertFalse(sl.phone_outside())
+
+    @unittest.skipIf(sl.IS_WIN, "Windows doesn't say when a file's links changed")
+    def test_the_marker_kept_under_another_name_doesnt_count_either(self):
+        import shutil
+        phones, mark = (sl.person_path(n) for n in ("phones.json", sl.OUTSIDE_MARK))
+        self.on()
+        shutil.copy2(phones, phones + ".old")
+        os.link(mark, mark + ".kept")
+        sl.phone_outside_set(False, by="the test")
+        os.replace(mark + ".kept", mark)
+        shutil.copy2(phones + ".old", phones)
+        self.assertFalse(sl.phone_outside())
+
+    def test_on_without_a_yes_in_the_log_is_written_down_once(self):
+        self.on()
+        self.access.look(self)
+        self.assertTrue(self.until(lambda: self.access.vouched, 5))
+        self.assertEqual(len(self.audit_rows()), 1)                      # its Yes is there: nothing to add
+        self.access.leave(self)
+        os.remove(sl.person_path("audit.jsonl"))                         # a program that signs for itself leaves no Yes
+        for _ in range(2):
+            self.access.vouched = None
+            self.access.look(self)
+            self.assertTrue(self.until(lambda: self.access.vouched, 5))
+            self.access.leave(self)
+        self.assertEqual([("no Yes" in x["what"], x["by"]) for x in self.audit_rows()], [(True, "unknown")])
+
+    def test_turned_off_while_the_box_asked_stays_off(self):
+        seen = sl._outside_mark()
+        sl.phone_outside_set(False, by="an agent")
+        with open(sl.person_path("phones.json"), "a"):
+            pass
+        sl.outside_set_mark("off x")
+        with self.assertRaises(sl.BoardError):
+            sl.phone_outside_set(True, by="the person", seen=seen)
+        self.assertFalse(sl.phone_outside())
+
+    def test_undo_setup_closes_everything_and_its_box_says_so(self):
+        self.on()
+        sl.phone_web_pair(sl.phone_web_open_pairing()["code"], "Pixel")
+        self.open_pairing()
+        with mock.patch.object(sl, "setup_undo", lambda *a, **k: 0), \
+                mock.patch.object(sl, "setup_manifest", lambda: {"files": {}}):
+            ok, said = sl.undo_setup()
+        self.assertIn("Closed to phones", said)
+        d = sl.load_phones()["data"]
+        self.assertEqual((sl.phone_outside(), d["on"], d["pairing"], sl.PhoneWeb.wanted(d), len(d["browsers"])),
+                         (False, False, None, False, 1))
+        self.assertIn("closes this computer to phones", sl.UNDO_QUESTION)
+        sl.phone_web_open_pairing()
+        self.assertTrue(sl.PhoneWeb.wanted())                            # a new code opens it again
+
+    def test_a_search_under_way_ends_at_once(self):
+        self.router(silent=True)
+        self.patch("DIRECT_PACE", 2.0)                                   # a router that never answers: about 15 s
+        self.on()
+        sl.phone_web_open_pairing()
+        self.access.look(self)
+        self.assertTrue(self.until(lambda: sl.direct_state() == "looking", 5))
+        t = time.monotonic()
+        sl.phone_outside_set(False, by="the test")
+        self.assertTrue(self.until(lambda: not (self.access.thread and self.access.thread.is_alive()), 8))
+        self.assertLess(time.monotonic() - t, 5)
+
+
+class LeftOpen(DirectBase):
+    """An ordinary stop gives the port back; what a crash left is taken back later, and nothing says closed before."""
+
+    def service(self, r):
+        """The real background service, in a process of its own, with this test's router."""
+        import subprocess
+        code = ("import sys, os; sys.path[:0] = [%r]\nimport studio_lock as sl\nsl.DIRECT_PORTS = %r\n"
+                "sl.PHONE_WEB_PORT = %d\nreal = sl.dashboard_server\n"
+                "def server(*a, **k):\n    if k.get('remote'): k['_loopback_for_tests'] = True\n    return real(*a, **k)\n"
+                "sl.dashboard_server = server\nsl.direct_firewall = lambda: None\n"
+                "sys.exit(sl.service_run(seconds=90))" % (os.path.dirname(os.path.abspath(sl.__file__)), r.ports,
+                                                         self.web_port))
+        p = subprocess.Popen([sys.executable, "-W", "ignore", "-c", code], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def started(self):
+        r = self.router("pcp")
+        self.on()
+        sl.phone_web_open_pairing()
+        p = self.service(r)
+        self.assertTrue(self.until(lambda: r.maps, 40))
+        self.assertTrue(self.until(lambda: sl.direct_left_open(), 10))
+        return r, p
+
+    def test_an_ordinary_stop_of_the_service_gives_the_port_back(self):
+        r, p = self.started()
+        if sl.IS_WIN:
+            sl.ask_to_stop(p.pid)                                        # what Studio Lock does before Windows ends it
+        else:
+            p.terminate()                                                # what systemd and launchd send
+        p.wait(20)
+        self.assertEqual(r.maps, {})
+        self.assertIsNone(sl.direct_left_open())
+
+    def test_what_a_crash_left_goes_with_phone_direct_off_or_at_the_next_start(self):
+        for off in (True, False):
+            r, p = self.started()
+            p.kill()
+            p.wait(20)
+            self.assertTrue(r.maps)
+            if off:
+                sl.phone_outside_set(False, by="an agent")
+                self.assertIn("hasn't closed the port yet", sl.direct_left_text())   # never "closed" before it is
+                self.assertIn("hasn't closed the port yet", sl.phone_web_view()["direct"]["line"])
+                sl.direct_sweep()
+            else:
+                sl.change_phones(lambda d: d.update(web_pairing=None))
+                sl.outside_set_mark("off")                               # turned off by something that ran nothing else
+                self.access.look(self)                                   # the next start
+                self.assertTrue(self.until(lambda: not r.maps, 10))
+            self.assertEqual(r.maps, {})
+            self.assertTrue(self.until(lambda: not sl.direct_left_text(), 5))
+
+    def test_a_router_that_doesnt_answer_the_goodbye_is_said_so(self):
+        r = self.router("pcp")
+        self.on()
+        sl.phone_web_open_pairing()
+        self.access.look(self)
+        self.assertTrue(sl.direct_wait("web", 15))
+        r.speaks, r.kw["silent"] = set(), True
+        sl.phone_outside_set(False, by="the test")
+        self.assertTrue(self.until(lambda: not (self.access.thread and self.access.thread.is_alive()), 15))
+        self.assertIn("by itself by", sl.direct_left_text())
+        code, said = sl._run_quiet(sl.phone_command, mock.Mock(action="direct", target="off"), None)
+        self.assertEqual(code, 0)
+        self.assertIn("hasn't closed the port yet", said)
+
+
+class Network(DirectBase):
+    """The switch belongs to the network it was turned on in."""
+
+    def test_on_another_network_it_asks_nothing_and_says_nothing(self):
+        r = self.router("pcp")
+        self.on()
+        sl.phone_web_open_pairing()
+        self.access.look(self)
+        self.assertTrue(sl.direct_wait("web", 15))
+        n = len(r.asked)
+        os.environ["STUDIO_LOCK_FAKE_GATEWAY"] = FAKE + ",mac=02:00:00:00:00:99"   # a cafe with the same addresses
+        self.assertTrue(self.until(lambda: self.access.here is False, 12))
+        got = sl.phone_web_view()["direct"]
+        self.assertEqual((got["on"], got["word"], got["line"]), (True, "Not connected", ""))
+        self.assertIsNone(sl.direct_now("web"))
+        time.sleep(1.5)
+        self.assertEqual(len(r.asked), n)                                # that network's router is never asked anything
+        os.environ["STUDIO_LOCK_FAKE_GATEWAY"] = FAKE                    # home again
+        self.assertTrue(self.until(lambda: sl.direct_now("web"), 20))
+
+    def test_no_router_when_it_was_turned_on_says_not_connected(self):
+        os.environ["STUDIO_LOCK_FAKE_GATEWAY"] = ""
+        self.on()
+        sl.phone_web_open_pairing()
+        self.access.look(self)
+        self.assertIsNone(sl.direct_wait("web", 10))
+        self.assertEqual(sl.phone_web_view()["direct"]["line"], sl.OUTSIDE_NONE)
+
+    def test_the_real_routers_hardware_address_is_read(self):
+        os.environ.pop("STUDIO_LOCK_FAKE_GATEWAY")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_TESTING": "0"}):
+            gw = sl.direct_net()["gw"]
+            mac = sl.gateway_mac(gw) if gw else None
+        self.assertTrue(mac is None or re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", mac), mac)
+
+
+class Told(DirectBase):
+    """No sentence says closed, private or "your own network" while more is open."""
+
+    def test_what_is_said_follows_what_is_true(self):
+        self.on()
+        self.open_pairing()
+        key = sl.phone_web_pair(sl.phone_web_open_pairing()["code"], "Pixel")[1]
+        self.assertTrue(key["key"])
+        self.assertIn("the internet", sl.phone_line(True, 1))
+        self.assertIn("the internet", sl.PHONE_ON_QUESTION % ("red fox", sl.phone_reach()))
+        self.assertIn("the internet", sl.PHONE_LINK_QUESTION % ("red fox", sl.phone_reach()))
+        self.assertNotIn("your own network, encrypted", sl.PHONE_LINK_QUESTION)
+        run = lambda *a: sl._run_quiet(sl.phone_command, mock.Mock(action=a[0], target=a[1] if a[1:] else None), None)[1]
+        self.assertIn("direct connection over the internet (the owner's switch) is on", run("list"))
+        self.assertNotIn("private Tailscale network", run("list"))       # there is none here
+        self.assertIn("can still open it", run("off"))
+        self.on()
+        sl.change_phones(lambda d: d.update(on=True))
+        said = run("direct", "off")
+        self.assertIn("Phone link is still on", said)
+        self.assertNotIn("the internet (you", said)
+        sl.phones_closed("the test", "x")
+        self.assertIn("Nothing else here answers phones", run("off"))
+
+    def test_the_page_makes_no_claim_of_its_own(self):
+        page = sl.DASHBOARD_HTML
+        for x in ("opens no port", "sends nothing", "Only this computer can", "your own network", "listens there only",
+                  "nothing sent"):
+            self.assertNotIn(x, page)
+        os.environ["STUDIO_LOCK_FAKE_PHONE_ADDRS"] = "192.168.1.20,100.101.102.103,fd7a:115c:a1e0::5"
+        self.assertEqual(sl.phone_web_view()["foot"], "Only this computer can open this page.")
+        sl.phone_web_pair(sl.phone_web_open_pairing()["code"], "Pixel")
+        self.assertIn("over Tailscale", sl.phone_web_view()["foot"])
+
+
+class Search(DirectBase):
+    """The UPnP search: asked of the gateway and of the group, answered by the gateway alone."""
+
+    class Wire:
+        def __init__(self, answers):
+            self.answers, self.sent, self.opts = list(answers), [], []
+
+        def __call__(self, *a):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        bind = settimeout = lambda self, *a: None
+
+        def setsockopt(self, *a):
+            self.opts.append(a)
+
+        def sendto(self, data, to):
+            self.sent.append((to, data))
+
+        def recvfrom(self, n):
+            if not self.answers:
+                raise socket.timeout()
+            x = self.answers.pop(0)
+            if isinstance(x, Exception):
+                raise x
+            return x
+
+    @staticmethod
+    def says(at):
+        return ("HTTP/1.1 200 OK\r\nLOCATION: %s\r\n\r\n" % at).encode()
+
+    def find(self, *answers):
+        w = self.Wire(answers)
+        with mock.patch.object(sl.socket, "socket", w):
+            return sl.igd_find("192.168.1.1", "192.168.1.20"), w
+
+    def test_who_is_asked_and_whose_answer_counts(self):
+        good = "http://192.168.1.1:5000/root.xml"
+        got, w = self.find((self.says(good), ("192.168.1.1", 40321)))    # from any port of the gateway's
+        self.assertEqual(got, [(5000, "/root.xml")])
+        self.assertEqual({to for to, _ in w.sent}, {("192.168.1.1", sl.DIRECT_PORTS["ssdp"]),
+                                                    ("239.255.255.250", sl.DIRECT_PORTS["ssdp"])})
+        for to, data in w.sent:
+            self.assertIn(("HOST: %s:%d" % to).encode(), data)
+        self.assertEqual(self.find((self.says(good), ("192.168.1.66", 1900)))[0], [])         # another device
+        self.assertEqual(self.find((self.says("http://192.168.1.66/x"), ("192.168.1.1", 1900)))[0], [])
+        got, _ = self.find(*[(self.says("http://192.168.1.66/x"), ("192.168.1.66", 1900))] * 50 + [
+            OSError(10040, "too long"), (self.says(good) + b"x" * 3000, ("192.168.1.1", 1900)),
+            (self.says(good), ("192.168.1.1", 1900))])
+        self.assertEqual(got, [(5000, "/root.xml")])                     # found among a crowd of other devices
+
+    def test_addresses_relative_to_the_description(self):
+        def services(base, control):
+            text = ("<root><device><serviceList><service><serviceType>%s</serviceType><controlURL>%s</controlURL></service>"
+                    "</serviceList></device>%s</root>" % (WAN1, control, "<URLBase>%s</URLBase>" % base if base else ""))
+            with mock.patch.object(sl, "igd_http", lambda *a, **k: (200, text.encode())):
+                return sl.igd_services("192.168.1.1", (5000, "/desc/root.xml")).get(WAN1)
+        for base, control, want in (
+                (None, "/ctl", (5000, "/ctl")), (None, "ctl/IPConn", (5000, "/desc/ctl/IPConn")), (None, "../c", (5000, "/c")),
+                ("http://192.168.1.1:49152/", "ctl", (49152, "/ctl")), ("http://192.168.1.1:49152", "/ctl", (49152, "/ctl")),
+                ("http://192.168.1.1:49152/a/b.xml", "ctl", (49152, "/a/ctl")),
+                ("http://192.168.1.66:80/", "/ctl", (5000, "/ctl")),     # a base elsewhere is ignored
+                (None, "http://192.168.1.66/ctl", None), (None, "//192.168.1.66/ctl", None), (None, "", None),
+                (None, "http://192.168.1.1:7/c", (7, "/c"))):
+            self.assertEqual(services(base, control), want, (base, control))
+
+
+class CannotSay(DirectBase):
+    """A router that can't say whose a port is (review S1)."""
+
+    class Dumb(Router):
+        def soap(self, action, a):
+            if action == "GetSpecificPortMappingEntry" and (self.kw.get("after") is None or self.maps):
+                return self.kw["dumb"], None
+            return super().soap(action, a)
+
+    def dumb(self, **kw):
+        r = self.Dumb(("igd",), **kw)
+        self.addCleanup(r.close)
+        self.patch("DIRECT_PORTS", r.ports)
+        return r
+
+    def test_nothing_is_added_and_nobodys_rule_is_replaced(self):
+        for code in (401, 501, 606, 402, 713):
+            r = self.dumb(dumb=code)
+            for _ in range(3):
+                self.assertFalse(sl.direct_open(dict(NET), 47824, 40123))
+            self.assertEqual(r.maps, {}, code)
+            self.assertNotIn("AddPortMapping", r.asked)
+            mine = {"port": 8000, "client": "127.0.0.1", "name": "my game", "seconds": 0}
+            r.maps[47823] = dict(mine)
+            self.assertFalse(sl.direct_open(dict(NET), 47823, 47823, fixed=True))
+            self.assertEqual(r.maps, {47823: mine})
+
+    def test_one_that_stops_saying_after_the_add_gets_it_taken_back(self):
+        for lease in (None, 0):
+            r = self.dumb(dumb=501, after=True, **({} if lease is None else {"lease": lease}))
+            self.assertFalse(sl.direct_open(dict(NET), 47824, 40123))
+            self.assertIn("AddPortMapping", r.asked)
+            self.assertEqual(r.maps, {})
 
 
 class Page(DirectBase):
@@ -788,6 +1166,7 @@ class Strangers(DirectBase):
         sl.write_json(sl.person_path(sl.DIRECT_FILE), {"data": d, "sig": sl._direct_sig(sl.person_key(), d)})
         self.host_ = "%s:40123" % PUBLIC
         self.srv = self.serve(outside=True)
+        self.srv.asks = sl.Strangers((1000.0, 1000), (1000.0, 1000))     # (this computer asks far more than a stranger may)
 
     def serve(self, **kw):
         s = sl.dashboard_server(sl.config_path(), self.web_port, "", {"on": False}, remote=dict({"addr": "0.0.0.0"}, **kw),
@@ -873,12 +1252,15 @@ class Strangers(DirectBase):
 
     def test_slow_strangers_never_keep_a_phone_out(self):
         self.patch("DASH_REMOTE_SECONDS", 1.5)
+        self.patch("DASH_REMOTE_STRANGERS", 24)
         n = [0]
 
         def many(ip):                                    # every connection from another internet address
             n[0] += 1
-            return "2606:4700:%x::/64" % (n[0] // 2)
-        self.patch("phone_addr_key", many)
+            return [("2606:%x::/64" % n[0], 1)]
+        p = mock.patch.object(sl.Strangers, "blocks", staticmethod(many))
+        p.start()
+        self.addCleanup(p.stop)
         held = []
         for _ in range(3 * sl.DASH_REMOTE_STRANGERS):
             s = socket.create_connection(("127.0.0.1", self.web_port), timeout=10)
@@ -913,6 +1295,65 @@ class Strangers(DirectBase):
         self.assertEqual(sum(1 for c in self.srv.open_.values() if c["key"]), sl.DASH_REMOTE_PER_ADDRESS)
         for s in held + more:
             s.close()
+
+    def test_from_outside_a_guessed_home_address_is_answered_like_any_wrong_one(self):
+        self.patch("phone_peer_ok", lambda ip, nets: False)              # 127.0.0.1 stands for an internet address
+        time.sleep(1.1)
+        right, wrong = ("192.168.1.20:%d" % self.web_port), ("192.168.1.21:%d" % self.web_port)
+        self.assertEqual(self.ask(host=right), self.ask(host=wrong))
+        self.assertEqual(self.ask(host=right)[0], 403)
+        self.assertEqual(self.ask()[0], 200)                             # the public address still is
+
+    def test_one_address_and_its_block_ask_only_so_much_and_a_known_one_keeps_its_share(self):
+        S, now = sl.Strangers, [100.0]
+        self.patch("time", mock.Mock(monotonic=lambda: now[0], time=time.time))
+        a = S((2.0, 10), (100.0, 1000))
+        self.assertEqual(sum(a.ok("8.8.8.8") for _ in range(50)), 10)
+        self.assertEqual(sum(a.ok("8.8.8.%d" % i) for i in range(9, 250)), 30)   # one owner's /24: four addresses' share
+        self.assertTrue(a.ok("8.8.9.1"))
+        a = S((2.0, 10), (100.0, 1000))
+        self.assertEqual(sum(a.ok("2606:4700:1:%x::1" % i) for i in range(500)), 40)    # one home's /48
+        self.assertEqual(sum(a.ok("2606:4700:2:1::%x" % i) for i in range(500)), 10)    # one /64
+        now[0] += 5
+        self.assertEqual(sum(a.ok("2606:4700:2:1::%x" % i) for i in range(500)), 10)
+        b = S((2.0, 10), (1.0, 20))
+        S.showed_key("9.9.9.1")
+        self.assertEqual(sum(b.ok("7.%d.1.1" % i) for i in range(250)), 20)             # all strangers together
+        self.assertEqual(sum(b.ok("9.9.9.1") for _ in range(60)), 60)                   # the paired phone's own share
+
+    def test_a_phone_on_a_direct_connection_gets_no_folders_and_starts_no_disk_look(self):
+        got = self.pair()
+        key = got["key"]
+        self.assertEqual(sl.load_phones()["data"]["browsers"][0]["direct"], sl.outside_id())
+        home = "/home/some person/work/shop"
+        with mock.patch.object(sl, "disk_items", side_effect=AssertionError("a stranger's copy of the key started a scan")), \
+                mock.patch.object(sl, "leaks", lambda *a: [{"pid": 7, "what": "node %s/a.js" % home, "memory_gb": 1}]):
+            code, body, _ = self.ask(route="/api/cleanup?disk=1", x_studio_device=key)
+        self.assertEqual(code, 200)
+        self.assertNotIn("some person", body)
+        self.assertIsNone(json.loads(body)["disk"])
+        sl.log_event("busy", owner="a@shop", job="build", why="C:\\Users\\some person\\x is busy")
+        for route in sl.DASH_REMOTE_GET:
+            code, body, _ = self.ask(route=route, x_studio_device=key, **({"authorization": "Bearer " + key} if route in (
+                "/", "/index.html") else {}))
+            self.assertEqual(code, 200, route)
+            self.assertNotIn("some person", body, route)
+        self.assertIn("#disk-card{display:none}", self.ask(authorization="Bearer " + key)[1])
+        for text, want in (("run /home/a b/c.py", "run (a folder)"), ("D:\\x\\y", "(a folder)"), ("and/or", "and/or"),
+                           ("https://x.example/a/b", "https://x.example/a/b"), ("~/x", "(a folder)")):
+            self.assertEqual(sl.FOLDER_IN_TEXT.sub("(a folder)", text), want)
+
+    def test_a_key_paired_over_it_ends_with_the_switch_and_tailscales_doesnt(self):
+        direct = self.pair()["key"]
+        wp = sl.phone_web_open_pairing()
+        kept = sl.phone_web_pair(wp["code"], "Tailscale phone")[1]["key"]
+        self.assertTrue(sl.phone_web_device(direct) and sl.phone_web_device(kept))
+        sl.phone_outside_set(False, by="the test")
+        self.assertIsNone(sl.phone_web_device(direct))
+        self.assertTrue(sl.phone_web_device(kept))
+        self.on()                                                        # a new turn-on doesn't bring it back
+        self.assertIsNone(sl.phone_web_device(direct))
+        self.assertEqual([x["name"] for x in sl.phone_web_view()["phones"]], ["Tailscale phone"])
 
     def test_switching_off_ends_a_live_connection_and_refuses_the_next(self):
         key = self.pair()["key"]
@@ -1011,27 +1452,35 @@ class Link(DirectBase):
         c.close()
         self.assertTrue(self.refused(self.port, ident, key))
 
-    def test_strangers_from_everywhere_share_one_budget(self):
+    def test_a_flood_from_one_address_never_uses_up_what_others_may_ask(self):
         h, ident, key = self.paired()
-        Conn(self.port, ident, key).close()                              # an address a paired phone has used
         self.from_outside()
         self.on()
         self.assertTrue(self.until(lambda: h.outside, 5))
-        self.patch("PHONE_STRANGERS", (12, 60.0))
-        n = [0]
-
-        def many(ip):
-            n[0] += 1
-            return "2606:4700:%x::/64" % n[0]
-        with mock.patch.object(sl, "phone_addr_key", many):
-            held = [socket.create_connection(("127.0.0.1", self.port), timeout=5) for _ in range(40)]
-            self.assertTrue(self.until(lambda: n[0] >= 40, 10))
-            self.assertEqual(len(h.strangers), 12)
-            for s in held:
-                s.close()
-        c = Conn(self.port, ident, key)                                  # from an address a paired phone has used
+        h.strangers = sl.Strangers((0.001, 5), (0.001, 10))
+        sl.Strangers.KNOWN.clear()
+        for _ in range(40):                                              # one address, far over its own share
+            self.assertIn(h.strangers.ok("8.8.8.8"), (True, False))
+        self.assertGreaterEqual(h.strangers.used["all"][0], 5)           # what all share was charged only for that share
+        c = Conn(self.port, ident, key)                                  # another address
         self.assertTrue(c.ask("ping")["ok"])
         c.close()
+        while h.strangers.ok("9.%d.1.1" % len(h.strangers.used)):        # and now a flood from very many networks
+            pass
+        self.assertEqual(self.refused(self.port, "slp1:d:" + "0" * 32, key), True)
+        c = Conn(self.port, ident, key)                                  # an address that showed a key keeps its own share
+        self.assertTrue(c.ask("ping")["ok"])
+        c.close()
+
+    def test_a_banned_address_costs_nobody_anything(self):
+        h, ident, key = self.paired()
+        self.from_outside()
+        self.on()
+        self.assertTrue(self.until(lambda: h.outside, 5))
+        h.banned["127.0.0.1"] = time.time() + 60
+        with mock.patch.object(h.strangers, "ok", side_effect=AssertionError("charged for a banned address")):
+            self.assertTrue(self.refused(self.port, ident, key))
+        self.assertEqual(h.logged, set())
 
     def test_the_code_carries_the_public_address_after_the_home_ones(self):
         r = self.router("pcp")

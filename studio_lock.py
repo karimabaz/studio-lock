@@ -5582,6 +5582,19 @@ def _codex_settings(here):
     return {"model": out.get("model"), "effort": out.get("model_reasoning_effort")}
 
 
+MODEL_PLAIN = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[ ._-][A-Za-z0-9]+){0,9}(?:@\d{8})?(?::\d{1,2})?$")
+EFFORT_PLAIN = re.compile(r"^[A-Za-z][A-Za-z _-]{0,39}$")
+
+
+def plain_model(v):
+    """A model's plain name (claude-opus-5-6, Gemini 3 Pro, us.anthropic.claude-sonnet-4-5-20250929-v1:0), or None. A cloud
+    provider's address for one holds the account or project it belongs to, so nothing else is ever kept: no slashes, no
+    long numbers, nothing that isn't a name."""
+    v = re.sub(r"\[1m\]$", "", v.strip()) if isinstance(v, str) else ""
+    return v if len(v) <= 64 and MODEL_PLAIN.match(v) and not re.search(r"\d{9}", v) and agent_value(v) == v[:40].strip() \
+        else None
+
+
 def _claude_effort_ignored(model):
     """Does Claude Code ignore the user file's effortLevel for this model (it does for the newest ones)? A name
     without a version (opus) means the newest."""
@@ -5606,11 +5619,12 @@ def _claude_settings(here, model=None):
             seen.append((own, d.get("model"), d.get("effortLevel"),
                          {k: v.get("effortLevel") for k, v in ms.items() if isinstance(v, dict)}))
     text = lambda v: v if isinstance(v, str) and v and v != "default" else None   # noqa: E731
+    level_ = lambda v: v if v in ("low", "medium", "high", "xhigh") else None   # noqa: E731  (what the file accepts)
     model = model or next((text(m) for _, m, _, _ in seen if text(m)), None)
     plain = re.sub(r"(\[1m\]|-\d{8})+$", "", model or "")
     effort = None
     for own, _, level, per in seen:                     # the first file that sets one for this model decides
-        effort = text(per.get(plain)) or (text(level) if not own or not _claude_effort_ignored(plain) else None)
+        effort = level_(per.get(plain)) or (level_(level) if not own or not _claude_effort_ignored(plain) else None)
         if effort:
             break
     return {"model": re.sub(r"\[1m\]$", "", model) if model else None, "effort": effort}   # [1m]: a bigger window,
@@ -5668,6 +5682,8 @@ def agent_info(owner, own=False, a=None):
         rep = {k: agent_value(getattr(a, "report_" + k, None) if a is not None else None) or
                (agent_value(os.environ.get("STUDIO_LOCK_" + k.upper())) if own else None)
                for k in ("agent", "model", "effort")}
+        rep["model"] = agent_value(plain_model(rep["model"]))   # (whoever says it: never an account in an address)
+        rep["effort"] = rep["effort"] if EFFORT_PLAIN.match(rep["effort"] or "") else None
         flag = {k: "flag" if a is not None and agent_value(getattr(a, "report_" + k, None)) else "env"
                 for k in ("model", "effort")}           # --model, or STUDIO_LOCK_MODEL
         said = agent_name(rep["agent"]) or (agent_value(rep["agent"], lower=True) if rep["agent"] else None)
@@ -5720,10 +5736,11 @@ def agent_info(owner, own=False, a=None):
                 out[k + "_reported"] = rep[k]
         if found and not (out.get("model") and out.get("effort")):   # the tool really runs this: its own files
             for k, a2 in AGENT_MODEL_ENV:
-                named = agent_value(re.sub(r"\[1m\]$", "", os.environ.get(k) or ""))
+                named = agent_value(plain_model(os.environ.get(k)))
                 if a2 == found and "model" not in out and named:
                     out["model"], src["model"], out["model_from"] = named, "env", "env"
             for k, v in agent_settings(found, out.get("model")).items():
+                v = plain_model(v) if k == "model" else v if isinstance(v, str) and EFFORT_PLAIN.match(v) else None
                 if k not in out and agent_value(v):
                     out[k], src[k], out[k + "_from"] = agent_value(v), "settings", "settings"
         if src:
@@ -5747,6 +5764,7 @@ def ai_fields(info, owner=None):
     booking from before agents were kept falls back to the owner's own spelling (claude@app), never a guess."""
     info = info if isinstance(info, dict) else {}
     out = {k: agent_value(info.get(k)) for k in ("agent", "agent_version", "model", "effort")}
+    out["model"] = plain_model(out["model"])            # (a booking of an earlier build may hold a cloud address)
     if not out["agent"] and owner:
         out["agent"] = agent_value(agent_of(owner))
     name = AGENT_LABELS.get(out["agent"] or "", out["agent"]) or "AI unknown"
@@ -5770,7 +5788,8 @@ def agent_fields(info):
             if src:
                 out[k] = src
             continue
-        v = agent_value(info.get(k), lower=k in ("agent_reported",))
+        v = agent_value(plain_model(info.get(k)) if k in ("model", "model_reported") else info.get(k),
+                        lower=k in ("agent_reported",))
         if v and (not k.endswith("_from") or v in AGENT_FROM):
             out[k] = v
     return out
@@ -9207,8 +9226,8 @@ def shortcuts_refresh():
 
 
 UNDO_QUESTION = ("Undo Studio Lock's setup?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes takes Studio "
-                 "Lock's own text out of your AI agent tools' files%s, and removes its shortcuts and its background "
-                 "service. Everything else in those files stays as it is, jobs that run keep running, and your history "
+                 "Lock's own text out of your AI agent tools' files%s, removes its shortcuts and its background service, and "
+                 "closes this computer to phones (Phone link, the phone page and the direct connection go off). Everything else in those files stays as it is, jobs that run keep running, and your history "
                  "and settings are kept. Agents stop using Studio Lock from their next session. To set it up again, "
                  "open studio_lock.py.\n\nClick No if you didn't just click Undo setup on the Studio Lock page, or the "
                  "words differ.")
@@ -9258,6 +9277,26 @@ def claw_change(op):
         else "Unlinked: OpenClaw no longer uses Studio Lock's plugin."
 
 
+def phones_closed(by, why):
+    """Closes this computer to phones: the owner's switch, Phone link, the page for phones' browsers and every open code.
+    Paired phones are kept; a new code or Phone link on opens it again. True when something was open."""
+    was = phone_outside_set(False, by=by, why=why)
+    if not os.path.lexists(person_path("phones.json")):
+        return was
+
+    def go(d):
+        open_ = d["on"] or bool(d["browsers"] and not d.get("web_off")) or bool(d["web_pairing"] or d["pairing"])
+        d.update(on=False, pairing=None, web_pairing=None)
+        if d["browsers"]:
+            d["web_off"] = True
+        return open_
+    if change_phones(go):
+        log_event("phone", action="closed_all", by=by, why=why)
+        audit("phone", "closed to phones: Phone link and the phone page off (%s)" % why, by=by)
+        was = True
+    return was
+
+
 def undo_setup():
     """(ok, text): `setup --undo` for everything, from the page, after the person's Yes: the same exact undo. What it
     did, file by file, goes to setup-undo.log beside the person's own files."""
@@ -9276,7 +9315,7 @@ def undo_setup():
     except OSError:
         pass
     for x in log.splitlines():                          # not the diffs: only what a person needs to know
-        if re.match(r"(Undone|Nothing to undo|Nothing was changed|Background service|Studio Lock shortcuts|Skipped |"
+        if re.match(r"(Undone|Closed to phones|Nothing to undo|Nothing was changed|Background service|Studio Lock shortcuts|Skipped |"
                     r"Could not change|These (files|empty folders)|studio_lock setup:|Note:)", x):
             said.append(x.strip().rstrip(".:"))
     return code == 0, ". ".join(said)
@@ -9328,8 +9367,7 @@ TRASH_QUESTION = ("Move this to the %s?\n\nThe Studio Lock page that asked shows
                   "(%s) to the %s, where you can still restore it. Nothing is deleted for good.\n\nClick No if you "
                   "didn't just click Move to the %s on the Studio Lock page, or the words differ.")
 PHONE_ON_QUESTION = ("Turn on Phone link?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes opens "
-                     "Studio Lock's Phone link port on this computer, so phones you paired can see it on your own "
-                     "network. Off again is one click, and anyone may turn it off.\n\nClick No if you didn't just "
+                     "Studio Lock's Phone link port on this computer, so phones you paired can see it on %s. Off again is one click, and anyone may turn it off.\n\nClick No if you didn't just "
                      "turn Phone link on on the Studio Lock page, or the words differ.")
 STOP_JOB_QUESTION = ("Stop this job?\n\nThe Studio Lock page that asked shows the words \"%s\".\n\nYes stops %s's "
                      "job \"%s\" (project %s), which Studio Lock started, and frees its booking. Studio Lock never "
@@ -10263,9 +10301,11 @@ def dashboard_command():
 
 
 DASH_REMOTE_MAX_CONN = 32       # the phone page's connections at once (a phone's browser opens a few)
-DASH_REMOTE_STRANGERS = 32       # with the owner's switch on: connections that haven't shown a paired phone's key yet,
-DASH_REMOTE_PER_ADDRESS = 8      # in all and for one address; when full, the oldest of the busiest address makes room,
-DASH_REMOTE_SECONDS = 10.0       # and one that hasn't shown a key by then is closed, however slowly it sends
+DASH_REMOTE_STRANGERS = 128      # with the owner's switch on: open connections from addresses that never showed a paired
+DASH_REMOTE_PER_ADDRESS = 8      # phone's key, in all and for one address (more for the block it is in, class Strangers);
+DASH_REMOTE_SECONDS = 10.0       # when full, the oldest of the busiest block makes room. One that hasn't shown a key by
+#                                  then is closed, however slowly it sends
+DASH_REMOTE_ASKS = (2.0, 30), (60.0, 200)   # new connections a second (and at once) for one such address, and for all
 DASH_REMOTE_GET = ("/", "/index.html", "/api/status", "/api/history", "/api/why", "/api/log", "/api/details",
                    "/api/insights", "/api/cleanup", "/api/settings", "/api/alive", "/api/web/me")
 DASH_REMOTE_POST = ("/api/mode", "/api/order", "/api/web/pair", "/api/web/forget")
@@ -10284,6 +10324,9 @@ REORDER_QUESTION = ("Let this Studio Lock page make your changes?\n\nThe Studio 
                     "can't.\n\nClick No if you didn't just click on the Studio Lock page, or the words differ.")
 REORDER_NO_SCREEN = ("No Studio Lock box can open on this computer's screen (no desktop session here, for example over "
                      "SSH). To reorder, run this in your own terminal; it asks you to type the words its page shows:")
+
+
+FOLDER_IN_TEXT = re.compile(r"(?:(?<![A-Za-z])[A-Za-z]:[\\/](?!/)|\\\\[^\\\s]+\\|(?<!\S)~[\\/]|(?<![\w/.:)])/(?=[^\s/]+/))[^\"'<>|*?\r\n,;()]*")
 
 
 def phone_web_words(v):
@@ -10361,17 +10404,31 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return True
         return phone_web_peer_ok(ip)
 
-    def names():
-        """The Host values this page answers to. With the owner's switch on: exactly this computer's own addresses, and
-        the public address and port the router passes on now. Never a name."""
+    held = {"at": -1e9}                                 # strict: names() and the networks, for a second
+
+    def names(ip=None):
+        """The Host values this page answers to for this source address. With the owner's switch on: the public address
+        and port the router passes on now, and, only for an address on the person's own networks, this computer's own
+        addresses (from outside, a guessed home address is answered like any other wrong one). Never a name."""
         if not strict:
             return hosts_ok
-        out = direct_now("web")
-        return {phone_web_hostport(a, port) for a in own_addresses()} | (
-            {phone_web_hostport(*out)} if out else set())
+        t = time.monotonic()
+        if not 0 <= t - held["at"] < 1.0:
+            out = direct_now("web")
+            held.update(at=t, nets=phone_networks(_cfg_quiet(cfg_path)), out={phone_web_hostport(*out)} if out else set(),
+                        own={phone_web_hostport(a, port) for a in own_addresses()})
+        return held["out"] | held["own"] if ip is None or phone_peer_ok(ip, held["nets"]) else held["out"]
 
-    def origins():
-        return {"http://" + h for h in names()} if strict else origin_ok
+    def origins(ip=None):
+        return {"http://" + h for h in names(ip)} if strict else origin_ok
+
+    def no_paths(x):
+        """What a phone on a direct connection gets: no folder of this computer's (a path names its user)."""
+        if isinstance(x, dict):
+            return {k: no_paths(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [no_paths(v) for v in x]
+        return FOLDER_IN_TEXT.sub("(a folder)", x) if isinstance(x, str) and ("/" in x or "\\" in x) else x
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 15                                    # a client that stops sending is let go
@@ -10392,6 +10449,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             self.send_header("content-length", "0")
             self.send_header("connection", "close")
             self.end_headers()
+
+        def direct(self):
+            """This request came over the direct connection (or this home's Wi-Fi), not over Tailscale: in the clear."""
+            return strict and not phone_web_peer_ok(self.client_address[0])
 
         def bearer(self):
             """The page itself, asked for by DIRECT_LOADER with the phone's key."""
@@ -10417,6 +10478,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
 
         def send(self, code, body, kind="application/json; charset=utf-8"):
             self.drain()
+            if code == 200 and kind.startswith("application/json") and self.direct():
+                body = json.dumps(no_paths(json.loads(body)))
             data = body.encode("utf-8") if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("content-type", kind)
@@ -10432,7 +10495,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             self.wfile.write(data)
 
         def host_ok(self):
-            return self.headers.get("host", "") in names() and peer_ok(self.client_address[0])
+            ip = self.client_address[0]
+            return peer_ok(ip) and self.headers.get("host", "") in names(ip)
 
         def do_GET(self):
             if not self.host_ok():  # refuses other names that point here (DNS rebinding)
@@ -10448,7 +10512,9 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 self.server.proved(self.connection)
             if remote is not None and route in ("/", "/index.html"):   # the page itself: no data and no key in it,
                 return self.send(200, page.replace("__SETTINGS__", json.dumps(DASH_DEFAULT)).replace(   # the same
-                    "__SESSION__", "").replace("__CHECK__", ""), "text/html; charset=utf-8")   # file as the repo's
+                    "__SESSION__", "").replace("__CHECK__", "").replace(   # file as the repo's
+                        "</head>", "<style>#disk-card{display:none}</style></head>" if self.direct() else "</head>", 1),
+                    "text/html; charset=utf-8")
             if route in ("/", "/index.html"):           # the key is in the address Studio Lock printed
                 got = urllib.parse.parse_qs(query).get("t", [""])[0]
                 if not hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8")):
@@ -10518,8 +10584,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if route == "/api/why":
                 return self.send(200, json.dumps({"decisions": dashboard_why()}))
             if route == "/api/cleanup":                 # read only: nothing here stops or deletes anything
-                return self.send(200, json.dumps(dashboard_cleanup(
-                    disk=urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
+                return self.send(200, json.dumps(dashboard_cleanup(   # (no disk look for a phone on a direct connection)
+                    disk=not self.direct() and urllib.parse.parse_qs(query).get("disk", [""])[0] == "1")))
             if route == "/api/settings":
                 return self.send(200, json.dumps(dashboard_settings()))
             if route == "/api/session" and remote is None:   # an open tab whose page process started again (new
@@ -10579,7 +10645,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     return self.send(403, json.dumps({"error": "no", "text": "This link doesn't work. Make a new "
                                                                              "code on your computer."}))
                 self.server.proved(self.connection)
-                code, got = phone_web_pair(got["code"], got.get("name"))
+                code, got = phone_web_pair(got["code"], got.get("name"), outside_id() if self.direct() else None)
                 return self.send(code, json.dumps(dict(got, keep="studio-lock-device") if code == 200 else got))
             if self.path == "/api/web/pair":            # the only request here without a phone's key
                 t = time.monotonic()
@@ -10627,7 +10693,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             return self.send(code, json.dumps(got))
 
         def do_POST(self):
-            if not self.host_ok() or self.headers.get("origin") not in origins():
+            if not self.host_ok() or self.headers.get("origin") not in origins(self.client_address[0]):
                 return self.send(403, '{"error":"no"}' if strict else '{"error":"only this page can change the mode"}')
             if remote is not None:
                 if self.path not in DASH_REMOTE_POST or (self.path != "/api/web/pair" and not keyed(self.headers)):
@@ -10764,7 +10830,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             another program opened doesn't match the person's page), every time; only a page the person proved by
             typing its words at their own reorder console (no screen) skips it. A box Yes for reordering never pairs
             a phone: that box doesn't mention phones. The link and its QR code go only to the page that asked."""
-            if not phone_web_addresses() and not phone_outside():
+            if not phone_web_addresses() and not outside_here():
                 return 409, json.dumps({"error": "no_private_network", "text": PHONE_WEB_SETUP})
             by = "the person, on a page they proved by typing its words at their own reorder console"
             if remote is not None or not sessions.console_proved(self.headers.get("x-studio-session")):
@@ -10774,7 +10840,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 if ScreenAsk.cooling():
                     return 429, json.dumps({"error": "cooldown", "seconds": ScreenAsk.cooling()})
                 question = PHONE_WEB_QUESTION.replace("your private Tailscale network", "a direct internet connection") \
-                    if phone_outside() else PHONE_WEB_QUESTION
+                    if outside_here() else PHONE_WEB_QUESTION
                 said = ask_person_on_screen(question % words)
                 if said == "asking":
                     return 409, '{"error":"asking","text":"already asking on the screen"}'
@@ -10864,10 +10930,11 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 return 409, json.dumps({"error": "unsupported", "text": phone_unsupported_text()})
             if do == "outside_on" and lockdown():
                 return 409, '{"error":"lockdown","text":"The glass is broken: click Restore in the red banner first."}'
+            seen = _outside_mark()
             if do == "outside_on":                      # the owner's switch: its own box every time
                 question = OUTSIDE_QUESTION % words
             elif do == "phone_on":                      # it opens a port: its own box every time, like pairing
-                question, how = PHONE_ON_QUESTION % words, "%s phone on" % re.sub(r"^pythonw\b", "python", cmd)
+                question, how = PHONE_ON_QUESTION % (words, phone_reach()), "%s phone on" % re.sub(r"^pythonw\b", "python", cmd)
             elif do == "undo_setup":
                 on = dashboard_setup()["tools"]
                 question = UNDO_QUESTION % (words, " (%s)" % ", ".join(on) if on else "")
@@ -10928,7 +10995,11 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if do == "outside_on":
                 if lockdown():                          # the glass broke while the box asked
                     return 409, '{"error":"lockdown","text":"The glass is broken: click Restore in the red banner first."}'
-                phone_outside_set(True, by="the person, confirmed on screen")
+                try:
+                    phone_outside_set(True, by="the person, confirmed on screen", seen=seen)
+                except (BoardError, OSError) as e:
+                    phone_outside_set(False, by="Studio Lock", why="it couldn't be turned on")
+                    return 409, json.dumps({"error": "not_on", "text": "Not turned on: %s." % str(e).rstrip(".")})
                 return self.web_open("the person, confirmed on screen")
             ok, text = leftover_stop(body["pid"]) if do == "leftover" else disk_trash(body["path"]) \
                 if do == "trash" else undo_setup() if do == "undo_setup" else claw_change(do[len("openclaw_"):]) \
@@ -11035,29 +11106,41 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
         request_queue_size = 128 if strict else 5       # a burst of strangers never fills the system's own queue
         open_, open_lock = {}, threading.Lock()         # strict: {socket: {"ip", "t", "key": a phone's key was shown}}
 
+        asks = Strangers(*DASH_REMOTE_ASKS)
+
         def admit(self, request, ip):
-            """Room for one more connection: strangers make room among themselves (the oldest of the busiest address
-            goes first), so a flood from many addresses never shuts out a paired phone or uses up this computer."""
-            ip, out = phone_addr_key(ip), None
+            """Room for one more connection. Refused before it costs anything when its address, the block it is in or all
+            strangers together ask too much. Strangers then make room among themselves (the oldest of a full block goes,
+            else the oldest of the busiest one); an address that showed a paired phone's key lately has room of its own.
+            A phone on a new address can still be slowed by a flood from very many networks at once."""
+            if not self.asks.ok(ip):
+                return False
+            known, blocks, out = Strangers.known(ip), Strangers.blocks(ip), None
             with self.open_lock:
-                if sum(1 for c in self.open_.values() if c["key"]) >= DASH_REMOTE_MAX_CONN:
+                rest = [(sk, c) for sk, c in self.open_.items() if not c["key"] and c["known"] == known]
+                if len(self.open_) - len(rest) >= DASH_REMOTE_MAX_CONN + DASH_REMOTE_STRANGERS:
                     return False
-                new = [(sk, c) for sk, c in self.open_.items() if not c["key"]]
-                mine, n = [x for x in new if x[1]["ip"] == ip], collections.Counter(c["ip"] for _, c in new)
-                if len(mine) >= DASH_REMOTE_PER_ADDRESS:
-                    out = min(mine, key=lambda x: x[1]["t"])[0]
-                elif len(new) >= DASH_REMOTE_STRANGERS:
-                    out = min(new, key=lambda x: (-n[x[1]["ip"]], x[1]["t"]))[0]
+                full = next((m for b, k in blocks for m in [[x for x in rest if b in x[1]["in"]]]
+                             if len(m) >= k * DASH_REMOTE_PER_ADDRESS), None)
+                if full:
+                    out = min(full, key=lambda x: x[1]["t"])[0]
+                elif len(rest) >= (DASH_REMOTE_MAX_CONN if known else DASH_REMOTE_STRANGERS):
+                    n = collections.Counter(c["in"][-1] for _, c in rest)
+                    out = min(rest, key=lambda x: (-n[x[1]["in"][-1]], x[1]["t"]))[0]
                 self.open_.pop(out, None)
-                self.open_[request] = {"ip": ip, "t": time.monotonic(), "key": False}
+                self.open_[request] = {"in": [b for b, _ in blocks], "ip": ip, "known": known, "t": time.monotonic(),
+                                       "key": False}
             if out is not None:
                 self.cut(out)
             return True
 
         def proved(self, request):
             with self.open_lock:
-                if request in self.open_:
-                    self.open_[request]["key"] = True
+                c = self.open_.get(request)
+                if c:
+                    c["key"] = True
+            if c:
+                Strangers.showed_key(c["ip"])
 
         @staticmethod
         def cut(request):
@@ -11092,7 +11175,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
         def process_request(self, request, client_address):
             if strict:
                 if not self.admit(request, client_address[0]):
-                    return self.shutdown_request(request)
+                    return request.close()
                 return super().process_request(request, client_address)
             if conns is not None and not conns.acquire(blocking=False):
                 self.shutdown_request(request)          # the phone page: at most DASH_REMOTE_MAX_CONN at once
@@ -11134,6 +11217,7 @@ def dashboard(cfg_path, port, open_browser):
     reorder console (dashboard_reorder_launch). Pair a phone still asks at this terminal."""
     token = _dashboard_key_kept() or secrets.token_urlsafe(24)  # kept across a restart
     person = {"on": False}
+    stop_like_ctrl_c()
     phone = _DASH_PHONE[port] = DashPhone(cfg_path).start()   # opens nothing while Phone link is off
 
     def serve():
@@ -11752,10 +11836,52 @@ def _free_port():
         return s.getsockname()[1]
 
 
+def stop_like_ctrl_c():
+    """An ordinary stop (SIGTERM: the system's service manager, a newer launch, logging out) ends this process as Ctrl+C
+    does, so what it opened is closed first, the router's port too."""
+    import signal
+
+    def stop(*_):
+        raise KeyboardInterrupt
+    for name in ("SIGTERM", "SIGBREAK", "SIGHUP"):
+        try:
+            if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) == signal.SIG_DFL:
+                signal.signal(getattr(signal, name), stop)
+        except (OSError, ValueError):                   # not the main thread
+            pass
+
+
+STOP_ASK = "stop-ask.json"
+
+
+def ask_to_stop(pid, seconds=10.0):
+    """Windows ends a background program without telling it. So one that holds the router's port is asked first, and gets a
+    few seconds to give it back."""
+    if not direct_left_open():
+        return
+    try:
+        write_json(person_path(STOP_ASK), {"pid": int(pid), "time": time.time()})
+        end = time.time() + seconds
+        while time.time() < end and direct_left_open() and not proc_gone(pid, None):
+            time.sleep(0.2)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def asked_to_stop():
+    """Was this process asked to end just now (ask_to_stop)?"""
+    p = person_path(STOP_ASK)
+    if not os.path.lexists(p):
+        return False
+    d = _read_json(p) or {}
+    return d.get("pid") == os.getpid() and 0 <= time.time() - (_num(d.get("time")) or 0) < 30
+
+
 def stop_page_process(pid):
     """Ends one of Studio Lock's own page processes (checked by page_process_ok first)."""
     try:
         if IS_WIN:
+            ask_to_stop(pid)
             run_quiet([exe("taskkill") or "taskkill", "/F", "/PID", str(int(pid))], capture_output=True,
                            timeout=20)
         else:
@@ -12023,6 +12149,7 @@ def dashboard_serve(cfg_path, port, launched=False):
         if dashboard_live():
             return 0                                    # another one won the race
         token = _dashboard_key_kept() or secrets.token_urlsafe(24)
+    stop_like_ctrl_c()
     phone = _DASH_PHONE[port] = DashPhone(cfg_path).start()   # opens nothing while Phone link is off
     page = DashPage(cfg_path, port, token, "launch" if launched else "page", phone=phone, record=not launched)
     if DASH_LAST and not launched:
@@ -12035,7 +12162,7 @@ def dashboard_serve(cfg_path, port, launched=False):
         return 1
     print("studio_lock: the dashboard page runs (process %d, port %d)" % (os.getpid(), port), flush=True)
     try:
-        while not page.idle():
+        while not page.idle() and not asked_to_stop():
             time.sleep(1)
             if IS_WIN and not 0 <= time.time() - _HEAT_REST.get("t", -1e12) < HEAT_REST_SECONDS:
                 heat_rest_tick(_cfg_quiet(cfg_path))      # the resting heat level (once a minute, never blocking)
@@ -17320,7 +17447,7 @@ def _canon(data):
 
 PRIVATE_FILES = ("person.key", "priorities.json", "lockdown.json", "owner-file.json", "phones.json",
                  "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json",   # they were beside the board
-                 "phone-direct.json", "phone-direct-ask.json", "phone-direct.lock", "shortcut-notice.json")
+                 "phone-direct-on.json", "phone-direct.json", "phone-direct-ask.json", "phone-direct.lock", "shortcut-notice.json", "stop-ask.json")
 PRIVATE_HOME_FILES = ("dashboard-settings.json", "service-env.json", "service-task.xml")   # they were in the home
 PRIVATE_COPIED = ("mode.json", "config.json", "catalog.json")   # copied: the shared ones stay, and count only where
 #                                                                  they are stricter (mode_now, load_config, tools)
@@ -20004,6 +20131,7 @@ def service_run(env_file=None, seconds=None):
         print("studio_lock: the service couldn't start (%s). Run it again in a moment." % e)
         return 1
     log_event("service", action="started", pid=os.getpid())
+    stop_like_ctrl_c()
     guard_tick(force=True, startup=True, service=True)  # a crash never leaves a job paused that needn't be
     phone = PhoneHost(None, "service").start()          # opens nothing while Phone link is off
     web = PhoneWeb(None, "service").start()             # opens nothing until a phone's browser is paired
@@ -20039,6 +20167,9 @@ def service_run(env_file=None, seconds=None):
                 web = page.web = PhoneWeb(None, "service").start()
                 if page.page is not None:               # the restart failed: carry on with the loaded code
                     page.open(page.page.port, page.page.token)
+            if asked_to_stop():
+                log_event("service", action="stopping", why="asked to")
+                break
             if _SERVICE_END and time.time() >= _SERVICE_END["at"]:
                 log_event("service", action="stopping", why="the person took setup back")
                 break
@@ -20225,6 +20356,8 @@ def service_install(plan, env_file):
 
 def service_uninstall(plan):
     """Unregisters the service and removes its definition; the problems, if any."""
+    if IS_WIN and (service_alive() or {}).get("pid"):
+        ask_to_stop(service_alive()["pid"])
     bad = service_run_commands(plan["uninstall"])
     try:
         os.remove(plan["file"])                         # on Windows the task's XML copy beside Studio Lock's files
@@ -25223,16 +25356,16 @@ def break_glass(confirmed=None):
     if not ok:
         print("studio_lock: the glass is intact: %s." % why)
         return 1
+    try:
+        phone_outside_set(False, by="the person", why="break the glass")   # Restore doesn't turn it back on
+    except OSError as e:                                # (a broken glass counts as off by itself, and restore tries again)
+        log_event("phone_error", where="off", why=type(e).__name__)
     prev = lockdown()                                   # broken twice: the person's own mode from before stays
     before = (prev or {}).get("mode_before") or mode_now()
     if before.get("by") == "break the glass":
         before = {"mode": "normal", "set": None, "until": None}
     write_json(person_path("lockdown.json"), {"since": (prev or {}).get("since") or iso(), "by": "the person",
                                               "mode_before": before})
-    try:                                                # Restore doesn't turn the owner's switch back on
-        phone_outside_set(False, by="the person", why="break the glass")
-    except (OSError, BoardError):
-        pass                                            # (while the glass is broken it counts as off anyway)
     failed = []
     set_mode("paused", by="break the glass", failed=failed)     # v3 and the kit honor this; v4 reads lockdown.json
     t = {}
@@ -25345,6 +25478,7 @@ def restore(confirmed=None):
     if not ok:
         print("studio_lock: still locked down: %s." % why)
         return 1
+    phone_outside_set(False, by="the person", why="restore")   # whatever happened to it meanwhile: only a new Yes
     before = (lockdown() or {}).get("mode_before") or {}
     if before.get("by") == "break the glass":           # never the pause the glass itself set
         before = {}
@@ -25675,8 +25809,8 @@ PHONE_ANSWER_MAX = 1024 * 1024            # an answer line, its line break inclu
 PHONE_BURST, PHONE_PER_SECOND = 20, 1.0
 PHONE_FAILS = (10, 60.0)                  # this many failed handshakes from one address in this many seconds: refused
 PHONE_BANNED_MAX = 1024
-PHONE_STRANGERS = (1000, 10.0)            # with the owner's switch on: at most this many new connections in 10 s from
-#                                           all the internet addresses no paired phone has used
+PHONE_STRANGERS = (1.0, 20), (40.0, 120)  # with the owner's switch on: new connections a second (and at once) for one
+#                                           internet address, and for all of them (class Strangers)
 PHONE_PROBE_RATE = (5, 10.0)              # discovery: at most 5 probes per address in 10 s,
 PHONE_PROBE_CHECKS = 500                  # at most 500 probes checked in 10 s from everyone,
 PHONE_PROBE_ANSWERS = 50                  # and at most 50 answers in 10 s
@@ -25780,6 +25914,8 @@ def _phone_clean(data):
                 not any(y["id"] == x["id"] for y in d["browsers"]) and len(d["browsers"]) < PHONE_WEB_MAX:
             d["browsers"].append({"id": x["id"], "name": phone_name(x.get("name")),
                                   "paired": x.get("paired") if isinstance(x.get("paired"), str) else None})
+            if isinstance(x.get("direct"), str) and PHONE_ID_RE.match(x["direct"]):
+                d["browsers"][-1]["direct"] = x["direct"]   # its key went over a direct connection: it ends with it
     wp = data.get("web_pairing")
     if isinstance(wp, dict) and isinstance(wp.get("id"), str) and PHONE_PAIR_RE.match(wp["id"]) and \
             isinstance(wp.get("expires"), int) and not isinstance(wp.get("expires"), bool):
@@ -25797,8 +25933,13 @@ def _phone_clean(data):
             isinstance(pa.get("expires"), int) and not isinstance(pa.get("expires"), bool):
         d["pairing"] = {"id": pa["id"], "expires": pa["expires"], "used": pa.get("used") is True,
                         "turned_on": pa.get("turned_on") is True}
-    if data.get("outside") is True:                     # the owner's switch (phone_outside); absent means off
-        d["outside"] = True
+    x = data.get("outside")                             # the owner's switch (outside_id); absent means off
+    if isinstance(x, dict) and isinstance(x.get("id"), str) and PHONE_ID_RE.match(x["id"]) and \
+            isinstance(x.get("mark"), list) and len(x["mark"]) == 2 and all(type(v) is int for v in x["mark"]):
+        d["outside"] = {"id": x["id"], "mark": list(x["mark"]),
+                        "net": x.get("net") if isinstance(x.get("net"), str) and PHONE_ID_RE.match(x["net"]) else None}
+    if data.get("web_off") is True:                     # undo_setup closed the phones' page; a new code opens it again
+        d["web_off"] = True
     return d
 
 
@@ -25818,16 +25959,45 @@ def load_phones():
                                                     "pair` in your own terminal."}
 
 
-def change_phones(fn):
-    """Read, change (fn(data) -> result) and sign phones.json under its own lock. Returns fn's result."""
+def change_phones(fn, wait=10):
+    """Read, change (fn(data) -> result) and sign phones.json under its own lock. Returns fn's result. What ended with
+    the owner's switch (an older "on", and the keys paired over it) goes out on the way."""
     p = person_path("phones.json")
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with BoardLock(p + ".lock", wait=10):
+    with BoardLock(p + ".lock", wait=wait):
         d = load_phones()["data"]
         got = fn(d)
         d = _phone_clean(d)
+        d["browsers"] = live_browsers(d)
+        if outside_id(d, glass=False) is None:
+            d.pop("outside", None)
         write_json(p, {"data": d, "sig": _phone_sig(person_key(create=True), d)})
     return got
+
+
+_PHONES_READ = {}
+
+
+def phones_now():
+    """load_phones()["data"], read again only when a file it comes from changed (so a request from outside costs a look
+    at the files, and a switch turned off or a phone removed still counts at once). Read only: never change it."""
+    key = []
+    for n in ("phones.json", "person.key"):
+        p = person_path(n)
+        try:
+            key.append((p,) + file_sig(p))
+        except OSError:
+            key.append((p,))
+    got = _PHONES_READ.get("got")
+    if got is None or got[0] != key:
+        got = _PHONES_READ["got"] = (key, load_phones()["data"])
+    return got[1]
+
+
+def live_browsers(d):
+    """The paired phones' browsers whose keys work now: one paired over a direct connection ends with that switch."""
+    now_ = outside_id(d, glass=False) if any(x.get("direct") for x in d["browsers"]) else None
+    return [x for x in d["browsers"] if x.get("direct") in (None, now_)]
 
 
 def phone_name(text):
@@ -25903,6 +26073,58 @@ def phone_addr_key(ip):
     if a is None:
         return str(ip)
     return str(ipaddress.ip_network((a, 64), strict=False)) if a.version == 6 else str(a)
+
+
+class Strangers:
+    """What addresses that never showed a paired phone's key may ask of a listener open to the internet: so many
+    connections a second for one address, somewhat more for the block it is in (a provider hands a home a whole IPv6
+    block, and one owner often has a whole IPv4 /24), and so many in all, so they never keep this computer busy. A
+    refused one costs a look in a table. An address that showed a key lately has a share of its own, which nobody
+    else's flood uses up."""
+    KNOWN = collections.OrderedDict()                   # address: when it last showed a key (all listeners of a process)
+    KNOWN_SECONDS, KEEP = 7 * 86400, 256
+    BLOCKS = {4: ((32, 1), (24, 4)), 6: ((64, 1), (56, 2), (48, 4))}   # (prefix, how many addresses' share it has)
+
+    def __init__(self, each, total):
+        self.each, self.total, self.used, self.lock = each, total, collections.OrderedDict(), threading.Lock()
+
+    def take(self, key, rate, burst, t):
+        left, at = self.used.pop(key, (burst, t))
+        left = min(burst, left + max(0.0, t - at) * rate)
+        self.used[key] = (left - 1 if left >= 1 else left, t)
+        while len(self.used) > 4096:
+            self.used.popitem(last=False)
+        return left >= 1
+
+    @classmethod
+    def showed_key(cls, ip):
+        k = phone_addr_key(ip)
+        cls.KNOWN.pop(k, None)
+        cls.KNOWN[k] = time.time()
+        while len(cls.KNOWN) > cls.KEEP:
+            cls.KNOWN.popitem(last=False)
+
+    @classmethod
+    def known(cls, ip):
+        return 0 <= time.time() - cls.KNOWN.get(phone_addr_key(ip), -1e12) < cls.KNOWN_SECONDS
+
+    @classmethod
+    def blocks(cls, ip):
+        """[(block, share)]: the address (or IPv6 /64) itself, then what it is in."""
+        import ipaddress
+        a = _phone_addr(ip)
+        if a is None:
+            return [(str(ip), 1)]
+        return [(str(ipaddress.ip_network((a, n), strict=False)), k) for n, k in cls.BLOCKS[a.version]]
+
+    def ok(self, ip):
+        """May this address be served now? The address's own share is charged first, what all share last."""
+        t, (rate, burst) = time.monotonic(), self.each
+        with self.lock:
+            if self.known(ip):
+                return self.take("known " + phone_addr_key(ip), 10 * rate, 10 * burst, t)
+            return all(self.take(b, k * rate, k * burst, t) for b, k in self.blocks(ip)) and self.take(
+                "all", *(self.total + (t,)))
 
 
 def phone_peer_ok(ip, nets):
@@ -26059,8 +26281,8 @@ class PhoneHost:
         self.conns = {}                                 # socket -> {"ip", "t", "est", "dev", "revoke"}
         self.state, self.state_key, self.key = _phone_clean(None), None, None
         self.cfg, self.nets = {}, phone_networks(None, tailscale=False)
-        self.outside, self.strangers = False, collections.deque()   # the owner's switch (phone_outside), and when
-        #                                                 connections from outside the private networks came lately
+        self.outside, self.strangers = False, Strangers(*PHONE_STRANGERS)   # the owner's switch (phone_outside), and
+        #                                                 what connections from outside the private networks may ask
         self.fails, self.banned, self.shared = {}, {}, {}
         self.probes, self.nonces, self.checks, self.answers = {}, collections.OrderedDict(), [], []
         self.report_at, self.report_etag, self.report_doc = 0.0, None, None
@@ -26086,13 +26308,13 @@ class PhoneHost:
             except (SystemExit, Exception):             # a broken config: the built-in networks only
                 self.cfg = {}
             self.nets, self.nets_at = phone_networks(self.cfg), time.time()
-        self.outside = phone_outside(self.state)
+        self.outside = phone_outside(self.state) and DIRECT.here is True
 
     def refresh(self):
         """Act on phones.json: listen while on, close when off, end a forgotten phone's connection (it is told,
         then closed; closed at once if it doesn't go within 2 seconds), and close a pairing that ran out."""
         self.load_state()
-        DIRECT.look(self, self.outside)
+        DIRECT.look(self)
         pa = self.state["pairing"]
         if pa and time.time() >= pa["expires"] + (35 if pa["used"] else 0):   # a used code's phone may finish
             phone_close_pairing(pa["id"])
@@ -26265,13 +26487,9 @@ class PhoneHost:
             raw.close()                                 # never a byte read or written
             return
         ip = phone_addr_key(peer[0])                    # an address, or an IPv6 /64: one household's share
-        if out and ip not in self.shared:               # not an address a paired phone uses: strangers from many
-            while self.strangers and t - self.strangers[0] > PHONE_STRANGERS[1]:   # addresses share one budget, so
-                self.strangers.popleft()                # their handshakes can't keep this computer busy
-            if len(self.strangers) >= PHONE_STRANGERS[0]:
-                raw.close()
-                return
-            self.strangers.append(t)
+        if out and (self.banned.get(ip, 0) >= t and not self.is_shared(ip) or not self.strangers.ok(peer[0])):
+            raw.close()                                 # refused before it costs anything
+            return
         victim = None
         with self.lock:
             ok = self.is_shared(ip) or self.banned.get(ip, 0) < t
@@ -26368,6 +26586,8 @@ class PhoneHost:
                 c = self.conns.pop(raw)
                 c.update(est=True, dev=ident[7:] if ident.startswith("slp1:d:") else None)
                 self.conns[s] = c
+                if c["out"] or c["dev"]:
+                    Strangers.showed_key(ip)
                 if c["dev"]:
                     self.shared.setdefault(ip, set()).add(c["dev"])
                     if len(self.shared) > 256:
@@ -26691,6 +26911,33 @@ def _phone_error(rid, code, message):
 
 # -------------------------------------------------- the phone command
 
+def phone_reach():
+    """Where Phone link answers while it is on, in words, as things stand now."""
+    return "your own network%s" % (" and, through your router, the internet (you turned that on)" if outside_here() else "")
+
+
+def phone_line(on, phones):
+    """The page's line about Phone link."""
+    if not on:
+        return "Off. It opens no port of its own until you pair a phone."
+    return "On: answering %d paired phone%s on %s, encrypted." % (phones, "" if phones == 1 else "s", phone_reach())
+
+
+def phone_still_open(besides=None):
+    """What still answers phones on this computer now, as sentences, or "": said wherever one part is turned off."""
+    d = phones_now()
+    out = []
+    if besides != "link" and d["on"]:
+        out.append("Phone link is still on (port %d), on %s." % (d["port"], phone_reach()))
+    if besides != "web" and PhoneWeb.wanted(d):
+        at = phone_web_target()
+        out.append("Phones paired for the browser page can still open it%s." % (
+            " over a direct internet connection" if at and at[2] == "direct" else " over Tailscale" if at else
+            " once Tailscale runs here"))
+    left = direct_left_text()
+    return " ".join(out + ([left] if left else []))
+
+
 def phone_summary():
     """For the report: on or off and how many phones, never their names, ids or keys."""
     st = load_phones()
@@ -26882,7 +27129,7 @@ def phone_web_target(wait=0):
     """Where a phone's browser reaches this computer now: (address, port, "direct" or "tailscale"), or None. With the
     owner's switch on, the public address the router passes on (waiting for its answer up to `wait` seconds), and only
     without one this computer's Tailscale address."""
-    if phone_outside():
+    if outside_here():
         got = direct_wait("web", wait) if wait else direct_now("web")
         if got:
             return got + ("direct",)
@@ -26915,6 +27162,7 @@ def phone_web_open_pairing(by="the person"):
         if len(d["browsers"]) >= PHONE_WEB_MAX:
             return False
         d["web_pairing"] = dict(wp)
+        d.pop("web_off", None)
         return True
     if not change_phones(go):
         return None
@@ -26955,14 +27203,15 @@ def phone_web_code_known(code):
     """Is this the code open now, or one just used or run out (whose phone is told so)? Reads only."""
     import hmac
     m = PHONE_WEB_CODE_RE.match(code) if isinstance(code, str) else None
-    wp = load_phones()["data"]["web_pairing"] if m else None
+    wp = phones_now()["web_pairing"] if m else None
     want = phone_web_code_secret(wp) if wp and wp["id"] == m.group(1) else None
     return bool(want) and hmac.compare_digest(m.group(2).encode("ascii"), want.encode("ascii"))
 
 
-def phone_web_pair(code, name):
+def phone_web_pair(code, name, direct=None):
     """A phone's browser trades the code from its link for a lasting key: (HTTP status, answer). The code works once
-    and only until it expires; a wrong code and an unknown one get the same answer."""
+    and only until it expires; a wrong code and an unknown one get the same answer. `direct`: the turn-on of the direct
+    connection this key travels over; it ends with it."""
     import hmac
     m = PHONE_WEB_CODE_RE.match(str(code or ""))
     if not m:
@@ -26983,7 +27232,8 @@ def phone_web_pair(code, name):
             got.update(code=409, error="too_many_phones")
         else:
             wp["used"] = True
-            dev = {"id": secrets.token_hex(16), "name": phone_name(name), "paired": iso()}
+            dev = dict({"id": secrets.token_hex(16), "name": phone_name(name), "paired": iso()}, **(
+                {"direct": direct} if direct else {}))
             d["browsers"].append(dev)
             got.update(code=200, device=dev)
     if not os.path.lexists(person_path("phones.json")):
@@ -27013,7 +27263,8 @@ def phone_web_device(value):
     if not m:
         return None
     did, k = m.groups()
-    dev = next((x for x in load_phones()["data"]["browsers"] if x["id"] == did), None)
+    d = phones_now()
+    dev = next((x for x in live_browsers(d) if x["id"] == did), None)
     want = phone_web_key(did) if dev else None
     return dev if want and hmac.compare_digest(k.encode("ascii"), want.encode("ascii")) else None
 
@@ -27037,6 +27288,7 @@ def phone_web_view():
     """For the dashboard's phone card: the overlay address if any, the paired browsers, and whether a code is open
     (never the code itself)."""
     d = load_phones()["data"]
+    d["browsers"] = live_browsers(d)
     wp = d["web_pairing"]
     addrs, st = phone_web_addresses(), direct_state()
     direct = st == "ready"
@@ -27044,12 +27296,15 @@ def phone_web_view():
             "line": "See this page in your phone's browser, no app, over a direct connection to this computer." if direct
             else "See this page in your phone's browser, no app. It needs Tailscale on this computer and your phone "
                  "(one-time setup; click to see how)." if not addrs else
-            "Your paired phones open this page over your private Tailscale network (%s). Studio Lock listens there only." %
+            "Your paired phones open this page over your private Tailscale network (%s). It opens there only." %
             addrs[0] if d["browsers"] else
-            "See this page in your phone's browser, no app, over your private Tailscale network. Studio Lock listens "
+            "See this page in your phone's browser, no app, over your private Tailscale network. It opens "
             "there only after you click.",
+            "foot": "Phones you paired can open this page too, over %s." % (
+                "a direct internet connection" if direct else "Tailscale") if d["browsers"] and not d.get("web_off") and (
+                direct or addrs) else "Only this computer can open this page.",
             "direct": {"on": st != "off", "state": st, "label": OUTSIDE_LABEL, "says": OUTSIDE_SAYS,
-                       "word": DIRECT_WORDS.get(st, "On"), "line": DIRECT_LINES.get(st, "")},
+                       "word": DIRECT_WORDS.get(st, "On"), "line": DIRECT_LINES.get(st, "") or direct_left_text()},
             "phones": [dict(x) for x in d["browsers"]],
             "code": {"open": bool(wp and not wp["used"] and time.time() < wp["expires"]),
                      "used": bool(wp and wp["used"]),
@@ -27100,11 +27355,15 @@ def phone_command(a, cp):
                                              isinstance(seen.get(x["id"]), str) else ""))
         if not d["devices"]:
             print("  No phones paired. Pair one with `studio_lock phone pair` in your own terminal.")
-        if d["browsers"]:
-            print("Phones that open Studio Lock in their browser (over your private Tailscale network):")
-        for x in d["browsers"]:
-            print("  %-24s %s  paired %s" % (x["name"], x["id"][:8], local_text(x["paired"]) if x["paired"] else
-                                            "(unknown)"))
+        mine = live_browsers(d)
+        if mine:
+            print("Phones that open Studio Lock in their browser%s:" % (" (closed since undo setup)" if d.get("web_off") else ""))
+        for x in mine:
+            print("  %-24s %s  paired %s, over %s" % (x["name"], x["id"][:8], local_text(x["paired"]) if x["paired"] else
+                                                      "(unknown)", "a direct connection" if x.get("direct") else
+                                                      "Tailscale"))
+        print("The direct connection over the internet (the owner's switch) is %s." % (
+            "on" if phone_outside(d) else "off"))
         why = phone_support()
         if why and d["on"]:
             print("  NOTE: %s, so this computer doesn't answer phones now." % why)
@@ -27116,8 +27375,8 @@ def phone_command(a, cp):
             change_phones(go)
             log_event("phone", action="off")
             audit("phone", "Phone link off")
-        print("studio_lock: Phone link is off: no port is open and nothing is sent. Paired phones are kept; "
-              "`studio_lock phone on` turns it back on.")
+        print("studio_lock: Phone link is off: its port is closed. Paired phones are kept; `studio_lock phone on` turns it "
+              "back on. %s" % (phone_still_open("link") or "Nothing else here answers phones."))
         return 0
     if act == "direct":
         if (a.target or "").strip().lower() != "off":
@@ -27125,7 +27384,9 @@ def phone_command(a, cp):
                   "(Your phone); `studio_lock phone direct off` turns it off." % ("on" if phone_outside(d) else "off"))
             return 0 if not a.target else 1
         phone_outside_set(False, by=agent_here() or "a command")
-        print("studio_lock: the direct connection over the internet is off: only your own networks reach this computer.")
+        direct_sweep()
+        print("studio_lock: the direct connection over the internet is off: nothing here answers the internet any more, and "
+              "phones paired over it are removed. %s" % (phone_still_open() or "Nothing else here answers phones."))
         return 0
     if act == "forget":
         key = (a.target or "").strip()
@@ -27164,8 +27425,8 @@ def phone_command(a, cp):
             print("studio_lock: no phone is paired yet: run `studio_lock phone pair` instead.")
             return 1
         ok, no = (True, None) if getattr(a, "confirmed", None) else person_confirms(
-            "Phone link turns on: this computer listens on your own network for the %d phone%s you paired" % (
-                len(d["devices"]), "" if len(d["devices"]) == 1 else "s"), does="turns on Phone link")
+            "Phone link turns on: this computer listens on %s for the %d phone%s you paired" % (
+                phone_reach(), len(d["devices"]), "" if len(d["devices"]) == 1 else "s"), does="turns on Phone link")
         if not ok:
             print("studio_lock: not changed: %s." % no)
             return 1
@@ -27191,8 +27452,8 @@ def phone_command(a, cp):
                 print("studio_lock: --host %s is not an IP address." % h)
                 return 2
             hosts.append(str(x))
-        ok, no = person_confirms("Phone link turns on (this computer listens on your own network, port %d) and a "
-                                 "phone may pair in the next 10 minutes" % port, does="turns on Phone link")
+        ok, no = person_confirms("Phone link turns on (this computer listens on %s, port %d) and a "
+                                 "phone may pair in the next 10 minutes" % (phone_reach(), port), does="turns on Phone link")
         if not ok:
             print("studio_lock: not changed: %s." % no)
             return 1
@@ -27203,6 +27464,7 @@ def phone_command(a, cp):
 def phone_pair(cp, cfg, port, hosts, serve_after=True, until=None):
     before = load_phones()["data"]["devices"]
     pa = phone_open_pairing(port)
+    stop_like_ctrl_c()
     host = PhoneHost(cp, "phone pair").start()
     if phone_outside() and not hosts:
         direct_wait("link")
@@ -27235,8 +27497,9 @@ def phone_pair(cp, cfg, port, hosts, serve_after=True, until=None):
 
 
 def phone_serve(cp, seconds=None):
+    stop_like_ctrl_c()
     host = PhoneHost(cp, "phone serve").start()
-    print("studio_lock: answering paired phones on your own network while this runs (Ctrl+C stops it).", flush=True)
+    print("studio_lock: answering paired phones on %s while this runs (Ctrl+C stops it)." % phone_reach(), flush=True)
     end = time.time() + seconds if seconds else float("inf")
     try:
         while time.time() < end:
@@ -27277,28 +27540,165 @@ DIRECT_XML_MAX = 64 * 1024
 DIRECT_KINDS = ("web", "link")
 
 
+OUTSIDE_MARK = "phone-direct-on.json"      # the turn-on in force; anything else there, or nothing, means off
+
+
+def _outside_mark():
+    """(the turn-on's id in the marker file, what the system says of that very file), or (None, None). The second part
+    changes with every new copy of the file, and on macOS and Linux with every write, link or rename of it, so an old
+    copy put back in its place doesn't match what phones.json was signed with."""
+    p = person_path(OUTSIDE_MARK)
+    try:
+        st = os.stat(p)
+        return (_read_json(p) or {}).get("id"), [st.st_ino, 0 if IS_WIN else st.st_ctime_ns]
+    except OSError:
+        return None, None
+
+
+def outside_id(data=None, glass=True):
+    """The id of the turn-on in force, or None while the switch is off. On takes both: phones.json, signed, naming a
+    turn-on, and the marker file still holding that same one. Off writes only the marker, with no lock, so it always
+    wins; a changed file, an old copy of either, or a broken glass counts as off."""
+    x = (phones_now() if data is None else data).get("outside")
+    if not x or glass and lockdown():
+        return None
+    return x["id"] if _outside_mark() == (x["id"], x["mark"]) else None
+
+
 def phone_outside(data=None):
-    """Did the person turn on the direct connection? Read from the signed phones.json: a file changed by anything else,
-    or a broken glass, counts as off."""
-    return (load_phones()["data"] if data is None else data).get("outside") is True and not lockdown()
+    """Did the person turn on the direct connection?"""
+    return outside_id(data) is not None
 
 
-def phone_outside_set(on, by, why=None):
-    """Turn the owner's switch on (the caller has the person's Yes) or off (anyone may). True when it changed."""
-    def go(d):
-        was = d.get("outside") is True
-        if on:
-            d["outside"] = True
-        else:
-            d.pop("outside", None)
-        return was != on
-    if not on and not os.path.lexists(person_path("phones.json")) or not change_phones(go):
+def outside_here():
+    """The switch is on, and this is the network it was turned on in."""
+    return phone_outside() and (DIRECT.here is not False or not (phones_now().get("outside") or {}).get("net"))
+
+
+def outside_set_mark(value):
+    """Write the marker, without waiting for anyone; if it can't be written, it goes (which means off too)."""
+    p = person_path(OUTSIDE_MARK)
+    try:
+        write_json(p, {"id": value})
+    except OSError:
+        os.remove(p)
+        if os.path.lexists(p):
+            raise
+
+
+def phone_outside_set(on, by, why=None, seen=None):
+    """Turn the owner's switch on (the caller has the person's Yes) or off (anyone may, at once, whatever else holds a
+    lock). True when it changed. `seen`: the marker before the person was asked; turned off since, it stays off."""
+    if not on:
+        was = outside_id(glass=False)
+        if any(os.path.lexists(person_path(n)) for n in (OUTSIDE_MARK, "phones.json")):   # (a fresh install: nothing)
+            outside_set_mark("off " + secrets.token_hex(8))
+        if was:
+            log_event("phone", action="direct_off", by=by, why=why)
+            audit("phone", "direct connection over the internet: off%s" % (" (%s)" % why if why else ""), by=by,
+                  turn=was[:8], state="off")
+        DIRECT.poke()
+        try:                                            # tidy up behind it; what is left there counts for nothing
+            if was:
+                change_phones(lambda d: None, wait=0.3)
+        except (OSError, BoardError):
+            pass
+        return bool(was)
+    if phone_outside():
         return False
-    log_event("phone", action="direct_on" if on else "direct_off", by=by, why=why)
-    audit("phone", "direct connection over the internet: %s%s" % ("on" if on else "off", " (%s)" % why if why else ""),
-          by=by)
+    if seen is not None and _outside_mark() != seen:
+        raise BoardError("it was turned off meanwhile")
+    turn, tag = secrets.token_hex(16), net_tag(direct_net())
+    outside_set_mark(turn)
+    mark = _outside_mark()[1]
+    audit("phone", "direct connection over the internet: on", by=by, turn=turn[:8], state="on")
+
+    def go(d):
+        d["outside"] = {"id": turn, "mark": mark, "net": tag}
+    change_phones(go)
+    log_event("phone", action="direct_on", by=by)
     DIRECT.poke()
-    return True
+    return phone_outside()
+
+
+def outside_vouched(turn):
+    """The audit log holds one line for each turn-on. When a listener sees the switch on and the newest such line isn't
+    this turn-on's, no Yes here did it: that is written down, once."""
+    last = None
+    for n in ("audit.jsonl.1", "audit.jsonl"):
+        for line in reversed(_read_tail(person_path(n), 1 << 20).decode("utf-8", "replace").splitlines()):
+            if '"turn"' in line:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                last = row.get("turn"), row.get("state")
+                break
+    if last != (turn[:8], "on"):
+        audit("phone", "direct connection over the internet: on, and no Yes in this log turned it on. If that wasn't you, "
+                       "turn it off on the Studio Lock page (Your phone)", by="unknown", turn=turn[:8], state="on")
+
+
+def _read_tail(p, n):
+    try:
+        with open(p, "rb") as f:
+            f.seek(max(0, os.path.getsize(p) - n))
+            return f.read(n)
+    except OSError:
+        return b""
+
+
+def gateway_mac(gw):
+    """The hardware address of the router at `gw` as this computer already knows it, or None. When it isn't known yet, one
+    empty packet to the router makes the system find it out."""
+    fake = pinned_reading("STUDIO_LOCK_FAKE_GATEWAY")
+    if fake is not None or os.environ.get("STUDIO_LOCK_TESTING") == "1":
+        return dict(x.split("=", 1) for x in (fake or "").split(",") if "=" in x).get("mac", "02:00:00:00:00:01") \
+            if gw else None
+    if IS_WIN:
+        import ctypes
+        mac, size = (ctypes.c_ubyte * 8)(), ctypes.c_ulong(8)
+        try:                                            # Windows asks the network itself
+            if ctypes.WinDLL("iphlpapi").SendARP(struct.unpack("=I", socket.inet_aton(gw))[0], 0, mac,
+                                                 ctypes.byref(size)) != 0 or size.value != 6:
+                return None
+        except (OSError, AttributeError):
+            return None
+        return ":".join("%02x" % x for x in mac[:6])
+    for attempt in range(6):
+        if sys.platform == "darwin":
+            try:
+                text = run_quiet(["/usr/sbin/arp", "-n", gw], capture_output=True, text=True, timeout=5,
+                                 stdin=subprocess.DEVNULL, errors="replace").stdout or ""
+            except (OSError, subprocess.SubprocessError):
+                return None
+        else:
+            try:
+                with open("/proc/net/arp", encoding="ascii", errors="replace") as f:
+                    text = "\n".join(x for x in f if x.split()[:1] == [gw])
+            except OSError:
+                return None
+        m = re.search(r"\b([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b", text)
+        if m and set(m.group(1)) - set("0:"):
+            return ":".join(x.zfill(2) for x in m.group(1).lower().split(":"))
+        if not attempt:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.sendto(b"", (gw, 9))
+            except OSError:
+                return None
+        time.sleep(0.15)
+    return None
+
+
+def net_tag(net):
+    """Which network this is, as a keyed hash: its router's hardware address (or, with IPv6 alone, the router's address and
+    this network's own prefix). None when that can't be told: the switch then counts as somewhere else."""
+    import hmac
+    mac, key = gateway_mac(net.get("gw")) if net.get("gw") else None, person_key(create=True)
+    if not mac and net.get("gw6") and net.get("me6"):
+        mac = "%s %s" % (net["gw6"].split("%")[0], phone_addr_key(net["me6"]))
+    return hmac.new(key, PHONE_LABEL + b"network\x00" + mac.encode("ascii"), "sha256").hexdigest()[:32] if mac else None
 
 
 def phone_outside_peer_ok(ip):
@@ -27431,9 +27831,48 @@ def _own_ipv6():
 
 
 def direct_firewall():
-    """Windows: "block" when its firewall holds a rule that blocks this Python and none that allows it (what stays after
-    someone clicked Cancel in Windows' own question), else None. Read from the registry; nothing is changed."""
-    return firewall_says(_firewall_rules(), getattr(sys, "_base_executable", None) or sys.executable)
+    """Windows: "block" when its firewall has a rule that blocks this Python on the network this computer is on (what
+    stays after someone clicked Cancel in Windows' own question), else None. Read only; nothing is changed."""
+    return firewall_says(_firewall_rules(), getattr(sys, "_base_executable", None) or sys.executable, _network_kinds())
+
+
+def _network_kinds():
+    """Windows: the kinds of the networks this computer is on now ({"Public", "Private", "Domain"}), or an empty set
+    when it doesn't say (INetworkListManager, read only)."""
+    if not IS_WIN:
+        return set()
+    import ctypes
+    ole, ptr, out = ctypes.WinDLL("ole32"), ctypes.c_void_p, set()
+    ole.CoCreateInstance.argtypes = [ptr, ptr, ctypes.c_ulong, ptr, ptr]
+    ole.CoInitializeEx.argtypes = [ptr, ctypes.c_ulong]
+
+    def work():
+        started, mgr, nets = ole.CoInitializeEx(None, 0), ptr(), ptr()
+        try:
+            clsid, iid = _com_guid("dcb00c01-570f-4a9b-8d69-199fdba5723b"), _com_guid(
+                "dcb00000-570f-4a9b-8d69-199fdba5723b")
+            if ole.CoCreateInstance(ctypes.byref(clsid), None, 23, ctypes.byref(iid), ctypes.byref(mgr)) < 0 or \
+                    _com_call(mgr, 7, ctypes.c_int, ptr)(1, ctypes.byref(nets)) < 0:   # GetNetworks, the connected ones
+                return
+            for _ in range(32):
+                one, n, kind = ptr(), ctypes.c_ulong(), ctypes.c_int(-1)
+                if _com_call(nets, 8, ctypes.c_ulong, ptr, ptr)(1, ctypes.byref(one), ctypes.byref(n)) != 0 or not one:
+                    break                               # Next
+                if _com_call(one, 18, ptr)(ctypes.byref(kind)) >= 0 and 0 <= kind.value <= 2:   # GetCategory
+                    out.add(("Public", "Private", "Domain")[kind.value])
+                _com_call(one, 2)()                     # Release
+        except (OSError, ValueError):
+            out.clear()
+        finally:
+            for x in (nets, mgr):
+                if x.value:
+                    _com_call(x, 2)()
+            if started >= 0:
+                ole.CoUninitialize()
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(5)
+    return set(out)
 
 
 def _firewall_rules():
@@ -27454,39 +27893,73 @@ def _firewall_rules():
     return rules
 
 
-def firewall_says(rules, exe):
-    seen = set()
+def firewall_says(rules, exe, on=()):
+    """"block" when one of these rules blocks this program's incoming TCP connections on a kind of network this computer
+    is on now (`on`): in Windows a block wins over every rule that allows. When the kinds aren't known: a block counts
+    unless the program is allowed on some kind that isn't blocked (Windows keeps one rule of each when a person allowed
+    private networks only)."""
+    blocked, allowed = set(), set()
     for r in rules:
-        d = dict(x.split("=", 1) for x in r.split("|") if "=" in x)
+        d, kinds = {}, set()
+        for x in r.split("|"):
+            k, eq, v = x.partition("=")
+            if k == "Profile" and eq:
+                kinds.add(v)
+            elif eq:
+                d[k] = v
         if d.get("Dir") == "In" and d.get("Active", "").upper() == "TRUE" and d.get("Protocol", "6") == "6" and \
                 os.path.normcase(os.path.expandvars(d.get("App", ""))) == os.path.normcase(exe):
-            seen.add(d.get("Action"))
-    return "block" if "Block" in seen and "Allow" not in seen else None
+            (blocked if d.get("Action") == "Block" else allowed).update(kinds or {"Domain", "Private", "Public"})
+    return "block" if (blocked & set(on) if on else blocked and not allowed - blocked) else None
 
 
 # -------------------------------------------------- PCP and NAT-PMP
+
+_DIRECT_GOING = threading.local()
+
+
+def _direct_left(end):
+    """Seconds left until `end`, at most a quarter: every wait for the router is cut into such pieces, and between them a
+    search whose switch went off meanwhile (`going`, set by DirectAccess in its own thread) ends at once."""
+    going = getattr(_DIRECT_GOING, "on", None)
+    if going is not None and not going():
+        raise OSError("turned off")
+    return min(0.25, end - time.monotonic())
+
+
+class _DirectFinish:
+    """With what was just asked of the router its answer is always waited for (seconds at most), so a mapping it made
+    while the switch went off is known, and taken back."""
+    def __enter__(self):
+        self.was, _DIRECT_GOING.on = getattr(_DIRECT_GOING, "on", None), None
+
+    def __exit__(self, *a):
+        _DIRECT_GOING.on = self.was
+
 
 def _gateway_asks(gw, me, data, want, waits=(0.5, 1.0, 2.0)):
     """Send one UDP request to the gateway, again after each wait, until `want(answer)` gives something. The socket is
     connected, so the system itself drops every packet that isn't from the gateway's own address and port. None: no
     answer that fits, or nothing listens there."""
     try:
+        _direct_left(0)
         info = socket.getaddrinfo(gw, DIRECT_PORTS["pcp"], type=socket.SOCK_DGRAM, flags=socket.AI_NUMERICHOST)[0]
         with socket.socket(info[0], socket.SOCK_DGRAM) as s:
             s.bind((me, 0))
             s.connect(info[4])
             for w in waits:
                 s.send(data)
-                end = time.monotonic() + w * DIRECT_PACE
-                for _ in range(50):                     # a flood of wrong answers ends the wait too
-                    left = end - time.monotonic()
+                end, wrong = time.monotonic() + w * DIRECT_PACE, 0
+                while wrong < 50:                       # a flood of wrong answers ends the wait too
+                    left = _direct_left(end)
                     if left <= 0:
                         break
                     s.settimeout(left)
                     try:
                         got = want(s.recv(1101))        # (a longer one is cut off, and refused by its length)
                     except socket.timeout:
-                        break
+                        continue
+                    wrong += 1
                     if got is not None:
                         return got
     except OSError:                                     # "port unreachable": no such service on this router
@@ -27563,29 +28036,48 @@ def igd_place(url, gw, port=80):
 
 
 def igd_find(gw, me):
-    """Where the router describes itself: a UPnP search sent to the gateway alone (never to the whole network), and only
-    an answer from it that points back at it counts. A list of (port, path), at most 4."""
-    out = []
+    """Where the router describes itself: the standard UPnP search, sent to the gateway and to the group every router
+    listens to (some answer only one of them). Only an answer that comes from the gateway's own address, whatever port
+    it uses, and that points back at the gateway counts; every other device's is dropped unread. A list of (port,
+    path), at most 4."""
+    out, group = [], ("239.255.255.250", DIRECT_PORTS["ssdp"])
     try:
+        _direct_left(0)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind((me, 0))
-            s.connect((gw, DIRECT_PORTS["ssdp"]))
+            for name, value in ((socket.IP_MULTICAST_TTL, 2), (socket.IP_MULTICAST_IF, socket.inet_aton(me))):
+                try:
+                    s.setsockopt(socket.IPPROTO_IP, name, value)
+                except OSError:
+                    pass
             for wait in (1.0, 1.5):
-                for v in ("2", "1"):
-                    s.send(("M-SEARCH * HTTP/1.1\r\nHOST: %s:%d\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-"
-                            "org:device:InternetGatewayDevice:%s\r\n\r\n" % (gw, DIRECT_PORTS["ssdp"], v)).encode("ascii"))
-                end = time.monotonic() + wait * DIRECT_PACE
-                for _ in range(50):
-                    left = end - time.monotonic()
-                    if left <= 0 or len(out) >= 4:
+                for to in ((gw, DIRECT_PORTS["ssdp"]), group):
+                    for v in ("2", "1"):
+                        try:
+                            s.sendto(("M-SEARCH * HTTP/1.1\r\nHOST: %s:%d\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:"
+                                      "schemas-upnp-org:device:InternetGatewayDevice:%s\r\n\r\n" % (to + (v,))).encode(
+                                          "ascii"), to)
+                        except OSError:                 # no route for the group here
+                            pass
+                end, seen = time.monotonic() + wait * DIRECT_PACE, 0
+                while seen < 200 and len(out) < 4:      # a flood of answers ends the wait too
+                    left = _direct_left(end)
+                    if left <= 0:
                         break
-                    s.settimeout(min(left, 0.3) if out else left)
+                    s.settimeout(left)
                     try:
-                        d = s.recv(2049)
+                        d, peer = s.recvfrom(2049)
                     except socket.timeout:
-                        break
-                    m = re.search(rb"(?im)^location:[ \t]*([!-~]{1,400})[ \t]*\r?$", d) if len(d) <= 2048 and \
-                        re.match(rb"HTTP/1\.[01] 200\b", d) else None
+                        if out:
+                            break
+                        continue
+                    except OSError:                     # Windows: an answer too long, or a port nobody listens on
+                        seen += 1
+                        continue
+                    seen += 1
+                    if peer[0] != gw or len(d) > 2048 or not re.match(rb"HTTP/1\.[01] 200\b", d):
+                        continue
+                    m = re.search(rb"(?im)^location:[ \t]*([!-~]{1,400})[ \t]*\r?$", d)
                     at = igd_place(m.group(1).decode("ascii"), gw) if m else None
                     if at and at not in out:
                         out.append(at)
@@ -27604,10 +28096,11 @@ def igd_http(gw, port, method, path_, body=b"", headers=(), seconds=4.0):
         ["Content-Length: %d" % len(body)] if body else []) + ["%s: %s" % h for h in headers]
     data = b""
     try:
-        with socket.create_connection((gw, port), timeout=seconds) as s:
+        _direct_left(end)
+        with socket.create_connection((gw, port), timeout=min(2.0, seconds)) as s:
             s.sendall("\r\n".join(head).encode("ascii") + b"\r\n\r\n" + body)
             while True:
-                left = end - time.monotonic()
+                left = _direct_left(end)
                 if left <= 0 or len(data) > DIRECT_XML_MAX + 8192:
                     return None
                 top, whole_head, rest = data.partition(b"\r\n\r\n")
@@ -27616,7 +28109,10 @@ def igd_http(gw, port, method, path_, body=b"", headers=(), seconds=4.0):
                     rest = rest[:int(n.group(1))]
                     break
                 s.settimeout(left)
-                more = s.recv(8192)
+                try:
+                    more = s.recv(8192)
+                except socket.timeout:
+                    continue
                 if not more:
                     if not whole_head or n:             # cut short
                         return None
@@ -27659,13 +28155,21 @@ def igd_services(gw, at):
     got = igd_http(gw, at[0], "GET", at[1])
     tree = igd_xml(got[1]) if got and got[0] == 200 else None
     out = {}
-    for x in tree.iter() if tree is not None else ():
+    if tree is None:
+        return out
+    import urllib.parse
+    here = "http://%s:%d%s" % (gw, at[0], at[1])        # what a relative address counts from: the description's own
+    base = next(((x.text or "").strip() for x in tree if x.tag.rsplit("}", 1)[-1] == "URLBase"), "")   # address, or
+    here = base if base and igd_place(base if base.count("/") > 2 else base + "/", gw) else here   # the one it names
+    for x in tree.iter():
         if x.tag.rsplit("}", 1)[-1] != "service":
             continue
         d = {c.tag.rsplit("}", 1)[-1]: (c.text or "").strip() for c in x}
         if d.get("serviceType") in IGD_WAN + (IGD_WALL,) and d["serviceType"] not in out:
-            url = d.get("controlURL") or ""
-            place_ = igd_place(url if url.startswith(("/", "http:")) else "/" + url, gw, at[0])
+            try:
+                place_ = igd_place(urllib.parse.urljoin(here, d.get("controlURL") or ""), gw) if d.get("controlURL") else None
+            except ValueError:
+                place_ = None
             if place_:
                 out[d["serviceType"]] = place_
     return out
@@ -27717,33 +28221,44 @@ def igd_map(gw, me, port, ext, fixed, known=None):
             continue
         for x in [ext] + ([] if fixed or known else [_direct_port() for _ in range(3)]):
             have = igd_entry(gw, at, sv, x)
+            if have is None:                            # the router can't say whose that port is: nothing is added, so
+                return None                             # nothing of anyone's is replaced
             mine = have and have["client"] == me and have["port"] == port
             if have and not (mine and (known or have["name"] == DIRECT_NAME)):
                 continue                                # someone else's
-            put = igd_call(gw, at, sv, "AddPortMapping", (
-                ("NewRemoteHost", ""), ("NewExternalPort", x), ("NewProtocol", "TCP"), ("NewInternalPort", port),
-                ("NewInternalClient", me), ("NewEnabled", 1), ("NewPortMappingDescription", DIRECT_NAME),
-                ("NewLeaseDuration", DIRECT_LEASE)))
-            if put is None or "error" in put:
-                if put and put["error"] == 718:         # taken after all
-                    continue
-                break                                   # (725: only for good, which Studio Lock doesn't do)
-            have = igd_entry(gw, at, sv, x)
-            r = {"addr": addr, "port": x, "at": list(at), "service": sv}
-            if have and have["client"] == me and have["port"] == port and have["on"] and \
-                    0 < (have["seconds"] or 0) <= DIRECT_LEASE_MAX:
-                return dict(r, seconds=have["seconds"])
-            igd_unmap(gw, me, port, r)                  # given for good, or not as asked: taken back
-            break
+            with _DirectFinish():
+                put = igd_call(gw, at, sv, "AddPortMapping", (
+                    ("NewRemoteHost", ""), ("NewExternalPort", x), ("NewProtocol", "TCP"), ("NewInternalPort", port),
+                    ("NewInternalClient", me), ("NewEnabled", 1), ("NewPortMappingDescription", DIRECT_NAME),
+                    ("NewLeaseDuration", DIRECT_LEASE)))
+                if put and "error" in put:
+                    if put["error"] == 718:             # taken after all
+                        continue
+                    break                               # (725: only for good, which Studio Lock doesn't do)
+                have = igd_entry(gw, at, sv, x)
+                r = {"addr": addr, "port": x, "at": list(at), "service": sv}
+                if have and have["client"] == me and have["port"] == port and have["on"] and \
+                        0 < (have["seconds"] or 0) <= DIRECT_LEASE_MAX:
+                    return dict(r, seconds=have["seconds"])
+                if have is None or have and have["client"] == me and have["port"] == port:
+                    igd_delete(gw, r)                   # given for good, not as asked, or the router can't say: the
+                break                                   # one just made is taken back
     return None
 
 
+def igd_delete(gw, r):
+    got = igd_call(gw, tuple(r["at"]), r["service"], "DeletePortMapping", (
+        ("NewRemoteHost", ""), ("NewExternalPort", r["port"]), ("NewProtocol", "TCP")))
+    return bool(got) and ("error" not in got or got["error"] == 714)
+
+
 def igd_unmap(gw, me, port, r):
-    """Remove a mapping, only while the router's record still says it leads to this computer's own port."""
+    """Remove a mapping, only while the router's record still says it leads to this computer's own port. True when it
+    is gone (or the port is someone else's by now), False when the router can't say."""
     have = igd_entry(gw, tuple(r["at"]), r["service"], r["port"])
     if have and have["client"] == me and have["port"] == port:
-        igd_call(gw, tuple(r["at"]), r["service"], "DeletePortMapping", (
-            ("NewRemoteHost", ""), ("NewExternalPort", r["port"]), ("NewProtocol", "TCP")))
+        return igd_delete(gw, r)
+    return have is not None
 
 
 def igd_pinhole(gw, me, me6, port, known=None):
@@ -27757,9 +28272,10 @@ def igd_pinhole(gw, me, me6, port, known=None):
         st = igd_call(gw, at, IGD_WALL, "GetFirewallStatus") if at else None
         if not st or st.get("InboundPinholeAllowed", "").lower() not in ("1", "true", "yes"):
             continue
-        got = igd_call(gw, at, IGD_WALL, "AddPinhole", (
-            ("RemoteHost", ""), ("RemotePort", 0), ("InternalClient", me6), ("InternalPort", port), ("Protocol", 6),
-            ("LeaseTime", DIRECT_LEASE))) or {}
+        with _DirectFinish():
+            got = igd_call(gw, at, IGD_WALL, "AddPinhole", (
+                ("RemoteHost", ""), ("RemotePort", 0), ("InternalClient", me6), ("InternalPort", port), ("Protocol", 6),
+                ("LeaseTime", DIRECT_LEASE))) or {}
         if re.match(r"^\d{1,5}$", got.get("UniqueID", "") if "error" not in got else ""):
             return {"addr": me6, "port": port, "seconds": DIRECT_LEASE, "at": list(at), "pin": got["UniqueID"]}
     return None
@@ -27787,6 +28303,11 @@ def direct_open(net, port, ext, fixed=False, nonce=None, known=None):
         if not can or known and known["how"] != how:
             continue
         got = go()
+        going = getattr(_DIRECT_GOING, "on", None)
+        if not got and going is not None and not going():
+            if how in ("pcp", "pmp", "pcp6"):           # turned off while it was asked: it may have said yes since
+                direct_close({"how": how, "net": dict(net), "inner": port, "nonce": nonce.hex()})
+            return None
         if not got:
             continue
         r = dict(got, how=how, inner=port, net=dict(net), nonce=nonce.hex(), until=time.time() + got["seconds"])
@@ -27801,20 +28322,24 @@ def direct_open(net, port, ext, fixed=False, nonce=None, known=None):
 
 
 def direct_close(r):
-    """Remove one of Studio Lock's own mappings (its lease ends it anyway when the router doesn't answer)."""
+    """Remove one of Studio Lock's own mappings: True when the router says it is gone, False when it doesn't (its lease
+    then ends it)."""
     n, how = r["net"], r["how"]
+    going, _DIRECT_GOING.on = getattr(_DIRECT_GOING, "on", None), None   # (this one goes on when the switch is off)
     try:
         if how in ("pcp", "pcp6"):
             v = "6" if how == "pcp6" else ""
-            pcp_map(n["gw" + v], n["me" + v], r["inner"], 0, bytes.fromhex(r["nonce"]), 0)
-        elif how == "pmp":
-            pmp_map(n["gw"], n["me"], r["inner"], 0, 0)
-        elif how == "igd":
-            igd_unmap(n["gw"], n["me"], r["inner"], r)
-        elif how == "igd6":
-            igd_call(n["gw"], tuple(r["at"]), IGD_WALL, "DeletePinhole", (("UniqueID", r["pin"]),))
+            return pcp_map(n["gw" + v], n["me" + v], r["inner"], 0, bytes.fromhex(r["nonce"]), 0) is not None
+        if how == "pmp":
+            return pmp_map(n["gw"], n["me"], r["inner"], 0, 0) is not None
+        if how == "igd":
+            return igd_unmap(n["gw"], n["me"], r["inner"], r)
+        got = igd_call(n["gw"], tuple(r["at"]), IGD_WALL, "DeletePinhole", (("UniqueID", r["pin"]),))
+        return bool(got) and ("error" not in got or got["error"] == 704)
     except (OSError, ValueError, KeyError, TypeError):
-        pass
+        return False
+    finally:
+        _DIRECT_GOING.on = going
 
 
 def _direct_sig(key, d):
@@ -27836,13 +28361,43 @@ def direct_now(kind):
     mapping the router granted and that hasn't run out."""
     x = direct_file().get(kind) or {}
     r = x.get("route") if x.get("state") == "ready" else None
-    return (r["addr"], r["port"]) if r and time.time() < r["until"] and phone_outside() else None
+    return (r["addr"], r["port"]) if r and time.time() < r["until"] and outside_here() else None
+
+
+def direct_left_open():
+    """When the last port the router may still hold open for this computer ends by itself (its time), or None: what
+    neither a stop nor "off" could take back yet."""
+    ends = [r["until"] for x in direct_file().values() for r in [x.get("route")] + list(x.get("left") or [])
+            if r and r.get("until", 0) > time.time()]
+    return max(ends) if ends else None
+
+
+def direct_left_text():
+    """The sentence for it while the switch is off, or ""."""
+    end = None if phone_outside() else direct_left_open()
+    return "Your router hasn't closed the port yet; it does by itself by %s. Nothing here answers on it." % \
+        datetime.datetime.fromtimestamp(end).strftime("%H:%M") if end else ""
+
+
+def direct_sweep(seconds=6.0):
+    """After "off" from a terminal: wait until the process that holds the port gave it back, or, when none runs (it
+    crashed), take it back here."""
+    end = time.time() + seconds
+    while direct_left_open() and time.time() < end:
+        d = DirectAccess()
+        if d.hold():
+            d.end()
+            return
+        time.sleep(0.2)
 
 
 def direct_state():
-    """How the switch shows: "off", "looking", "ready", "none" (no way through) or "blocked" (Windows Firewall)."""
+    """How the switch shows: "off", "looking", "ready", "none" (no way through), "blocked" (Windows Firewall) or "away"
+    (another network than the one it was turned on in)."""
     if not phone_outside():
         return "off"
+    if DIRECT.here is False and (phones_now().get("outside") or {}).get("net"):
+        return "away"
     states = [(direct_file().get(k) or {}).get("state") for k in DIRECT_KINDS]
     if any(direct_now(k) for k in DIRECT_KINDS):
         return "ready"
@@ -27850,14 +28405,15 @@ def direct_state():
 
 
 DIRECT_LINES = {"none": OUTSIDE_NONE, "blocked": OUTSIDE_BLOCKED}
-DIRECT_WORDS = {"off": "Off", "looking": "Connecting", "none": "Not connected", "blocked": "Not connected"}   # else On
+DIRECT_WORDS = {"off": "Off", "looking": "Connecting", "none": "Not connected", "blocked": "Not connected",
+                "away": "Not connected"}                # else On
 
 
 def direct_wait(kind, seconds=None):
     """Wait until the router answered for this kind: the public (address, port), or None when there is no way."""
     end, asked = time.time() + (DIRECT_WAIT if seconds is None else seconds), time.time()
     DIRECT.poke(kind)
-    while time.time() < end and phone_outside():
+    while time.time() < end and outside_here():
         x = direct_file().get(kind) or {}
         if direct_now(kind):
             return direct_now(kind)
@@ -27875,13 +28431,19 @@ class DirectAccess:
     def __init__(self):
         self.users, self.lock, self.wake = set(), threading.Lock(), threading.Event()
         self.thread, self.fd, self.routes, self.at = None, None, {}, {}
+        self.here = None                                # is this the network the switch was turned on in? None: not known
+        self.vouched, self.started, self.tag = None, False, None
 
     def look(self, user, on=None):
         """A phone listener calls this every few seconds while it runs (`on`: the switch, when it just read it)."""
         on = phone_outside() if on is None else on
+        if not on:
+            self.here = None
         with self.lock:
             self.users.add(id(user))
-            if on and not (self.thread and self.thread.is_alive()):
+            left = not self.started and direct_left_open() is not None   # what a crash left on the router: taken back
+            self.started = True
+            if (on or left) and not (self.thread and self.thread.is_alive()):
                 self.thread = threading.Thread(target=self.run, name="direct-access", daemon=True)
                 self.thread.start()
 
@@ -27940,12 +28502,37 @@ class DirectAccess:
         old = d.get(kind) or {}
         ext = (route or {}).get("port") or old.get("ext")
         x = {"state": state, "route": route, "time": time.time(), "ext": ext,
-             "last": (route or {}).get("addr") or old.get("last")}
+             "last": (route or {}).get("addr") or old.get("last"),
+             "left": [r for r in old.get("left") or [] if r.get("until", 0) > time.time()]}
         if route and old.get("last") and old["last"] != route["addr"]:
             audit("phone", "direct connection over the internet: this computer's public address changed; the next code "
                            "carries the new one", by="Studio Lock")
-        d = dict(d, **{kind: x})
+        self.save(dict(d, **{kind: x}))
+
+    @staticmethod
+    def save(d):
         write_json(person_path(DIRECT_FILE), {"data": d, "sig": _direct_sig(person_key(create=True), d)})
+
+    def close(self, kind, r):
+        """Take one mapping back. Not confirmed by the router: it is kept as "left" until its lease ends, tried again,
+        and said wherever the switch is called off."""
+        if self.tag is None:
+            self.tag = net_tag(direct_net()) or "?"
+        gone = r.get("tag") == self.tag and direct_close(r)   # (another network's router is never asked)
+        d = direct_file()
+        x = d.get(kind) or {"state": "idle"}
+        rest = [y for y in x.get("left") or [] if y.get("until", 0) > time.time() and
+                (y.get("nonce"), y.get("port")) != (r.get("nonce"), r.get("port"))]
+        x = dict(x, left=rest if gone else rest + [r])
+        if x.get("route") == r:
+            x.update(route=None, state="idle")
+        self.save(dict(d, **{kind: x}))
+        return gone
+
+    def leftovers(self):
+        for k, x in direct_file().items():
+            for r in x.get("left") or []:
+                self.close(k, r)
 
     def wanted(self):
         """{kind: port} that needs a way through now."""
@@ -27966,7 +28553,7 @@ class DirectAccess:
         at["asked"] = max(asked, at.get("asked", 0))
         need = {"igd6": ("gw", "me", "me6"), "pcp6": ("gw6", "me6")}.get(r["how"], ("gw", "me")) if r else ()
         if r and (r["inner"] != port or any(r["net"].get(k) != net.get(k) for k in need)):   # another network or port
-            direct_close(r)
+            self.close(kind, r)
             r = self.routes[kind] = None
             at["next"] = 0.0
         if 0 <= at["next"] - t < 86400:
@@ -27974,7 +28561,7 @@ class DirectAccess:
         old = direct_file().get(kind) or {}
         if direct_firewall() == "block":
             if r:
-                direct_close(r)
+                self.close(kind, r)
             self.routes[kind], at["next"] = None, t + DIRECT_RETRY
             return self.note(kind, "blocked")
         if not r:
@@ -27986,52 +28573,68 @@ class DirectAccess:
         if new is None and r and time.time() < r["until"]:   # no answer this time: again soon, it still stands
             at["next"] = time.time() + min(30.0, max(4.0, (r["until"] - time.time()) / 4))
             return
-        self.routes[kind] = new = new or None
+        self.routes[kind] = new = dict(new, tag=self.tag) if new else None
         self.note(kind, "ready" if new else "none", new)
         t = time.time()
         at["next"] = t + (new["until"] - t) * (0.5 + secrets.randbelow(125) / 1000.0) if new else t + DIRECT_RETRY
 
     def run(self):
-        seen, net = 0.0, None
+        seen, net, swept = 0.0, None, 0.0
+        _DIRECT_GOING.on = lambda: bool(self.users) and phone_outside()
         while True:
-            with self.lock:
-                users = bool(self.users)
-                if not users or not phone_outside():
-                    mine = self.fd is not None
-                    if not mine:
+            if not self.users or not phone_outside():
+                self.end()
+                with self.lock:
+                    if not (self.users and phone_outside()):
                         self.thread = None
                         return
-                else:
-                    mine = None
-            if mine:
-                self.end()
                 continue
             try:
+                t, turn = time.time(), phones_now().get("outside")
+                if turn and turn["id"] != self.vouched:
+                    outside_vouched(turn["id"])
+                    self.vouched, seen = turn["id"], 0.0
+                if net is None or not 0 <= t - seen < 5:   # also after a sleep: maybe another network
+                    net, seen = direct_net(), t
+                    self.tag = net_tag(net) or "?"
+                    self.here = bool(turn) and self.tag == turn["net"]
                 if self.hold():
-                    want, t = self.wanted(), time.time()
-                    if net is None or not 0 <= t - seen < 10:   # also after a sleep: maybe another network
-                        net, seen = direct_net(), t
+                    want = self.wanted() if self.here else {}
+                    if turn and not turn["net"] and self.wanted():   # there was no router to turn it on with
+                        want, asked = {}, _read_json(person_path("phone-direct-ask.json")) or {}
+                        for k in self.wanted():
+                            x = direct_file().get(k) or {}
+                            if x.get("state") != "none" or x.get("time", 0) < (_num(asked.get(k)) or 0):
+                                self.note(k, "none")
                     for k in DIRECT_KINDS:
                         if k in want:
                             self.keep(k, want[k], net)
                         elif self.routes.get(k):
-                            direct_close(self.routes.pop(k))
+                            self.close(k, self.routes.pop(k))
                             self.at.pop(k, None)
-                            self.note(k, "idle")
+                    if not 0 <= t - swept < 30:
+                        swept = t
+                        self.leftovers()
             except Exception as e:                      # trouble with a router never stops what hosts this
-                log_event("phone_error", where="direct", why=type(e).__name__)
-                self.wake.wait(10)
+                if phone_outside():
+                    log_event("phone_error", where="direct", why=type(e).__name__)
+                    self.wake.wait(10)
             self.wake.wait(1.0)
             self.wake.clear()
 
     def end(self):
         """Off, or the last listener stops: every mapping of ours is removed and the lock let go."""
-        for k in [k for k, r in self.routes.items() if r]:
-            direct_close(self.routes[k])
+        if self.fd is None and not (direct_left_open() and self.hold()):
+            return
         try:
-            for k, x in direct_file().items():
-                if x.get("route") or x.get("state") != "idle" and not phone_outside():
-                    self.note(k, "idle")
+            for k, r in list(self.routes.items()):
+                if r:
+                    self.close(k, r)
+            self.leftovers()
+            if not phone_outside():
+                for k, x in direct_file().items():
+                    if x.get("state") != "idle":
+                        self.note(k, "idle")
         except (OSError, BoardError):
             pass
         self.routes, self.at = {}, {}
@@ -28076,7 +28679,7 @@ PAIR_TAG_WORDS = (("blue", "green", "orange", "purple", "red", "yellow", "silver
 
 PHONE_LINK_QUESTION = ("Pair a phone with Studio Lock (B7 Launcher)?\n\nThe Studio Lock page that asked shows the words "
                        "\"%s\". Click Yes only if the page you just clicked Pair a phone on shows these same two "
-                       "words.\n\nYes turns on Phone link (this computer listens on your own network, encrypted) and "
+                       "words.\n\nYes turns on Phone link (this computer listens on %s, encrypted) and "
                        "shows a code for one phone. Each code works once and for 10 minutes; the page shows a fresh "
                        "one by itself until you close it or a phone pairs.\n\nClick No if you didn't just "
                        "click Pair a phone, or the words differ.")
@@ -28215,9 +28818,7 @@ class DashPhone:
                 if not ScreenAsk.cooling():             # first the Studio Lock box on the person's own screen
                     with self.lock:
                         self.pairing["where"] = "screen"
-                    said = ask_person_on_screen((PHONE_LINK_QUESTION.replace(
-                        "your own network, encrypted", "your own network and, through your router, the internet, encrypted")
-                        if phone_outside() else PHONE_LINK_QUESTION) % tag, YES_NO_LABELS)
+                    said = ask_person_on_screen(PHONE_LINK_QUESTION % (tag, phone_reach()), YES_NO_LABELS)
                 if said is True:
                     ok, no = True, None
                 elif said is False or said == "asking":
@@ -28233,8 +28834,8 @@ class DashPhone:
                             return
                         ok, no = person_confirms(
                             "the dashboard page showing \"%s\" asks to pair a phone: Phone link turns on (this "
-                            "computer listens on your own network) and one phone may pair while that page keeps its "
-                            "pairing panel open (a fresh code every 10 minutes)" % tag,
+                            "computer listens on %s) and one phone may pair while that page keeps its "
+                            "pairing panel open (a fresh code every 10 minutes)" % (tag, phone_reach()),
                             does="turns on Phone link")
             with self.lock:
                 if not self.current(gen):
@@ -28245,7 +28846,7 @@ class DashPhone:
             cfg = load_config(config_path(self.cfg_path))
             before = load_phones()["data"]["devices"]
             pa = phone_open_pairing()
-            if phone_outside():                         # the public address too, once the router answered (else the
+            if outside_here():                          # the public address too, once the router answered (else the
                 direct_wait("link")                     # code carries the home and Tailscale ones, as always)
             view = phone_pairing_view(cfg, pa)
             with self.lock:
@@ -28298,6 +28899,7 @@ class DashPhone:
                 str(session).encode("utf-8"), p["session"].encode("utf-8")):
             out["qr"] = p.get("qr")
         return {"on": st["data"]["on"], "phones": len(st["data"]["devices"]), "support": phone_unsupported_text(),
+                "line": phone_line(st["data"]["on"], len(st["data"]["devices"])),
                 "pairing": out}
 
     def forget(self, device_id):
@@ -28333,9 +28935,9 @@ class PhoneWeb:
 
     @staticmethod
     def wanted(d=None):
-        d = load_phones()["data"] if d is None else d
+        d = phones_now() if d is None else d
         wp = d["web_pairing"]
-        return bool(d["browsers"]) or bool(wp and not wp["used"] and time.time() < wp["expires"])
+        return not d.get("web_off") and bool(live_browsers(d)) or bool(wp and not wp["used"] and time.time() < wp["expires"])
 
     @property
     def listening(self):
@@ -28349,7 +28951,7 @@ class PhoneWeb:
             if on:
                 DIRECT.look(self)
             on = on and self.wanted()
-            addrs = list(PHONE_WEB_ANY) if on and direct_now("web") else phone_web_addresses() if on else []
+            addrs = list(PHONE_WEB_ANY) if on and DIRECT.here and direct_now("web") else phone_web_addresses() if on else []
         except Exception as e:                          # a broken phones.json or address list: nothing open
             log_event("phone", action="web_skipped", why="%s: %s" % (type(e).__name__, e))
             addrs = []
@@ -28394,7 +28996,7 @@ class PhoneWeb:
     def look():
         """What changes when the switch, a pairing or the router's answer does, cheap enough for every second."""
         out = []
-        for n in ("phones.json", "lockdown.json", DIRECT_FILE):
+        for n in ("phones.json", OUTSIDE_MARK, "lockdown.json", DIRECT_FILE):
             try:
                 out.append(file_sig(person_path(n)))
             except OSError:
@@ -28429,7 +29031,7 @@ class PhoneWeb:
 def phone_web_cli(cp):
     """`phone web`: the person, in their own terminal, opens Studio Lock in a phone's browser: a link and its QR code
     here, answered while this runs (or by the dashboard or the service)."""
-    out = phone_outside()
+    out = outside_here()
     if not out and not phone_web_addresses():
         print("studio_lock: " + PHONE_WEB_SETUP)
         return 1
@@ -28444,6 +29046,7 @@ def phone_web_cli(cp):
     if wp is None:
         print("studio_lock: 16 phones are paired already. Remove one with `studio_lock phone forget NAME` first.")
         return 1
+    stop_like_ctrl_c()
     web = PhoneWeb(cp, "phone web").start()
     at = phone_web_target(DIRECT_WAIT)
     if at is None:
@@ -31329,7 +31932,14 @@ def _setup_command(tools=None, project=None, dry_run=False, yes=False, undo=Fals
         print("studio_lock setup: %s" % e, file=out)
         return 2
     if undo:
-        return setup_undo(chosen, dry_run, yes, out, project=project, service=service)
+        code = setup_undo(chosen, dry_run, yes, out, project=project, service=service)
+        if code == 0 and not tools and not project and service and not dry_run:   # all of it, not one tool's part
+            try:
+                if phones_closed(PERSON_BY if yes else agent_here() or "a command", "undo setup"):
+                    print("Closed to phones: Phone link, the phone page and the direct connection are off.", file=out)
+            except BoardError as e:                     # the owner's switch is off all the same: it waits for no lock
+                print("Note: Phone link's settings were busy (%s); `studio_lock phone off` closes it." % e, file=out)
+        return code
     risk = setup_path_risk()
     if risk:                                            # a dry run shows the same refusal
         print(setup_risk_advice(*risk), file=out)
@@ -34909,16 +35519,16 @@ def main(argv=None):
                     "at least once a minute)")
     sub.add_parser("integrate").add_argument("rest", nargs=argparse.REMAINDER)   # removed: says so, and where to
     #                                                                                   look instead
-    ph = sub.add_parser("phone", help="Phone link: Studio Lock on your phone, on your own network (off until you "
+    ph = sub.add_parser("phone", help="Phone link: Studio Lock on your phone, on your own network unless you turn on more (off until you "
                         "pair one; pairing is confirmed at your terminal)", formatter_class=raw, description=(
                             "pair [--port N] [--host IP]  turn Phone link on and show a QR code to scan (once, 10 "
                             "minutes)\n"
                             "on                           turn it back on for the phones you paired\n"
-                            "off                          close it: no port, nothing sent (phones are kept)\n"
+                            "off                          close its port (phones are kept)\n"
                             "list                         the paired phones\n"
                             "forget NAME|ID               that phone can't connect any more (at once)\n"
                             "web                          open Studio Lock in a phone's browser, no app: a link and QR "
-                            "code over your private Tailscale network (once, 5 minutes)\n"
+                            "code (once, 5 minutes)\n"
                             "direct [off]                 the owner's switch, a direct connection over the internet: "
                             "how it stands, or off (only you turn it on, on the page)\n"
                             "serve                        answer paired phones while this runs (the dashboard and "
@@ -35967,7 +36577,7 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
       </div>
       <div class="part" id="ph-link">
         <h3>Phone link (B7 Launcher)</h3>
-        <p id="phone-line">Off. Studio Lock opens no port and sends nothing until you pair a phone.</p>
+        <p id="phone-line"></p>
         <div class="split"><button type="button" class="btn" id="pair" data-tip="Turn on Phone link and show a code to scan in B7 Launcher. A Studio Lock box on your screen asks you to click Yes first.">Pair a phone</button><button type="button" class="btn" id="not-mine" hidden data-tip="Forget the phone that just paired, so it can't connect any more.">Not my phone? Forget it</button></div>
         <canvas id="qr" width="0" height="0" hidden aria-label="QR code to scan with your phone"></canvas><p class="note" id="phone-step" aria-live="polite"></p>
         <button type="button" class="btn" id="pair-close" hidden data-tip="Close this and end its code now. Phone link turns off again if no phone is paired.">Close</button>
@@ -35990,7 +36600,7 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
     </section>
     <section class="card" aria-labelledby="h-clean"><h2 id="h-clean" data-tip="Programs agents started and left running, with the memory they hold. Studio Lock never stops one on its own.">Left running</h2><p class="lede">Programs agents left behind, with their memory. Studio Lock never stops one on its own: Stop it does, after you click Yes in the box on your screen.</p>
       <div class="split"><button type="button" class="btn" id="leaks-again" data-tip="Check again for programs agents left running.">Look again</button></div><p class="note" id="leaks-msg" role="status" aria-live="polite"></p><div id="leaks"></div></section>
-    <section class="card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could move to the Recycle Bin or Trash.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Each one moves to the Recycle Bin or Trash only after you click Yes in the box on your screen, and you can restore it from there. Nothing is deleted for good.</p>
+    <section class="card" id="disk-card" aria-labelledby="h-disk"><h2 id="h-disk" data-tip="Build folders, caches and unused models you could move to the Recycle Bin or Trash.">Space you could get back <span id="disk-free"></span></h2><p class="lede">Build folders, caches and unused models. Each one moves to the Recycle Bin or Trash only after you click Yes in the box on your screen, and you can restore it from there. Nothing is deleted for good.</p>
       <div class="split"><button type="button" class="btn" id="disk-go" data-tip="Scan for space you could get back. It can take up to a minute and deletes nothing.">Look for space</button><span class="note" id="disk-state" role="status"></span></div><p class="note" id="disk-msg" role="status" aria-live="polite"></p><div id="disk"></div></section>
   </div>
 </section>
@@ -36019,7 +36629,7 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
 </section>
 </main>
 
-<footer><span>Studio Lock __VERSION__</span><span id="foot-where">Only this computer can open this page.</span><span id="foot-api">For other programs: /api/report and /metrics (send the x-studio-token header)</span><span>Plug it into any dashboard: see INTEGRATE.md</span></footer>
+<footer><span>Studio Lock __VERSION__</span><span id="foot-where"></span><span id="foot-api">For other programs: /api/report and /metrics (send the x-studio-token header)</span><span>Plug it into any dashboard: see INTEGRATE.md</span></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="modebar" id="mode-bar" role="status" aria-live="polite" hidden><span id="mode-bar-text"></span><button type="button" id="mode-undo" hidden data-tip="Put back the mode that was on before this switch. Open for one minute.">Undo</button></div>
 <div id="tips" hidden></div>
@@ -36516,7 +37126,7 @@ async function loadRules(force) {
     li.append(el("span", "n", "Watch only until a time"), right, el("span", "d", d.observe_until ? "Now until " + new Date(d.observe_until).toLocaleString() + ", then Studio Lock acts by itself." : "Studio Lock writes down what it would do and acts by itself from that time."));
     st.push(li);
   }
-  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => x === "on" ? phoneOn(m) : personDo({ do: "phone", op: x }, m)), el("span", "d", lastPhone && lastPhone.support ? lastPhone.support : "On: the phones you paired can see this computer, encrypted. Off: no port, nothing sent; paired phones are kept."));
+  const ph = el("li"); ph.append(el("span", "n", "Phone link (B7 Launcher)"), sel([["on", "On"], ["off", "Off"]], (lastPhone && lastPhone.on) ? "on" : "off", "Phone link", (x) => x === "on" ? phoneOn(m) : personDo({ do: "phone", op: x }, m)), el("span", "d", lastPhone && lastPhone.support ? lastPhone.support : "On: the phones you paired can see this computer, encrypted. Off: its port is closed; paired phones are kept."));
   st.push(ph);
   for (const [k, gb] of Object.entries(d.sizes || {})) { const li = el("li"), rm = el("button", null, "Remove"); rm.type = "button"; rm.addEventListener("click", () => personDo({ do: "priority", op: "clear", words: ["size", k] }, m)); li.append(el("span", "n", "Size pinned for " + k + ": " + gb + " GB"), rm); st.push(li); }
   $("rules-settings").replaceChildren(...st);
@@ -36850,7 +37460,7 @@ function showPhone(p) {
   const pa = p.pairing || {};
   $("ph-link").hidden = REMOTE || !p.pairing;   /* no Phone link host in this page process */
   $("pair").hidden = !!p.support;   /* this Python can't: said here, before anything is asked */
-  $("phone-line").textContent = p.support ? p.support : p.on ? "On: answering " + p.phones + (p.phones === 1 ? " paired phone" : " paired phones") + ", encrypted." : "Off. Studio Lock opens no port and sends nothing until you pair a phone.";
+  $("phone-line").textContent = p.support || p.line;
   const st = pa.state;
   drawQr(st === "ready" ? pa.qr : null);
   if (p.web) showWeb(p.web);
@@ -36908,7 +37518,7 @@ let webBusy = false, webOpen = false, webUntil = 0, webBefore = null, webTimer =
 function showWeb(w) {
   if (REMOTE) return;
   const phones = w.phones || [];
-  $("web-line").textContent = w.line; showOut(w.direct);
+  $("web-line").textContent = w.line; $("foot-where").textContent = w.foot; showOut(w.direct);
   list($("web-phones"), phones, (x) => {
     const li = el("li"), b = el("button", null, "Remove");
     b.type = "button"; b.dataset.tip = "This phone can't open Studio Lock any more. It can pair again from this page."; b.setAttribute("aria-label", "Remove " + x.name);
