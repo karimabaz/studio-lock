@@ -2,7 +2,7 @@
 shells that end their children in different ways and says what became of the runner and of the job."""
 import ctypes, glob, json, os, shutil, subprocess, sys, tempfile, threading, time
 from ctypes import wintypes as W
-SL = os.path.abspath("studio_lock.py")
+SL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__ if "__file__" in globals() else "x/x"))), "studio_lock.py")
 k = ctypes.WinDLL("kernel32", use_last_error=True); adv = ctypes.WinDLL("advapi32", use_last_error=True)
 for f in ("CreateJobObjectW", "OpenProcess"): getattr(k, f).restype = W.HANDLE
 k.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]; k.CloseHandle.argtypes = [W.HANDLE]
@@ -49,6 +49,22 @@ if __name__ == "__main__":
     if what == "jobs":
         scenario("plain", []); scenario("job: kill on close, breakaway refused", [KILL]); scenario("job: kill on close, breakaway allowed (Codex's)", [KILL | OK_])
         scenario("outer job refuses, inner allows", [KILL, KILL | OK_]); scenario("job: breakaway refused, no kill", [0x20]) if 0 else None
+    if what == "whoami":
+        import getpass
+        inj = W.BOOL(); k.GetCurrentProcess.restype = W.HANDLE; k.IsProcessInJob.argtypes = [W.HANDLE, W.HANDLE, ctypes.POINTER(W.BOOL)]
+        k.IsProcessInJob(k.GetCurrentProcess(), None, ctypes.byref(inj)); x = EXT(); n = W.DWORD()
+        k.QueryInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD, ctypes.c_void_p]
+        ok = k.QueryInformationJobObject(None, 9, ctypes.byref(x), ctypes.sizeof(x), None)
+        print("user", getpass.getuser(), "in a job", bool(inj.value), "its limits", hex(x.Basic.LimitFlags) if ok else "unreadable")
+        for f, n in ((0x01000000, "breakaway"), (0, "plain")):
+            try:
+                p = subprocess.Popen([sys.executable, "-c", "import sys; sys.path.insert(0, r'%s'); sys.argv=['x','jobonly']; exec(open(r'%s').read())" % (os.path.dirname(os.path.abspath(__file__)), os.path.abspath(__file__))], creationflags=f | 0x08000000, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                print("  child started with", n, "->", p.communicate()[0].strip()[-200:])
+            except OSError as e: print("  child with", n, "refused:", e)
+    if what == "jobonly":
+        inj = W.BOOL(); k.GetCurrentProcess.restype = W.HANDLE; k.IsProcessInJob.argtypes = [W.HANDLE, W.HANDLE, ctypes.POINTER(W.BOOL)]
+        k.IsProcessInJob(k.GetCurrentProcess(), None, ctypes.byref(inj)); x = EXT(); k.QueryInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD, ctypes.c_void_p]
+        ok = k.QueryInformationJobObject(None, 9, ctypes.byref(x), ctypes.sizeof(x), None); print("in a job", bool(inj.value), "limits", hex(x.Basic.LimitFlags) if ok else "unreadable")
     if what == "load":
         home, env = world("load"); n = 48; print("== %d tickets at once, every core busy" % n, flush=True)
         burn = [subprocess.Popen([sys.executable, "-c", "while 1: pass"]) for _ in range(2 * (os.cpu_count() or 2))]
@@ -69,4 +85,5 @@ if __name__ == "__main__":
         wrap = sys.argv[sys.argv.index("--") + 1:]; home, env = world("shell"); print("== through:", " ".join(wrap)[:120], flush=True)
         try: r = subprocess.run(wrap + cmd(home), env=env, capture_output=True, text=True, errors="replace", timeout=180, stdin=subprocess.DEVNULL); print("  exit %s: %s" % (r.returncode, (r.stdout + r.stderr).strip()[-700:]))
         except subprocess.TimeoutExpired: print("  timed out")
+        r = subprocess.run(wrap + [sys.executable, "-X", "utf8", os.path.abspath(__file__), "whoami"], env=env, capture_output=True, text=True, errors="replace", timeout=180, stdin=subprocess.DEVNULL); print("  inside:", (r.stdout + r.stderr).strip()[-600:])
         look(home, env, "after 5 s", 5); look(home, env, "after 65 s", 62)
