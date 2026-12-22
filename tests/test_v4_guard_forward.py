@@ -122,7 +122,7 @@ class Forward(Jobs):
             self.assertEqual([x["held"] for x in sl.dashboard_rules()["paused"]], [sl.GUARD_NO_ROOM])   # Resume, Stop
             said = self.said()
             self.assertIn("There isn't enough memory for it to go on", said)
-            self.assertIn("guard resume " + h["id"], said)
+            self.assertIn("guard resume %s` or stop (the person decides)" % h["id"], said)
             self.assertNotIn("It resumes by itself", said)
         self.assertIn("x.held", sl.DASHBOARD_HTML)
         self.assertIn("j.paused_held", sl.DASHBOARD_HTML)
@@ -219,6 +219,115 @@ class Forward(Jobs):
         self.assertIsNone(sl.guard_status()["paused"][0]["held"])        # the same wait as any other, nothing to click
         self.assertEqual(self.look([h], normal_since=time.time() - sl.GUARD_RESUME_SECONDS - 1, **calm), set())
         self.assertTrue(self.moving(f))
+
+
+class PersonSays(Forward):
+    """The person's Resume, Always allow or Stop holds from the moment it is given, whatever a guard read before it (fifth
+    review, Dec 22, 2026: the service wrote its own older copy back, and the job ran on, shown as paused and unguarded)."""
+    def setUp(self):
+        super().setUp()
+        sl._GUARD_OWN.clear()
+        self.addCleanup(sl._GUARD_OWN.clear)
+        self.live(SHORT)                                # no room: the list is written again when the page's sentence changes
+
+    def paused_by_the_service(self, seconds, **job):
+        p, f, h = self.job(**job)
+        self.board(holds=[h])
+        now = time.time()
+        sl._GUARD_OWN["st"] = {"t": now - 2, "level": "critical", "bucket": 20, "last_pause": 0,
+                               "trees": {h["id"]: [[now - 30, 1, -1.0]]}}
+        self.tick()
+        self.assertEqual([x["hold"] for x in sl.paused_items()], [h["id"]])
+        for _ in range(seconds // 2):
+            self.tick()
+        return p, f, h
+
+    def tick(self):
+        self.assertIsNotNone(sl.guard_tick(force=True, service=True))
+
+    def person(self, action, h):
+        a = mock.Mock(action=action, id=h["id"], confirmed="the person")
+        self.assertEqual(sl._run_quiet(sl.guard_command, a)[0], 0)
+
+    def let_go(self, action, p, f, h):
+        self.assertEqual((sl.paused_items(), sl._GUARD_OWN["paused"]), ([], []))
+        self.assertEqual(sl._read_json(sl.person_path("paused.json"))["items"], [])
+        b = {x["id"]: x for x in self.read_board()["holds"]}
+        self.assertNotIn("paused", b.get(h["id"], {}))
+        if action == "stop":
+            self.assertIsNotNone(p.wait(20))
+        else:
+            self.assertTrue(self.moving(f))
+
+    def test_between_two_looks_of_the_service(self):
+        for action in ("resume", "allow", "stop"):
+            for seconds in (0, 2, 4):
+                with self.subTest(action=action, seconds=seconds):
+                    sl._GUARD_OWN.clear()
+                    p, f, h = self.paused_by_the_service(seconds)
+                    self.person(action, h)
+                    sl._GUARD_OWN["st"]["bucket"] = 0   # (it isn't paused anew at once)
+                    self.tick()
+                    self.let_go(action, p, f, h)
+                    self.tick()
+                    self.let_go(action, p, f, h)
+
+    def test_between_the_read_and_the_write_of_one_look(self):
+        for action in ("resume", "allow", "stop"):
+            for seconds in (0, 2, 4):
+                with self.subTest(action=action, seconds=seconds):
+                    sl._GUARD_OWN.clear()
+                    p, f, h = self.paused_by_the_service(seconds)
+                    sl._GUARD_OWN["st"]["bucket"] = 0
+                    self.live(SHORT + ",room=8" if seconds else SHORT)   # its sentence changes: the list is written
+                    real, asked = sl.item_ended, []
+
+                    def ended(x, t):                    # the service has read the list; the person answers now
+                        got = real(x, t)
+                        if not asked:
+                            asked.append(1)
+                            self.person(action, h)
+                        return got
+
+                    class Busy(sl.BoardLock):           # the shared lock is held: the service looks without it
+                        def __init__(self, *a, **k):
+                            if k.get("wait") == 1:
+                                raise sl.BoardError("busy")
+                            super().__init__(*a, **k)
+                    with mock.patch.object(sl, "item_ended", ended), mock.patch.object(sl, "BoardLock", Busy):
+                        self.tick()
+                    self.assertTrue(asked)
+                    self.let_go(action, p, f, h)
+                    self.live(SHORT)
+                    self.tick()
+                    self.let_go(action, p, f, h)
+
+    def test_it_is_guarded_again_after_a_resume(self):
+        p, f, h = self.paused_by_the_service(2)
+        self.person("resume", h)
+        now = time.time()
+        sl._GUARD_OWN["st"].update(bucket=20, last_pause=0, trees={h["id"]: [[now - 30, 1, -1.0]]})
+        self.tick()                                     # it still grows: a new pause, not the old one back
+        self.assertEqual([x["n"] for x in sl.paused_items()], [2])
+        self.assertFalse(self.moving(f))
+
+    def test_what_another_guard_resumed_isnt_brought_back_either(self):
+        p, f, h = self.paused_by_the_service(0)
+        old = list(sl._GUARD_OWN["paused"])
+        self.live("cpu=10,avail=12,total=16,room=20")
+        sl.write_json(os.path.join(self.home, "guard.json"), {"t": time.time() - 2, "level": "normal", "resumed": 0,
+                                                              "normal_since": time.time() - 9000})
+        sl.guard_tick(force=True)                       # a runner's own look
+        self.assertEqual(sl.paused_items(), [])
+        self.live(SHORT)
+        sl._GUARD_OWN.update(paused=old)
+        sl._GUARD_OWN["st"]["bucket"] = 0
+        self.tick()
+        self.let_go("resume", p, f, h)
+
+
+for _name in [n for n in dir(Forward) if n.startswith("test_")]:   # (its helpers only)
+    setattr(PersonSays, _name, None)
 
 
 class Computer:

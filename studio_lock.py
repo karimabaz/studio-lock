@@ -8427,7 +8427,7 @@ def status_text(cfg):
             ", %.0f min past its estimate" % j["late_minutes"] if j["late_minutes"] > 30 else ""))
         if j.get("paused"):
             lines.append("           paused (not stopped): %s. %s." % (j.get("paused_why"), "%s: `studio_lock guard resume %s` "
-                         "(or stop)" % (j["paused_held"], j.get("hold")) if j.get("paused_held") else "It resumes by itself"))
+                         "or stop (the person decides)" % (j["paused_held"], j.get("hold")) if j.get("paused_held") else "It resumes by itself"))
         if j.get("likely_stuck"):
             lines.append("           likely stuck: almost no processor for %d min (often an agent waiting on a "
                          "question). Studio Lock never stops it.%s" % (j["likely_stuck"]["idle_minutes"], (
@@ -17530,7 +17530,7 @@ def _canon(data):
 # files), they are read where they were; the first Studio Lock process that can make it moves them in, once.
 
 PRIVATE_FILES = ("person.key", "priorities.json", "lockdown.json", "owner-file.json", "phones.json",
-                 "phones-known.json", "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json",   # they were beside the board
+                 "phones-known.json", "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json", "guard-over.json",   # they were beside the board
                  "phone-direct-on.json", "phone-direct-off.json", "phone-direct.json", "phone-direct-ask.json", "phone-direct.lock", "shortcut-notice.json", "stop-ask.json")
 PRIVATE_HOME_FILES = ("dashboard-settings.json", "service-env.json", "service-task.xml")   # they were in the home
 PRIVATE_COPIED = ("mode.json", "config.json", "catalog.json")   # copied: the shared ones stay, and count only where
@@ -24642,8 +24642,7 @@ def make_room(b, me, c, m, pr, pick):
             t, done = proc_table(), []
             for h in pick:
                 x = pause_job(h, t, "priority", why, for_key=wait_key(me), level=level_of(h, pr)[0],
-                              record=lambda x: write_json(person_path("paused.json"), {
-                                  "items": paused_items(d) + done + [x]}))
+                              record=lambda x: write_paused(paused_items(d) + done + [x]))
                 if x:
                     done.append(x)
                     h.update(paused="priority", paused_why=why, paused_for=wait_key(me))
@@ -24651,7 +24650,7 @@ def make_room(b, me, c, m, pr, pick):
                           job=h.get("job"), ticket=h.get("ticket"))
                     log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why,
                               avail_mb=avail_mb()[0], pressure=avail_mb()[1])
-            write_json(person_path("paused.json"), {"items": paused_items(d) + done})
+            write_paused(paused_items(d) + done)
     except BoardError:
         return False
     for x in done:
@@ -24874,6 +24873,38 @@ def _suspend(pid, stop):
         return False
 
 
+GUARD_OVER_KEEP = 200
+
+
+def pause_key(x):
+    """One pause of one job: a later pause of the same job has another."""
+    return str(x.get("key") or "%s %s" % (x.get("hold"), x.get("time")))
+
+
+def pauses_over():
+    """The pauses that ended by a resume (the person's, or the guard's own). Whoever still has one of them from an older
+    reading, as the service does in its memory, never takes it for paused again."""
+    got = (_read_json(person_path("guard-over.json"), {}) or {}).get("over")
+    return [k for k in got if isinstance(k, str)] if isinstance(got, list) else []
+
+
+def pause_over(x):
+    k = pause_key(x)
+    try:
+        for attempt in range(3):                        # (another process may add its own at the same moment)
+            write_json(person_path("guard-over.json"), {"over": ([y for y in pauses_over() if y != k] + [k])[
+                -GUARD_OVER_KEEP:]})
+            if k in pauses_over():
+                return
+    except OSError:                                     # a sandbox: the paused list alone says it, as before
+        pass
+
+
+def write_paused(items):
+    """The paused list, without what was resumed since `items` was read."""
+    write_json(person_path("paused.json"), {"items": paused_items({"items": items})})
+
+
 def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal", record=None):
     """Pause a running booking's job (its processes, the job first). The saved item, or None. `record(item)` writes
     the item down BEFORE any signal, so a crash in between never leaves a job frozen with no record (resuming a
@@ -24882,7 +24913,8 @@ def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal", record=N
     if not procs:
         return None
     root = int(h["job_pid"])
-    x = {"hold": h["id"], "owner": h.get("owner"), "job": h.get("job"), "ticket": h.get("ticket"), "kind": kind,
+    x = {"hold": h["id"], "key": secrets.token_hex(8), "owner": h.get("owner"), "job": h.get("job"),
+         "ticket": h.get("ticket"), "kind": kind,
          "why": why, "for": for_key, "ask": bool(ask), "time": iso(), "host": socket.gethostname(),
          "procs": [[p, procs[p][0], procs[p][1]] for p in sorted(procs, key=lambda p: (p != root, p))],
          "gpu": bool(h.get("gpu")), "level": level, "token": h.get("job_token")}
@@ -24923,6 +24955,8 @@ def resume_item(x, t=None):
             _suspend(p, False)
         elif p in unread and same:
             unsure.append(p)
+    if not unsure:
+        pause_over(x)
     return unsure
 
 
@@ -25198,7 +25232,7 @@ def _guard_tick(force, startup, cfg, own=False):
                 audit("pause", text, done=False, owner=v.get("owner"), job=v.get("job"))
             else:
                 x = pause_job(v, t, "memory", reason, ask=mode == "ask", level=level_of(v, pr)[0],
-                              record=lambda x: write_json(person_path("paused.json"), {"items": keep + [x]}))
+                              record=lambda x: write_paused(keep + [x]))
                 wrote = True
                 if x:
                     n = st.setdefault("pauses", {})
@@ -25229,7 +25263,7 @@ def _guard_tick(force, startup, cfg, own=False):
     elif level == "normal":
         st.pop("relief_cpu", None)
     if wrote or keep != items or d.get("items") != keep:
-        write_json(person_path("paused.json"), {"items": keep})
+        write_paused(keep)
     write_json(person_path("guard.json"), st)
     return st, marks
 
@@ -25289,11 +25323,12 @@ def mark_paused(marks):
     """Show pauses and resumes on the bookings (so status and other agents see them) and in tickets."""
     if not marks:
         return
-    by = {x["hold"]: v for x, v in marks}
-    owed = {x["hold"]: x.get("for") for x, v in marks if v and v[0] == "priority" and x.get("for")}
     try:
         with BoardLock(wait=10):
-            b = load_board()
+            b, over = load_board(), set(pauses_over())
+            marks = [(x, v) for x, v in marks if not v or pause_key(x) not in over]   # resumed since the guard looked:
+            by = {x["hold"]: v for x, v in marks}                                     # never marked paused again
+            owed = {x["hold"]: x.get("for") for x, v in marks if v and v[0] == "priority" and x.get("for")}
             for h in b["holds"]:
                 if h.get("id") in by:
                     for k in ("paused", "paused_why", "paused_for", "paused_held"):
@@ -25318,7 +25353,9 @@ def paused_items(d=None):
     """The guard's paused list: only well-formed entries (a broken or forged file never crashes a look)."""
     d = _read_json(person_path("paused.json"), {}) if d is None else d
     items = (d or {}).get("items")
-    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    items = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    over = set(pauses_over()) if items else ()
+    return [x for x in items if pause_key(x) not in over]
 
 
 def paused_item(hold_id):
