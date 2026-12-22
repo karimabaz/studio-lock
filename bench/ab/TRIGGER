@@ -1,8 +1,8 @@
 # A push to claude/v4-width-bench that changes this file starts one benchmark run (docs/WIDTH-BENCHMARK.md).
 # mode: solo, learn, pilot or measured. orders: one runner per |, each a comma-separated list of arms, in order.
+# With no orders line they come from the workload's own file.
 # parallel: how many runners at once, at most 3. prio: also the priority check on these systems.
-workload=memory.json|workload.json|two-core.json
+workload=memory.json
 mode=measured
 parallel=3
-orders=none,lock,new,lock-warm,new-warm,serial,new-warm,lock-warm,new,lock,none|new-warm,lock-warm,new,lock,none,serial,none,lock,new,lock-warm,new-warm|none,new-warm,lock-warm,new,lock,serial,lock,new,lock-warm,new-warm,none
-note=parts 1, 2 and 3 of docs/WIDTH-BENCHMARK.md on the version being released, three runners at once
+note=part 3 of docs/WIDTH-BENCHMARK.md in its new shape: three machines for safety, then three with no scheduler
