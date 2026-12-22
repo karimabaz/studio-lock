@@ -1,10 +1,15 @@
 """Studio Lock 4: the memory guard never leaves every job paused with no way forward (Dec 22, 2026). A paused job keeps
-its memory, so two large first-time jobs could both be paused with memory still critical, and neither ever went on.
-Real processes, paused and resumed for real; only the memory readings are simulated.
+its memory, so two large first-time jobs could both be paused with memory still critical, and neither ever went on. One
+goes on only while there is measured room: a job that never stops growing is held (fourth review, Dec 22, 2026).
+Forward: real processes, paused and resumed for real; only the memory readings are simulated. Room: the guard's real look
+on a model of a computer's memory and swap, hours in seconds.
 Run: python -m unittest discover tests."""
+import json
 import os
+import random
 import sys
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -13,10 +18,13 @@ sys.path.insert(0, HERE)
 from test_v4_m4 import Jobs, sl  # noqa: E402
 
 
+SHORT = "cpu=10,avail=0.5,total=16"
+
+
 class Forward(Jobs):
     def setUp(self):
         super().setUp()
-        self.live("cpu=10,avail=0.5,total=16")          # critical, and it stays so: paused jobs keep their memory
+        self.live(SHORT + ",room=8")                    # critical, and it stays so: paused jobs keep their memory; swap has room
 
     def state(self):
         return sl._read_json(os.path.join(self.home, "guard.json"), {})
@@ -70,7 +78,7 @@ class Forward(Jobs):
         self.assertEqual(self.look(left), still)        # it is the last one running now: never paused again
         self.assertTrue(all(sl.pid_alive(j[0].pid) for j in jobs if j[0] is not p))    # nothing was ended
 
-    def test_a_job_alone_paused_again_waits_longer_each_time_and_never_for_good(self):
+    def test_a_job_alone_paused_again_waits_longer_each_time_and_for_good_without_room(self):
         p, f, h = self.job()
         self.board(holds=[h])
         for wait in (120, 240, 480, 600, 600):
@@ -78,6 +86,66 @@ class Forward(Jobs):
             self.assertEqual(self.look([h], alone_since=time.time() - wait + 20), {h["id"]}, wait)
             self.assertEqual(self.look([h], alone_since=time.time() - wait - 1), set(), wait)
         self.assertTrue(self.moving(f))
+        self.live(SHORT + ",room=1.9")                  # the room it went on with is gone: paused at once, and it stays so
+        self.assertEqual(self.look([h], bucket=0, last_pause=self.state()["last_pause"]), {h["id"]})
+        self.assertFalse(self.moving(f))
+        for hours in (1, 10, 100):
+            self.assertEqual(self.look([h], alone_since=time.time() - hours * 3600), {h["id"]})
+
+    def test_without_room_or_a_reading_of_it_the_page_and_status_say_so_and_it_goes_on_with_room(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        for live in (SHORT + ",room=1.9", SHORT):       # too little, and no reading at all
+            self.live(live)
+            self.look([h])
+            self.assertEqual(self.look([h], alone_since=time.time() - 5000), {h["id"]})
+            self.assertEqual([x["held"] for x in sl.guard_status()["paused"]], [sl.GUARD_NO_ROOM])
+            self.assertEqual([x["held"] for x in sl.dashboard_rules()["paused"]], [sl.GUARD_NO_ROOM])   # Resume, Stop
+            said = self.said()
+            self.assertIn("There isn't enough memory for it to go on", said)
+            self.assertIn("guard resume " + h["id"], said)
+            self.assertNotIn("It resumes by itself", said)
+        self.assertIn("x.held", sl.DASHBOARD_HTML)
+        self.assertIn("j.paused_held", sl.DASHBOARD_HTML)
+        self.live(SHORT + ",room=8")
+        self.assertEqual(self.look([h], alone_since=time.time() - 5000), set())
+        self.assertNotIn("There isn't enough memory", self.said())
+        self.assertTrue(self.moving(f))
+
+    def said(self):
+        import subprocess
+        return subprocess.run([sys.executable, sl.__file__, "status"], capture_output=True, text=True, encoding="utf-8",
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8")).stdout
+
+    def test_the_room_is_measured_at_the_moment_it_is_let_go(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        self.look([h])
+        real, seen = sl.guard_memory, []
+
+        def memory():                                   # room at the start of the look, none a moment later
+            seen.append(1)
+            return dict(real(), room_gb=8.0 if len(seen) == 1 else 0.5)
+        with mock.patch.object(sl, "guard_memory", memory):
+            self.assertEqual(self.look([h], alone_since=time.time() - 5000), {h["id"]})
+        self.assertGreater(len(seen), 1)
+
+    def test_what_counts_as_room(self):
+        G = {"total_gb": 16.0, "avail_gb": 1.0, "commit_free_gb": 5.0}
+        for win, system, ms, swap, want in (
+                (False, "linux", G, 7.0, 8.0), (False, "linux", G, None, None), (False, "linux", G, -1, None),
+                (False, "linux", G, float("nan"), None), (False, "linux", dict(G, avail_gb=None), 7.0, None),
+                (False, "linux", G, "7", None), (True, "win32", G, None, 5.0),
+                (True, "win32", dict(G, commit_free_gb=None), 7.0, None), (False, "darwin", G, 7.0, 1.0)):
+            with mock.patch.object(sl, "IS_WIN", win), mock.patch.object(sl.sys, "platform", system):
+                self.assertEqual(sl.free_to_take(ms, swap), want, (system, ms, swap))
+        for room, total, want in ((2.0, 16, True), (1.9, 16, False), (6.3, 64, False), (6.4, 64, True), (None, 16, False),
+                                  (8.0, None, False), (8.0, 0, False), (float("nan"), 16, False)):
+            self.assertIs(sl.guard_room({"room_gb": room, "total_gb": total}), want, (room, total))
+        with mock.patch.dict(os.environ):               # and the real computer's own reading
+            os.environ.pop("STUDIO_LOCK_FAKE_LIVE", None)
+            got = sl.guard_memory()["room_gb"]
+        self.assertTrue(got is None or 0 <= got < 2 ** 20, got)
 
     def test_short_dips_back_to_normal_never_start_the_wait_over(self):
         p, f, h = self.job()
@@ -98,7 +166,7 @@ class Forward(Jobs):
         self.assertEqual(self.look([h], alone_since=time.time() - 5000), {h["id"]})
         self.assertFalse(self.moving(f))
 
-    def test_a_job_starting_processes_without_end_is_paused_even_as_the_last_one_and_goes_on_last(self):
+    def test_a_job_starting_processes_without_end_is_paused_even_as_the_last_one_and_never_goes_on_by_itself(self):
         jobs = [self.job(owner=o) for o in ("a", "b")]
         holds = [h for _, _, h in jobs]
         self.board(holds=holds)
@@ -108,6 +176,139 @@ class Forward(Jobs):
             self.assertEqual(len(self.look(holds)), 2)
         still = self.look(holds, alone_since=time.time() - 5000)
         self.assertEqual(still, {last["id"]})           # the ordinary job goes on first
+        self.board(holds=[dict(last, paused="memory")])
+        self.assertEqual(self.look([last], alone_since=time.time() - 5000), {last["id"]})   # this one not, with all the
+        self.live("cpu=10,avail=12,total=16,room=20")                                       # room there is
+        self.assertEqual(self.look([last], level="normal", bucket=0, normal_since=time.time() - 9000), {last["id"]})
+        self.assertEqual([x["held"] for x in sl.guard_status()["paused"]], [sl.GUARD_NO_END])
+        self.assertFalse(self.moving(next(f for _, f, h in jobs if h is last)))
+
+
+class Computer:
+    """Memory and swap in GB, and jobs that grow while they run. A paused job keeps its memory; the system moves it to
+    swap when others need room, and when nothing is paused the running one's own."""
+
+    def __init__(self, ram, swap, other, jobs, room=True):
+        self.t, self.ram, self.swap, self.other, self.jobs, self.room = 1.7e9, ram, swap, other, jobs, room
+        self.least, self.out_of_memory = 1e9, None
+
+    def second(self):
+        for j in self.jobs:
+            if self.t - 1.7e9 < j["start"] or j["done"] or j["paused"]:
+                continue
+            j["on"] = True
+            j["ran"] += 1 / (1 + 4 * j["out"])          # its own pages come back slowly
+            j["out"] = max(0.0, j["out"] - 0.15)
+            j["mem"] = min(j["peak"], 0.2 + j["ran"] * j["rate"])
+            if j["ran"] >= j["runs"]:
+                j.update(done=True, on=False, mem=0.0, out=0.0)
+        need = self.other + sum(j["mem"] - j["out"] for j in self.jobs) - (self.ram - 0.3)
+        for j in sorted(self.jobs, key=lambda j: not j["paused"]):
+            x = min(need, j["mem"] - j["out"], self.swap - sum(k["out"] for k in self.jobs))
+            if x > 0:
+                j["out"] += x
+                need -= x
+        if need > 0.3 and self.out_of_memory is None:
+            self.out_of_memory = self.t - 1.7e9
+        self.t += 1
+        self.least = min(self.least, self.left())
+
+    def free(self):
+        return max(0.05, self.ram - self.other - sum(j["mem"] - j["out"] for j in self.jobs))
+
+    def left(self):
+        return self.free() + self.swap - sum(j["out"] for j in self.jobs)
+
+
+class Room(unittest.TestCase):
+    """The guard's real look, every 2 seconds, on that computer."""
+
+    @staticmethod
+    def job(name, peak, seconds=60, runs=300, start=0):
+        return {"id": name, "pid": 500 + sum(map(ord, name)), "peak": peak, "rate": peak / seconds, "runs": runs,
+                "start": start, "mem": 0.0, "out": 0.0, "ran": 0.0, "paused": False, "on": False, "done": False}
+
+    def leak(self, gb_a_minute=2.0):
+        return self.job("leak", 1e6, seconds=1e6 * 60 / gb_a_minute, runs=1e9)
+
+    def run_on(self, jobs, seconds, **computer):
+        c, files, host = Computer(jobs=jobs, **computer), {}, sl.socket.gethostname()
+        by = {j["pid"]: j for j in jobs}
+        names = {j["id"]: j for j in jobs}
+        clock = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("__")})
+        clock.time, clock.monotonic, clock.sleep = lambda: c.t, lambda: c.t, lambda s: None
+
+        def pause(pid, stop):
+            by[pid]["paused"] = stop
+            return True
+        hold = lambda j: {"id": j["id"], "owner": j["id"] + "@x", "job": j["id"], "host": host, "via": "run",   # noqa: E731
+                          "job_pid": j["pid"], "job_token": "t" * 32, "mem_gb": 1}
+        with mock.patch.multiple(
+                sl, time=clock, write_json=lambda p, d, *a, **k: files.__setitem__(p, json.dumps(d)),
+                _read_json=lambda p, default=None: json.loads(files[p]) if p in files else default,
+                load_priorities=lambda: {"data": {}, "ignored": None}, person_path=lambda n: n,
+                setting=lambda n, pr=None: "auto" if n == "guard" else True, observing=lambda *a, **k: False,
+                intake_routing_on=lambda *a: True, level_of=lambda h, pr: ("normal", ""), guard_allowed=lambda: set(),
+                guard_memory=lambda: {"total_gb": c.ram, "avail_gb": c.free(), "pressure": None, "low": False,
+                                      "swap_gb": sum(j["out"] for j in jobs), "room_gb": c.left() if c.room else None},
+                load_board=lambda: {"holds": [hold(j) for j in jobs if j["on"]], "queue": [], "down": {}},
+                hold_stale=lambda h: False, v4_owner=lambda o: True, notify=lambda t: None, audit=lambda *a, **k: None,
+                log_event=lambda *a, **k: None, avail_mb=lambda: (c.free() * 1024, None), _relief_sample=lambda *a: None,
+                RELIEF_MINUTES=1e9, proc_table=lambda: {j["pid"]: (1, 0, j["mem"] - j["out"], "x") for j in jobs
+                                                       if j["on"] or j is jobs[0]},
+                job_pids=lambda h, t: {h["job_pid"]: (1, "s")} if h["job_pid"] in t else {}, _win_rss=lambda p: (
+                    by[p]["mem"] - by[p]["out"]), _suspend=pause, item_ended=lambda x, t: not names[x["hold"]]["on"],
+                marked=lambda pids, tok, unread=None: set(pids), pid_start=lambda p: 1):
+            while c.t - 1.7e9 < seconds and c.out_of_memory is None and not all(j["done"] for j in jobs):
+                c.second()
+                if int(c.t) % 2 == 0:
+                    sl._guard_tick(True, False, None)
+        return c
+
+    def test_a_job_that_never_stops_growing_is_held_before_memory_is_gone(self):
+        for swap, rate in ((0, 2.0), (8, 2.0), (4, 0.5), (8, 8.0)):
+            with self.subTest(swap=swap, rate=rate):
+                leak = self.leak(rate)
+                c = self.run_on([leak], 9000, ram=16, swap=swap, other=5)
+                self.assertIsNone(c.out_of_memory)
+                self.assertGreater(c.least, 1.5 if swap else 0.1)   # (without swap: where the guard has always paused)
+                self.assertTrue(leak["paused"])
+
+    def test_beside_a_job_that_ends_the_other_one_finishes_and_it_is_held(self):
+        for swap in (0, 8):
+            with self.subTest(swap=swap):
+                leak, five = self.leak(), self.job("five", 4.8, seconds=70, runs=600, start=60)
+                c = self.run_on([leak, five], 9000, ram=16, swap=swap, other=5.2)
+                self.assertIsNone(c.out_of_memory)
+                self.assertTrue(five["done"])
+                self.assertTrue(leak["paused"])
+                self.assertGreater(c.least, 1.5 if swap else 0.1)
+
+    def test_jobs_that_end_all_finish(self):
+        two = [self.job("a", 12.8), self.job("b", 12.8, start=10)]
+        self.assertIsNone(self.run_on(two, 3600, ram=32, swap=8, other=9).out_of_memory)
+        self.assertTrue(all(j["done"] for j in two))
+        six = [self.job("j%d" % i, 6.8, start=i * 8) for i in range(6)]
+        self.assertIsNone(self.run_on(six, 7200, ram=16, swap=32, other=4).out_of_memory)
+        self.assertTrue(all(j["done"] for j in six), [j["id"] for j in six if not j["done"]])
+
+    def test_ten_random_mixes_finish(self):
+        for seed in range(10):
+            rnd = random.Random(seed)
+            jobs = [self.job("m%d" % i, rnd.uniform(2, 8), seconds=rnd.uniform(30, 200), runs=rnd.uniform(200, 600),
+                             start=rnd.randrange(300)) for i in range(6)]
+            c = self.run_on(jobs, 20000, ram=16, swap=40, other=4)
+            self.assertIsNone(c.out_of_memory, seed)
+            self.assertTrue(all(j["done"] for j in jobs), (seed, [j["id"] for j in jobs if not j["done"]]))
+
+    def test_without_a_reading_of_the_room_nothing_goes_on(self):
+        two = [self.job("a", 12.8), self.job("b", 12.8, start=10)]
+        c = self.run_on(two, 3600, ram=32, swap=8, other=9, room=False)
+        self.assertIsNone(c.out_of_memory)
+        self.assertEqual([j["paused"] for j in two], [True, True])
+        leak = self.leak()
+        self.assertIsNone(self.run_on([leak], 9000, ram=16, swap=8, other=5, room=False).out_of_memory)
+        self.assertTrue(leak["paused"])
 
 
 if __name__ == "__main__":

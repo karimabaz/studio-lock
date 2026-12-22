@@ -34,7 +34,7 @@ while memory sat free. Version 4's rules are on for every agent by default, and 
 ### The memory guard
 
 When memory stays critically short, the guard pauses the fastest-growing job Studio Lock started and resumes it by
-itself once memory recovers. It never ends a job. It also holds new starts, and asks an idle local model server to
+itself once memory recovers. When only paused jobs are left, one goes on while there is room. It never ends a job. It also holds new starts, and asks an idle local model server to
 unload its models through the server's own command. The Memory guard setting on the dashboard (or `studio_lock guard
 ask` and `guard off`) makes it pause and wait for you, or turns it off.
 
