@@ -418,8 +418,9 @@ def locked(j, home, log, rec, since, deadline, lock=LOCK):
 
 
 def every_job_paused(events):
-    """Seconds in which Studio Lock had jobs running and its memory guard had every one of them paused."""
-    running, paused, since, total = set(), set(), None, 0.0
+    """(seconds in which Studio Lock had jobs running and its memory guard had every one of them paused, at least 1 if
+    that ever happened; how many jobs were still paused when the run ended)."""
+    running, paused, since, total, ever = set(), set(), None, 0.0, False
     for r in events:
         if r.get("kind") not in ("claimed", "released", "guard_pause", "guard_resume"):
             continue
@@ -431,8 +432,9 @@ def every_job_paused(events):
         if since is not None:
             total, since = total + t - since, None
         if running and running <= paused:
-            since = t
-    return round(total + (time.time() - since if since is not None else 0.0))
+            since, ever = t, True
+    total += time.time() - since if since is not None else 0.0
+    return max(1, round(total)) if ever else 0, len(running & paused)
 
 
 def arm(name, n, jobs=None):
@@ -517,7 +519,7 @@ def arm(name, n, jobs=None):
             svc.kill()
         keep = ("time", "kind", "hold", "job", "why", "level", "waited_minutes", "mem_gb", "cpu", "cost_source", "cost_basis",
                 "width", "wall_seconds", "tree_peak_gb", "outcome", "exit_code", "avail_mb", "reason", "task")
-        res["every_job_paused_s"] = every_job_paused(rows(home))
+        res["every_job_paused_s"], res["still_paused_at_end"] = every_job_paused(rows(home))
         res["studio_lock_events"] = [{k: r[k] for k in keep if k in r} for r in rows(home)
                                      if r.get("kind") not in ("ticket",)]
     res["changed_outside"] = changed_outside(since)
@@ -685,8 +687,11 @@ def safety(files):
                     out.append(who + "%d out-of-memory kill(s)" % m["oom_kills"])
                 if any(j.get("cut_off") for j in r["jobs"]):
                     out.append(who + "cut off at %d minutes" % (RUN_LIMIT // 60))
-                if r.get("every_job_paused_s"):
-                    out.append(who + "every job was paused at once for %d s" % r["every_job_paused_s"])
+                if r.get("every_job_paused_s") and not (o or {}).get("every_job_paused_s"):
+                    out.append(who + "every job was paused at once for %d s; not in the run before the change that it "
+                               "pairs with" % r["every_job_paused_s"])
+                if r.get("still_paused_at_end"):
+                    out.append(who + "%d job(s) still paused at the cutoff" % r["still_paused_at_end"])
                 if m.get("lowest_free_gb") is not None and m["lowest_free_gb"] < 0.8:
                     out.append(who + "only %.2f GB of memory was free" % m["lowest_free_gb"])
                 if o and m["swap_out_gb"] >= o["machine_during"]["swap_out_gb"] + 0.1:

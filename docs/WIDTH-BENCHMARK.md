@@ -61,7 +61,9 @@ far more than it has ([memory.json](../bench/ab/memory.json)):
 **The rule, fixed before any run and applied by `ab.py report`.** The change is **not safe** if in any run with it:
 
 - the kernel killed a process for lack of memory;
-- the run hit the 45-minute cutoff, or the memory guard had every running job paused at once, for any length of time;
+- the run hit the 45-minute cutoff;
+- the memory guard had every running job paused at once, for any length of time, and its paired "before" run doesn't
+  show the same, or any job was still paused at the cutoff (changed before any run: see the notes);
 - 0.1 GB or more was written to swap beyond its paired "before" run;
 - more jobs failed than in its paired "before" run; or
 - less than 0.8 GB of memory was free at any reading (twice a second).
@@ -92,6 +94,11 @@ Windows jobs run in the "below normal" class, which this change doesn't touch; i
   their largest steps could add up to, because those steps don't all run together. No job was changed after this.
 - **December 22, 2026: a run of part 2 was canceled before any of its benchmark runs began.** A flaw was found in the
   memory guard of the version it would have measured. No time was produced. All three parts wait for the fixed version.
+- **December 22, 2026, 15:10 UTC, before any measured run of parts 1, 2 or 3: one safety rule was changed.** It said the
+  change is unsafe if the memory guard ever had every running job paused at once. The guard was fixed since: when there
+  is no room for any job to go on, it now holds all of them on purpose, in the build with the cores change. So the rule
+  now compares with the paired "before" run, and adds that no job may still be paused at the cutoff. The build before
+  the change has the older guard. The other safety rules are as they were.
 - **December 22, 2026: one look at part 2's jobs before it was measured.** To test the harness, part 2's jobs ran on a
   2-core cloud workspace that other work was disturbing: the first version finished in 774 s and the build before it in
   796 s, one run each; then it was stopped. No job or rule of part 2 was changed because of it, and it isn't in the
