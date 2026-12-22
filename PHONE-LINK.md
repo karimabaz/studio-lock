@@ -319,7 +319,8 @@ person turns it on, with its own Yes in a Studio Lock box. We advise using somet
 - Turning it off closes outside connections at once, without "revoked": the phone keeps its key and connects again
   from a private network.
 - It works on the network it was turned on in; on another one, outside connections are refused as if it were off.
-- Internet addresses no paired phone used in the last week share a budget: 1 new connection a second each (20 at once), 40 in all.
+- Internet addresses no paired phone used in the last week share a budget: 1 new connection a second each (20 at once), 100 in all,
+  and room of its own for an address's first 12.
 - A changed public address isn't told to paired phones. They still connect at home and by Tailscale.
 
 What it exposes is in [SECURITY.md](SECURITY.md), "The owner's switch".

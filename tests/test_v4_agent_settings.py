@@ -170,13 +170,17 @@ class NoAccounts(unittest.TestCase):
     setUp, put, info = FromSettings.setUp, FromSettings.put, FromSettings.info
     ARN = "arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/abcd1234"
     BAD = (ARN, "projects/my-project-77/locations/us/publishers/x/models/y", "123456789012", "acct-123456789012-opus",
-           "me@corp.example", "https://x.example/v1", "a" * 65, "", "opus;rm")
+           "me@corp.example", "https://x.example/v1", "a" * 65, "", "opus;rm", "acct 1234 5678 9012", "1234-5678-9012",
+           "my-gcp/claude-opus-5-6", "corp/anthropic/claude-opus-5-6", "anthropic/123456789012", "qwen3:my-account",
+           "opus (jane@corp.example)", "opus (4821)")
 
     def test_only_a_plain_name_is_a_model(self):
         for v in self.BAD:
             self.assertIsNone(sl.plain_model(v), v)
         for v in ("opus", "opusplan", "claude-opus-5-6", "claude-sonnet-4-5-20250929", "gpt-6.1-sol", "Gemini 3 Pro",
-                  "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-opus-4@20250929", "o3"):
+                  "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-opus-4@20250929", "o3",
+                  "Gemini 3 Pro (High)", "anthropic/claude-opus-5-6", "openrouter/openai/gpt-5", "qwen3:8b",
+                  "llama3.1:70b-instruct-q4_K_M", "gpt-oss:120b", "qwen3:latest"):
             self.assertEqual(sl.plain_model(v), v)
 
     def test_an_account_never_reaches_the_history_by_any_way_in(self):
