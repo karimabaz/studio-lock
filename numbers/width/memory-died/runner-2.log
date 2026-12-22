@@ -1,0 +1,51 @@
+2026-12-22T16:02:45.2465291Z wrote /home/runner/studio-lock-ab/results/runner-2.json
+2026-12-22T16:02:45.2465940Z == 1 of 11: Studio Lock with the cores change, after it has seen each job three times
+2026-12-22T16:04:18.5106361Z       55 s  vscode-native     exit 0  waited 0.7 s, ran 53.0 s
+2026-12-22T16:05:07.2856327Z      103 s  caddy-build       exit 0  waited 0.8 s, ran 100.9 s
+2026-12-22T16:06:42.2337536Z      198 s  big-3             exit 0  waited 53.3 s, ran 143.1 s
+2026-12-22T16:10:52.5646711Z      449 s  planner-build-1   exit 0  waited 176.1 s, ran 249.1 s
+2026-12-22T16:10:54.7526828Z      451 s  planner-build-2   exit 0  waited 196.6 s, ran 251.0 s
+2026-12-22T16:11:35.2410436Z      491 s  vscode-check      exit 0  waited 236.3 s, ran 226.4 s
+2026-12-22T16:13:33.7222787Z      610 s  big-1             exit 0  waited 472.0 s, ran 118.0 s
+2026-12-22T16:15:32.8519682Z      729 s  big-2             exit 0  waited 587.3 s, ran 117.3 s
+2026-12-22T16:15:34.5846692Z new-warm: finished in 729 s; mean wait 215.4 s; peak memory 9.8 GB; swapped out 0.0 GB; 0 out-of-memory kills; failed: none
+2026-12-22T16:15:34.5875843Z wrote /home/runner/studio-lock-ab/results/runner-2.json
+2026-12-22T16:15:34.5878640Z == 2 of 11: Studio Lock before, after it has seen each job three times
+2026-12-22T16:17:09.1047901Z       55 s  vscode-native     exit 0  waited 0.8 s, ran 53.7 s
+2026-12-22T16:17:54.6204496Z      101 s  caddy-build       exit 0  waited 0.9 s, ran 97.9 s
+2026-12-22T16:19:31.7061740Z      198 s  big-3             exit 0  waited 56.1 s, ran 139.4 s
+2026-12-22T16:23:21.6071909Z      428 s  planner-build-2   exit 0  waited 198.5 s, ran 225.9 s
+2026-12-22T16:23:23.9120270Z      430 s  planner-build-1   exit 0  waited 178.0 s, ran 228.1 s
+2026-12-22T16:24:33.2520147Z      499 s  vscode-check      exit 0  waited 350.4 s, ran 120.7 s
+2026-12-22T16:26:33.5205846Z      619 s  big-1             exit 0  waited 481.1 s, ran 118.0 s
+2026-12-22T16:28:34.4802793Z      740 s  big-2             exit 0  waited 599.0 s, ran 117.2 s
+2026-12-22T16:28:36.2549624Z lock-warm: finished in 740 s; mean wait 233.1 s; peak memory 8.4 GB; swapped out 0.0 GB; 0 out-of-memory kills; failed: none
+2026-12-22T16:28:36.2594106Z wrote /home/runner/studio-lock-ab/results/runner-2.json
+2026-12-22T16:28:36.2596588Z == 3 of 11: Studio Lock with the cores change, first day
+2026-12-22T16:29:35.8385688Z       20 s  vscode-native     exit 0  waited 0.7 s, ran 18.2 s
+2026-12-22T16:30:43.3899056Z       87 s  caddy-build       exit 0  waited 18.5 s, ran 66.9 s
+2026-12-22T16:32:42.0775755Z      206 s  big-3             exit 0  waited 85.5 s, ran 118.2 s
+2026-12-22T16:34:28.2824045Z      312 s  planner-build-2   exit 0  waited 203.5 s, ran 105.4 s
+2026-12-22T16:36:27.7113627Z      431 s  big-1             exit 0  waited 293.3 s, ran 117.7 s
+2026-12-22T16:38:08.0166406Z      532 s  planner-build-1   exit 0  waited 408.2 s, ran 100.3 s
+2026-12-22T16:40:07.2951690Z      651 s  big-2             exit 0  waited 509.6 s, ran 116.9 s
+2026-12-22T16:41:26.3512993Z      730 s  vscode-check      exit 0  waited 623.0 s, ran 78.7 s
+2026-12-22T16:41:28.0641947Z new: finished in 730 s; mean wait 267.8 s; peak memory 8.4 GB; swapped out 0.0 GB; 0 out-of-memory kills; failed: none
+2026-12-22T16:41:28.0696166Z wrote /home/runner/studio-lock-ab/results/runner-2.json
+2026-12-22T16:41:28.0697636Z == 4 of 11: Studio Lock before, first day (nothing learned yet)
+2026-12-22T16:42:27.7697705Z       20 s  vscode-native     exit 0  waited 0.7 s, ran 18.8 s
+2026-12-22T16:43:33.5378792Z       86 s  caddy-build       exit 0  waited 19.3 s, ran 65.2 s
+2026-12-22T16:45:35.8611364Z      208 s  big-3             exit 0  waited 88.0 s, ran 118.3 s
+2026-12-22T16:47:24.1773224Z      317 s  planner-build-2   exit 0  waited 209.1 s, ran 104.5 s
+2026-12-22T16:49:24.1600368Z      437 s  big-1             exit 0  waited 298.4 s, ran 117.8 s
+2026-12-22T16:51:10.1058042Z      543 s  planner-build-1   exit 0  waited 416.9 s, ran 101.9 s
+2026-12-22T16:53:11.7455188Z      664 s  big-2             exit 0  waited 522.6 s, ran 117.3 s
+2026-12-22T16:54:36.3298641Z      749 s  vscode-check      exit 0  waited 638.7 s, ran 81.8 s
+2026-12-22T16:54:38.0796500Z lock: finished in 749 s; mean wait 274.2 s; peak memory 8.5 GB; swapped out 0.0 GB; 0 out-of-memory kills; failed: none
+2026-12-22T16:54:38.0867325Z wrote /home/runner/studio-lock-ab/results/runner-2.json
+2026-12-22T16:54:38.0868270Z == 5 of 11: No scheduler
+2026-12-22T16:57:51.1634984Z      164 s  vscode-native     exit 0  waited 0.0 s, ran 163.8 s
+2026-12-22T16:59:20.0025805Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.
+2026-12-22T16:59:20.0035161Z ##[error]Process completed with exit code 143.
+2026-12-22T16:59:20.6473272Z Cleaning up orphan processes
+2026-12-22T16:59:20.9477518Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

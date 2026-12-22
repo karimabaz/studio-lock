@@ -54,9 +54,143 @@ jobs:
       - name: fetch and install everything (not timed)
         if: ${{ !startsWith(matrix.name, 'prio-') }}
         run: python3 bench/ab/ab.py prep
-      - name: run
-        if: ${{ !startsWith(matrix.name, 'prio-') }}
+      - name: run (learning and single runs)
+        if: ${{ !startsWith(matrix.name, 'prio-') && !matrix.arms }}
         run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }}
+      # One step for each arm, each followed by an upload of everything so far: a machine that dies loses only the arm it
+      # died in. Part 0 says the machine got as far as starting. (Written out: a workflow has no loop over steps.)
+      - name: arm 0
+        id: arm0
+        if: ${{ matrix.arms >= 1 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 0
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm0.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-00
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 1
+        id: arm1
+        if: ${{ matrix.arms >= 1 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 1
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm1.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-01
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 2
+        id: arm2
+        if: ${{ matrix.arms >= 2 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 2
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm2.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-02
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 3
+        id: arm3
+        if: ${{ matrix.arms >= 3 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 3
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm3.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-03
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 4
+        id: arm4
+        if: ${{ matrix.arms >= 4 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 4
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm4.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-04
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 5
+        id: arm5
+        if: ${{ matrix.arms >= 5 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 5
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm5.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-05
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 6
+        id: arm6
+        if: ${{ matrix.arms >= 6 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 6
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm6.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-06
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 7
+        id: arm7
+        if: ${{ matrix.arms >= 7 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 7
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm7.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-07
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 8
+        id: arm8
+        if: ${{ matrix.arms >= 8 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 8
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm8.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-08
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 9
+        id: arm9
+        if: ${{ matrix.arms >= 9 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 9
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm9.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-09
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 10
+        id: arm10
+        if: ${{ matrix.arms >= 10 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 10
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm10.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-10
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
+      - name: arm 11
+        id: arm11
+        if: ${{ matrix.arms >= 11 }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }} --only 11
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.arm11.outcome == 'success' }}
+        with:
+          name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}-part-11
+          path: |
+            /home/runner/studio-lock-ab/results
+            /home/runner/studio-lock-ab/logs
       - name: the results, also in the log
         if: ${{ always() && !startsWith(matrix.name, 'prio-') }}
         run: cd "$AB_ROOT/results" && ls -l && echo "RESULTS-BEGIN" && tar -cJ . | base64 -w 200 && echo "RESULTS-END"

@@ -6,6 +6,7 @@ The method is docs/AB-BENCHMARK.md. Standard library only; Linux on x86-64; Pyth
   ab.py solo                      each job alone, once, without Studio Lock (its own time and memory)
   ab.py learn                     each job alone, three times, through Studio Lock (the learned history of the warm arm)
   ab.py run --order none,lock     the arms named, in that order, on this machine
+  ab.py run ... --only 2          only the second of them, added to the result file (0: only make the file)
   ab.py report DIR                summary.json and SUMMARY.md from the result files in DIR
 """
 import argparse
@@ -610,6 +611,25 @@ def learn(label):
                 g.write(line.replace(host, "ab-runner"))
 
 
+def run_one(order, name, label, n):
+    """One arm of the order, added to the machine's result file: the workflow saves that file away after every arm, so
+    a machine that dies later loses only the arm it died in. n = 0: the file with no arm in it yet."""
+    bad = [a for a in order if a not in ARMS]
+    if bad or not 0 <= n <= len(order):
+        sys.exit("unknown arm or number: %s, %d of %d" % (", ".join(bad), n, len(order)))
+    if n == 0:
+        return save(name, head(label, order=order, complete=False, runs=[]))
+    with open(os.path.join(OUT, name + ".json"), encoding="utf-8") as f:
+        d = json.load(f)
+    if len(d["runs"]) != n - 1:
+        sys.exit("arm %d comes after %d finished, not %d" % (n, n - 1, len(d["runs"])))
+    protect()
+    print("== %d of %d: %s" % (n, len(order), ARMS[order[n - 1]]), flush=True)
+    d["runs"].append(arm(order[n - 1], n))
+    d["complete"] = n == len(order)
+    save(name, d)
+
+
 def run(order, name, label):
     bad = [a for a in order if a not in ARMS]
     if bad:
@@ -673,23 +693,42 @@ def fmt(x, unit=""):
     return ("%.0f" % x if abs(x) >= 100 or unit == "s" else "%.1f" % x) + (" " + unit if unit else "")
 
 
+PAUSE_SLACK = 60                # seconds more with every job paused than in the paired run before the change
+
+
 def safety(files):
     """docs/WIDTH-BENCHMARK.md, part 3: what makes the cores change unsafe, over every run with it. Each run is held
-    against the run of the build before it that it pairs with. None when no file has such a run."""
-    out, seen = [], False
+    against the run of the build before it that it pairs with. A machine that died, a run with no pair and a missing
+    reading are findings too: what wasn't measured is never a pass. None when nothing planned or made has such a run."""
+    out, seen, have = [], False, {}
     for f in files:
+        have[os.path.basename(f["file"])[:-len(".json")]] = f
+    for name, order in sorted((W.get("orders") or {}).items()):
+        if any(a.startswith("new") for a in order) and name not in have:
+            seen = True
+            out.append("%s: no result file at all; %d runs were planned" % (name, len(order)))
+    for f in files:
+        order = f.get("order") or []
+        if any(a.startswith("new") for a in order) and (not f.get("complete") or len(f["runs"]) < len(order)):
+            seen = True
+            out.append("%s: the machine finished %d of %d runs" % (f["file"], len(f["runs"]), len(order)))
         for name, base in (("new", "lock"), ("new-warm", "lock-warm")):
             mine, old = ([r for r in f["runs"] if r["arm"] == a] for a in (name, base))
             for i, r in enumerate(mine):
                 seen, m, who = True, r["machine_during"], "%s, run %d (%s): " % (f["file"], r["number"], name)
                 o = old[i] if i < len(old) else None
+                if o is None:
+                    out.append(who + "no run of the build before the change to hold it against")
+                if m.get("lowest_free_gb") is None or r.get("every_job_paused_s") is None or \
+                        r.get("still_paused_at_end") is None:
+                    out.append(who + "a reading this check needs is missing")
                 if m["oom_kills"]:
                     out.append(who + "%d out-of-memory kill(s)" % m["oom_kills"])
                 if any(j.get("cut_off") for j in r["jobs"]):
                     out.append(who + "cut off at %d minutes" % (RUN_LIMIT // 60))
-                if r.get("every_job_paused_s") and not (o or {}).get("every_job_paused_s"):
-                    out.append(who + "every job was paused at once for %d s; not in the run before the change that it "
-                               "pairs with" % r["every_job_paused_s"])
+                mine_s, old_s = r.get("every_job_paused_s") or 0, (o or {}).get("every_job_paused_s") or 0
+                if mine_s and (not old_s or mine_s > old_s + PAUSE_SLACK):
+                    out.append(who + "every job was paused at once for %d s, %d s before the change" % (mine_s, old_s))
                 if r.get("still_paused_at_end"):
                     out.append(who + "%d job(s) still paused at the cutoff" % r["still_paused_at_end"])
                 if m.get("lowest_free_gb") is not None and m["lowest_free_gb"] < 0.8:
@@ -768,7 +807,10 @@ def report(d):
                     " (%+.0f%%)" % v["median_difference_pct"], v["pairs_lower"], v["pairs_higher"], v["verdict"]))
         t.append("")
     for a, ms in s["against_none"].items():
-        table(a, ms)
+        if ms:
+            table(a, ms)
+    if len(arms) > 1 and "none" in arms and not any(s["against_none"].values()):
+        t += ["No machine ran both an arm with no scheduler and another one, so nothing is paired here.", ""]
     if s["against_before"]:
         t += ["## The cores change against Studio Lock before it, pair by pair", ""]
         for a, ms in s["against_before"].items():
@@ -781,6 +823,9 @@ def report(d):
     t += ["## Every run", "", "| Machine | Order | Arm | Finished (s) | Mean wait (s) | Peak memory (GB) | Swapped out "
           "(GB) | OOM kills | Late p99 (ms) | Late worst (ms) | Work p95 (ms) | Failed jobs |",
           "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+    for name, order in sorted((W.get("orders") or {}).items()):
+        if not any(os.path.basename(f["file"]) == name + ".json" for f in files):
+            t.append("| %s | | no result file: 0 of %d runs | | | | | | | | | |" % (name, len(order)))
     for f in files:
         for r in f["runs"]:
             m, b = r["machine_during"], r["probe"]
@@ -824,6 +869,7 @@ def main():
     a.add_argument("--order", default="none,lock,lock,none")
     a.add_argument("--name", default="runner-1")
     a.add_argument("--label", default="measured")
+    a.add_argument("--only", type=int, help="with run: only this one of the order (0: only make the result file)")
     a = a.parse_args()
     if a.what == "report":
         return report(a.dir or OUT)
@@ -835,6 +881,8 @@ def main():
         return solo(a.label)
     if a.what == "learn":
         return learn(a.label)
+    if a.only is not None:
+        return run_one(a.order.split(","), a.name, a.label, a.only)
     run(a.order.split(","), a.name, a.label)
 
 

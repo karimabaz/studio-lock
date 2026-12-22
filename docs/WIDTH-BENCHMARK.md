@@ -11,7 +11,8 @@ and the arrival rule (seed 7, one minute) are those of [AB-BENCHMARK.md](AB-BENC
 no scheduler and with "before" by the same rule: first run with first run, second with second, on the same machine.
 Every run is reported.
 
-Each part uses three runners. Each does 11 runs in this order, mirrored around the one-at-a-time run:
+Parts 1 and 2 use three runners each. Each does 11 runs in this order, mirrored around the one-at-a-time run (part 3 has
+an order of its own, below):
 
 1. none, lock, new, lock-warm, new-warm, serial, new-warm, lock-warm, new, lock, none
 2. new-warm, lock-warm, new, lock, none, serial, none, lock, new, lock-warm, new-warm
@@ -58,15 +59,33 @@ far more than it has ([memory.json](../bench/ab/memory.json)):
   4.6 GB.
 - `caddy-build`, as in part 2.
 
-**The rule, fixed before any run and applied by `ab.py report`.** The change is **not safe** if in any run with it:
+Three machines do ten runs each, none of them without Studio Lock or a queue, forward and then reversed:
+
+1. lock, new, lock-warm, new-warm, serial, serial, new-warm, lock-warm, new, lock
+2. serial, new-warm, lock-warm, new, lock, lock, new, lock-warm, new-warm, serial
+3. new, lock, new-warm, lock-warm, serial, serial, lock-warm, new-warm, lock, new
+
+Three more machines each do one run with no scheduler. That run is expected to be able to take its machine down, so it has
+a machine of its own and can't take a safety result with it. It pairs with nothing. Every run is saved away before the
+next one starts.
+
+**The rule, fixed before any run it judges and applied by `ab.py report`.** The change is **not safe** if in any run with
+it:
 
 - the kernel killed a process for lack of memory;
 - the run hit the 45-minute cutoff;
 - the memory guard had every running job paused at once, for any length of time, and its paired "before" run doesn't
-  show the same, or any job was still paused at the cutoff (changed before any run: see the notes);
+  show the same, or for more than 60 seconds longer than in that run; or any job was still paused at the cutoff;
 - 0.1 GB or more was written to swap beyond its paired "before" run;
 - more jobs failed than in its paired "before" run; or
 - less than 0.8 GB of memory was free at any reading (twice a second).
+
+It is **not shown to be safe** either, and the report lists it as a finding, if one of the three machines died or didn't
+finish, a run with the change has no paired "before" run, or a reading the rule needs is missing.
+
+**What this part can't show.** It shows whether Studio Lock keeps this workload away from a memory shortage. If no run gets
+near one, the memory guard is never tried here. And every warm run starts from a history of runs at full width; a history
+of narrow, mixed or outdated runs is only simulated ([CORES.md](CORES.md)).
 
 ## Priority
 
@@ -77,6 +96,24 @@ jobs do at each priority when nobody is there. Three rounds, the order of the pr
 Windows jobs run in the "below normal" class, which this change doesn't touch; it is measured so that it is known.
 
 ## Notes
+
+- **December 22, 2026, before any run of part 3 in its new shape: its first try went down and is replaced.** All three
+  machines of part 3 went down. Both readable logs stop in a run with no scheduler; the third machine left no log, so what
+  it was doing is unknown. Nothing proves why they went down. What is left is kept, labeled incomplete, in
+  [numbers/width/memory-died/](../numbers/width/memory-died/README.md); it isn't a pass and isn't used. Changed since:
+  the order (no run without a scheduler on the machines that judge safety), and saving every run before the next. The
+  jobs and the arrival times are the same.
+- **December 22, 2026, in the same commit: the safety rule is stricter.** A machine that died, a missing pair and a missing
+  reading are now findings; before, the report was silent about them. And a long pause is no longer excused by a short one
+  in the paired run. No rule was loosened. [bench/ab/test_ab.py](../bench/ab/test_ab.py) checks each one.
+- **December 22, 2026: which version each part measures.** Parts 1 and 2 were started with commit `0592934`. A second review
+  then found a fault in how that version estimated the memory of a job with both narrow and full-width runs
+  ([CORES.md](CORES.md)). The version being released, `0ecace3`, has that rule taken out, and part 3 measures it. The
+  fault can't show in parts 1 and 2: every run in their learned histories was at full width, where both versions make the
+  same estimate (392 of 392, checked by the reviewer). Taking it out is the only change to how jobs are sized. A run
+  inside a run also no longer gets a lower priority twice; no job here does that.
+- **December 22, 2026: "before" also has an older memory guard.** Commit `9711a86` is from before the guard was fixed. So a
+  difference in part 3 can come from the guard and not from the cores change.
 
 - **December 22, 2026: a first version of the change was measured in part 1 and taken back.** An independent review found
   it unsafe for memory ([CORES.md](CORES.md)). Its part 1 runs (three runners, commit `984ef4f`) are kept and labeled as

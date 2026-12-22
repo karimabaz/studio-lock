@@ -1,6 +1,6 @@
 {
  "name": "studio-lock-memory",
- "version": 2,
+ "version": 3,
  "seed": 7,
  "arrival_window_seconds": 60,
  "tools": {
@@ -274,5 +274,52 @@
    ]
   }
  ],
- "history": "learned-memory.jsonl"
+ "history": "learned-memory.jsonl",
+ "orders": {
+  "runner-1": [
+   "lock",
+   "new",
+   "lock-warm",
+   "new-warm",
+   "serial",
+   "serial",
+   "new-warm",
+   "lock-warm",
+   "new",
+   "lock"
+  ],
+  "runner-2": [
+   "serial",
+   "new-warm",
+   "lock-warm",
+   "new",
+   "lock",
+   "lock",
+   "new",
+   "lock-warm",
+   "new-warm",
+   "serial"
+  ],
+  "runner-3": [
+   "new",
+   "lock",
+   "new-warm",
+   "lock-warm",
+   "serial",
+   "serial",
+   "lock-warm",
+   "new-warm",
+   "lock",
+   "new"
+  ],
+  "runner-4": [
+   "none"
+  ],
+  "runner-5": [
+   "none"
+  ],
+  "runner-6": [
+   "none"
+  ]
+ }
 }
