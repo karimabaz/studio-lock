@@ -1,4 +1,4 @@
-"""Studio Lock 4: never slower (Karim, Dec 17, 2026: "Under no circumstance should Studio Lock be slowing things
+"""Studio Lock 4: what a job may wait for (Karim, Dec 17, 2026: "Under no circumstance should Studio Lock be slowing things
 down. The idea is to make things efficient and orderly. Build faster, build better, never get locked out.").
 A job waits only for a measured reason (memory or the commit limit below the floor, a device signed out, the person's
 own switch); never because of the sum of bookings and never to keep cores aside. Each test would fail if a cores
@@ -32,7 +32,7 @@ def hold(i, mem, owner=None, job=None, **more):
     return h
 
 
-class NeverSlower(Base):
+class WaitsOnlyForAReason(Base):
     def put_board(self, holds, queue=()):
         sl.write_json(os.path.join(self.home, "board.json"), {"version": 3, "holds": holds, "queue": list(queue),
                                                               "down": {}})

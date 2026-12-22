@@ -517,7 +517,7 @@ class RoundAReview(PrivateFolder):
             self.assertTrue(sl.load_config(cfg_p).get("legacy_pc_sheet"))
             sl.write_json(cfg_p, {"machine": {"keep_cores": 8}})          # asking to keep more counts
             self.assertEqual(sl.machine(sl.load_config(cfg_p))["keep_cores"], 8)
-            # (Studio Lock 4 keeps no cores aside for anyone, never-slower e7ed660: there a shared config can't widen
+            # (Studio Lock 4 keeps no cores aside for anyone, e7ed660: there a shared config can't widen
             # the budget either)
             self.assertLessEqual(sl.machine(sl.load_config(cfg_p), v4=True)["budget_cores"], before["budget_cores"])
 

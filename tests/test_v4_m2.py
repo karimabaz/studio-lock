@@ -242,7 +242,7 @@ class SoftProcessorHardMemory(Base):
         self.assertEqual((h["cpu"], h["soft_cpu"]), (0, 4))             # 0 on the board, the ask kept for reports
         code, out = self.claim("v4-heavy", "build", "--type", "build", "--mem", "8",
                                env=self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=95,avail=40,gpu=0"))
-        self.assertEqual(code, 0, out)          # never slower (Dec 17): away, a busy processor is no reason to wait;
+        self.assertEqual(code, 0, out)          # Dec 17: away, a busy processor is no reason to wait;
         self.assertNotIn("busy right now", out)  # jobs run below normal priority (test_v4_never_slower)
 
     def test_soft_cores_never_starve_v3_agents(self):
@@ -279,7 +279,7 @@ class SoftProcessorHardMemory(Base):
         self.assertEqual(self.claim("c", "mid", "--cpu", "1", "--mem", "2", env=self.v4())[0], 0)
 
     def test_the_floor_is_left_free(self):
-        self.in_home()                          # never slower (Dec 17): one floor, present or away, no kept share
+        self.in_home()                          # Dec 17: one floor, present or away, no kept share
         self.assertEqual(sl.memory_floor(64.0), 6.4)                    # 10% of the memory
         self.assertEqual(sl.memory_floor(16.0), 4.0)                    # or 4 GB, the larger
         self.assertEqual(sl.memory_floor(5.0), 3.0)                     # 60% on a very small computer

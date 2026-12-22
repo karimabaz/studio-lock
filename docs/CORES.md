@@ -1,8 +1,8 @@
 # How many cores a job gets: what was wrong, and the rule now
 
 Written December 22, 2026, before the change was built; rewritten the same day after an independent review of the first
-version found it unsafe (below). The question: why did Studio Lock 4 not finish a burst of work sooner than starting
-everything at once ([the A/B benchmark](https://github.com/karimabaz/studio-lock/blob/claude/v4-ab-bench/numbers/ab/README.md)),
+version found it unsafe, and corrected after a second one (both below). The question: why did Studio Lock
+4 not finish a burst of work sooner than starting everything at once ([the A/B benchmark](https://github.com/karimabaz/studio-lock/blob/claude/v4-ab-bench/numbers/ab/README.md)),
 and what is the simplest fix?
 
 ## What was wrong
@@ -60,49 +60,65 @@ Two softer versions were tried, where a first-time job got every core only when 
 each core of every unknown job. At 1 GB a core, jobs that took 1.6 GB a core still ran a simulated 32 GB computer out of
 memory. At 2 GB a core there was almost no speed left to win. A guess can't be both safe and fast, so there is none.
 
+## The second version, and what a second review took out of it
+
+The second version sized first-time jobs as before, and let two or more runs at full width lower the estimate that comes
+from multiplying up narrow runs. A second review showed why that is unsafe too. The same command can be a full build one
+day and have almost nothing to do the next, so two quick runs at full width could hide what the real, narrow runs had
+taken, and the job then got every core with no look at the free memory. On a simulated 16 GB computer with 8 cores, two
+builds of 6.8 GB went from 3.1 GB of memory left to none. Most of the second version's simulated speed gain came from the
+same rule. It is gone, and the gain went with it.
+
 ## The rule
 
 1. **A job Studio Lock has measured (3 runs or more) gets every core** when its learned peak at full width fits what it
-   booked. The free memory isn't read a second time. When it doesn't fit the booking, it still gets every core if the
-   memory free now covers that peak; otherwise the cores are divided by the jobs running, as before.
+   booked. The free memory isn't read a second time: that second look was the coin toss. When it doesn't fit the booking,
+   it still gets every core if the memory free now covers that peak; otherwise the cores are divided by the jobs running.
+   A peak from a narrow run is multiplied up to full width, always, as before. So a job that has mostly run narrow is
+   held against the free memory, as before; what changes is for jobs whose runs were at full width.
 2. **A job never seen before is sized as before:** every core when it runs alone, otherwise the cores divided by the jobs
    running, whatever its agent claims.
-3. **What a run really took is never explained away.** A peak from a narrow run is still multiplied up to full width,
-   until two or more runs at full width show what it takes there, and never to less than that run's own peak.
-4. **The service looks for the next job as soon as one ends.**
-5. **On Mac and Linux jobs run 10 steps below normal priority**, not 5, so a busy program of the person's keeps more of a
-   core when jobs fill the processor. On Windows they run "below normal", as before.
+3. **The service looks for the next job as soon as one ends.**
+4. **On Mac and Linux jobs run 10 steps below normal priority**, not 5, so a busy program of the person's keeps more of a
+   core when jobs fill the processor. A run inside a run isn't lowered a second time. On Windows they run "below normal",
+   as before.
 
-What did not change: who goes first, the first guess of memory, the memory floor, `--flex`, and the person's mode, order
-and priorities. `--cpu` says what a job is counted as (2 or fewer is a light job); it has never been a limit on the cores
-a job may use.
+What did not change: who goes first, the first guess of memory, how a peak is learned, the memory floor, `--flex`, and
+the person's mode, order and priorities. `--cpu` says what a job is counted as (2 or fewer is a light job); it has never
+been a limit on the cores a job may use.
 
 ## Simulated results (not measured)
 
-Random workloads that are not the benchmark's (4 to 14 builds, tests, one-thread jobs, jobs that mostly wait, and short
-jobs), replayed with a simulated clock and processor through Studio Lock's own booking, planner and width code. Time to
-finish everything, divided by the time with no scheduler; 30 workloads per line, all starting within a minute.
+**In simulation this change makes a burst finish barely any sooner.** Random workloads that are not the benchmark's (4 to 14
+builds, tests, one-thread jobs, jobs that mostly wait, and short jobs), replayed with a simulated clock and processor
+through Studio Lock's own booking, planner and width code. Time to finish everything, divided by the time with no
+scheduler; 30 workloads per line, all starting within a minute, the earlier runs at a mix of widths.
 
 | Simulated computer | Jobs measured before | Before: median, 1 in 10 worse than, worst | Now: median, 1 in 10 worse than, worst |
 |---|---|---:|---:|
 | 4 cores, 16 GB | none (first day) | 1.12, 1.36, 1.80 | 1.11, 1.34, 1.76 |
-| | about 60% | 1.03, 1.39, 2.16 | 1.00, 1.20, 1.42 |
-| | all | 1.03, 1.26, 1.50 | 0.99, 1.09, 1.25 |
+| | about 60% | 1.03, 1.39, 2.16 | 1.02, 1.39, 2.16 |
+| | all | 1.03, 1.26, 1.50 | 1.02, 1.25, 1.50 |
 | 8 cores, 32 GB | none (first day) | 1.18, 1.55, 1.89 | 1.19, 1.54, 1.89 |
-| | about 60% | 1.01, 1.58, 2.76 | 1.01, 1.45, 1.83 |
-| | all | 1.00, 1.43, 2.08 | 1.00, 1.01, 1.40 |
+| | about 60% | 1.01, 1.58, 2.76 | 1.01, 1.58, 2.76 |
+| | all | 1.00, 1.43, 2.08 | 1.00, 1.39, 1.65 |
 | 16 cores, 64 GB | none (first day) | 1.21, 1.70, 2.44 | 1.21, 1.70, 2.44 |
 | | about 60% | 1.01, 1.70, 2.81 | 1.01, 1.70, 2.81 |
-| | all | 1.00, 1.01, 2.81 | 1.00, 1.01, 1.01 |
+| | all | 1.00, 1.01, 2.81 | 1.00, 1.01, 2.81 |
 
-**What is still slower than no scheduler:** a burst of jobs nobody has seen before. A long one that starts in the crowd
-keeps its few cores, and this change doesn't fix that. And no rule makes a full processor faster than one job at a time
-when every job alone fills it.
+With every earlier run at full width (40 workloads per size) both were within 1% of no scheduler at the median, with almost
+no difference between them. The simulation doesn't bring out the coin toss, where free memory shifts in the second between
+the two looks. Only measured runs can show what ending it is worth.
+
+**What is still slower than no scheduler:** a burst of jobs nobody has seen before, and a job that has mostly run narrow.
+A long one that starts in the crowd keeps its few cores, and this change doesn't fix that. And no rule makes a full
+processor faster than one job at a time when every job alone fills it.
 
 **A weakness that was there before and still is:** a job that has only ever run narrow, and is widened because the memory
 free now covers its multiplied-up peak, keeps its smaller booking. Several started close together are each held against
-the same free memory. Eight such builds at 0.8 GB per core, growing slowly, run a simulated 64 GB computer out of memory
-with the old rule and with this one. The memory guard is what stands behind it.
+the same free memory. Eight such builds at 0.8 GB per core, growing slowly, run a simulated computer out of memory with
+the old rule and with this one, both with 64 GB and 16 cores and with 32 GB and 8 cores. The memory guard is what stands
+behind it.
 
 Rejected, from a lighter simulation of 120 workloads per size:
 

@@ -1,4 +1,4 @@
-"""Studio Lock 4: the bench after its independent review (Dec 17, 2026) and the never-slower change: every board it
+"""Studio Lock 4: the bench after its independent review (Dec 17, 2026) and that day's new rules: every board it
 must watch, breaking the glass mid-run, the freeze stop inside the service's normal band, the real mock and the two
 arms' priorities, the card's honesty, presence arms, the memory scenario, the share file, one bench at a time.
 Run: python -m unittest discover tests. Tiny workloads and fake readings only: no real load."""

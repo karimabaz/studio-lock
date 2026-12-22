@@ -4956,8 +4956,8 @@ def alone_words(h):
 
 
 def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False):
-    """Why a gated owner's job waits, or None (it starts now). Never slower (Karim, Dec 17, 2026: "Under no
-    circumstance should Studio Lock be slowing things down"): a job waits only for the person's own switch (paused,
+    """Why a gated owner's job waits, or None (it starts now). Karim, Dec 17, 2026: "Under no
+    circumstance should Studio Lock be slowing things down". So a job waits only for the person's own switch (paused,
     using, break the glass), a device or graphics card that is signed out, or a MEASURED reason that starting it now
     would hurt: memory or the commit limit would fall below the floor, the memory guard sees pressure, the drive
     would fill, or (only while the person is at the computer) the processor or disk has been saturated for a while.
@@ -13027,7 +13027,8 @@ JOB_NICE = 10       # Linux and Mac: with 5, crowded jobs left a busy program of
 
 def _job_preexec(own_group=False):
     """POSIX, in the job's process just before it starts: lower priority, the caller's own umask, and (for an agent's
-    call) its own process group."""
+    call) its own process group. A run inside a run is already lowered (it inherits the priority, and the job's marker
+    with it): lowering it again would put it at 20 steps, the very bottom, behind every other job."""
     if "job" in _UMASK:
         os.umask(_UMASK["job"])
     if own_group:
@@ -13035,7 +13036,8 @@ def _job_preexec(own_group=False):
             os.setpgid(0, 0)
         except OSError:
             pass
-    os.nice(JOB_NICE)
+    if JOB_MARK not in os.environ:
+        os.nice(JOB_NICE)
 
 
 def safe_output():
@@ -14715,18 +14717,13 @@ def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
     """The job's learned memory peak if it ran `width` cores wide, or None: from the most specific match with 3 or
     more runs (as learned_v4), each run's peak scaled by `width` over the width it ran at (its history row's
     "width"; a run recorded without one is taken as run at `old_width`, the width the old rule gives it now: the
-    cores divided by the jobs running), then learned_v4's quantile and margin. Once it has run at least `width` wide
-    twice or more, a narrower run is multiplied up to no more than the highest peak measured there, and never to less
-    than its own peak (docs/CORES.md). A wider run is scaled down to `width`, as before (--flex)."""
+    cores divided by the jobs running), then learned_v4's quantile and margin."""
     learn = learned_stats().get("learn", {})
     for key in learn_keys(owner, task_type, job, cmd_key):
         rows = [r for r in learn.get(key, []) if r[0] is not None and len(r) > 9 and r[9]][-10:]
         if len(rows) < 3:                               # only runs that recorded their width: a run without one may
             continue                                    # have run narrower than today's divided width (Dec 18 review)
-        wide = [float(r[0]) for r in rows if r[9] >= width]
-        seen = max(wide) if len(wide) >= 2 else float("inf")   # one run may have had nothing to do
-        mems = [float(r[0]) * width / float(r[9]) if r[9] >= width else
-                max(float(r[0]), min(seen, float(r[0]) * width / float(r[9]))) for r in rows]
+        mems = [float(r[0]) * width / float(r[9]) for r in rows]
         return max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2)
     return None
 
