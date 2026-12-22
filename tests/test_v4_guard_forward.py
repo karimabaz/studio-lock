@@ -53,6 +53,25 @@ class Forward(Jobs):
         p, f, h = next(j for j in jobs if j[2]["id"] not in paused)
         self.assertTrue(self.moving(f))
 
+    def test_without_room_the_last_job_still_running_is_paused_too(self):
+        jobs, holds = self.three()
+        self.look(holds)
+        self.assertEqual(len(self.look(holds)), 2)
+        self.live(SHORT + ",room=1.9")
+        self.assertEqual(len(self.look(holds)), 3)
+
+    def test_one_spared_because_there_was_room_is_paused_when_it_is_gone_though_its_size_stands_still(self):
+        jobs, holds = self.three()
+        for _ in range(3):
+            paused = self.look(holds)
+        self.assertEqual(len(paused), 2)                # the third look spared the last one
+        self.live(SHORT + ",room=1.9")                  # what it takes goes to swap now: its own size stops growing
+        st = self.state()
+        sl.write_json(os.path.join(self.home, "guard.json"), dict(st, t=time.time() - 2, bucket=0, trees={
+            h["id"]: [[time.time() - 30, 1, 1e6]] for h in holds}))
+        sl.guard_tick(force=True)
+        self.assertEqual(len(sl.paused_items()), 3)
+
     def test_a_job_alone_can_still_be_paused(self):
         p, f, h = self.job()
         self.board(holds=[h])
@@ -179,7 +198,8 @@ class Forward(Jobs):
         self.board(holds=[dict(last, paused="memory")])
         self.assertEqual(self.look([last], alone_since=time.time() - 5000), {last["id"]})   # this one not, with all the
         self.live("cpu=10,avail=12,total=16,room=20")                                       # room there is
-        self.assertEqual(self.look([last], level="normal", bucket=0, normal_since=time.time() - 9000), {last["id"]})
+        self.assertEqual(self.look([last], level="normal", bucket=0, resumed=0,
+                                   normal_since=time.time() - 9000), {last["id"]})
         self.assertEqual([x["held"] for x in sl.guard_status()["paused"]], [sl.GUARD_NO_END])
         self.assertFalse(self.moving(next(f for _, f, h in jobs if h is last)))
 
