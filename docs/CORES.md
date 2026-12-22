@@ -68,7 +68,7 @@ memory. At 2 GB a core there was almost no speed left to win. A guess can't be b
 2. **A job never seen before is sized as before:** every core when it runs alone, otherwise the cores divided by the jobs
    running, whatever its agent claims.
 3. **What a run really took is never explained away.** A peak from a narrow run is still multiplied up to full width,
-   until two or more runs at full width show what it takes there; no estimate is ever below a run's own peak.
+   until two or more runs at full width show what it takes there, and never to less than that run's own peak.
 4. **The service looks for the next job as soon as one ends.**
 5. **On Mac and Linux jobs run 10 steps below normal priority**, not 5, so a busy program of the person's keeps more of a
    core when jobs fill the processor. On Windows they run "below normal", as before.

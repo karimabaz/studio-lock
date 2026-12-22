@@ -77,6 +77,12 @@ class Cores(Board):
         self.assertEqual(self.peak(16), 4.0)                # was 28 GB
         self.assertEqual(self.width(self.crowd(4.0), 6.5)["n"], 16)
 
+    def test_a_wide_run_is_still_scaled_down_for_a_narrower_one(self):
+        """--flex asks what the job takes 4 cores wide; its full-width peak must not be the answer."""
+        history(self.home, runs("me", "build it", 16.0, width=16))
+        self.assertEqual(self.peak(16), 19.0)
+        self.assertEqual(self.peak(4), 5.0)
+
     def test_flex_still_narrows(self):
         history(self.home, runs("me", "build it", 3.0, width=16))
         self.assertEqual(self.width(self.crowd(4.0, flex_width=3), 60.0)["n"], 3)
