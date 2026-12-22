@@ -23,6 +23,7 @@ from test_v4_m5_dashboard import TOKEN, free_port  # noqa: E402
 from test_v4_phone_link import NEEDS_PSK, Conn, PhoneBase, sl  # noqa: E402
 from test_v4_reorder_click import Box  # noqa: E402
 os.environ["STUDIO_LOCK_TESTING"] = "1"
+REAL_FIREWALL, REAL_SERVER = sl.direct_firewall, sl.dashboard_server
 
 PUBLIC = "9.9.9.9"          # only ever written down here, never connected to
 WAN1, WAN2, PPP = sl.IGD_WAN[1], sl.IGD_WAN[0], sl.IGD_WAN[2]
@@ -195,8 +196,18 @@ class DirectBase(PhoneBase):
         self.access = sl.DirectAccess()
         for name, value in (("PHONE_WEB_PORT", self.web_port), ("DIRECT", self.access), ("DIRECT_RETRY", 1.0), ("DIRECT_PACE", 0.2)):
             self.patch(name, value)
+        # Never this computer's own firewall rules (they differ, and Windows adds one when a test listens), and never a
+        # listener beyond 127.0.0.1: on a person's Windows it would open Windows' own question.
+        self.patch("direct_firewall", lambda: None)
+        self.patch("dashboard_server", self.server)
         self.addCleanup(self.stop_all)
         self.webs = []
+
+    @staticmethod
+    def server(*a, **kw):
+        if kw.get("remote") and "_loopback_for_tests" not in kw:
+            kw["_loopback_for_tests"] = True
+        return REAL_SERVER(*a, **kw)
 
     def stop_all(self):
         for w in self.webs:
@@ -419,6 +430,26 @@ class Ways(DirectBase):
                             ([rule % ("Block", "FALSE", 6)], None), ([rule % ("Block", "TRUE", 17)], None),
                             ([block.replace("Dir=In", "Dir=Out")], None), ([block.replace("Py", "Other")], None)):
             self.assertEqual(sl.firewall_says(rules, exe), want, rules)
+
+
+class WindowsFirewall(unittest.TestCase):
+    @unittest.skipUnless(sl.IS_WIN, "Windows' own rules")
+    def test_the_real_rules_can_be_read(self):
+        rules = sl._firewall_rules()
+        self.assertTrue(rules)
+        self.assertIn(REAL_FIREWALL(), (None, "block"))
+        if os.environ.get("GITHUB_ACTIONS") != "true":
+            return
+        with socket.socket() as s:                       # a throwaway machine only: what Windows does the first time
+            s.bind(("0.0.0.0", 0))                       # this Python listens for others
+            s.listen(1)
+            end = time.monotonic() + 10
+            while REAL_FIREWALL() is None and time.monotonic() < end:
+                time.sleep(0.5)
+        exe = os.path.basename(sys.executable).lower()
+        sys.stderr.write("\nWindows Firewall, after this Python listened: %s; rules naming it: %s\n" % (
+            REAL_FIREWALL(), sorted(re.sub(r"\|App=.*", "", r) for r in sl._firewall_rules() if exe in r.lower())))
+        self.assertIn(REAL_FIREWALL(), (None, "block"))
 
 
 def sl_port(case):
@@ -907,7 +938,7 @@ class Strangers(DirectBase):
         sl.phone_outside_set(False, by="the test")
         for addr in ("0.0.0.0", "::", "192.168.1.20", PUBLIC):
             with self.assertRaises(ValueError):
-                sl.dashboard_server(None, free_port(), "", {"on": False}, remote={"addr": addr, "outside": True})
+                REAL_SERVER(None, free_port(), "", {"on": False}, remote={"addr": addr, "outside": True})
         w = sl.PhoneWeb(None, "test")
         with self.assertRaises(ValueError):
             w._open("0.0.0.0")

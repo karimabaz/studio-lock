@@ -93,7 +93,8 @@ class Window(Base):
         with open(sl.history_path(), "a", encoding="utf-8") as f:           # the clock was 20 hours fast, then set right
             for i in range(300):
                 f.write(json.dumps({"time": stamp(3 + 20 / 24.0), "n": 10000 + i, "why": "y" * 400}) + "\n")
-        with mock.patch.object(sl, "HISTORY_STEP", 4096):
+        fixed = sl.now()                                                    # one moment for both answers: a row written
+        with mock.patch.object(sl, "HISTORY_STEP", 4096), mock.patch.object(sl, "now", lambda: fixed):   # just 3 days
             got = {r["n"] for r in sl.read_history(days=3, tail_bytes=64_000_000)}
             self.assertEqual(got, {r["n"] for r in rows if sl.parse_time(r["time"]) >= sl.now() -
                                    datetime.timedelta(days=3)})

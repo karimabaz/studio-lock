@@ -27427,8 +27427,12 @@ def _own_ipv6():
 def direct_firewall():
     """Windows: "block" when its firewall holds a rule that blocks this Python and none that allows it (what stays after
     someone clicked Cancel in Windows' own question), else None. Read from the registry; nothing is changed."""
+    return firewall_says(_firewall_rules(), getattr(sys, "_base_executable", None) or sys.executable)
+
+
+def _firewall_rules():
     if not IS_WIN:
-        return None
+        return []
     try:
         import winreg
         rules = []
@@ -27440,8 +27444,8 @@ def direct_firewall():
                 except OSError:
                     break
     except (ImportError, OSError):
-        return None
-    return firewall_says(rules, getattr(sys, "_base_executable", None) or sys.executable)
+        return []
+    return rules
 
 
 def firewall_says(rules, exe):
