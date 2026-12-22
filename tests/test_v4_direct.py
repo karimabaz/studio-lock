@@ -954,6 +954,21 @@ class OneWayIsEnough(DirectBase):
             sl.phone_outside_set(True, by="the test")
         self.seen_off()
 
+    def test_a_glass_that_cant_lock_down_still_stops_the_jobs_and_says_so(self):
+        self.on()
+        real = sl.write_json
+
+        def no(p, *a, **kw):
+            if os.path.basename(p) == "lockdown.json":
+                raise PermissionError(13, "Permission denied")
+            return real(p, *a, **kw)
+        with mock.patch.object(sl, "write_json", no):
+            code, said = self.glass()
+        self.assertEqual(code, 1)
+        self.assertRegex(said, "Glass broken. Stopped 0 jobs.*new jobs can still start")
+        self.assertNotIn("nothing new starts", said)
+        self.seen_off()
+
     def test_a_full_disk(self):
         self.on()
         def full(*a, **kw):
@@ -971,6 +986,14 @@ class OneWayIsEnough(DirectBase):
         self.assertEqual(sl.outside_turn_off("the test"), (True, ""))
         self.forget()
         self.assertFalse(sl.phone_outside())
+        os.chmod(d, 0o700)
+        self.seen_off()
+        self.on()
+        os.chmod(d, 0o500)
+        code, said = self.glass()                                        # it stops what runs, and says what it couldn't do
+        self.assertEqual(code, 1)
+        self.assertIn("new jobs can still start", said)
+        self.assertNotIn("nothing new starts", said)
         os.chmod(d, 0o700)
         self.seen_off()
 
@@ -1013,7 +1036,7 @@ class OneWayIsEnough(DirectBase):
         return p
 
     def damaged(self):
-        return (b"[" * 100000, b'{"id":' * 20000, b"\xff\xfe\x00", b"", b"null", b'{"id": 5}', b'{"id": ["a"]}', b"x" * 300000)
+        return (b"[" * 100000, b"[" * 16000, b'{"id":' * 20000, b"\xff\xfe\x00", b"", b"null", b'{"id": 5}', b'{"id": ["a"]}', b"x" * 300000)
 
     def test_a_damaged_file_is_off_everywhere_and_nothing_falls_over(self):
         for name in (sl.OUTSIDE_MARK, "phones.json", sl.OUTSIDE_OVER):
@@ -1046,6 +1069,22 @@ class OneWayIsEnough(DirectBase):
                 self.assertEqual(sl.outside_turn_off("the test")[1], "")
                 self.forget()
                 self.assertFalse(sl.phone_outside())
+                with open(sl.person_path(sl.OUTSIDE_OVER), "wb") as f:   # a damaged list of ended ones: off, and a new
+                    f.write(bad)                                         # Yes still turns it on
+                self.on()
+                self.assertTrue(sl.phone_outside())
+                sl.phone_outside_set(False, by="the test")
+        p = os.path.join(self.home, "deep.json")
+        for bad in self.damaged():
+            with open(p, "wb") as f:
+                f.write(bad)
+            self.assertFalse(sl._read_json(p) and sl._read_json(p).get("on"))
+            sl._OUTSIDE_READ.clear()
+            try:
+                got = sl._small_json(p, 1)
+            except OSError:                                              # too big to be read at all
+                got = None
+            self.assertNotIsInstance((got or {}).get("id"), str)
         self.assertEqual(self.cli("phone", "list")[0], 0)                # the command
         self.assertEqual(self.cli("phone", "direct", "off")[0], 0)
 
@@ -1124,6 +1163,7 @@ class OneWayIsEnough(DirectBase):
                 with open(self.mark(), "w"):
                     pass
                 continue
+            self.assertIsNone(sl._outside_file())
             self.assertFalse(sl.phone_outside())
             self.assertEqual(sl.outside_turn_off("the test")[1], "")
             with open(other) as f:
@@ -1729,19 +1769,21 @@ class Strangers(DirectBase):
         """What the second review measured, with a clock of its own: 60 strangers, 250 connections a second in all."""
         now = [1000.0]
         self.patch("time", mock.Mock(monotonic=lambda: now[0], time=time.time, sleep=lambda s: None))
+        import random
+        rnd = random.Random(1)                                           # nobody asks in step with anybody
         for limits in (sl.DASH_REMOTE_ASKS, sl.PHONE_STRANGERS):
             for many, rate in ((60, 250), (240, 1000)):
-                s, ok, n = sl.Strangers(*limits), 0, 0
+                s, ok, n, served = sl.Strangers(*limits), 0, 0, 0
                 for i in range(rate * 60):
-                    now[0] += 1.0 / rate
-                    s.ok("8.8.%d.7" % (i % many))
-                    if i > rate * 30 and i % rate == 0:                  # once a second, another address nobody saw yet
+                    now[0] += rnd.random() * 2 / rate
+                    got = s.ok("8.8.%d.7" % rnd.randrange(many))
+                    served += bool(got and i > rate * 30)
+                    if i > rate * 30 and rnd.random() < 1.0 / rate:      # about once a second, another address nobody saw
                         n += 1
                         ok += bool(s.ok("9.%d.1.1" % n))
-                self.assertGreaterEqual(ok, n * 24 // 25, (limits, many))
-                self.assertGreaterEqual(n, 25)
-                served = sum(bool(s.ok("8.8.%d.7" % (i % many))) for i in range(rate * 4))
-                self.assertLess(served, 700)                             # and strangers still get only so much in all
+                self.assertGreater(n, 15)
+                self.assertGreaterEqual(ok, n * 24 / 25, (limits, many, ok, n))
+                self.assertLess(served / 30.0, limits[1][0] * 1.2)       # and strangers get only so much in all
 
     def test_addresses_that_showed_a_key_are_kept_across_a_restart_as_hashes(self):
         S = sl.Strangers
