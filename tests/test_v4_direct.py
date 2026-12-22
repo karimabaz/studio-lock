@@ -575,6 +575,10 @@ class Kept(DirectBase):
         n = len(r.asked)
         self.assertTrue(self.until(lambda: len(r.asked) > n, 15))
         self.assertTrue(self.until(lambda: sl.direct_now("web"), 15))
+        n = len(r.asked)
+        self.access.routes["web"]["net"]["me6"] = "2606:4700::7"         # only its IPv6 address changed (they often do)
+        time.sleep(1.5)
+        self.assertEqual(len(r.asked), n)                                # what works over IPv4 stays as it is
 
     def test_off_and_stopping_take_it_back(self):
         r = self.router("pcp")
@@ -734,6 +738,8 @@ class Page(DirectBase):
         page = sl.DASHBOARD_HTML
         box = page[page.index('id="out-box"'):page.index('id="web-qr-box"')]
         self.assertNotIn("<input", box)
+        self.assertIn('aria-labelledby="out-l out-w out-d"', box)        # a screen reader reads the advice with the switch
+        self.assertIn('x.id !== "out" &&', page)                         # its tip opens above, never over the advice
         self.assertNotIn("isn't encrypted", page)                        # the sentence comes from one place
         self.assertEqual(sl.OUTSIDE_LABEL, "Connect directly over the internet (owner's switch)")
 

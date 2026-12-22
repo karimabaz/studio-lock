@@ -25419,7 +25419,7 @@ def revert_check():
 #   - It listens on every interface but answers only addresses of the person's own networks (private, link-local,
 #     loopback, unique local including Tailscale's fd7a:115c:a1e0::/48, 100.64.0.0/10 only when this computer runs
 #     Tailscale, and up to 16 non-public ranges the person adds to config.json as "phone": {"networks": [...]});
-#     anyone else's connection is closed before a byte is read.
+#     anyone else's connection is closed before a byte is read, unless the owner's switch is on (phone_outside).
 #   - Limits: 32 connections in their handshake (8 per address; when full the oldest of the busiest address makes
 #     room), 3 seconds to finish it, 8 finished connections (4 per address), 120 idle seconds, 16 KB per request,
 #     20 requests at once then 1 a second, an address with 10 failed handshakes in a minute refused for a minute
@@ -25689,7 +25689,8 @@ PHONE_TAILSCALE = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 PHONE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 PHONE_PAIR_RE = re.compile(r"^[0-9a-f]{16}$")
 PHONE_OFF_TEXT = "Phone link is off"
-PHONE_WEB_PORT = 47824                    # the page for a phone's own browser, on the private overlay network only
+PHONE_WEB_PORT = 47824                    # the page for a phone's own browser, on the private overlay network only (unless
+#                                           the owner's switch is on: phone_outside)
 PHONE_WEB_PAIR_SECONDS = 300              # a pairing code in the link works once, for 5 minutes
 PHONE_WEB_MAX = 16                        # phones paired this way
 PHONE_WEB_ANY = ("0.0.0.0", "::")          # only with the owner's switch on (phone_outside)
@@ -26085,7 +26086,7 @@ class PhoneHost:
         """Act on phones.json: listen while on, close when off, end a forgotten phone's connection (it is told,
         then closed; closed at once if it doesn't go within 2 seconds), and close a pairing that ran out."""
         self.load_state()
-        DIRECT.look(self)
+        DIRECT.look(self, self.outside)
         pa = self.state["pairing"]
         if pa and time.time() >= pa["expires"] + (35 if pa["used"] else 0):   # a used code's phone may finish
             phone_close_pairing(pa["id"])
@@ -27037,7 +27038,8 @@ def phone_web_view():
             "line": "See this page in your phone's browser, no app, over a direct connection to this computer." if direct
             else "See this page in your phone's browser, no app. It needs Tailscale on this computer and your phone "
                  "(one-time setup; click to see how)." if not addrs else
-            "Your paired phones open this page over your private Tailscale network (%s). Studio Lock listens there only." % addrs[0] if d["browsers"] else
+            "Your paired phones open this page over your private Tailscale network (%s). Studio Lock listens there only." %
+            addrs[0] if d["browsers"] else
             "See this page in your phone's browser, no app, over your private Tailscale network. Studio Lock listens "
             "there only after you click.",
             "direct": {"on": st != "off", "state": st, "label": OUTSIDE_LABEL, "says": OUTSIDE_SAYS,
@@ -27864,9 +27866,9 @@ class DirectAccess:
         self.users, self.lock, self.wake = set(), threading.Lock(), threading.Event()
         self.thread, self.fd, self.routes, self.at = None, None, {}, {}
 
-    def look(self, user):
-        """A phone listener calls this about once a second while it runs."""
-        on = phone_outside()
+    def look(self, user, on=None):
+        """A phone listener calls this every few seconds while it runs (`on`: the switch, when it just read it)."""
+        on = phone_outside() if on is None else on
         with self.lock:
             self.users.add(id(user))
             if on and not (self.thread and self.thread.is_alive()):
@@ -27951,7 +27953,8 @@ class DirectAccess:
         if not r and asked > at.get("asked", 0):
             at["next"] = 0.0                            # the person waits for a code: look now
         at["asked"] = max(asked, at.get("asked", 0))
-        if r and (r["inner"] != port or r["net"] != net):   # another network, or another port
+        need = {"igd6": ("gw", "me", "me6"), "pcp6": ("gw6", "me6")}.get(r["how"], ("gw", "me")) if r else ()
+        if r and (r["inner"] != port or any(r["net"].get(k) != net.get(k) for k in need)):   # another network or port
             direct_close(r)
             r = self.routes[kind] = None
             at["next"] = 0.0
@@ -35941,7 +35944,7 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
         <h3>Open on your phone</h3>
         <p id="web-line">See this page in your phone's browser, no app. Studio Lock opens nothing for it until you click.</p>
         <div class="split"><button type="button" class="btn primary" id="web-open" data-tip="Shows a code to scan with your phone's camera. Each code works once, and a fresh one appears by itself while this is open. A Studio Lock box on your screen asks you first.">Open on your phone</button></div>
-        <div class="out" id="out-box" hidden><div class="swrow"><span id="out-l"></span><b id="out-w"></b><button type="button" class="sw" role="switch" id="out" aria-checked="false" aria-labelledby="out-l out-w" aria-describedby="out-d" data-tip="On asks you with a Studio Lock box on your screen. Off works at once."></button></div><p id="out-d"></p><p class="note" id="out-n" role="status" aria-live="polite"></p></div>
+        <div class="out" id="out-box" hidden><div class="swrow"><span id="out-l"></span><b id="out-w"></b><button type="button" class="sw" role="switch" id="out" aria-checked="false" aria-labelledby="out-l out-w out-d" data-tip="On asks you with a Studio Lock box on your screen. Off works at once."></button></div><p id="out-d"></p><p class="note" id="out-n" role="status" aria-live="polite"></p></div>
         <p class="note" id="web-msg" role="status" aria-live="polite"></p>
         <div class="qrbox" id="web-qr-box" hidden><canvas id="web-qr" width="0" height="0" aria-label="QR code to scan with your phone's camera"></canvas><p class="note" id="web-step"></p><div id="web-link"></div><button type="button" class="btn" id="web-close" data-tip="Close this and end its code now.">Close</button></div>
         <ul class="rows" id="web-phones"></ul>
@@ -36094,7 +36097,7 @@ function tips() {
 function showTip(x) {
   (x.closest("dialog[open]") || document.body).append(TIP);
   TIP.textContent = x.dataset.tip; TIP.hidden = false;
-  const r = x.getBoundingClientRect(), t = TIP.getBoundingClientRect(), below = r.bottom + 8 + t.height < innerHeight;
+  const r = x.getBoundingClientRect(), t = TIP.getBoundingClientRect(), below = x.id !== "out" && r.bottom + 8 + t.height < innerHeight;
   TIP.style.left = Math.max(8, Math.min(innerWidth - t.width - 8, r.left + r.width / 2 - t.width / 2)) + "px";
   TIP.style.top = (below ? r.bottom + 8 : Math.max(8, r.top - t.height - 8)) + "px";
 }
