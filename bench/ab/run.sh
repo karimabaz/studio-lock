@@ -1,5 +1,5 @@
 #!/bin/sh
-# The whole A/B benchmark on this computer, in one command (Linux on x86-64, about 100 minutes and 20 GB of disk):
+# The whole A/B benchmark on this computer, in one command (Linux on x86-64, about 2 hours and 20 GB of disk):
 #   sh bench/ab/run.sh            one machine's worth: two pairs of each comparison
 #   sh bench/ab/run.sh --learn    first make this computer's own learned history (about 40 minutes more); use it when
 #                                 this isn't a 4-core, 16 GB machine like the one the kept history came from
