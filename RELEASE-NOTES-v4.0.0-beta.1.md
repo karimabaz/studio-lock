@@ -19,7 +19,7 @@ One file, nothing to install beyond Python 3.8 or newer, no account, no telemetr
 Studio Lock 3 holds back a quarter of the cores and memory and admits jobs by adding up bookings. That held jobs back
 while memory sat free. Version 4's rules are on for every agent by default, and they set nothing aside:
 
-- **You come first: agent jobs run at lower priority** (below normal on Windows, nice 5 on Mac and Linux), so your own
+- **You come first: agent jobs run at lower priority** (below normal on Windows, nice 10 on Mac and Linux), so your own
   apps get the processor the moment they need it.
 - **A job starts when measured free memory stays above a floor**: 10% of the computer's memory or 4 GB, whichever is
   larger (60% of the memory on computers under about 7 GB), plus a margin when free memory is falling fast. On Windows

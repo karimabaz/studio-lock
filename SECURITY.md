@@ -180,7 +180,10 @@ browser isn't encrypted. Phone link (B7 Launcher) stays encrypted either way.
   between your phone and your computer (a cafe's Wi-Fi, the mobile provider, the internet providers, anyone on your
   own Wi-Fi) can read what the page shows, copy that phone's key, or change the page on its way.
 - Someone with a copied key **sees** what that phone sees: project and job names, which agents and models run, times, waits,
-  failures, recommendations and history, this computer's name, size and load. Folder paths (they name your user) are taken out on this connection.
+  failures, recommendations and history, this computer's name, size and load. Folder paths and your user name on this computer
+  are taken out on this connection as far as Studio Lock can recognize them, however they are written. It can't recognize
+  everything: a project named after its folder keeps its name, a user name that is an ordinary word ("dev", "admin") goes
+  only as part of a path, and a name in ordinary text ("Jane's build") stays.
 - Someone with a copied key **can** reorder the line, switch to "I'm using it" or "Pause new jobs" (your agents then wait until
   you switch back at the computer), and remove that phone. They can't start a look at your disk, give agents more
   room, break the glass, change settings, pair another phone, run anything or read files.
@@ -199,29 +202,43 @@ browser isn't encrypted. Phone link (B7 Launcher) stays encrypted either way.
   home address gets the same answer as any other wrong one. A program on this computer is refused, as before, unless
   your router sends its request back in as if it came from outside; it still has no key and no code.
 - Strangers have shares, so they can't use up a phone's. For the browser page: 2 new connections a second for one address (30
-  at once), 4 times that for its whole block (an IPv4 /24; a home's IPv6 /48), 60 a second for all of them, 128 open at once,
-  each closed after 10 seconds however slowly it sends. For Phone link: 1 a second for one address (20 at once), 40 for all.
-  An address that showed a paired phone's key in the last week has a share of its own.
-- What a flood can still do: a phone on an address Studio Lock hasn't seen lately can be slowed or kept out by strangers
-  from very many networks at once. Above roughly 3,000 connections a second (measured on a test network) Studio Lock
-  answers no faster, to keep its own work to about a third of one core at a low priority, so phones wait or fail. And
-  enough traffic fills your internet line, which nothing on this computer can prevent.
+  at once), 4 times that for its whole block (an IPv4 /24; a home's IPv6 /48), 150 a second for all of them, 128 open at once,
+  each closed after 10 seconds however slowly it sends. For Phone link: 1 a second for one address (20 at once), 100 for all.
+  An address's first 12 connections have room of their own (100 a second for all new addresses), so a phone on a new address
+  gets in while others keep asking; the later ones leave room for those who come for the first time. An address that showed a paired phone's key in the last week has a share of its own; the
+  list is kept across a restart, as keyed hashes, never the addresses, and is emptied when the switch goes off.
+- What a flood does, measured on a test network: with 60 strangers' networks opening 250 connections a second in all, and with
+  240 opening 1,000, a phone on an address never seen before got in at least 24 times of 25 from the first second on, on the page and on
+  Phone link, and Studio Lock used up to about 45% of one core, at a low priority. Above roughly 3,000 connections a second it answers
+  no faster, to spare your processor, so phones wait or fail. Thousands of networks at once can use up the room of new
+  addresses too: then only a phone on an address seen in the last week gets in. And enough traffic fills your internet line,
+  which nothing on this computer can prevent.
 
 **Who can turn it on and off**
 
 - On: only you, with its own Yes in a Studio Lock box that names your page's two words. That Yes never comes with any other
   permission, and it also shows the first code. There is no command, setting, environment variable, config entry or MCP
   tool that turns it on, and a paired phone can't.
-- Off: anyone, at once, on the page or with `studio_lock phone direct off`. It waits for nothing: a small marker file says
-  off before anything else is written. Connections from outside are closed and the router is asked to close the port; if it
-  doesn't confirm, the page and the command say so, with the time the port closes by itself. Break the glass and Undo setup
-  turn it off too, and Restore never turns it back on.
-- Each turn-on has its own random number, in phones.json (signed with person.key) and in that marker. It is on only while both
-  name the same one and the marker is the very file that was written then. An edited file, a missing key, or an old copy of either
-  or both files put back reads as off.
+- Off: anyone, at once, on the page or with `studio_lock phone direct off`. On needs every proof below to be good; off needs one
+  way to work. It tries them all, each by itself: writing down that this turn-on is over (in two places), making the
+  marker another file, emptying it, replacing it, and taking the turn-on out of phones.json. So a locked or damaged file, a full disk, a
+  folder that can't be written, or a program that holds one of these files open doesn't keep it on. Then Studio Lock reads the
+  files again. If they still say on, it says "It is still on" and why, on the page and in the terminal (which then ends with
+  an error), and keeps trying while it runs.
+- Connections from outside are closed and the router is asked to close the port; if it doesn't confirm, the page and the
+  command say so, with the time the port closes by itself. Break the glass and Undo setup turn it off too, and Restore never
+  turns it back on.
+- Each turn-on has its own random number, in phones.json (signed with person.key) and in a small marker file. It is on only while both
+  name the same one, the marker is the very file that was written then, unchanged since (the system's own change time says so,
+  on Windows too), and nothing says that this turn-on is over. An edited, damaged or unreadable file, a missing key, or an old
+  copy of any of these files put back reads as off. On Windows it can't be turned on where the drive doesn't say when a
+  file last changed (FAT drives).
+- One old copy does count: a whole drive put back from an image or a snapshot taken while the switch was on brings everything back
+  as it was, this switch too. After restoring one, look at the switch and turn it off if you don't want it.
+- If it goes off by itself because one of those files was changed, one line in audit.jsonl and one on the page say so.
 - It belongs to the network you turned it on in (your router's hardware address, kept as a keyed hash). On any other network, a
   laptop's for example, it stays "Not connected" and that router is never asked for anything. The same goes for a new router
-  at home: turn it off and on once.
+  at home. The page says so in one line: turn it off and on to use it there.
 - On, off and a changed public address each leave one line in audit.jsonl, without the address. If Studio Lock ever sees it on
   without a Yes in that log, it writes that down too.
 - **What a program running as you can still do:** the same-user limit above holds here too. A program made for it could read

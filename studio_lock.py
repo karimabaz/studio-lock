@@ -5582,16 +5582,21 @@ def _codex_settings(here):
     return {"model": out.get("model"), "effort": out.get("model_reasoning_effort")}
 
 
-MODEL_PLAIN = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[ ._-][A-Za-z0-9]+){0,9}(?:@\d{8})?(?::\d{1,2})?$")
+MODEL_MAKERS = ("ai21|alibaba|amazon|anthropic|bytedance|cohere|deepseek|deepseek-ai|gemini|github-copilot|google|groq|ibm-granite|"
+                "llama|lmstudio|meta|meta-llama|microsoft|minimax|mistral|mistralai|moonshotai|nvidia|ollama|openai|"
+                "openrouter|qwen|vertex_ai|x-ai|xai|z-ai|zai-org")   # what may stand before a slash: never an account's name
+MODEL_PLAIN = re.compile(r"^(?:(?:%s)/){0,2}[A-Za-z][A-Za-z0-9]*(?:[ ._-][A-Za-z0-9]+){0,9}(?: \([A-Za-z][A-Za-z ]{0,19}\))?"
+                         r"(?:@\d{8})?(?::(?:\d{1,2}|latest|free|thinking|(?:e?\d{1,4}(?:\.\d)?[bm])(?:[._-][A-Za-z0-9]+){0,6}))?$"
+                         % MODEL_MAKERS, re.I)
 EFFORT_PLAIN = re.compile(r"^[A-Za-z][A-Za-z _-]{0,39}$")
 
 
 def plain_model(v):
     """A model's plain name (claude-opus-5-6, Gemini 3 Pro, us.anthropic.claude-sonnet-4-5-20250929-v1:0), or None. A cloud
-    provider's address for one holds the account or project it belongs to, so nothing else is ever kept: no slashes, no
-    long numbers, nothing that isn't a name."""
+    provider's address for one holds the account or project it belongs to, so nothing else is ever kept: before a slash only
+    a model maker's name (anthropic/claude-opus-5-6), no long numbers, nothing that isn't a name."""
     v = re.sub(r"\[1m\]$", "", v.strip()) if isinstance(v, str) else ""
-    return v if len(v) <= 64 and MODEL_PLAIN.match(v) and not re.search(r"\d{9}", v) and agent_value(v) == v[:40].strip() \
+    return v if len(v) <= 64 and MODEL_PLAIN.match(v) and not re.search(r"\d{9}|(?:\d[ ._-]?){12}", v) and agent_value(v) == v[:40].strip() \
         else None
 
 
@@ -9280,7 +9285,7 @@ def claw_change(op):
 def phones_closed(by, why):
     """Closes this computer to phones: the owner's switch, Phone link, the page for phones' browsers and every open code.
     Paired phones are kept; a new code or Phone link on opens it again. True when something was open."""
-    was = phone_outside_set(False, by=by, why=why)
+    was, still = outside_turn_off(by, why)
     if not os.path.lexists(person_path("phones.json")):
         return was
 
@@ -9290,10 +9295,16 @@ def phones_closed(by, why):
         if d["browsers"]:
             d["web_off"] = True
         return open_
-    if change_phones(go):
-        log_event("phone", action="closed_all", by=by, why=why)
-        audit("phone", "closed to phones: Phone link and the phone page off (%s)" % why, by=by)
-        was = True
+    try:
+        if change_phones(go):
+            log_event("phone", action="closed_all", by=by, why=why)
+            audit("phone", "closed to phones: Phone link and the phone page off (%s)" % why, by=by)
+            was = True
+    except (OSError, BoardError):
+        if not still:
+            raise
+    if still:
+        raise StillOn(still)
     return was
 
 
@@ -10305,7 +10316,8 @@ DASH_REMOTE_STRANGERS = 128      # with the owner's switch on: open connections 
 DASH_REMOTE_PER_ADDRESS = 8      # phone's key, in all and for one address (more for the block it is in, class Strangers);
 DASH_REMOTE_SECONDS = 10.0       # when full, the oldest of the busiest block makes room. One that hasn't shown a key by
 #                                  then is closed, however slowly it sends
-DASH_REMOTE_ASKS = (2.0, 30), (60.0, 200)   # new connections a second (and at once) for one such address, and for all
+DASH_REMOTE_ASKS = (2.0, 30), (150.0, 300), (100.0, 300)   # new connections a second (and at once) for one such address,
+#                                  for all of them, and for the first ones of new addresses (class Strangers)
 DASH_REMOTE_GET = ("/", "/index.html", "/api/status", "/api/history", "/api/why", "/api/log", "/api/details",
                    "/api/insights", "/api/cleanup", "/api/settings", "/api/alive", "/api/web/me")
 DASH_REMOTE_POST = ("/api/mode", "/api/order", "/api/web/pair", "/api/web/forget")
@@ -10326,7 +10338,78 @@ REORDER_NO_SCREEN = ("No Studio Lock box can open on this computer's screen (no 
                      "SSH). To reorder, run this in your own terminal; it asks you to type the words its page shows:")
 
 
-FOLDER_IN_TEXT = re.compile(r"(?:(?<![A-Za-z])[A-Za-z]:[\\/](?!/)|\\\\[^\\\s]+\\|(?<!\S)~[\\/]|(?<![\w/.:)])/(?=[^\s/]+/))[^\"'<>|*?\r\n,;()]*")
+# A folder of this computer's in a text, however it is written. How it starts: a drive, a share, file:, ~, a variable, ..,
+# a slash that starts a word (also right after a flag: -I/x/y, tar -C/x/y; and after a colon: data:/x/y), one written as
+# %2F, or a web address of a kind that names folders (ssh:, smb:). A web route (GET /api/v1/users) is none. Then every
+# part that ends in a slash, whatever is in its name, up to a quote, the next flag, command or web address. Then the last part,
+# with its spaces; a person's own folder (Users\NAME, home/NAME) with its commas and apostrophes too.
+_NAME_END = r"(?!\s+(?:&&|\|\||--?\w|\w+://)|;\s|&&)"
+_USERS = r"(?:Users|home|Documents and Settings)[\\/]+"
+FOLDER_IN_TEXT = re.compile(
+    r"(?:file:[\\/]+|[A-Za-z]:\\|(?:(?<![A-Za-z])|(?<=[\s\"'=]-[A-Za-z])|(?<=^-[A-Za-z]))[A-Za-z]:(?:/(?!/)|(?=[^\s\\/:]+\\))"
+    r"|(?<!\\)\\\\+[^\\\s]+\\|(?<![\w:/\\])//(?=[^\s/]+/)|(?<![\w~])~(?:[A-Za-z][\w.-]*)?[\\/]"
+    r"|(?:%\w+%|\$\{?(?:env:)?[A-Za-z_]\w*\}?)[\\/]|(?<![\w.])\.\.[\\/]"
+    r"|\b(?:ssh|sftp|scp|ftps?|smb|cifs|nfs|afp|rsync|davs?)://"
+    r"|(?:(?<![\w%])[A-Za-z](?::|%3A)(?:%2F|%5C)|(?:(?<!\w)|(?<=%3A))(?:%2F(?!%2F)|%5C%5C))(?=[^\s%]+%(?:2F|5C))"
+    r"|(?:(?<![\w/.)])|(?<=[\s\"'=]-[A-Za-z])|(?<=^-[A-Za-z]))/"
+    r"(?:(?=(?:Users|home|mnt|media|Volumes)/)|(?!api/)(?<!(?-i:GET) /)(?<!(?-i:PUT) /)(?<!(?-i:POST|HEAD) /)(?<!(?-i:PATCH) /)"
+    r"(?<!(?-i:DELETE) /)(?<!(?-i:OPTIONS) /)(?=[^\s/]+/)))"
+    r"(?:(?:" + _NAME_END + r"[^\"<>|*?\r\n\\/])*[\\/]+)*"
+    r"(?:(?<=[\\/])(?:(?<=Users[\\/])|(?<=home[\\/])|(?<=Settings[\\/]))(?:" + _NAME_END + r"[^\"<>|*?\r\n\\/])*"
+    r"|(?:" + _NAME_END + r"[^\"'<>|*?\r\n,;()\\/])*)"
+    # and one folder alone at the top (/secretfolder), as one word
+    r"|(?:(?<=^)|(?<=[\s\"'=\[({]))/(?!(?:and|or|api|day|week|month|year|hour|min|sec)\b)(?<!\d /)(?<!(?-i:GET) /)(?<!(?-i:PUT) /)"
+    r"(?<!(?-i:POST|HEAD) /)(?<!(?-i:PATCH) /)(?<!(?-i:DELETE) /)(?<!(?-i:OPTIONS) /)\w[\w.-]{2,}(?![\w/\\])", re.I)
+FOLDER_FIELDS = ("cwd", "path", "folder", "dir", "home")   # fields that hold nothing else
+NAMED_BY = ("owners", "projects", "by_owner", "by_project", "jobs", "sizes", "loops")   # fields whose own fields are the person's names
+NAME_FIELDS = ("owner", "owners", "project", "projects", "app", "job", "by", "who", "for", "host", "name")   # and that hold one
+USER_WORDS = frozenset("admin administrator agent app build builder ci claude codex data dev developer docker guest home "
+                       "local main me node nobody owner pc person public python root run runner server service shared "
+                       "studio system temp test tester tmp ubuntu user users vagrant web work you".split())
+
+
+def _who_here():
+    """What names this computer's user in a text: (their home folder, their user name), as patterns, or None."""
+    import getpass
+    home = os.path.expanduser("~")
+    try:
+        names = {getpass.getuser()}
+    except Exception:                                   # (a container's user without a name)
+        names = set()
+    names.add(re.split(r"[\\/]", home.rstrip("\\/"))[-1])
+    names = sorted((n for n in names if len(n) >= 3 and n.lower() not in USER_WORDS), key=len, reverse=True)
+    parts = [re.escape(x) for x in re.split(r"[\\/]+", home.rstrip("\\/"))]
+    return (re.compile(r"[\\/]+".join(parts) + r"(?![\w-])[^\s\"'<>|,;]*", re.I) if len(parts) > 2 else None,
+            re.compile(r"(?<![A-Za-z0-9])(?:%s)(?![A-Za-z0-9]|['\u2019]s\b)" % "|".join(map(re.escape, names)), re.I)
+            if names else None)
+
+
+def no_folders(x, who=None, field=None):
+    """What a phone on a direct connection gets, in the clear: no folder of this computer's and no name of its user, as far as
+    they can be recognized, in the values and in names of fields that are the person's (an owner, a project). The program's
+    own field names and words stay what they are, whatever the user is called: the page needs them."""
+    who = _who_here() if who is None else who
+    if isinstance(x, dict):
+        out = {}
+        for k, v in x.items():
+            k2 = k3 = no_folders(k, (who if field in NAMED_BY else (None, None)), "name") if isinstance(k, str) else k
+            n = 1
+            while k2 in out:                            # two folders stay two
+                n += 1
+                k2 = "%s %d" % (k3, n)
+            out[k2] = "(a folder)" if k in FOLDER_FIELDS and isinstance(v, str) and v else \
+                no_folders(v, who, None if field in NAMED_BY else k)
+        return out
+    if isinstance(x, list):
+        return [no_folders(v, who, field) for v in x]
+    if not isinstance(x, str):
+        return x
+    if "/" in x or "\\" in x or "%" in x:
+        x = FOLDER_IN_TEXT.sub("(a folder)", x)
+        x = who[0].sub("(a folder)", x) if who[0] else x
+    if who[1] is None or field is not None and field not in NAME_FIELDS and re.match(r"\w+$", x):
+        return x                                        # (one word in another field: the program's own, "normal", "test")
+    return who[1].sub("you", x)
 
 
 def phone_web_words(v):
@@ -10422,14 +10505,6 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
     def origins(ip=None):
         return {"http://" + h for h in names(ip)} if strict else origin_ok
 
-    def no_paths(x):
-        """What a phone on a direct connection gets: no folder of this computer's (a path names its user)."""
-        if isinstance(x, dict):
-            return {k: no_paths(v) for k, v in x.items()}
-        if isinstance(x, list):
-            return [no_paths(v) for v in x]
-        return FOLDER_IN_TEXT.sub("(a folder)", x) if isinstance(x, str) and ("/" in x or "\\" in x) else x
-
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 15                                    # a client that stops sending is let go
 
@@ -10478,8 +10553,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
 
         def send(self, code, body, kind="application/json; charset=utf-8"):
             self.drain()
-            if code == 200 and kind.startswith("application/json") and self.direct():
-                body = json.dumps(no_paths(json.loads(body)))
+            if kind.startswith("application/json") and self.direct():   # (an error can name a file too)
+                body = json.dumps(no_folders(json.loads(body)))
             data = body.encode("utf-8") if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("content-type", kind)
@@ -10751,10 +10826,11 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     _shortcut_hidden((w, True))
                 return self.send(200, '{"done":"hidden"}')
             if self.path == "/api/phone/outside/off":   # the owner's switch off asks for less: anyone may
-                phone_outside_set(False, by="the dashboard")
+                still = outside_turn_off("the dashboard")[1]
                 if web is not None:
                     web.poke()
-                return self.send(200, '{"on":false}')
+                return self.send(409, json.dumps({"error": "still_on", "text": still})) if still else \
+                    self.send(200, '{"on":false}')
             if self.path == "/api/phone/web/forget":    # removing a phone asks for less, so the page may
                 gone = body.get("device") if isinstance(body, dict) else None
                 if not (isinstance(gone, str) and PHONE_ID_RE.match(gone)):
@@ -10998,7 +11074,6 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 try:
                     phone_outside_set(True, by="the person, confirmed on screen", seen=seen)
                 except (BoardError, OSError) as e:
-                    phone_outside_set(False, by="Studio Lock", why="it couldn't be turned on")
                     return 409, json.dumps({"error": "not_on", "text": "Not turned on: %s." % str(e).rstrip(".")})
                 return self.web_open("the person, confirmed on screen")
             ok, text = leftover_stop(body["pid"]) if do == "leftover" else disk_trash(body["path"]) \
@@ -11112,10 +11187,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             """Room for one more connection. Refused before it costs anything when its address, the block it is in or all
             strangers together ask too much. Strangers then make room among themselves (the oldest of a full block goes,
             else the oldest of the busiest one); an address that showed a paired phone's key lately has room of its own.
-            A phone on a new address can still be slowed by a flood from very many networks at once."""
+            A phone on a new address can still be slowed by a flood from thousands of networks at once."""
             if not self.asks.ok(ip):
                 return False
-            known, blocks, out = Strangers.known(ip), Strangers.blocks(ip), None
+            known, blocks, out, turn = Strangers.known(ip), Strangers.blocks(ip), None, self.asks.turn(ip)
             with self.open_lock:
                 rest = [(sk, c) for sk, c in self.open_.items() if not c["key"] and c["known"] == known]
                 if len(self.open_) - len(rest) >= DASH_REMOTE_MAX_CONN + DASH_REMOTE_STRANGERS:
@@ -11126,10 +11201,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     out = min(full, key=lambda x: x[1]["t"])[0]
                 elif len(rest) >= (DASH_REMOTE_MAX_CONN if known else DASH_REMOTE_STRANGERS):
                     n = collections.Counter(c["in"][-1] for _, c in rest)
-                    out = min(rest, key=lambda x: (-n[x[1]["in"][-1]], x[1]["t"]))[0]
+                    out = min(rest, key=lambda x: (-n[x[1]["in"][-1]], -x[1]["turn"], x[1]["t"]))[0]
                 self.open_.pop(out, None)
                 self.open_[request] = {"in": [b for b, _ in blocks], "ip": ip, "known": known, "t": time.monotonic(),
-                                       "key": False}
+                                       "key": False, "turn": turn}
             if out is not None:
                 self.cut(out)
             return True
@@ -11191,6 +11266,8 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                 raise
 
         def process_request_thread(self, request, client_address):
+            if strict:                                  # (only Linux hands a thread's priority on to the ones it starts)
+                low_priority_thread()
             try:
                 super().process_request_thread(request, client_address)
             finally:
@@ -12941,6 +13018,9 @@ def _forward_signals(pid):
             pass
 
 
+JOB_NICE = 10       # Linux and Mac: with 5, crowded jobs left a busy program of the person's half a core (docs/CORES.md)
+
+
 def _job_preexec(own_group=False):
     """POSIX, in the job's process just before it starts: lower priority, the caller's own umask, and (for an agent's
     call) its own process group."""
@@ -12951,7 +13031,7 @@ def _job_preexec(own_group=False):
             os.setpgid(0, 0)
         except OSError:
             pass
-    os.nice(5)
+    os.nice(JOB_NICE)
 
 
 def safe_output():
@@ -14631,30 +14711,26 @@ def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
     """The job's learned memory peak if it ran `width` cores wide, or None: from the most specific match with 3 or
     more runs (as learned_v4), each run's peak scaled by `width` over the width it ran at (its history row's
     "width"; a run recorded without one is taken as run at `old_width`, the width the old rule gives it now: the
-    cores divided by the jobs running), then learned_v4's quantile and margin. Once it has run at least `width` wide,
-    a narrower run counts for no more than the highest peak measured there (docs/CORES.md)."""
+    cores divided by the jobs running), then learned_v4's quantile and margin. Once it has run at least `width` wide
+    twice or more, a narrower run is multiplied up to no more than the highest peak measured there. No run ever counts
+    for less than its own peak (docs/CORES.md)."""
     learn = learned_stats().get("learn", {})
     for key in learn_keys(owner, task_type, job, cmd_key):
         rows = [r for r in learn.get(key, []) if r[0] is not None and len(r) > 9 and r[9]][-10:]
         if len(rows) < 3:                               # only runs that recorded their width: a run without one may
             continue                                    # have run narrower than today's divided width (Dec 18 review)
-        seen = max([float(r[0]) for r in rows if r[9] >= width] or [float("inf")])
-        mems = [min(seen, float(r[0]) * width / float(r[9])) for r in rows]
+        wide = [float(r[0]) for r in rows if r[9] >= width]
+        seen = max(wide) if len(wide) >= 2 else float("inf")   # one run may have had nothing to do
+        mems = [max(float(r[0]), min(seen, float(r[0]) * width / float(r[9]))) for r in rows]
         return max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2)
     return None
 
 
-FIRST_GUESS_SHARE = 0.25        # docs/CORES.md; the memory floor and the memory guard stay the safety net
-
-
 def type_default(task_type, m):
-    """A type's default (cores, memory GB, graphics), scaled down on machines with 16 GB or less; without graphics,
-    at most FIRST_GUESS_SHARE of the memory, so a small computer's first day doesn't run one job at a time."""
+    """A type's default (cores, memory GB, graphics), scaled down on machines with 16 GB or less."""
     cpu, mem, gpu = TYPES.get(task_type, TYPES["other"])
     if m["memory_gb"] <= 16:
         mem = max(1.0, round(mem * m["memory_gb"] / 16, 1))
-    if not gpu:
-        mem = min(mem, max(1.0, round(FIRST_GUESS_SHARE * m["memory_gb"], 1)))
     return cpu, mem, gpu
 
 
@@ -17457,8 +17533,8 @@ def _canon(data):
 # files), they are read where they were; the first Studio Lock process that can make it moves them in, once.
 
 PRIVATE_FILES = ("person.key", "priorities.json", "lockdown.json", "owner-file.json", "phones.json",
-                 "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json",   # they were beside the board
-                 "phone-direct-on.json", "phone-direct.json", "phone-direct-ask.json", "phone-direct.lock", "shortcut-notice.json", "stop-ask.json")
+                 "phones-known.json", "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json",   # they were beside the board
+                 "phone-direct-on.json", "phone-direct-off.json", "phone-direct.json", "phone-direct-ask.json", "phone-direct.lock", "shortcut-notice.json", "stop-ask.json")
 PRIVATE_HOME_FILES = ("dashboard-settings.json", "service-env.json", "service-task.xml")   # they were in the home
 PRIVATE_COPIED = ("mode.json", "config.json", "catalog.json")   # copied: the shared ones stay, and count only where
 #                                                                  they are stricter (mode_now, load_config, tools)
@@ -20045,7 +20121,7 @@ def _read_json(p, default=None):
         with open_regular(p) as f:
             d = json.load(f)
         return d if isinstance(d, dict) else default
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError, MemoryError):   # (damaged on purpose: lists in lists, thousands deep)
         return default
 
 
@@ -24240,10 +24316,10 @@ def disk_items(roots=(), unused_days=30):
 
 # ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
 # Most tools start one worker per processor thread, so five agents' jobs each try to take the whole computer. A gated
-# owner's job gets every core and the operating system shares them (jobs run below normal priority, so the person's
-# apps still come first): tools read these settings once, at start, so a job narrowed by a crowd would keep its few
-# cores after the crowd is gone (docs/CORES.md, Dec 22, 2026). Only a job whose learned peak at full width doesn't fit
-# the memory gets the cores divided by the jobs running. Settings these tools already read by themselves carry the
+# owner's job is sized when it starts, because tools read these settings once: every core when it runs alone, or when
+# its learned peak at that width fits what it booked or the memory free now; otherwise the cores divided by the jobs
+# running (so always for a job never seen before that starts in a crowd: docs/CORES.md). None are kept aside: jobs run
+# below normal priority, so the person's apps still come first. Settings these tools already read by themselves carry the
 # width. Only defaults: a variable the caller set is left
 # alone, the command line is never touched, every setting is shown in the job's own output, and `width off` turns it
 # all off. The make jobserver is one pool for the whole computer: a named pipe (fifo) in Studio Lock's folder on
@@ -24413,7 +24489,7 @@ def job_width(cfg, h, command=None):
     # else this process's logical processors (usable_cores). Full width and the divided width use that one count, so
     # "every core" never means logical processors on one path and physical cores on the other.
     divided = max(1, m["cores"] // n)                   # the cores spread over the jobs running now
-    width, full_by_room = m["cores"], False             # every core; narrower only for memory
+    width, full_by_room = m["cores"], False             # every core, unless its memory isn't known to fit
     if b is not None and divided < m["cores"]:
         fits_full = False
         try:
@@ -24439,15 +24515,12 @@ def job_width(cfg, h, command=None):
 
 
 def width_booked(h, width, old_width):
-    """True when the memory this job was just let in with covers it `width` cores wide: its learned peak at that width
-    (learned_peak_at), or, with nothing learned at all, its booking is the guess for any width. Free memory isn't
-    read a second time: a job that waited for memory starts just as it fits, so a second reading was a coin toss that
-    narrowed some jobs for their whole run. Peaks learned only from runs without a recorded width say nothing about
-    this width: False."""
+    """True when the memory this job was just let in with covers its learned peak at `width` cores (learned_peak_at).
+    Free memory isn't read a second time for it: a job that waited for memory starts just as it fits, so a second
+    reading was a coin toss that narrowed some jobs for their whole run. Nothing learned: False, whatever its agent
+    claimed. A guess is no proof that every core fits, so a first-time job in a crowd is still divided (docs/CORES.md)."""
     need = learned_peak_at(h.get("owner"), h.get("type"), h.get("job"), h.get("cmd_key"), width, old_width)
-    if need is None:
-        return learned_v4(h.get("owner"), h.get("type"), h.get("job"), h.get("cmd_key")) is None
-    return need <= float(h.get("mem_gb") or 0) + 1e-9
+    return need is not None and need <= float(h.get("mem_gb") or 0) + 1e-9
 
 
 def width_room_fits(m, b, h, width, old_width):
@@ -24643,6 +24716,8 @@ GUARD_TICK_SECONDS = 2
 GUARD_BUCKET_SECONDS = 15
 GUARD_RESUME_SECONDS = 30
 GUARD_RESUME_GAP_SECONDS = 20
+GUARD_ALONE_SECONDS = 120       # nothing runs and only paused jobs are left: one goes on after this long, short
+GUARD_ALONE_MAX_SECONDS = 600   # memory or not (twice as long each time it was paused, at most the second number)
 GUARD_EFFECT_SECONDS = 45       # after a pause, the next waits this long: paging a paused job out takes a while
 RUNAWAY_PROCS = 200
 COMMIT_WHY = "the system's commit limit is almost full"
@@ -25034,6 +25109,17 @@ def _guard_tick(force, startup, cfg, own=False):
         notify("Memory is critically short (%s). New jobs wait.%s" % (why, " Growing fastest: %s's %s (+%.1f GB a "
                "minute)." % (g["owner"], g["job"], g["gb_per_min"]) if g else ""))
     marks, keep, paused, wrote = [], [], {x["hold"] for x in items}, False
+    # Paused jobs keep their memory, so with every job paused memory may never come back and nothing would ever end.
+    # Then one paused job goes on, short memory or not (never in "ask": there the person decides).
+    runs = {h["id"] for h in holds if h["id"] not in paused and trees[h["id"]][-1][1]}
+    stuck = [x for x in items if x.get("kind") == "memory" and x.get("host") in (None, host) and not item_ended(x, t)
+             and not (x.get("ask") and mode == "ask")] if not runs else []
+    st["alone_since"] = min(_num(st.get("alone_since")) or tnow, tnow) if stuck else None
+    goes = min(stuck, key=lambda x: (bool(x.get("runaway")), int(x.get("n") or 1),
+                                     -LEVELS.index(x.get("level") or "normal"), x.get("time") or ""), default=None)
+    if goes and tnow - st["alone_since"] < min(GUARD_ALONE_MAX_SECONDS,
+                                               GUARD_ALONE_SECONDS * 2 ** min(9, int(goes.get("n") or 1) - 1)):
+        goes = None
     live = {wait_key(h) for h in b["holds"]} | {wait_key(q) for q in b["queue"] if active(q)}
     for x in sorted(items, key=lambda x: (-LEVELS.index(x.get("level") or "normal"), x.get("time") or "")):
         if x.get("host") not in (None, host):
@@ -25044,7 +25130,7 @@ def _guard_tick(force, startup, cfg, own=False):
             continue
         if x["kind"] == "priority":
             need = x.get("for") in live
-        elif mode == "off":
+        elif mode == "off" or x is goes:
             need = False
         elif (x.get("ask") and mode == "ask") or level != "normal":    # back to auto: ask-paused ones resume
             need = True
@@ -25058,8 +25144,12 @@ def _guard_tick(force, startup, cfg, own=False):
             continue
         if x["kind"] == "memory":
             st["resumed"] = tnow
+        if x is goes:
+            st["last_pause"], st["alone_since"] = tnow, None    # it gets time to go on before the next pause
         marks.append((x, None))
-        text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "memory is back to normal" if x["kind"] == "memory"
+        text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "every job left was paused, so this one goes on"
+                                         if x is goes else
+                                         "memory is back to normal" if x["kind"] == "memory"
                                           else "the urgent job it made room for is done")
         audit("resume", text, owner=x["owner"], job=x["job"], ticket=x.get("ticket"))
         mb, _ = avail_mb()
@@ -25073,7 +25163,9 @@ def _guard_tick(force, startup, cfg, own=False):
             fast and level != "normal" and not commit_only)):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
                  if h["id"] not in paused and h["id"] not in guard_allowed()]            # job that grows
-        if cands:
+        if paused and not fast and len(runs) < 2:
+            cands = []                                  # the last job still running: pausing it would leave only
+        if cands:                                       # paused jobs, and none would ever end and give memory back
             routed = intake_routing_on(cfg, pr)         # --pausable no: another job is paused first (still never
             v = guard_pick(cands, lambda h: growth(h["id"])[0], pr, routed)   # stopped); off: only written down
             if not routed:
@@ -25095,6 +25187,8 @@ def _guard_tick(force, startup, cfg, own=False):
                 if x:
                     n = st.setdefault("pauses", {})
                     n[v["id"]] = x["n"] = int(n.get(v["id"]) or 0) + 1       # paused again: it waits longer to resume
+                    if v in fast:
+                        x["runaway"] = True             # of several paused jobs, never the first to go on
                     st["pauses"] = {k: c for k, c in n.items() if k in {h["id"] for h in b["holds"]}}
                     st["last_pause"] = tnow
                     keep.append(x)
@@ -25399,16 +25493,17 @@ def break_glass(confirmed=None):
     if not ok:
         print("studio_lock: the glass is intact: %s." % why)
         return 1
-    try:
-        phone_outside_set(False, by="the person", why="break the glass")   # Restore doesn't turn it back on
-    except OSError as e:                                # (a broken glass counts as off by itself, and restore tries again)
-        log_event("phone_error", where="off", why=type(e).__name__)
+    still = outside_turn_off("the person", "break the glass")[1]   # Restore doesn't turn it back on
     prev = lockdown()                                   # broken twice: the person's own mode from before stays
     before = (prev or {}).get("mode_before") or mode_now()
     if before.get("by") == "break the glass":
         before = {"mode": "normal", "set": None, "until": None}
-    write_json(person_path("lockdown.json"), {"since": (prev or {}).get("since") or iso(), "by": "the person",
-                                              "mode_before": before})
+    open_ = ""
+    try:
+        write_json(person_path("lockdown.json"), {"since": (prev or {}).get("since") or iso(), "by": "the person",
+                                                  "mode_before": before})
+    except OSError as e:                                # what runs is stopped all the same
+        open_ = "" if prev else "%s: %s" % (person_path("lockdown.json"), e.strerror or type(e).__name__)
     failed = []
     set_mode("paused", by="break the glass", failed=failed)     # v3 and the kit honor this; v4 reads lockdown.json
     t = {}
@@ -25440,7 +25535,7 @@ def break_glass(confirmed=None):
         try:
             with BoardLock(person_path("guard.lock"), wait=90):
                 write_json(person_path("paused.json"), {"items": []})
-        except BoardError:
+        except (BoardError, OSError):
             pass                                        # the guard drops them by itself once their processes end
     for tk in live:
         if t or tk.get("state") == "waiting":           # a running one is stopped only once its processes are seen
@@ -25497,17 +25592,26 @@ def break_glass(confirmed=None):
               "break-glass` again in a moment." % ", ".join("%s's %r" % (shown_owner(h.get("owner")), h.get("job"))
                                                             for h in wsl[:8]))
     for p, e in failed:
-        print("studio_lock: the switch in %s couldn't be written (%s); Studio Lock 4 is still locked down, but "
-              "whatever reads only that file doesn't see the pause." % (p, e))
+        print("studio_lock: the switch in %s couldn't be written (%s)%s." % (p, e, "" if open_ else "; Studio Lock 4 is "
+              "still locked down, but whatever reads only that file doesn't see the pause"))
     if not owner_file():
         print("studio_lock: the internal kit's owner file isn't known here, so only Studio Lock 3 and 4 see the "
               "pause. If you use the kit, run this once from a shell where STUDIO_LOCK_OWNER_FILE is set.")
     left = [h for h in keep if h.get("via") == "claim" and not h.get("stand_in")]
-    print("studio_lock: *crash* Glass broken. Stopped %d job%s, cleared %d waiting, and nothing new starts.%s The "
-          "computer is all yours. When you're ready: `studio_lock restore`." % (
-              len(stopped), "" if len(stopped) == 1 else "s", cleared,
+    print("studio_lock: *crash* Glass broken. Stopped %d job%s, cleared %d waiting%s.%s%s" % (
+              len(stopped), "" if len(stopped) == 1 else "s", cleared, "" if open_ else ", and nothing new starts",
               " Left alone (not started by Studio Lock): %s." % ", ".join(
-                  "%s's %r" % (shown_owner(h.get("owner")), h.get("job")) for h in left[:5]) if left else ""))
+                  "%s's %r" % (shown_owner(h.get("owner")), h.get("job")) for h in left[:5]) if left else "",
+              "" if open_ else " The computer is all yours. When you're ready: `studio_lock restore`."))
+    if open_:
+        print("studio_lock: But new jobs can still start: the lockdown couldn't be written (%s)." % open_)
+        if still:
+            print("studio_lock: And the direct connection over the internet: %s" % still)
+        return 1
+    if still:                                           # (while the glass is broken nothing answers, whatever the files say)
+        print("studio_lock: But the direct connection over the internet couldn't be turned off for good, so only the "
+              "broken glass keeps it closed now. %s" % still)
+        return 1
     return 0
 
 
@@ -25521,7 +25625,7 @@ def restore(confirmed=None):
     if not ok:
         print("studio_lock: still locked down: %s." % why)
         return 1
-    phone_outside_set(False, by="the person", why="restore")   # whatever happened to it meanwhile: only a new Yes
+    still = outside_turn_off("the person", "restore")[1]   # whatever happened to it meanwhile: only a new Yes
     before = (lockdown() or {}).get("mode_before") or {}
     if before.get("by") == "break the glass":           # never the pause the glass itself set
         before = {}
@@ -25549,6 +25653,9 @@ def restore(confirmed=None):
     audit("restore", "restored after breaking the glass: agents may book again", by="the person")
     log_event("restore")
     print("studio_lock: Glass swept up, new pane in. Agents may book jobs again.")
+    if still:                                           # never a reason to stay locked down, always one to say so
+        print("studio_lock: But look at the direct connection over the internet (Your phone). %s" % still)
+        return 1
     return 0
 
 
@@ -25852,8 +25959,8 @@ PHONE_ANSWER_MAX = 1024 * 1024            # an answer line, its line break inclu
 PHONE_BURST, PHONE_PER_SECOND = 20, 1.0
 PHONE_FAILS = (10, 60.0)                  # this many failed handshakes from one address in this many seconds: refused
 PHONE_BANNED_MAX = 1024
-PHONE_STRANGERS = (1.0, 20), (40.0, 120)  # with the owner's switch on: new connections a second (and at once) for one
-#                                           internet address, and for all of them (class Strangers)
+PHONE_STRANGERS = (1.0, 20), (100.0, 200), (100.0, 300)   # with the owner's switch on: new connections a second (and at
+#                                           once) for one internet address, for all, and for the first ones of new ones
 PHONE_PROBE_RATE = (5, 10.0)              # discovery: at most 5 probes per address in 10 s,
 PHONE_PROBE_CHECKS = 500                  # at most 500 probes checked in 10 s from everyone,
 PHONE_PROBE_ANSWERS = 50                  # and at most 50 answers in 10 s
@@ -25993,10 +26100,14 @@ def load_phones():
     p = person_path("phones.json")
     if not os.path.lexists(p):
         return {"data": _phone_clean(None), "ignored": None}
-    raw, key = _read_json(p), person_key()
-    data = raw.get("data") if isinstance(raw, dict) else None
-    if isinstance(data, dict) and key and hmac.compare_digest(str(raw.get("sig")), _phone_sig(key, data)):
-        return {"data": _phone_clean(data), "ignored": None}
+    try:
+        raw, key = _read_json(p), person_key()
+        data = raw.get("data") if isinstance(raw, dict) else None
+        if isinstance(data, dict) and key and hmac.compare_digest(str(raw.get("sig")).encode("utf-8", "replace"),
+                                                                  _phone_sig(key, data).encode("ascii")):
+            return {"data": _phone_clean(data), "ignored": None}
+    except (ValueError, TypeError, RecursionError, MemoryError):   # damaged: like any other changed file
+        pass
     return {"data": _phone_clean(None), "ignored": "phones.json was changed outside Studio Lock (or person.key is "
                                                     "gone), so Phone link is off. Pair again with `studio_lock phone "
                                                     "pair` in your own terminal."}
@@ -26011,9 +26122,12 @@ def change_phones(fn, wait=10):
         d = load_phones()["data"]
         got = fn(d)
         d = _phone_clean(d)
-        d["browsers"] = live_browsers(d)
-        if outside_id(d, glass=False) is None:
+        x = d.get("outside")
+        if x and outside_id(d, glass=False) is None and (x["id"] in _OUTSIDE_GONE or _outside_ended(x)):
+            if x["id"] not in _OUTSIDE_GONE:            # (nobody turned it off: written down before it goes)
+                _outside_settle(x["id"])
             d.pop("outside", None)
+        d["browsers"] = [b for b in d["browsers"] if b.get("direct") in (None, (d.get("outside") or {}).get("id"))]
         write_json(p, {"data": d, "sig": _phone_sig(person_key(create=True), d)})
     return got
 
@@ -26122,35 +26236,93 @@ class Strangers:
     """What addresses that never showed a paired phone's key may ask of a listener open to the internet: so many
     connections a second for one address, somewhat more for the block it is in (a provider hands a home a whole IPv6
     block, and one owner often has a whole IPv4 /24), and so many in all, so they never keep this computer busy. A
-    refused one costs a look in a table. An address that showed a key lately has a share of its own, which nobody
-    else's flood uses up."""
-    KNOWN = collections.OrderedDict()                   # address: when it last showed a key (all listeners of a process)
+    refused one costs a look in a table. An address's first connections have room of their own, so a phone on a new
+    address gets in while others keep asking, and one that showed a key in the last week has a share of its own, which
+    nobody else's flood uses up."""
+    KNOWN, FROM = {}, None                              # {keyed hash of an address: when it last showed a key}, its file
     KNOWN_SECONDS, KEEP = 7 * 86400, 256
+    KNOWN_FILE, KNOWN_AGAIN = "phones-known.json", 6 * 3600   # kept across a restart; written again this rarely
     REFUSED = (3000.0, 600)                             # refused connections a second (and at once) before it rests
     BLOCKS = {4: ((32, 1), (24, 4)), 6: ((64, 1), (56, 2), (48, 4))}   # (prefix, how many addresses' share it has)
+    FIRST, FIRST_SECONDS = 12, 600                      # an address's first connections (a pairing takes about 8)
 
-    def __init__(self, each, total):
+    def __init__(self, each, total, first=None):
+        """each, total, first: (connections a second, and at once) for one address, for all of them, and for the first ones
+        of all new addresses together (None: those have no room of their own)."""
         self.each, self.total, self.used, self.lock = each, total, collections.OrderedDict(), threading.Lock()
+        self.first_all = first
+        self.first = collections.OrderedDict()          # address: (its connections so far, when they began)
 
-    def take(self, key, rate, burst, t):
+    def take(self, key, rate, burst, t, spare=0):
+        """One of what `key` may have now, if there is one (and `spare` more for those who come first)."""
         left, at = self.used.pop(key, (burst, t))
         left = min(burst, left + max(0.0, t - at) * rate)
-        self.used[key] = (left - 1 if left >= 1 else left, t)
-        while len(self.used) > 4096:
+        self.used[key] = (left - 1 if left >= 1 + spare else left, t)
+        while len(self.used) > 8192:
             self.used.popitem(last=False)
-        return left >= 1
+        return left >= 1 + spare
+
+    def new(self, block, t):
+        """How many connections this address had lately, before this one."""
+        n, since = self.first.pop(block, (0, t))
+        if t - since >= self.FIRST_SECONDS:
+            n, since = 0, t
+        self.first[block] = n + 1, since
+        while len(self.first) > 8192:
+            self.first.popitem(last=False)
+        return n
+
+    @classmethod
+    def tag(cls, ip):
+        """An address as it is kept: a hash with this computer's own key, never the address."""
+        import hmac
+        p = person_path(cls.KNOWN_FILE)
+        if cls.FROM != p:                               # this process looks for the first time
+            cls.KEY = person_key() or secrets.token_bytes(32)
+            cls.KNOWN.clear()
+            cls.KNOWN.update(cls.kept(p))
+            cls.FROM = p
+        return hmac.new(cls.KEY, PHONE_LABEL + b"address\x00" + phone_addr_key(ip).encode("utf-8", "replace"),
+                        "sha256").hexdigest()[:32]
+
+    @staticmethod
+    def kept(p):
+        try:
+            d = (_small_json(p, file_sig(p)) or {}).get("known")
+            return {k: float(v) for k, v in d.items() if PHONE_ID_RE.match(k) and _num(v)}
+        except Exception:                               # none yet, or damaged: they show their keys again
+            return {}
 
     @classmethod
     def showed_key(cls, ip):
-        k = phone_addr_key(ip)
-        cls.KNOWN.pop(k, None)
-        cls.KNOWN[k] = time.time()
-        while len(cls.KNOWN) > cls.KEEP:
-            cls.KNOWN.popitem(last=False)
+        k, t = cls.tag(ip), time.time()
+        if 0 <= t - cls.KNOWN.get(k, -1e12) < cls.KNOWN_AGAIN:
+            return
+        every = dict(cls.kept(cls.FROM), **dict(cls.KNOWN, **{k: t}))   # (the dashboard and the service each add theirs)
+        every = sorted((v, x) for x, v in every.items() if 0 <= t - v < cls.KNOWN_SECONDS)[-cls.KEEP:]
+        for v, x in every:
+            cls.KNOWN[x] = v
+        for x in set(cls.KNOWN) - {x for _, x in every}:
+            cls.KNOWN.pop(x, None)
+        try:
+            write_json(cls.FROM, {"known": cls.KNOWN})
+        except OSError:
+            pass
+
+    @classmethod
+    def tidy(cls, on):
+        """Looked at every few seconds: with the switch off no address is remembered, and none for longer than a week."""
+        p, t = person_path(cls.KNOWN_FILE), time.time()
+        cls.KNOWN = {k: v for k, v in cls.KNOWN.items() if on and 0 <= t - v < cls.KNOWN_SECONDS}
+        if os.path.lexists(p):
+            had = cls.kept(p)
+            now_ = {k: v for k, v in had.items() if on and 0 <= t - v < cls.KNOWN_SECONDS}
+            if now_ != had:
+                write_json(p, {"known": now_})
 
     @classmethod
     def known(cls, ip):
-        return 0 <= time.time() - cls.KNOWN.get(phone_addr_key(ip), -1e12) < cls.KNOWN_SECONDS
+        return 0 <= time.time() - cls.KNOWN.get(cls.tag(ip), -1e12) < cls.KNOWN_SECONDS
 
     @classmethod
     def blocks(cls, ip):
@@ -26164,20 +26336,31 @@ class Strangers:
     def ok(self, ip):
         """May this address be served now? The address's own share is charged first, what all share last."""
         t, (rate, burst) = time.monotonic(), self.each
+        known, blocks = self.known(ip), self.blocks(ip)
         with self.lock:
-            if self.known(ip):
+            if known:
                 return self.take("known " + phone_addr_key(ip), 10 * rate, 10 * burst, t)
-            if all(self.take(b, k * rate, k * burst, t) for b, k in self.blocks(ip)) and self.take(
-                    "all", *(self.total + (t,))):
-                return True
+            if all(self.take(b, k * rate, k * burst, t) for b, k in blocks):
+                n = self.new(blocks[0][0], t) if self.first_all else self.FIRST
+                # the later one of an address's first connections, the more room it leaves for those who come for the
+                # first time: a flood's start doesn't use it all up
+                if n < self.FIRST and self.take("first", *(self.first_all + (t, self.first_all[1] * n // self.FIRST))) or \
+                        self.take("all", *(self.total + (t,))):
+                    return True
             rest = not self.take("refused", *(self.REFUSED + (t,)))
         if rest:                                        # even saying no has a price: the rest wait in the system's queue
             time.sleep(0.005)
         return False
 
+    def turn(self, ip):
+        """Whose open connection goes when others need the room: the highest goes first. 0 for a known address, else how many
+        connections it had lately."""
+        return 0 if self.known(ip) else self.first.get(self.blocks(ip)[0][0], (0,))[0]
+
 
 def low_priority_thread():
-    """This thread gives way to everything the person and the agents run (where the system has priorities for threads)."""
+    """This thread gives way to everything the person and the agents run: Windows' lowest thread priority, nice 10 on Linux,
+    the "utility" class on a Mac."""
     try:
         if IS_WIN:
             import ctypes
@@ -26186,6 +26369,9 @@ def low_priority_thread():
             k.SetThreadPriority(ctypes.c_void_p(k.GetCurrentThread()), -2)      # THREAD_PRIORITY_LOWEST
         elif sys.platform.startswith("linux"):
             os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+        elif sys.platform == "darwin":
+            import ctypes
+            ctypes.CDLL(None).pthread_set_qos_class_self_np(ctypes.c_uint(0x11), ctypes.c_int(0))   # QOS_CLASS_UTILITY
     except (OSError, AttributeError, ValueError):
         pass
 
@@ -26355,7 +26541,19 @@ class PhoneHost:
 
     # -------------------------------------------------- state
     def load_state(self, force=False):
-        """Read phones.json and person.key again when either changed (or when forced)."""
+        """Read phones.json and person.key again when either changed (or when forced). Whatever goes wrong with that, nobody
+        on the internet is answered."""
+        try:
+            self._load_state(force)
+        except BaseException:
+            self.outside = False
+            with self.lock:
+                out = [sk for sk, c in self.conns.items() if c["out"]]
+            for sk in out:
+                self.drop(sk)
+            raise
+
+    def _load_state(self, force):
         p, kp = person_path("phones.json"), person_path("person.key")
         try:
             sig = tuple(file_sig(x) if os.path.exists(x) else None for x in (p, kp))
@@ -26550,9 +26748,13 @@ class PhoneHost:
             raw.close()                                 # never a byte read or written
             return
         ip = phone_addr_key(peer[0])                    # an address, or an IPv6 /64: one household's share
-        if out and (self.banned.get(ip, 0) >= t and not self.is_shared(ip) or not self.strangers.ok(peer[0])):
-            raw.close()                                 # refused before it costs anything
-            return
+        turn = 0                                        # who makes room: never one at home or a known address before others
+        if out:
+            may = (self.banned.get(ip, 0) < t or self.is_shared(ip)) and self.strangers.ok(peer[0])
+            if not may:
+                raw.close()                             # refused before it costs anything
+                return
+            turn = self.strangers.turn(peer[0])
         victim = None
         with self.lock:
             ok = self.is_shared(ip) or self.banned.get(ip, 0) < t
@@ -26561,9 +26763,10 @@ class PhoneHost:
                 mine = [x for x in half if x[1]["ip"] == ip]
                 count = collections.Counter(c["ip"] for _, c in half)
                 # who makes room: a connection that hasn't said who it is, then one that named an identity nobody
-                # has, then (only if every one is a paired phone or the open pairing) the oldest; among equals the
-                # busiest address, then the oldest
-                order = lambda x: (2 if x[1]["known"] else 1 if x[1]["tried"] else 0, -count[x[1]["ip"]], x[1]["t"])
+                # has, then (only if every one is a paired phone or the open pairing) the oldest; among equals an
+                # internet address that connected often before, the busiest address, then the oldest
+                order = lambda x: (2 if x[1]["known"] else 1 if x[1]["tried"] else 0, -x[1]["turn"], -count[x[1]["ip"]],
+                                   x[1]["t"])
                 if len(mine) >= PHONE_MAX_HALF_OPEN_PER_IP:
                     victim = min(mine, key=order)[0]
                 elif len(half) >= PHONE_MAX_HALF_OPEN:
@@ -26573,7 +26776,7 @@ class PhoneHost:
                 except OSError:
                     ctl = None
                 self.conns[raw] = {"ip": ip, "t": t, "est": False, "dev": None, "revoke": None, "ctl": ctl,
-                                   "tried": False, "known": False, "out": out}
+                                   "tried": False, "known": False, "out": out, "turn": turn}
         if victim is not None:
             self.drop(victim)
         if not ok:
@@ -27353,22 +27556,24 @@ def phone_web_view():
     d = load_phones()["data"]
     d["browsers"] = live_browsers(d)
     wp = d["web_pairing"]
-    addrs, st = phone_web_addresses(), direct_state()
-    direct = st == "ready"
+    outside_noticed()
+    addrs, st, still = phone_web_addresses(), direct_state(), outside_still_on()
+    direct, open_ = st == "ready" or bool(still), bool(d["browsers"]) and not d.get("web_off")
     return {"addresses": addrs, "port": PHONE_WEB_PORT, "private_network": bool(addrs),
             "line": "See this page in your phone's browser, no app, over a direct connection to this computer." if direct
             else "See this page in your phone's browser, no app. It needs Tailscale on this computer and your phone "
                  "(one-time setup; click to see how)." if not addrs else
             "Your paired phones open this page over your private Tailscale network (%s). It opens there only." %
-            addrs[0] if d["browsers"] else
+            addrs[0] if open_ else
             "See this page in your phone's browser, no app, over your private Tailscale network. It opens "
             "there only after you click.",
             "foot": "Phones you paired can open this page too, over %s." % (
-                "a direct internet connection" if direct else "Tailscale") if d["browsers"] and not d.get("web_off") and (
-                direct or addrs) else "Only this computer can open this page.",
-            "direct": {"on": st != "off", "state": st, "label": OUTSIDE_LABEL, "says": OUTSIDE_SAYS,
-                       "word": DIRECT_WORDS.get(st, "On"), "line": DIRECT_LINES.get(st, "") or direct_left_text()},
-            "phones": [dict(x) for x in d["browsers"]],
+                "a direct internet connection" if direct else "Tailscale") if open_ and (direct or addrs) else
+            "Only this computer can open this page.",
+            "direct": {"on": st != "off" or bool(still), "state": st, "label": OUTSIDE_LABEL, "says": OUTSIDE_SAYS,
+                       "word": "On" if still else DIRECT_WORDS.get(st, "On"),
+                       "line": still or DIRECT_LINES.get(st, "") or direct_left_text() or st == "off" and outside_line() or ""},
+            "phones": [dict(x, direct=bool(x.get("direct"))) for x in d["browsers"]],
             "code": {"open": bool(wp and not wp["used"] and time.time() < wp["expires"]),
                      "used": bool(wp and wp["used"]),
                      "expires": iso(datetime.datetime.fromtimestamp(wp["expires"]).astimezone()) if wp else None}}
@@ -27446,7 +27651,10 @@ def phone_command(a, cp):
             print("studio_lock: the direct connection over the internet is %s. Only you turn it on, on the Studio Lock page "
                   "(Your phone); `studio_lock phone direct off` turns it off." % ("on" if phone_outside(d) else "off"))
             return 0 if not a.target else 1
-        phone_outside_set(False, by=agent_here() or "a command")
+        still = outside_turn_off(agent_here() or "a command")[1]
+        if still:
+            print("studio_lock: the direct connection over the internet: %s" % still)
+            return 1
         direct_sweep()
         print("studio_lock: the direct connection over the internet is off: nothing here answers the internet any more, and "
               "phones paired over it are removed. %s" % (phone_still_open() or "Nothing else here answers phones."))
@@ -27603,29 +27811,145 @@ DIRECT_XML_MAX = 64 * 1024
 DIRECT_KINDS = ("web", "link")
 
 
+# The rule (Dec 22, 2026): on needs every proof to be good, off needs one way to work. On takes phones.json, signed and
+# naming a turn-on; the marker file, the very same file it was signed with; no word anywhere that this turn-on is over;
+# and no broken glass. Whatever is missing, damaged or can't be read means off, and nothing here ever raises where the
+# switch is only asked about. Off goes through every way there is, each by itself, and then looks at what is true.
 OUTSIDE_MARK = "phone-direct-on.json"      # the turn-on in force; anything else there, or nothing, means off
+OUTSIDE_OVER = "phone-direct-off.json"     # the turn-ons that are over: beside phones.json, and one in the shared folder
+OUTSIDE_KEEP = 64                          # how many of them are remembered
+OUTSIDE_MAX = 16 * 1024                    # neither file is ever near this size
+OUTSIDE_LOST = "It went off by itself, because one of its files was changed or put back. Turn it on again if you want it."
+OUTSIDE_AWAY = "This isn't the network you turned this on in. To use it here, turn it off and on."
+OUTSIDE_STILL = ("It is still on: Studio Lock couldn't change its files in %s%s. Close whatever has them open or keeps "
+                 "that folder from being changed, then turn it off again.")
+_OUTSIDE_GONE = set()                      # the turn-ons this process was told to end: over here, whatever the files say
+_OUTSIDE_WHY = [""]                        # the system's own reason the last off here gave, said the same everywhere
+_OUTSIDE_TRIED = {}                        # {turn-on: when this process last finished an off}
+_OUTSIDE_READ = {}                         # {path: (the file it was read from, what it said)}
+
+
+def _change_time(p, st):
+    """When anything about this file last changed: its contents, its name, its links. The system keeps
+    it; copying, moving or restoring a file never brings an old one back. Windows has it too (NTFS), but Python doesn't show it."""
+    if not IS_WIN:
+        return st.st_ctime_ns
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                              ctypes.c_uint32, ctypes.c_void_p]
+    k.GetFileInformationByHandleEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k.CreateFileW(p, 0x80, 7, None, 3, 0x02200000, None)   # only its attributes: works while others hold it open
+    if h in (None, ctypes.c_void_p(-1).value):
+        raise OSError("can't look at %s (Windows error %d)" % (p, ctypes.get_last_error()))
+    try:
+        got = (ctypes.c_int64 * 5)()                    # FILE_BASIC_INFO: created, read, written, changed, attributes
+        if not k.GetFileInformationByHandleEx(h, 0, got, 40) or got[3] <= 0:
+            raise OSError("this drive doesn't say when a file changed: %s" % p)
+        return got[3]
+    finally:
+        k.CloseHandle(h)
+
+
+def _outside_file():
+    """What the system says of the marker: which file it is and when it last changed; None when no plain file with one
+    name is there. OSError: it can't be told."""
+    p = person_path(OUTSIDE_MARK)
+    try:
+        st = os.lstat(p)
+        if _link_like(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        return [st.st_ino, _change_time(p, st)]
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _small_json(p, what):
+    """A small JSON file as it is (`what`: which very file, so it is read once while nothing changes): a dict, or None
+    when it is damaged or too big. OSError: it can't be read now."""
+    got = _OUTSIDE_READ.get(p)
+    if got is None or got[0] != what:
+        for i in range(5):                              # Windows: another program may hold it for a moment
+            try:
+                with open_regular(p, limit=OUTSIDE_MAX) as f:
+                    text = f.read(OUTSIDE_MAX + 1)
+                break
+            except UnicodeDecodeError:
+                text = ""                               # damaged
+                break
+            except PermissionError:
+                if i == 4 or not IS_WIN:
+                    raise
+                time.sleep(0.02)
+        try:
+            d = json.loads(text)
+        except (ValueError, RecursionError, MemoryError):
+            d = None
+        got = _OUTSIDE_READ[p] = (what, d if isinstance(d, dict) else None)
+    return got[1]
 
 
 def _outside_mark():
     """(the turn-on's id in the marker file, what the system says of that very file), or (None, None). The second part
-    changes with every new copy of the file, and on macOS and Linux with every write, link or rename of it, so an old
-    copy put back in its place doesn't match what phones.json was signed with."""
-    p = person_path(OUTSIDE_MARK)
+    changes with every new copy of the file, and with every write, link or rename of it, so an old copy put back in its
+    place doesn't match what phones.json was signed with."""
     try:
-        st = os.stat(p)
-        return (_read_json(p) or {}).get("id"), [st.st_ino, 0 if IS_WIN else st.st_ctime_ns]
-    except OSError:
+        now_ = _outside_file()
+        return ((_small_json(person_path(OUTSIDE_MARK), now_) or {}).get("id"), now_) if now_ else (None, None)
+    except Exception:                                   # any doubt counts as off
         return None, None
 
 
+def _outside_over_paths():
+    """Where it is written that a turn-on is over: among the person's files, and beside the board, where an agent in a
+    sandbox can say it too."""
+    own = person_path(OUTSIDE_OVER)
+    shared = os.path.join(os.path.dirname(os.path.abspath(board_path())), OUTSIDE_OVER)
+    return [own] + ([shared] if shared != own else [])
+
+
+def _outside_over(p):
+    """The turn-ons that file says are over, oldest first: [] without one, None when it is damaged."""
+    try:
+        d = _small_json(p, file_sig(p))
+    except FileNotFoundError:
+        return []
+    ids = (d or {}).get("over")
+    return [x for x in ids if isinstance(x, str)] if isinstance(ids, list) else None
+
+
 def outside_id(data=None, glass=True):
-    """The id of the turn-on in force, or None while the switch is off. On takes both: phones.json, signed, naming a
-    turn-on, and the marker file still holding that same one. Off writes only the marker, with no lock, so it always
-    wins; a changed file, an old copy of either, or a broken glass counts as off."""
-    x = (phones_now() if data is None else data).get("outside")
-    if not x or glass and lockdown():
+    """The id of the turn-on in force, or None while the switch is off (see the rule above). Never raises."""
+    try:
+        x = (phones_now() if data is None else data).get("outside")
+        if not x or x["id"] in _OUTSIDE_GONE or glass and lockdown():
+            return None
+        for p in _outside_over_paths():
+            ids = _outside_over(p)
+            if ids is None or x["id"] in ids:
+                return None
+        return x["id"] if _outside_mark() == (x["id"], x["mark"]) else None
+    except Exception:
         return None
-    return x["id"] if _outside_mark() == (x["id"], x["mark"]) else None
+
+
+def _outside_ended(x):
+    """Does a file here say that this turn-on is over, so that no other process can see it on, now or later? False also
+    when that can't be told."""
+    for p in _outside_over_paths():
+        try:
+            ids = _outside_over(p)
+            if ids is None or x["id"] in ids:           # (a damaged list ends every turn-on there was)
+                return True
+        except Exception:
+            pass
+    try:
+        now_ = _outside_file()
+        return now_ != x["mark"] or (_small_json(person_path(OUTSIDE_MARK), now_) or {}).get("id") != x["id"]
+    except Exception:
+        return False
 
 
 def phone_outside(data=None):
@@ -27639,65 +27963,252 @@ def outside_here():
 
 
 def outside_set_mark(value):
-    """Write the marker, without waiting for anyone; if it can't be written, it goes (which means off too)."""
+    """Write the marker, without waiting for anyone."""
+    write_json(person_path(OUTSIDE_MARK), {"id": value})
+
+
+def _outside_write_over(p, ids, by_itself=False):
+    for i in range(3):                                  # (no lock: a turn-on another process added meanwhile is kept)
+        try:
+            had = _outside_over(p) or []
+        except OSError:
+            had = []
+        write_json(p, dict({"over": ([x for x in had if x not in ids] + sorted(ids))[-OUTSIDE_KEEP:]},
+                           **{"by_itself": True} if by_itself else {}))
+        if set(ids) <= set(_outside_over(p) or ()):
+            return
+
+
+def _outside_spoil(how):
+    """Make the marker another file than the one that was signed, without replacing it: works in a folder that can't be
+    changed, and (its times) while another program holds the file. Only ever a plain file with one name."""
     p = person_path(OUTSIDE_MARK)
+    if _outside_file() is None:
+        return
+    if how == "times":
+        return os.utime(p)
+    fd = os.open(p, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))   # safe-write: the checked marker, emptied in place
     try:
-        write_json(p, {"id": value})
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+            os.ftruncate(fd, 0)
+    finally:
+        os.close(fd)
+
+
+def _outside_forget(d):
+    d.pop("outside", None)
+
+
+def _outside_look():
+    """(the turn-on phones.json names, read afresh, or None; could that be read?)"""
+    p = person_path("phones.json")
+    if not os.path.lexists(p):
+        return None, True
+    try:
+        with open_regular(p):
+            pass
     except OSError:
-        os.remove(p)
-        if os.path.lexists(p):
-            raise
+        return None, False
+    return load_phones()["data"].get("outside"), True
+
+
+def _outside_still_text(failed=()):
+    """`failed`: what went wrong, in order. Only the system's own short words for it are said ("Permission denied")."""
+    _OUTSIDE_WHY[0] = next((e.strerror for e in failed if isinstance(e, OSError) and e.strerror and
+                            len(e.strerror) < 120), _OUTSIDE_WHY[0]).rstrip(". ")
+    try:
+        where = os.path.dirname(person_path(OUTSIDE_MARK))
+    except Exception:
+        where = "its private folder"
+    return OUTSIDE_STILL % (where, " (%s)" % _OUTSIDE_WHY[0] if _OUTSIDE_WHY[0] else "")
+
+
+def outside_turn_off(by, why=None, by_itself=False):
+    """Turn the owner's switch off: anyone may, at once, whatever else holds a lock or a file. Every way is tried, each by
+    itself, and then the files are read again. Returns (was it on until now, why it is still on, in words, or ""). Never
+    raises."""
+    was, still = False, ""
+    try:
+        if not any(os.path.lexists(person_path(n)) for n in (OUTSIDE_MARK, "phones.json")):
+            return False, ""                            # a fresh install: nothing to end, and nothing is written
+        for attempt in range(3):
+            ended, still = _outside_end(by, why, by_itself)
+            was = was or ended
+            if not still:
+                break
+            time.sleep(0.2)
+    except Exception as e:                              # the private folder itself can't be used
+        still = _outside_still_text([e])
+    return was, still
+
+
+def _outside_end(by, why, by_itself):
+    failed, over = [], set()
+    _OUTSIDE_WHY[0] = ""
+
+    def way(fn, *a, **kw):
+        try:
+            return fn(*a, **kw)
+        except Exception as e:                          # this way didn't work: the others may
+            failed.append(e)
+    x = (way(_outside_look) or (None, False))[0]
+    mark = _outside_mark()[0]
+    try:
+        before = _outside_file()
+    except Exception:
+        before = False                                  # not known
+    paths = way(_outside_over_paths) or []
+    for p in paths:
+        over |= set(way(_outside_over, p) or ())
+    ids = {i for i in ((x or {}).get("id"), mark) if isinstance(i, str) and PHONE_ID_RE.match(i)}
+    new = ids - over - _OUTSIDE_GONE
+    _OUTSIDE_GONE.update(ids)                           # what this process answers ends here and now
+    for p in paths if ids else ():
+        way(_outside_write_over, p, ids, by_itself)
+    way(_outside_spoil, "times")
+    way(_outside_spoil, "empty")
+    way(outside_set_mark, "off " + secrets.token_hex(8))
+    if x:
+        way(change_phones, lambda d: d.pop("outside", None) and None, wait=0.3)
+    turn = (x or {"id": mark})["id"][:8] if new else ""
+    if not ids:                                         # nothing could be read, or it is damaged: the log says what was on
+        last = way(outside_logged)
+        turn = str(last[0]) if last and last[1] == "on" else ""
+    if turn:                                            # one line for the end of each turn-on, however it looked
+        way(log_event, "phone", action="direct_off", by=by, why=why)
+        way(audit, "phone", "direct connection over the internet: off%s" % (" (%s)" % why if why else ""), by=by,
+            turn=turn, state="off")
+    way(DIRECT.poke)
+    way(Strangers.tidy, False)
+    _OUTSIDE_READ.clear()
+    _PHONES_READ.clear()
+    try:                                                # another marker than before, or none: whatever was signed with it
+        now_ = _outside_file()                          # doesn't match any more
+        if before is None or now_ is None or before is not False and now_ != before:
+            return bool(turn), ""
+    except Exception:
+        pass
+    return bool(turn), outside_still_on(failed)
+
+
+def outside_still_on(failed=()):
+    """Off was asked for here, and the files still say on, or can't be read to know: what to tell the person. "" when it
+    is really off, or was never turned off here."""
+    try:
+        x, readable = _outside_look()
+        if not readable:                                # then what the marker names, if anything, is what could be on
+            mark, now_ = _outside_mark()
+            x = {"id": mark, "mark": now_} if isinstance(mark, str) and PHONE_ID_RE.match(mark) else None
+            if x is None and not isinstance(mark, str) and _outside_file() is not None:
+                return _outside_still_text(failed) if _OUTSIDE_GONE or failed else ""
+        if not x or x["id"] not in _OUTSIDE_GONE or _outside_ended(x):
+            return ""
+    except Exception as e:
+        failed = list(failed) + [e]
+    return _outside_still_text(failed)
+
+
+class StillOn(BoardError):
+    """The owner's switch couldn't be turned off."""
 
 
 def phone_outside_set(on, by, why=None, seen=None):
-    """Turn the owner's switch on (the caller has the person's Yes) or off (anyone may, at once, whatever else holds a
-    lock). True when it changed. `seen`: the marker before the person was asked; turned off since, it stays off."""
+    """Turn the owner's switch on (the caller has the person's Yes) or off (outside_turn_off; StillOn when it is still
+    on). True when it changed. `seen`: the marker before the person was asked; turned off since, it stays off."""
     if not on:
-        was = outside_id(glass=False)
-        if any(os.path.lexists(person_path(n)) for n in (OUTSIDE_MARK, "phones.json")):   # (a fresh install: nothing)
-            outside_set_mark("off " + secrets.token_hex(8))
-        if was:
-            log_event("phone", action="direct_off", by=by, why=why)
-            audit("phone", "direct connection over the internet: off%s" % (" (%s)" % why if why else ""), by=by,
-                  turn=was[:8], state="off")
-        DIRECT.poke()
-        try:                                            # tidy up behind it; what is left there counts for nothing
-            if was:
-                change_phones(lambda d: None, wait=0.3)
-        except (OSError, BoardError):
-            pass
-        return bool(was)
+        was, still = outside_turn_off(by, why)
+        if still:
+            raise StillOn(still)
+        return was
     if phone_outside():
         return False
     if seen is not None and _outside_mark() != seen:
         raise BoardError("it was turned off meanwhile")
     turn, tag = secrets.token_hex(16), net_tag(direct_net())
-    outside_set_mark(turn)
-    mark = _outside_mark()[1]
-    audit("phone", "direct connection over the internet: on", by=by, turn=turn[:8], state="on")
+    try:
+        for p in _outside_over_paths():                 # a damaged list counts as off: a new one, without "by itself"
+            if os.path.lexists(p):
+                _outside_write_over(p, set())
+        outside_set_mark(turn)
+        mark = _outside_file()
+        audit("phone", "direct connection over the internet: on", by=by, turn=turn[:8], state="on")
 
-    def go(d):
-        d["outside"] = {"id": turn, "mark": mark, "net": tag}
-    change_phones(go)
-    log_event("phone", action="direct_on", by=by)
-    DIRECT.poke()
+        def go(d):
+            d["outside"] = {"id": turn, "mark": mark, "net": tag}
+        change_phones(go)
+        log_event("phone", action="direct_on", by=by)
+        DIRECT.poke()
+        if not phone_outside() and not lockdown():
+            raise BoardError("something changed its files at the same moment, or this drive can't keep them safely")
+    except (OSError, BoardError):
+        outside_turn_off("Studio Lock", "it couldn't be turned on")
+        raise
     return phone_outside()
+
+
+def outside_noticed(data=None):
+    """Looked at every few seconds where phones are answered, and for the page. A turn-on that ended with nobody turning
+    it off (its marker changed, an older phones.json put back) is written down once; an off that couldn't be finished is
+    tried again. Never raises."""
+    try:
+        x, mark = (phones_now() if data is None else data).get("outside"), None
+        if x is None:
+            mark, now_ = _outside_mark()
+            if not (isinstance(mark, str) and PHONE_ID_RE.match(mark)) or \
+                    time.time() - os.lstat(person_path(OUTSIDE_MARK)).st_mtime < 15:   # (being turned on just now)
+                return
+        elif outside_id({"outside": x}, glass=False) or x["id"] not in _OUTSIDE_GONE and not _outside_ended(x):
+            return
+        turn = x["id"] if x else mark
+        if turn in _OUTSIDE_TRIED and time.monotonic() - _OUTSIDE_TRIED[turn] < 20:
+            return
+        _OUTSIDE_TRIED[turn] = time.monotonic()
+        with BoardLock(person_path(OUTSIDE_OVER) + ".lock", wait=1):   # one line, whoever sees it: a second process
+            _outside_settle(turn)                       # finds it written
+    except BoardError:
+        pass                                            # busy: at the next look
+    except Exception as e:
+        log_event("phone_error", where="off", why=type(e).__name__)
+
+
+def _outside_settle(turn):
+    over = turn in _OUTSIDE_GONE or any(turn in (_outside_over(p) or ()) for p in _outside_over_paths()) or \
+        (outside_logged() or ("", ""))[1] == "off"
+    outside_turn_off("Studio Lock", None if over else "by itself: one of its files was changed or put back",
+                     by_itself=not over)
+
+
+def outside_line():
+    """The page's sentence while the switch is off, when there is something to say."""
+    try:
+        for p in _outside_over_paths():
+            d = _small_json(p, file_sig(p)) if os.path.lexists(p) else {}
+            if (d or {}).get("by_itself") is True and time.time() - os.stat(p).st_mtime < 7 * 86400:
+                return OUTSIDE_LOST
+    except Exception:
+        pass
+    return ""
+
+
+def outside_logged():
+    """(turn-on, "on" or "off") of the newest line about the switch in the audit log, or None."""
+    for n in ("audit.jsonl", "audit.jsonl.1"):
+        for line in reversed(_read_tail(person_path(n), 1 << 20).decode("utf-8", "replace").splitlines()):
+            if '"turn"' in line:
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(row, dict):
+                    return row.get("turn"), row.get("state")
+    return None
 
 
 def outside_vouched(turn):
     """The audit log holds one line for each turn-on. When a listener sees the switch on and the newest such line isn't
     this turn-on's, no Yes here did it: that is written down, once."""
-    last = None
-    for n in ("audit.jsonl.1", "audit.jsonl"):
-        for line in reversed(_read_tail(person_path(n), 1 << 20).decode("utf-8", "replace").splitlines()):
-            if '"turn"' in line:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                last = row.get("turn"), row.get("state")
-                break
-    if last != (turn[:8], "on"):
+    if outside_logged() != (turn[:8], "on"):
         audit("phone", "direct connection over the internet: on, and no Yes in this log turned it on. If that wasn't you, "
                        "turn it off on the Studio Lock page (Your phone)", by="unknown", turn=turn[:8], state="on")
 
@@ -28467,7 +28978,7 @@ def direct_state():
     return next((s for s in ("looking", "blocked", "none") if s in states), "idle")
 
 
-DIRECT_LINES = {"none": OUTSIDE_NONE, "blocked": OUTSIDE_BLOCKED}
+DIRECT_LINES = {"none": OUTSIDE_NONE, "blocked": OUTSIDE_BLOCKED, "away": OUTSIDE_AWAY}
 DIRECT_WORDS = {"off": "Off", "looking": "Connecting", "none": "Not connected", "blocked": "Not connected",
                 "away": "Not connected"}                # else On
 
@@ -28502,6 +29013,11 @@ class DirectAccess:
         on = phone_outside() if on is None else on
         if not on:
             self.here = None
+            outside_noticed()
+        try:
+            Strangers.tidy(on)
+        except Exception:                               # at the next look
+            pass
         with self.lock:
             self.users.add(id(user))
             left = not self.started and direct_left_open() is not None   # what a crash left on the router: taken back
@@ -29063,9 +29579,10 @@ class PhoneWeb:
     def look():
         """What changes when the switch, a pairing or the router's answer does, cheap enough for every second."""
         out = []
-        for n in ("phones.json", OUTSIDE_MARK, "lockdown.json", DIRECT_FILE):
+        for p in [person_path(n) for n in ("phones.json", OUTSIDE_MARK, "lockdown.json", DIRECT_FILE)] + \
+                _outside_over_paths():
             try:
-                out.append(file_sig(person_path(n)))
+                out.append(file_sig(p))
             except OSError:
                 out.append(None)
         return out
@@ -32004,8 +32521,11 @@ def _setup_command(tools=None, project=None, dry_run=False, yes=False, undo=Fals
             try:
                 if phones_closed(PERSON_BY if yes else agent_here() or "a command", "undo setup"):
                     print("Closed to phones: Phone link, the phone page and the direct connection are off.", file=out)
-            except BoardError as e:                     # the owner's switch is off all the same: it waits for no lock
-                print("Note: Phone link's settings were busy (%s); `studio_lock phone off` closes it." % e, file=out)
+            except StillOn as e:
+                print("Note: the direct connection over the internet. %s" % e, file=out)
+                code = 1
+            except (BoardError, OSError) as e:          # the owner's switch is off all the same: it waits for no lock
+                print("Note: Phone link's settings couldn't be changed (%s); `studio_lock phone off` closes it." % e, file=out)
         return code
     risk = setup_path_risk()
     if risk:                                            # a dry run shows the same refusal
@@ -33460,9 +33980,9 @@ BENCH_SPEC = {
         "with: each job asks Studio Lock for a turn when it arrives (declaring its cores and its memory plus a "
         "quarter GB), then again every 4 seconds (the background service's turn pass); when booked it starts "
         "below normal priority with the worker count Studio Lock's right-sizing gives (short jobs: one)",
-        "with: Studio Lock's real default rules (never slower, Dec 17, 2026): no cores kept aside, every job "
-        "gets every core and the system shares them (Dec 22, 2026); a job waits only when starting it would leave memory or the commit limit "
-        "below the floor (10% of the memory or 4 GB, the larger, plus a spike margin), or, with the person at the "
+        "with: Studio Lock's real default rules: no cores kept aside; the cores are divided by the jobs "
+        "running when a job starts (nothing is learned about the mock jobs; a job it has measured gets every core when "
+        "its peak fits); a job waits only when starting it would leave memory or the commit limit below the floor (10% of the memory or 4 GB, the larger, plus a spike margin), or, with the person at the "
         "desk, while the processor or disk has been saturated for 10 seconds; on a board of the bench's own",
         "presence: the with arm runs twice, once with the person simulated away and once at the desk (a moving "
         "mouse never changes the result)",
@@ -33855,11 +34375,10 @@ def _bench_priority(up):
 
 
 def _bench_lower(pid):
-    """POSIX: a "with" mock 5 steps lower in priority than it started (it inherits the bench's), as `run` starts a job
-    (os.nice(5) in the job's process). Never an absolute nice 5: from a bench started at -10 (a macOS runner) that is
-    15 steps, more than a job gets."""
+    """POSIX: a "with" mock JOB_NICE steps lower in priority than it started (it inherits the bench's), as `run` starts
+    a job. Never an absolute nice value: from a bench started at -10 (a macOS runner) that is more than a job gets."""
     try:
-        os.setpriority(os.PRIO_PROCESS, pid, min(19, os.getpriority(os.PRIO_PROCESS, pid) + 5))
+        os.setpriority(os.PRIO_PROCESS, pid, min(19, os.getpriority(os.PRIO_PROCESS, pid) + JOB_NICE))
     except (OSError, AttributeError):
         pass
 
@@ -34674,8 +35193,8 @@ def bench_method(res):
     back = " ".join(reversed(order.split()))
     return ("The same %d mock jobs (%s), seed %s, %d round%s per arm, in mirrored order (%s, then %s) so each arm "
             "gets the same share of warm starts. Without: every job starts on arrival using every core at normal "
-            "priority. With: Studio Lock's real default rules (never slower): no cores kept aside, every core shared "
-            "over the running jobs at below-normal priority; a job waits only when memory or the commit limit would "
+            "priority. With: Studio Lock's real default rules: no cores kept aside, the cores divided by the jobs "
+            "running when a job starts, below-normal priority; a job waits only when memory or the commit limit would "
             "fall below the floor, or, with you at the desk, while the processor or disk has been saturated for 10 "
             "seconds. Mock jobs, not real agents; graphics load, disk and network not simulated; default settings, "
             "not yours; one computer." % (len(spec["jobs"]), mix, spec["seed"], rounds, "" if rounds == 1 else "s",
@@ -35399,7 +35918,7 @@ def main(argv=None):
         p.add_argument("--type", dest="task_type", choices=sorted(TYPES), default=None if zero else "other",
                        help="the kind of job" + (" (default: worked out from the command)" if zero else ""))
         p.add_argument("--cpu", type=_count(int, "--cpu", 1), help="cores, if the job needs more than its type's "
-                       "default")
+                       "default: what it is counted as (2 or fewer is a light job), not a limit on what it may use")
         p.add_argument("--mem", type=_count(float, "--mem", 0.0), help="memory in GB, if the job needs more than its "
                        "type's default")
         p.add_argument("--gpu", action="store_true", help="the job needs the graphics card")
@@ -35635,7 +36154,7 @@ def main(argv=None):
                         "result card to share (the person starts it; confirmed at your terminal)",
                         description="Runs one fixed, documented mock workload (build-like, test-like, AI-model-like "
                         "and short jobs) without Studio Lock (every job starts at once, sized to every core) and with "
-                        "it (its own never-slower booking, line and right-sizing, with you simulated away and at the "
+                        "it (its own booking, line and right-sizing, with you simulated away and at the "
                         "desk, on a board of the bench's own, never the real one), in mirrored order. Measures total "
                         "time, each job's wait and "
                         "run, a responsiveness probe, memory, paging and heat. Refuses while a real job runs or "
@@ -37628,7 +38147,7 @@ $("web-open").addEventListener("click", () => webAsk("/api/phone/web"));
 $("out").addEventListener("click", async () => {
   if ($("out").getAttribute("aria-checked") !== "true") { webAsk("/api/act", { do: "outside_on" }); return; }
   if (webOpen) $("web-close").click();
-  try { await post("/api/phone/outside/off", {}); } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
+  try { const r = await post("/api/phone/outside/off", {}); if (!r.ok) toast("It is still on. See why under the switch."); } catch (e) { toast("That didn't work. Is Studio Lock still running?"); }
   pollPhone();
 });
 async function webAsk(route, body) {   /* the person's Yes in a Studio Lock box, then the code */

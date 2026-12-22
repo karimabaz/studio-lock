@@ -152,7 +152,7 @@ class RealMockAndArms(BenchBase):
         if hasattr(os, "getpriority"):
             base = os.getpriority(os.PRIO_PROCESS, 0)
             self.assertTrue(all(p == base for _, _, p in without), seen)
-            self.assertTrue(all(p == min(19, base + 5) for _, _, p in with_), seen)
+            self.assertTrue(all(p == min(19, base + sl.JOB_NICE) for _, _, p in with_), seen)
 
 
 class PresenceArms(BenchBase):

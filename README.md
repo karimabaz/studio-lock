@@ -87,12 +87,13 @@ starts the background service for your login only and adds the shortcuts. `setup
   stay above a floor, 10% of the computer's memory or 4 GB, whichever is larger (60% of the memory on computers under
   about 7 GB). On Windows the commit limit is checked the same way. On Apple silicon and AMD Strix Halo class
   machines, graphics jobs fall under the same memory rule.
-- **You come first.** Agent jobs run at lower priority than your own apps (below normal on Windows, 5 steps lower on
+- **You come first.** Agent jobs run at lower priority than your own apps (below normal on Windows, 10 steps lower on
   Mac and Linux).
 - **Every wait names its numbers**, for example "starting now would leave 3.1 GB of memory free, below the 6.4 GB
   floor".
 - **A memory guard.** When memory stays critically short, it pauses the fastest-growing job Studio Lock started and
-  resumes it by itself once memory recovers. It never ends a job.
+  resumes it by itself once memory recovers. It never ends a job, and never leaves every job paused for good: one
+  always goes on.
 - **Things only one job can use at a time:** a test phone, a tablet, ComfyUI, Blender, a local model server, and
   built in, the desktop (mouse, keyboard and screen, for computer-use agents), the clipboard and the graphics card's
   video encoders.

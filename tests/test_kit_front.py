@@ -841,6 +841,7 @@ class PhoneFailsClosed(unittest.TestCase):
         self.assertTrue(state["failed"])
         self.assertFalse(ok)
         self.assertIn("changing hands", why)
+        self.assertNotIn("sheet", why)
         self.assertEqual(self.holds(), [])                  # never a booking without its sheet
         self.assertIsNone(self.sheet())
         ok, got = self.book()                               # and the next try books, tied

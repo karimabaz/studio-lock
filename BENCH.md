@@ -36,9 +36,10 @@ below).
 - **With Studio Lock.** Each job asks Studio Lock for a turn when it arrives (declaring its cores and its memory),
   then again every 4 seconds, as the background service's turn pass does. When booked it starts below normal
   priority with the worker count Studio Lock's right-sizing gives, as `studio_lock run` starts a job. This is Studio
-  Lock's own booking, line, planner and right-sizing code with its real default rules (never slower, Dec 17, 2026):
-  no cores kept aside, every job gets every core and the operating system shares them (since Dec 22, 2026; before,
-  the cores were divided by the running jobs: [docs/CORES.md](docs/CORES.md)); a job waits only when starting it would leave
+  Lock's own booking, line, planner and right-sizing code with its real default rules:
+  no cores kept aside; the cores are divided by the jobs running when a job starts (nothing is learned about the mock
+  jobs; a job it has measured gets every core when its peak fits: [docs/CORES.md](docs/CORES.md)); a job waits only when
+  starting it would leave
   memory or the commit limit below the floor (10% of the memory or 4 GB, the larger, plus a spike margin), or, with
   you at the desk, while the processor or disk has been saturated for 10 seconds.
 - **You away and at the desk.** The with arm runs twice per round: once with the person simulated away and once at

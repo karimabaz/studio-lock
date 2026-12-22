@@ -11,6 +11,7 @@ import os
 import re
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -206,6 +207,7 @@ class DirectBase(PhoneBase):
         self.addCleanup(os.environ.pop, "STUDIO_LOCK_FAKE_GATEWAY", None)
         self.patch("DIRECT_PORTS", {"pcp": free_port(), "ssdp": free_port()})   # nobody answers there
         sl.Strangers.KNOWN.clear()
+        sl._OUTSIDE_TRIED.clear()
 
     @staticmethod
     def server(*a, **kw):
@@ -729,7 +731,6 @@ class Off(DirectBase):
             os.replace(p + ".new", p)
         self.assertFalse(sl.phone_outside())
 
-    @unittest.skipIf(sl.IS_WIN, "Windows doesn't say when a file's links changed")
     def test_the_marker_kept_under_another_name_doesnt_count_either(self):
         import shutil
         phones, mark = (sl.person_path(n) for n in ("phones.json", sl.OUTSIDE_MARK))
@@ -777,6 +778,11 @@ class Off(DirectBase):
         self.assertEqual((sl.phone_outside(), d["on"], d["pairing"], sl.PhoneWeb.wanted(d), len(d["browsers"])),
                          (False, False, None, False, 1))
         self.assertIn("closes this computer to phones", sl.UNDO_QUESTION)
+        os.environ["STUDIO_LOCK_FAKE_PHONE_ADDRS"] = "192.168.1.20,100.101.102.103,fd7a:115c:a1e0::5"
+        v = sl.phone_web_view()                                          # and the page says nothing opens over Tailscale
+        self.assertNotIn("Your paired phones open", v["line"])
+        self.assertIn("only after you click", v["line"])
+        self.assertEqual(v["foot"], "Only this computer can open this page.")
         sl.phone_web_open_pairing()
         self.assertTrue(sl.PhoneWeb.wanted())                            # a new code opens it again
 
@@ -791,6 +797,395 @@ class Off(DirectBase):
         sl.phone_outside_set(False, by="the test")
         self.assertTrue(self.until(lambda: not (self.access.thread and self.access.thread.is_alive()), 8))
         self.assertLess(time.monotonic() - t, 5)
+
+
+HOLD = """import ctypes, sys
+k = ctypes.WinDLL("kernel32", use_last_error=True)
+k.CreateFileW.restype = ctypes.c_void_p
+k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                          ctypes.c_uint32, ctypes.c_void_p]
+for p in sys.argv[2:]:
+    h = k.CreateFileW(p, 0x80000000, int(sys.argv[1]), None, 3, 0, None)
+    assert h not in (None, ctypes.c_void_p(-1).value), (p, ctypes.get_last_error())
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+
+class OneWayIsEnough(DirectBase):
+    """On needs every proof to be good; off needs one way to work, tries them all and says what is true (second review of
+    Dec 22, 2026)."""
+    WAYS = ("_outside_write_over", "_outside_spoil", "outside_set_mark", "change_phones")
+
+    def forget(self):
+        """What another process would see: nothing this one remembers."""
+        sl._OUTSIDE_GONE.clear()
+        sl._OUTSIDE_READ.clear()
+        sl._PHONES_READ.clear()
+
+    def seen_off(self):
+        self.forget()
+        self.assertFalse(sl.phone_outside())
+        code, said = self.cli("phone", "list")[:2]                       # and really another process
+        self.assertEqual(code, 0, said)
+        self.assertIn("(the owner's switch) is off", said)
+
+    def mark(self):
+        return sl.person_path(sl.OUTSIDE_MARK)
+
+    def glass(self):
+        with mock.patch.object(sl, "proc_table", lambda *a, **k: {os.getpid(): (1, 0, 0, "python")}):
+            return sl._run_quiet(sl.break_glass, confirmed="the person")
+
+    def test_the_marker_stays_the_same_while_nobody_touches_it(self):
+        self.on()
+        was = sl._outside_file()
+        end = time.monotonic() + 3
+        while time.monotonic() < end:                                    # read, listed and looked at by others all along
+            with open(self.mark(), encoding="utf-8") as f:
+                f.read()
+            os.stat(self.mark())
+            time.sleep(0.2)
+        self.assertEqual(sl._outside_file(), was)
+        self.forget()
+        self.assertTrue(sl.phone_outside())
+        self.assertIn("(the owner's switch) is on", self.cli("phone", "list")[1])
+
+    def test_moved_linked_or_touched_it_is_another_marker(self):
+        """The system's own change time, on Windows too, with no off and no list of ended turn-ons to help."""
+        p = self.mark()
+        for what in (lambda: (os.rename(p, p + ".aside"), os.rename(p + ".aside", p)),
+                     lambda: (os.link(p, p + ".kept"), os.remove(p), os.rename(p + ".kept", p)),
+                     lambda: os.utime(p)):
+            self.on()
+            self.assertTrue(sl.phone_outside())
+            time.sleep(0.05)                                             # (a clock that ticks every 16 ms)
+            what()
+            self.seen_off()
+
+    def test_moved_aside_off_and_moved_back_stays_off(self):
+        self.on()
+        p = self.mark()
+        os.rename(p, p + ".aside")
+        self.assertFalse(sl.phone_outside())
+        self.assertTrue(sl.phone_outside_set(False, by="the test"))      # it already looked off: ended all the same
+        self.assertEqual([x["state"] for x in self.audit_rows()], ["on", "off"])
+        self.assertNotIn("outside", sl.load_phones()["data"])
+        os.replace(p + ".aside", p)
+        self.seen_off()
+
+    def test_each_way_alone_is_enough(self):
+        def no(*a, **kw):
+            raise PermissionError(13, "Permission denied")
+        for alone in self.WAYS + ("times", "empty"):
+            self.forget()
+            self.on()
+            spoil = sl._outside_spoil
+            with mock.patch.multiple(sl, **{n: no for n in self.WAYS if n != alone}):
+                if alone in ("times", "empty"):
+                    sl._outside_spoil = lambda how, a=alone: spoil(how) if how == a else no()
+                self.assertEqual(sl.outside_turn_off("the test"), (True, ""), alone)
+                self.forget()
+                self.assertFalse(sl.phone_outside(), alone)
+            sl._outside_spoil = spoil
+
+    def test_when_no_way_works_it_says_so_everywhere_and_keeps_trying(self):
+        def no(*a, **kw):
+            raise PermissionError(13, "Permission denied")
+        self.on()
+        key = sl.phone_web_pair(sl.phone_web_open_pairing()["code"], "Pixel")[1]["key"]
+        self.assertTrue(key)
+        srv = REAL_SERVER(None, self.web_port, TOKEN, {"on": False})
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with mock.patch.multiple(sl, **{n: no for n in self.WAYS}):
+            with self.assertRaises(sl.StillOn) as e:
+                sl.phone_outside_set(False, by="the test")
+            self.assertRegex(str(e.exception), "^It is still on: .*Permission denied")
+            self.assertFalse(sl.phone_outside())                         # what this process answers has ended
+            c = http.client.HTTPConnection("127.0.0.1", self.web_port, timeout=20)
+            c.request("POST", "/api/phone/outside/off", "{}", {"x-studio-token": TOKEN, "content-type": "application/json",
+                                                               "origin": "http://127.0.0.1:%d" % self.web_port})
+            r = c.getresponse()
+            self.assertEqual((r.status, json.loads(r.read())["error"]), (409, "still_on"))
+            c.close()
+            v = sl.phone_web_view()
+            self.assertEqual((v["direct"]["on"], v["direct"]["word"]), (True, "On"))
+            self.assertIn("It is still on", v["direct"]["line"])
+            self.assertNotIn("Only this computer", v["foot"])
+            run = sl._run_quiet(sl.phone_command, mock.Mock(action="direct", target="off"), None)
+            self.assertEqual(run[0], 1)
+            self.assertIn("It is still on", run[1])
+            code, said = self.glass()
+            self.assertEqual(code, 1)
+            self.assertIn("It is still on", said)
+            self.assertTrue(sl.lockdown())                               # the glass is broken all the same
+            code, said = sl._run_quiet(sl.restore, confirmed="the person")
+            self.assertEqual(code, 1)
+            self.assertRegex(said, "Agents may book jobs again.*It is still on")
+            self.assertFalse(sl.lockdown())                              # and never stays broken because of this
+            with self.assertRaises(sl.StillOn):
+                sl.phones_closed("the test", "undo setup")
+        self.assertIn("still_on", self.source("do_POST"))
+        sl._OUTSIDE_TRIED.clear()
+        sl.outside_noticed()                                             # as soon as a way works again
+        self.assertEqual(sl.outside_still_on(), "")
+        self.seen_off()
+        self.assertEqual([x["state"] for x in self.audit_rows()], ["on", "off"])
+
+    @staticmethod
+    def source(name):
+        with open(sl.__file__, encoding="utf-8") as f:
+            text = f.read()
+        return text[text.index("def %s(" % name):][:9000]
+
+    def test_why_it_is_still_on_is_said_in_the_systems_few_words_everywhere(self):
+        def no(*a, **kw):
+            raise PermissionError(13, "Permission denied")
+
+        def long(*a, **kw):
+            raise sl.BoardError("NO ACCESS: a paragraph for AI agents. Don't retry. Tell the person.")
+        self.on()
+        with mock.patch.multiple(sl, change_phones=long, _outside_write_over=long, _outside_spoil=no, outside_set_mark=no):
+            said = sl.outside_turn_off("the test")[1]
+            self.assertIn(" (Permission denied). Close", said)
+            self.assertNotRegex(said, "AI agents|something undid")
+            self.assertEqual(sl.phone_web_view()["direct"]["line"], said)    # the page, later, the same
+            self.assertIn(said, sl._run_quiet(sl.phone_command, mock.Mock(action="direct", target="off"), None)[1])
+        with mock.patch.multiple(sl, **{n: long for n in self.WAYS}):    # no reason of the system's: none is said
+            said = sl.outside_turn_off("the test")[1]
+            self.assertIn(". Close whatever", said)
+            self.assertNotIn("(", said)
+
+    def test_a_folder_in_the_markers_place(self):
+        self.on()
+        os.remove(self.mark())
+        os.makedirs(os.path.join(self.mark(), "x"))
+        self.assertFalse(sl.phone_outside())
+        code, said = self.glass()
+        self.assertEqual(code, 0, said)
+        code, said = sl._run_quiet(sl.restore, confirmed="the person")
+        self.assertEqual((code, bool(sl.lockdown())), (0, False), said)
+        self.seen_off()
+        with self.assertRaises((OSError, sl.BoardError)):                # and it can't be turned on over it
+            sl.phone_outside_set(True, by="the test")
+        self.seen_off()
+
+    def test_a_glass_that_cant_lock_down_still_stops_the_jobs_and_says_so(self):
+        self.on()
+        real = sl.write_json
+
+        def no(p, *a, **kw):
+            if os.path.basename(p) == "lockdown.json":
+                raise PermissionError(13, "Permission denied")
+            return real(p, *a, **kw)
+        with mock.patch.object(sl, "write_json", no):
+            code, said = self.glass()
+        self.assertEqual(code, 1)
+        self.assertRegex(said, "Glass broken. Stopped 0 jobs.*new jobs can still start")
+        self.assertNotIn("nothing new starts", said)
+        self.seen_off()
+
+    def test_a_full_disk(self):
+        self.on()
+        def full(*a, **kw):
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(sl, "write_json", full):
+            self.assertEqual(sl.outside_turn_off("the test"), (True, ""))
+        self.seen_off()
+
+    @unittest.skipIf(sl.IS_WIN or hasattr(os, "getuid") and os.getuid() == 0, "root may write anywhere")
+    def test_a_folder_nothing_can_be_written_in(self):
+        self.on()
+        d = os.path.dirname(self.mark())
+        os.chmod(d, 0o500)
+        self.addCleanup(os.chmod, d, 0o700)
+        self.assertEqual(sl.outside_turn_off("the test"), (True, ""))
+        self.forget()
+        self.assertFalse(sl.phone_outside())
+        os.chmod(d, 0o700)
+        self.seen_off()
+        self.on()
+        os.chmod(d, 0o500)
+        code, said = self.glass()                                        # it stops what runs, and says what it couldn't do
+        self.assertEqual(code, 1)
+        self.assertIn("new jobs can still start", said)
+        self.assertNotIn("nothing new starts", said)
+        os.chmod(d, 0o700)
+        self.seen_off()
+
+    @unittest.skipUnless(sl.IS_WIN, "how Windows shares files")
+    def test_another_program_really_holds_the_files_open(self):
+        """A second process has the marker open without delete sharing (as most programs' open does), and without any
+        sharing; then the same for phones.json too. Off, Break the glass and Restore all end off, for good."""
+        for share in (1, 0):
+            for names in ((sl.OUTSIDE_MARK,), (sl.OUTSIDE_MARK, "phones.json")):
+                for do in ("off", "glass"):
+                    with self.subTest(share=share, names=names, do=do):
+                        self.forget()
+                        self.on()
+                        self.assertTrue(sl.phone_outside())
+                        time.sleep(0.05)
+                        p = subprocess.Popen([sys.executable, "-c", HOLD, str(share)] + [sl.person_path(n) for n in names],
+                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                        self.addCleanup(p.stdout.close)
+                        try:
+                            self.assertEqual(p.stdout.readline().strip(), "held")
+                            with self.assertRaises(OSError):             # it is really held
+                                os.replace(self.spare(), self.mark())
+                            if do == "off":
+                                self.assertEqual(sl.outside_turn_off("the test")[1], "")
+                            else:
+                                self.assertEqual(self.glass()[0], 0)
+                                self.assertEqual(sl._run_quiet(sl.restore, confirmed="the person")[0], 0)
+                                self.assertFalse(sl.lockdown())
+                            self.forget()
+                            self.assertFalse(sl.phone_outside())
+                        finally:
+                            p.stdin.close()
+                            p.wait(20)
+                        self.seen_off()                                  # and once it lets go
+
+    def spare(self):
+        p = os.path.join(os.path.dirname(self.mark()), "spare")
+        with open(p, "w") as f:
+            f.write("x")
+        return p
+
+    def damaged(self):
+        return (b"[" * 100000, b"[" * 16000, b'{"id":' * 20000, b"\xff\xfe\x00", b"", b"null", b'{"id": 5}', b'{"id": ["a"]}', b"x" * 300000)
+
+    def test_a_damaged_file_is_off_everywhere_and_nothing_falls_over(self):
+        for name in (sl.OUTSIDE_MARK, "phones.json", sl.OUTSIDE_OVER):
+            for bad in self.damaged():
+                self.forget()
+                p = sl.person_path(sl.OUTSIDE_OVER)
+                if os.path.exists(p):
+                    os.remove(p)
+                self.on()
+                self.open_pairing()
+                h = sl.PhoneHost(None, "test")
+                self.access.here = True
+                h.load_state()
+                self.assertTrue(h.outside)
+                a, b = socket.socketpair()
+                h.conns[a] = {"ip": "8.8.8.8", "t": time.time(), "est": True, "dev": None, "revoke": None, "ctl": None,
+                              "tried": False, "known": False, "out": True, "turn": 1}
+                with open(sl.person_path(name), "wb") as f:
+                    f.write(bad)
+                h.listen = lambda port: None
+                h.refresh()                                              # Phone link
+                self.assertFalse(h.outside, (name, bad[:9]))
+                self.assertNotIn(a, h.conns)                             # who is connected is let go
+                b.close()
+                self.assertIsNone(sl.outside_id())
+                self.assertEqual(sl.phone_web_view()["direct"]["word"], "Off")   # the page
+                w = sl.PhoneWeb(None, "test")                            # the phone page's server
+                self.assertNotIn("0.0.0.0", w.refresh())
+                w.stop()
+                self.assertEqual(sl.outside_turn_off("the test")[1], "")
+                self.forget()
+                self.assertFalse(sl.phone_outside())
+                with open(sl.person_path(sl.OUTSIDE_OVER), "wb") as f:   # a damaged list of ended ones: off, and a new
+                    f.write(bad)                                         # Yes still turns it on
+                self.on()
+                self.assertTrue(sl.phone_outside())
+                sl.phone_outside_set(False, by="the test")
+        p = os.path.join(self.home, "deep.json")
+        for bad in self.damaged():
+            with open(p, "wb") as f:
+                f.write(bad)
+            self.assertFalse(sl._read_json(p) and sl._read_json(p).get("on"))
+            sl._OUTSIDE_READ.clear()
+            try:
+                got = sl._small_json(p, 1)
+            except OSError:                                              # too big to be read at all
+                got = None
+            self.assertNotIsInstance((got or {}).get("id"), str)
+        self.assertEqual(self.cli("phone", "list")[0], 0)                # the command
+        self.assertEqual(self.cli("phone", "direct", "off")[0], 0)
+
+    def test_when_the_state_cant_be_read_at_all_nobody_outside_is_answered(self):
+        h = sl.PhoneHost(None, "test")
+        h.outside = True
+        a, b = socket.socketpair()
+        h.conns[a] = {"out": True, "ctl": None}
+        with mock.patch.object(sl, "load_phones", side_effect=RuntimeError("x")), self.assertRaises(RuntimeError):
+            h.load_state(force=True)
+        self.assertEqual((h.outside, h.conns), (False, {}))
+        b.close()
+
+    def test_off_by_itself_is_written_down_once_and_the_page_says_so(self):
+        self.on()
+        self.assertEqual(sl.phone_web_view()["direct"]["line"], "")
+        time.sleep(0.05)
+        os.utime(self.mark())                                            # nobody turned it off
+        codes = [subprocess.Popen([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import studio_lock as s; "
+                                   "s.outside_noticed()" % os.path.dirname(os.path.abspath(sl.__file__))], env=dict(os.environ))
+                 for _ in range(3)]
+        for _ in range(3):
+            v = sl.phone_web_view()["direct"]
+        self.assertEqual([p.wait(60) for p in codes], [0, 0, 0])
+        v = sl.phone_web_view()["direct"]
+        self.assertEqual((v["on"], v["word"], v["line"]), (False, "Off", sl.OUTSIDE_LOST))
+        rows = self.audit_rows()
+        self.assertEqual(len(rows), 2, rows)
+        self.assertIn("by itself", rows[1]["what"])
+        self.on()
+        self.assertEqual(sl.phone_web_view()["direct"]["line"], "")      # turned on again: said no more
+        sl.phone_outside_set(False, by="the test")
+        self.assertEqual(sl.phone_web_view()["direct"]["line"], "")      # turned off by someone: nothing to say
+        self.forget()
+        self.on()
+        with open(sl.person_path("phones.json"), "w") as f:              # an older phones.json put back over it
+            json.dump({"data": {"v": 1}, "sig": "0" * 64}, f)
+        with mock.patch.object(sl.time, "time", lambda t=time.time: t() + 60):
+            sl.outside_noticed()
+        self.assertEqual(sl.outside_line(), sl.OUTSIDE_LOST)
+
+    def test_an_off_that_could_read_nothing_still_leaves_its_line(self):
+        self.on()
+        for n in (sl.OUTSIDE_MARK, "phones.json"):
+            with open(sl.person_path(n), "wb") as f:
+                f.write(b"[" * 100000)
+        self.forget()
+        self.assertEqual(sl.outside_turn_off("the test"), (True, ""))
+        self.assertEqual(sl.outside_turn_off("the test"), (False, ""))
+        rows = self.audit_rows()
+        self.assertEqual([(x["state"], x["turn"]) for x in rows], [("on", rows[0]["turn"]), ("off", rows[0]["turn"])])
+        self.assertEqual(sl.outside_line(), "")                          # someone turned it off: not "by itself"
+
+    def test_a_sandboxed_off_beside_the_board_counts_and_is_finished_by_the_others(self):
+        self.on()
+        own, shared = sl._outside_over_paths()
+        turn = sl.outside_id()
+        sl.write_json(shared, {"over": [turn]})
+        self.assertFalse(sl.phone_outside())
+        sl.outside_noticed()
+        self.assertNotIn("outside", sl.load_phones()["data"])
+        self.assertIn(turn, sl._outside_over(own))
+        os.remove(shared)
+        self.seen_off()
+
+    def test_a_link_in_the_markers_place_is_never_written_through(self):
+        self.on()
+        other = os.path.join(self.home, "someone-elses.txt")
+        with open(other, "w") as f:
+            f.write("keep me")
+        for link in (os.link, os.symlink):
+            os.remove(self.mark())
+            try:
+                link(other, self.mark())
+            except OSError:                                              # Windows without the right to make links
+                with open(self.mark(), "w"):
+                    pass
+                continue
+            self.assertIsNone(sl._outside_file())
+            self.assertFalse(sl.phone_outside())
+            self.assertEqual(sl.outside_turn_off("the test")[1], "")
+            with open(other) as f:
+                self.assertEqual(f.read(), "keep me")
 
 
 class LeftOpen(DirectBase):
@@ -867,7 +1262,7 @@ class LeftOpen(DirectBase):
 class Network(DirectBase):
     """The switch belongs to the network it was turned on in."""
 
-    def test_on_another_network_it_asks_nothing_and_says_nothing(self):
+    def test_on_another_network_it_asks_nothing_and_says_so_in_one_line(self):
         r = self.router("pcp")
         self.on()
         sl.phone_web_open_pairing()
@@ -877,12 +1272,14 @@ class Network(DirectBase):
         os.environ["STUDIO_LOCK_FAKE_GATEWAY"] = FAKE + ",mac=02:00:00:00:00:99"   # a cafe with the same addresses
         self.assertTrue(self.until(lambda: self.access.here is False, 12))
         got = sl.phone_web_view()["direct"]
-        self.assertEqual((got["on"], got["word"], got["line"]), (True, "Not connected", ""))
+        self.assertEqual((got["on"], got["word"], got["line"]), (True, "Not connected",
+                         "This isn't the network you turned this on in. To use it here, turn it off and on."))
         self.assertIsNone(sl.direct_now("web"))
         time.sleep(1.5)
         self.assertEqual(len(r.asked), n)                                # that network's router is never asked anything
         os.environ["STUDIO_LOCK_FAKE_GATEWAY"] = FAKE                    # home again
         self.assertTrue(self.until(lambda: sl.direct_now("web"), 20))
+        self.assertEqual(sl.phone_web_view()["direct"]["line"], "")      # only in that state
 
     def test_no_router_when_it_was_turned_on_says_not_connected(self):
         os.environ["STUDIO_LOCK_FAKE_GATEWAY"] = ""
@@ -1343,6 +1740,133 @@ class Strangers(DirectBase):
                            ("https://x.example/a/b", "https://x.example/a/b"), ("~/x", "(a folder)")):
             self.assertEqual(sl.FOLDER_IN_TEXT.sub("(a folder)", text), want)
 
+    def test_a_folder_is_taken_out_however_it_is_written(self):
+        for text in (r"cl -IC:\Users\jane\inc x.c", "gcc -I/home/jane/include a.c", "tar -C/home/jane/app", "-L/home/jane/lib",
+                     "docker run -v data:/home/jane/x img", "PYTHONPATH=src:/home/jane/lib pytest", "--out=/home/jane/x",
+                     r"C:\Users\Doe, Jane\proj", r"C:\Users\O'Jane\proj", "C:/Users/jane (work)/proj", r"C:\Users\Doe, Jane",
+                     "/Users/Mary O'Jane", "/Users/Mary Jane Doe", r'"C:\Users\Mary Jane\my app\x.py" --fast', "file:///home/jane/x",
+                     "file:///C:/Users/jane/x", "C:/Users/jane/x", r"\\server\jane\x", r"\\?\C:\Users\jane\x", "//nas/jane/share",
+                     "~jane/app", "~/jane/app", r"%USERPROFILE%\jane", "$HOME/jane/x", r"..\jane\app", "a/../../jane/x",
+                     r"C:Users\jane", "C:\\\\Users\\\\jane\\\\app", "[/home/jane/x]", "claude@/home/jane/app", "a,/home/jane/x",
+                     "open?path=%2Fhome%2Fjane", "C%3A%5CUsers%5Cjane%5Cx", "git clone ssh://nas/clients/jane", "smb://nas/jane/x",
+                     "/janesfolder", "cd /janesfolder", "GET /home/jane/x"):
+            got = sl.no_folders(text, (None, None))
+            self.assertNotRegex(got.lower(), "jane|doe", text)
+            self.assertIn("(a folder)", got)
+        self.assertEqual(sl.no_folders("cd /home/jane/app && make", (None, None)), "cd (a folder) && make")
+        for text in ("and/or 3/4", "build 12/22/2026", "https://example.com/a/b", "./gradlew test", "src/home/index.ts",
+                     "@types/node", "ratio 3:4 at 10:30", "~3/4 done", "TCP/IP", "http://localhost:3000/a/b", "owner/repo#12",
+                     "anthropic/claude-opus-5-6", "50%/hour", "$5/month", "1.5 GB/s", "it's done, ok; yes", r"regex \d+",
+                     "GET /api/v1/users returned 500", "GET /v1/users returned 500", "POST /login failed", "calls /api/v1/users", "https%3A%2F%2Fexample.com",
+                     "group%2Fproject", "100% of 3/4", "5 GB /day", "yes /or no"):
+            self.assertEqual(sl.no_folders(text, (None, None)), text)
+        t = time.monotonic()                                             # nothing an agent writes makes it slow
+        for unit in ("/a/", "/a b", "a -I", "C:x", "\\", "$a", "~a", "//a", "..", "file:", "%2F", "%2Fa", " /abc", "ssh:/"):
+            sl.no_folders(unit * 5000 + "/", (None, None))
+        self.assertLess(time.monotonic() - t, 5)
+
+    def test_folders_in_field_names_and_this_computers_user(self):
+        with mock.patch.dict(os.environ, {"HOME": "/srv/people/janedoe", "USERPROFILE": "/srv/people/janedoe"}), \
+                mock.patch("getpass.getuser", lambda: "jdoe"):
+            who = sl._who_here()
+            got = sl.no_folders({"owners": {"a@/home/x/one": {"cwd": "work"}, "a@/home/x/two": 1, "jdoe": 2},
+                                 "path": "shop", "t": ["x/srv/people/janedoe/a b", "by JaneDoe, jdoe", "janedoes jdoe1"]}, who)
+        self.assertEqual(got, {"owners": {"a@(a folder)": {"cwd": "(a folder)"}, "a@(a folder) 2": 1, "you": 2},
+                               "path": "(a folder)", "t": ["x(a folder) b", "by you, you", "janedoes jdoe1"]})
+        with mock.patch.dict(os.environ, {"HOME": "/home/dev", "USERPROFILE": "/home/dev"}), \
+                mock.patch("getpass.getuser", lambda: "dev"):            # a name that is an ordinary word stays one
+            self.assertEqual(sl.no_folders("npm run dev", sl._who_here()), "npm run dev")
+
+    def test_a_user_named_like_one_of_the_programs_own_words(self):
+        key = self.pair()["key"]
+        sl.log_event("claimed", owner="Mode", job="Mode's build", project="Max")
+        plain = {}
+        for name in ("nobody-at-all", "Mode", "Max", "Normal", "Owners"):
+            with mock.patch.dict(os.environ, {"HOME": "/home/" + name, "USERPROFILE": "/home/" + name}), \
+                    mock.patch("getpass.getuser", lambda n=name: n):
+                for route in ("/api/status", "/api/history", "/api/log", "/api/settings", "/api/insights", "/api/cleanup"):
+                    code, body, _ = self.ask(route=route, x_studio_device=key)
+                    self.assertEqual(code, 200, (name, route))
+                    d = json.loads(body)
+                    if route == "/api/status":
+                        self.assertIn(d["mode"]["mode"], ("normal", "using", "paused"), name)
+                    names = lambda x: {k: names(v) for k, v in x.items()} if isinstance(x, dict) else None   # noqa: E731
+                    d = {k: names(v) for k, v in d.items() if k != "week" and k != "owners"}
+                    self.assertEqual(d, plain.setdefault(route, d), (name, route))
+        who = (None, re.compile(sl.re.escape("mode"), re.I))
+        self.assertEqual(sl.no_folders({"mode": "mode", "owners": {"mode": {"mode": 1}}, "owner": "Mode"}, who),
+                         {"mode": "mode", "owners": {"you": {"mode": 1}}, "owner": "you"})
+        with mock.patch("getpass.getuser", lambda: "jane"):
+            self.assertEqual(sl.no_folders("Jane's build by jane"), "Jane's build by you")
+
+    def test_field_names_and_errors_on_the_wire(self):
+        key = self.pair()["key"]
+        folder = "/home/some person/shop"
+        with mock.patch.object(sl, "week", lambda n: {"owners": {"a@" + folder: {"jobs": 1}}}):
+            code, body, _ = self.ask(route="/api/history", x_studio_device=key)
+        self.assertEqual((code, list(json.loads(body)["owners"])), (200, ["a@(a folder)"]))
+        with mock.patch.object(sl, "snapshot", side_effect=sl.BoardError("can't read %s/board.json" % folder)):
+            code, body, _ = self.ask(route="/api/status", x_studio_device=key)
+        self.assertEqual((code, json.loads(body)["error"]), (503, "can't read (a folder)"))
+
+    def test_sixty_strangers_dont_keep_out_a_phone_on_a_new_address(self):
+        """What the second review measured, with a clock of its own: 60 strangers, 250 connections a second in all."""
+        now = [1000.0]
+        self.patch("time", mock.Mock(monotonic=lambda: now[0], time=time.time, sleep=lambda s: None))
+        import random
+        rnd = random.Random(1)                                           # nobody asks in step with anybody
+        for limits in (sl.DASH_REMOTE_ASKS, sl.PHONE_STRANGERS):
+            for many, rate in ((60, 250), (240, 1000)):
+                s, ok, n, served = sl.Strangers(*limits), 0, 0, 0
+                for i in range(rate * 60):
+                    now[0] += rnd.random() * 2 / rate
+                    got = s.ok("8.8.%d.7" % rnd.randrange(many))
+                    served += bool(got and i > rate * 30)
+                    if rnd.random() < (3.0 if i < rate * 15 else 1.0) / rate:   # from the start, others nobody saw yet
+                        n += 1
+                        ok += bool(s.ok("9.%d.1.1" % n))
+                self.assertGreater(n, 60)
+                self.assertGreaterEqual(ok, n * 24 / 25, (limits, many, ok, n))
+                self.assertLess(served / 30.0, limits[1][0] * 1.2)       # and strangers get only so much in all
+
+    def test_addresses_that_showed_a_key_are_kept_across_a_restart_as_hashes(self):
+        S = sl.Strangers
+        S.showed_key("9.9.9.1")
+        p = sl.person_path(S.KNOWN_FILE)
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("9.9.9.1", text)
+        S.FROM = None                                                    # a new process
+        self.assertTrue(S.known("9.9.9.1"))
+        self.assertFalse(S.known("9.9.9.2"))
+        self.assertEqual(S((0.001, 1), (0.001, 1)).turn("9.9.9.1"), 0)
+        a = S((99, 99), (99, 99), (99, 99))
+        self.assertEqual([a.turn("8.8.8.8") for _ in range(3) if a.ok("8.8.8.8")], [1, 2, 3])   # who came often goes first
+        d = json.loads(text)
+        d["known"] = {k: v - 8 * 86400 for k, v in d["known"].items()}   # a week later
+        sl.write_json(p, d)
+        S.FROM = None
+        self.assertFalse(S.known("9.9.9.1"))
+        for bad in (b"[" * 100000, b'{"known": 5}', b'{"known": {"x": "y"}}', b"\xff"):
+            with open(p, "wb") as f:
+                f.write(bad)
+            S.FROM = None
+            self.assertFalse(S.known("9.9.9.1"))
+
+    def test_off_forgets_the_addresses_and_a_week_does_too(self):
+        S = sl.Strangers
+        p = sl.person_path(S.KNOWN_FILE)
+        S.showed_key("9.9.9.1")
+        sl.write_json(p, {"known": dict(S.kept(p), **{"a" * 32: time.time() - 8 * 86400})})
+        self.access.look(self)                                           # the switch is on: only the old one goes
+        self.assertEqual(list(S.kept(p)), [S.tag("9.9.9.1")])
+        self.assertTrue(S.known("9.9.9.1"))
+        sl.phone_outside_set(False, by="the test")
+        self.assertEqual((S.kept(p), S.KNOWN), ({}, {}))
+        S.KNOWN[S.tag("9.9.9.1")] = time.time()                          # what another process still remembers
+        self.access.look(self)
+        self.assertFalse(S.known("9.9.9.1"))
+
     def test_a_key_paired_over_it_ends_with_the_switch_and_tailscales_doesnt(self):
         direct = self.pair()["key"]
         wp = sl.phone_web_open_pairing()
@@ -1383,6 +1907,34 @@ class Strangers(DirectBase):
         w = sl.PhoneWeb(None, "test")
         with self.assertRaises(ValueError):
             w._open("0.0.0.0")
+
+
+class LowPriority(unittest.TestCase):
+    def test_it_is_true_on_every_system(self):
+        got = []
+
+        def run():
+            sl.low_priority_thread()
+            if sl.IS_WIN:
+                import ctypes
+                k = ctypes.WinDLL("kernel32")
+                k.GetCurrentThread.restype = ctypes.c_void_p
+                got.append(k.GetThreadPriority(ctypes.c_void_p(k.GetCurrentThread())))
+            elif sys.platform == "darwin":
+                import ctypes
+                got.append(ctypes.CDLL(None).qos_class_self())
+            else:
+                got.append(os.getpriority(os.PRIO_PROCESS, threading.get_native_id()))
+        t = threading.Thread(target=run)
+        t.start()
+        t.join(10)
+        self.assertTrue(got)
+        if sl.IS_WIN:
+            self.assertEqual(got, [-2])
+        elif sys.platform == "darwin":
+            self.assertEqual(got, [0x11])
+        else:
+            self.assertGreaterEqual(got[0], 10)
 
 
 class PrivateOnly(DirectBase):
@@ -1471,6 +2023,26 @@ class Link(DirectBase):
         c = Conn(self.port, ident, key)                                  # an address that showed a key keeps its own share
         self.assertTrue(c.ask("ping")["ok"])
         c.close()
+
+    def test_who_makes_room_an_address_that_keeps_coming_before_a_new_one(self):
+        h, ident, key = self.paired()
+        self.from_outside()
+        self.on()
+        self.assertTrue(self.until(lambda: h.outside, 5))
+        fakes = [socket.socket() for _ in range(sl.PHONE_MAX_HALF_OPEN)]
+        with h.lock:
+            for i, x in enumerate(fakes):                                # the oldest one is a new phone's
+                h.conns[x] = {"ip": "8.8.%d.8" % i, "t": time.time() - 2 + i / 100.0, "est": False, "dev": None,
+                              "revoke": None, "ctl": None, "tried": False, "known": False, "out": True, "turn": 1 if i == 0 else 9}
+        c = Conn(self.port, ident, key)
+        self.assertIn(fakes[0], h.conns)
+        self.assertNotIn(fakes[1], h.conns)
+        self.assertTrue(c.ask("ping")["ok"])
+        c.close()
+        with h.lock:
+            for x in fakes:
+                h.conns.pop(x, None)
+                x.close()
 
     def test_a_banned_address_costs_nobody_anything(self):
         h, ident, key = self.paired()
