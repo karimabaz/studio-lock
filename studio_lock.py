@@ -17271,14 +17271,14 @@ def run_command(cfg, a, command):
         if live_ticket(a.owner, command):               # its ticket waits or runs: never a second copy
             return BUSY
         if ticket and os.environ.pop("STUDIO_LOCK_WSL_BUSY", ""):   # WSL: the Windows side already said busy
-            start_ticket(cfg, a, command, cmd_key, busy_why="the computer is busy (see above)")
-            return BUSY
+            t = start_ticket(cfg, a, command, cmd_key, busy_why="the computer is busy (see above)")
+            return 1 if t and t.get("state") == "lost" else BUSY
         h = claim(cfg, a.owner, a.job, a.minutes, os.getpid(), a.task_type, a.resources, a.cpu, a.mem, a.gpu,
                   0 if ticket else a.wait, via="run", cmd_key=cmd_key, command=command, extra=job_extra(a),
                   quiet_busy=ticket)
         if not h and ticket:
-            start_ticket(cfg, a, command, cmd_key, busy_why=LAST_BUSY["why"])
-            return BUSY
+            t = start_ticket(cfg, a, command, cmd_key, busy_why=LAST_BUSY["why"])
+            return 1 if t and t.get("state") == "lost" else BUSY
     except (SystemExit, KeyboardInterrupt):
         raise
     except BoardError as e:
@@ -18771,6 +18771,52 @@ def all_tickets(live_only=False):
                   key=lambda t: t.get("created") or "")
 
 
+JOB_KILLS = 0x2000              # Windows: this job object ends everything in it when it closes
+
+
+def shell_job():
+    """Windows: the limits of the job object this process is in (an agent's shell often is in one), -1 when they can't be
+    read, or None: in none, or another system."""
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        k.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                ctypes.c_void_p]
+        inside, info = wintypes.BOOL(), (ctypes.c_ulonglong * 18)()    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        if k.IsProcessInJob(k.GetCurrentProcess(), None, ctypes.byref(inside)) and not inside.value:
+            return None
+        if not k.QueryInformationJobObject(None, 9, ctypes.byref(info), ctypes.sizeof(info), None):
+            return -1
+        return info[2] & 0xFFFFFFFF                     # LimitFlags, after two 8-byte times
+    except (OSError, AttributeError, ImportError):
+        return -1
+
+
+def runner_kept(t):
+    """Is this ticket's runner in a job object that ends it when the shell that started it closes?"""
+    n = t.get("runner_job")
+    return isinstance(n, int) and n > 0 and bool(n & JOB_KILLS)
+
+
+def log_ticket_lost(t):
+    """The row a lost ticket leaves, with what tells why: did its runner ever answer, did it get out of the shell's job
+    object, and what do that one and the shell's own do when they close."""
+    try:
+        got = _read_json(ticket_file(t["id"], "start"), {}) or {}
+    except (OSError, ValueError):
+        got = {}
+    n = minutes_since(t.get("created"))
+    log_event("ticket_lost", owner=t.get("owner"), job=t.get("job"), ticket=t["id"], why=t["why"],
+              runner_seen=bool(t.get("runner_pid")), after_seconds=round(n * 60) if n is not None else None,
+              **{k: got.get(k) for k in ("runner_out", "shell_job", "runner_exit") if got.get(k) is not None},
+              **({"runner_job": t["runner_job"]} if t.get("runner_job") is not None else {}))
+
+
 def ticket_check(t):
     """A live ticket whose runner is gone reads "lost" (and stays so)."""
     if not t or t.get("state") not in TICKET_LIVE or t.get("host") not in (None, socket.gethostname()):
@@ -18783,12 +18829,12 @@ def ticket_check(t):
         job = t.get("job_pid") and not proc_gone(t["job_pid"], t.get("job_pid_start"))
         t.update(state="lost", ended=iso(), why="its runner stopped (%s)%s" % (why, (
             "; its job (process %s) was still running, and Studio Lock never stops it" % t["job_pid"]) if job
-            else ""))
+            else "; Windows ends it together with the shell that started it" if runner_kept(t) else ""))
         try:
             save_ticket(t)
         except OSError:                                 # a full disk: it reads lost now and is saved next time
             pass
-        log_event("ticket_lost", owner=t.get("owner"), job=t.get("job"), ticket=t["id"], why=t["why"])
+        log_ticket_lost(t)
     return t
 
 
@@ -18961,13 +19007,14 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
     try:
         try:
             with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
-                return _start_ticket(cfg, a, command, cmd_key, busy_why, who)
+                t, new = _start_ticket(cfg, a, command, cmd_key, who)
         except BoardError as e:
             if e.kind == "disk":
                 raise OSError(errno.ENOSPC, str(e))
             if e.kind == "access":
                 raise                                   # main says so: never "busy"
-            return _start_ticket(cfg, a, command, cmd_key, busy_why, who)
+            t, new = _start_ticket(cfg, a, command, cmd_key, who)
+        return ticket_queued(runner_seen(t, new[0]), busy_why) if new else t   # (the lock isn't held while it waits)
     except OSError as e:
         if access_refused(e):                           # the tickets' folder refuses this process (a sandbox)
             d = path("tickets") if os.path.isdir(path("tickets")) else home_dir()
@@ -18984,11 +19031,12 @@ TICKETS_PER_OWNER = 8           # live (waiting or running) tickets one owner ma
 TICKETS_TOTAL = 64              # and everyone together: each is a process of its own
 
 
-def _start_ticket(cfg, a, command, cmd_key, busy_why, who=None):
+def _start_ticket(cfg, a, command, cmd_key, who=None):
+    """(the ticket or None, (its runner's process,) when it was made just now; else all is said already)."""
     cwd = os.getcwd()
     t = live_ticket(a.owner, command)
     if t:
-        return t
+        return t, None
     live = [x for x in (ticket_check(x) for x in all_tickets(live_only=True)) if x and x.get("state") in TICKET_LIVE]
     mine = [x for x in live if x.get("owner") == a.owner]
     if len(mine) >= TICKETS_PER_OWNER or len(live) >= TICKETS_TOTAL:
@@ -18998,7 +19046,7 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why, who=None):
         say("BUSY, %s. Nothing was queued. Do other work, then try again when one of yours is done (`studio_lock "
             "ticket list`)." % why, state="busy", why=why, exit_code=BUSY)
         log_event("busy", owner=a.owner, job=a.job, why="ticket cap")
-        return None
+        return None, None
     gpu = bool(a.gpu) or "gpu" in (a.resources or [])
     names = sorted(set(check_name(n) for n in (a.resources or []) if n != "gpu"))
     t = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": a.owner, "job": a.job, "type": a.task_type,
@@ -19030,18 +19078,63 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why, who=None):
               **dict(agent_fields(t["agent_info"]),
                      **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {})))
     try:
-        spawn_runner(t, command)
+        return t, (spawn_runner(t, command),)
     except OSError as e:
         t.update(state="lost", ended=iso(), why="its runner could not start (%s)" % e)
         save_ticket(t)
-        say("the job could not be queued: its runner didn't start (%s). Run it with `studio_lock run -- ...` "
-            "instead." % e, state="not_started")
+        log_ticket_lost(t)
+        ticket_not_started(t)
+        return t, None
+
+
+RUNNER_SEEN_SECONDS = 20.0      # `start` waits this long for the runner's first word: usually under a second or two
+#                                 (on Windows with every core busy and 48 tickets at once, 11 at most)
+
+
+def runner_seen(t, p):
+    """Wait until the ticket's runner (`p`, what spawn_runner started) wrote itself into the ticket, so that "Queued" is only
+    ever said of a job somebody runs. Returns the ticket as it is then: lost when its runner ended without a word."""
+    end = time.monotonic() + RUNNER_SEEN_SECONDS
+    while p is not None:
+        code = p.poll()                                 # asked first: whatever it wrote before it ended is read below
+        now_ = read_ticket(t["id"])
+        if now_ and (now_.get("runner_pid") or now_.get("state") not in TICKET_LIVE):
+            return now_
+        if code is not None and (IS_WIN or code):       # (elsewhere the first process ends at once, with 0, by design)
+            t.update(state="lost", ended=iso(), why="its runner ended at once (exit code %s) and nothing ran" % code)
+            try:
+                write_json(ticket_file(t["id"], "start"), dict(
+                    _read_json(ticket_file(t["id"], "start"), {}) or {}, runner_exit=code))
+            except OSError:
+                pass
+            save_ticket(t)
+            log_ticket_lost(t)
+            return t
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.05)
+    return t
+
+
+def ticket_not_started(t):
+    say("the job could not be queued: %s. Run it with `studio_lock run -- ...` instead." % t["why"].replace(
+        "its runner could not start", "its runner didn't start"), state="not_started", ticket=t["id"])
+
+
+def ticket_queued(t, busy_why=None):
+    """Tell the agent about its new ticket. Returns the ticket."""
+    if t.get("state") == "lost":
+        ticket_not_started(t)
         return t
     lead = "BUSY, %s. " % busy_why if busy_why else ""
+    kept = " But this shell ends what it started when it closes, and Windows kept the ticket's runner inside it: ask " \
+           "`studio_lock ticket status %s` right after this command. If it says lost, run the job with `studio_lock " \
+           "run -- ...` and wait for it." % t["id"] if runner_kept(t) else ""
     say("%sQueued as ticket %s: it runs by itself when its turn comes, in this folder, with this command; its output "
         "goes to the ticket's log. Don't run the same command again. Next: `studio_lock ticket status %s --wait 40` "
-        "(repeat until it's done), and do other work meanwhile." % (lead, t["id"], t["id"]), state="ticket",
-        ticket=t["id"], ticket_state="waiting", next="studio_lock ticket status %s --wait 40" % t["id"])
+        "(repeat until it's done), and do other work meanwhile.%s" % (lead, t["id"], t["id"], kept), state="ticket",
+        ticket=t["id"], ticket_state="waiting", next="studio_lock ticket status %s --wait 40" % t["id"],
+        **({"runner_kept": True} if kept else {}))
     return t
 
 
@@ -19070,8 +19163,8 @@ def _win_append_fd(p):
 
 
 def spawn_runner(t, command):
-    """Start the ticket's runner, detached from the caller (see the section's notes). The command goes on its
-    command line (which survives a restart onto a changed file), never into a file."""
+    """Start the ticket's runner, detached from the caller (see the section's notes); returns the process. The command goes
+    on its command line (which survives a restart onto a changed file), never into a file."""
     log = append_fd(ticket_file(t["id"], "log"))
     args = self_command(["_runner", t["id"], "--"] + [str(x) for x in command])
     env = job_env()                                     # the job's environment reaches the runner in memory only
@@ -19082,9 +19175,13 @@ def spawn_runner(t, command):
             base = 0x08000000 | 0x00000200              # no window; its own process group (no Ctrl+C from the agent)
             for flags in (base | 0x01000000, base):     # out of the agent's job object, where Windows allows it
                 try:
-                    subprocess.Popen(args, creationflags=flags, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                     cwd=t["cwd"], env=env, close_fds=True)
-                    return
+                    p = subprocess.Popen(args, creationflags=flags, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                         cwd=t["cwd"], env=env, close_fds=True)
+                    try:                                # for its row, should it be lost (log_ticket_lost)
+                        write_json(ticket_file(t["id"], "start"), {"runner_out": flags != base, "shell_job": shell_job()})
+                    except OSError:
+                        pass
+                    return p
                 except OSError:
                     if flags == base:
                         raise
@@ -19093,6 +19190,7 @@ def spawn_runner(t, command):
             p = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                  cwd=t["cwd"], env=env, close_fds=True)
             p.wait(30)                                  # it forks the real runner and returns at once
+            return p
     finally:
         os.close(log)
 
@@ -19120,7 +19218,7 @@ def run_ticket(tid, command):
     if t.get("runner_pid") not in (None, me, os.getppid()) and not proc_gone(t["runner_pid"], t.get("runner_start")):
         return 0                                        # another runner has it
     if t.get("runner_pid") in (None,) or proc_gone(t["runner_pid"], t.get("runner_start")):
-        t.update(runner_pid=me, runner_start=pid_start(me))
+        t.update(runner_pid=me, runner_start=pid_start(me), runner_job=shell_job())
         save_ticket(t)
     cfg = load_config(config_path())
     a = argparse.Namespace(owner=t["owner"], job=t["job"], task_type=t["type"], minutes=float(t["minutes"]),
@@ -19362,6 +19460,7 @@ def ticket_view(t, with_tail=True):
                                "ended", "exit_code", "why", "explanation", "next", "hold", "job_pid", "lane",
                                "level", "ready_by", "minutes", "minutes_ran", "paused", "paused_held", "timing", "timing_why",
                                "no_access")}
+    d["runner_kept"] = runner_kept(t) or None
     if t["state"] == "waiting":
         try:
             b = load_board()
@@ -19491,7 +19590,9 @@ def say_ticket(d):
                "read `studio_lock ticket log %s` and start it again only if the output shows it didn't finish." % (
                    tid, tid)
     else:
-        text = "ticket %s is lost: %s. Next: start the job again (`studio_lock start -- ...`)." % (tid, d.get("why"))
+        text = "ticket %s is lost: %s. Next: %s." % (tid, d.get("why"), "run the job with `studio_lock run -- ...` and "
+                                                     "wait for it" if d.get("runner_kept") else
+                                                     "start the job again (`studio_lock start -- ...`)")
     say(text, **dict({x: v for x, v in d.items() if x not in ("id", "state")}, ticket=tid, ticket_state=s))
     if d.get("tail") and not OUT["json"]:
         print("\n".join("  | " + x for x in d["tail"].splitlines()))
