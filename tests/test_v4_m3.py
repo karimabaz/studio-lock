@@ -101,19 +101,21 @@ class Base(unittest.TestCase):
                      "mem_gb": mem, "gpu": False, "started": ago(10), "expected_minutes": 30, "pid": os.getpid(),
                      "host": socket.gethostname(), "cost_source": "measured"}, **more)
 
-    def ticket(self, tid):
-        for attempt in range(20):                        # Windows refuses a read while the runner replaces the file
+    def read_json(self, *names):
+        for attempt in range(20):                        # Windows refuses a read while a runner replaces the file
             try:
-                with open(os.path.join(self.home, "tickets", tid + ".json"), encoding="utf-8") as f:
+                with open(os.path.join(self.home, *names), encoding="utf-8") as f:
                     return json.load(f)
             except PermissionError:
                 if attempt == 19:
                     raise
                 time.sleep(0.1)
 
+    def ticket(self, tid):
+        return self.read_json("tickets", tid + ".json")
+
     def read_board(self):
-        with open(os.path.join(self.home, "board.json"), encoding="utf-8") as f:
-            return json.load(f)
+        return self.read_json("board.json")
 
     def ticket_id(self, out):
         import re
