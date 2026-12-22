@@ -22,7 +22,7 @@ def in_jobs(argv, flags, env):
         if not k.AssignProcessToJobObject(j, int(p._handle)): print("  assign failed", ctypes.get_last_error())
     out = p.communicate(b"\n", timeout=120)[0].decode("utf-8", "replace"); return p.returncode, out, js
 def world(name):
-    home = tempfile.mkdtemp(prefix="tk-", dir=os.environ.get("DIAG_DIR") or None)
+    home = tempfile.mkdtemp(prefix="tk-") if not os.environ.get("DIAG_DIR") else os.path.join(os.environ["DIAG_DIR"], "tk%d" % time.time()); os.makedirs(home, exist_ok=True)
     return home, dict(os.environ, STUDIO_LOCK_HOME=os.path.join(home, "sl"), STUDIO_LOCK_TESTING="1", STUDIO_LOCK_V4_OWNERS="*", PYTHONUTF8="1", STUDIO_LOCK_FAKE_LIVE="cpu=5,avail=30,gpu=0", STUDIO_LOCK_CORES="64", STUDIO_LOCK_MEMORY_GB="64")
 def cmd(home, n=0, owner="a"): return [sys.executable, SL, "start", "--owner", owner, "--job", "j%d" % n, "--minutes", "1", "--cpu", "1", "--mem", "1", "--", sys.executable, "-c", "import time; time.sleep(3); open(r'%s','w').write('ran')" % os.path.join(home, "ran%d" % n)]
 def tickets(home):
