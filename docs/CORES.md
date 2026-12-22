@@ -30,18 +30,6 @@ job had 4 cores kept the processor 97% busy, but used 13% to 14% more processor 
 work: threads share cores and caches. That is why one at a time did well there. It is a property of this workload (every
 job alone nearly fills 4 cores), not a rule: see the replays below.
 
-## On a 16-core studio PC
-
-From its history of about 2,700 jobs with a recorded width (16 cores, 32 threads, 64 GB; only totals are given here):
-
-- 38% of the jobs, and 65% of all job time, ran narrower than the full 16. In 9 of 10 of those, 8 or more of the 32
-  threads were idle on average while the job ran.
-- 8% of the jobs (21% of job time) used at least 70% of the few cores they were given while 8 or more threads were
-  idle: the ones that could really have gone faster.
-- The processor was full (95% or more) during only 2% of the jobs. Waiting for idle cores would almost never apply.
-- 46 commands ran at two or more widths, 2 to 8 times apart. Their peak memory was 1.05 times as high at the wider one
-  (median), so multiplying a narrow run's peak by the width, as the old rule did, asks for far too much.
-
 ## How other systems treat it
 
 - **Work-conserving schedulers** (Linux, Windows) never leave a core idle while something wants it, and share by weight
