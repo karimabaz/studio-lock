@@ -154,7 +154,16 @@ class OnceOnly(Base):
         self.addCleanup(os.chdir, old)
         self.f = os.path.join(self.home, "ran")
         self.job = self.py("open(%r, 'a').write('x')" % self.f) + ["--token", SECRET, "plain-" + SECRET]
-        self.board(holds=[self.hold(1, resources=["phone"])])                # busy: `run --ticket` makes a ticket
+        self.other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        self.addCleanup(self.other.wait)
+        self.addCleanup(self.other.kill)
+        self.busy()
+
+    def busy(self):
+        """Someone else has the phone: `run --ticket` makes a ticket."""
+        if os.path.exists(self.f):
+            os.remove(self.f)
+        self.board(holds=[self.hold(1, resources=["phone"], pid=self.other.pid)])
 
     def main(self, *args):
         import contextlib
@@ -218,8 +227,7 @@ class OnceOnly(Base):
                     self.assertEqual(self.ticket_run()[0], 75)               # "this command is already waiting"
                 self.assertEqual(self.times(), 1)
                 self.nothing_told()
-                os.remove(self.f)
-                self.board(holds=[self.hold(1, resources=["phone"])])
+                self.busy()
 
     def test_a_real_closed_pipe(self):
         r, w = os.pipe()
@@ -263,9 +271,8 @@ class OnceOnly(Base):
         close = os.close
 
         def closes(fd):
-            import traceback
             close(fd)
-            if any(x.name == "spawn_runner" for x in traceback.extract_stack()):
+            if sys._getframe(1).f_code.co_name == "spawn_runner":
                 raise OSError(28, "No space left on device")
         cases = [("log", mock.patch.object(sl.os, "close", closes)),
                  ("look", mock.patch.object(sl, "_runner_seen", side_effect=boom)),
@@ -281,14 +288,14 @@ class OnceOnly(Base):
                 self.assertEqual(code, 75, out)
                 self.assertEqual(self.times(), 1, out)
                 self.nothing_told(out)
-                os.remove(self.f)
-                self.board(holds=[self.hold(1, resources=["phone"])])
+                self.busy()
 
     def test_before_the_start_nothing_ran_and_it_says_so(self):
         """An error of any kind as the runner is started: 75, no run, and no command line in what is said or kept."""
         for e in (subprocess.TimeoutExpired(self.job, 30), OSError(2, "No such file or directory", "plain-" + SECRET),
                   ValueError("bad argument: plain-%s" % SECRET)):
             with self.subTest(type(e).__name__), mock.patch.object(sl, "spawn_runner", side_effect=e):
+                self.busy()
                 code, out = self.ticket_run()
                 self.assertEqual(code, 75, out)
                 self.assertIn("its runner didn't start", out)
