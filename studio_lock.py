@@ -17294,10 +17294,9 @@ def _git_head(g):
 
 
 def ticket_lives(owner, command):
-    """Does a runner have this owner's command already? (live_ticket, without a word and without an error)."""
+    """Does a ticket have this owner's command already? (live_ticket, which says so, without an error)."""
     try:
-        return any(t.get("owner") == owner and t.get("command_hash") == command_hash(command)
-                   for t in all_tickets(live_only=True))
+        return live_ticket(owner, command) is not None
     except Exception:
         return False
 
@@ -19085,7 +19084,7 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
             t = _start_ticket(cfg, a, command, cmd_key, busy_why, who, new)
     except Exception as e:
         if new:                                         # its runner runs: only the lock's end went wrong
-            return ticket_queued(runner_seen(*new[0] + (seconds,)), busy_why)
+            return ticket_told(*new[0] + (seconds, busy_why))
         if not isinstance(e, OSError):
             raise
         if access_refused(e):                           # the tickets' folder refuses this process (a sandbox)
@@ -19097,7 +19096,7 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
         say("BUSY, %s. Nothing was queued. Next: run it with `studio_lock run -- ...`, or try again later." % why,
             state="busy", why=why, exit_code=BUSY)
         return None
-    return ticket_queued(runner_seen(*new[0] + (seconds,)), busy_why) if new else t   # (it waits without the lock)
+    return ticket_told(*new[0] + (seconds, busy_why)) if new else t   # (it waits without the lock)
 
 
 TICKETS_PER_OWNER = 8           # live (waiting or running) tickets one owner may have
@@ -19212,6 +19211,17 @@ def _runner_seen(t, p, seconds):
             break
         time.sleep(0.05)
     return t
+
+
+def ticket_told(t, p, seconds, busy_why=None):
+    """Wait for the new ticket's runner, then tell the agent. Returns the ticket. Never raises: its runner is there."""
+    t = runner_seen(t, p, seconds)
+    try:
+        return ticket_queued(t, busy_why)
+    except Exception:
+        say_anyway("Ticket %s was made for this command. Don't run it again. Next: ask `studio_lock ticket status %s` in a "
+                   "minute." % (t["id"], t["id"]), state="ticket_unanswered", ticket=t["id"])
+        return t
 
 
 def ticket_not_started(t):

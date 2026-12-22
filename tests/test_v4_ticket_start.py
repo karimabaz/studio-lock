@@ -287,6 +287,7 @@ class OnceOnly(Base):
                     code, out = self.ticket_run()
                 self.assertEqual(code, 75, out)
                 self.assertRegex(out, "Queued as ticket t|Ticket t.* was made")   # and the agent knows of it
+                self.assertNotIn("already", out)         # start_ticket itself ended well: no safety net was needed
                 self.assertEqual(self.times(), 1, out)
                 self.nothing_told(out)
                 self.busy()
