@@ -1,6 +1,7 @@
 # How many cores a job gets: what was wrong, and the rule now
 
-Written December 22, 2026, before the change was built. The question: why did Studio Lock 4 not finish a burst of work
+Written December 22, 2026, before the change was built; rewritten the same day after an independent review of the first
+version found it unsafe (below). The question: why did Studio Lock 4 not finish a burst of work
 sooner than starting everything at once ([the A/B benchmark](https://github.com/karimabaz/studio-lock/blob/claude/v4-ab-bench/numbers/ab/README.md)),
 and what is the simplest fix?
 
@@ -18,9 +19,9 @@ life. That is why `prometheus-test` got 4 cores in 3 warm runs and 1 core in the
 533 to 875), with the same booking and the same history. A job with fewer than 3 learned runs was always narrowed when
 anything else ran.
 
-**3. The first guess of memory was too big for a small computer.** With nothing learned, a build booked half the
+**3. The first guess of memory is big for a small computer.** With nothing learned, a build booked half the
 memory of a 16 GB computer and a test over a third, so jobs ran nearly one at a time. The nine jobs peaked at 0.3 to
-4.2 GB.
+4.2 GB. (Still so: see the first version, below.)
 
 **4. Two to four seconds were lost at every hand-over.** The background service looks for the next job every 4 seconds,
 not when a job ends. In the first-day runs that adds up to 7 to 17 seconds with no job running at all.
@@ -28,7 +29,7 @@ not when a job ends. In the first-day runs that adds up to 7 to 17 seconds with 
 **5. Full width alone does not beat starting everything at once on a full processor.** The three warm runs where every
 job had 4 cores kept the processor 97% busy, but used 13% to 14% more processor time than one at a time for the same
 work: threads share cores and caches. That is why one at a time did well there. It is a property of this workload (every
-job alone nearly fills 4 cores), not a rule: see the replays below.
+job alone nearly fills 4 cores), not a rule.
 
 ## How other systems treat it
 
@@ -43,45 +44,66 @@ job alone nearly fills 4 cores), not a rule: see the replays below.
 - **Moldable jobs** choose a width at start and keep it; **malleable** jobs can change it. Nearly every tool here is
   moldable, so the width has to be right for the job's whole life, not for its first second.
 
-## What was tried, by replay
+## The first version, and why it was taken back
 
-Random workloads that are not the benchmark's (4 to 14 builds, tests, one-thread jobs, jobs that mostly wait, and short
-jobs), replayed with a simulated clock through Studio Lock's own booking, planner and width code. Time to finish
-everything, divided by the time with no scheduler; 40 workloads per line, all starting within a minute.
+The first version gave every job every core, and let a job nobody had seen before book at most a quarter of the
+computer's memory. In simulation it finished first-day bursts almost as fast as starting everything at once. The review
+showed what that cost:
 
-| Computer | | Before | Full width | Full width and a smaller first guess |
-|---|---|---:|---:|---:|
-| 4 cores, 16 GB, first day | median | 1.11 | 1.08 | **1.00** |
-| | 1 in 10 worse than | 1.33 | 1.32 | **1.08** |
-| 8 cores, 32 GB, first day | median | 1.25 | **1.00** | the same rule |
-| | 1 in 10 worse than | 1.55 | **1.04** | |
-| 16 cores, 64 GB, first day | median | 1.16 | **1.01** | the same rule |
-| | 1 in 10 worse than | 1.89 | **1.02** | |
-| 16 cores, 64 GB, 60% learned | median | 1.01 | **1.00** | the same rule |
-| | 1 in 10 worse than | 1.96 | **1.01** | |
+- Eight first-time builds that take 0.8 GB per core ran a simulated 64 GB computer out of memory, where the old rule kept
+  19 GB free. Two builds of 6.8 GB took a 16 GB computer to its last megabytes, where the old rule ran them one by one.
+- An agent's own low memory claim counted as proof that every core fits.
+- A build's smaller first guess made it "light" on small computers, so the person's "using" mode let it start.
+- One quick run at full width hid what narrower runs had really taken.
 
-Rejected, from a lighter simulation of 120 workloads per size:
-
-- **Start another job only when cores are measured idle** (make's `-l`): about 4% sooner than no scheduler on the
-  benchmark's own kind of work, but on 8 cores and more 1 in 10 workloads finished 17% to 28% later, because a long job that waits its turn ends
-  last, and short jobs waited several times longer. It also breaks the rule that a job waits only when starting it would hurt.
-- **Wait for a full-width slot**: the same trade, and it needs run times nobody knows on the first day.
-- **Give later jobs a lower priority than earlier ones**: 12% to 17% later in 1 of 10, for the same reason.
-- **Raise a running job's cores** (processor affinity or a quota): only needed if the cores are capped. A number a tool
-  has already read can't be raised, so not lowering it is simpler.
+Two softer versions were tried, where a first-time job got every core only when the free memory covered 1 or 2 GB for
+each core of every unknown job. At 1 GB a core, jobs that took 1.6 GB a core still ran a simulated 32 GB computer out of
+memory. At 2 GB a core there was almost no speed left to win. A guess can't be both safe and fast, so there is none.
 
 ## The rule
 
-1. **A job gets every core**, and the operating system shares them, below the person's own programs. It is narrower only
-   when its learned peak at full width is more than what it booked and more than the memory measured free: then the cores
-   are divided by the jobs running, as before.
-2. The booking a job was let in with is not checked a second time.
-3. A peak measured at that width or a wider one beats one multiplied up from a narrower run.
-4. With nothing learned, a job without graphics books at most a quarter of the computer's memory. Computers with 32 GB
-   or more book as before.
-5. The service looks for the next job as soon as one ends.
+1. **A job Studio Lock has measured (3 runs or more) gets every core** when its learned peak at full width fits what it
+   booked. The free memory isn't read a second time. When it doesn't fit the booking, it still gets every core if the
+   memory free now covers that peak; otherwise the cores are divided by the jobs running, as before.
+2. **A job never seen before is sized as before:** every core when it runs alone, otherwise the cores divided by the jobs
+   running, whatever its agent claims.
+3. **What a run really took is never explained away.** A peak from a narrow run is still multiplied up to full width,
+   until two or more runs at full width show what it takes there; no estimate is ever below a run's own peak.
+4. **The service looks for the next job as soon as one ends.**
+5. **On Mac and Linux jobs run 10 steps below normal priority**, not 5, so a busy program of the person's keeps more of a
+   core when jobs fill the processor. On Windows they run "below normal", as before.
 
-What did not change: who goes first, the memory floor, the count of jobs that just started, the memory guard, `--flex`,
-the person's mode, order and priorities, and the check for a full processor while the person is at the computer.
+What did not change: who goes first, the first guess of memory, the memory floor, `--flex`, and the person's mode, order
+and priorities. `--cpu` says what a job is counted as (2 or fewer is a light job); it has never been a limit on the cores
+a job may use.
 
-**What it can't do:** make a full processor faster than one job at a time when every job alone fills it.
+## Simulated results (not measured)
+
+Random workloads that are not the benchmark's (4 to 14 builds, tests, one-thread jobs, jobs that mostly wait, and short
+jobs), replayed with a simulated clock and processor through Studio Lock's own booking, planner and width code. Time to
+finish everything, divided by the time with no scheduler; 30 workloads per line, all starting within a minute.
+
+| Simulated computer | Jobs measured before | Before: median, 1 in 10 worse than, worst | Now: median, 1 in 10 worse than, worst |
+|---|---|---:|---:|
+| 4 cores, 16 GB | none (first day) | 1.12, 1.36, 1.80 | 1.11, 1.34, 1.76 |
+| | about 60% | 1.03, 1.39, 2.16 | 1.00, 1.20, 1.42 |
+| | all | 1.03, 1.26, 1.50 | 0.99, 1.09, 1.25 |
+| 8 cores, 32 GB | none (first day) | 1.18, 1.55, 1.89 | 1.19, 1.54, 1.89 |
+| | about 60% | 1.01, 1.58, 2.76 | 1.01, 1.45, 1.83 |
+| | all | 1.00, 1.43, 2.08 | 1.00, 1.01, 1.40 |
+| 16 cores, 64 GB | none (first day) | 1.21, 1.70, 2.44 | 1.21, 1.70, 2.44 |
+| | about 60% | 1.01, 1.70, 2.81 | 1.01, 1.70, 2.81 |
+| | all | 1.00, 1.01, 2.81 | 1.00, 1.01, 1.01 |
+
+**What is still slower than no scheduler:** a burst of jobs nobody has seen before. A long one that starts in the crowd
+keeps its few cores, and this change doesn't fix that. And no rule makes a full processor faster than one job at a time
+when every job alone fills it.
+
+Rejected, from a lighter simulation of 120 workloads per size:
+
+- **Start another job only when cores are measured idle** (make's `-l`): on 8 cores and more 1 in 10 workloads finished
+  17% to 28% later than with no scheduler, because a long job that waits its turn ends last, and short jobs waited
+  several times longer.
+- **Wait for a full-width slot**: the same trade, and it needs run times nobody knows on the first day.
+- **Give later jobs a lower priority than earlier ones**: 12% to 17% later in 1 of 10, for the same reason.
+- **Raise a running job's cores** (processor affinity or a quota): a number a tool has already read can't be raised.
