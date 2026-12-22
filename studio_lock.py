@@ -10339,7 +10339,8 @@ REORDER_NO_SCREEN = ("No Studio Lock box can open on this computer's screen (no 
 
 
 # A folder of this computer's in a text, however it is written. How it starts: a drive, a share, file:, ~, a variable, ..,
-# or a slash that starts a word (also right after a flag: -I/x/y, tar -C/x/y; and after a colon: data:/x/y). Then every
+# a slash that starts a word (also right after a flag: -I/x/y, tar -C/x/y; and after a colon: data:/x/y), one written as
+# %2F, or a web address of a kind that names folders (ssh:, smb:). A web route (GET /api/v1/users) is none. Then every
 # part that ends in a slash, whatever is in its name, up to a quote, the next flag, command or web address. Then the last part,
 # with its spaces; a person's own folder (Users\NAME, home/NAME) with its commas and apostrophes too.
 _NAME_END = r"(?!\s+(?:&&|\|\||--?\w|\w+://)|;\s|&&)"
@@ -10348,11 +10349,20 @@ FOLDER_IN_TEXT = re.compile(
     r"(?:file:[\\/]+|[A-Za-z]:\\|(?:(?<![A-Za-z])|(?<=[\s\"'=]-[A-Za-z])|(?<=^-[A-Za-z]))[A-Za-z]:(?:/(?!/)|(?=[^\s\\/:]+\\))"
     r"|(?<!\\)\\\\+[^\\\s]+\\|(?<![\w:/\\])//(?=[^\s/]+/)|(?<![\w~])~(?:[A-Za-z][\w.-]*)?[\\/]"
     r"|(?:%\w+%|\$\{?(?:env:)?[A-Za-z_]\w*\}?)[\\/]|(?<![\w.])\.\.[\\/]"
-    r"|(?:(?<![\w/.)])|(?<=[\s\"'=]-[A-Za-z])|(?<=^-[A-Za-z]))/(?=[^\s/]+/))"
+    r"|\b(?:ssh|sftp|scp|ftps?|smb|cifs|nfs|afp|rsync|davs?)://"
+    r"|(?:(?<![\w%])[A-Za-z](?::|%3A)(?:%2F|%5C)|(?:(?<!\w)|(?<=%3A))(?:%2F(?!%2F)|%5C%5C))(?=[^\s%]+%(?:2F|5C))"
+    r"|(?:(?<![\w/.)])|(?<=[\s\"'=]-[A-Za-z])|(?<=^-[A-Za-z]))/"
+    r"(?:(?=(?:Users|home|mnt|media|Volumes)/)|(?!api/)(?<!(?-i:GET) /)(?<!(?-i:PUT) /)(?<!(?-i:POST|HEAD) /)(?<!(?-i:PATCH) /)"
+    r"(?<!(?-i:DELETE) /)(?<!(?-i:OPTIONS) /)(?=[^\s/]+/)))"
     r"(?:(?:" + _NAME_END + r"[^\"<>|*?\r\n\\/])*[\\/]+)*"
     r"(?:(?<=[\\/])(?:(?<=Users[\\/])|(?<=home[\\/])|(?<=Settings[\\/]))(?:" + _NAME_END + r"[^\"<>|*?\r\n\\/])*"
-    r"|(?:" + _NAME_END + r"[^\"'<>|*?\r\n,;()\\/])*)", re.I)
+    r"|(?:" + _NAME_END + r"[^\"'<>|*?\r\n,;()\\/])*)"
+    # and one folder alone at the top (/secretfolder), as one word
+    r"|(?:(?<=^)|(?<=[\s\"'=\[({]))/(?!(?:and|or|api|day|week|month|year|hour|min|sec)\b)(?<!\d /)(?<!(?-i:GET) /)(?<!(?-i:PUT) /)"
+    r"(?<!(?-i:POST|HEAD) /)(?<!(?-i:PATCH) /)(?<!(?-i:DELETE) /)(?<!(?-i:OPTIONS) /)\w[\w.-]{2,}(?![\w/\\])", re.I)
 FOLDER_FIELDS = ("cwd", "path", "folder", "dir", "home")   # fields that hold nothing else
+NAMED_BY = ("owners", "projects", "by_owner", "by_project", "jobs", "sizes", "loops")   # fields whose own fields are the person's names
+NAME_FIELDS = ("owner", "owners", "project", "projects", "app", "job", "by", "who", "for", "host", "name")   # and that hold one
 USER_WORDS = frozenset("admin administrator agent app build builder ci claude codex data dev developer docker guest home "
                        "local main me node nobody owner pc person public python root run runner server service shared "
                        "studio system temp test tester tmp ubuntu user users vagrant web work you".split())
@@ -10370,31 +10380,36 @@ def _who_here():
     names = sorted((n for n in names if len(n) >= 3 and n.lower() not in USER_WORDS), key=len, reverse=True)
     parts = [re.escape(x) for x in re.split(r"[\\/]+", home.rstrip("\\/"))]
     return (re.compile(r"[\\/]+".join(parts) + r"(?![\w-])[^\s\"'<>|,;]*", re.I) if len(parts) > 2 else None,
-            re.compile(r"(?<![A-Za-z0-9])(?:%s)(?![A-Za-z0-9])" % "|".join(map(re.escape, names)), re.I) if names else None)
+            re.compile(r"(?<![A-Za-z0-9])(?:%s)(?![A-Za-z0-9]|['\u2019]s\b)" % "|".join(map(re.escape, names)), re.I)
+            if names else None)
 
 
-def no_folders(x, who=None):
-    """What a phone on a direct connection gets, in the clear: no folder of this computer's and no name of its user, in the
-    values and in the names of the fields."""
+def no_folders(x, who=None, field=None):
+    """What a phone on a direct connection gets, in the clear: no folder of this computer's and no name of its user, as far as
+    they can be recognized, in the values and in names of fields that are the person's (an owner, a project). The program's
+    own field names and words stay what they are, whatever the user is called: the page needs them."""
     who = _who_here() if who is None else who
     if isinstance(x, dict):
         out = {}
         for k, v in x.items():
-            k2 = k = no_folders(k, who) if isinstance(k, str) else k
+            k2 = k3 = no_folders(k, (who if field in NAMED_BY else (None, None)), "name") if isinstance(k, str) else k
             n = 1
             while k2 in out:                            # two folders stay two
                 n += 1
-                k2 = "%s %d" % (k, n)
-            out[k2] = "(a folder)" if k in FOLDER_FIELDS and isinstance(v, str) and v else no_folders(v, who)
+                k2 = "%s %d" % (k3, n)
+            out[k2] = "(a folder)" if k in FOLDER_FIELDS and isinstance(v, str) and v else \
+                no_folders(v, who, None if field in NAMED_BY else k)
         return out
     if isinstance(x, list):
-        return [no_folders(v, who) for v in x]
+        return [no_folders(v, who, field) for v in x]
     if not isinstance(x, str):
         return x
-    if "/" in x or "\\" in x:
+    if "/" in x or "\\" in x or "%" in x:
         x = FOLDER_IN_TEXT.sub("(a folder)", x)
         x = who[0].sub("(a folder)", x) if who[0] else x
-    return who[1].sub("you", x) if who[1] else x
+    if who[1] is None or field is not None and field not in NAME_FIELDS and re.match(r"\w+$", x):
+        return x                                        # (one word in another field: the program's own, "normal", "test")
+    return who[1].sub("you", x)
 
 
 def phone_web_words(v):
@@ -11175,7 +11190,7 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             A phone on a new address can still be slowed by a flood from thousands of networks at once."""
             if not self.asks.ok(ip):
                 return False
-            known, blocks, out = Strangers.known(ip), Strangers.blocks(ip), None
+            known, blocks, out, turn = Strangers.known(ip), Strangers.blocks(ip), None, self.asks.turn(ip)
             with self.open_lock:
                 rest = [(sk, c) for sk, c in self.open_.items() if not c["key"] and c["known"] == known]
                 if len(self.open_) - len(rest) >= DASH_REMOTE_MAX_CONN + DASH_REMOTE_STRANGERS:
@@ -11186,10 +11201,10 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
                     out = min(full, key=lambda x: x[1]["t"])[0]
                 elif len(rest) >= (DASH_REMOTE_MAX_CONN if known else DASH_REMOTE_STRANGERS):
                     n = collections.Counter(c["in"][-1] for _, c in rest)
-                    out = min(rest, key=lambda x: (-n[x[1]["in"][-1]], x[1]["t"]))[0]
+                    out = min(rest, key=lambda x: (-n[x[1]["in"][-1]], -x[1]["turn"], x[1]["t"]))[0]
                 self.open_.pop(out, None)
                 self.open_[request] = {"in": [b for b, _ in blocks], "ip": ip, "known": known, "t": time.monotonic(),
-                                       "key": False}
+                                       "key": False, "turn": turn}
             if out is not None:
                 self.cut(out)
             return True
@@ -26238,23 +26253,24 @@ class Strangers:
         self.first_all = first
         self.first = collections.OrderedDict()          # address: (its connections so far, when they began)
 
-    def take(self, key, rate, burst, t):
+    def take(self, key, rate, burst, t, spare=0):
+        """One of what `key` may have now, if there is one (and `spare` more for those who come first)."""
         left, at = self.used.pop(key, (burst, t))
         left = min(burst, left + max(0.0, t - at) * rate)
-        self.used[key] = (left - 1 if left >= 1 else left, t)
+        self.used[key] = (left - 1 if left >= 1 + spare else left, t)
         while len(self.used) > 8192:
             self.used.popitem(last=False)
-        return left >= 1
+        return left >= 1 + spare
 
     def new(self, block, t):
-        """Is this one of the address's first connections?"""
+        """How many connections this address had lately, before this one."""
         n, since = self.first.pop(block, (0, t))
         if t - since >= self.FIRST_SECONDS:
             n, since = 0, t
         self.first[block] = n + 1, since
         while len(self.first) > 8192:
             self.first.popitem(last=False)
-        return n < self.FIRST
+        return n
 
     @classmethod
     def tag(cls, ip):
@@ -26294,6 +26310,17 @@ class Strangers:
             pass
 
     @classmethod
+    def tidy(cls, on):
+        """Looked at every few seconds: with the switch off no address is remembered, and none for longer than a week."""
+        p, t = person_path(cls.KNOWN_FILE), time.time()
+        cls.KNOWN = {k: v for k, v in cls.KNOWN.items() if on and 0 <= t - v < cls.KNOWN_SECONDS}
+        if os.path.lexists(p):
+            had = cls.kept(p)
+            now_ = {k: v for k, v in had.items() if on and 0 <= t - v < cls.KNOWN_SECONDS}
+            if now_ != had:
+                write_json(p, {"known": now_})
+
+    @classmethod
     def known(cls, ip):
         return 0 <= time.time() - cls.KNOWN.get(cls.tag(ip), -1e12) < cls.KNOWN_SECONDS
 
@@ -26313,18 +26340,22 @@ class Strangers:
         with self.lock:
             if known:
                 return self.take("known " + phone_addr_key(ip), 10 * rate, 10 * burst, t)
-            if all(self.take(b, k * rate, k * burst, t) for b, k in blocks) and (
-                    self.first_all and self.new(blocks[0][0], t) and self.take("first", *(self.first_all + (t,))) or
-                    self.take("all", *(self.total + (t,)))):
-                return True
+            if all(self.take(b, k * rate, k * burst, t) for b, k in blocks):
+                n = self.new(blocks[0][0], t) if self.first_all else self.FIRST
+                # the later one of an address's first connections, the more room it leaves for those who come for the
+                # first time: a flood's start doesn't use it all up
+                if n < self.FIRST and self.take("first", *(self.first_all + (t, self.first_all[1] * n // self.FIRST))) or \
+                        self.take("all", *(self.total + (t,))):
+                    return True
             rest = not self.take("refused", *(self.REFUSED + (t,)))
         if rest:                                        # even saying no has a price: the rest wait in the system's queue
             time.sleep(0.005)
         return False
 
-    def keeps(self, ip):
-        """Does its open connection go last when others need the room? A known address, or one of the first connections."""
-        return self.known(ip) or self.first.get(self.blocks(ip)[0][0], (0,))[0] <= self.FIRST
+    def turn(self, ip):
+        """Whose open connection goes when others need the room: the highest goes first. 0 for a known address, else how many
+        connections it had lately."""
+        return 0 if self.known(ip) else self.first.get(self.blocks(ip)[0][0], (0,))[0]
 
 
 def low_priority_thread():
@@ -26717,13 +26748,13 @@ class PhoneHost:
             raw.close()                                 # never a byte read or written
             return
         ip = phone_addr_key(peer[0])                    # an address, or an IPv6 /64: one household's share
-        keeps = True                                    # its place while others make room: home, a known address, a new one
+        turn = 0                                        # who makes room: never one at home or a known address before others
         if out:
             may = (self.banned.get(ip, 0) < t or self.is_shared(ip)) and self.strangers.ok(peer[0])
             if not may:
                 raw.close()                             # refused before it costs anything
                 return
-            keeps = self.strangers.keeps(peer[0])
+            turn = self.strangers.turn(peer[0])
         victim = None
         with self.lock:
             ok = self.is_shared(ip) or self.banned.get(ip, 0) < t
@@ -26734,7 +26765,7 @@ class PhoneHost:
                 # who makes room: a connection that hasn't said who it is, then one that named an identity nobody
                 # has, then (only if every one is a paired phone or the open pairing) the oldest; among equals an
                 # internet address that connected often before, the busiest address, then the oldest
-                order = lambda x: (2 if x[1]["known"] else 1 if x[1]["tried"] else 0, x[1]["keeps"], -count[x[1]["ip"]],
+                order = lambda x: (2 if x[1]["known"] else 1 if x[1]["tried"] else 0, -x[1]["turn"], -count[x[1]["ip"]],
                                    x[1]["t"])
                 if len(mine) >= PHONE_MAX_HALF_OPEN_PER_IP:
                     victim = min(mine, key=order)[0]
@@ -26745,7 +26776,7 @@ class PhoneHost:
                 except OSError:
                     ctl = None
                 self.conns[raw] = {"ip": ip, "t": t, "est": False, "dev": None, "revoke": None, "ctl": ctl,
-                                   "tried": False, "known": False, "out": out, "keeps": keeps}
+                                   "tried": False, "known": False, "out": out, "turn": turn}
         if victim is not None:
             self.drop(victim)
         if not ok:
@@ -27790,9 +27821,10 @@ OUTSIDE_KEEP = 64                          # how many of them are remembered
 OUTSIDE_MAX = 16 * 1024                    # neither file is ever near this size
 OUTSIDE_LOST = "It went off by itself, because one of its files was changed or put back. Turn it on again if you want it."
 OUTSIDE_AWAY = "This isn't the network you turned this on in. To use it here, turn it off and on."
-OUTSIDE_STILL = ("It is still on: Studio Lock couldn't change its files in %s (%s). Close whatever has them open or keeps "
+OUTSIDE_STILL = ("It is still on: Studio Lock couldn't change its files in %s%s. Close whatever has them open or keeps "
                  "that folder from being changed, then turn it off again.")
 _OUTSIDE_GONE = set()                      # the turn-ons this process was told to end: over here, whatever the files say
+_OUTSIDE_WHY = [""]                        # the system's own reason the last off here gave, said the same everywhere
 _OUTSIDE_TRIED = {}                        # {turn-on: when this process last finished an off}
 _OUTSIDE_READ = {}                         # {path: (the file it was read from, what it said)}
 
@@ -27982,11 +28014,14 @@ def _outside_look():
 
 
 def _outside_still_text(failed=()):
+    """`failed`: what went wrong, in order. Only the system's own short words for it are said ("Permission denied")."""
+    _OUTSIDE_WHY[0] = next((e.strerror for e in failed if isinstance(e, OSError) and e.strerror and
+                            len(e.strerror) < 120), _OUTSIDE_WHY[0]).rstrip(". ")
     try:
         where = os.path.dirname(person_path(OUTSIDE_MARK))
     except Exception:
         where = "its private folder"
-    return OUTSIDE_STILL % (where, ", ".join(sorted(set(str(f).rstrip(".") for f in failed))[:2]) or "something undid it")
+    return OUTSIDE_STILL % (where, " (%s)" % _OUTSIDE_WHY[0] if _OUTSIDE_WHY[0] else "")
 
 
 def outside_turn_off(by, why=None, by_itself=False):
@@ -28010,12 +28045,13 @@ def outside_turn_off(by, why=None, by_itself=False):
 
 def _outside_end(by, why, by_itself):
     failed, over = [], set()
+    _OUTSIDE_WHY[0] = ""
 
     def way(fn, *a, **kw):
         try:
             return fn(*a, **kw)
         except Exception as e:                          # this way didn't work: the others may
-            failed.append(getattr(e, "strerror", None) or str(e) or type(e).__name__)
+            failed.append(e)
     x = (way(_outside_look) or (None, False))[0]
     mark = _outside_mark()[0]
     try:
@@ -28044,6 +28080,7 @@ def _outside_end(by, why, by_itself):
         way(audit, "phone", "direct connection over the internet: off%s" % (" (%s)" % why if why else ""), by=by,
             turn=turn, state="off")
     way(DIRECT.poke)
+    way(Strangers.tidy, False)
     _OUTSIDE_READ.clear()
     _PHONES_READ.clear()
     try:                                                # another marker than before, or none: whatever was signed with it
@@ -28977,6 +29014,10 @@ class DirectAccess:
         if not on:
             self.here = None
             outside_noticed()
+        try:
+            Strangers.tidy(on)
+        except Exception:                               # at the next look
+            pass
         with self.lock:
             self.users.add(id(user))
             left = not self.started and direct_left_open() is not None   # what a crash left on the router: taken back

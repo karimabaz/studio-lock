@@ -940,6 +940,24 @@ class OneWayIsEnough(DirectBase):
             text = f.read()
         return text[text.index("def %s(" % name):][:9000]
 
+    def test_why_it_is_still_on_is_said_in_the_systems_few_words_everywhere(self):
+        def no(*a, **kw):
+            raise PermissionError(13, "Permission denied")
+
+        def long(*a, **kw):
+            raise sl.BoardError("NO ACCESS: a paragraph for AI agents. Don't retry. Tell the person.")
+        self.on()
+        with mock.patch.multiple(sl, change_phones=long, _outside_write_over=long, _outside_spoil=no, outside_set_mark=no):
+            said = sl.outside_turn_off("the test")[1]
+            self.assertIn(" (Permission denied). Close", said)
+            self.assertNotRegex(said, "AI agents|something undid")
+            self.assertEqual(sl.phone_web_view()["direct"]["line"], said)    # the page, later, the same
+            self.assertIn(said, sl._run_quiet(sl.phone_command, mock.Mock(action="direct", target="off"), None)[1])
+        with mock.patch.multiple(sl, **{n: long for n in self.WAYS}):    # no reason of the system's: none is said
+            said = sl.outside_turn_off("the test")[1]
+            self.assertIn(". Close whatever", said)
+            self.assertNotIn("(", said)
+
     def test_a_folder_in_the_markers_place(self):
         self.on()
         os.remove(self.mark())
@@ -1053,7 +1071,7 @@ class OneWayIsEnough(DirectBase):
                 self.assertTrue(h.outside)
                 a, b = socket.socketpair()
                 h.conns[a] = {"ip": "8.8.8.8", "t": time.time(), "est": True, "dev": None, "revoke": None, "ctl": None,
-                              "tried": False, "known": False, "out": True, "keeps": True}
+                              "tried": False, "known": False, "out": True, "turn": 1}
                 with open(sl.person_path(name), "wb") as f:
                     f.write(bad)
                 h.listen = lambda port: None
@@ -1729,17 +1747,21 @@ class Strangers(DirectBase):
                      "/Users/Mary O'Jane", "/Users/Mary Jane Doe", r'"C:\Users\Mary Jane\my app\x.py" --fast', "file:///home/jane/x",
                      "file:///C:/Users/jane/x", "C:/Users/jane/x", r"\\server\jane\x", r"\\?\C:\Users\jane\x", "//nas/jane/share",
                      "~jane/app", "~/jane/app", r"%USERPROFILE%\jane", "$HOME/jane/x", r"..\jane\app", "a/../../jane/x",
-                     r"C:Users\jane", "C:\\\\Users\\\\jane\\\\app", "[/home/jane/x]", "claude@/home/jane/app", "a,/home/jane/x"):
+                     r"C:Users\jane", "C:\\\\Users\\\\jane\\\\app", "[/home/jane/x]", "claude@/home/jane/app", "a,/home/jane/x",
+                     "open?path=%2Fhome%2Fjane", "C%3A%5CUsers%5Cjane%5Cx", "git clone ssh://nas/clients/jane", "smb://nas/jane/x",
+                     "/janesfolder", "cd /janesfolder", "GET /home/jane/x"):
             got = sl.no_folders(text, (None, None))
             self.assertNotRegex(got.lower(), "jane|doe", text)
             self.assertIn("(a folder)", got)
         self.assertEqual(sl.no_folders("cd /home/jane/app && make", (None, None)), "cd (a folder) && make")
         for text in ("and/or 3/4", "build 12/22/2026", "https://example.com/a/b", "./gradlew test", "src/home/index.ts",
                      "@types/node", "ratio 3:4 at 10:30", "~3/4 done", "TCP/IP", "http://localhost:3000/a/b", "owner/repo#12",
-                     "anthropic/claude-opus-5-6", "50%/hour", "$5/month", "1.5 GB/s", "it's done, ok; yes", r"regex \d+"):
+                     "anthropic/claude-opus-5-6", "50%/hour", "$5/month", "1.5 GB/s", "it's done, ok; yes", r"regex \d+",
+                     "GET /api/v1/users returned 500", "GET /v1/users returned 500", "POST /login failed", "calls /api/v1/users", "https%3A%2F%2Fexample.com",
+                     "group%2Fproject", "100% of 3/4", "5 GB /day", "yes /or no"):
             self.assertEqual(sl.no_folders(text, (None, None)), text)
         t = time.monotonic()                                             # nothing an agent writes makes it slow
-        for unit in ("/a/", "/a b", "a -I", "C:x", "\\", "$a", "~a", "//a", "..", "file:"):
+        for unit in ("/a/", "/a b", "a -I", "C:x", "\\", "$a", "~a", "//a", "..", "file:", "%2F", "%2Fa", " /abc", "ssh:/"):
             sl.no_folders(unit * 5000 + "/", (None, None))
         self.assertLess(time.monotonic() - t, 5)
 
@@ -1754,6 +1776,28 @@ class Strangers(DirectBase):
         with mock.patch.dict(os.environ, {"HOME": "/home/dev", "USERPROFILE": "/home/dev"}), \
                 mock.patch("getpass.getuser", lambda: "dev"):            # a name that is an ordinary word stays one
             self.assertEqual(sl.no_folders("npm run dev", sl._who_here()), "npm run dev")
+
+    def test_a_user_named_like_one_of_the_programs_own_words(self):
+        key = self.pair()["key"]
+        sl.log_event("claimed", owner="Mode", job="Mode's build", project="Max")
+        plain = {}
+        for name in ("nobody-at-all", "Mode", "Max", "Normal", "Owners"):
+            with mock.patch.dict(os.environ, {"HOME": "/home/" + name, "USERPROFILE": "/home/" + name}), \
+                    mock.patch("getpass.getuser", lambda n=name: n):
+                for route in ("/api/status", "/api/history", "/api/log", "/api/settings", "/api/insights", "/api/cleanup"):
+                    code, body, _ = self.ask(route=route, x_studio_device=key)
+                    self.assertEqual(code, 200, (name, route))
+                    d = json.loads(body)
+                    if route == "/api/status":
+                        self.assertIn(d["mode"]["mode"], ("normal", "using", "paused"), name)
+                    names = lambda x: {k: names(v) for k, v in x.items()} if isinstance(x, dict) else None   # noqa: E731
+                    d = {k: names(v) for k, v in d.items() if k != "week" and k != "owners"}
+                    self.assertEqual(d, plain.setdefault(route, d), (name, route))
+        who = (None, re.compile(sl.re.escape("mode"), re.I))
+        self.assertEqual(sl.no_folders({"mode": "mode", "owners": {"mode": {"mode": 1}}, "owner": "Mode"}, who),
+                         {"mode": "mode", "owners": {"you": {"mode": 1}}, "owner": "you"})
+        with mock.patch("getpass.getuser", lambda: "jane"):
+            self.assertEqual(sl.no_folders("Jane's build by jane"), "Jane's build by you")
 
     def test_field_names_and_errors_on_the_wire(self):
         key = self.pair()["key"]
@@ -1778,10 +1822,10 @@ class Strangers(DirectBase):
                     now[0] += rnd.random() * 2 / rate
                     got = s.ok("8.8.%d.7" % rnd.randrange(many))
                     served += bool(got and i > rate * 30)
-                    if i > rate * 30 and rnd.random() < 1.0 / rate:      # about once a second, another address nobody saw
+                    if rnd.random() < (3.0 if i < rate * 15 else 1.0) / rate:   # from the start, others nobody saw yet
                         n += 1
                         ok += bool(s.ok("9.%d.1.1" % n))
-                self.assertGreater(n, 15)
+                self.assertGreater(n, 60)
                 self.assertGreaterEqual(ok, n * 24 / 25, (limits, many, ok, n))
                 self.assertLess(served / 30.0, limits[1][0] * 1.2)       # and strangers get only so much in all
 
@@ -1795,9 +1839,9 @@ class Strangers(DirectBase):
         S.FROM = None                                                    # a new process
         self.assertTrue(S.known("9.9.9.1"))
         self.assertFalse(S.known("9.9.9.2"))
-        self.assertTrue(S((0.001, 1), (0.001, 1)).keeps("9.9.9.1"))
+        self.assertEqual(S((0.001, 1), (0.001, 1)).turn("9.9.9.1"), 0)
         a = S((99, 99), (99, 99), (99, 99))
-        self.assertEqual([a.keeps("8.8.8.8") for _ in range(S.FIRST + 1) if a.ok("8.8.8.8")], [True] * S.FIRST + [False])
+        self.assertEqual([a.turn("8.8.8.8") for _ in range(3) if a.ok("8.8.8.8")], [1, 2, 3])   # who came often goes first
         d = json.loads(text)
         d["known"] = {k: v - 8 * 86400 for k, v in d["known"].items()}   # a week later
         sl.write_json(p, d)
@@ -1808,6 +1852,20 @@ class Strangers(DirectBase):
                 f.write(bad)
             S.FROM = None
             self.assertFalse(S.known("9.9.9.1"))
+
+    def test_off_forgets_the_addresses_and_a_week_does_too(self):
+        S = sl.Strangers
+        p = sl.person_path(S.KNOWN_FILE)
+        S.showed_key("9.9.9.1")
+        sl.write_json(p, {"known": dict(S.kept(p), **{"a" * 32: time.time() - 8 * 86400})})
+        self.access.look(self)                                           # the switch is on: only the old one goes
+        self.assertEqual(list(S.kept(p)), [S.tag("9.9.9.1")])
+        self.assertTrue(S.known("9.9.9.1"))
+        sl.phone_outside_set(False, by="the test")
+        self.assertEqual((S.kept(p), S.KNOWN), ({}, {}))
+        S.KNOWN[S.tag("9.9.9.1")] = time.time()                          # what another process still remembers
+        self.access.look(self)
+        self.assertFalse(S.known("9.9.9.1"))
 
     def test_a_key_paired_over_it_ends_with_the_switch_and_tailscales_doesnt(self):
         direct = self.pair()["key"]
@@ -1975,7 +2033,7 @@ class Link(DirectBase):
         with h.lock:
             for i, x in enumerate(fakes):                                # the oldest one is a new phone's
                 h.conns[x] = {"ip": "8.8.%d.8" % i, "t": time.time() - 2 + i / 100.0, "est": False, "dev": None,
-                              "revoke": None, "ctl": None, "tried": False, "known": False, "out": True, "keeps": i == 0}
+                              "revoke": None, "ctl": None, "tried": False, "known": False, "out": True, "turn": 1 if i == 0 else 9}
         c = Conn(self.port, ident, key)
         self.assertIn(fakes[0], h.conns)
         self.assertNotIn(fakes[1], h.conns)
