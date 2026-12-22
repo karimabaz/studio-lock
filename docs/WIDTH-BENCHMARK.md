@@ -85,6 +85,11 @@ Windows jobs run in the "below normal" class, which this change doesn't touch; i
   stands in for the person's was taken to run at normal priority. GitHub's Windows runner
   starts programs in the below normal class, as the second check recorded. It now sets the normal class itself. Both are
   in [numbers/width/priority/](../numbers/width/priority/README.md).
+- **December 22, 2026: the learning runs of parts 2 and 3 are done** (each job alone, three times, on the runner its
+  part uses; raw in `numbers/width/learning/`). Every job passed, nothing was swapped and the memory guard never acted.
+  Part 3's jobs peaked, as Studio Lock measures them (GB of 1,073,741,824 bytes): the made jobs 5.8, 6.1 and 6.5, the
+  planner builds 2.6 to 3.1, the type checks 4.1 to 4.4, `caddy-build` 0.6. The planner builds take less than the 4 GB
+  their largest steps could add up to, because those steps don't all run together. No job was changed after this.
 - **December 22, 2026: a run of part 2 was canceled before any of its benchmark runs began.** A flaw was found in the
   memory guard of the version it would have measured. No time was produced. All three parts wait for the fixed version.
 - **December 22, 2026: one look at part 2's jobs before it was measured.** To test the harness, part 2's jobs ran on a
