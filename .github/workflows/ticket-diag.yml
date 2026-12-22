@@ -1,0 +1,29 @@
+name: ticket-diag
+on:
+  push:
+    branches: [claude/v4-ticket-start]
+    paths: ["diag/**"]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -X utf8 diag/ticket_diag.py jobs
+      - run: python -X utf8 diag/ticket_diag.py load
+        if: always()
+      - name: Codex's own sandbox command, no sign-in
+        if: always()
+        shell: pwsh
+        run: |
+          npm install -g @openai/codex@0.179.0 2>&1 | Select-Object -Last 2
+          codex --version
+          codex sandbox --help
+          $env:DIAG_DIR = "$PWD\diagtmp"; New-Item -ItemType Directory -Force $env:DIAG_DIR | Out-Null
+          python -X utf8 diag/ticket_diag.py shell -- cmd /c codex sandbox windows --full-auto --
+          python -X utf8 diag/ticket_diag.py shell -- cmd /c codex sandbox --
