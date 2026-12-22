@@ -14631,22 +14631,30 @@ def learned_peak_at(owner, task_type, job, cmd_key, width, old_width):
     """The job's learned memory peak if it ran `width` cores wide, or None: from the most specific match with 3 or
     more runs (as learned_v4), each run's peak scaled by `width` over the width it ran at (its history row's
     "width"; a run recorded without one is taken as run at `old_width`, the width the old rule gives it now: the
-    cores divided by the jobs running), then learned_v4's quantile and margin."""
+    cores divided by the jobs running), then learned_v4's quantile and margin. Once it has run at least `width` wide,
+    a narrower run counts for no more than the highest peak measured there (docs/CORES.md)."""
     learn = learned_stats().get("learn", {})
     for key in learn_keys(owner, task_type, job, cmd_key):
         rows = [r for r in learn.get(key, []) if r[0] is not None and len(r) > 9 and r[9]][-10:]
         if len(rows) < 3:                               # only runs that recorded their width: a run without one may
             continue                                    # have run narrower than today's divided width (Dec 18 review)
-        mems = [float(r[0]) * width / float(r[9]) for r in rows]
+        seen = max([float(r[0]) for r in rows if r[9] >= width] or [float("inf")])
+        mems = [min(seen, float(r[0]) * width / float(r[9])) for r in rows]
         return max(0.5, math.ceil((quantile(mems, 0.9) * 1.15 + 0.25) * 2) / 2)
     return None
 
 
+FIRST_GUESS_SHARE = 0.25        # docs/CORES.md; the memory floor and the memory guard stay the safety net
+
+
 def type_default(task_type, m):
-    """A type's default (cores, memory GB, graphics), scaled down on machines with 16 GB or less."""
+    """A type's default (cores, memory GB, graphics), scaled down on machines with 16 GB or less; without graphics,
+    at most FIRST_GUESS_SHARE of the memory, so a small computer's first day doesn't run one job at a time."""
     cpu, mem, gpu = TYPES.get(task_type, TYPES["other"])
     if m["memory_gb"] <= 16:
         mem = max(1.0, round(mem * m["memory_gb"] / 16, 1))
+    if not gpu:
+        mem = min(mem, max(1.0, round(FIRST_GUESS_SHARE * m["memory_gb"], 1)))
     return cpu, mem, gpu
 
 
@@ -20078,6 +20086,23 @@ def service_pass(cfg):
             ticket_note(t, got)
 
 
+def turn_board():
+    """(the ids booked on the board, does anything wait in line), or None when it can't be read (the next turn pass
+    comes anyway)."""
+    try:
+        b = load_board()
+        return {h.get("id") for h in b["holds"]}, bool(b["queue"])
+    except (BoardError, OSError):
+        return None
+
+
+def turn_freed(booked_ids):
+    """Has a booking of the last turn pass ended while something waits? Then the next turn pass comes now, not up to
+    4 seconds later (docs/CORES.md)."""
+    now_on = turn_board() if booked_ids else None
+    return bool(now_on and now_on[1] and booked_ids - now_on[0])
+
+
 SERVICE_TASKS = [("guard", lambda cfg: guard_tick(cfg=cfg, service=True)), ("cleanup", lambda cfg: leftovers_now(cfg)),
                  ("rest_heat", lambda cfg: heat_rest_tick(cfg)), ("outputs", lambda cfg: prune_tickets())]
 
@@ -20143,17 +20168,19 @@ def service_run(env_file=None, seconds=None):
     print("studio_lock: the service runs (process %d): it decides the turns of waiting tickets and watches memory. "
           "Stop it with Ctrl+C; everything keeps working without it." % os.getpid(), flush=True)
     end, last_pass, last_beat = (time.time() + seconds) if seconds else float("inf"), 0.0, time.time()
+    booked_ids = set()                                  # what was booked at the last turn pass
     try:
         while time.time() < end:
             cfg = load_config(config_path())
             for name, fn in [("turns", service_pass)] + SERVICE_TASKS:
-                if name == "turns" and time.time() - last_pass < 4:
-                    continue
+                if name == "turns" and time.time() - last_pass < 4 and not turn_freed(booked_ids):
+                    continue                            # a booking that ended: the next job's turn is looked at now
                 try:
                     fn(cfg)
                 except Exception as e:                      # one task's trouble never stops the others
                     log_event("service_error", task=name, why="%s: %s" % (type(e).__name__, e))
-                last_pass = time.time() if name == "turns" else last_pass
+                if name == "turns":
+                    last_pass, booked_ids = time.time(), (turn_board() or (set(),))[0]
             try:
                 page.tick()
             except Exception as e:                      # the page's trouble never stops the service
@@ -24213,10 +24240,11 @@ def disk_items(roots=(), unused_days=30):
 
 # ================================================================ Studio Lock 4, milestone 4a: right-sized jobs
 # Most tools start one worker per processor thread, so five agents' jobs each try to take the whole computer. A gated
-# owner's job gets a width that fits its share: all the cores divided by the jobs running on this computer when it
-# starts (none kept aside: jobs run below normal priority, so the person's apps still come first; a job narrowed by a
-# crowd gets the full width again the next time it starts, since tools read these settings at start), through
-# settings these tools already read by themselves. Only defaults: a variable the caller set is left
+# owner's job gets every core and the operating system shares them (jobs run below normal priority, so the person's
+# apps still come first): tools read these settings once, at start, so a job narrowed by a crowd would keep its few
+# cores after the crowd is gone (docs/CORES.md, Dec 22, 2026). Only a job whose learned peak at full width doesn't fit
+# the memory gets the cores divided by the jobs running. Settings these tools already read by themselves carry the
+# width. Only defaults: a variable the caller set is left
 # alone, the command line is never touched, every setting is shown in the job's own output, and `width off` turns it
 # all off. The make jobserver is one pool for the whole computer: a named pipe (fifo) in Studio Lock's folder on
 # Linux and macOS, a named semaphore on Windows, holding one token per core but one (each client has one
@@ -24384,17 +24412,17 @@ def job_width(cfg, h, command=None):
     # Widths count the cores the old rule counted, m["cores"]: STUDIO_LOCK_CORES when set (the kit's physical count),
     # else this process's logical processors (usable_cores). Full width and the divided width use that one count, so
     # "every core" never means logical processors on one path and physical cores on the other.
-    divided = max(1, m["cores"] // n)                   # every core, spread over the jobs running now: none idle,
-    width, full_by_room = divided, False                # none kept
-    if n == 1:
-        width = m["cores"]                              # alone: every core
-    elif b is not None and divided < m["cores"]:
+    divided = max(1, m["cores"] // n)                   # the cores spread over the jobs running now
+    width, full_by_room = m["cores"], False             # every core; narrower only for memory
+    if b is not None and divided < m["cores"]:
+        fits_full = False
         try:
-            full_by_room = width_room_fits(m, b, h, m["cores"], divided)
+            fits_full = width_booked(h, m["cores"], divided)
+            if not fits_full:
+                fits_full = full_by_room = width_room_fits(m, b, h, m["cores"], divided)
         except Exception as e:                          # sizing never stops a job: the divided width then
             log_event("width_room_skipped", why="%s: %s" % (type(e).__name__, e))
-        if full_by_room:
-            width = m["cores"]
+        width = m["cores"] if fits_full else divided
     if _num(h.get("flex_width")):                       # --flex: booked narrower so it could start now
         width, full_by_room = max(1, min(width, int(h["flex_width"]))), False
     w = {"n": width, "of": m["cores"], "jobs": n, "set": {}, "observe": observing(cfg, pr), "lease": None,
@@ -24408,6 +24436,18 @@ def job_width(cfg, h, command=None):
         if lease:
             w["lease"], w["vars"]["MAKEFLAGS"] = lease, lease["flags"]
     return w
+
+
+def width_booked(h, width, old_width):
+    """True when the memory this job was just let in with covers it `width` cores wide: its learned peak at that width
+    (learned_peak_at), or, with nothing learned at all, its booking is the guess for any width. Free memory isn't
+    read a second time: a job that waited for memory starts just as it fits, so a second reading was a coin toss that
+    narrowed some jobs for their whole run. Peaks learned only from runs without a recorded width say nothing about
+    this width: False."""
+    need = learned_peak_at(h.get("owner"), h.get("type"), h.get("job"), h.get("cmd_key"), width, old_width)
+    if need is None:
+        return learned_v4(h.get("owner"), h.get("type"), h.get("job"), h.get("cmd_key")) is None
+    return need <= float(h.get("mem_gb") or 0) + 1e-9
 
 
 def width_room_fits(m, b, h, width, old_width):
@@ -33420,8 +33460,8 @@ BENCH_SPEC = {
         "with: each job asks Studio Lock for a turn when it arrives (declaring its cores and its memory plus a "
         "quarter GB), then again every 4 seconds (the background service's turn pass); when booked it starts "
         "below normal priority with the worker count Studio Lock's right-sizing gives (short jobs: one)",
-        "with: Studio Lock's real default rules (never slower, Dec 17, 2026): no cores kept aside, every core "
-        "spread over the running jobs; a job waits only when starting it would leave memory or the commit limit "
+        "with: Studio Lock's real default rules (never slower, Dec 17, 2026): no cores kept aside, every job "
+        "gets every core and the system shares them (Dec 22, 2026); a job waits only when starting it would leave memory or the commit limit "
         "below the floor (10% of the memory or 4 GB, the larger, plus a spike margin), or, with the person at the "
         "desk, while the processor or disk has been saturated for 10 seconds; on a board of the bench's own",
         "presence: the with arm runs twice, once with the person simulated away and once at the desk (a moving "
