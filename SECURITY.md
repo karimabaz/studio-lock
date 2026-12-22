@@ -234,8 +234,9 @@ browser isn't encrypted. Phone link (B7 Launcher) stays encrypted either way.
   mobile data; Phone link also carries your home addresses, so it works.
 - On Windows, the firewall decides by program. If Python is already allowed (Phone link asks for the same), nothing new is
   asked. If not, Windows shows its own question the first time a phone listener opens, and allowing it may need an
-  administrator; Studio Lock can't answer it and never asks for administrator rights. If Python was blocked there before,
-  the page says so.
+  administrator; Studio Lock can't answer it and never asks for administrator rights. Windows 11 blocks that Python from
+  the moment its question opens until you allow it. If Python stays blocked, the page says "Not connected" and why, at
+  the next code or within minutes.
 
 ## Phone link
 

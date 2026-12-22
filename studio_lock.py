@@ -9189,6 +9189,10 @@ def shortcuts_refresh():
             py, script = shortcut_paths(plan) or (None, None)
             if not script or os.path.exists(script) and not same(script, SCRIPT_FILE):
                 continue
+            icon = next((f for f, text, _ in plan["files"] if isinstance(text, bytes)), None)
+            if icon and os.path.isfile(icon) and all(_decode(_read_plain(f)) == text for f, text, _ in plan["files"]
+                                                     if not isinstance(text, bytes)):
+                continue                                # a Mac app whose icon alone differs: maybe the person's
             if py and os.path.exists(py):               # its Python works: kept
                 plan = shortcut_plan(plan["kind"], py=py)
                 if shortcut_state(plan) != "stale":
@@ -12496,13 +12500,14 @@ def shortcut_state(plan, read=None):
             return "other"
         want = plan["windows"]
         if (os.path.normcase(got[0]), got[1]) == (os.path.normcase(want[0]), want[1]):   # an earlier build's has
-            return "installed" if os.path.normcase(got[2] if len(got) > 2 else "") == os.path.normcase(   # no icon
-                plan["icon"][0]) else "stale"
+            icon = os.path.expandvars(got[2] if len(got) > 2 else "")   # no icon; one made by hand, studio_lock.ico
+            return "installed" if os.path.normcase(icon) == os.path.normcase(plan["icon"][0]) or os.path.isfile(
+                icon) and not re.search(r"(?i)(?:^|[\\/])(?:studio[-_]lock\.ico|pythonw?\.exe)$", icon) else "stale"
         tail = " " + " ".join(SHORTCUT_ARGS[plan["kind"]])
         ours = re.match(r"(?i)^[^\n\"]*[\\/]pythonw?\.exe$", got[0]) and \
             re.match(r'^-I (?:"[^"\n]*"|[^\s"]+)%s$' % re.escape(tail), got[1])
         return "stale" if ours else "other"
-    seen, exact, ours = 0, True, True
+    seen, exact, ours, named = 0, True, True, False
     for f, text, mode in plan["files"]:
         if os.path.islink(f):
             return "other"                              # a link is someone's own arrangement
@@ -12515,12 +12520,13 @@ def shortcut_state(plan, read=None):
         except (OSError, UnicodeDecodeError):
             return "other"
         seen += 1
+        named = named or not isinstance(text, bytes)    # (an icon file alone says nothing about whose it is)
         if have != text:
             exact = False                               # (an icon of another version of Studio Lock's own)
             ours = ours and (isinstance(text, bytes) or _fits_slots(have, _slot_texts(plan, f)))
     if not seen:
         return "other" if plan.get("bundle") and os.path.lexists(plan["bundle"]) else "missing"
-    if not ours:
+    if not ours or not named:
         return "other"
     return "installed" if exact and seen == len(plan["files"]) else "stale"
 

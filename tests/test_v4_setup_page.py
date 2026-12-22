@@ -432,10 +432,11 @@ class Missing(SandboxSetupBase):
     def gone(self, which):
         for p in sl.shortcut_plans(which):
             for f, _, _ in p["files"]:
-                os.remove(f)
+                if os.path.lexists(f):
+                    os.remove(f)
             if p.get("bundle"):
                 import shutil
-                shutil.rmtree(p["bundle"])
+                shutil.rmtree(p["bundle"], ignore_errors=True)
 
     def press(self, op, session=None):
         return self.call("/api/shortcuts", {"op": op}, session or self.session())
@@ -489,18 +490,52 @@ class Missing(SandboxSetupBase):
         self.assertIsNone(self.says())
 
     def test_something_else_with_its_name_is_left_alone(self):
-        f = self.files("desktop")[-1]
         self.press("add")
-        self.gone("desktop")
-        self.assertIn("desktop icon", self.says())
-        self.write(f, '["C:\\\\cat.exe", "", ""]' if sl.IS_WIN else "mine\n")          # it came meanwhile
-        with mock.patch.object(sl, "shortcuts_missing", lambda: ["desktop"]):
-            code, got = self.press("add")
-        self.assertEqual(code, 409)
-        self.assertIn("isn't Studio Lock's", got["error"])
-        with open(f, encoding="utf-8") as fh:
-            self.assertRegex(fh.read(), "mine|cat")
-        self.assertIsNone(self.says())                      # not missing: something is there
+        for f in self.files("desktop"):                     # (a Mac app has several files: any one of them alone)
+            self.gone("desktop")
+            self.assertIn("desktop icon", self.says())
+            self.write(f, '["C:\\\\cat.exe", "", ""]' if sl.IS_WIN else "mine\n")      # it came meanwhile
+            with mock.patch.object(sl, "shortcuts_missing", lambda: ["desktop"]):
+                code, got = self.press("add")
+            self.assertEqual(code, 409, f)
+            self.assertIn("isn't Studio Lock's", got["error"])
+            with open(f, encoding="utf-8") as fh:
+                self.assertRegex(fh.read(), "mine|cat")
+            self.assertIsNone(self.says())                  # not missing: something is there
+            self.gone("desktop")
+            self.press("add")
+
+    @unittest.skipIf(sl.IS_WIN, "a Mac's paths")
+    def test_a_mac_app_that_isnt_ours_and_an_icon_the_person_chose(self):
+        with mock.patch.object(sl, "IS_WIN", False), mock.patch.object(sl.sys, "platform", "darwin"):
+            plan = sl.shortcut_plan("desktop")
+            icon = next(f for f, text, _ in plan["files"] if isinstance(text, bytes))
+            self.write(icon, "a cat")
+            self.assertEqual(sl.shortcut_state(plan), "other")              # nothing in it says it is Studio Lock's
+            self.assertEqual(sl.shortcuts_refresh(), [])
+            os.remove(icon)
+            sl.shortcut_write(plan)
+            self.write(icon, "a cat")                                       # ours, with the person's own picture
+            self.assertEqual(sl.shortcuts_refresh(), [])
+            self.assertEqual(self.read(icon), "a cat")
+            os.remove(icon)                                                 # an earlier build's had none
+            self.assertEqual(sl.shortcuts_refresh(), ["desktop"])
+            self.assertEqual(sl.shortcut_state(plan), "installed")
+
+    def test_a_windows_icon_the_person_chose_stays(self):
+        cat, py = self.h("cat.ico"), self.h("Python312", "pythonw.exe")
+        self.write(cat, "cat")
+        self.write(py, "")
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "windowless_python", lambda: py):
+            plan = sl.shortcut_plan("desktop")
+            f = plan["files"][0][0]
+            for icon, state in ((cat, "installed"), ("", "stale"), (self.h("gone.ico"), "stale"),
+                                (self.h("sl", "studio_lock.ico"), "stale")):
+                self.link("write", f, py, plan["windows"][1], icon=icon)
+                self.assertEqual(sl.shortcut_state(plan), state, icon)
+            self.link("write", f, py, plan["windows"][1], icon=cat)
+            sl.shortcuts_refresh()
+            self.assertEqual(self.link("read", f)[2], cat)
 
     def test_no_desktop_no_line_about_one(self):
         os.rmdir(self.h("Desktop"))
@@ -530,6 +565,7 @@ class Missing(SandboxSetupBase):
         script = sl.SCRIPT_FILE
         py = self.h("Python312", "pythonw.exe")
         self.write(py, "")
+        self.write(os.path.join(os.path.dirname(script), "studio_lock.ico"), "an icon")
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "windowless_python", lambda: py), \
                 mock.patch.object(sl.os.path, "normcase", lambda x: x.lower().replace("/", "\\")):
             plan = sl.shortcut_plan("desktop")
