@@ -284,6 +284,8 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
   it is not a wall against hostile software.
 - **One computer.** Bookings and device checks only see this machine.
 - **Estimates start rough.** A job's size is a guess until it has run a few times.
+- **Before Studio Lock has seen your jobs a few times, a burst of jobs can finish later than with no scheduler,** 9 to
+  10% later in our tests on small cloud computers; after that, about even.
 - **Some readings are Windows only for now** (heat and fan). macOS gives no graphics busy reading without admin, so
   Studio Lock leaves it out there.
 - **Intel Macs aren't supported.** On a Mac, version 4 needs Apple silicon.

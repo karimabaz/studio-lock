@@ -442,6 +442,34 @@ def neutral(v):
 HISTORY_SCHEMA = 1     # every history row says which row shape it has; readers must still take rows without it
 
 
+JOB_WORDS = []                  # this process's job: the words of its command line that no error text may carry
+
+
+def job_words(command):
+    """Remember the command this process was given, for error_text."""
+    xs = [str(x) for x in command or []]
+    JOB_WORDS[:] = sorted({w for w in xs[1:] + (xs[0].split()[1:] if xs else []) if len(w) > 3}, key=len, reverse=True)
+
+
+def error_text(e, kind=True):
+    """What an error says, for the history, a log or the screen (`kind`: with its class before it). Never the job's command
+    line: it may hold a password. A program that took too long, for one, says its whole command line in Python."""
+    name = type(e).__name__
+    if isinstance(e, subprocess.SubprocessError):
+        cmd = getattr(e, "cmd", None)
+        first = cmd if isinstance(cmd, str) else str(cmd[0]) if cmd else ""
+        prog = re.split(r"[\\/]", (first.split() or ["a program"])[0])[-1]
+        text = "%s took longer than %s seconds" % (prog, e.timeout) if isinstance(e, subprocess.TimeoutExpired) else \
+            "%s ended with exit code %s" % (prog, getattr(e, "returncode", None))
+    else:
+        text = str(e)
+        if any(w in text for w in JOB_WORDS):
+            text = "%s (about something in the job's own command)" % (
+                e.strerror if isinstance(e, OSError) and e.strerror and not any(w in e.strerror for w in JOB_WORDS)
+                else "details hidden")
+    return "%s: %s" % (name, text) if kind else text
+
+
 def log_event(kind, **row):
     """One line in the shared history. Logging never breaks the lock."""
     row = {k: neutral(v) if k in REASON_KEYS else v for k, v in row.items()}
@@ -667,7 +695,7 @@ def list_processes():
         try:
             return _win_processes()
         except Exception as e:                          # any ctypes trouble: the slower PowerShell way still works
-            log_event("process_list_fallback", why="%s: %s" % (type(e).__name__, e))
+            log_event("process_list_fallback", why=error_text(e))
     try:
         if IS_WIN:
             ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
@@ -1511,7 +1539,7 @@ def _hw_windows():
     try:
         rows = _win_pnp_rows()
     except Exception as e:                                  # the slower built-in tool still works
-        log_event("hardware_fallback", why="%s: %s" % (type(e).__name__, e))
+        log_event("hardware_fallback", why=error_text(e))
         r = run_quiet([exe("pnputil") or "pnputil", "/enum-devices", "/connected"], capture_output=True,
                            text=True, encoding="utf-8", errors="replace", timeout=20)
         rows = parse_pnputil(r.stdout)
@@ -1582,7 +1610,7 @@ def hw_scan(fresh=False, scan=True):
             found = sorted(found, key=lambda x: (x["kind"], x["name"], x["hid"]))[:HW_MAX]
             err = None
         except Exception as e:
-            found, err = cache.get("found") or [], "%s: %s" % (type(e).__name__, e)
+            found, err = cache.get("found") or [], error_text(e)
             if cache.get("err") != err[:200]:
                 log_event("hardware_skipped", why=err[:200])
         c = _hw_load()
@@ -1688,7 +1716,7 @@ def detect(fresh=False, hardware=True, scan=True):
             for name, entry in hardware_devices(fresh, scan).items():
                 found.setdefault(name, entry)
         except Exception as e:                          # fewer devices, never a failed booking
-            log_event("hardware_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("hardware_skipped", why=error_text(e))
     return found
 
 
@@ -1790,7 +1818,7 @@ def merge_detected(p, quiet=False, fresh=False, scan=True):
             for n in gone:
                 del res[n]
     except Exception as e:                              # the board can't be read: forget nothing now
-        log_event("forget_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("forget_skipped", why=error_text(e))
         gone = []
     if added or grown or gone:
         write_json(p, data, readable=True)
@@ -3619,7 +3647,7 @@ def tidy(b, activity=False):
         try:
             note_activity(b)
         except Exception as e:                          # watching for stuck jobs never breaks a booking
-            log_event("activity_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("activity_skipped", why=error_text(e))
     keep = []
     for h in b["holds"]:
         why = hold_stale(h)
@@ -4956,8 +4984,7 @@ def alone_words(h):
 
 
 def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False):
-    """Why a gated owner's job waits, or None (it starts now). Never slower (Karim, Dec 17, 2026: "Under no
-    circumstance should Studio Lock be slowing things down"): a job waits only for the person's own switch (paused,
+    """Why a gated owner's job waits, or None (it starts now). It lets a job start whenever there is room: a job waits only for the person's own switch (paused,
     using, break the glass), a device or graphics card that is signed out, or a MEASURED reason that starting it now
     would hurt: memory or the commit limit would fall below the floor, the memory guard sees pressure, the drive
     would fill, or (only while the person is at the computer) the processor or disk has been saturated for a while.
@@ -5081,7 +5108,7 @@ def planner_knowledge():
     try:
         return Knowledge.from_stats(learned_stats())
     except Exception as e:                              # no stats: plan with the agents' own estimates
-        log_event("planner_fallback", why="stats: %s: %s" % (type(e).__name__, e))
+        log_event("planner_fallback", why="stats: %s" % error_text(e))
         return Knowledge()
 
 
@@ -5147,7 +5174,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
             first["owner"], first["job"], ": " + ", ".join(bits) if bits else "", fmt_minutes(sched["me"][0]))
     except Exception as e:
         if not study:
-            planner_fallback(me, "%s: %s" % (type(e).__name__, e))
+            planner_fallback(me, error_text(e))
         return None
 
 
@@ -5857,7 +5884,7 @@ def log_machine_row(cfg):
                   os=sig[2], studio_lock=__version__, host_id=machine_identity(cfg)["id"])
         write_json(stamp, {"day": today, "sig": sig})
     except Exception as e:                              # a note about the computer is never worth a failed booking
-        log_event("machine_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("machine_skipped", why=error_text(e))
 
 
 def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=False, cmd_key=None, extra=None):
@@ -6023,7 +6050,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                         alt = arbiter(b, routed=True, study=True)
                     except Exception as e:
                         alt = why
-                        log_event("intake_skipped", why="%s: %s" % (type(e).__name__, e))
+                        log_event("intake_skipped", why=error_text(e))
                     PLAN_NOTE.clear()
                     PLAN_NOTE.update(saved)
                     if (alt is None) != (why is None):
@@ -7910,7 +7937,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                 try:
                     fp, fh = _out_file(n)
                 except OSError as e:                    # no private file: the output is passed straight through
-                    log_event("out_file_skipped", why="%s: %s" % (type(e).__name__, e))
+                    log_event("out_file_skipped", why=error_text(e))
                     continue
                 files.append((fp, fh, dst))
                 streams[n] = fh
@@ -7933,7 +7960,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             if line:
                 say(line, state="cache_redirect", tools=plan["tools"], moved=plan["moved"], kept=plan["kept"])
         except Exception as e:                          # a cache check never stops a job
-            log_event("cache_redirect_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("cache_redirect_skipped", why=error_text(e))
     streams["env"] = job_env(token, width, cache=plan and plan["vars"])
     if v4 and sys.platform.startswith("linux") and _restart["argv"] is not None:   # only as a program of its own
         _subreaper()
@@ -8061,7 +8088,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
             info["cleanup"] = cleanup_after(p.pid, job, info.get("owner"), info.get("job"), sampler.seen,
                                             sampler.before, token)
         except Exception as e:                          # cleanup trouble never changes the job's result
-            log_event("cleanup_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("cleanup_skipped", why=error_text(e))
     if job:
         try:
             _win_api()["k"].CloseHandle(job)
@@ -8164,7 +8191,7 @@ def leftovers_now(cfg=None):
     try:
         return check_leftovers(cfg)
     except Exception as e:
-        log_event("leftovers_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("leftovers_skipped", why=error_text(e))
         return []
 
 
@@ -8274,7 +8301,7 @@ def snapshot(cfg, offers=False, quick=False):
     try:
         order = ranked(b["queue"], pr, planner_knowledge(), week_hours() if b["queue"] else {})
     except Exception as e:                              # the order is extra; the status never fails for it
-        log_event("rank_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("rank_skipped", why=error_text(e))
         order = [[q, 0.0, []] for q in sorted(b["queue"], key=lambda q: q["since"])]
 
     def job(h, waiting=False):
@@ -8464,7 +8491,7 @@ def status_text(cfg):
     try:
         s["leaks"] = alias_doc(leaks())
     except Exception as e:                              # the report is extra; status never fails for it
-        log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("leaks_skipped", why=error_text(e))
         s["leaks"] = []
     for x in s["leaks"]:
         lines.append("  left running: %s %s (process %s%s): %s. Nothing is stopped by Studio Lock." % (
@@ -9716,7 +9743,7 @@ def _win_recycle(p):
                 code = _com_call(op, 21)()                                  # PerformOperations
             out["code"] = code
         except Exception as e:                          # said to the person, never a lost traceback
-            out["code"], out["error"] = -1, "%s: %s" % (type(e).__name__, e)
+            out["code"], out["error"] = -1, error_text(e)
         finally:
             for x in (item, op):
                 if x.value:
@@ -10284,7 +10311,7 @@ def dashboard_cleanup(disk=False):
         mine = subtree(t, os.getpid()) if t else {os.getpid()}
         out["leaks"] = [x for x in leaks(t) if x["pid"] not in mine]
     except Exception as e:                              # the report is extra; the page never fails for it
-        log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("leaks_skipped", why=error_text(e))
     if disk:
         with _DISK_LOCK:                                # one scan at a time; the others wait and reuse it
             got = _DISK_SEEN.get("report")
@@ -10292,7 +10319,7 @@ def dashboard_cleanup(disk=False):
                 try:
                     got = (time.time(), disk_items())
                 except Exception as e:
-                    log_event("disk_skipped", why="%s: %s" % (type(e).__name__, e))
+                    log_event("disk_skipped", why=error_text(e))
                     got = (time.time(), {"items": [], "free_gb": None})
                 _DISK_SEEN["report"] = got
             out["disk"] = dict(got[1], items=[dict(x, trash=trash_ok(x)) for x in got[1].get("items") or []])
@@ -12348,7 +12375,7 @@ class ServicePage:
                                  "service", phone=ph).open()
         except OSError as e:
             self.page = None
-            log_event("dashboard", action="not opened", by="service", why="%s: %s" % (type(e).__name__, e))
+            log_event("dashboard", action="not opened", by="service", why=error_text(e))
 
     def tick(self):
         want = path(DASH_WANT)
@@ -12403,7 +12430,7 @@ def service_autostart():
         log_event("service", action="autostarted", pid=p.pid, by=agent_here() or "a command")
         return p
     except Exception as e:                              # never in the way of the claim itself
-        log_event("service_error", task="autostart", why="%s: %s" % (type(e).__name__, e))
+        log_event("service_error", task="autostart", why=error_text(e))
         return None
 
 
@@ -12888,7 +12915,7 @@ def selftest(cfg):
             v = fn()
             results.append((name, v is not None and v is not False, v))
         except Exception as e:
-            results.append((name, False, "%s: %s" % (type(e).__name__, e)))
+            results.append((name, False, error_text(e)))
     check("machine size", lambda: machine(cfg))
     check("free memory", lambda: _mem()[1])
     check("processor load", cpu_percent)
@@ -13265,7 +13292,7 @@ def wsl_forward(argv, plan=None):
         code = subprocess.call(self_command(wsl_args(argv), py, script), env=wsl_env())
         return None if code in WSL_NOT_FOUND else code
     except OSError as e:
-        log_event("wsl_forward_failed", why="%s: %s" % (type(e).__name__, e))
+        log_event("wsl_forward_failed", why=error_text(e))
         return None
 
 
@@ -13425,7 +13452,7 @@ def _wsl_head_safe(head, command, a=None):
     try:
         return _wsl_head(head, command, a)
     except Exception as e:
-        log_event("wsl_forward_failed", why="zero flags: %s: %s" % (type(e).__name__, e))
+        log_event("wsl_forward_failed", why="zero flags: %s" % error_text(e))
         return strip_agent_flags(head)
 
 
@@ -13459,6 +13486,7 @@ def _wsl_run(py, script, argv, i, ticket=False):
     """`run`: booked on the Windows board (held by the stand-in), run and measured here, released there."""
     end = argv.index("--")
     head, command = argv[:end], argv[end + 1:]
+    job_words(command)
     head = _wsl_head_safe(head, command)                # zero flags: worked out here, where the command and folder are
     owner = option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER") or ""
     stand, pid = _stand_in(py, subprocess.PIPE, awake=v4_owner(owner) and load_config(config_path()).get(
@@ -13483,11 +13511,18 @@ def _wsl_run(py, script, argv, i, ticket=False):
     if code != 0 or not hold:
         _end_stand_in(stand)
         return code if code in (BUSY, 2) else None      # anything else: fail open, the job runs here
-    code, measured, outcome = None, None, "stopped"
+    code, measured, outcome, began = None, None, "stopped", []
     try:                                                # gated owners: the whole tree is measured, as on Windows
         code, measured = run_watched(command, v4=v4_owner(option(head, "--owner") or os.environ.get(
-            "STUDIO_LOCK_OWNER") or ""), info={"owner": option(head, "--owner"), "job": option(head, "--job")})
+            "STUDIO_LOCK_OWNER") or ""), info={"owner": option(head, "--owner"), "job": option(head, "--job")},
+            on_start=began.append)
         outcome = "ok" if code == 0 else "failed"
+        return code
+    except OSError as e:
+        if not began:
+            raise                                       # it didn't start: wsl_forward goes on here, and says why
+        log_event("wsl_forward_failed", why="after the job started: %s" % error_text(e))
+        code, outcome = 1, "failed"                     # never None: that would run it a second time
         return code
     finally:
         owner = option(head, "--owner") or os.environ.get("STUDIO_LOCK_OWNER") or ""
@@ -13497,7 +13532,7 @@ def _wsl_run(py, script, argv, i, ticket=False):
                                                           outcome]), py, script),
                             env=wsl_env(STUDIO_LOCK_MEASURED=done))
         except OSError as e:
-            log_event("wsl_forward_failed", why="release: %s: %s" % (type(e).__name__, e))
+            log_event("wsl_forward_failed", why="release: %s" % error_text(e))
         _end_stand_in(stand)                            # the stand-in ends, so the booking can't outlive the job
 
 
@@ -13636,7 +13671,7 @@ def script_changed():
         return True
     except Exception as e:                              # a broken file: keep running the code already loaded
         r["bad"] = stamp
-        log_event("restart_skipped", why="the changed file can't start: %s: %s" % (type(e).__name__, e))
+        log_event("restart_skipped", why="the changed file can't start: %s" % error_text(e))
         return False
 
 
@@ -13702,7 +13737,7 @@ def restart(drop=(), **env):
         for k in list(env) + ["STUDIO_LOCK_RESTARTED_BY"]:
             os.environ.pop(k, None)
         _restart["bad"] = _file_stamp()
-        log_event("restart_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("restart_skipped", why=error_text(e))
 
 
 def nap(seconds, deadline):
@@ -13714,7 +13749,7 @@ def nap(seconds, deadline):
             if script_changed():
                 restart(STUDIO_LOCK_WAIT_UNTIL="%.3f" % deadline)
         except Exception as e:                          # Studio Lock trouble never stops the wait
-            log_event("restart_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("restart_skipped", why=error_text(e))
 
 
 # ================================================================ Studio Lock 4: zero flags
@@ -15269,7 +15304,7 @@ def intake_cost(cfg, c, owner, task_type, job, cmd_key, command, form, ctx):
         est = intake_estimate(owner, task_type, job, cmd_key, ctx.get("project"), ctx.get("agent"), tool, form, m,
                               old_mem=c["mem_gb"], old_minutes=ctx.get("minutes"))
     except Exception as e:                              # an estimate is never worth a failed booking
-        log_event("intake_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("intake_skipped", why=error_text(e))
         return c
     if _num((form or {}).get("mem_gb")) is None and uses_daemon(command or str(job).split()):
         floor = type_default(task_type, m)[1]
@@ -16749,7 +16784,7 @@ def sweep(as_json=False):
                 found.append({"kind": "leak", "pid": x["pid"], "what": "%s: %s" % (x["class"], x["what"]),
                               "memory_gb": x["memory_gb"], "note": x["note"], "class": x["class"]})
     except Exception as e:
-        log_event("leaks_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("leaks_skipped", why=error_text(e))
     found = alias_doc(found)                            # owners and notes as shown; paths and commands as they are
     if as_json:
         print(json.dumps({"studio_lock": __version__, "found": found, "stopped": []}, indent=1))
@@ -17258,7 +17293,17 @@ def _git_head(g):
     return None
 
 
+def ticket_lives(owner, command):
+    """Does a runner have this owner's command already? (live_ticket, without a word and without an error)."""
+    try:
+        return any(t.get("owner") == owner and t.get("command_hash") == command_hash(command)
+                   for t in all_tickets(live_only=True))
+    except Exception:
+        return False
+
+
 def run_command(cfg, a, command):
+    job_words(command)
     why = win_refusal(command)                          # before booking: it would never start
     if why:
         say("not started: %s." % why, state="not_started")
@@ -17271,32 +17316,33 @@ def run_command(cfg, a, command):
         if live_ticket(a.owner, command):               # its ticket waits or runs: never a second copy
             return BUSY
         if ticket and os.environ.pop("STUDIO_LOCK_WSL_BUSY", ""):   # WSL: the Windows side already said busy
-            t = start_ticket(cfg, a, command, cmd_key, busy_why="the computer is busy (see above)")
-            return 1 if t and t.get("state") == "lost" else BUSY
+            start_ticket(cfg, a, command, cmd_key, busy_why="the computer is busy (see above)")
+            return BUSY                                 # (also when its runner couldn't start: nothing ran)
         h = claim(cfg, a.owner, a.job, a.minutes, os.getpid(), a.task_type, a.resources, a.cpu, a.mem, a.gpu,
                   0 if ticket else a.wait, via="run", cmd_key=cmd_key, command=command, extra=job_extra(a),
                   quiet_busy=ticket)
         if not h and ticket:
-            t = start_ticket(cfg, a, command, cmd_key, busy_why=LAST_BUSY["why"])
-            return 1 if t and t.get("state") == "lost" else BUSY
+            start_ticket(cfg, a, command, cmd_key, busy_why=LAST_BUSY["why"])
+            return BUSY
     except (SystemExit, KeyboardInterrupt):
         raise
     except BoardError as e:
         if e.kind != "disk":
             raise
-        if glass_busy():
+        if glass_busy() or ticket_lives(a.owner, command):
             return BUSY
         why = str(e)                                    # a full disk: the job runs unbooked, as for any trouble
         say("ran unbooked because %s. Your command runs now without a booking." % why, state="ran_unbooked", why=why)
         try:
             return subprocess.call(job_argv(command), env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
-            say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
+            say("the command could not start (%s). Check the command and run it again." % error_text(e2, kind=False),
+                state="not_started")
             return 127
     except Exception as e:                              # Studio Lock's own trouble never stops the job
-        if glass_busy():
+        if glass_busy() or ticket_lives(a.owner, command):   # (a runner that has it is never joined by a second run)
             return BUSY
-        why = "%s: %s" % (type(e).__name__, e)
+        why = error_text(e)
         try:
             log_event("ran_unbooked", owner=a.owner, job=a.job, why=why)
         except Exception:
@@ -17306,7 +17352,8 @@ def run_command(cfg, a, command):
         try:
             return subprocess.call(job_argv(command), env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
-            say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
+            say("the command could not start (%s). Check the command and run it again." % error_text(e2, kind=False),
+                state="not_started")
             return 127
     if not h:
         return BUSY
@@ -17330,7 +17377,8 @@ def run_command(cfg, a, command):
         outcome = "ok" if code == 0 else "failed"
         return code
     except OSError as e:
-        say("the command could not start (%s). Check the command and run it again." % e, state="not_started")
+        say("the command could not start (%s). Check the command and run it again." % error_text(e, kind=False),
+            state="not_started")
         code, outcome = 127, "failed"
         return 127
     finally:
@@ -17410,12 +17458,12 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
             hit = explain_failure(code, info.get("tail"), others, a.resources, cfg, may_mark=v4_owner(a.owner),
                                   owner=a.owner, redirect=info.get("cache_redirect"))
         except Exception as e:
-            log_event("explain_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("explain_skipped", why=error_text(e))
     if v4_owner(a.owner):
         try:
             note_sandbox(a.owner, code, hit, info, on=info.get("cache_on", True))
         except Exception as e:
-            log_event("sandbox_note_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("sandbox_note_skipped", why=error_text(e))
     ld = lockdown()
     if ld and code not in (0, None) and (parse_time(ld.get("since")) or now()) >= (parse_time(h.get("started"))
                                                                                or now()):
@@ -17440,7 +17488,7 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
     try:                                                # a board trouble here never changes the job's exit code
         release(a.owner, h["id"], outcome=outcome, exit_code=code, measured=measured, extra=extra, quiet=True)
     except Exception as e:
-        log_event("release_skipped", why="%s: %s" % (type(e).__name__, e), owner=a.owner, hold=h["id"])
+        log_event("release_skipped", why=error_text(e), owner=a.owner, hold=h["id"])
     tm, why_tm = LAST_TIMING.pop(h["id"], (None, None))
     info["timing"], info["timing_why"] = tm, why_tm
     tmx = {"timing": tm, "timing_why": why_tm} if tm else {}
@@ -17473,7 +17521,7 @@ def finish_run(cfg, a, h, code, measured, outcome, info, seconds):
                 "above, fix it, and run it again." % (a.job, code, mins), state="failed", exit_code=code,
                 minutes=mins, **tmx)
     except Exception as e:
-        log_event("report_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("report_skipped", why=error_text(e))
     return hit
 
 
@@ -17699,7 +17747,7 @@ def _win_folder_problem(p):
         finally:
             x["k"].LocalFree(sd)
     except Exception as e:
-        return "its access list can't be read (%s: %s)" % (type(e).__name__, e)
+        return "its access list can't be read (%s)" % error_text(e)
 
 
 def win_ace_sid_offset(raw):
@@ -17763,7 +17811,7 @@ def private_ready():
                 try:
                     migrate_private()
                 except Exception as e:                  # never fatal: the files stay where they were
-                    log_event("private_folder_failed", why="%s: %s" % (type(e).__name__, e))
+                    log_event("private_folder_failed", why=error_text(e))
     if not os.path.lexists(pd):
         return False
     private_safe(pd)
@@ -18737,7 +18785,7 @@ def save_ticket_final(t, seconds=600):
         except OSError as e:
             if time.time() >= end:
                 raise
-            log_event("ticket_save_retry", ticket=t.get("id"), why="%s: %s" % (type(e).__name__, e))
+            log_event("ticket_save_retry", ticket=t.get("id"), why=error_text(e))
             time.sleep(pause)
             pause = min(30.0, pause * 2)
 
@@ -18772,6 +18820,8 @@ def all_tickets(live_only=False):
 
 
 JOB_KILLS = 0x2000              # Windows: this job object ends everything in it when it closes
+JOB_LETS_GO = 0x1000            # but what a process in it starts is outside it at once: the job a venv's python.exe makes
+#                                 for the real Python, which lasts as long as that one, whatever the shell does
 
 
 def shell_job():
@@ -18800,7 +18850,7 @@ def shell_job():
 def runner_kept(t):
     """Is this ticket's runner in a job object that ends it when the shell that started it closes?"""
     n = t.get("runner_job")
-    return isinstance(n, int) and n > 0 and bool(n & JOB_KILLS)
+    return isinstance(n, int) and n > 0 and bool(n & JOB_KILLS) and not n & JOB_LETS_GO
 
 
 def log_ticket_lost(t):
@@ -18825,6 +18875,10 @@ def ticket_check(t):
         why = proc_gone(t["runner_pid"], t.get("runner_start"))
     else:
         why = "its runner never started" if (minutes_since(t.get("created")) or 0) > 1 else None
+    if why and not t.get("runner_pid"):                 # it may have answered just now: then it isn't lost
+        t = read_ticket(t["id"]) or t
+        if t.get("runner_pid") or t.get("state") not in TICKET_LIVE:
+            return t
     if why:
         job = t.get("job_pid") and not proc_gone(t["job_pid"], t.get("job_pid_start"))
         t.update(state="lost", ended=iso(), why="its runner stopped (%s)%s" % (why, (
@@ -18982,12 +19036,21 @@ def command_hash(command, cwd=None):
     return hashlib.sha256(json.dumps([where, [str(x) for x in command]]).encode("utf-8")).hexdigest()
 
 
+def say_anyway(text, **data):
+    """say(), for a job that a ticket has already: a line that can't be written never ends in a second run of it."""
+    for attempt in range(2):
+        try:
+            return say(text, **data)
+        except Exception:
+            pass
+
+
 def live_ticket(owner, command):
     """This owner's ticket for this command in this folder that is still waiting or running, or None."""
     for t in all_tickets(live_only=True):
         if (ticket_check(t) or {}).get("state") in TICKET_LIVE and t.get("owner") == owner and t.get(
                 "command_hash") == command_hash(command):
-            say("this command is already %s as ticket %s, so no second copy was queued. Next: `studio_lock ticket "
+            say_anyway("this command is already %s as ticket %s, so no second copy was queued. Next: `studio_lock ticket "
                 "status %s --wait 40`." % (t["state"], t["id"], t["id"]), state="ticket", ticket=t["id"],
                 ticket_state=t["state"], duplicate=True)
             return t
@@ -18995,7 +19058,9 @@ def live_ticket(owner, command):
 
 
 def start_ticket(cfg, a, command, cmd_key, busy_why=None):
-    """Make a ticket for this job, start its runner, say so. Returns the ticket."""
+    """Make a ticket for this job, start its runner, say so. Returns the ticket. Once the runner's process was started nothing
+    here raises: whoever caught it would run the job a second time."""
+    job_words(command)
     if a.minutes is not None and float(a.minutes) > MAX_HOLD_MINUTES:
         sys.exit("studio_lock: a booking is at most %d minutes; split the job" % MAX_HOLD_MINUTES)
     if lockdown():
@@ -19004,28 +19069,35 @@ def start_ticket(cfg, a, command, cmd_key, busy_why=None):
             why=why, exit_code=BUSY)
         return None
     who = agent_info(a.owner, own=True, a=a)            # before the lock: it may ask the agent's --version
-    new = []                                            # its runner's process, when a ticket was made just now
+    seconds = RUNNER_SEEN_SHORT if getattr(a, "wait_none", False) else RUNNER_SEEN_SECONDS
+    new = []                                            # (ticket, its runner's process), when made just now
     try:
         try:
             with BoardLock(path("tickets.lock"), wait=10):  # two starts of one command at once: only one is queued
                 t = _start_ticket(cfg, a, command, cmd_key, busy_why, who, new)
         except BoardError as e:
+            if new:
+                raise
             if e.kind == "disk":
                 raise OSError(errno.ENOSPC, str(e))
             if e.kind == "access":
                 raise                                   # main says so: never "busy"
             t = _start_ticket(cfg, a, command, cmd_key, busy_why, who, new)
-    except OSError as e:
+    except Exception as e:
+        if new:                                         # its runner runs: only the lock's end went wrong
+            return ticket_queued(runner_seen(*new[0] + (seconds,)), busy_why)
+        if not isinstance(e, OSError):
+            raise
         if access_refused(e):                           # the tickets' folder refuses this process (a sandbox)
             d = path("tickets") if os.path.isdir(path("tickets")) else home_dir()
             ok, why = folder_writable(d)
             if not ok and access_refused(why):
                 raise BoardError(access_text(d, why), "access")
-        why = disk_full_text() if disk_full(e) else "its ticket can't be written (%s)" % e
+        why = disk_full_text() if disk_full(e) else "its ticket can't be written (%s)" % error_text(e, kind=False)
         say("BUSY, %s. Nothing was queued. Next: run it with `studio_lock run -- ...`, or try again later." % why,
             state="busy", why=why, exit_code=BUSY)
         return None
-    return ticket_queued(runner_seen(t, new[0]), busy_why) if new else t   # (the lock isn't held while it waits)
+    return ticket_queued(runner_seen(*new[0] + (seconds,)), busy_why) if new else t   # (it waits without the lock)
 
 
 TICKETS_PER_OWNER = 8           # live (waiting or running) tickets one owner may have
@@ -19033,8 +19105,8 @@ TICKETS_TOTAL = 64              # and everyone together: each is a process of it
 
 
 def _start_ticket(cfg, a, command, cmd_key, busy_why=None, who=None, new=None):
-    """The ticket, or None. When it was made just now, its runner's process is added to `new`, and what to say of it is left
-    to the caller (start_ticket, once the runner answered); else all is said already."""
+    """The ticket, or None. When it was made just now, it and its runner's process are added to `new`, and what to say of it
+    is left to the caller (start_ticket, once the runner answered); else all is said already."""
     cwd = os.getcwd()
     t = live_ticket(a.owner, command)
     if t:
@@ -19074,31 +19146,50 @@ def _start_ticket(cfg, a, command, cmd_key, busy_why=None, who=None, new=None):
     except BoardError:
         pass
     save_ticket(t)
-    prune_tickets()
-    log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"],
-              project=t.get("project"), wait_id=t["id"], via=t.get("origin") or "ticket",
-              **dict(agent_fields(t["agent_info"]),
-                     **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {})))
+    try:
+        prune_tickets()
+        log_event("ticket", owner=a.owner, job=a.job, ticket=t["id"], lane=t["lane"], level=t["level"],
+                  project=t.get("project"), wait_id=t["id"], via=t.get("origin") or "ticket",
+                  **dict(agent_fields(t["agent_info"]),
+                         **({"predicted_wait_minutes": round(PLAN_NOTE["wait"], 1)} if PLAN_NOTE.get("wait") else {})))
+    except Exception as e:                              # neither is a reason not to start it
+        log_event("ticket_note_skipped", why=error_text(e))
     try:
         p = spawn_runner(t, command)
-        if new is not None:
-            new.append(p)
-    except OSError as e:
-        t.update(state="lost", ended=iso(), why="its runner could not start (%s)" % e)
-        save_ticket(t)
+    except Exception as e:                              # nothing was started
+        t.update(state="lost", ended=iso(), why="its runner could not start (%s)" % error_text(e, kind=False))
+        try:
+            save_ticket(t)
+        except OSError:                                 # (it reads lost in a minute then)
+            pass
         log_ticket_lost(t)
         ticket_not_started(t)
+        return t
+    if new is not None:
+        new.append((t, p))
     return t
 
 
 RUNNER_SEEN_SECONDS = 20.0      # `start` waits this long for the runner's first word: usually under a second or two
 #                                 (on Windows with every core busy and 48 tickets at once, 11 at most)
+RUNNER_SEEN_SHORT = 2.0         # with --wait 0
 
 
-def runner_seen(t, p):
+def runner_seen(t, p, seconds=None):
     """Wait until the ticket's runner (`p`, what spawn_runner started) wrote itself into the ticket, so that "Queued" is only
-    ever said of a job somebody runs. Returns the ticket as it is then: lost when its runner ended without a word."""
-    end = time.monotonic() + RUNNER_SEEN_SECONDS
+    ever said of a job somebody runs. Returns the ticket as it is then: lost when its runner ended without a word, without a
+    runner_pid when it hasn't answered yet. Never raises."""
+    try:
+        t = _runner_seen(t, p, RUNNER_SEEN_SECONDS if seconds is None else seconds)
+        if not IS_WIN and p is not None and t.get("runner_pid"):
+            p.wait(5)                                   # the first process, which ended as it started the real one
+    except Exception:
+        pass
+    return t
+
+
+def _runner_seen(t, p, seconds):
+    end = time.monotonic() + seconds
     while p is not None:
         code = p.poll()                                 # asked first: whatever it wrote before it ended is read below
         now_ = read_ticket(t["id"])
@@ -19124,7 +19215,7 @@ def runner_seen(t, p):
 
 
 def ticket_not_started(t):
-    say("the job could not be queued: %s. Run it with `studio_lock run -- ...` instead." % t["why"].replace(
+    say_anyway("the job could not be queued: %s. Run it with `studio_lock run -- ...` instead." % t["why"].replace(
         "its runner could not start", "its runner didn't start"), state="not_started", ticket=t["id"])
 
 
@@ -19134,14 +19225,20 @@ def ticket_queued(t, busy_why=None):
         ticket_not_started(t)
         return t
     lead = "BUSY, %s. " % busy_why if busy_why else ""
+    if not t.get("runner_pid"):
+        say_anyway("%sTicket %s was made, but its runner hasn't answered yet, so it isn't sure that the job will run. Don't run "
+                   "the same command again now. Next: ask `studio_lock ticket status %s` in a minute; it says whether the job "
+                   "waits, runs or is lost." % (lead, t["id"], t["id"]), state="ticket_unanswered", ticket=t["id"],
+                   ticket_state="waiting", next="studio_lock ticket status %s" % t["id"])
+        return t
     kept = " But this shell ends what it started when it closes, and Windows kept the ticket's runner inside it: ask " \
            "`studio_lock ticket status %s` right after this command. If it says lost, run the job with `studio_lock " \
            "run -- ...` and wait for it." % t["id"] if runner_kept(t) else ""
-    say("%sQueued as ticket %s: it runs by itself when its turn comes, in this folder, with this command; its output "
-        "goes to the ticket's log. Don't run the same command again. Next: `studio_lock ticket status %s --wait 40` "
-        "(repeat until it's done), and do other work meanwhile.%s" % (lead, t["id"], t["id"], kept), state="ticket",
-        ticket=t["id"], ticket_state="waiting", next="studio_lock ticket status %s --wait 40" % t["id"],
-        **({"runner_kept": True} if kept else {}))
+    say_anyway("%sQueued as ticket %s: it runs by itself when its turn comes, in this folder, with this command; its output "
+               "goes to the ticket's log. Don't run the same command again. Next: `studio_lock ticket status %s --wait 40` "
+               "(repeat until it's done), and do other work meanwhile.%s" % (lead, t["id"], t["id"], kept), state="ticket",
+               ticket=t["id"], ticket_state="waiting", next="studio_lock ticket status %s --wait 40" % t["id"],
+               **({"runner_kept": True} if kept else {}))
     return t
 
 
@@ -19171,7 +19268,8 @@ def _win_append_fd(p):
 
 def spawn_runner(t, command):
     """Start the ticket's runner, detached from the caller (see the section's notes); returns the process. The command goes
-    on its command line (which survives a restart onto a changed file), never into a file."""
+    on its command line (which survives a restart onto a changed file), never into a file. It raises only when nothing was
+    started."""
     log = append_fd(ticket_file(t["id"], "log"))
     args = self_command(["_runner", t["id"], "--"] + [str(x) for x in command])
     env = job_env()                                     # the job's environment reaches the runner in memory only
@@ -19186,7 +19284,7 @@ def spawn_runner(t, command):
                                          cwd=t["cwd"], env=env, close_fds=True)
                     try:                                # for its row, should it be lost (log_ticket_lost)
                         write_json(ticket_file(t["id"], "start"), {"runner_out": flags != base, "shell_job": shell_job()})
-                    except OSError:
+                    except Exception:
                         pass
                     return p
                 except OSError:
@@ -19194,12 +19292,13 @@ def spawn_runner(t, command):
                         raise
         else:
             env["STUDIO_LOCK_RUNNER_FORK"] = "1"
-            p = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                 cwd=t["cwd"], env=env, close_fds=True)
-            p.wait(30)                                  # it forks the real runner and returns at once
-            return p
+            return subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                    cwd=t["cwd"], env=env, close_fds=True)   # (it forks the real runner and ends: runner_seen)
     finally:
-        os.close(log)
+        try:
+            os.close(log)
+        except OSError:
+            pass
 
 
 def runner_main(tid, command):
@@ -19214,6 +19313,7 @@ def runner_main(tid, command):
 
 
 def run_ticket(tid, command):
+    job_words(command)
     t = read_ticket(tid)
     if not t or t.get("state") not in TICKET_LIVE:
         return 0
@@ -19322,7 +19422,7 @@ def run_ticket(tid, command):
                                      log=ticket_file(tid, "log"), width=w)
         outcome = "ok" if code == 0 else "failed"
     except OSError as e:
-        say("the command could not start (%s)." % e, state="not_started")
+        say("the command could not start (%s)." % error_text(e, kind=False), state="not_started")
         code, outcome = 127, "failed"
     finally:
         out.close()
@@ -19467,7 +19567,6 @@ def ticket_view(t, with_tail=True):
                                "ended", "exit_code", "why", "explanation", "next", "hold", "job_pid", "lane",
                                "level", "ready_by", "minutes", "minutes_ran", "paused", "paused_held", "timing", "timing_why",
                                "no_access")}
-    d["runner_kept"] = runner_kept(t) or None
     if t["state"] == "waiting":
         try:
             b = load_board()
@@ -19597,9 +19696,8 @@ def say_ticket(d):
                "read `studio_lock ticket log %s` and start it again only if the output shows it didn't finish." % (
                    tid, tid)
     else:
-        text = "ticket %s is lost: %s. Next: %s." % (tid, d.get("why"), "run the job with `studio_lock run -- ...` and "
-                                                     "wait for it" if d.get("runner_kept") else
-                                                     "start the job again (`studio_lock start -- ...`)")
+        text = "ticket %s is lost: %s. Next: run the job with `studio_lock run -- ...` and wait for it (a new ticket from " \
+               "the same shell could be lost the same way)." % (tid, d.get("why"))
     say(text, **dict({x: v for x, v in d.items() if x not in ("id", "state")}, ticket=tid, ticket_state=s))
     if d.get("tail") and not OUT["json"]:
         print("\n".join("  | " + x for x in d["tail"].splitlines()))
@@ -19989,6 +20087,7 @@ def mcp_call(name, args):
                                        estimate=form.get("estimate"), model_file=form.get("model_file"),
                                        blocking=form.get("blocking"), flex=form.get("flex"),
                                        scope=form.get("scope"), tests=form.get("tests"), timeout=form.get("timeout"))
+                job_words(command)
                 pausable_flag(a)
                 a.intake, a.intake_notes = intake_from(a)
                 intake_say(a)
@@ -20047,7 +20146,8 @@ def mcp_main(stdin=None, stdout=None):
             else:
                 reply["error"] = {"code": -32601, "message": "unknown method %s" % method}
         except (Exception, SystemExit) as e:
-            reply["result"] = {"content": [{"type": "text", "text": "Studio Lock: %s" % e}], "isError": True}
+            reply["result"] = {"content": [{"type": "text", "text": "Studio Lock: %s" % error_text(e, kind=False)}],
+                               "isError": True}
         stdout.write(json.dumps(reply) + "\n")
         stdout.flush()
     return 0
@@ -20342,12 +20442,12 @@ def service_run(env_file=None, seconds=None):
                 try:
                     fn(cfg)
                 except Exception as e:                      # one task's trouble never stops the others
-                    log_event("service_error", task=name, why="%s: %s" % (type(e).__name__, e))
+                    log_event("service_error", task=name, why=error_text(e))
                 last_pass = time.time() if name == "turns" else last_pass
             try:
                 page.tick()
             except Exception as e:                      # the page's trouble never stops the service
-                log_event("service_error", task="dashboard", why="%s: %s" % (type(e).__name__, e))
+                log_event("service_error", task="dashboard", why=error_text(e))
             if time.time() - last_beat >= SERVICE_BEAT_SECONDS:
                 _beat(started)
                 last_beat = time.time()
@@ -21037,7 +21137,7 @@ def report_files_tick(cfg=None):
         except Exception as e:                          # never the service's trouble; said once an hour
             if abs(time.time() - st["told"]) > 3600:
                 st["told"] = time.time()
-                log_event("service_error", task="report files", why="%s: %s" % (type(e).__name__, e))
+                log_event("service_error", task="report files", why=error_text(e))
     st["thread"] = threading.Thread(target=work, daemon=True, name="studio-lock-report-files")
     st["thread"].start()
 
@@ -21524,7 +21624,7 @@ def machine_sample(now_=None, raw=None):
     except Exception as e:                              # a look is never anyone's trouble; said once an hour
         if abs(time.time() - _MACHINE["told"]) > 3600:
             _MACHINE["told"] = time.time()
-            log_event("machine_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("machine_skipped", why=error_text(e))
         return False
 
 
@@ -22434,7 +22534,7 @@ def insights_compute(rows, hours, days, now_dt=None, run_rows=None, mem_floor_gb
         findings = insights_findings(rows, _run_size_runs(rows, released, by_hour, mem_floor_gb), rep, segs,
                                      capacity)
     except Exception as e:                              # the findings are extra; the insights never fail for them
-        log_event("findings_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("findings_skipped", why=error_text(e))
         findings = []
     notes = []
     if sec < 3600:
@@ -24582,7 +24682,7 @@ def job_width(cfg, h, command=None):
         try:
             full_by_room = width_room_fits(m, b, h, m["cores"], divided)
         except Exception as e:                          # sizing never stops a job: the divided width then
-            log_event("width_room_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("width_room_skipped", why=error_text(e))
         if full_by_room:
             width = m["cores"]
     if _num(h.get("flex_width")):                       # --flex: booked narrower so it could start now
@@ -24639,7 +24739,7 @@ def width_note(cfg, h, owner, job, command=None):
     try:
         w = job_width(cfg, h, command)
     except Exception as e:                              # sizing never stops a job
-        log_event("width_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("width_skipped", why=error_text(e))
         return None, ""
     if not w:
         return None, ""
@@ -25127,7 +25227,7 @@ def _relief(t, b, st, obs, tnow):
                 log_event("guard_relief", tool=name, model=m, done=not obs, **(
                     {"freed_mb": max(0, free1 - free0)} if not obs and None not in (free0, free1) else {}))
         except (OSError, subprocess.TimeoutExpired, IndexError) as e:
-            log_event("guard_relief", tool=name, why="%s: %s" % (type(e).__name__, e))
+            log_event("guard_relief", tool=name, why=error_text(e))
 
 
 _GUARD_OWN = {}      # the service's own last look (in its memory: a file agents may write never holds it back)
@@ -25160,7 +25260,7 @@ def guard_tick(force=False, startup=False, cfg=None, service=False):
             _GUARD_OWN["st"] = dict(st or {})
             _GUARD_OWN["paused"] = [x for x in paused_items() if x.get("procs")]
     except Exception as e:                              # the guard never breaks a booking or a job
-        log_event("guard_skipped", why="%s: %s" % (type(e).__name__, e))
+        log_event("guard_skipped", why=error_text(e))
         return None
     mark_paused(marks)
     if _RELIEF.pop("due", None):
@@ -25409,7 +25509,7 @@ def spawn_relief():
             q["start_new_session"] = True
         subprocess.Popen(self_command(["_relief"]), **q)
     except OSError as e:
-        log_event("guard_relief", why="%s: %s" % (type(e).__name__, e))
+        log_event("guard_relief", why=error_text(e))
 
 
 def relief_main():
@@ -26871,7 +26971,7 @@ class PhoneHost:
         k = (where, type(e).__name__)
         if k not in self.logged:
             self.logged.add(k)
-            log_event("phone_error", where=where, why="%s: %s" % (type(e).__name__, e))
+            log_event("phone_error", where=where, why=error_text(e))
 
     def run(self):
         import select
@@ -29629,7 +29729,7 @@ class DashPhone:
                     pass
             with self.lock:
                 if self.current(gen):
-                    self.pairing = {"state": "refused", "why": "%s: %s" % (type(e).__name__, e)}
+                    self.pairing = {"state": "refused", "why": error_text(e)}
 
     def view(self, session=None):
         """Phone link for the page. The QR code goes only to the page that asked for this pairing (its session key,
@@ -29701,7 +29801,7 @@ class PhoneWeb:
             on = on and self.wanted()
             addrs = list(PHONE_WEB_ANY) if on and DIRECT.here and direct_now("web") else phone_web_addresses() if on else []
         except Exception as e:                          # a broken phones.json or address list: nothing open
-            log_event("phone", action="web_skipped", why="%s: %s" % (type(e).__name__, e))
+            log_event("phone", action="web_skipped", why=error_text(e))
             addrs = []
         with self.lock:
             for a in [a for a in self.servers if a not in addrs]:
@@ -34149,7 +34249,7 @@ BENCH_SPEC = {
         "with: each job asks Studio Lock for a turn when it arrives (declaring its cores and its memory plus a "
         "quarter GB), then again every 4 seconds (the background service's turn pass); when booked it starts "
         "below normal priority with the worker count Studio Lock's right-sizing gives (short jobs: one)",
-        "with: Studio Lock's real default rules (never slower, Dec 17, 2026): no cores kept aside, every core "
+        "with: Studio Lock's real default rules (a job starts whenever there is room): no cores kept aside, every core "
         "spread over the running jobs; a job waits only when starting it would leave memory or the commit limit "
         "below the floor (10% of the memory or 4 GB, the larger, plus a spike margin), or, with the person at the "
         "desk, while the processor or disk has been saturated for 10 seconds; on a board of the bench's own",
@@ -35363,7 +35463,7 @@ def bench_method(res):
     back = " ".join(reversed(order.split()))
     return ("The same %d mock jobs (%s), seed %s, %d round%s per arm, in mirrored order (%s, then %s) so each arm "
             "gets the same share of warm starts. Without: every job starts on arrival using every core at normal "
-            "priority. With: Studio Lock's real default rules (never slower): no cores kept aside, every core shared "
+            "priority. With: Studio Lock's real default rules (a job starts whenever there is room): no cores kept aside, every core shared "
             "over the running jobs at below-normal priority; a job waits only when memory or the commit limit would "
             "fall below the floor, or, with you at the desk, while the processor or disk has been saturated for 10 "
             "seconds. Mock jobs, not real agents; graphics load, disk and network not simulated; default settings, "
@@ -35996,7 +36096,15 @@ def main_quiet_pipe():
               "can't write it from here (an agent's sandbox, or another user). Ask the person to run it in their own "
               "terminal." % e.filename, file=sys.stderr)
         return 1
-    except OSError as e:                                # Windows says EINVAL where others say the pipe broke
+    except Exception as e:                              # Windows says EINVAL where others say the pipe broke
+        if not isinstance(e, OSError):
+            at, hides = e, False
+            while at is not None and not hides:         # its traceback would print the job's command line
+                hides, at = str(at) not in error_text(at), at.__cause__ or at.__context__
+            if not hides:
+                raise
+            print("studio_lock: stopped by an error of its own (%s)" % error_text(e), file=sys.stderr)
+            return 1
         if not isinstance(e, BrokenPipeError) and not (e.errno in (errno.EPIPE, errno.EINVAL) and _stdout_gone()):
             raise
         try:
@@ -36092,7 +36200,8 @@ def main(argv=None):
         p.add_argument("--mem", type=_count(float, "--mem", 0.0), help="memory in GB, if the job needs more than its "
                        "type's default")
         p.add_argument("--gpu", action="store_true", help="the job needs the graphics card")
-        p.add_argument("--wait", type=float, default=0, help="minutes to wait on purpose if busy (at most 60)")
+        p.add_argument("--wait", type=float, default=None, help="minutes to wait on purpose if busy (at most 60); 0: "
+                       "answer as soon as possible, also about a new ticket")
         p.add_argument("--json", action="store_true", help="one JSON object per Studio Lock line")
         p.add_argument("--priority", choices=LEVELS, help="low or normal for your own job (high and urgent are "
                        "set only by the person, with `priority set`)")
@@ -36386,9 +36495,12 @@ def main(argv=None):
     if "--" in argv:
         i = argv.index("--")
         argv, command = argv[:i], argv[i + 1:]
+        job_words(command)
     for p_ in sub.choices.values():                     # no abbreviations: --agent-sr is never --agent-src
         p_.allow_abbrev = False
     a = ap.parse_args(argv)
+    if a.cmd in ("run", "start", "claim"):
+        a.wait_none, a.wait = a.wait == 0, a.wait or 0
     OUT["json"] = bool(getattr(a, "json", False)) and a.cmd in ("run", "claim", "release", "start", "ticket")
     OUT["stderr"] = bool(getattr(a, "to_stderr", False)) and a.cmd == "run"
     if getattr(a, "priority", None) in ("high", "urgent"):
@@ -36480,7 +36592,8 @@ def main(argv=None):
         try:
             return subprocess.call(job_argv(command), env=job_env(), **({} if IS_WIN else {"preexec_fn": _job_preexec}))
         except OSError as e2:
-            say("the command could not start (%s). Check the command and run it again." % e2, state="not_started")
+            say("the command could not start (%s). Check the command and run it again." % error_text(e2, kind=False),
+                state="not_started")
             return 127
     if a.cmd in ("claim", "release") and not a.owner:
         ap.error("--owner is required (or set STUDIO_LOCK_OWNER)")

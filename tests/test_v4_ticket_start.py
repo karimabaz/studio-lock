@@ -25,9 +25,9 @@ class Answered(Base):
         os.chdir(self.cwd)
         self.addCleanup(os.chdir, old)
 
-    def start(self, job="j"):
+    def start(self, job="j", **more):
         a = argparse.Namespace(owner="o", job=job, minutes=5, task_type="other", resources=[], cpu=None, mem=None,
-                               gpu=False, priority=None, overnight=False, pausable=False, ready_by=None, origin=None)
+                               gpu=False, priority=None, overnight=False, pausable=False, ready_by=None, origin=None, **more)
         said = []
         with mock.patch.object(sl, "say", lambda text, **k: said.append((text, k))):
             t = sl.start_ticket(sl.load_config(sl.config_path()), a, [sys.executable, "-c", "pass", job], None)
@@ -48,15 +48,13 @@ class Answered(Base):
         self.assertNotIn("Queued", said[0][0])
         self.assertEqual(sl.read_ticket(t["id"])["state"], "lost")
         row = self.rows("ticket_lost")[-1]
-        self.assertEqual((row["ticket"], row["runner_seen"]), (t["id"], False))
-        if sl.IS_WIN:
-            self.assertEqual(row["runner_exit"], 7)
+        self.assertEqual((row["ticket"], row["runner_seen"], row["runner_exit"]), (t["id"], False, 7))
         with mock.patch.object(sl, "self_command", lambda *a, **k: [sys.executable, "-c", "raise SystemExit(7)"]), \
                 mock.patch.object(sl, "claim", lambda *a, **k: None), mock.patch.object(sl, "say", lambda *a, **k: None):
             a = argparse.Namespace(owner="o", job="k", minutes=5, task_type="other", resources=[], cpu=None, mem=None,
                                    gpu=False, priority=None, overnight=False, pausable=False, ready_by=None, origin=None,
                                    ticket=True, wait=0)
-            self.assertEqual(sl.run_command(sl.load_config(sl.config_path()), a, [sys.executable, "-c", "pass"]), 1)
+            self.assertEqual(sl.run_command(sl.load_config(sl.config_path()), a, [sys.executable, "-c", "pass"]), 75)
 
     def test_queued_is_said_only_once_the_runner_answered_and_nobody_waits_for_it(self):
         when, runner = {}, subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -84,17 +82,33 @@ class Answered(Base):
         self.assertEqual((len(said), said[0][1]["state"], t["runner_pid"]), (1, "ticket", runner.pid))
         self.assertNotIn("this shell", said[0][0])
 
-    def test_a_very_slow_runner_is_still_queued_and_never_started_twice(self):
-        spawned = []
-        with mock.patch.object(sl, "RUNNER_SEEN_SECONDS", 0.5), mock.patch.object(
-                sl, "spawn_runner", lambda t, c: spawned.append(t["id"]) or mock.Mock(poll=lambda: None)):
-            t, said = self.start()
-        self.assertEqual((spawned, said[0][1]["state"], sl.read_ticket(t["id"])["state"]), ([t["id"]], "ticket", "waiting"))
+    def test_a_runner_that_hasnt_answered_is_never_called_queued(self):
+        """Not after the whole wait, and with --wait 0 after a short one."""
+        for short in (False, True):
+            spawned = []
+            with mock.patch.object(sl, "RUNNER_SEEN_SHORT" if short else "RUNNER_SEEN_SECONDS", 0.5), mock.patch.object(
+                    sl, "spawn_runner", lambda t, c: spawned.append(t["id"]) or mock.Mock(poll=lambda: None)):
+                t0 = time.monotonic()
+                t, said = self.start("j%s" % short, wait_none=short)
+            self.assertLess(time.monotonic() - t0, 10)
+            self.assertEqual((spawned, len(said), said[0][1]["state"]), ([t["id"]], 1, "ticket_unanswered"))
+            self.assertNotIn("Queued", said[0][0])
+            self.assertIn("hasn't answered yet", said[0][0])
+            self.assertIn("ticket status %s` in a minute" % t["id"], said[0][0])
+            self.assertEqual(sl.read_ticket(t["id"])["state"], "waiting")
+
+    def test_wait_0_is_told_apart_from_no_wait(self):
+        for args, short in (([], False), (["--wait", "0"], True), (["--wait", "2"], False)):
+            seen = []
+            with mock.patch.object(sl, "start_ticket", lambda cfg, a, *x, **k: seen.append((a.wait_none, a.wait))), \
+                    mock.patch.object(sl, "service_autostart", lambda *a: None), mock.patch("sys.stdout"):
+                sl.main(["start", "--owner", "o"] + args + ["--"] + self.py("pass"))
+            self.assertEqual(seen, [(short, 2 if "2" in args else 0)])
 
     def test_one_that_dies_with_its_shell_reads_lost_at_the_first_look_with_the_reason(self):
         gone = subprocess.Popen([sys.executable, "-c", "pass"])
         gone.wait()
-        for limits, kept in ((sl.JOB_KILLS, True), (sl.JOB_KILLS | 0x800, True), (0, False), (0x20, False), (-1, False),
+        for limits, kept in ((sl.JOB_KILLS, True), (sl.JOB_KILLS | 0x800, True), (0, False), (0x20, False), (0x3000, False), (-1, False),
                              (None, False), ("x", False)):
             with mock.patch.object(sl, "spawn_runner", lambda t, c, n=limits: sl.save_ticket(dict(
                     t, runner_pid=gone.pid, runner_start=1, runner_job=n)) or mock.Mock(poll=lambda: None)):
@@ -104,7 +118,8 @@ class Answered(Base):
             code, out = self.cli("ticket", "status", t["id"])                # a moment later, not a minute
             self.assertIn("is lost", out)
             self.assertEqual("Windows ends it together with the shell" in out, kept, out)
-            self.assertIn("studio_lock run -- ..." if kept else "studio_lock start -- ...", out)
+            self.assertIn("run the job with `studio_lock run -- ...` and wait", out)   # `start` again could go round for ever
+            self.assertNotIn("studio_lock start", out)
             row = self.rows("ticket_lost")[-1]
             self.assertEqual((row["runner_seen"], row.get("runner_job")), (True, limits))
 
@@ -123,6 +138,232 @@ class Answered(Base):
             time.sleep(0.5)
         with open(f) as x:
             self.assertEqual(sorted(map(int, x.read().split())), list(range(12)))
+
+
+SECRET = "Xq7-made-up"                       # no known kind of secret: only the command line itself gives it away
+
+
+class OnceOnly(Base):
+    """Real command lines through main(), each with one thing going wrong after the runner was started: the job runs once."""
+
+    def setUp(self):
+        super().setUp()
+        self.in_home()
+        old = os.getcwd()
+        os.chdir(self.cwd)
+        self.addCleanup(os.chdir, old)
+        self.f = os.path.join(self.home, "ran")
+        self.job = self.py("open(%r, 'a').write('x')" % self.f) + ["--token", SECRET, "plain-" + SECRET]
+        self.board(holds=[self.hold(1, resources=["phone"])])                # busy: `run --ticket` makes a ticket
+
+    def main(self, *args):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = sl.main(list(args))
+        return code, out.getvalue()
+
+    def ticket_run(self):
+        return self.main(
+            "run", "phone", "--owner", "o", "--job", "j", "--minutes", "1", "--cpu", "1", "--mem", "1", "--ticket", "--",
+            *self.job)
+
+    def times(self):
+        """How often the job ran, once the phone is free and no ticket lives any more."""
+        self.board()
+        end = time.monotonic() + 90
+        while time.monotonic() < end and any(t["state"] in sl.TICKET_LIVE for t in self.tickets()):
+            time.sleep(0.3)
+        time.sleep(0.5)
+        try:
+            with open(self.f) as f:
+                return len(f.read())
+        except OSError:
+            return 0
+
+    def nothing_told(self, *outputs):
+        with open(sl.history_path(), encoding="utf-8") as f:
+            history = f.read()
+        for text in outputs + (history,):
+            self.assertNotIn(SECRET, text)
+        self.assertNotIn("ran_unbooked", history)
+
+    def test_a_first_process_slower_than_the_wait(self):
+        real = sl.self_command
+        slow = lambda argv, *a, **k: [sys.executable, "-c", "import subprocess, sys, time; time.sleep(4); "    # noqa: E731
+                                      "sys.exit(subprocess.call(sys.argv[1:]))"] + real(argv, *a, **k)
+        with mock.patch.object(sl, "self_command", slow), mock.patch.object(sl, "RUNNER_SEEN_SECONDS", 1.0):
+            code, out = self.ticket_run()
+        self.assertEqual(code, 75, out)
+        self.assertIn("hasn't answered yet", out)
+        self.nothing_told(out)
+        self.assertEqual(self.times(), 1)
+        self.nothing_told()
+
+    def test_a_line_that_cant_be_written(self):
+        """Once, or never again (a closed or a full pipe); and the same when the ticket is there already."""
+        for fails in (1, 99):
+            with self.subTest(fails=fails):
+                real, left = sl.say, [fails]
+
+                def say(text, **k):
+                    if ("ticket" in text or "Queued" in text) and left[0]:
+                        left[0] -= 1
+                        raise OSError(28, "No space left on device")
+                    return real(text, **k)
+                with mock.patch.object(sl, "say", say):
+                    self.assertEqual(self.ticket_run()[0], 75)
+                    left[0] = fails
+                    self.assertEqual(self.ticket_run()[0], 75)               # "this command is already waiting"
+                self.assertEqual(self.times(), 1)
+                self.nothing_told()
+                os.remove(self.f)
+                self.board(holds=[self.hold(1, resources=["phone"])])
+
+    def test_a_real_closed_pipe(self):
+        r, w = os.pipe()
+        os.close(r)
+        p = subprocess.Popen([sys.executable, SCRIPT, "run", "phone", "--owner", "o", "--job", "j", "--minutes", "1", "--cpu",
+                              "1", "--mem", "1", "--ticket", "--"] + self.job, env=self.env, cwd=self.cwd, stdout=w,
+                             stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        os.close(w)
+        err = p.communicate(timeout=120)[1].decode("utf-8", "replace")
+        self.assertEqual(self.times(), 1)
+        self.nothing_told(err)
+
+    @unittest.skipIf(sl.IS_WIN, "POSIX pipes that don't block")
+    def test_a_real_full_pipe(self):
+        import fcntl
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        fcntl.fcntl(w, fcntl.F_SETFL, os.O_NONBLOCK)
+        try:
+            while True:
+                os.write(w, b"." * 4096)
+        except BlockingIOError:
+            pass
+        p = subprocess.Popen([sys.executable, SCRIPT, "run", "phone", "--owner", "o", "--job", "j", "--minutes", "1", "--cpu",
+                              "1", "--mem", "1", "--ticket", "--"] + self.job, env=self.env, cwd=self.cwd, stdout=w,
+                             stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        os.close(w)
+        err = p.communicate(timeout=120)[1].decode("utf-8", "replace")
+        self.assertEqual(self.times(), 1)
+        self.nothing_told(err)
+
+    def test_every_other_error_after_the_start(self):
+        """Closing the log, giving the lock back, looking at the ticket, and one no line here expects."""
+        class Lock(sl.BoardLock):
+            def __exit__(self, *e):
+                super().__exit__(*e)
+                if self.path.endswith("tickets.lock"):
+                    raise why[0]
+        why = [None]
+        boom = subprocess.TimeoutExpired(self.job, 30)
+        close = os.close
+
+        def closes(fd):
+            import traceback
+            close(fd)
+            if any(x.name == "spawn_runner" for x in traceback.extract_stack()):
+                raise OSError(28, "No space left on device")
+        cases = [("log", mock.patch.object(sl.os, "close", closes)),
+                 ("look", mock.patch.object(sl, "_runner_seen", side_effect=boom)),
+                 ("words", mock.patch.object(sl, "runner_kept", side_effect=boom))]
+        for e in (OSError(28, "x"), sl.BoardError("full", "disk"), sl.BoardError("no", "access"), boom):
+            cases.append(("lock %s" % type(e).__name__, (e, Lock)))
+        for name, patch in cases:
+            with self.subTest(name):
+                if isinstance(patch, tuple):
+                    why[0], patch = patch[0], mock.patch.object(sl, "BoardLock", patch[1])
+                with patch:
+                    code, out = self.ticket_run()
+                self.assertEqual(code, 75, out)
+                self.assertEqual(self.times(), 1, out)
+                self.nothing_told(out)
+                os.remove(self.f)
+                self.board(holds=[self.hold(1, resources=["phone"])])
+
+    def test_before_the_start_nothing_ran_and_it_says_so(self):
+        """An error of any kind as the runner is started: 75, no run, and no command line in what is said or kept."""
+        for e in (subprocess.TimeoutExpired(self.job, 30), OSError(2, "No such file or directory", "plain-" + SECRET),
+                  ValueError("bad argument: plain-%s" % SECRET)):
+            with self.subTest(type(e).__name__), mock.patch.object(sl, "spawn_runner", side_effect=e):
+                code, out = self.ticket_run()
+                self.assertEqual(code, 75, out)
+                self.assertIn("its runner didn't start", out)
+                self.assertEqual(self.times(), 0)
+                self.nothing_told(out, *[sl.json.dumps(dict(t, command="")) for t in self.tickets()])
+
+    def test_studio_locks_own_trouble_before_a_ticket_still_runs_the_job_without_telling_its_command(self):
+        for e in (subprocess.TimeoutExpired(self.job, 30), RuntimeError("got %r" % (self.job,))):
+            with self.subTest(type(e).__name__), mock.patch.object(sl, "claim", side_effect=e):
+                code, out = self.ticket_run()
+                self.assertEqual(code, 0, out)
+                self.assertIn("ran unbooked because Studio Lock hit an error (%s" % type(e).__name__, out)
+                self.assertNotIn(SECRET, out)
+                with open(sl.history_path(), encoding="utf-8") as f:
+                    self.assertNotIn(SECRET, f.read())
+        with open(self.f) as f:
+            self.assertEqual(f.read(), "xx")
+
+    def test_an_error_nobody_caught_prints_no_command(self):
+        code = ("import sys; sys.argv = ['x', 'run', '--owner', 'o', '--'] + %r\nsys.path.insert(0, %r)\n"
+                "import studio_lock as sl, subprocess\n"
+                "def boom(*a, **k): raise subprocess.TimeoutExpired(sys.argv[5:], 3)\n"
+                "sl.load_config = boom\nsys.exit(sl.main_quiet_pipe())" % (self.job, os.path.dirname(SCRIPT)))
+        p = subprocess.run([sys.executable, "-c", code], env=self.env, cwd=self.cwd, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 1, out)
+        self.assertIn("took longer than 3 seconds", out)
+        self.assertNotIn(SECRET, out)
+
+    def test_what_an_error_says(self):
+        self.addCleanup(sl.job_words, [])
+        sl.job_words(["my tool", "--token", SECRET, "x"])
+        for e, want in ((subprocess.TimeoutExpired(["/a/b/npm", SECRET], 3), "TimeoutExpired: npm took longer than 3 seconds"),
+                        (subprocess.TimeoutExpired("C:\\x\\npm.cmd " + SECRET, 3),
+                         "TimeoutExpired: npm.cmd took longer than 3 seconds"),
+                        (subprocess.CalledProcessError(2, ["git", SECRET]),
+                         "CalledProcessError: git ended with exit code 2"),
+                        (OSError(13, "Permission denied", "/home/someone/.studio-lock/tickets/a-long-name.json"),
+                         "PermissionError: [Errno 13] Permission denied: '/home/someone/.studio-lock/tickets/a-long-name.json'"),
+                        (OSError(2, "No such file or directory", SECRET),
+                         "FileNotFoundError: No such file or directory (about something in the job's own command)"),
+                        (KeyError(SECRET), "KeyError: details hidden (about something in the job's own command)")):
+            self.assertEqual(sl.error_text(e), want)
+            self.assertEqual(sl.error_text(e, kind=False), want.split(": ", 1)[1])
+
+    def test_a_lost_tickets_row_holds_no_word_of_the_command(self):
+        with mock.patch.object(sl, "self_command", lambda *a, **k: [sys.executable, "-c", "raise SystemExit(7)"]):
+            self.ticket_run()
+        with open(sl.history_path(), encoding="utf-8") as f:
+            rows = [x for x in map(sl.json.loads, f) if x["kind"] in ("ticket", "ticket_lost")]
+        self.assertEqual([x["kind"] for x in rows], ["ticket", "ticket_lost"])
+        for x in rows:
+            self.assertNotIn("command", x)
+            self.assertNotIn("cwd", x)
+            for w in self.job[1:]:
+                self.assertNotIn(sl.json.dumps(w)[1:-1], sl.json.dumps(x))
+
+    def test_through_wsl_an_error_after_the_start_never_runs_it_here_again(self):
+        ran, stand = [], mock.Mock(stdin=mock.Mock())
+        claimed = mock.Mock(stdout=__import__("io").BytesIO(b"studio_lock: booked (booking ab12)\n"), wait=lambda: 0)
+
+        def run_watched(command, on_start=None, **k):
+            ran.append(1)
+            if starts:
+                on_start(1)
+            raise OSError(5, "Input/output error")
+        for starts, want in ((True, 1), (False, None)):
+            claimed.stdout = __import__("io").BytesIO(b"studio_lock: booked (booking ab12)\n")
+            with mock.patch.object(sl, "_stand_in", lambda *a, **k: (stand, 5)), mock.patch.object(
+                    sl.subprocess, "Popen", lambda *a, **k: claimed), mock.patch.object(sl, "run_watched", run_watched), \
+                    mock.patch.object(sl.subprocess, "call", lambda *a, **k: 0), mock.patch("sys.stdout"):
+                self.assertEqual(sl.wsl_forward(["run", "--owner", "o", "--job", "j", "--minutes", "1", "--"] + self.job,
+                                                (["python.exe"], "C:\\x.py")), want)
+        self.assertEqual(len(ran), 2)
 
 
 GATE = "import subprocess, sys; sys.stdin.readline(); sys.exit(subprocess.call(sys.argv[1:]))"
@@ -146,10 +387,10 @@ class ShellThatEndsItsChildren(Base):
         self.assertTrue(k.SetInformationJobObject(j, 9, ctypes.byref(info), ctypes.sizeof(info)))
         return k, j
 
-    def start_in(self, *limits):
+    def start_in(self, *limits, py=sys.executable):
         """`start` from a shell in these job objects, outermost first; they close as it ends."""
         f = os.path.join(self.home, "ran")
-        p = subprocess.Popen([sys.executable, "-c", GATE, sys.executable, SCRIPT, "start", "--owner", "a", "--job", "x",
+        p = subprocess.Popen([sys.executable, "-c", GATE, py, SCRIPT, "start", "--owner", "a", "--job", "x",
                               "--minutes", "1", "--cpu", "1", "--mem", "1", "--"] + self.py(
                                   "import time; time.sleep(3); open(%r, 'w').close()" % f), env=self.env, cwd=self.cwd,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -160,6 +401,21 @@ class ShellThatEndsItsChildren(Base):
         for k, j in reversed(made):
             k.CloseHandle(j)
         return p.returncode, out, f
+
+    def test_a_virtual_environments_own_job_object_is_no_warning(self):
+        """Its python.exe starts the real Python inside a job object of its own (0x3000)."""
+        d = os.path.join(self.home, "venv")
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", d], check=True, capture_output=True, timeout=120)
+        py = os.path.join(d, "Scripts", "python.exe")
+        code, out, f = self.start_in(py=py)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("this shell ends", out)
+        tid = self.ticket_id(out)
+        self.assertEqual(self.cli("ticket", "status", tid, "--wait", "40")[0], 0)
+        self.assertTrue(os.path.exists(f))
+        limits = self.ticket(tid)["runner_job"]
+        sys.stderr.write("\nthe limits of the runner's job object in a venv: %s\n" % (hex(limits) if limits else limits))
+        self.assertEqual(limits & 0x3000, 0x3000)        # it really was in one
 
     def test_kept_inside_it_is_said_and_read_as_lost_at_the_first_look(self):
         for limits in ((self.KILLS,), (self.KILLS, self.KILLS | self.LETS_OUT)):   # the outer one keeps it in all the same

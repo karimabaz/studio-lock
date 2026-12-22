@@ -272,6 +272,8 @@ apart.
 - Used every day on one Windows PC. The automated tests run on Windows, macOS on Apple silicon and Linux, but
   nobody has run version 4 on a real Mac or Linux setup yet. If you do, an issue with what you saw helps a lot.
 - A job's size is a guess until it has run a few times. Agents can say `--mem` when they know better.
+- Before Studio Lock has seen your jobs a few times, a burst of jobs can finish later than with no scheduler, 9 to 10%
+  later in our tests on small cloud computers; after that, about even.
 - Intel Macs aren't supported.
 
 ## Upgrading

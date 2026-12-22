@@ -77,6 +77,7 @@ class Fixes(Base):
         b = {"holds": [fresh(1, 6.0), fresh(2, 4.0, cost_source="default"),
                        hold(3, 8.0, cost_source="measured", mem_now_gb=1.0),
                        hold(4, 8.0, cost_source="measured", mem_now_gb=2.0)], "queue": [], "down": {}}
+        b["holds"][1]["started"] = b["holds"][0]["started"]   # one moment for both, also when a second passes in between
         r = sl.memory_room(self.m(), lv, b, None, ("x", "y"))
         self.assertEqual(r["fresh_gb"], 10.0)            # 6 + 4: each just-started job at its booking, summed
         self.assertEqual(r["settled_gb"], 7.0)           # only the largest still to come (8 - 1), never 7 + 6
