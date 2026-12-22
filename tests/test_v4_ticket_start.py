@@ -423,6 +423,12 @@ class ShellThatEndsItsChildren(Base):
         limits = self.ticket(tid)["runner_job"]
         sys.stderr.write("\nthe limits of the runner's job object in a venv: %s\n" % (hex(limits) if limits else limits))
         self.assertEqual(limits & 0x3000, 0x3000)        # it really was in one
+        os.remove(f)
+        code, out, f = self.start_in(self.KILLS | self.LETS_OUT, py=py)     # and that one inside an agent's shell: it runs,
+        tid = self.ticket_id(out)                                        # or the first look says it is lost, never neither
+        code, out = self.cli("ticket", "status", tid, "--wait", "40")
+        sys.stderr.write("a venv inside a shell that lets go only who asks: %s\n" % self.ticket(tid)["state"])
+        self.assertTrue(code == 0 and os.path.exists(f) or "is lost" in out and "studio_lock run -- ..." in out, out)
 
     def test_kept_inside_it_is_said_and_read_as_lost_at_the_first_look(self):
         for limits in ((self.KILLS,), (self.KILLS, self.KILLS | self.LETS_OUT)):   # the outer one keeps it in all the same
