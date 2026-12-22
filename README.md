@@ -92,7 +92,8 @@ starts the background service for your login only and adds the shortcuts. `setup
 - **Every wait names its numbers**, for example "starting now would leave 3.1 GB of memory free, below the 6.4 GB
   floor".
 - **A memory guard.** When memory stays critically short, it pauses the fastest-growing job Studio Lock started and
-  resumes it by itself once memory recovers. It never ends a job.
+  resumes it by itself once memory recovers. It never ends a job, and never leaves every job paused for good: one
+  always goes on.
 - **Things only one job can use at a time:** a test phone, a tablet, ComfyUI, Blender, a local model server, and
   built in, the desktop (mouse, keyboard and screen, for computer-use agents), the clipboard and the graphics card's
   video encoders.
