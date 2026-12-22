@@ -27908,7 +27908,10 @@ def _small_json(p, what):
             d = json.loads(text)
         except (ValueError, RecursionError, MemoryError):
             d = None
-        got = _OUTSIDE_READ[p] = (what, d if isinstance(d, dict) else None)
+        got = (what, d if isinstance(d, dict) else None)
+        _OUTSIDE_READ.pop(p, None)
+        if time.time() - os.stat(p).st_mtime > 2:       # remembered only once it is older than any clock's tick: another
+            _OUTSIDE_READ[p] = got                      # write in the same tick would look like the same file
     return got[1]
 
 

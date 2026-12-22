@@ -1106,6 +1106,18 @@ class OneWayIsEnough(DirectBase):
         self.assertEqual(self.cli("phone", "list")[0], 0)                # the command
         self.assertEqual(self.cli("phone", "direct", "off")[0], 0)
 
+    def test_damage_in_the_same_tick_of_the_clock_as_the_turn_on_is_seen_too(self):
+        """Windows' file times tick about every 16 ms: a marker written over at once looks like the same file (seen on
+        Windows Server 2022, Dec 22, 2026)."""
+        self.patch("_change_time", lambda p, st: 5)
+        for bad in (b"x" * 300000, b"[" * 60):
+            self.on()
+            self.assertTrue(sl.phone_outside())                          # read, and it could be remembered
+            with open(self.mark(), "wb") as f:
+                f.write(bad)
+            self.assertFalse(sl.phone_outside(), bad[:9])
+            sl.outside_turn_off("the test")
+
     def test_when_the_state_cant_be_read_at_all_nobody_outside_is_answered(self):
         h = sl.PhoneHost(None, "test")
         h.outside = True
