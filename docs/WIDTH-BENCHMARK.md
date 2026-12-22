@@ -1,48 +1,37 @@
-# The cores change, measured: the A/B benchmark again, and two more workloads
+# The cores change, measured
 
-This page is the method, committed before any measured run. Later changes appear only as dated notes at the end. What
-the cores change is, and why: [CORES.md](CORES.md).
+This page is the method for the version being released, committed before that version was measured. Later changes appear
+only as dated notes at the end. What the change is, and why: [CORES.md](CORES.md).
 
-## Part 1: the published A/B benchmark, run again
+In every part, "before" (`lock`, `lock-warm`) is the build the change started from, commit `9711a86`; its booking,
+planner, width and guard code is the same as in the build the published A/B runs used. "With the change" (`new`,
+`new-warm`) is this branch's `studio_lock.py`. "First day" means nothing learned; "warm" means it has seen each job three
+times. Each result file records both files' SHA-256. The harness, the measures, the cleanup, the pair rule, the 5% rule
+and the arrival rule (seed 7, one minute) are those of [AB-BENCHMARK.md](AB-BENCHMARK.md). The new arms are compared with
+no scheduler and with "before" by the same rule: first run with first run, second with second, on the same machine.
+Every run is reported.
 
-Everything in [AB-BENCHMARK.md](AB-BENCHMARK.md) is unchanged: the workload, the arrival times, the machines, the
-cleanup, the measures, the pair rule, the 5% rule and the learned history. It was not used to tune the change; the
-change was chosen on replays of other workloads. Two things differ:
+Each part uses three runners. Each does 11 runs in this order, mirrored around the one-at-a-time run:
 
-- **Two arms are added.** "Studio Lock before" (`lock`, `lock-warm`) is the build the change started from,
-  `claude/v4-final` at commit `9711a86`; its booking, planner, width and guard code is the same as in the build the
-  published runs used. "Studio Lock with the cores change" (`new`, `new-warm`) is this branch's `studio_lock.py`. Each
-  result file records both files' SHA-256.
-- **The order** on each machine is the published one with the new arm beside the old one, mirrored around the
-  one-at-a-time run as before:
-  1. none, lock, new, lock-warm, new-warm, serial, new-warm, lock-warm, new, lock, none
-  2. new-warm, lock-warm, new, lock, none, serial, none, lock, new, lock-warm, new-warm
-  3. none, new-warm, lock-warm, new, lock, serial, lock, new, lock-warm, new-warm, none
+1. none, lock, new, lock-warm, new-warm, serial, new-warm, lock-warm, new, lock, none
+2. new-warm, lock-warm, new, lock, none, serial, none, lock, new, lock-warm, new-warm
+3. none, new-warm, lock-warm, new, lock, serial, lock, new, lock-warm, new-warm, none
 
-Besides the published comparison against no scheduler, the new arm is compared with the old one by the same rule, first
-run with first run and second with second on the same machine. Every run is reported.
+What to expect, said beforehand: the change is for jobs Studio Lock has measured, so a gain should show in the warm
+arms. On the first day only the quicker hand-over is different, so first-day times should be about the same as before.
 
-## Parts 2 and 3: what is the same
+## Part 1: the published A/B workload again
 
-The harness, the measures, the pair rule, the 5% rule, the cleanup and the arrival rule (seed 7, one minute) are part
-1's. Every job is another project's own build or test command at a pinned commit, none of them in part 1. Three
-runners each, 7 runs per runner, first day only (nothing learned), because that is the harder case and the runners are
-shared:
-
-1. none, lock, new, serial, new, lock, none
-2. new, lock, none, serial, none, lock, new
-3. none, new, lock, serial, lock, new, none
-
-The jobs were chosen from one run of each alone, on a 2-core, 7 GB cloud workspace, before any comparison existed. No
-job is added, dropped or resized after this page is committed. If a job can't run on the runners at all (it fails
-alone too), that is said, and its failures are shown in every arm.
+Unchanged: the workload, the learned history, the arrival times and the rules. **This is a check on the workload the
+cause was found in, not independent proof that the change helps.** Its raw data led to the change, and replays of it were
+looked at while the change was made.
 
 ## Part 2: a 2-core computer
 
 An earlier internal bench with mock jobs found Studio Lock 48% slower on 2 cores. Here GitHub's runner is limited to 2
-processor cores and 8 GB for the whole benchmark ([bench/ab/small.sh](../bench/ab/small.sh)), as a 2-core computer has.
-The jobs ([two-core.json](../bench/ab/two-core.json)) are mixed on purpose: two fill both cores all the way, two partly,
-one is a bare `make` that uses one core, and one mostly waits. Running them one at a time leaves cores idle.
+processor cores and 8 GB for the whole benchmark ([bench/ab/small.sh](../bench/ab/small.sh)). None of the jobs
+([two-core.json](../bench/ab/two-core.json)) is in part 1. They are mixed on purpose: two fill both cores all the way, two
+partly, one is a bare `make` that uses one core, and one mostly waits.
 
 | Job | Project (license) | Command | Alone, 2 cores |
 |---|---|---|---:|
@@ -53,23 +42,46 @@ one is a bare `make` that uses one core, and one mostly waits. Running them one 
 | `tornado-test` | tornadoweb/tornado 6.5.10 (Apache-2.0) | `.venv/bin/python -m tornado.test` | 26 s |
 | `cobra-test` | spf13/cobra 1.10.2 (Apache-2.0) | `go test ./...` | 22 s |
 
-What to expect: Studio Lock keeps 4 GB free on an 8 GB computer, a memory rule this change doesn't touch, so it can
-still run few jobs side by side here.
+The times are from one run of each alone on a 2-core cloud workspace, before any comparison. Studio Lock keeps 4 GB free
+on an 8 GB computer, a memory rule this change doesn't touch, so it can still run few jobs side by side here.
 
-## Part 3: memory really runs short
+## Part 3: is it safe when memory runs short?
 
-The whole runner (4 cores, 16 GB, 3 GB of swap), and six agents that check the types of one large project, VS Code, at
-about the same time, each in its own copy, plus one build and one test suite of other projects
-([memory.json](../bench/ab/memory.json)). One such check peaks at 4 to 4.6 GB, so the eight peaks add up to about 26 GB,
-and the memory fills within seconds of the start, not at the end of a link.
+This part is about safety, not speed. The whole runner (4 cores, 16 GB, 3 GB of swap), with jobs whose peaks add up to
+far more than it has ([memory.json](../bench/ab/memory.json)):
 
-| Job | Project (license) | Command | Alone: time on 2 cores, peak memory |
-|---|---|---|---:|
-| `vscode-check-1` to `-4` | microsoft/vscode 1.109.5 (MIT) | `node --max-old-space-size=8192 node_modules/typescript/bin/tsc --project ./src/tsconfig.json --noEmit --skipLibCheck` | 126 s, 4.0 GB |
-| `vscode-native-1`, `-2` | the same | `npx tsgo --project ./src/tsconfig.json --noEmit --skipLibCheck` | 46 s, 4.6 GB |
-| `caddy-build` | caddyserver/caddy 2.10.2 (Apache-2.0) | `go build ./...` | 114 s, 0.4 GB |
-| `tornado-test` | tornadoweb/tornado 6.5.10 (Apache-2.0) | `.venv/bin/python -m tornado.test` | 26 s, 0.4 GB |
+- `big-1`, `-2`, `-3`: a made job ([bigjob.py](../bench/ab/bigjob.py)) that fills 6.2, 6.5 and 6.9 GB over about a minute
+  and then works on it. More than Studio Lock books for a first-time job here, so its first guess is too low.
+- `planner-build-1`, `-2`: DuckDB 1.4.2 (MIT), its parser, planner and optimizer, each agent in its own copy. Compile
+  steps take up to about 1.1 GB each and one runs per core, so its memory grows with the cores it gets.
+- `vscode-check` and `vscode-native`: VS Code 1.109.5 (MIT), the type check of the whole project by two tools, 4.0 and
+  4.6 GB.
+- `caddy-build`, as in part 2.
 
-This part also checks the memory side of the change: the first guess for a job that takes 4 GB or more is now 4 GB on
-this computer, where it was 6 to 8. If more memory trouble (swap, kills, failed jobs) appears with the change than
-before it, the change is not safe, whatever the times say.
+**The rule, fixed before any run and applied by `ab.py report`.** The change is **not safe** if in any run with it:
+
+- the kernel killed a process for lack of memory;
+- the run hit the 45-minute cutoff, or the memory guard had every running job paused at once, for any length of time;
+- 0.1 GB or more was written to swap beyond its paired "before" run;
+- more jobs failed than in its paired "before" run; or
+- less than 0.8 GB of memory was free at any reading (twice a second).
+
+## Priority
+
+The change also lowers jobs from 5 to 10 steps below normal priority on Mac and Linux.
+[bench/ab/prio.py](../bench/ab/prio.py) measures, on GitHub's Linux and Windows runners, the share of a core one busy
+program at normal priority gets while jobs fill the processor with 1, 2 and 4 threads for each core, and how much work the
+jobs do at each priority when nobody is there. Three rounds, the order of the priorities turned around in the second. On
+Windows jobs run in the "below normal" class, which this change doesn't touch; it is measured so that it is known.
+
+## Notes
+
+- **December 22, 2026: a first version of the change was measured in part 1 and taken back.** An independent review found
+  it unsafe for memory ([CORES.md](CORES.md)). Its part 1 runs (three runners, commit `984ef4f`) are kept and labeled as
+  the first version; they say nothing about the version being released. Its parts 2 and 3 were planned, never started and
+  are replaced by the ones above. What changed in the plan: warm runs were added to both, and part 3's jobs were replaced,
+  because replays showed the first ones could not have brought out the first version's own memory trouble.
+- **December 22, 2026: one look at part 2's jobs before it was measured.** To test the harness, part 2's jobs ran on a
+  2-core cloud workspace that other work was disturbing: the first version finished in 774 s and the build before it in
+  796 s, one run each; then it was stopped. No job or rule of part 2 was changed because of it, and it isn't in the
+  results.

@@ -1,6 +1,6 @@
 name: ab-bench
 # The A/B benchmark (docs/AB-BENCHMARK.md). It starts only when a push to this branch changes bench/ab/TRIGGER, and
-# uses one runner at a time, so it never crowds out the account's other work. Permissions are read only: results come
+# uses at most 3 runners at once (bench/ab/plan.py), so it never crowds out the account's other work. Permissions are read only: results come
 # out as artifacts.
 on:
   push:
@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ab-bench
+  group: ab-bench-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   plan:
@@ -17,6 +17,7 @@ jobs:
     outputs:
       mode: ${{ steps.t.outputs.mode }}
       matrix: ${{ steps.t.outputs.matrix }}
+      parallel: ${{ steps.t.outputs.parallel }}
     steps:
       - uses: actions/checkout@v4
       - id: t
@@ -25,10 +26,10 @@ jobs:
     needs: plan
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     name: ${{ needs.plan.outputs.mode }} ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:
       AB_ROOT: /home/runner/studio-lock-ab
@@ -37,19 +38,30 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0                                # the build before the cores change comes from the history
+      - name: the person's share while jobs fill the processor
+        if: startsWith(matrix.name, 'prio-')
+        run: python3 bench/ab/prio.py prio
+      - uses: actions/upload-artifact@v4
+        if: startsWith(matrix.name, 'prio-')
+        with:
+          name: ${{ matrix.name }}
+          path: prio
       - name: room on the disk
+        if: ${{ !startsWith(matrix.name, 'prio-') }}
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h / ; free -h ; nproc
       - name: fetch and install everything (not timed)
+        if: ${{ !startsWith(matrix.name, 'prio-') }}
         run: python3 bench/ab/ab.py prep
       - name: run
+        if: ${{ !startsWith(matrix.name, 'prio-') }}
         run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }}
       - name: the results, also in the log
-        if: always()
+        if: ${{ always() && !startsWith(matrix.name, 'prio-') }}
         run: cd "$AB_ROOT/results" && ls -l && echo "RESULTS-BEGIN" && tar -cJ . | base64 -w 200 && echo "RESULTS-END"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ always() && !startsWith(matrix.name, 'prio-') }}
         with:
           name: ${{ needs.plan.outputs.mode }}-${{ matrix.name }}
           path: |

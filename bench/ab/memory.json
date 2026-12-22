@@ -1,6 +1,6 @@
 {
  "name": "studio-lock-memory",
- "version": 1,
+ "version": 2,
  "seed": 7,
  "arrival_window_seconds": 60,
  "tools": {
@@ -43,11 +43,167 @@
    "tag": "v6.5.10",
    "commit": "143a06bad00bc49ee00dbf61c0b63cc3d23a52a7",
    "license": "Apache-2.0"
+  },
+  "duckdb": {
+   "repo": "https://github.com/duckdb/duckdb",
+   "tag": "v1.4.2",
+   "commit": "68d7555f68bd25c1a251ccca2e6338949c33986a",
+   "license": "MIT"
   }
  },
  "jobs": [
   {
-   "id": "vscode-check-1",
+   "id": "big-1",
+   "project": "tornado",
+   "what": "made: takes 6.2 GB over about a minute, then works on it (bigjob.py)",
+   "prep": [],
+   "clean": [],
+   "command": [
+    "python3",
+    "{here}/bigjob.py",
+    "6.2"
+   ]
+  },
+  {
+   "id": "big-2",
+   "project": "tornado",
+   "what": "made: takes 6.5 GB over about a minute, then works on it (bigjob.py)",
+   "prep": [],
+   "clean": [],
+   "command": [
+    "python3",
+    "{here}/bigjob.py",
+    "6.5"
+   ]
+  },
+  {
+   "id": "big-3",
+   "project": "tornado",
+   "what": "made: takes 6.9 GB over about a minute, then works on it (bigjob.py)",
+   "prep": [],
+   "clean": [],
+   "command": [
+    "python3",
+    "{here}/bigjob.py",
+    "6.9"
+   ]
+  },
+  {
+   "id": "planner-build-1",
+   "project": "duckdb",
+   "what": "C++: DuckDB's parser, planner and optimizer; up to about 1 GB for each core, agent 1 of 2",
+   "prep": [
+    [
+     "cmake",
+     "-S",
+     ".",
+     "-B",
+     "build",
+     "-G",
+     "Ninja",
+     "-DCMAKE_BUILD_TYPE=Release",
+     "-DBUILD_UNITTESTS=OFF",
+     "-DBUILD_SHELL=OFF"
+    ]
+   ],
+   "clean": [],
+   "command": [
+    "cmake",
+    "--build",
+    "build",
+    "--target",
+    "duckdb_bind_expression",
+    "duckdb_bind_query_node",
+    "duckdb_bind_statement",
+    "duckdb_bind_tableref",
+    "duckdb_constraints",
+    "duckdb_expression",
+    "duckdb_expression_binders",
+    "duckdb_optimizer",
+    "duckdb_optimizer_compressed_materialization",
+    "duckdb_optimizer_join_order",
+    "duckdb_optimizer_matcher",
+    "duckdb_optimizer_pullup",
+    "duckdb_optimizer_pushdown",
+    "duckdb_optimizer_rules",
+    "duckdb_optimizer_statistics_expr",
+    "duckdb_optimizer_statistics_op",
+    "duckdb_parsed_data",
+    "duckdb_parser",
+    "duckdb_parser_tableref",
+    "duckdb_planner",
+    "duckdb_planner_expression",
+    "duckdb_planner_filter",
+    "duckdb_planner_operator",
+    "duckdb_planner_subquery",
+    "duckdb_query_node",
+    "duckdb_statement",
+    "duckdb_transformer_constraint",
+    "duckdb_transformer_expression",
+    "duckdb_transformer_helpers",
+    "duckdb_transformer_statement",
+    "duckdb_transformer_tableref"
+   ]
+  },
+  {
+   "id": "planner-build-2",
+   "project": "duckdb",
+   "what": "C++: DuckDB's parser, planner and optimizer; up to about 1 GB for each core, agent 2 of 2",
+   "prep": [
+    [
+     "cmake",
+     "-S",
+     ".",
+     "-B",
+     "build",
+     "-G",
+     "Ninja",
+     "-DCMAKE_BUILD_TYPE=Release",
+     "-DBUILD_UNITTESTS=OFF",
+     "-DBUILD_SHELL=OFF"
+    ]
+   ],
+   "clean": [],
+   "command": [
+    "cmake",
+    "--build",
+    "build",
+    "--target",
+    "duckdb_bind_expression",
+    "duckdb_bind_query_node",
+    "duckdb_bind_statement",
+    "duckdb_bind_tableref",
+    "duckdb_constraints",
+    "duckdb_expression",
+    "duckdb_expression_binders",
+    "duckdb_optimizer",
+    "duckdb_optimizer_compressed_materialization",
+    "duckdb_optimizer_join_order",
+    "duckdb_optimizer_matcher",
+    "duckdb_optimizer_pullup",
+    "duckdb_optimizer_pushdown",
+    "duckdb_optimizer_rules",
+    "duckdb_optimizer_statistics_expr",
+    "duckdb_optimizer_statistics_op",
+    "duckdb_parsed_data",
+    "duckdb_parser",
+    "duckdb_parser_tableref",
+    "duckdb_planner",
+    "duckdb_planner_expression",
+    "duckdb_planner_filter",
+    "duckdb_planner_operator",
+    "duckdb_planner_subquery",
+    "duckdb_query_node",
+    "duckdb_statement",
+    "duckdb_transformer_constraint",
+    "duckdb_transformer_expression",
+    "duckdb_transformer_helpers",
+    "duckdb_transformer_statement",
+    "duckdb_transformer_tableref"
+   ]
+  },
+  {
+   "id": "vscode-check",
    "project": "vscode",
    "prep": [
     [
@@ -59,7 +215,7 @@
     ]
    ],
    "clean": [],
-   "what": "TypeScript: type check of the whole project, agent 1 of 4",
+   "what": "TypeScript: type check of the whole project",
    "command": [
     "node",
     "--max-old-space-size=8192",
@@ -71,7 +227,7 @@
    ]
   },
   {
-   "id": "vscode-check-2",
+   "id": "vscode-native",
    "project": "vscode",
    "prep": [
     [
@@ -83,102 +239,7 @@
     ]
    ],
    "clean": [],
-   "what": "TypeScript: type check of the whole project, agent 2 of 4",
-   "command": [
-    "node",
-    "--max-old-space-size=8192",
-    "node_modules/typescript/bin/tsc",
-    "--project",
-    "./src/tsconfig.json",
-    "--noEmit",
-    "--skipLibCheck"
-   ]
-  },
-  {
-   "id": "vscode-check-3",
-   "project": "vscode",
-   "prep": [
-    [
-     "npm",
-     "ci",
-     "--ignore-scripts",
-     "--no-audit",
-     "--no-fund"
-    ]
-   ],
-   "clean": [],
-   "what": "TypeScript: type check of the whole project, agent 3 of 4",
-   "command": [
-    "node",
-    "--max-old-space-size=8192",
-    "node_modules/typescript/bin/tsc",
-    "--project",
-    "./src/tsconfig.json",
-    "--noEmit",
-    "--skipLibCheck"
-   ]
-  },
-  {
-   "id": "vscode-check-4",
-   "project": "vscode",
-   "prep": [
-    [
-     "npm",
-     "ci",
-     "--ignore-scripts",
-     "--no-audit",
-     "--no-fund"
-    ]
-   ],
-   "clean": [],
-   "what": "TypeScript: type check of the whole project, agent 4 of 4",
-   "command": [
-    "node",
-    "--max-old-space-size=8192",
-    "node_modules/typescript/bin/tsc",
-    "--project",
-    "./src/tsconfig.json",
-    "--noEmit",
-    "--skipLibCheck"
-   ]
-  },
-  {
-   "id": "vscode-native-1",
-   "project": "vscode",
-   "prep": [
-    [
-     "npm",
-     "ci",
-     "--ignore-scripts",
-     "--no-audit",
-     "--no-fund"
-    ]
-   ],
-   "clean": [],
-   "what": "TypeScript: the project's own fast type check, agent 1 of 2",
-   "command": [
-    "npx",
-    "tsgo",
-    "--project",
-    "./src/tsconfig.json",
-    "--noEmit",
-    "--skipLibCheck"
-   ]
-  },
-  {
-   "id": "vscode-native-2",
-   "project": "vscode",
-   "prep": [
-    [
-     "npm",
-     "ci",
-     "--ignore-scripts",
-     "--no-audit",
-     "--no-fund"
-    ]
-   ],
-   "clean": [],
-   "what": "TypeScript: the project's own fast type check, agent 2 of 2",
+   "what": "TypeScript: the project's own fast type check",
    "command": [
     "npx",
     "tsgo",
@@ -211,40 +272,7 @@
     "build",
     "./..."
    ]
-  },
-  {
-   "id": "tornado-test",
-   "project": "tornado",
-   "what": "Python: a network library's tests, which mostly wait",
-   "prep": [
-    [
-     "uv",
-     "venv",
-     "-q",
-     "--clear",
-     "--python",
-     "{python}",
-     ".venv"
-    ],
-    [
-     "uv",
-     "pip",
-     "install",
-     "-q",
-     "--exclude-newer",
-     "{as_of}",
-     "--python",
-     ".venv/bin/python",
-     "-e",
-     "."
-    ]
-   ],
-   "clean": [],
-   "command": [
-    ".venv/bin/python",
-    "-m",
-    "tornado.test"
-   ]
   }
- ]
+ ],
+ "history": "learned-memory.jsonl"
 }

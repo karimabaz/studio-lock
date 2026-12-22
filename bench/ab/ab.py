@@ -32,7 +32,7 @@ WORKLOAD = os.environ.get("AB_WORKLOAD") or os.path.join(HERE, "workload.json") 
 W = json.load(open(WORKLOAD, encoding="utf-8"))
 ROOT = os.path.abspath(os.path.expanduser(os.environ.get("AB_ROOT") or "~/studio-lock-ab"))
 OUT = os.path.join(ROOT, "results")
-HISTORY = os.environ.get("AB_HISTORY") or os.path.join(HERE, "learned-history.jsonl")
+HISTORY = os.environ.get("AB_HISTORY") or os.path.join(HERE, W.get("history") or "learned-history.jsonl")
 ARMS = {"none": "No scheduler", "lock": "Studio Lock before, first day (nothing learned yet)",
         "new": "Studio Lock with the cores change, first day",
         "lock-warm": "Studio Lock before, after it has seen each job three times",
@@ -79,7 +79,7 @@ def job_env(j=None, offline=True):
 
 
 def fill(cmd, j):
-    m = {"{cwd}": job_dir(j), "{gocache}": p("cache", "go-build-" + j["id"]), "{python}": W["tools"]["python"],
+    m = {"{cwd}": job_dir(j), "{here}": HERE, "{gocache}": p("cache", "go-build-" + j["id"]), "{python}": W["tools"]["python"],
          "{as_of}": W["tools"]["python_packages_as_of"]}
     out = []
     for x in cmd:
@@ -211,6 +211,7 @@ class Sampler(threading.Thread):
         page = os.sysconf("SC_PAGE_SIZE") / 1e9
         return {"peak_memory_gb": round(max([r[1] for r in self.rows] or [0]) * 1024 / 1e9, 2),
                 "peak_swap_gb": round(max([r[2] for r in self.rows] or [0]) * 1024 / 1e9, 2),
+                "lowest_free_gb": round((meminfo()["MemTotal"] - max([r[1] for r in self.rows] or [0])) * 1024 / 1e9, 2),
                 "swap_out_gb": round(dv["pswpout"] * page, 2), "swap_in_gb": round(dv["pswpin"] * page, 2),
                 "major_faults": dv["pgmajfault"], "oom_kills": dv["oom_kill"],
                 "cpu_busy_pct": round(100 * (1 - (c1[1] - self.c0[1]) / tot), 1),
@@ -319,7 +320,7 @@ def direct(j, log, rec, since, deadline):
     """Run one job the way an agent's shell would."""
     rec["started_s"] = round(time.time() - since, 1)
     with open(log, "wb") as f:
-        pr = subprocess.Popen(scored(j["command"]), cwd=job_dir(j), env=job_env(j), stdin=subprocess.DEVNULL, stdout=f,
+        pr = subprocess.Popen(scored(fill(j["command"], j)), cwd=job_dir(j), env=job_env(j), stdin=subprocess.DEVNULL, stdout=f,
                               stderr=subprocess.STDOUT, start_new_session=True)
         t = time.time()
         while True:
@@ -379,7 +380,7 @@ def rows(home, *kinds):
 def locked(j, home, log, rec, since, deadline, lock=LOCK):
     """Run one job the way Studio Lock's instructions tell an agent to: `start -- COMMAND`, then `ticket status ID
     --wait 40` until it is done. The job has ended when that command says so, as the agent would learn it."""
-    got = sl(["start", "--"] + j["command"], home, j, lock)
+    got = sl(["start", "--"] + fill(j["command"], j), home, j, lock)
     m = re.search(r"\bticket (t[0-9a-f]{8})\b", got.stdout + got.stderr)
     if not m:
         rec.update(exit=got.returncode or 1, trouble="no ticket: " + (got.stdout + got.stderr)[-600:],
@@ -414,6 +415,24 @@ def locked(j, home, log, rec, since, deadline, lock=LOCK):
         shutil.copyfile(os.path.join(home, "tickets", tid + ".log"), log)
     except OSError:
         pass
+
+
+def every_job_paused(events):
+    """Seconds in which Studio Lock had jobs running and its memory guard had every one of them paused."""
+    running, paused, since, total = set(), set(), None, 0.0
+    for r in events:
+        if r.get("kind") not in ("claimed", "released", "guard_pause", "guard_resume"):
+            continue
+        t, h = datetime.datetime.fromisoformat(r["time"]).timestamp(), r.get("hold")
+        {"claimed": running.add, "released": running.discard, "guard_pause": paused.add,
+         "guard_resume": paused.discard}[r["kind"]](h)
+        if r["kind"] == "released":
+            paused.discard(h)
+        if since is not None:
+            total, since = total + t - since, None
+        if running and running <= paused:
+            since = t
+    return round(total + (time.time() - since if since is not None else 0.0))
 
 
 def arm(name, n, jobs=None):
@@ -496,8 +515,9 @@ def arm(name, n, jobs=None):
             svc.wait(20)
         except subprocess.TimeoutExpired:
             svc.kill()
-        keep = ("time", "kind", "job", "why", "level", "waited_minutes", "mem_gb", "cpu", "cost_source", "cost_basis",
+        keep = ("time", "kind", "hold", "job", "why", "level", "waited_minutes", "mem_gb", "cpu", "cost_source", "cost_basis",
                 "width", "wall_seconds", "tree_peak_gb", "outcome", "exit_code", "avail_mb", "reason", "task")
+        res["every_job_paused_s"] = every_job_paused(rows(home))
         res["studio_lock_events"] = [{k: r[k] for k in keep if k in r} for r in rows(home)
                                      if r.get("kind") not in ("ticket",)]
     res["changed_outside"] = changed_outside(since)
@@ -651,6 +671,32 @@ def fmt(x, unit=""):
     return ("%.0f" % x if abs(x) >= 100 or unit == "s" else "%.1f" % x) + (" " + unit if unit else "")
 
 
+def safety(files):
+    """docs/WIDTH-BENCHMARK.md, part 3: what makes the cores change unsafe, over every run with it. Each run is held
+    against the run of the build before it that it pairs with. None when no file has such a run."""
+    out, seen = [], False
+    for f in files:
+        for name, base in (("new", "lock"), ("new-warm", "lock-warm")):
+            mine, old = ([r for r in f["runs"] if r["arm"] == a] for a in (name, base))
+            for i, r in enumerate(mine):
+                seen, m, who = True, r["machine_during"], "%s, run %d (%s): " % (f["file"], r["number"], name)
+                o = old[i] if i < len(old) else None
+                if m["oom_kills"]:
+                    out.append(who + "%d out-of-memory kill(s)" % m["oom_kills"])
+                if any(j.get("cut_off") for j in r["jobs"]):
+                    out.append(who + "cut off at %d minutes" % (RUN_LIMIT // 60))
+                if r.get("every_job_paused_s"):
+                    out.append(who + "every job was paused at once for %d s" % r["every_job_paused_s"])
+                if m.get("lowest_free_gb") is not None and m["lowest_free_gb"] < 0.8:
+                    out.append(who + "only %.2f GB of memory was free" % m["lowest_free_gb"])
+                if o and m["swap_out_gb"] >= o["machine_during"]["swap_out_gb"] + 0.1:
+                    out.append(who + "%.2f GB swapped out, %.2f GB before the change" % (
+                        m["swap_out_gb"], o["machine_during"]["swap_out_gb"]))
+                if o and len(r["failed"]) > len(o["failed"]):
+                    out.append(who + "%d job(s) failed, %d before the change" % (len(r["failed"]), len(o["failed"])))
+    return out if seen else None
+
+
 def report(d):
     files = []
     for f in sorted(glob.glob(os.path.join(d, "**", "runner-*.json"), recursive=True)):
@@ -722,6 +768,11 @@ def report(d):
         t += ["## The cores change against Studio Lock before it, pair by pair", ""]
         for a, ms in s["against_before"].items():
             table(a, ms)
+    unsafe = safety(files)
+    if unsafe is not None:
+        s["unsafe"] = unsafe
+        t += ["## Is the cores change safe for memory?", "", "By the rule fixed before these runs: **%s**" % (
+            "no finding in any run." if not unsafe else "NOT SAFE."), ""] + ["- " + x for x in unsafe] + [""]
     t += ["## Every run", "", "| Machine | Order | Arm | Finished (s) | Mean wait (s) | Peak memory (GB) | Swapped out "
           "(GB) | OOM kills | Late p99 (ms) | Late worst (ms) | Work p95 (ms) | Failed jobs |",
           "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
