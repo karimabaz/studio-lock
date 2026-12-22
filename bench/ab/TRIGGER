@@ -1,5 +1,6 @@
-# A push to claude/v4-ab-bench that changes this file starts one benchmark run (docs/AB-BENCHMARK.md).
+# A push to claude/v4-width-bench that changes this file starts one benchmark run (docs/WIDTH-BENCHMARK.md).
 # mode: solo, learn, pilot or measured. orders: one runner per |, each a comma-separated list of arms, in order.
+workload=workload.json
 mode=measured
-orders=none,lock,lock-warm,serial,lock-warm,lock,none|lock-warm,lock,none,serial,none,lock,lock-warm|none,lock-warm,lock,serial,lock,lock-warm,none
-note=the measured set, exactly as docs/AB-BENCHMARK.md fixes it
+orders=none,lock,new,lock-warm,new-warm,serial,new-warm,lock-warm,new,lock,none|new-warm,lock-warm,new,lock,none,serial,none,lock,new,lock-warm,new-warm|none,new-warm,lock-warm,new,lock,serial,lock,new,lock-warm,new-warm,none
+note=part 1 of docs/WIDTH-BENCHMARK.md: the published A/B workload with the cores change beside the build before it

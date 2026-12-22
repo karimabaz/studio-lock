@@ -4,7 +4,7 @@ name: ab-bench
 # out as artifacts.
 on:
   push:
-    branches: [claude/v4-ab-bench]
+    branches: [claude/v4-ab-bench, claude/v4-width-bench]
     paths: [bench/ab/TRIGGER]
 permissions:
   contents: read
@@ -32,16 +32,19 @@ jobs:
     timeout-minutes: 350
     env:
       AB_ROOT: /home/runner/studio-lock-ab
+      AB_WORKLOAD: ${{ github.workspace }}/bench/ab/${{ matrix.workload }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0                                # the build before the cores change comes from the history
       - name: room on the disk
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h / ; free -h ; nproc
       - name: fetch and install everything (not timed)
-        run: python3 bench/ab/ab.py prep
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py prep
       - name: run
-        run: python3 bench/ab/ab.py ${{ matrix.args }}
+        run: ${{ matrix.wrap }} python3 bench/ab/ab.py ${{ matrix.args }}
       - name: the results, also in the log
         if: always()
         run: cd "$AB_ROOT/results" && ls -l && echo "RESULTS-BEGIN" && tar -cJ . | base64 -w 200 && echo "RESULTS-END"

@@ -33,8 +33,14 @@ W = json.load(open(WORKLOAD, encoding="utf-8"))
 ROOT = os.path.abspath(os.path.expanduser(os.environ.get("AB_ROOT") or "~/studio-lock-ab"))
 OUT = os.path.join(ROOT, "results")
 HISTORY = os.environ.get("AB_HISTORY") or os.path.join(HERE, "learned-history.jsonl")
-ARMS = {"none": "No scheduler", "lock": "Studio Lock, first day (nothing learned yet)",
-        "lock-warm": "Studio Lock, after it has seen each job three times", "serial": "One job at a time"}
+ARMS = {"none": "No scheduler", "lock": "Studio Lock before, first day (nothing learned yet)",
+        "new": "Studio Lock with the cores change, first day",
+        "lock-warm": "Studio Lock before, after it has seen each job three times",
+        "new-warm": "Studio Lock with the cores change, after it has seen each job three times",
+        "serial": "One job at a time"}
+# docs/WIDTH-BENCHMARK.md: "lock" is the build the cores change started from (its booking, planner and width code is the
+# same as in the published runs' build), "new" is this branch's studio_lock.py. Both run in every published condition.
+BEFORE = "9711a86bfe5ca35f5184246d3c00501a35ffb6d0"
 RUN_LIMIT = 45 * 60             # an arm that takes longer is cut off, and says so
 SETTLE = 20                     # seconds of quiet before every arm
 SAMPLE = 0.5
@@ -332,12 +338,25 @@ def direct(j, log, rec, since, deadline):
                exit=os.waitstatus_to_exitcode(st), cpu_s=round(ru.ru_utime + ru.ru_stime, 1))
 
 
+def lock_file(name):
+    """The studio_lock.py an arm runs: the build before the cores change for "lock", this branch's for "new"."""
+    if not name.startswith("lock"):
+        return LOCK
+    f = p("studio_lock_before.py")
+    if not os.path.exists(f):
+        got = subprocess.run(["git", "-C", REPO, "show", BEFORE + ":studio_lock.py"], capture_output=True, check=True)
+        with open(f + ".part", "wb") as h:
+            h.write(got.stdout)
+        os.replace(f + ".part", f)
+    return f
+
+
 def lock_env(home):
     return {"STUDIO_LOCK_HOME": home}
 
 
-def sl(args, home, j=None, **kw):
-    return subprocess.run(scored([sys.executable, LOCK] + args), env=dict(job_env(j), **lock_env(home)),
+def sl(args, home, j=None, lock=LOCK, **kw):
+    return subprocess.run(scored([sys.executable, lock] + args), env=dict(job_env(j), **lock_env(home)),
                           cwd=job_dir(j) if j else ROOT, capture_output=True, text=True, **kw)
 
 
@@ -357,10 +376,10 @@ def rows(home, *kinds):
     return out
 
 
-def locked(j, home, log, rec, since, deadline):
+def locked(j, home, log, rec, since, deadline, lock=LOCK):
     """Run one job the way Studio Lock's instructions tell an agent to: `start -- COMMAND`, then `ticket status ID
     --wait 40` until it is done. The job has ended when that command says so, as the agent would learn it."""
-    got = sl(["start", "--"] + j["command"], home, j)
+    got = sl(["start", "--"] + j["command"], home, j, lock)
     m = re.search(r"\bticket (t[0-9a-f]{8})\b", got.stdout + got.stderr)
     if not m:
         rec.update(exit=got.returncode or 1, trouble="no ticket: " + (got.stdout + got.stderr)[-600:],
@@ -381,7 +400,7 @@ def locked(j, home, log, rec, since, deadline):
     threading.Thread(target=watch, daemon=True).start()
     code = 75
     while code == 75 and time.time() < deadline:
-        code = sl(["ticket", "status", tid, "--wait", "40"], home, j).returncode
+        code = sl(["ticket", "status", tid, "--wait", "40"], home, j, lock).returncode
     rec["ended_s"] = round(time.time() - since, 1)
     if code == 75:
         rec["cut_off"] = True
@@ -405,13 +424,14 @@ def arm(name, n, jobs=None):
     logs = p("logs", "%02d-%s" % (n, name))
     os.makedirs(logs, exist_ok=True)
     home, svc = p("homes", "%02d-%s" % (n, name)), None
-    if name.startswith("lock"):
+    ours, lock = name.startswith(("lock", "new")), lock_file(name)
+    if ours:
         for x in (home, home + "-private"):
             shutil.rmtree(x, ignore_errors=True)
-        if name == "lock-warm":
+        if name.endswith("-warm"):
             os.makedirs(home, mode=0o700)
             shutil.copyfile(HISTORY, os.path.join(home, "history.jsonl"))
-        svc = subprocess.Popen(scored([sys.executable, LOCK, "service", "run"]), env=dict(job_env(), **lock_env(home)),
+        svc = subprocess.Popen(scored([sys.executable, lock, "service", "run"]), env=dict(job_env(), **lock_env(home)),
                                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=open(os.path.join(logs, "service.log"), "wb"),
                                stderr=subprocess.STDOUT)
         time.sleep(10)                                  # the service is already running when the first agent asks
@@ -429,8 +449,8 @@ def arm(name, n, jobs=None):
         time.sleep(max(0, since + at - time.time()))
         log = os.path.join(logs, j["id"] + ".log")
         try:
-            if name.startswith("lock"):
-                locked(j, home, log, rec, since, deadline)
+            if ours:
+                locked(j, home, log, rec, since, deadline, lock)
             elif name == "serial":
                 with queue:
                     queue.wait_for(lambda: nxt[0] == order[j["id"]])
@@ -513,8 +533,10 @@ def machine():
 
 def studio_lock_version():
     sha = hashlib.sha256(open(LOCK, "rb").read()).hexdigest()
+    before = hashlib.sha256(open(lock_file("lock"), "rb").read()).hexdigest()
     got = subprocess.run(["git", "-C", REPO, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    return {"version": sl(["--version"], p("homes", "version")).stdout.strip(), "sha256": sha, "commit": got}
+    return {"version": sl(["--version"], p("homes", "version")).stdout.strip(), "sha256": sha, "commit": got,
+            "before": {"commit": BEFORE, "sha256": before}}
 
 
 def protect():
@@ -552,9 +574,9 @@ def learn(label):
     d, n = head(label, runs=[]), 200
     for _ in range(3):
         for j in W["jobs"]:
-            r = arm("lock-warm", n, [(0, j)])
+            r = arm("new-warm", n, [(0, j)])
             r["arm"] = "learn"
-            shutil.copyfile(os.path.join(p("homes", "%02d-lock-warm" % n), "history.jsonl"), HISTORY)
+            shutil.copyfile(os.path.join(p("homes", "%02d-new-warm" % n), "history.jsonl"), HISTORY)
             n += 1
             d["runs"].append(r)
             save("learn", d)
@@ -609,12 +631,12 @@ def verdict(pairs, least):
             "median_without": round(ma, 2)}
 
 
-def pairs_of(files, arm_name):
-    """On each machine the first run of an arm pairs with the first no-scheduler run, the second with the second. The
-    single one-at-a-time run pairs with the mean of that machine's no-scheduler runs."""
+def pairs_of(files, arm_name, base="none"):
+    """On each machine the first run of an arm pairs with the first no-scheduler run (or run of `base`), the second
+    with the second. The single one-at-a-time run pairs with the mean of that machine's no-scheduler runs."""
     out = []
     for f in files:
-        a = [r for r in f["runs"] if r["arm"] == "none"]
+        a = [r for r in f["runs"] if r["arm"] == base]
         b = [r for r in f["runs"] if r["arm"] == arm_name]
         if arm_name == "serial":
             out += [(a, r) for r in b if a]
@@ -658,6 +680,15 @@ def report(d):
                   if all(get(x) is not None for x in xa) and get(b) is not None]
             if ps:
                 s["against_none"][a][name] = verdict(ps, least)
+    s["against_before"] = {}
+    for a, base in (("new", "lock"), ("new-warm", "lock-warm")):
+        if a in arms and base in arms:
+            s["against_before"][a] = {}
+            for name, get, unit, least in MEASURES:
+                ps = [(statistics.mean(get(x) for x in xa), get(b)) for xa, b in pairs_of(files, a, base)
+                      if all(get(x) is not None for x in xa) and get(b) is not None]
+                if ps:
+                    s["against_before"][a][name] = verdict(ps, least)
     t = ["# Results", "", "Made by `bench/ab/ab.py report` from the raw files beside this one. The method, fixed before "
          "these runs, is [docs/AB-BENCHMARK.md](../../../docs/AB-BENCHMARK.md).", "",
          "Each cell: median (lowest to highest) over that arm's runs.", "",
@@ -674,9 +705,9 @@ def report(d):
     t.append("| Out-of-memory kills | " + " | ".join(str(s["arms"][a]["oom_kills"]) for a in arms) + " |")
     t += ["", "## Against no scheduler, pair by pair", "",
           "A difference is called only when every pair points the same way and the median is at least 5%.", ""]
-    for a, ms in s["against_none"].items():
-        t += ["### " + ARMS[a], "", "| Measure | Median difference | Pairs lower / higher | Verdict |",
-              "|---|---:|---:|---|"]
+    def table(a, ms):
+        t.extend(["### " + ARMS[a], "", "| Measure | Median difference | Pairs lower / higher | Verdict |",
+                  "|---|---:|---:|---|"])
         for name, _, unit, _ in MEASURES:
             v = ms.get(name)
             if v:
@@ -684,6 +715,12 @@ def report(d):
                     name, "%+.1f %s" % (v["median_difference"], unit), "" if v["median_difference_pct"] is None else
                     " (%+.0f%%)" % v["median_difference_pct"], v["pairs_lower"], v["pairs_higher"], v["verdict"]))
         t.append("")
+    for a, ms in s["against_none"].items():
+        table(a, ms)
+    if s["against_before"]:
+        t += ["## The cores change against Studio Lock before it, pair by pair", ""]
+        for a, ms in s["against_before"].items():
+            table(a, ms)
     t += ["## Every run", "", "| Machine | Order | Arm | Finished (s) | Mean wait (s) | Peak memory (GB) | Swapped out "
           "(GB) | OOM kills | Late p99 (ms) | Late worst (ms) | Work p95 (ms) | Failed jobs |",
           "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
