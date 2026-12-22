@@ -168,7 +168,9 @@ Choices saved before the four tabs get their new names by themselves):
   instead, because a direct connection from your phone's browser isn't encrypted. Turning it on asks one Yes in a Studio
   Lock box; Studio Lock then asks your router for a way in by itself and the code to scan appears, with nothing to set up. After that,
   "Open on your phone" and "Pair a phone" show codes that work from anywhere. If your connection doesn't allow it, the
-  switch says "Not connected" and no code shows; the same on any network but the one you turned it on in. Off works at once and ends the phones paired this way. What it exposes: [SECURITY.md](SECURITY.md), "The owner's switch".
+  switch says "Not connected" and no code shows; the same on any network but the one you turned it on in, where one line tells you
+  to turn it off and on. Off works at once and ends the phones paired this way; if Studio Lock can't change its own files, the
+  switch stays at On and says why. If it ever goes off by itself, one line says so. What it exposes: [SECURITY.md](SECURITY.md), "The owner's switch".
 - **Phone link:** off, or on with how many phones are paired. It needs Python 3.13 or newer: on an older one the page says
   so at once, asks nothing, and points to "Open on your phone". "Pair a phone" opens a Studio Lock box on your screen
   that names the two words the page shows (for example "blue owl"), so you can tell which page asked. Only after Yes

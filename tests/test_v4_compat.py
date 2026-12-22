@@ -703,7 +703,8 @@ class SwapRehearsal(WithV3):
         before = {j.get("owner") for j in json.loads(out)["running"]}
         ids_before = [h["id"] for h in self.board()["holds"]]
         port = self.v3_dashboard()                                          # the v3 dashboard stays open throughout
-        runner = self.popen_run("v3-runner", 4, script=self.v3)             # v3 is mid-job when v4 arrives
+        stop = os.path.join(self.home, "v3-runner.stop")
+        runner = self.popen_run("v3-runner", 0, script=self.v3, until=stop)   # v3 is mid-job when v4 arrives, until told
         self.wait_for_hold("v3-runner")
         self.assertEqual(self.claim("v4-agent", "tests", "--cpu", "1", "--mem", "1")[0], 0)
         self.assertEqual(self.cli("run", "--owner", "v4-run", "--job", "quick", "--minutes", "1", "--cpu", "1",
@@ -723,6 +724,8 @@ class SwapRehearsal(WithV3):
         self.assertEqual(code, 200, body)
         self.assertIsInstance(json.loads(body), dict)
         self.assertEqual(http(port)[0], 200)
+        with open(stop, "w"):
+            pass
         self.assertEqual(runner.wait(60), 0)                                # the v3 wrapper releases on v4's board
         self.wait_for_hold("v3-runner", present=False)
         for owner in ("v4-agent", "v4-planned"):

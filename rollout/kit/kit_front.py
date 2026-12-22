@@ -323,7 +323,7 @@ def legacy_sheet(p, mirror_ok=False):
             pass
     why = _v4_legacy_sheet(p, mirror_ok)
     if why is None and KIT_PHONE["need"] and not KIT_PHONE["token"]:
-        return "the phone's sign-out sheet is changing hands"
+        return "the phone's booking is changing hands"
     return why
 
 
@@ -405,7 +405,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, *a, **k):
     release(owner, got.get("id"), outcome="stopped", quiet=True, extra={"why": "kit_phone_sheet", "learn": False})
     if mine and _kit_sheet(p) == sheet:
         _kit_drop_sheet(p, sheet)
-    return False, "the phone's sign-out sheet is changing hands"
+    return False, "the phone's booking is changing hands"
 
 
 _v4_tidy = tidy
