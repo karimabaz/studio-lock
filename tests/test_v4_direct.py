@@ -1757,7 +1757,7 @@ class Strangers(DirectBase):
         for text in ("and/or 3/4", "build 12/22/2026", "https://example.com/a/b", "./gradlew test", "src/home/index.ts",
                      "@types/node", "ratio 3:4 at 10:30", "~3/4 done", "TCP/IP", "http://localhost:3000/a/b", "owner/repo#12",
                      "anthropic/claude-opus-5-6", "50%/hour", "$5/month", "1.5 GB/s", "it's done, ok; yes", r"regex \d+",
-                     "GET /api/v1/users returned 500", "POST /login failed", "calls /api/v1/users", "https%3A%2F%2Fexample.com",
+                     "GET /api/v1/users returned 500", "GET /v1/users returned 500", "POST /login failed", "calls /api/v1/users", "https%3A%2F%2Fexample.com",
                      "group%2Fproject", "100% of 3/4", "5 GB /day", "yes /or no"):
             self.assertEqual(sl.no_folders(text, (None, None)), text)
         t = time.monotonic()                                             # nothing an agent writes makes it slow
