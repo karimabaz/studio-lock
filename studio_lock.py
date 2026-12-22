@@ -24665,6 +24665,8 @@ GUARD_TICK_SECONDS = 2
 GUARD_BUCKET_SECONDS = 15
 GUARD_RESUME_SECONDS = 30
 GUARD_RESUME_GAP_SECONDS = 20
+GUARD_ALONE_SECONDS = 120       # nothing runs and only paused jobs are left: one goes on after this long, short
+GUARD_ALONE_MAX_SECONDS = 600   # memory or not (twice as long each time it was paused, at most the second number)
 GUARD_EFFECT_SECONDS = 45       # after a pause, the next waits this long: paging a paused job out takes a while
 RUNAWAY_PROCS = 200
 COMMIT_WHY = "the system's commit limit is almost full"
@@ -25056,6 +25058,17 @@ def _guard_tick(force, startup, cfg, own=False):
         notify("Memory is critically short (%s). New jobs wait.%s" % (why, " Growing fastest: %s's %s (+%.1f GB a "
                "minute)." % (g["owner"], g["job"], g["gb_per_min"]) if g else ""))
     marks, keep, paused, wrote = [], [], {x["hold"] for x in items}, False
+    # Paused jobs keep their memory, so with every job paused memory may never come back and nothing would ever end.
+    # Then one paused job goes on, short memory or not (never in "ask": there the person decides).
+    runs = {h["id"] for h in holds if h["id"] not in paused and trees[h["id"]][-1][1]}
+    stuck = [x for x in items if x.get("kind") == "memory" and x.get("host") in (None, host) and not item_ended(x, t)
+             and not (x.get("ask") and mode == "ask")] if not runs else []
+    st["alone_since"] = min(_num(st.get("alone_since")) or tnow, tnow) if stuck else None
+    goes = min(stuck, key=lambda x: (bool(x.get("runaway")), int(x.get("n") or 1),
+                                     -LEVELS.index(x.get("level") or "normal"), x.get("time") or ""), default=None)
+    if goes and tnow - st["alone_since"] < min(GUARD_ALONE_MAX_SECONDS,
+                                               GUARD_ALONE_SECONDS * 2 ** min(9, int(goes.get("n") or 1) - 1)):
+        goes = None
     live = {wait_key(h) for h in b["holds"]} | {wait_key(q) for q in b["queue"] if active(q)}
     for x in sorted(items, key=lambda x: (-LEVELS.index(x.get("level") or "normal"), x.get("time") or "")):
         if x.get("host") not in (None, host):
@@ -25066,7 +25079,7 @@ def _guard_tick(force, startup, cfg, own=False):
             continue
         if x["kind"] == "priority":
             need = x.get("for") in live
-        elif mode == "off":
+        elif mode == "off" or x is goes:
             need = False
         elif (x.get("ask") and mode == "ask") or level != "normal":    # back to auto: ask-paused ones resume
             need = True
@@ -25080,8 +25093,12 @@ def _guard_tick(force, startup, cfg, own=False):
             continue
         if x["kind"] == "memory":
             st["resumed"] = tnow
+        if x is goes:
+            st["last_pause"], st["alone_since"] = tnow, None    # it gets time to go on before the next pause
         marks.append((x, None))
-        text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "memory is back to normal" if x["kind"] == "memory"
+        text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "every job left was paused, so this one goes on"
+                                         if x is goes else
+                                         "memory is back to normal" if x["kind"] == "memory"
                                           else "the urgent job it made room for is done")
         audit("resume", text, owner=x["owner"], job=x["job"], ticket=x.get("ticket"))
         mb, _ = avail_mb()
@@ -25095,7 +25112,9 @@ def _guard_tick(force, startup, cfg, own=False):
             fast and level != "normal" and not commit_only)):
         cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
                  if h["id"] not in paused and h["id"] not in guard_allowed()]            # job that grows
-        if cands:
+        if paused and not fast and len(runs) < 2:
+            cands = []                                  # the last job still running: pausing it would leave only
+        if cands:                                       # paused jobs, and none would ever end and give memory back
             routed = intake_routing_on(cfg, pr)         # --pausable no: another job is paused first (still never
             v = guard_pick(cands, lambda h: growth(h["id"])[0], pr, routed)   # stopped); off: only written down
             if not routed:
@@ -25117,6 +25136,8 @@ def _guard_tick(force, startup, cfg, own=False):
                 if x:
                     n = st.setdefault("pauses", {})
                     n[v["id"]] = x["n"] = int(n.get(v["id"]) or 0) + 1       # paused again: it waits longer to resume
+                    if v in fast:
+                        x["runaway"] = True             # of several paused jobs, never the first to go on
                     st["pauses"] = {k: c for k, c in n.items() if k in {h["id"] for h in b["holds"]}}
                     st["last_pause"] = tnow
                     keep.append(x)
