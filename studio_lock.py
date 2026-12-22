@@ -7994,9 +7994,12 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
                 guard_tick()
                 machine_tick_quiet(cfg_now)
                 x = paused_item(info["hold"])
-                if bool(x) != bool(info.get("paused_now")):
+                if (bool(x), (x or {}).get("held")) != (bool(info.get("paused_now")), info.get("paused_held")):
                     info["paused_now"], info["paused"] = bool(x), info.get("paused") or bool(x)
-                    say("your job is paused (not stopped): %s. It resumes by itself%s; nothing to do." % (
+                    info["paused_held"] = (x or {}).get("held")
+                    say("your job is paused (not stopped): %s. %s (the person decides)." % (x["why"], x["held"])
+                        if x and x.get("held") else
+                        "your job is paused (not stopped): %s. It resumes by itself%s; nothing to do." % (
                         x["why"], " when the person says so" if x.get("ask") else "") if x else
                         "your job is running again.", state="paused" if x else "resumed")
             if sampler:
@@ -8287,7 +8290,7 @@ def snapshot(cfg, offers=False, quick=False):
             out["stoppable"] = _glass_ours(h, socket.gethostname())
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
             out["likely_stuck"] = stuck_info(h, cfg, beside)
-        for x in ("ticket", "lane", "ready_by", "paused", "paused_why", "disk_gb", "gpu_gb", "gpu_card", "gpu_shared"):
+        for x in ("ticket", "lane", "ready_by", "paused", "paused_why", "paused_held", "disk_gb", "gpu_gb", "gpu_card", "gpu_shared"):
             if h.get(x):
                 out[x] = h[x]
         return out
@@ -8423,7 +8426,8 @@ def status_text(cfg):
             gfx(j),
             ", %.0f min past its estimate" % j["late_minutes"] if j["late_minutes"] > 30 else ""))
         if j.get("paused"):
-            lines.append("           paused (not stopped): %s. It resumes by itself." % j.get("paused_why"))
+            lines.append("           paused (not stopped): %s. %s." % (j.get("paused_why"), "%s: `studio_lock guard resume %s` "
+                         "or stop (the person decides)" % (j["paused_held"], j.get("hold")) if j.get("paused_held") else "It resumes by itself"))
         if j.get("likely_stuck"):
             lines.append("           likely stuck: almost no processor for %d min (often an agent waiting on a "
                          "question). Studio Lock never stops it.%s" % (j["likely_stuck"]["idle_minutes"], (
@@ -8945,7 +8949,7 @@ def dashboard_rules():
     pick = lambda k: dict(sorted((x, v) for x, v in (d.get(k) or {}).items() if v in LEVELS))   # noqa: E731
     offers = [{"kind": o["kind"], "first": o["first"], "then": o["then"], "times": o["times"]}
               for o in rule_offers(d)]
-    paused = [{x: i.get(x) for x in ("hold", "owner", "job", "why", "ask", "time")} for i in guard_status()["paused"]]
+    paused = [{x: i.get(x) for x in ("hold", "owner", "job", "why", "ask", "time", "held")} for i in guard_status()["paused"]]
     return alias_doc({"mode": d.get("mode", "auto"), "jobs": pick("jobs"), "owners": pick("owners"),
                       "types": pick("types"), "hours": pick("hours"), "ready_by": d.get("ready_by"),
                       "sizes": dict(sorted((d.get("sizes") or {}).items())),
@@ -17534,7 +17538,7 @@ def _canon(data):
 # files), they are read where they were; the first Studio Lock process that can make it moves them in, once.
 
 PRIVATE_FILES = ("person.key", "priorities.json", "lockdown.json", "owner-file.json", "phones.json",
-                 "phones-known.json", "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json",   # they were beside the board
+                 "phones-known.json", "phones_seen.json", "audit.jsonl", "audit.jsonl.1", "guard-allow.json", "guard-over.json",   # they were beside the board
                  "phone-direct-on.json", "phone-direct-off.json", "phone-direct.json", "phone-direct-ask.json", "phone-direct.lock", "shortcut-notice.json", "stop-ask.json")
 PRIVATE_HOME_FILES = ("dashboard-settings.json", "service-env.json", "service-task.xml")   # they were in the home
 PRIVATE_COPIED = ("mode.json", "config.json", "catalog.json")   # copied: the shared ones stay, and count only where
@@ -19364,7 +19368,7 @@ def ticket_view(t, with_tail=True):
     t = ticket_check(t)
     d = {x: t.get(x) for x in ("id", "state", "owner", "job", "type", "command", "cwd", "created", "started",
                                "ended", "exit_code", "why", "explanation", "next", "hold", "job_pid", "lane",
-                               "level", "ready_by", "minutes", "minutes_ran", "paused", "timing", "timing_why",
+                               "level", "ready_by", "minutes", "minutes_ran", "paused", "paused_held", "timing", "timing_why",
                                "no_access")}
     if t["state"] == "waiting":
         try:
@@ -19469,7 +19473,8 @@ def say_ticket(d):
     elif s == "running":
         text = "ticket %s is running since %s (process %s)%s. Output so far: `studio_lock ticket log %s`. Next: ask " \
                "again with %s." % (tid, (d.get("started") or "")[11:16], d.get("job_pid"), (
-                   ", but paused (not stopped): %s; it resumes by itself, nothing to do" % d["paused"])
+                   ", but paused (not stopped): %s%s" % (d["paused"], ". %s (the person decides)" % d["paused_held"] if
+                                                         d.get("paused_held") else "; it resumes by itself, nothing to do"))
                    if d.get("paused") else "", tid, again)
     elif s in ("done", "failed"):
         text = "ticket %s %s (exit %s) after %s min.%s%s Output: `studio_lock ticket log %s`; its last lines are " \
@@ -24674,8 +24679,7 @@ def make_room(b, me, c, m, pr, pick):
             t, done = proc_table(), []
             for h in pick:
                 x = pause_job(h, t, "priority", why, for_key=wait_key(me), level=level_of(h, pr)[0],
-                              record=lambda x: write_json(person_path("paused.json"), {
-                                  "items": paused_items(d) + done + [x]}))
+                              record=lambda x: write_paused(paused_items(d) + done + [x]))
                 if x:
                     done.append(x)
                     h.update(paused="priority", paused_why=why, paused_for=wait_key(me))
@@ -24683,7 +24687,7 @@ def make_room(b, me, c, m, pr, pick):
                           job=h.get("job"), ticket=h.get("ticket"))
                     log_event("priority_pause", owner=h.get("owner"), job=h.get("job"), hold=h["id"], why=why,
                               avail_mb=avail_mb()[0], pressure=avail_mb()[1])
-            write_json(person_path("paused.json"), {"items": paused_items(d) + done})
+            write_paused(paused_items(d) + done)
     except BoardError:
         return False
     for x in done:
@@ -24717,8 +24721,10 @@ GUARD_TICK_SECONDS = 2
 GUARD_BUCKET_SECONDS = 15
 GUARD_RESUME_SECONDS = 30
 GUARD_RESUME_GAP_SECONDS = 20
-GUARD_ALONE_SECONDS = 120       # nothing runs and only paused jobs are left: one goes on after this long, short
-GUARD_ALONE_MAX_SECONDS = 600   # memory or not (twice as long each time it was paused, at most the second number)
+GUARD_ALONE_SECONDS = 120       # nothing runs and only paused jobs are left: while there is room (guard_room), one
+GUARD_ALONE_MAX_SECONDS = 600   # goes on after this long (twice as long each time it was paused, at most the second)
+GUARD_NO_ROOM = "There isn't enough memory for it to go on. It waits until there is, unless you resume or stop it"
+GUARD_NO_END = "It was starting processes without end, so it waits until memory is back to normal, unless you resume or stop it"
 GUARD_EFFECT_SECONDS = 45       # after a pause, the next waits this long: paging a paused job out takes a while
 RUNAWAY_PROCS = 200
 COMMIT_WHY = "the system's commit limit is almost full"
@@ -24741,15 +24747,17 @@ def _win_low_memory():
 
 
 def guard_memory():
-    """mem_state plus "swap_gb" (swap in use) and "low" (Windows' low-memory signal)."""
+    """mem_state plus "swap_gb" (swap in use), "room_gb" (free_to_take) and "low" (Windows' low-memory signal)."""
     fake = pinned_reading("STUDIO_LOCK_FAKE_LIVE")      # tests: "...,avail=2,total=64,pressure=critical,swap=3"
     if fake:
         d = dict(p.split("=") for p in fake.split(","))
         return dict({"total_gb": float(d["total"]) if "total" in d else None, "avail_gb": float(d["avail"]),
                      "pressure": d.get("pressure"), "swap_gb": float(d["swap"]) if "swap" in d else None,
+                     "room_gb": float(d["room"]) if "room" in d else None,
                      "low": d.get("low") == "1"}, **{k + "_gb": float(d[k]) for k in ("commit_free", "commit_used",
                                                                                       "commit_limit") if k in d})
     ms = dict(mem_state(), swap_gb=None, low=False)
+    swap_free = None
     try:
         if IS_WIN:
             ms["low"] = _win_low_memory()
@@ -24765,8 +24773,11 @@ def guard_memory():
                     k, x = line.split(":", 1)
                     v[k] = int(x.split()[0]) / 2 ** 20
             ms["swap_gb"] = v.get("SwapTotal", 0) - v.get("SwapFree", 0)
+            if 0 <= v.get("SwapFree", -1) <= v.get("SwapTotal", -1):
+                swap_free = v["SwapFree"] if (ms.get("total_gb") or 0) >= v.get("MemTotal", 0) else 0.0
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
         pass
+    ms["room_gb"] = free_to_take(ms, swap_free)
     return ms
 
 
@@ -24780,6 +24791,23 @@ def commit_numbers(ms, mark):
         return ""
     return ": %.1f GB of a %.1f GB commit limit used (%.1f%%, over the %d%% mark)" % (used, lim, 100 * used / lim,
                                                                                      mark)
+
+
+def free_to_take(ms, swap_free=None):
+    """How many GB programs may still take before there is none left, or None when that isn't known for sure. Windows:
+    what is free of the commit limit. Linux: free memory and free swap (`swap_free`; in a container with a memory limit
+    of its own, its memory only). A Mac: free memory only."""
+    got = [ms.get("commit_free_gb")] if IS_WIN else [ms.get("avail_gb")] if sys.platform == "darwin" else \
+        [ms.get("avail_gb"), swap_free]
+    ok = all(isinstance(x, (int, float)) and 0 <= x < 2 ** 20 for x in got)
+    return sum(got) if ok else None
+
+
+def guard_room(ms, more=1.0):
+    """Is there room for a job to go on although memory is short: 2 GB or a tenth of the memory, whichever is larger (`more`:
+    times that)? Any reading missing or odd: no."""
+    room, tot = _num(ms.get("room_gb")), _num(ms.get("total_gb"))
+    return room is not None and tot is not None and tot > 0 and room >= max(2.0, 0.10 * tot) * more
 
 
 def commit_why(why):
@@ -24882,6 +24910,38 @@ def _suspend(pid, stop):
         return False
 
 
+GUARD_OVER_KEEP = 200
+
+
+def pause_key(x):
+    """One pause of one job: a later pause of the same job has another."""
+    return str(x.get("key") or "%s %s" % (x.get("hold"), x.get("time")))
+
+
+def pauses_over():
+    """The pauses that ended by a resume (the person's, or the guard's own). Whoever still has one of them from an older
+    reading, as the service does in its memory, never takes it for paused again."""
+    got = (_read_json(person_path("guard-over.json"), {}) or {}).get("over")
+    return [k for k in got if isinstance(k, str)] if isinstance(got, list) else []
+
+
+def pause_over(x):
+    k = pause_key(x)
+    try:
+        for attempt in range(3):                        # (another process may add its own at the same moment)
+            write_json(person_path("guard-over.json"), {"over": ([y for y in pauses_over() if y != k] + [k])[
+                -GUARD_OVER_KEEP:]})
+            if k in pauses_over():
+                return
+    except OSError:                                     # a sandbox: the paused list alone says it, as before
+        pass
+
+
+def write_paused(items):
+    """The paused list, without what was resumed since `items` was read."""
+    write_json(person_path("paused.json"), {"items": paused_items({"items": items})})
+
+
 def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal", record=None):
     """Pause a running booking's job (its processes, the job first). The saved item, or None. `record(item)` writes
     the item down BEFORE any signal, so a crash in between never leaves a job frozen with no record (resuming a
@@ -24890,7 +24950,8 @@ def pause_job(h, t, kind, why, for_key=None, ask=False, level="normal", record=N
     if not procs:
         return None
     root = int(h["job_pid"])
-    x = {"hold": h["id"], "owner": h.get("owner"), "job": h.get("job"), "ticket": h.get("ticket"), "kind": kind,
+    x = {"hold": h["id"], "key": secrets.token_hex(8), "owner": h.get("owner"), "job": h.get("job"),
+         "ticket": h.get("ticket"), "kind": kind,
          "why": why, "for": for_key, "ask": bool(ask), "time": iso(), "host": socket.gethostname(),
          "procs": [[p, procs[p][0], procs[p][1]] for p in sorted(procs, key=lambda p: (p != root, p))],
          "gpu": bool(h.get("gpu")), "level": level, "token": h.get("job_token")}
@@ -24910,7 +24971,7 @@ def _paused_from_board(h, t):
     return {"hold": h["id"], "owner": h.get("owner"), "job": h.get("job"), "ticket": h.get("ticket"),
             "kind": h.get("paused"), "why": h.get("paused_why"), "for": h.get("paused_for"), "ask": False,
             "time": iso(), "host": socket.gethostname(), "gpu": bool(h.get("gpu")), "level": "normal",
-            "token": h.get("job_token"),
+            "token": h.get("job_token"), "runaway": bool(re.search(r"added \d+ processes in a minute", h.get("paused_why") or "")),
             "procs": [[p, procs[p][0], procs[p][1]] for p in sorted(procs, key=lambda p: (p != root, p))]}
 
 
@@ -24931,6 +24992,8 @@ def resume_item(x, t=None):
             _suspend(p, False)
         elif p in unread and same:
             unsure.append(p)
+    if not unsure:
+        pause_over(x)
     return unsure
 
 
@@ -25110,16 +25173,23 @@ def _guard_tick(force, startup, cfg, own=False):
         notify("Memory is critically short (%s). New jobs wait.%s" % (why, " Growing fastest: %s's %s (+%.1f GB a "
                "minute)." % (g["owner"], g["job"], g["gb_per_min"]) if g else ""))
     marks, keep, paused, wrote = [], [], {x["hold"] for x in items}, False
+
+    def no_room():                                      # measured now, not at the start of this look
+        return not guard_room(guard_memory())
     # Paused jobs keep their memory, so with every job paused memory may never come back and nothing would ever end.
-    # Then one paused job goes on, short memory or not (never in "ask": there the person decides).
+    # Then one paused job goes on although memory is short, while there is measured room for it: a job that never stops
+    # growing would else be let go again and again until nothing is left (never in "ask", and never one that was
+    # starting processes without end: that one waits until memory is back to normal).
     runs = {h["id"] for h in holds if h["id"] not in paused and trees[h["id"]][-1][1]}
     stuck = [x for x in items if x.get("kind") == "memory" and x.get("host") in (None, host) and not item_ended(x, t)
-             and not (x.get("ask") and mode == "ask")] if not runs else []
+             and not x.get("runaway") and not (x.get("ask") and mode == "ask")] if not runs else []
     st["alone_since"] = min(_num(st.get("alone_since")) or tnow, tnow) if stuck else None
-    goes = min(stuck, key=lambda x: (bool(x.get("runaway")), int(x.get("n") or 1),
+    goes = min(stuck, key=lambda x: (int(x.get("n") or 1),
                                      -LEVELS.index(x.get("level") or "normal"), x.get("time") or ""), default=None)
     if goes and tnow - st["alone_since"] < min(GUARD_ALONE_MAX_SECONDS,
                                                GUARD_ALONE_SECONDS * 2 ** min(9, int(goes.get("n") or 1) - 1)):
+        goes = None
+    if goes and no_room():
         goes = None
     live = {wait_key(h) for h in b["holds"]} | {wait_key(q) for q in b["queue"] if active(q)}
     for x in sorted(items, key=lambda x: (-LEVELS.index(x.get("level") or "normal"), x.get("time") or "")):
@@ -25142,11 +25212,19 @@ def _guard_tick(force, startup, cfg, own=False):
                     or tnow - float(st.get("resumed") or 0) < GUARD_RESUME_GAP_SECONDS)
         if need or resume_item(x, t):                   # (its marker unreadable right now: kept, tried again)
             keep.append(x)
+            if x["kind"] == "memory":                   # why it doesn't go on by itself, for the person
+                held = None if x.get("ask") and mode == "ask" or level == "normal" else \
+                    GUARD_NO_END if x.get("runaway") else GUARD_NO_ROOM if x in stuck and not guard_room(
+                        gm or {}, 1.25 if x.get("held") else 1.0) else None
+                if held != x.get("held"):
+                    x["held"], wrote = held, True
+                    marks.append((x, ("memory", x.get("why"), held)))
             continue
         if x["kind"] == "memory":
             st["resumed"] = tnow
         if x is goes:
-            st["last_pause"], st["alone_since"] = tnow, None    # it gets time to go on before the next pause
+            st["last_pause"], st["alone_since"] = tnow, None    # it gets time to go on before the next pause,
+            st["on_room"] = x["hold"]                   # but only while there is room
         marks.append((x, None))
         text = "resumed %s's %r (%s)" % (x["owner"], x["job"], "every job left was paused, so this one goes on"
                                          if x is goes else
@@ -25159,14 +25237,21 @@ def _guard_tick(force, startup, cfg, own=False):
                   **({"helped": mb > before} if mb is not None and before is not None else {}))
     fast = [h for h in holds if h["id"] not in paused and growth(h["id"])[1] >= RUNAWAY_PROCS]
     waited = tnow - float(st.get("last_pause") or 0) >= GUARD_EFFECT_SECONDS   # see what the last pause did first
+    # The last one running went on only because there was room (st["on_room"]). Without room it is paused whatever its size
+    # says: what a job takes then goes to swap, and its own size stops growing.
+    on = st.get("on_room") if level != "normal" and isinstance(st.get("on_room"), str) else None
+    over = [h for h in holds if {h["id"]} == runs and h["id"] == on and h["id"] not in guard_allowed()] if on else []
+    over = over if over and no_room() else []
+    st["on_room"] = on
     commit_only = commit_why(why)                       # pausing never lowers commit
-    if mode != "off" and holds and waited and (st["bucket"] >= GUARD_BUCKET_SECONDS or (
+    if mode != "off" and holds and (waited or over) and (over or st["bucket"] >= GUARD_BUCKET_SECONDS or (
             fast and level != "normal" and not commit_only)):
-        cands = [h for h in (fast or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
+        cands = [h for h in (fast or over or [h for h in holds if growth(h["id"])[0] > 0.05])   # pausing helps only a
                  if h["id"] not in paused and h["id"] not in guard_allowed()]            # job that grows
-        if paused and not fast and len(runs) < 2:
-            cands = []                                  # the last job still running: pausing it would leave only
-        if cands:                                       # paused jobs, and none would ever end and give memory back
+        spared = bool(cands and paused and not fast and not over and len(runs) < 2 and not no_room())
+        if spared:                                      # the last job still running, and room: pausing it would leave
+            st["on_room"], cands = cands[0]["id"], []   # only paused jobs, and none would end and give memory back
+        if cands:
             routed = intake_routing_on(cfg, pr)         # --pausable no: another job is paused first (still never
             v = guard_pick(cands, lambda h: growth(h["id"])[0], pr, routed)   # stopped); off: only written down
             if not routed:
@@ -25177,30 +25262,33 @@ def _guard_tick(force, startup, cfg, own=False):
             r, n = growth(v["id"])
             reason = "the computer was critically short of memory (%s) and this job %s" % (
                 why or "its processes multiplied", "added %d processes in a minute" % n if v in fast else
-                "was growing fastest (+%.1f GB a minute)" % r if r > 0.05 else "had the lowest priority")
+                "was growing fastest (+%.1f GB a minute)" % r if r > 0.05 else "went on until no room was left"
+                if over else "had the lowest priority")
             text = "pause %s's %r: %s" % (v.get("owner"), v.get("job"), reason)
             if obs:
                 audit("pause", text, done=False, owner=v.get("owner"), job=v.get("job"))
             else:
                 x = pause_job(v, t, "memory", reason, ask=mode == "ask", level=level_of(v, pr)[0],
-                              record=lambda x: write_json(person_path("paused.json"), {"items": keep + [x]}))
+                              record=lambda x: write_paused(keep + [x]))
                 wrote = True
                 if x:
                     n = st.setdefault("pauses", {})
                     n[v["id"]] = x["n"] = int(n.get(v["id"]) or 0) + 1       # paused again: it waits longer to resume
                     if v in fast:
-                        x["runaway"] = True             # of several paused jobs, never the first to go on
+                        x["runaway"] = True             # it never goes on by itself while memory is short
+                        x["held"] = GUARD_NO_END if mode != "ask" else None
                     st["pauses"] = {k: c for k, c in n.items() if k in {h["id"] for h in b["holds"]}}
-                    st["last_pause"] = tnow
+                    st["last_pause"], st["on_room"] = tnow, None
                     keep.append(x)
-                    marks.append((x, ("memory", reason)))
+                    marks.append((x, ("memory", reason, x.get("held"))))
                     audit("pause", text, owner=v.get("owner"), job=v.get("job"), ticket=v.get("ticket"))
                     mb, pressure = avail_mb()
                     x["avail_mb0"] = mb
                     log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason,
                               avail_mb=mb, pressure=pressure)
                     notify("Paused %s's job %s (not stopped): memory was critically short. %s" % (
-                        v.get("owner"), v.get("job"), "It resumes by itself." if mode != "ask" else
+                        v.get("owner"), v.get("job"), "It resumes by itself%s." % (
+                            " once memory is back to normal" if v in fast else "") if mode != "ask" else
                         "Run `studio_lock guard resume %s` or `guard stop %s`." % (v["id"], v["id"])))
         st["bucket"] = 0.0
     if level != "normal" and mode != "off" and t:
@@ -25212,7 +25300,7 @@ def _guard_tick(force, startup, cfg, own=False):
     elif level == "normal":
         st.pop("relief_cpu", None)
     if wrote or keep != items or d.get("items") != keep:
-        write_json(person_path("paused.json"), {"items": keep})
+        write_paused(keep)
     write_json(person_path("guard.json"), st)
     return st, marks
 
@@ -25272,17 +25360,20 @@ def mark_paused(marks):
     """Show pauses and resumes on the bookings (so status and other agents see them) and in tickets."""
     if not marks:
         return
-    by = {x["hold"]: v for x, v in marks}
-    owed = {x["hold"]: x.get("for") for x, v in marks if v and v[0] == "priority" and x.get("for")}
     try:
         with BoardLock(wait=10):
-            b = load_board()
+            b, over = load_board(), set(pauses_over())
+            marks = [(x, v) for x, v in marks if not v or pause_key(x) not in over]   # resumed since the guard looked:
+            by = {x["hold"]: v for x, v in marks}                                     # never marked paused again
+            owed = {x["hold"]: x.get("for") for x, v in marks if v and v[0] == "priority" and x.get("for")}
             for h in b["holds"]:
                 if h.get("id") in by:
-                    for k in ("paused", "paused_why", "paused_for"):
+                    for k in ("paused", "paused_why", "paused_for", "paused_held"):
                         h.pop(k, None)
                     if by[h["id"]]:
                         h.update(paused=by[h["id"]][0], paused_why=by[h["id"]][1])
+                        if by[h["id"]][2:] and by[h["id"]][2]:
+                            h["paused_held"] = by[h["id"]][2]
                     if owed.get(h["id"]):
                         h["paused_for"] = owed[h["id"]]
             save_board(b)
@@ -25291,7 +25382,7 @@ def mark_paused(marks):
     for x, v in marks:
         t = read_ticket(x["ticket"]) if x.get("ticket") else None
         if t and t.get("state") == "running":
-            t["paused"] = v[1] if v else None
+            t["paused"], t["paused_held"] = v[1] if v else None, v[2] if v and v[2:] else None
             save_ticket(t)
 
 
@@ -25299,7 +25390,9 @@ def paused_items(d=None):
     """The guard's paused list: only well-formed entries (a broken or forged file never crashes a look)."""
     d = _read_json(person_path("paused.json"), {}) if d is None else d
     items = (d or {}).get("items")
-    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    items = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    over = set(pauses_over()) if items else ()
+    return [x for x in items if pause_key(x) not in over]
 
 
 def paused_item(hold_id):
@@ -25326,7 +25419,7 @@ def guard_status():
     fresh = 0 <= time.time() - (_num(st.get("t")) or 0.0) <= 30
     return {"mode": setting("guard"), "level": st.get("level") if fresh else None,
             "why": st.get("why") if fresh else None, "growing": st.get("growing") if fresh else None,
-            "paused": [{x: i.get(x) for x in ("hold", "owner", "job", "ticket", "kind", "why", "ask", "time")}
+            "paused": [{x: i.get(x) for x in ("hold", "owner", "job", "ticket", "kind", "why", "ask", "time", "held")}
                        for i in paused_items()]}
 
 
@@ -25336,9 +25429,10 @@ def guard_command(a):
         print("studio_lock: memory guard %s; memory %s%s." % (g["mode"], g["level"] or "not looked at lately",
                                                               " (%s)" % g["why"] if g["why"] else ""))
         for x in g["paused"]:
-            print("  paused  %s %r since %s: %s%s" % (x["owner"], x["job"], (x["time"] or "")[11:16], x["why"],
+            print("  paused  %s %r since %s: %s%s%s" % (x["owner"], x["job"], (x["time"] or "")[11:16], x["why"],
+                                                      ". " + x["held"] if x.get("held") else "",
                                                       " (waiting for you: guard resume|stop|allow %s)" % x["hold"]
-                                                      if x["ask"] else ""))
+                                                      if x["ask"] or x.get("held") else ""))
         return 0
     if a.action in ("auto", "ask", "off"):
         return setting_command("guard", a.action)
@@ -27888,7 +27982,10 @@ def _small_json(p, what):
             d = json.loads(text)
         except (ValueError, RecursionError, MemoryError):
             d = None
-        got = _OUTSIDE_READ[p] = (what, d if isinstance(d, dict) else None)
+        got = (what, d if isinstance(d, dict) else None)
+        _OUTSIDE_READ.pop(p, None)
+        if time.time() - os.stat(p).st_mtime > 2:       # remembered only once it is older than any clock's tick: another
+            _OUTSIDE_READ[p] = got                      # write in the same tick would look like the same file
     return got[1]
 
 
@@ -37381,7 +37478,7 @@ function tag(j, waiting) {
   if (waiting) { meta.append(el("span", "when", "waiting " + mins(j.minutes))); li.append(meta, el("p", "d", whyText(j))); return li; }
   const left = (j.expected_minutes || 0) - j.minutes;
   meta.append(el("span", "when", left >= 0 ? "about " + mins(left) + " left" : mins(-left) + " past its estimate"));
-  if (j.paused) meta.append(el("span", "bad", "paused, not stopped: " + (j.paused_why || "")));
+  if (j.paused) meta.append(el("span", "bad", "paused, not stopped: " + (j.paused_why || "") + (j.paused_held ? ". " + j.paused_held : "")));
   if (j.likely_stuck) meta.append(el("span", "bad", "likely stuck (Studio Lock never stops it)"));
   const t = el("div", "time"), i = el("i");
   i.style.width = Math.min(100, 100 * j.minutes / Math.max(1, j.expected_minutes || 1)) + "%";
@@ -37669,7 +37766,7 @@ async function loadRules(force) {
   const m = $("rules-msg"), lv = d.levels.map((x) => [x, cap(x)]);
   $("rules-paused").replaceChildren(...d.paused.map((x) => {
     const box = el("div", "paused"), b = el("div", "btns");
-    box.append(el("span", null, "Paused by the memory guard: " + x.owner + "'s " + x.job + (x.why ? " (" + x.why + ")" : "") + "."));
+    box.append(el("span", null, "Paused by the memory guard: " + x.owner + "'s " + x.job + (x.why ? " (" + x.why + ")" : "") + "." + (x.held ? " " + x.held + "." : "")));
     for (const [op, t, tip] of [["resume", "Resume", "Let it carry on now."], ["allow", "Always allow", "Resume it and never pause it again."], ["stop", "Stop it", "End this job for good."]]) {
       const k = el("button", null, t); k.type = "button"; k.dataset.tip = tip;
       k.addEventListener("click", () => {   /* Stop ends the job for good: a second click, on the button itself, says so */
