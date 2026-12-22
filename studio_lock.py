@@ -25426,8 +25426,12 @@ def break_glass(confirmed=None):
     before = (prev or {}).get("mode_before") or mode_now()
     if before.get("by") == "break the glass":
         before = {"mode": "normal", "set": None, "until": None}
-    write_json(person_path("lockdown.json"), {"since": (prev or {}).get("since") or iso(), "by": "the person",
-                                              "mode_before": before})
+    open_ = ""
+    try:
+        write_json(person_path("lockdown.json"), {"since": (prev or {}).get("since") or iso(), "by": "the person",
+                                                  "mode_before": before})
+    except OSError as e:                                # what runs is stopped all the same
+        open_ = "" if prev else "%s: %s" % (person_path("lockdown.json"), e.strerror or type(e).__name__)
     failed = []
     set_mode("paused", by="break the glass", failed=failed)     # v3 and the kit honor this; v4 reads lockdown.json
     t = {}
@@ -25459,7 +25463,7 @@ def break_glass(confirmed=None):
         try:
             with BoardLock(person_path("guard.lock"), wait=90):
                 write_json(person_path("paused.json"), {"items": []})
-        except BoardError:
+        except (BoardError, OSError):
             pass                                        # the guard drops them by itself once their processes end
     for tk in live:
         if t or tk.get("state") == "waiting":           # a running one is stopped only once its processes are seen
@@ -25516,17 +25520,22 @@ def break_glass(confirmed=None):
               "break-glass` again in a moment." % ", ".join("%s's %r" % (shown_owner(h.get("owner")), h.get("job"))
                                                             for h in wsl[:8]))
     for p, e in failed:
-        print("studio_lock: the switch in %s couldn't be written (%s); Studio Lock 4 is still locked down, but "
-              "whatever reads only that file doesn't see the pause." % (p, e))
+        print("studio_lock: the switch in %s couldn't be written (%s)%s." % (p, e, "" if open_ else "; Studio Lock 4 is "
+              "still locked down, but whatever reads only that file doesn't see the pause"))
     if not owner_file():
         print("studio_lock: the internal kit's owner file isn't known here, so only Studio Lock 3 and 4 see the "
               "pause. If you use the kit, run this once from a shell where STUDIO_LOCK_OWNER_FILE is set.")
     left = [h for h in keep if h.get("via") == "claim" and not h.get("stand_in")]
-    print("studio_lock: *crash* Glass broken. Stopped %d job%s, cleared %d waiting, and nothing new starts.%s The "
-          "computer is all yours. When you're ready: `studio_lock restore`." % (
-              len(stopped), "" if len(stopped) == 1 else "s", cleared,
+    print("studio_lock: *crash* Glass broken. Stopped %d job%s, cleared %d waiting%s.%s%s" % (
+              len(stopped), "" if len(stopped) == 1 else "s", cleared, "" if open_ else ", and nothing new starts",
               " Left alone (not started by Studio Lock): %s." % ", ".join(
-                  "%s's %r" % (shown_owner(h.get("owner")), h.get("job")) for h in left[:5]) if left else ""))
+                  "%s's %r" % (shown_owner(h.get("owner")), h.get("job")) for h in left[:5]) if left else "",
+              "" if open_ else " The computer is all yours. When you're ready: `studio_lock restore`."))
+    if open_:
+        print("studio_lock: But new jobs can still start: the lockdown couldn't be written (%s)." % open_)
+        if still:
+            print("studio_lock: And the direct connection over the internet: %s" % still)
+        return 1
     if still:                                           # (while the glass is broken nothing answers, whatever the files say)
         print("studio_lock: But the direct connection over the internet couldn't be turned off for good, so only the "
               "broken glass keeps it closed now. %s" % still)
@@ -27842,7 +27851,8 @@ def _outside_ended(x):
     when that can't be told."""
     for p in _outside_over_paths():
         try:
-            if x["id"] in (_outside_over(p) or ()):
+            ids = _outside_over(p)
+            if ids is None or x["id"] in ids:           # (a damaged list ends every turn-on there was)
                 return True
         except Exception:
             pass

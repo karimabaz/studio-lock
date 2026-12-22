@@ -954,6 +954,21 @@ class OneWayIsEnough(DirectBase):
             sl.phone_outside_set(True, by="the test")
         self.seen_off()
 
+    def test_a_glass_that_cant_lock_down_still_stops_the_jobs_and_says_so(self):
+        self.on()
+        real = sl.write_json
+
+        def no(p, *a, **kw):
+            if os.path.basename(p) == "lockdown.json":
+                raise PermissionError(13, "Permission denied")
+            return real(p, *a, **kw)
+        with mock.patch.object(sl, "write_json", no):
+            code, said = self.glass()
+        self.assertEqual(code, 1)
+        self.assertRegex(said, "Glass broken. Stopped 0 jobs.*new jobs can still start")
+        self.assertNotIn("nothing new starts", said)
+        self.seen_off()
+
     def test_a_full_disk(self):
         self.on()
         def full(*a, **kw):
@@ -971,6 +986,14 @@ class OneWayIsEnough(DirectBase):
         self.assertEqual(sl.outside_turn_off("the test"), (True, ""))
         self.forget()
         self.assertFalse(sl.phone_outside())
+        os.chmod(d, 0o700)
+        self.seen_off()
+        self.on()
+        os.chmod(d, 0o500)
+        code, said = self.glass()                                        # it stops what runs, and says what it couldn't do
+        self.assertEqual(code, 1)
+        self.assertIn("new jobs can still start", said)
+        self.assertNotIn("nothing new starts", said)
         os.chmod(d, 0o700)
         self.seen_off()
 
