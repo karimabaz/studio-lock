@@ -16,8 +16,7 @@ reach you privately. Every report is credited in the changelog unless you ask us
   private networks only, unless you turn on the override, "Connect directly over the internet (owner's switch)": see
   "The owner's switch" below for what that exposes.
 - **No accounts, no cloud, no telemetry.** Studio Lock never starts a network connection, with one exception: only
-  while the owner's switch is on, it asks your own router (your computer's default gateway, nothing else) to let your
-  phone in. It has no B7 server to talk to and no relay, and looks nothing up on the internet.
+  while the owner's switch is on, it asks your own router, on your local network, to let your phone in. It has no B7 server to talk to and no relay, and looks nothing up on the internet.
 - **It never stops a job on its own**, and it never reads or stores agent tokens, API keys or model traffic. When a job
   doesn't say which model and effort it runs on, Studio Lock looks in the agent tool's own settings file (Codex's
   config.toml, Claude Code's settings.json, Antigravity CLI's settings.json) and keeps only those two fields; it never
@@ -177,13 +176,17 @@ browser isn't encrypted. Phone link (B7 Launcher) stays encrypted either way.
 **What it exposes while it is on**
 
 - Anyone on the internet who finds the address and port can try to connect.
-- In a phone's browser the page travels as plain HTTP. The networks between your phone and your computer (a cafe's Wi-Fi,
-  the mobile provider, the internet providers) can read what the page shows: project and job names, agents, times,
-  history. They can also copy that phone's key, or change the page on its way.
-- Someone with a copied key can do what that phone can, until you remove the phone: see the dashboard, reorder the
-  line, switch to "I'm using it" or "Pause new jobs", and remove that phone. They can't give agents more room, break the
-  glass, change settings, pair another phone, run anything or read files.
-- Your router gives out your home's public address to whoever you show the QR code to.
+- In a phone's browser the page travels as plain HTTP, over the internet and on your own local network alike. The networks
+  between your phone and your computer (a cafe's Wi-Fi, the mobile provider, the internet providers, anyone on your
+  own Wi-Fi) can read what the page shows, copy that phone's key, or change the page on its way.
+- Someone with a copied key **sees** what that phone sees: project and job names, which agents and models run, times, waits,
+  failures, recommendations and history, this computer's name, size and load. Folder paths (they name your user) are taken out on this connection.
+- Someone with a copied key **can** reorder the line, switch to "I'm using it" or "Pause new jobs" (your agents then wait until
+  you switch back at the computer), and remove that phone. They can't start a look at your disk, give agents more
+  room, break the glass, change settings, pair another phone, run anything or read files.
+- A copied key works until you remove that phone or turn the switch off. Turning it off ends every key that was paired over
+  this connection, for good; phones paired over Tailscale stay paired.
+- Your home's public address is in the QR code and the link.
 
 **What stays**
 
@@ -191,35 +194,53 @@ browser isn't encrypted. Phone link (B7 Launcher) stays encrypted either way.
   is never an open page without a key.
 - Before that key is checked nothing says what the program or its version is: a visitor gets a plain page that names
   nothing, errors without a server name, and no hint whether a code was close. A wrong code costs one look at a file and
-  is never written down, so guessing (256 random bits) or flooding doesn't use up your own phone's tries.
-- Only the exact public address and port, or this computer's own addresses, are accepted as the Host and the Origin:
-  never a name. A program on this computer is refused, as before, unless your router sends its request back in as if
-  it came from outside; it still has no key and no code.
-- Strangers share their own room: at most 32 browser connections without a key (8 per address), each closed after 10
-  seconds however slowly it sends; the oldest of the busiest address makes room. Phones with a key have 32 of their
-  own. Phone link keeps its limits (below), and takes at most 1,000 new connections in 10 seconds from
-  internet addresses no paired phone has used. A large enough flood can still fill your internet line.
-- Everything a phone sees is redacted, and what it may do is the same, on any network.
+  is never written down.
+- From outside, only the exact public address and port are accepted as the Host and the Origin, never a name, and a guessed
+  home address gets the same answer as any other wrong one. A program on this computer is refused, as before, unless
+  your router sends its request back in as if it came from outside; it still has no key and no code.
+- Strangers have shares, so they can't use up a phone's. For the browser page: 2 new connections a second for one address (30
+  at once), 4 times that for its whole block (an IPv4 /24; a home's IPv6 /48), 60 a second for all of them, 128 open at once,
+  each closed after 10 seconds however slowly it sends. For Phone link: 1 a second for one address (20 at once), 40 for all.
+  An address that showed a paired phone's key in the last week has a share of its own.
+- What a flood can still do: a phone on an address Studio Lock hasn't seen lately can be slowed or kept out by strangers
+  from very many networks at once. Above roughly 3,000 connections a second (measured on a test network) Studio Lock
+  answers no faster, to keep its own work to about a third of one core at a low priority, so phones wait or fail. And
+  enough traffic fills your internet line, which nothing on this computer can prevent.
 
 **Who can turn it on and off**
 
 - On: only you, with its own Yes in a Studio Lock box that names your page's two words. That Yes never comes with any other
   permission, and it also shows the first code. There is no command, setting, environment variable, config entry or MCP
   tool that turns it on, and a paired phone can't.
-- It is kept in phones.json, signed with person.key: a file that was edited, or whose signature or key is missing, reads as off.
-- Off: anyone, at once, on the page or with `studio_lock phone direct off`. Connections from outside are closed and the
-  router is asked to forget the port. Break the glass turns it off too, and Restore doesn't turn it back on.
-- On, off and a changed public address each leave one line in audit.jsonl, without the address.
+- Off: anyone, at once, on the page or with `studio_lock phone direct off`. It waits for nothing: a small marker file says
+  off before anything else is written. Connections from outside are closed and the router is asked to close the port; if it
+  doesn't confirm, the page and the command say so, with the time the port closes by itself. Break the glass and Undo setup
+  turn it off too, and Restore never turns it back on.
+- Each turn-on has its own random number, in phones.json (signed with person.key) and in that marker. It is on only while both
+  name the same one and the marker is the very file that was written then. An edited file, a missing key, or an old copy of either
+  or both files put back reads as off.
+- It belongs to the network you turned it on in (your router's hardware address, kept as a keyed hash). On any other network, a
+  laptop's for example, it stays "Not connected" and that router is never asked for anything. The same goes for a new router
+  at home: turn it off and on once.
+- On, off and a changed public address each leave one line in audit.jsonl, without the address. If Studio Lock ever sees it on
+  without a Yes in that log, it writes that down too.
+- **What a program running as you can still do:** the same-user limit above holds here too. A program made for it could read
+  person.key, sign a turn-on and write the marker itself, delete that audit line, or change studio_lock.py. It could also open a port on your
+  router with no help from Studio Lock at all. These checks stop accidents, honest agents, and old or edited files; they
+  are no wall against hostile software running as you.
 
 **What it asks your router**
 
-- Only while the switch is on, and only while a phone is paired or a code shows. It talks to your computer's default
-  gateway and to no other address: PCP (RFC 6887), then NAT-PMP (RFC 6886), then UPnP IGD, for one port each for the
-  browser page and Phone link; for a public IPv6 address, a PCP or UPnP opening. The UPnP search is sent to the
-  gateway alone, and an answer that points anywhere else is ignored.
-- The port is asked for 10 minutes at a time and renewed about every 5, so a crash leaves nothing open for long (up to
-  2 hours on a router that gives longer than asked). A router that opens ports only for good isn't used.
-- A port someone else has (another computer, a rule you made) is never changed or removed.
+- Only while the switch is on, on its own network, and only while a phone is paired or a code shows. PCP (RFC 6887), then NAT-PMP
+  (RFC 6886), both sent to your computer's default gateway alone. Then the standard UPnP search: sent to the gateway and
+  to 239.255.255.250, the group address every UPnP device on your local network hears (it says only that something looks
+  for a router). Only an answer from the gateway's own address that points back at the gateway is used; the rest is
+  dropped. For a public IPv6 address, a PCP or UPnP opening. To know the network, one empty packet may go to the gateway.
+- One port each for the browser page and Phone link, asked for 10 minutes at a time and renewed about every 5 (up to 2 hours
+  on a router that gives longer than asked; one that opens ports only for good isn't used). An ordinary stop of Studio
+  Lock closes them. After a crash they are closed at its next start, by `phone direct off`, or by the router when the time is up.
+- A port someone else has (another computer, a rule you made) is never changed or removed. A router that can't say whose a port
+  is gets no request at all.
 - Every answer is treated as hostile: size and time limits, each field checked, no XML document types or entities, no redirects.
 - The address must be really public. Behind a provider's shared address (carrier NAT) or a second router there is no
   way in; the page says "Not connected" and shows no code.
@@ -235,8 +256,9 @@ browser isn't encrypted. Phone link (B7 Launcher) stays encrypted either way.
 - On Windows, the firewall decides by program. If Python is already allowed (Phone link asks for the same), nothing new is
   asked. If not, Windows shows its own question the first time a phone listener opens, and allowing it may need an
   administrator; Studio Lock can't answer it and never asks for administrator rights. Windows 11 blocks that Python from
-  the moment its question opens until you allow it. If Python stays blocked, the page says "Not connected" and why, at
-  the next code or within minutes.
+  the moment its question opens until you allow it. While a rule blocks it on the kind of network you are on, the page says
+  "Not connected" and why, at the next code or within minutes. Windows ends background programs without telling them when you sign
+  out or shut down; the port then closes when its 10 minutes are up.
 
 ## Phone link
 

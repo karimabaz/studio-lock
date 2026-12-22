@@ -52,7 +52,7 @@ through the page, its API or the commands.
 | The Start menu entry (Applications, applications menu) | `setup` | Your rules and settings, Setup on this computer: Add, Fix or Remove | Granted |
 | The desktop icon | `setup` | Your rules and settings, Setup on this computer: Add, Fix or Remove | Granted |
 | Put back a missing icon or entry | `setup` | Overview, the line at the top: Put it back, or No thanks | None needed (only adds Studio Lock's own) |
-| Undo setup | `setup --undo` | Your rules and settings, Setup on this computer: Undo setup | The box, each time, naming the agent tools |
+| Undo setup | `setup --undo` | Your rules and settings, Setup on this computer: Undo setup | The box, each time, naming the agent tools; it closes this computer to phones too |
 | Link or unlink OpenClaw's plugin | `openclaw plugins install --link`, `enable`, `uninstall` | Your rules and settings, Setup on this computer (shown when setup made the plugin) | The box, each time, showing the commands |
 | A phone's browser | `phone web` | Overview, Your phone: Open on your phone (works on any Python 3.8 or newer) | The box, each time; fresh codes follow on that Yes while the panel is open |
 | Phone link (B7 Launcher) | `phone pair` | Overview, Your phone: Pair a phone (Python 3.13 or newer; an older one is told so before anything is asked) | The box, each time (the dashboard's terminal only where no box can open); fresh codes follow on that Yes while the panel is open |

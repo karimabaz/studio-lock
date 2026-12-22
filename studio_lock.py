@@ -4242,7 +4242,7 @@ MIRROR_APP = "Studio Lock v3"                         # the v2 sheet v3 and the 
 
 
 def legacy_sheet(p, mirror_ok=False):
-    """Who holds an older Studio Lock's sign-out sheet at path p (the kit's phone_lock.json, or v2's whole-PC
+    """Who holds an older Studio Lock's booking file at path p (the kit's phone_lock.json, or v2's whole-PC
     studio_lock.json), as text, or None. A sheet whose process is gone or that is an hour past its estimate is free,
     as the kit judges it. With mirror_ok, v3's own mirror of its bookings doesn't count (they're on the board)."""
     try:
@@ -4251,7 +4251,7 @@ def legacy_sheet(p, mirror_ok=False):
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        return "a sign-out sheet that is being written (%s)" % os.path.basename(p)
+        return "an older booking file that is being written (%s)" % os.path.basename(p)
     if not isinstance(s, dict) or (mirror_ok and (s.get("app") or s.get("game")) == MIRROR_APP):
         return None
     if s.get("machine", s.get("host")) in (None, socket.gethostname()) and not pid_alive(s.get("pid")):
@@ -11160,10 +11160,13 @@ def dashboard_server(cfg_path, port, token, person, phone=None, sessions=None, t
             if not strict:                              # (a stranger's broken connections never fill the log)
                 super().handle_error(request, client_address)
 
-        def service_actions(self):                      # about twice a second
-            if not self.open_:
+        looked = -1e9
+
+        def service_actions(self):                      # (called after every connection: looks a few times a second)
+            t = time.monotonic()
+            if not self.open_ or 0 <= t - self.looked < 0.25:
                 return
-            t, off = time.monotonic(), not phone_outside()
+            self.looked, off = t, not phone_outside()
             with self.open_lock:
                 late = [sk for sk, c in self.open_.items() if off or not c["key"] and
                         t - c["t"] > DASH_REMOTE_SECONDS]
@@ -26083,6 +26086,7 @@ class Strangers:
     else's flood uses up."""
     KNOWN = collections.OrderedDict()                   # address: when it last showed a key (all listeners of a process)
     KNOWN_SECONDS, KEEP = 7 * 86400, 256
+    REFUSED = (3000.0, 600)                             # refused connections a second (and at once) before it rests
     BLOCKS = {4: ((32, 1), (24, 4)), 6: ((64, 1), (56, 2), (48, 4))}   # (prefix, how many addresses' share it has)
 
     def __init__(self, each, total):
@@ -26123,8 +26127,27 @@ class Strangers:
         with self.lock:
             if self.known(ip):
                 return self.take("known " + phone_addr_key(ip), 10 * rate, 10 * burst, t)
-            return all(self.take(b, k * rate, k * burst, t) for b, k in self.blocks(ip)) and self.take(
-                "all", *(self.total + (t,)))
+            if all(self.take(b, k * rate, k * burst, t) for b, k in self.blocks(ip)) and self.take(
+                    "all", *(self.total + (t,))):
+                return True
+            rest = not self.take("refused", *(self.REFUSED + (t,)))
+        if rest:                                        # even saying no has a price: the rest wait in the system's queue
+            time.sleep(0.005)
+        return False
+
+
+def low_priority_thread():
+    """This thread gives way to everything the person and the agents run (where the system has priorities for threads)."""
+    try:
+        if IS_WIN:
+            import ctypes
+            k = ctypes.WinDLL("kernel32")
+            k.GetCurrentThread.restype = ctypes.c_void_p
+            k.SetThreadPriority(ctypes.c_void_p(k.GetCurrentThread()), -2)      # THREAD_PRIORITY_LOWEST
+        elif sys.platform.startswith("linux"):
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+    except (OSError, AttributeError, ValueError):
+        pass
 
 
 def phone_peer_ok(ip, nets):
@@ -28973,7 +28996,11 @@ class PhoneWeb:
         srv = dashboard_server(self.cfg_path, self.port, secrets.token_urlsafe(24), {"on": False},
                                remote={"addr": addr, "outside": outside},
                                touch=lambda sid: self.touch and self.touch(sid))
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        def serve():
+            if outside:
+                low_priority_thread()
+            srv.serve_forever()
+        threading.Thread(target=serve, daemon=True).start()
         log_event("phone", action="web_listening", by=self.by, port=self.port)
         return srv
 

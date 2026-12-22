@@ -136,8 +136,8 @@ starts the background service for your login only and adds the shortcuts. `setup
 Your phone's browser can open the same page over your own Tailscale network, at home or away ("Open on your phone").
 Phones reach Studio Lock on private networks only, unless you turn on the override: "Connect directly over the internet
 (owner's switch)" is off by default, and we advise using something like Tailscale instead, because a direct connection
-from your phone's browser isn't encrypted. Only while that switch is on does Studio Lock talk to your router (and to nothing
-else) to let your phone in; [SECURITY.md](SECURITY.md) says what it exposes.
+from your phone's browser isn't encrypted. Only while that switch is on does Studio Lock ask your router, on your local
+network, to let your phone in; [SECURITY.md](SECURITY.md) says what it exposes.
 Take your time with the code: while its panel is open, a fresh one appears before the old one ends. Where no box
 can open (a computer with no desktop session: a headless machine, or only SSH), the page says so and shows the command
 to run instead. More in [DASHBOARD.md](DASHBOARD.md).
@@ -168,8 +168,8 @@ will show the days after the fixes.
 [Open an issue](https://github.com/karimabaz/studio-lock/issues/new) with your system, chip, memory size, Python
 version, which agents you ran, the output of `studio_lock.py selftest`, and what happened: a job that waited when it
 shouldn't have, one that didn't wait when it should, anything confusing. Not tried at all yet: real Mac and Linux
-machines, and the phone's browser link through a Windows firewall. Studio Lock never sends anything anywhere, so read
-anything you paste first. Want to hear when version 4 is final? Join the list at
+machines, and the phone's browser link through a Windows firewall. Studio Lock never sends this anywhere by itself, so
+read anything you paste first. Want to hear when version 4 is final? Join the list at
 **[b7collective.com/studio-lock](https://b7collective.com/studio-lock)**.
 
 ## The rules to give your agents

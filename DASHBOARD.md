@@ -128,7 +128,7 @@ Choices saved before the four tabs get their new names by themselves):
   applications menu) and the desktop icon exist, with Add or Remove, or Fix when Python or `studio_lock.py` moved. Remove
   takes only what is exactly Studio Lock's own. It also names the agent tools Studio Lock is set up for, with **Undo
   setup** (the same exact undo as `setup --undo`: it takes out Studio Lock's own text, the shortcuts and the background
-  service, and writes what it did to `setup-undo.log`), and links or unlinks OpenClaw's plugin when setup made it. Undo
+  service, closes this computer to phones, and writes what it did to `setup-undo.log`), and links or unlinks OpenClaw's plugin when setup made it. Undo
   and OpenClaw each ask their own Studio Lock box every time. Going back to Studio Lock 3 stays in a terminal
   (docs/UPGRADE.md): this page is served by the very file that would be replaced.
   docs/GUI-COVERAGE.md lists every action of yours and where it is.
@@ -168,7 +168,7 @@ Choices saved before the four tabs get their new names by themselves):
   instead, because a direct connection from your phone's browser isn't encrypted. Turning it on asks one Yes in a Studio
   Lock box; Studio Lock then asks your router for a way in by itself and the code to scan appears, with nothing to set up. After that,
   "Open on your phone" and "Pair a phone" show codes that work from anywhere. If your connection doesn't allow it, the
-  switch says "Not connected" and no code shows. Off works at once. What it exposes: [SECURITY.md](SECURITY.md), "The owner's switch".
+  switch says "Not connected" and no code shows; the same on any network but the one you turned it on in. Off works at once and ends the phones paired this way. What it exposes: [SECURITY.md](SECURITY.md), "The owner's switch".
 - **Phone link:** off, or on with how many phones are paired. It needs Python 3.13 or newer: on an older one the page says
   so at once, asks nothing, and points to "Open on your phone". "Pair a phone" opens a Studio Lock box on your screen
   that names the two words the page shows (for example "blue owl"), so you can tell which page asked. Only after Yes
@@ -178,7 +178,8 @@ Choices saved before the four tabs get their new names by themselves):
   the page says "Paired: NAME, just now", with "Not my phone? Forget it" to undo it. Two requests to pair at once
   cancel both; start again.
 
-**Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
+**Privacy and safety.** Your computer's own page listens only on this computer (127.0.0.1); phones you pair get a page of their
+own, on a listener of its own (SECURITY.md, "A phone's browser"). The computer's page refuses requests addressed to any other
 name, and every address needs the page's key: a fresh secret per page, in the address the dashboard prints
 (`http://127.0.0.1:8765/?t=KEY`), sent by the page as the `x-studio-token` header on every request, plus an origin
 check on the switch. So other websites you visit can neither read it nor flip it. The key is kept only in
@@ -211,14 +212,14 @@ an agent running as you, which can edit your files. These checks keep honest age
 visible in the History tab and `audit.jsonl`; they are not a wall against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
-Nothing sent anywhere, except to your own router while the owner's switch is on. The page listens only on this computer (127.0.0.1), from when someone asks for it while Studio
+Nothing is sent anywhere by itself, except to your own router while the owner's switch is on. The computer's own page listens only on this computer (127.0.0.1), from when someone asks for it while Studio
 Lock runs (or until unused for the time you chose in Customize); the background service opens no port of its own, except one: once you pair a phone's browser
 ("Open on your phone"), the service or the page also serves the page on this computer's private Tailscale address
 only (unless you turn on the override, the owner's switch), port 47824, to paired phones only (each request needs that phone's key; see SECURITY.md). Turn on Phone
-link to see Studio Lock in B7 Launcher: encrypted, on your own network, and only with phones you pair. While the
+link to see Studio Lock in B7 Launcher: encrypted, on your own network (and over the internet while the override is on), and only with phones you pair. While the
 dashboard or the service runs it also answers paired phones (on port 47823, only from your own network's addresses
 unless you turn on the override);
-with Phone link off nothing listens but the page itself, and only while it is open.
+with Phone link off, the switch off and no phone's browser paired, nothing listens but the page itself, and only while it is open.
 The phone protocol is in [PHONE-LINK.md](PHONE-LINK.md).
 
 ## The data

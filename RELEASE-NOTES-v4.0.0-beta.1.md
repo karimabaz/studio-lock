@@ -109,7 +109,8 @@ when you close the panel, leave the page or a phone pairs.
 It is your computer, so there is also an owner's switch: "Connect directly over the internet". It is off by default. We
 advise using something like Tailscale instead, because a direct connection from your phone's browser isn't encrypted. Turn
 it on, click Yes, and the code appears: Studio Lock asks your router for the way in by itself. If your connection doesn't
-allow it, the page says so. SECURITY.md says what it exposes. No real router was part of our tests, only stand-ins, so
+allow it, the page says so. SECURITY.md says what it exposes. Turning it off ends the phones paired that way, and on another
+network it stays "Not connected". We tested it with real router software on a test network, but not with a router from a shop, so
 please tell us how yours does.
 
 If the desktop icon or the Start menu entry goes missing, one line on the Overview offers to put it back.
@@ -304,8 +305,8 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
 - what you saw: a job that waited when it shouldn't have, one that didn't wait when it should, anything that was slow
   or confusing, and anything that went wrong moving over or going back
 
-A bench share file (`studio_lock bench`, then `bench --export`) helps if you made one. Studio Lock never sends anything
-anywhere, so read anything you paste first and share only what you're comfortable sharing.
+A bench share file (`studio_lock bench`, then `bench --export`) helps if you made one. Studio Lock never sends it
+anywhere by itself, so read anything you paste first and share only what you're comfortable sharing.
 
 ## Privacy
 

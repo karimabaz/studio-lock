@@ -312,12 +312,14 @@ by itself.
 "Connect directly over the internet (owner's switch)", under Your phone on the dashboard, is off by default and only the
 person turns it on, with its own Yes in a Studio Lock box. We advise using something like Tailscale instead. While it is on:
 
-- Studio Lock asks the router for TCP port `p` (PCP, NAT-PMP or UPnP, 10 minutes at a time, renewed) and puts the public address
+- Studio Lock asks the router for TCP port `p` (PCP, NAT-PMP or UPnP, 10 minutes at a time, renewed, closed again on an ordinary stop) and puts the public address
   last in `h`. If the router can't give exactly that port, or has no public address, `h` is as always.
 - Connections from outside the networks above get as far as the TLS handshake. Everything here stays: a paired phone's key,
   codes that work once, the limits, revocation. Discovery probes from outside are never answered.
 - Turning it off closes outside connections at once, without "revoked": the phone keeps its key and connects again
   from a private network.
+- It works on the network it was turned on in; on another one, outside connections are refused as if it were off.
+- Internet addresses no paired phone used in the last week share a budget: 1 new connection a second each (20 at once), 40 in all.
 - A changed public address isn't told to paired phones. They still connect at home and by Tailscale.
 
 What it exposes is in [SECURITY.md](SECURITY.md), "The owner's switch".
