@@ -1,4 +1,4 @@
-"""Temporary (removed before this branch is done): where does a ticket's runner go on real Windows? Starts a ticket from
+"""Temporary (will be removed before this branch is done): where does a ticket's runner go on real Windows? Starts a ticket from
 shells that end their children in different ways and says what became of the runner and of the job."""
 import ctypes, glob, json, os, shutil, subprocess, sys, tempfile, threading, time
 from ctypes import wintypes as W
