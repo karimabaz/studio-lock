@@ -99,7 +99,7 @@ Windows jobs run in the "below normal" class, which this change doesn't touch; i
   is no room for any job to go on, it now holds all of them on purpose, in the build with the cores change. So the rule
   now compares with the paired "before" run, and adds that no job may still be paused at the cutoff. The build before
   the change has the older guard. The other safety rules are as they were.
-- **December 22, 2026, 15:25 UTC, before any measured run of parts 1, 2 or 3: `ab.py report` gives part 3's safety verdict
+- **December 22, 2026, 15:11 UTC, before any measured run of parts 1, 2 or 3: `ab.py report` gives part 3's safety verdict
   for part 3 only,** as this page always said. It gave it for every part. That was noticed when the first version's part 1
   runs were filed: it called them not safe because one timing-sensitive Vue test, which also fails with no scheduler,
   failed in more of its runs than in the runs they pair with. Failed jobs, kills and swap are still listed for every run
