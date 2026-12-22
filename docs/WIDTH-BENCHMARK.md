@@ -80,7 +80,7 @@ Windows jobs run in the "below normal" class, which this change doesn't touch; i
 
 - **December 22, 2026: a first version of the change was measured in part 1 and taken back.** An independent review found
   it unsafe for memory ([CORES.md](CORES.md)). Its part 1 runs (three runners, commit `984ef4f`) are kept and labeled as
-  the first version; they say nothing about the version being released. Its parts 2 and 3 were planned, never started and
+  the first version, in [numbers/width/first-version/](../numbers/width/first-version/README.md); they say nothing about the version being released. Its parts 2 and 3 were planned, never started and
   are replaced by the ones above. What changed in the plan: warm runs were added to both, and part 3's jobs were replaced,
   because replays showed the first ones could not have brought out the first version's own memory trouble.
 - **December 22, 2026: the first priority check on Windows measured the wrong thing and is run again.** The program that
@@ -99,6 +99,11 @@ Windows jobs run in the "below normal" class, which this change doesn't touch; i
   is no room for any job to go on, it now holds all of them on purpose, in the build with the cores change. So the rule
   now compares with the paired "before" run, and adds that no job may still be paused at the cutoff. The build before
   the change has the older guard. The other safety rules are as they were.
+- **December 22, 2026, 15:25 UTC, before any measured run of parts 1, 2 or 3: `ab.py report` gives part 3's safety verdict
+  for part 3 only,** as this page always said. It gave it for every part. That was noticed when the first version's part 1
+  runs were filed: it called them not safe because one timing-sensitive Vue test, which also fails with no scheduler,
+  failed in more of its runs than in the runs they pair with. Failed jobs, kills and swap are still listed for every run
+  of every part.
 - **December 22, 2026: one look at part 2's jobs before it was measured.** To test the harness, part 2's jobs ran on a
   2-core cloud workspace that other work was disturbing: the first version finished in 774 s and the build before it in
   796 s, one run each; then it was stopped. No job or rule of part 2 was changed because of it, and it isn't in the

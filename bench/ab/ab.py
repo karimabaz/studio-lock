@@ -773,7 +773,7 @@ def report(d):
         t += ["## The cores change against Studio Lock before it, pair by pair", ""]
         for a, ms in s["against_before"].items():
             table(a, ms)
-    unsafe = safety(files)
+    unsafe = safety(files) if W["name"] == "studio-lock-memory" else None     # part 3's rule, for part 3
     if unsafe is not None:
         s["unsafe"] = unsafe
         t += ["## Is the cores change safe for memory?", "", "By the rule fixed before these runs: **%s**" % (
