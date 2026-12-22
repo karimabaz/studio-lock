@@ -215,7 +215,9 @@ Codex, Antigravity, Hermes or OpenClaw yet.
   `exec`) hands the command to the same route hook through Python. Plus a skill in
   `~/.openclaw/skills/studio-lock/SKILL.md` (instructions only: the agent may still forget).
 - **Turning it on is OpenClaw's step:** OpenClaw's config (`openclaw.json`) is JSON5, which setup never edits, and
-  OpenClaw manages its plugins itself. Run:
+  OpenClaw manages its plugins itself. On the dashboard, "Setup on this computer" has a Link button: after Yes in a
+  Studio Lock box it runs these two commands for you, accepts nothing else, and shows what OpenClaw says if it refuses.
+  Or run them yourself:
 
   ```
   openclaw plugins install --link ~/.openclaw/studio-lock --force
@@ -231,7 +233,7 @@ Codex, Antigravity, Hermes or OpenClaw yet.
   runtime is active, which the plugin can't see; if your OpenClaw agents run in a Docker sandbox, leave the plugin
   unlinked.
 - **Undo:** `studio_lock setup --undo --tool openclaw` removes the files; then `openclaw plugins uninstall studio-lock`
-  (setup reminds you).
+  (setup reminds you). Unlink on the dashboard does the second step; Undo setup there does both when the page linked it.
 - **Sources:** [docs.openclaw.ai/plugins/hooks](https://docs.openclaw.ai/plugins/hooks),
   [tool policy](https://docs.openclaw.ai/plugins/hooks/tool-policy), [exec tool](https://docs.openclaw.ai/tools/exec),
   [plugins](https://docs.openclaw.ai/tools/plugin), [bundles](https://docs.openclaw.ai/plugins/bundles) (Claude-style

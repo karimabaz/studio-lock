@@ -3,8 +3,8 @@
 `studio_lock bench` measures what Studio Lock changes on one computer. It runs the same fixed mock workload in each
 round without Studio Lock and with it (once with you simulated away, once at the desk), and saves the numbers and a
 result card you can screenshot and share. You never have to turn Studio Lock off for your real agents: the bench
-brings its own. The "Studio Lock bench" shortcut (added by setup) runs it in a window of its own, asks your word
-there, opens the card when it is done, and waits for Enter before it closes.
+brings its own. The "Studio Lock bench" shortcut (added by setup) runs it in a window of its own after your Yes in a
+Studio Lock box, opens the card when it is done, and waits for Enter before it closes.
 
 ```
 python studio_lock.py bench --dry-run         the plan and a time estimate; runs nothing
@@ -37,7 +37,8 @@ below).
   then again every 4 seconds, as the background service's turn pass does. When booked it starts below normal
   priority with the worker count Studio Lock's right-sizing gives, as `studio_lock run` starts a job. This is Studio
   Lock's own booking, line, planner and right-sizing code with its real default rules (never slower, Dec 17, 2026):
-  no cores kept aside, every core spread over the running jobs; a job waits only when starting it would leave
+  no cores kept aside, every job gets every core and the operating system shares them (since Dec 22, 2026; before,
+  the cores were divided by the running jobs: [docs/CORES.md](docs/CORES.md)); a job waits only when starting it would leave
   memory or the commit limit below the floor (10% of the memory or 4 GB, the larger, plus a spike margin), or, with
   you at the desk, while the processor or disk has been saturated for 10 seconds.
 - **You away and at the desk.** The with arm runs twice per round: once with the person simulated away and once at

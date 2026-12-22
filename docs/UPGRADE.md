@@ -94,10 +94,11 @@ The version starts with `4.0.0`. `status` shows what runs and waits, including j
 
 `setup` tells the agent tools on this computer about Studio Lock (a skill, instructions, and for Claude Code, Codex,
 Antigravity, Hermes Agent and OpenClaw a route hook that sends their heavy commands through Studio Lock; see
-[HOOKS.md](HOOKS.md)), installs the background service for your login only (no administrator), and adds a "Studio
-Lock" shortcut. It shows every change first and prints how to undo it. Run it from your home folder, not from the
-folder that holds `studio_lock.py`. If you set `STUDIO_LOCK_V4_OWNERS`, set it before setup, so the background service
-gets the setting too.
+[HOOKS.md](HOOKS.md)), installs the background service for your login only (no administrator), and adds the "Studio
+Lock", "Studio Lock reorder" and "Studio Lock bench" shortcuts and a "Studio Lock" icon on your desktop. It shows every change first and prints how to undo
+it. Run it from your home folder, not from the folder that holds `studio_lock.py`: from there, setup doesn't let
+Codex's sandbox or Claude Code's sandbox write Studio Lock's folder. If you set `STUDIO_LOCK_V4_OWNERS`, set it before
+setup, so the background service gets the setting too.
 
 Mac and Linux:
 
@@ -115,6 +116,13 @@ python C:\StudioLock\studio_lock.py setup --dry-run
 python C:\StudioLock\studio_lock.py setup
 ```
 
+Without a terminal, double-clicking `studio_lock.py` does the same setup after you click Yes in the Studio Lock box,
+then opens the dashboard. It lets Codex's and Claude Code's sandboxes write Studio Lock's folder too, wherever you opened
+it from, unless `studio_lock.py` sits inside a git project or a folder agents work in.
+
+If you only copied the file into place and never ran setup, there is no Start menu entry or desktop icon. Open the
+dashboard, then "Your rules and settings", "Setup on this computer", and click Add for each.
+
 The Studio Lock 3 rules you already gave your agents can stay; they keep working. [SETUP.md](SETUP.md) says what setup
 writes for each tool.
 
@@ -126,7 +134,8 @@ writes for each tool.
   there is room. Studio Lock 3 never reloads its file.
 - **The next command any agent runs** is version 4. It accepts Studio Lock 3's command lines.
 - **A Studio Lock 3 dashboard** that is already open keeps running Studio Lock 3 until you close it. Close it and open
-  version 4's: `python3 ~/studio-lock/studio_lock.py dashboard --open`.
+  version 4's: click **Studio Lock** in your Start menu, Applications or applications menu (after step 4), or run
+  `python3 ~/studio-lock/studio_lock.py dashboard --open`.
 
 ## Going back to Studio Lock 3
 
@@ -144,7 +153,8 @@ running. Do those, then run `revert-check` again.
 ### 2. Undo setup, while version 4 is still the file
 
 Only if you ran setup. It takes out only Studio Lock's own text from each file, the background service and the
-shortcuts, and leaves everything else as it was:
+shortcuts, and leaves everything else as it was. On the dashboard, click **Undo setup** under "Setup on this computer"
+(in "Your rules and settings"), or run:
 
 ```
 python3 ~/studio-lock/studio_lock.py setup --undo
@@ -211,8 +221,9 @@ files if you want nothing left.
 
 Do steps 2 and 3 again. Then look at the mode in `status`. Version 4 keeps its own copy of your switch and obeys the
 stricter of its copy and Studio Lock 3's, so if you set "I'm using it" on version 4 and switched back to normal on
-Studio Lock 3, version 4 may still say `using` until that time runs out. To end it now, run this from your own
-terminal (not from an agent; only you may loosen the switch):
+Studio Lock 3, version 4 may still say `using` until that time runs out. To end it now, click "Share it" at the top
+of the dashboard and click Yes in the Studio Lock box on your screen. Or run this from your own terminal (not from an
+agent; only you may loosen the switch), and type the word it asks for:
 
 ```
 python3 ~/studio-lock/studio_lock.py mode normal

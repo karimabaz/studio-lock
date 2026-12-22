@@ -37,7 +37,7 @@ class NeverSlower(Base):
         sl.write_json(os.path.join(self.home, "board.json"), {"version": 3, "holds": holds, "queue": list(queue),
                                                               "down": {}})
 
-    def test_away_with_plenty_of_memory_every_heavy_job_starts_at_once_and_the_widths_fill_the_cores(self):
+    def test_away_with_plenty_of_memory_every_heavy_job_starts_at_once_with_every_core(self):
         busy = self.v4(STUDIO_LOCK_FAKE_LIVE="cpu=100,avail=40,gpu=0")     # a saturated processor, nobody here
         for i in range(4):
             code, out = self.claim("agent-%d" % i, "build %d" % i, "--type", "build", "--cpu", "12", "--mem", "4",
@@ -48,12 +48,9 @@ class NeverSlower(Base):
         holds = self.board()["holds"]
         self.assertEqual(len(holds), 4)
         widths = [sl.job_width({}, h)["n"] for h in holds]
-        self.assertEqual(widths, [4, 4, 4, 4])                          # 16 cores over 4 jobs: none kept aside
-        self.assertEqual(sum(widths), 16)
-        alone = sl.job_width({}, {"owner": "x"})
-        self.assertEqual((alone["of"], alone["n"]), (16, 4))
-        self.put_board([])
-        self.assertEqual(sl.job_width({}, {"owner": "x"})["n"], 16)    # grows back to the full width when alone
+        self.assertEqual(widths, [16, 16, 16, 16])                      # the system shares the cores: none kept aside,
+        self.put_board([])                                              # none left idle when the others end first
+        self.assertEqual(sl.job_width({}, {"owner": "x"})["n"], 16)     # (docs/CORES.md)
 
     def test_karims_board_of_dec_17_starts_both_tests(self):
         """Karim's PC, Dec 17, 2026, 16:46 to 16:56: 12 + 8 + 5.5 GB booked in a 32 GB budget, about 21 GB measured

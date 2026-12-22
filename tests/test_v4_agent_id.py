@@ -22,8 +22,10 @@ MARKERS = ([k for k, _ in sl.AGENT_ENV] + list(sl.AGENT_NAMED_ENV) + list(sl.AGE
 
 
 def clean(**extra):
-    """os.environ without any agent's marker, plus `extra`."""
-    env = {k: v for k, v in os.environ.items() if k not in MARKERS}
+    """os.environ without any agent's marker, plus `extra`; the agents' settings folders point nowhere, so a real
+    settings file of this computer's never names a model here."""
+    env = {k: v for k, v in os.environ.items() if k not in MARKERS and k != "ANTHROPIC_MODEL"}
+    env.update({k: os.path.join(HERE, "no-such-folder") for k in ("CODEX_HOME", "CLAUDE_CONFIG_DIR")})
     env.update(extra)
     return env
 
@@ -160,10 +162,12 @@ class Reported(unittest.TestCase):
     def test_an_agent_may_say_what_it_is(self):
         i = self.info(agent="OpenAI Codex", model="gpt-5.1-codex", effort="high")
         self.assertEqual(i, {"agent": "codex", "model": "gpt-5.1-codex", "effort": "high",
+                             "model_from": "flag", "effort_from": "flag",
                              "agent_src": {"agent": "reported", "model": "reported", "effort": "reported"}})
         i = self.info(env={"STUDIO_LOCK_AGENT": "amp", "STUDIO_LOCK_MODEL": "claude-opus-4-5",
                            "STUDIO_LOCK_EFFORT": "smart"})
         self.assertEqual((i["agent"], i["model"], i["effort"]), ("amp", "claude-opus-4-5", "smart"))
+        self.assertEqual((i["model_from"], i["effort_from"]), ("env", "env"))
         self.assertEqual(self.info(agent="My Own Tool")["agent"], "my own tool")   # kept, as said, but short
 
     def test_a_reported_name_never_overrides_a_detected_one(self):
@@ -363,8 +367,8 @@ class Dashboard(Rows):
         self.assertEqual(code, 0, out)
         s = self.report()
         run = s["running"][0]
-        self.assertEqual((run["agent"], run["model"], run["effort"]), ("codex", self.HOSTILE, "high"))
-        self.assertEqual(run["ai"], "Codex \u00b7 %s \u00b7 high" % self.HOSTILE)   # kept as text: the page escapes
+        self.assertEqual((run["agent"], run["model"], run["effort"]), ("codex", None, "high"))
+        self.assertEqual(run["ai"], "Codex \u00b7 high")                 # only a plain model name is kept (Dec 22)
         self.assertEqual(s["schema"], 1)
         tk = [t for t in s["tickets"] if t["owner"] == "Hail Caesar"]      # saved before its runner starts
         self.assertEqual((tk[0]["agent"], tk[0]["ai"]), ("cursor", "Cursor"))
@@ -550,7 +554,8 @@ class ReviewFixes(unittest.TestCase):
         groups = sl.metrics_compute(rows, "agent")["groups"]
         self.assertEqual(list(groups), [("xy " + long)[:40].strip()])
         self.assertEqual(list(sl.metrics_compute(rows, "model")["groups"]), ["m"])
-        self.assertEqual(sl.agent_fields({"agent": "a\u202eb", "model": long})["model"], long[:40].strip())
+        self.assertEqual(sl.agent_fields({"agent": "a\u202eb", "model": "word " * 9})["model"], ("word " * 8).strip())
+        self.assertNotIn("model", sl.agent_fields({"agent": "x", "model": long}))    # no model is named like that
         self.assertEqual(sl.agent_fields({"agent": "a\u202eb"})["agent"], "ab")
 
     def test_6_a_hidden_character_cannot_split_a_key(self):
@@ -565,7 +570,7 @@ class ReviewFixes(unittest.TestCase):
                              clear=True), \
                 mock.patch.object(sl, "parent_agent", lambda: None):
             i = sl.agent_info("Crescent Lands", own=True, a=a)
-        self.assertEqual(i, {"agent": "codex", "agent_version": "0.99.0", "model": "gpt-5",
+        self.assertEqual(i, {"agent": "codex", "agent_version": "0.99.0", "model": "gpt-5", "model_from": "flag",
                              "agent_src": {"agent": "env", "agent_version": "env", "model": "reported"}})
         self.assertEqual(sl.agent_src_text(i), "agent:env,agent_version:env,model:reported")
         bad = argparse.Namespace(report_agent="codex", report_model=None, report_effort=None, report_version=None,

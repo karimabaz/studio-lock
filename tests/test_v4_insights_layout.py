@@ -86,6 +86,37 @@ class Layout(unittest.TestCase):
         self.assertEqual(got[1], sorted(got[1]))                       # in order where it stays level
         self.assertNotEqual(got[4], sorted(got[4]))                    # not when that would leave a big gap
 
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_one_column_fewer_where_a_tall_card_would_leave_a_hole_and_never_another_order(self):
+        page = sl.DASHBOARD_HTML
+        js = page[page.index("function flowSplit(h, n)"):page.index("let packT = 0;")]
+        # Cards as measured at 1280 wide: [height in 3 columns, height in 2]. A stand-in for the page's elements.
+        stub = """
+const classes = () => { const s = new Set(); return { add: (x) => s.add(x), remove: (x) => s.delete(x), contains: (x) => s.has(x) }; };
+let count = 0;
+const node = (name) => { const e = { name, dataset: {}, classList: classes(), children: [],
+  append(...x) { for (const c of x) { if (c.up) c.up.children = c.up.children.filter((y) => y !== c); c.up = e; e.children.push(c); } },
+  replaceChildren(...x) { for (const c of e.children) c.up = null; e.children = []; if (name === "row") count = x.length; e.append(...x); } }; return e; };
+const el = (tag, cls) => node(cls === "flow-cols" ? "row" : "col");
+const getComputedStyle = () => ({ columnGap: "22px" });
+const run = (hs, width) => { const grid = node("grid"); grid.clientWidth = width;
+  const cards = hs.map((h, i) => { const c = node(i); Object.defineProperty(c, "offsetHeight", { get: () => h[count === 3 ? 0 : 1] }); return c; });
+  grid.append(...cards); grid.querySelectorAll = () => { const out = []; const walk = (e) => { for (const c of e.children) typeof c.name === "number" ? out.push(c) : walk(c); }; walk(grid); return out; };
+  const shape = () => (grid.children[0].children || []).map((c) => c.children.map((x) => x.name));
+  packFlow(grid); const one = shape(); packFlow(grid); return [one, shape()]; };
+"""
+        cases = [([[234, 234], [460, 330], [560, 487], [480, 349], [850, 727]], 1240),      # a tall table: 2 columns
+                 ([[300, 250], [300, 250], [300, 250]], 1240),                               # level as it is: 3
+                 ([[300, 290], [320, 300], [400, 900]], 1240)]                                # 2 wouldn't be better: 3
+        out = subprocess.run(["node", "-e", js + stub + "console.log(JSON.stringify(%s.map(([h, w]) => run(h, w))))" %
+                              json.dumps(cases)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(got[0][0], [[0, 1, 2], [3, 4]])                 # and in reading order
+        self.assertEqual([len(x[0]) for x in got], [2, 3, 3])
+        for first, again in got:
+            self.assertEqual(first, again)                               # a resize never shuffles them
+
     @staticmethod
     def most_level(h, n):
         import itertools

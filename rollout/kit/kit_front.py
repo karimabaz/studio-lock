@@ -14,9 +14,10 @@
 #      (phone_lock.json) is written and cleared for every v4 phone booking, a "test" job books the kit's 2 cores, a
 #      phone job books 1 core and 1 GB unless it says more, `--for X release` releases a booking of X, `--for X down`
 #      and `up` only write it down, `--for phone status` answers for the phone, and each app's wait log
-#      (STUDIO_LOCK_LOG) gets its rows in v3's shape.
+#      (STUDIO_LOCK_LOG) gets its rows in v3's shape, also for a job whose --owner isn't the app's own name.
 
 KIT_EDITION = "B7 kit edition 3"
+KIT_NAMED = "STUDIO_LOCK_KIT_NAMED"    # the --owner a job gave that isn't its launcher's app (kit_named_owner)
 KIT_V4_OWNERS = "B7 BASE"              # "BASE first". Every chat: "*" (rollout/ROLLOUT.md)
 KIT_DIR_DEFAULT = r"C:\B7Dev"
 KIT_ADDED = set()                      # the variables this block filled in (taken out of jobs' environments)
@@ -186,7 +187,7 @@ def job_env(token=None, width=None, cache=None):
     env = _v4_job_env(token, width, cache=cache)
     if KIT_KEEP:
         return env
-    for k in list(KIT_ADDED) + ["STUDIO_LOCK_KIT_ADDED"]:
+    for k in list(KIT_ADDED) + ["STUDIO_LOCK_KIT_ADDED", KIT_NAMED]:
         env.pop(k, None)
     return env
 
@@ -503,6 +504,8 @@ def kit_row(kind, row):
                                                            "job", "time", "kind")})
     if row.get("type"):
         out["task_type"] = row["type"]
+    if kind in ("busy", "claimed", "released") and row.get("owner") not in (None, app):
+        out["named_owner"] = row["owner"]               # the job gave another name than its app's (kit_named_owner)
     if kind == "busy":
         why = str(row.get("why") or "")
         out["cause"] = next((c for w, c in KIT_CAUSES if why.startswith(w)), "board_busy" if "board" in why else
@@ -538,7 +541,7 @@ def log_event(kind, **row):
             pass
     _v4_log_event(kind, **row)
     if kind not in KIT_LOGGED or kind not in ("stale_cleared", "down", "up") and \
-            row.get("owner") != os.environ.get("STUDIO_LOCK_OWNER"):
+            row.get("owner") not in (os.environ.get("STUDIO_LOCK_OWNER"), os.environ.get(KIT_NAMED) or None):
         return
     try:
         p = kit_wait_log()
@@ -714,6 +717,26 @@ def intake_routing_on(cfg=None, pr=None):
     return _v4_intake_routing_on(cfg, pr)
 
 
+def kit_named_owner(argv, cmd):
+    """A job started through an app's launcher (STUDIO_APP) that names another --owner: its rows go to that app's wait
+    log all the same (they were missing there), with the name it gave beside the app's, and one short line says so.
+    The job itself runs exactly as it was asked to. The name is noted for the job's ticket runner too, never for the
+    job."""
+    try:
+        app, named = os.environ.get("STUDIO_APP"), option(argv[:argv.index("--")] if "--" in argv else argv, "--owner")
+        if cmd not in ("run", "start", "claim", "release") or not app or not named or named in (
+                app, os.environ.get("STUDIO_LOCK_OWNER")):
+            if cmd in ("run", "start", "claim", "release"):
+                os.environ.pop(KIT_NAMED, None)
+            return
+        told, os.environ[KIT_NAMED] = os.environ.get(KIT_NAMED) == named, named
+        if cmd != "release" and not told:
+            print("studio_lock: this job says --owner %s, but %s started it, so it is in %s's wait log too." % (
+                clean_label(named), clean_label(app), clean_label(app)), file=sys.stderr, flush=True)
+    except Exception:                                   # a note never stops a job
+        pass
+
+
 def kit_main(original):
     """Run Studio Lock 4 on the kit's command line. A restart onto a changed file keeps the kit's own words, so a
     revert to the kit's v3 file is never handed a command line only Studio Lock 4 knows."""
@@ -729,6 +752,7 @@ def kit_main(original):
     kit_form = res is not None or "--owner" not in argv
     if kit_form:
         KIT_FORM["res"] = res or "pc"
+    kit_named_owner(argv, cmd)
     plain = _kit_strip_for(original)
     if cmd in ("down", "up") and not _kit_positionals(plain, subcommand(plain)[1] or 0) and (
             cmd == "up" or option(argv, "--why")):

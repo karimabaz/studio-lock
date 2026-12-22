@@ -2,8 +2,10 @@
 
 ## Open it
 
-Click **Studio Lock** in your Start menu (Windows), Applications folder (Mac) or applications menu (Linux). Setup puts
-it there when your AI agent sets up Studio Lock. No terminal, nothing to keep open.
+Click the **Studio Lock** icon on your desktop, in your Start menu (Windows), Applications in your home folder (Mac) or
+applications menu (Linux), or double-click `studio_lock.py`. Setup puts them there, whether you ran it by
+double-clicking `studio_lock.py` the first time or your AI agent ran `setup`. If they aren't there, add them under
+"Setup on this computer" (below). No terminal, nothing to keep open.
 
 Or type:
 
@@ -31,7 +33,8 @@ opens, or a new one. Such a page never lets anyone reorder the line.
 
 **The background service starts by itself.** The first time an agent books a job on a computer where the service
 isn't running, Studio Lock starts it in the background, for this login only: no login item, no scheduled task, no
-admin. `studio_lock service install` (yours, at your own terminal) still makes it start at every login. It follows your
+admin. Setup (and the first-run double-click) makes it start at every login; `studio_lock service install` does only
+that. It follows your
 own `config.json` in Studio Lock's home: `"service_autostart": false` turns it off, and nothing starts when an agent
 points Studio Lock at another home, config, board or history. The service decides nothing new: it runs the same turns,
 memory guard and leftover checks every Studio Lock command already runs, on a steady clock.
@@ -59,7 +62,12 @@ Choices saved before the four tabs get their new names by themselves):
   and the heat reading sit above the bars. Then what runs, the line in the order it starts (with why each job waits,
   in plain words, and for how long, reorderable right there under the rules below), devices and tools, the AI agent
   sessions (working, needs you, done or ended; from `setup`'s agent state hooks), the last 7 days, and your phone.
-- **Insights:** details from what Studio Lock measured, over 24 hours, 3 days or 7 days. From `/api/insights`, once a
+  Each running job that Studio Lock started has **Stop this job**: a Studio Lock box on your screen names the job and
+  its project, and only Yes there stops it and frees its booking. Studio Lock never stops a job on its own.
+- **Insights:** details from what Studio Lock measured, over 24 hours, 3 days or 7 days. The cards flow into as many
+  columns as fit the window (one on a phone, up to three on a wide screen, one fewer where a tall card would leave a
+  hole beside it), long cards span the width, and tables
+  scroll inside their card instead of widening the page. From `/api/insights`, once a
   day of measurements exists (until then the tab says so): jobs per day, busy vs idle (processor and memory, and how
   much of what jobs booked they used), waits by cause, outside load ("heavy load outside Studio Lock's measured jobs",
   which includes claims and the agents' own tools, so it is an upper bound), day by day, repeat work (information only:
@@ -67,8 +75,16 @@ Choices saved before the four tabs get their new names by themselves):
   each project was blocked, and what the Intake's routing would have done while it is off). Heat and output (watch
   only: which kinds of job run the chip hottest, how many runs slowed for heat or power and how far, failures when hot
   against otherwise; every reading this PC doesn't give is shown as not reported, never as zero), booked against
-  actually used per project, programs agents left running and space you could get back (pick items to see their own
-  commands to run yourself; the page stops and deletes nothing).
+  actually used per project, **Left running** and **Space you could get back**. Left running lists programs agents
+  left behind, with their memory, and Stop it for each (never a booked or running job's process). Space you could get
+  back lists build folders, caches and unused models, with Move to Recycle Bin (Trash on macOS and Linux) for each:
+  nothing is deleted for good, you can restore it from there, and an item the trash can't take is left as it is. On
+  Windows that is checked before Windows is asked (a drive with no Recycle Bin, a network drive, a Bin that is off, an
+  item too big for the Bin or for the room left in it, paths too long for it), Windows is stopped if it would delete
+  for good anyway, and the page says "Moved" only once the item was seen in the Bin.
+  Items with their tool's own removal command (caches, git worktrees, models) show that command to copy instead, and
+  the folder looked in or a model's manifest is never moved. Each Stop it and each move asks its own Studio Lock box
+  on your screen, naming the program or the item.
 - **Recommendations:** what Studio Lock measured about your own projects and agents that may have a cause inside
   a project, biggest first by the machine time or memory it touches: long runs that fail far more often than shorter
   ones, the same command run again and again on one commit, jobs booking far more memory than they use (or more than
@@ -104,6 +120,17 @@ Choices saved before the four tabs get their new names by themselves):
   line's mode. These are the same as the `priority`, `guard`, `observe`, `width`, `presence` and `intake` commands,
   saved, logged and audited the same way; the page's first change asks with the box (as reordering does). Turning
   Phone link on opens a port, so it asks its own box every time; Off needs only the page's Yes.
+- **A missing shortcut:** when Studio Lock's desktop icon or Start menu entry is gone, one line at the top of Overview says so,
+  with **Put it back** (one click, no box: it only writes Studio Lock's own shortcut) and **No thanks** (hides the line for good on
+  this computer; so does taking it out with Remove). It shows only on this computer's own page. An older shortcut of Studio
+  Lock's own is brought up to date by itself when the page opens.
+- **Setup on this computer:** at the end of the same panel. It shows whether the Start menu entry (Applications, or the
+  applications menu) and the desktop icon exist, with Add or Remove, or Fix when Python or `studio_lock.py` moved. Remove
+  takes only what is exactly Studio Lock's own. It also names the agent tools Studio Lock is set up for, with **Undo
+  setup** (the same exact undo as `setup --undo`: it takes out Studio Lock's own text, the shortcuts and the background
+  service, closes this computer to phones, and writes what it did to `setup-undo.log`), and links or unlinks OpenClaw's plugin when setup made it. Undo
+  and OpenClaw each ask their own Studio Lock box every time. Going back to Studio Lock 3 stays in a terminal
+  (docs/UPGRADE.md): this page is served by the very file that would be replaced.
   docs/GUI-COVERAGE.md lists every action of yours and where it is.
 - **Reordering the line:** drag a waiting job by its handle, or use its up and down arrows (or the arrow keys on its
   handle). Only you can do this, never an agent. Click **Let me reorder** (or just make the move): a Studio Lock box
@@ -133,14 +160,26 @@ Choices saved before the four tabs get their new names by themselves):
   is yours alone.
 - **Tooltips:** hover over, or move the keyboard focus to, any button, view, card heading, number or pill for a
   short explanation. Screen readers read the same text.
-- **Phone link:** off, or on with how many phones are paired. "Pair a phone" opens a Studio Lock box on your screen
+- **Open on your phone:** after Yes in a Studio Lock box, the page shows a code to scan with your phone's camera, and
+  your phone's browser opens this page over your own Tailscale network, at home or away. No app, and any Python 3.8 or
+  newer will do. While the panel is open a fresh code appears before the old one ends, so there is no hurry; each code
+  works once, for 5 minutes at most. Close, leaving the page, or a phone that pairs ends it.
+- **Connect directly over the internet (owner's switch):** off by default. We advise using something like Tailscale
+  instead, because a direct connection from your phone's browser isn't encrypted. Turning it on asks one Yes in a Studio
+  Lock box; Studio Lock then asks your router for a way in by itself and the code to scan appears, with nothing to set up. After that,
+  "Open on your phone" and "Pair a phone" show codes that work from anywhere. If your connection doesn't allow it, the
+  switch says "Not connected" and no code shows; the same on any network but the one you turned it on in. Off works at once and ends the phones paired this way. What it exposes: [SECURITY.md](SECURITY.md), "The owner's switch".
+- **Phone link:** off, or on with how many phones are paired. It needs Python 3.13 or newer: on an older one the page says
+  so at once, asks nothing, and points to "Open on your phone". "Pair a phone" opens a Studio Lock box on your screen
   that names the two words the page shows (for example "blue owl"), so you can tell which page asked. Only after Yes
-  does the page show the code to scan with B7 Launcher (once, for 10 minutes), and only to that page. Where no box can
+  does the page show the code to scan with B7 Launcher, and only to that page. Each code works once, for 10 minutes at most, and a fresh one
+  appears by itself while the panel is open (as above). Where no box can
   open, a dashboard started with `--foreground` asks you to type a word in its terminal instead. When a phone pairs,
   the page says "Paired: NAME, just now", with "Not my phone? Forget it" to undo it. Two requests to pair at once
   cancel both; start again.
 
-**Privacy and safety.** The page listens only on this computer (127.0.0.1). It refuses requests addressed to any other
+**Privacy and safety.** Your computer's own page listens only on this computer (127.0.0.1); phones you pair get a page of their
+own, on a listener of its own (SECURITY.md, "A phone's browser"). The computer's page refuses requests addressed to any other
 name, and every address needs the page's key: a fresh secret per page, in the address the dashboard prints
 (`http://127.0.0.1:8765/?t=KEY`), sent by the page as the `x-studio-token` header on every request, plus an origin
 check on the switch. So other websites you visit can neither read it nor flip it. The key is kept only in
@@ -173,13 +212,14 @@ an agent running as you, which can edit your files. These checks keep honest age
 visible in the History tab and `audit.jsonl`; they are not a wall against hostile software running as you. It shows app names, job names and numbers, nothing else. Don't forward the port to
 the internet.
 
-Nothing sent anywhere. The page listens only on this computer (127.0.0.1), from when someone asks for it while Studio
+Nothing is sent anywhere by itself, except to your own router while the owner's switch is on. The computer's own page listens only on this computer (127.0.0.1), from when someone asks for it while Studio
 Lock runs (or until unused for the time you chose in Customize); the background service opens no port of its own, except one: once you pair a phone's browser
 ("Open on your phone"), the service or the page also serves the page on this computer's private Tailscale address
-only, port 47824, to paired phones only (each request needs that phone's key; see SECURITY.md). Turn on Phone
-link to see Studio Lock in B7 Launcher: encrypted, on your own network, and only with phones you pair. While the
-dashboard or the service runs it also answers paired phones (on port 47823, only from your own network's addresses);
-with Phone link off nothing listens but the page itself, and only while it is open.
+only (unless you turn on the override, the owner's switch), port 47824, to paired phones only (each request needs that phone's key; see SECURITY.md). Turn on Phone
+link to see Studio Lock in B7 Launcher: encrypted, on your own network (and over the internet while the override is on), and only with phones you pair. While the
+dashboard or the service runs it also answers paired phones (on port 47823, only from your own network's addresses
+unless you turn on the override);
+with Phone link off, the switch off and no phone's browser paired, nothing listens but the page itself, and only while it is open.
 The phone protocol is in [PHONE-LINK.md](PHONE-LINK.md).
 
 ## The data
@@ -202,8 +242,9 @@ Homepage, Uptime Kuma and hosted dashboards.
 
 `GET /api/insights?days=14` (the same key, or on a paired phone its own key; other websites refused) returns the insights document that `python
 studio_lock.py insights --json` prints: jobs finished per day, busy and idle capacity, waits by cause, load from
-outside Studio Lock, repeat work and a ranked list of Studio Lock changes that could raise output, computed on this
-computer from the history and the machine rollup. Its fields, and every other measured field: [docs/METRICS.md](
+outside Studio Lock, repeat work, the findings the Recommendations tab shows (`recommendations`, each with its
+prompt) and, for Studio Lock's maintainers, Studio Lock's own rule ideas (`internal_recommendations`), computed on
+this computer from the history and the machine rollup. Its fields, and every other measured field: [docs/METRICS.md](
 docs/METRICS.md).
 
 **For other programs, use `report`.** It is the supported way to read Studio Lock (a several-computer view, a
@@ -287,7 +328,7 @@ reference comes with the version 4 release.
 | `live.heat` | Version 4, watch-only, Windows for now (`null` elsewhere, and when the config says `"heat": false`). Each reading is left out when this computer doesn't report it, never 0: `zone_c` is the hottest ACPI thermal zone in degrees C, which is often not the processor itself (a zone that shows a fixed value is left out and `zone_fixed` is `true`); `throttle_pct` is how far the processor is held back, by heat or power; `freq_pct` is its speed as a percent of its maximum; `gpu_c` and `fan_rpm` come from the graphics card only while a running job has booked it (`gpu_asked`). `src` lists the sources that gave a reading, `words` is one line for people, and `slow` means this computer answered too slowly, so heat is off until Studio Lock restarts. Heat never changes whether a job runs. `studio_lock heat` explains what is missing and why. In the history, each job run with `run` reads heat in its own process every 5 seconds and keeps `zone_c_peak`, `throttle_pct_max`, `freq_pct_min_throttled` (the slowest speed while held back), `gpu_temp_c_peak`, `fan_rpm_peak` and `heat_src`. |
 | `mode.mode` | `normal`, `using` (only light jobs start) or `paused` (nothing new starts). |
 | `running[]` | One entry per running job. `late_minutes` is how far past its own estimate it is. |
-| `agent`, `agent_version`, `model`, `effort`, `ai` | On every running and waiting job and live ticket: which AI tool runs it (`claude`, `codex`, `antigravity`, `cursor`, `gemini`, `copilot`, `opencode`, `amp`, `cline`, `hermes`, `openclaw`), its version, model and effort level when known (else `null`), and `ai`, one line for people ("Codex · gpt-5.1-codex · high", or "AI unknown"). `resources[].held_by.ai` too. |
+| `agent`, `agent_version`, `model`, `effort`, `ai` | On every running and waiting job and live ticket: which AI tool runs it (`claude`, `codex`, `antigravity`, `cursor`, `gemini`, `copilot`, `opencode`, `amp`, `cline`, `hermes`, `openclaw`), its version, model and effort level when known (else `null`), and `ai`, one line for people ("Codex · gpt-5.1-codex · high", or "AI unknown"). `model_from` and `effort_from`, when known, say who named them: `flag` (the job), `env` (the tool's environment) or `settings` (the tool's settings file, which this session may not be using; `ai_note` says so in words). `resources[].held_by.ai` too. |
 | `waiting[]` | One entry per job in line, in the order it starts. `minutes` is how long it has waited; `why` is why it waits, in plain words (`null` until Studio Lock 4 records one). |
 | `resources[]` | Devices and tools that only one job can use at a time. `held_by` is `null` when free. |
 | `week.owners` | Per agent, last 7 days: jobs, hours used, minutes waited, jobs that ran long, failed or got stuck. |

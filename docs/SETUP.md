@@ -24,9 +24,10 @@ on PATH. It never opens a sign-in file to find out.
 yes, so nobody has to type anything else. Setup then applies the changes and prints exactly what changed and how to
 undo it. When a person runs setup by hand at a real terminal, it asks file by file (`--yes` skips those questions).
 Undo may run from an agent too: it only takes out what Studio Lock itself put in, and prints what it did. Some things
-stay the person's alone and still ask for the typed word at the computer's own terminal: loosening the mode, Break the
-glass, Phone link pairing and dashboard integrations. (The dashboard's switch may instead loosen the mode after a Yes
-in a Studio Lock box on the person's own screen.)
+stay the person's alone: loosening the mode, Break the glass, and pairing a phone. On the dashboard each asks with a
+Studio Lock box on the person's own screen (Yes or No); as commands they ask for a typed word at the computer's own
+terminal. The person can also undo setup from the dashboard ("Your rules and settings", then "Setup on this computer"),
+after Yes in the box.
 
 **What is shown.** Every change is shown as a diff first. Anything that looks like a key is hidden as `***` in what
 is shown, by the same rules Studio Lock uses everywhere (job names, logs, the dashboard): every string under `env`,
@@ -95,11 +96,15 @@ agent's instructions: the instructions then say `python3 /path/to/studio_lock.py
 from what it would write now (a hook command, the block, a skill or rules file), it replaces that text where it
 stands and says so in the diff. Text someone edited is left alone, with a note.
 
-**Shortcuts.** Setup also adds two shortcuts for this user, with no administrator: "Studio Lock" opens the dashboard
-(no window stays open), and "Studio Lock reorder" opens a page at the line, where "Let me reorder" asks you with a
+**Shortcuts.** Setup also adds shortcuts for this user, with no administrator and with Studio Lock's own icon (drawn from
+the logo's shapes and kept in the private folder, or inside the app on a Mac): "Studio Lock" opens the dashboard (no
+window stays open), "Studio Lock bench" runs the bench, and "Studio Lock reorder" opens a page at the line, where "Let me reorder" asks you with a
 Studio Lock box on your screen (on a computer with no desktop session it is the reorder console, where you type the
 two words its page shows; see DASHBOARD.md). On Windows they go in your Start menu, on macOS in
-~/Applications, on Linux in your applications menu. `--no-service` skips them as well; `setup --undo` removes each
+~/Applications, on Linux in your applications menu. "Studio Lock" also goes on your desktop: on Windows where the system
+says the desktop is (OneDrive may have moved it), on Linux where `user-dirs.dirs` says; with no desktop folder there is
+none. Some Linux desktops ask you to allow starting it once. The dashboard shows both and adds or removes them ("Setup
+on this computer"). `--no-service` skips them as well; `setup --undo` removes each
 one only if it is still exactly Studio Lock's.
 
 **Background service.** Setup also installs Studio Lock's background service for this user (the memory guard, the
@@ -135,7 +140,7 @@ deciding anything. The route hook is described in full in [docs/HOOKS.md](HOOKS.
 | Codex | `PreToolUse` (matcher `^Bash$`), `SessionEnd` | The same (Codex takes a rewrite only with `permissionDecision: "allow"`). Codex runs a new or changed hook only after the person reviews it in `/hooks`. |
 | Antigravity | `PreToolUse` (matcher `^run_command$`) in `~/.gemini/config/hooks.json`, timeout 5 s | The route hook, answering with `overwrite` (`CommandLine`) and no decision. |
 | Hermes | `pre_tool_call` (matcher `^terminal$`) in `~/.hermes/config.yaml`, timeout 10 s | The route hook, answering `{"action": "modify"}`; only for Hermes's local terminal backend. Hermes asks the person once before it runs a new shell hook. |
-| OpenClaw | `before_tool_call` (matcher `exec`) in a plugin setup writes to `~/.openclaw/studio-lock` | The route hook, for commands that run on this computer's Gateway. The person links and enables the plugin (`openclaw plugins install --link`, `openclaw plugins enable studio-lock`). |
+| OpenClaw | `before_tool_call` (matcher `exec`) in a plugin setup writes to `~/.openclaw/studio-lock` | The route hook, for commands that run on this computer's Gateway. The person links and enables the plugin: Link on the dashboard, or `openclaw plugins install --link` and `openclaw plugins enable studio-lock`. |
 | Cursor | `sessionStart`, timeout 5 s | Returns `additional_context` with the short guide (Cursor keeps user rules in its settings, not in a file). |
 | Claude Code, Codex, Cursor | agent state events (below), timeout 2 s or less | Writes the session's state (working, needs you, done, ended) and prints nothing, without loading studio_lock.py. Left out with `--no-agent-state`. |
 

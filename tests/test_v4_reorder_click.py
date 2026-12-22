@@ -221,6 +221,21 @@ class OneClick(Click):
         s.revoke()
         self.assertFalse(any(s.granted(x) for x in sids))
 
+    def test_grants_given_in_one_tick_of_the_clock_keep_their_order(self):
+        # time.monotonic ticks about every 16 ms on Windows before Python 3.13: grants made within one tick tied,
+        # and the newest one was the one that gave way.
+        for tick in (0.0, 1234.5):
+            with mock.patch.object(sl.time, "monotonic", return_value=tick):
+                s = sl.DashSessions()
+                sids = [s.new()[0] for _ in range(sl.DASH_BOX_GRANTS + 2)]
+                for x in sids:
+                    self.assertTrue(s.grant(x))
+                    self.assertTrue(s.granted(x), "the newest grant always stands")
+                self.assertEqual([s.granted(x) for x in sids], [False] * 2 + [True] * sl.DASH_BOX_GRANTS)
+                self.assertTrue(s.grant(sids[2]))                       # a Yes again makes it the newest
+                self.assertTrue(s.grant(sids[0]))
+                self.assertEqual((s.granted(sids[2]), s.granted(sids[3])), (True, False))
+
 
 class Launch(Click):
     def test_the_reorder_shortcut_opens_a_page_that_asks_where_a_box_can_open(self):

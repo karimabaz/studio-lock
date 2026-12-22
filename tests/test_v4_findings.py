@@ -81,6 +81,13 @@ class Kinds(unittest.TestCase):
         self.assertIn("memory pressure 3", " ".join(got[0]["facts"]))
         self.assertEqual(kinds(runs=[run(i, 5, context=("busy", "quiet")[i % 2]) for i in range(12)]), [])
 
+    def test_one_run_is_never_called_1_runs(self):
+        runs = [run(i, 5, ok=i > 3, context="quiet", signs=["paging"] if i < 3 else ()) for i in range(6)] + \
+            [run(10, 5, ok=False, context="busy", signs=["paging"])]
+        got = kinds(runs=runs)
+        self.assertEqual([f["kind"] for f in got], ["fails_when_busy"])
+        self.assertIn("busy: 1 run, passed 0; while it was quiet: 6 runs, passed 2", got[0]["prompt"])
+
     def test_many_heavy_jobs_at_once_then_waits(self):
         claims, segs = [], []
         for b in range(2):

@@ -3,6 +3,7 @@ Studio Lock box, sets itself up for this user (setup --yes: hooks, shortcuts, th
 administrator) and opens the dashboard; once set up it just opens the dashboard. Never inside an agent, never
 without a box (then the usage message, as before). Tests never set anything up for real.
 Run: python -m unittest discover tests."""
+import json
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from test_v4_m3 import Base, SCRIPT, sl  # noqa: E402
+from test_v4_sandboxes import SandboxSetupBase, tree_home  # noqa: E402
 os.environ["STUDIO_LOCK_TESTING"] = "1"
 
 
@@ -20,6 +22,7 @@ class FirstRun(Base):
     def setUp(self):
         super().setUp()
         self.in_home()
+        self.addCleanup(os.chdir, os.getcwd())              # the first run works from the home folder
 
     def run_first(self, said=True, installed=False, agent=None, setup_code=0):
         calls = {"setup": [], "launch": [], "asked": []}
@@ -69,6 +72,58 @@ class FirstRun(Base):
             readme = f.read()
         for x in ("**Windows:** 1.", "**Mac:** 1.", "**Linux:** 1.", "Double-click it and click Yes"):
             self.assertIn(x, readme)
+
+
+class FirstRunSandboxes(SandboxSetupBase):
+    """A double-click starts in the folder studio_lock.py sits in. Setup took that for a folder agents work in and
+    left the board's folder out of Codex's and Claude Code's sandboxes: agents there got NO ACCESS (exit 77)."""
+
+    def double_click(self):
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        place = self.h("Downloads")
+        os.makedirs(place, exist_ok=True)
+        script = os.path.join(place, "studio_lock.py")
+        self.write(script, "# the file")
+        os.chdir(place)
+        p = mock.patch.object(sl, "_real_script", lambda: script)       # for the undo too: it is that file's
+        p.start()
+        self.addCleanup(p.stop)
+        with mock.patch.object(sl, "setup_script_place", sl._real_script_place), \
+                mock.patch.object(sl, "screen_can_ask", lambda: True), \
+                mock.patch.object(sl, "agent_here", lambda: None), \
+                mock.patch.object(sl, "shortcut_state", lambda plan: "missing"), \
+                mock.patch.object(sl, "ask_person_on_screen", lambda q, labels=None: True), \
+                mock.patch.object(sl, "dashboard_launch", lambda cp, port: 0):
+            code = sl.first_run()
+        with open(sl.private_file("first-run.log", sl.path("first-run.log")), encoding="utf-8") as f:
+            return code, f.read()
+
+    def test_the_first_run_opens_the_sandboxes_like_setup_and_undo_puts_them_back(self):
+        toml = "# mine\nmodel = \"o5\"\n[sandbox_workspace_write]\nwritable_roots = [\"/opt/x\"]\n"
+        self.write(self.h(".codex", "config.toml"), toml)
+        self.write(self.h(".claude", "settings.json"), '{\n  "model": "x"\n}\n')
+        self.write(self.h("Downloads", "studio_lock.py"), "# the file")
+        before = tree_home(self.home)
+        code, log = self.double_click()
+        self.assertEqual(code, 0, log)
+        self.assertNotIn("no folder was added", log)
+        got = self.read(self.h(".codex", "config.toml"))
+        self.assertIn('writable_roots = ["/opt/x", %s]' % sl.toml_str(self.sl_home), got)
+        if not sl.IS_WIN:                                   # its sandbox runs on macOS, Linux and WSL2 only
+            self.assertIn(self.sl_home, json.loads(self.read(self.h(".claude", "settings.json")))
+                          ["sandbox"]["filesystem"]["allowWrite"])
+        code, out = self.run_setup(undo=True, yes=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(tree_home(self.home), before)
+
+    def test_a_file_opened_inside_a_project_still_adds_nothing(self):
+        os.makedirs(self.h(".codex"))
+        os.makedirs(self.h("Downloads", ".git"))
+        code, log = self.double_click()
+        self.assertIn("inside a git work tree", log)
+        self.assertNotIn("writable_roots", self.read(self.h(".codex", "config.toml"))
+                         if os.path.exists(self.h(".codex", "config.toml")) else "")
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import urllib.request
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from test_v4_m3 import SCRIPT, Base, ago, sl  # noqa: E402
 os.environ["STUDIO_LOCK_TESTING"] = "1"
@@ -731,6 +732,48 @@ class Revocation(PhoneBase):
         self.assertEqual((got or {}).get("event"), "revoked")
         c.close()
 
+    def test_a_clean_restart_closes_without_a_word_and_the_phone_connects_again(self):
+        h, ident, key = self.paired()
+        idle, watching = Conn(self.port, ident, key), Conn(self.port, ident, key)
+        self.assertTrue(idle.ask("ping")["ok"])
+        etag = watching.ask("report")["etag"]
+        watching.s.sendall((json.dumps({"op": "watch", "etag": etag, "seconds": 30}) + "\n").encode())
+        time.sleep(0.5)
+        h.stop()                                                    # an update, or the service starting again
+        for c in (watching, idle):
+            try:
+                self.assertIsNone(c.line(timeout=10))               # closed: never "revoked", which unpairs the app
+            except ConnectionError:
+                pass                                                # reset by the closing side: closed too
+            c.close()
+        h2 = self.host()
+        self.assertTrue(self.until(lambda: h2.listening))
+        c = Conn(self.port, ident, key)                             # the key the phone kept still works
+        self.assertTrue(c.ask("ping")["ok"])
+        c.close()
+
+    def test_a_state_that_cant_be_read_for_a_moment_never_says_revoked(self):
+        h, ident, key = self.paired()
+        c = Conn(self.port, ident, key)
+        self.assertTrue(c.ask("ping")["ok"])
+        p = sl.person_path("phones.json")
+        with open(p, "rb") as f:
+            good = f.read()
+        with open(p, "wb") as f:
+            f.write(b"{")                                           # half written, or changed by hand
+        self.assertTrue(self.until(lambda: not h.state["on"]))
+        try:
+            self.assertIsNone(c.line(timeout=10))
+        except ConnectionError:
+            pass
+        c.close()
+        with open(p, "wb") as f:
+            f.write(good)
+        self.assertTrue(self.until(lambda: h.state["on"] and h.listening))
+        c = Conn(self.port, ident, key)
+        self.assertTrue(c.ask("ping")["ok"])
+        c.close()
+
     def test_off_tells_a_connected_phone_then_closes(self):
         h, ident, key = self.paired()
         c = Conn(self.port, ident, key)
@@ -879,6 +922,30 @@ class Limits(PhoneBase):
             self.assertEqual(got["error"], "too_large")
             self.assertIsNone(c.line())
             c.close()
+
+    def test_an_answer_line_is_at_most_1_mib(self):
+        big = {"schema": 1, "waiting": [{"name": "q%06d" % i, "job": "x" * 200} for i in range(9000)],
+               "running": [{"job": "one"}], "machine": {"name": "Studio PC"}}
+        h, ident, key = self.paired()
+        with mock.patch.object(sl, "phone_report", lambda cfg: big):
+            h.report_doc = None
+            c = Conn(self.port, ident, key)
+            c.n += 1
+            c.s.sendall(b'{"op":"report","id":1}\n')
+            got = c.line(timeout=30)
+            self.assertTrue(got["ok"])
+            self.assertLessEqual(len(json.dumps(got, separators=(",", ":"))) + 1, 1024 * 1024)
+            self.assertEqual((got["report"]["cut"], got["report"]["running"]), (["waiting"], [{"job": "one"}]))
+            self.assertEqual(got["report"]["waiting"][0]["name"], "q000000")
+            self.assertTrue(c.ask("ping")["ok"])                    # the connection goes on
+            c.close()
+        self.assertEqual(len(big["waiting"]), 9000)
+        self.assertNotIn(b'"cut"', sl._phone_line({"id": 1, "ok": True, "report": {"waiting": []}}))
+        err = json.loads(sl._phone_line({"v": 1, "id": 7, "ok": True, "report": {"machine": "x" * 2 ** 20}}))
+        self.assertEqual((err["id"], err["ok"], err["error"]), (7, False, "too_large"))
+        self.assertEqual(sl.PHONE_ANSWER_MAX, 1024 * 1024)
+        with open(os.path.join(ROOT, "PHONE-LINK.md"), encoding="utf-8") as f:
+            self.assertIn("An answer line is at most 1 MiB", f.read())
 
     def test_deep_nesting_and_odd_ids(self):
         h, ident, key = self.paired()

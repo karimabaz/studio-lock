@@ -12,11 +12,13 @@ browser over your private Tailscale network, with no protocol to implement: see 
 
 - **Off by default.** While Phone link is off, Studio Lock opens no port and sends nothing. Only the person at the
   computer turns it on: `studio_lock phone pair` in their own terminal, or "Pair a phone" on the dashboard, which asks
-  for a word typed back at the terminal where the dashboard was started. Both are refused inside an agent.
+  with a Studio Lock box on their own screen (or, where no box can open, for a word typed back at the terminal where the
+  dashboard was started). Both are refused inside an agent.
 - **Only listening, never calling out.** No relay, no cloud, no B7 server, no account. Studio Lock answers
-  connections and discovery probes; it never starts a connection.
-- **Your own network only.** It answers addresses on your own networks (below) and closes anything else before
-  reading a byte.
+  connections and discovery probes; it never starts a connection, except to the person's own router while the owner's
+  switch is on (below).
+- **Your own network only, unless you turn on the override.** It answers addresses on your own networks (below) and
+  closes anything else before reading a byte. The owner's switch on the dashboard lifts that limit: see "The owner's switch".
 - **Encrypted, for phones you paired.** TLS with a pre-shared key that only that phone and that computer have.
 - **Never more than the report.** A phone reads the same document as `studio_lock report`, with every text in it
   redacted the way the report is. Studio Lock never has agent tokens, API keys or model traffic, so it can't send them.
@@ -26,7 +28,8 @@ browser over your private Tailscale network, with no protocol to implement: see 
 ## Requirements on the computer
 
 Python 3.13 or newer with TLS-PSK in its `ssl` module (every python.org build and the usual Linux packages).
-On older Python, `phone pair`, `phone on` and `phone serve` print `Phone link needs Python 3.13 or newer` and
+On older Python the dashboard's "Pair a phone" says so before asking anything and points to "Open on your phone", which
+works on 3.8 and newer; `phone pair`, `phone on` and `phone serve` print `Phone link needs Python 3.13 or newer` and
 everything else in Studio Lock keeps working on 3.8 and newer.
 
 Phone link answers while one of these runs on the computer: the dashboard, the background service
@@ -67,12 +70,13 @@ doesn't know, and must refuse a URI whose `v` it doesn't support.
 | `v` | decimal integer, `1` | Protocol version. Refuse anything else (tell the person to update the app). |
 | `id` | exactly 32 lowercase hex characters (`[0-9a-f]{32}`) | The computer's lasting id, the report's `machine.id`. Group and remember computers by it. |
 | `n` | percent-encoded UTF-8 (RFC 3986, every byte outside `A-Z a-z 0-9 - . _ ~` encoded, a space as `%20`), at most 64 characters encoded | The computer's name to show (`machine.name`). Display only; may be cut short. |
-| `h` | comma-separated list of 0 to 8 addresses, no spaces | Addresses to try, in this order: home network IPv4, then Tailscale (or another VPN range from config) IPv4, then IPv6. IPv4 in dotted decimal (`192.168.1.20`). IPv6 in RFC 5952 compressed form, **without brackets** and without a zone (`fd7a:115c:a1e0::5`). Link-local and loopback addresses are never listed. May be empty (then the person types an address). |
+| `h` | comma-separated list of 0 to 8 addresses, no spaces | Addresses to try, in this order: home network IPv4, then Tailscale (or another VPN range from config) IPv4, then IPv6, and last, only while the owner's switch is on and the router let it in, one public IPv4 or IPv6 address. IPv4 in dotted decimal (`192.168.1.20`). IPv6 in RFC 5952 compressed form, **without brackets** and without a zone (`fd7a:115c:a1e0::5`). Link-local and loopback addresses are never listed. May be empty (then the person types an address). |
 | `p` | decimal integer, 1024 to 65535 | TCP port for the link and UDP port for discovery. Default 47823. |
 | `s` | base64url (RFC 4648 section 5) **without padding**, exactly 43 characters | The 32-byte pairing secret. Use it once, as the TLS-PSK key of the pairing connection, then forget it. |
 | `i` | `slp1:p:` followed by exactly 16 lowercase hex characters | The TLS-PSK identity of the pairing connection, used as is. |
 
-The code works once and for 10 minutes. Treat it like a password: never log it, never upload it.
+The code works once and for 10 minutes. On the dashboard a fresh code, with a new `i` and `s`, takes its place shortly
+before that while the page's pairing panel stays open; only the newest works. Treat it like a password: never log it, never upload it.
 
 Worked example (this exact string is checked by the tests; the secret is the bytes 0x00 to 0x1f):
 
@@ -170,8 +174,11 @@ A pairing that turned Phone link on, and ends with no phone paired, turns it off
 the `phone pair` command or the dashboard that opened it stops. A used code is kept 35 seconds past its end, so a
 phone still inside its 30 seconds can finish.
 
-On the dashboard, the page that clicks "Pair a phone" shows two words (for example "blue owl"), and the question at the
-terminal names the page with the same two words. A second request to pair while one is open cancels both, closes
+On the dashboard, the page that clicks "Pair a phone" shows two words (for example "blue owl"), and the question (the
+Studio Lock box, or the terminal's) names the page with the same two words. While that page keeps its panel open it gets
+the next code by itself in the last 90 seconds of the old one, on that one Yes: only with the page load's own session
+and that pairing's own key, both only in the page's memory. It ends when the panel closes, the page goes away, a phone
+pairs or Phone link is turned off. A second request to pair while one is open cancels both, closes
 any code already shown, and the page says to start again.
 
 ## Messages
@@ -179,6 +186,10 @@ any code already shown, and the page says to start again.
 After the handshake, both sides send **one JSON object per line** (UTF-8, `\n` ends each line, no `\n` inside). The
 client sends requests; the server answers each in order, one line each. The only line the server sends unasked is the
 revocation notice.
+
+A request line is at most 16 KB. An answer line is at most 1 MiB (1,048,576 bytes, its `\n` included), so a client may
+stop reading there. A report that would be longer has its longest lists cut short, and names them in the report's `cut`
+(for example `"cut":["waiting"]`); an answer that still doesn't fit is the error `too_large`, and the connection goes on.
 
 Request: `{"op":"<name>","id":<number or string, at most 64 characters, optional>, ...}`
 
@@ -199,8 +210,8 @@ is computed at most every 2 seconds for all phones together. `etag` ignores `tim
 memory now), so `watch` answers when something a person would notice changed; poll `report` every 10 to 30 seconds
 when the live numbers matter.
 
-Error codes: `bad_request` (not JSON, no op, wrong fields), `unknown_op`, `too_large` (a line over 16 KB; the
-connection then ends), `slow_down` (see limits), `busy` (Studio Lock's board is busy; ask again in a second),
+Error codes: `bad_request` (not JSON, no op, wrong fields), `unknown_op`, `too_large` (a request line over 16 KB, and the
+connection then ends; or an answer that would be over 1 MiB, and it goes on), `slow_down` (see limits), `busy` (Studio Lock's board is busy; ask again in a second),
 `unavailable` (the computer's config is broken), `loosen` (with `how`: the command the person types, for example
 `studio_lock mode normal`; a phone can't give agents more room), `lockdown` (the person broke the glass; only
 `paused` is allowed until they run `studio_lock restore`), `not_waiting` (that job started or left the line),
@@ -209,10 +220,15 @@ connection then ends), `slow_down` (see limits), `busy` (Studio Lock's board is 
 The `id` of a request is echoed only when it is a string of at most 64 characters or a whole number up to 2^53;
 anything else comes back as `null`. A request nested too deeply to read is a `bad_request`.
 
-**Revocation.** When the phone is forgotten or Phone link is turned off, a connected phone gets
+**Revocation.** When this phone is removed, or Phone link is turned off, a connected phone gets
 `{"v":1,"ok":false,"event":"revoked","error":"revoked","message":"..."}` and the connection closes within 2
 seconds (a `watch` in progress ends the same way). New handshakes fail at once. The app should say the computer
 forgot this phone and offer to pair again.
+
+**A closed connection means reconnect.** `revoked` is sent for those two reasons only. When Studio Lock stops, restarts
+or updates, or the computer sleeps, the connection simply closes with no event, in the middle of a `watch` too. Keep
+the key and connect again: at once, then after 1, 2, 4 and up to 30 seconds. Never forget a pairing because a
+connection closed or a handshake failed; only `revoked`, or the person, ends it.
 
 ## Limits
 
@@ -224,7 +240,7 @@ forgot this phone and offer to pair again.
 - 3 seconds to finish the TLS handshake.
 - Finished connections: 8 at once, 4 per address; over that, a new one is closed. A connection idle for 120 seconds is
   closed (a `watch` counts as activity).
-- 16 KB per request line; over that, `too_large` and the connection ends.
+- 16 KB per request line; over that, `too_large` and the connection ends. 1 MiB per answer line ("Messages").
 - 20 requests at once, then 1 per second (a token bucket); over that, `slow_down`.
 - An address with 10 failed handshakes in a minute is refused for a minute. Only a handshake that named an identity
   and failed counts: a connection closed to make room, or one that timed out without saying who it was, never does. An address that several paired phones
@@ -241,7 +257,8 @@ Try, in order, each with a short timeout (2 to 3 seconds) and stop at the first 
 1. The address that worked last time.
 2. On the home Wi-Fi: the home network addresses from the QR code. Away from home (mobile data, other Wi-Fi):
    the Tailscale addresses first (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
-3. The other addresses from the QR code.
+3. The other addresses from the QR code. The last one may be a public address (the owner's switch, below); the same
+   handshake protects it, so an app needs no special case, and must not refuse it.
 4. Discovery (below), on the home Wi-Fi only.
 
 **Discovery** finds the computer after its home network address changed. It works only on the local network
@@ -266,7 +283,7 @@ tries each paired phone's key.
 Studio Lock listens on every interface while Phone link is on, but answers only these source addresses:
 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `127.0.0.0/8`, `::1`, `fc00::/7` (includes
 Tailscale's `fd7a:115c:a1e0::/48`), `fe80::/10`, and `100.64.0.0/10` only when this computer runs Tailscale. Anything
-else is closed before a byte is read.
+else is closed before a byte is read, unless the owner's switch is on (below).
 
 What `100.64.0.0/10` means: it is Tailscale's address range, but it is also the "shared address space" internet
 providers use for carrier-grade NAT, where other customers of the same provider can have addresses in it. So Studio
@@ -287,7 +304,25 @@ Each range must lie inside a private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.
 (`100.64.0.0/10`) or unique local (`fc00::/7`) range; anything public (any range the internet routes, including
 `0.0.0.0/0`) is ignored, and at most 16 ranges count. So config.json can never open Phone link to the internet. The
 person can also put the VPN address in the code with `studio_lock phone pair --host 10.147.17.5`. Never forward the
-port on your router: public addresses are refused anyway, and there is nothing to gain.
+port on your router: public addresses are refused anyway, unless you turn on the override below, which asks the router
+by itself.
+
+### The owner's switch
+
+"Connect directly over the internet (owner's switch)", under Your phone on the dashboard, is off by default and only the
+person turns it on, with its own Yes in a Studio Lock box. We advise using something like Tailscale instead. While it is on:
+
+- Studio Lock asks the router for TCP port `p` (PCP, NAT-PMP or UPnP, 10 minutes at a time, renewed, closed again on an ordinary stop) and puts the public address
+  last in `h`. If the router can't give exactly that port, or has no public address, `h` is as always.
+- Connections from outside the networks above get as far as the TLS handshake. Everything here stays: a paired phone's key,
+  codes that work once, the limits, revocation. Discovery probes from outside are never answered.
+- Turning it off closes outside connections at once, without "revoked": the phone keeps its key and connects again
+  from a private network.
+- It works on the network it was turned on in; on another one, outside connections are refused as if it were off.
+- Internet addresses no paired phone used in the last week share a budget: 1 new connection a second each (20 at once), 40 in all.
+- A changed public address isn't told to paired phones. They still connect at home and by Tailscale.
+
+What it exposes is in [SECURITY.md](SECURITY.md), "The owner's switch".
 
 What Studio Lock can and can't tell: Python's standard library can't tell which network interface is public, so
 Studio Lock judges each connection by its source address, not by the interface it came in on. On a network you share

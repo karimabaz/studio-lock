@@ -3,7 +3,7 @@
 This guide is for AI agents and the people they work for. If you are an AI agent and someone asked you to "integrate
 Studio Lock into my dashboard", follow it from top to bottom.
 
-**The rule:** Studio Lock never sends anything anywhere and runs no integration code. Dashboards read it. Pull is the
+**The rule:** Studio Lock never sends its data anywhere by itself (paired phones ask for it, as dashboards do) and runs no integration code. Dashboards read it. Pull is the
 normal way; push is only for a dashboard that can't pull, and then the sending is a small script and a scheduled task
 of the person's own, outside Studio Lock.
 

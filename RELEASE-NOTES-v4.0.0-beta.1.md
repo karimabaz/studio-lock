@@ -35,8 +35,8 @@ while memory sat free. Version 4's rules are on for every agent by default, and 
 
 When memory stays critically short, the guard pauses the fastest-growing job Studio Lock started and resumes it by
 itself once memory recovers. It never ends a job. It also holds new starts, and asks an idle local model server to
-unload its models through the server's own command. `studio_lock guard ask` makes it pause and wait for you;
-`studio_lock guard off` turns it off.
+unload its models through the server's own command. The Memory guard setting on the dashboard (or `studio_lock guard
+ask` and `guard off`) makes it pause and wait for you, or turns it off.
 
 ### More things only one job can use
 
@@ -44,31 +44,88 @@ Besides devices and tools you name (a test phone, a tablet, ComfyUI, Blender, a 
 the desktop (mouse, keyboard and screen, for computer-use and browser agents), the clipboard, and the graphics card's
 video encoders.
 
-### The dashboard: four tabs, and your phone's browser
+### The dashboard: always on, and everything you do is on it
 
-`studio_lock dashboard --open` opens the dashboard on your own computer. It needs no terminal window kept open.
+Open it with the **Studio Lock** icon on your desktop, in your Start menu, in Applications in your home folder (Mac) or
+in your applications menu (Linux), or by double-clicking `studio_lock.py`. The first double-click sets Studio Lock up
+(see Install). No terminal window stays open.
 
-- **Overview:** what runs, the line in the order it starts (with why each job waits, and for how long), the memory
-  floor no job may take, free disk, devices, and each agent session (working, needs you, done).
+- **Always on.** Once someone opens it, the page stays available while Studio Lock runs, only on this computer
+  (127.0.0.1), and a tab you leave open keeps working after sleep, after you put a newer `studio_lock.py` in place
+  and after a restart (the background service opens it again). A computer where nobody opened it opens no port.
+  To have it close when unused, pick "Close the dashboard when I'm not using it" in Customize: after 30 minutes,
+  2 hours or 8 hours.
+- **What you do day to day is on the page.** After setup, your everyday actions have a place on the dashboard (the
+  few that stay commands are under Known limits). Each is confirmed with a Studio Lock box on your own screen (Yes or
+  No, No the default, one at a time, and a one-minute pause after a No): once per page for your settings and the
+  line, and every time for anything that gives agents more room, stops something, moves files to the trash or opens
+  a port. The page shows a command only where no box can open (a computer with no desktop session: a headless
+  machine, or only SSH).
+  [docs/GUI-COVERAGE.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/docs/GUI-COVERAGE.md) lists every
+  action, where it is and how it is confirmed.
+- **One click to reorder.** Drag a waiting job or use its arrows. The first time, the box names two words the page
+  shows; click Yes and that one page may reorder the line, set project priorities and save its settings until you
+  close or reload it. Nothing to type. In Auto a move is a nudge; in My order your order is the line. Only you can
+  reorder, never an agent.
+- **Project priorities.** Every project that used Studio Lock in the last 7 days gets Low, Normal, High or Urgent
+  (Normal by default), for every job of that project whichever AI runs it. High and Urgent jobs go ahead of lower ones,
+  and a lower job may pause (never stop) to make room; Low jobs wait behind Normal ones. Names that differ only in
+  letter case, spaces or punctuation are one project; "Same project as..." combines two names that really differ, and
+  you can separate them again. Changing a level needs the same Yes as reordering.
+- **Your rules and settings**, under the line: priority rules for an owner, a type of job or hours of the day, the
+  memory guard, watch only, narrower starts, the AIs' own estimates, pinned sizes, devices and tools, Phone link, and
+  jobs the memory guard paused (Resume, Always allow, Stop it). **Setup on this computer** there shows whether the
+  Start menu entry and the desktop icon exist and adds or removes them, links OpenClaw's plugin, and undoes setup.
+
+The four tabs:
+
+- **Overview:** what runs (with **Stop this job** for a job Studio Lock started), the line in the order it starts (with
+  why each job waits, and for how long), the memory floor no job may take, free disk, devices, and each agent session
+  (working, needs you, done).
 - **Insights:** measured detail over 24 hours, 3 days or 7 days: jobs per day, busy against idle, waits by cause,
-  booked against actually used, and heat and output (watch only).
-- **Recommendations:** ranked changes to Studio Lock's own settings, each with its measured size. Nothing changes from
-  this tab.
+  booked against actually used, and heat and output (watch only). It fits the window: the cards flow into as many
+  columns as fit (one on a phone, up to three on a wide screen), and tables scroll inside their card. **Left running**
+  has Stop it for each program Studio Lock lists as left behind (never a booked or running job's process). **Space you
+  could get back** has Move to Recycle Bin (Trash on macOS and Linux) for each item: never deleted for good. What
+  the Recycle Bin wouldn't keep (no Bin on that drive, a Bin that is off, an item too big for it or for the room left,
+  paths too long, a network drive) is refused and left as it is, and "Moved" is said only once the item was seen there. Items with their tool's own removal command (caches, worktrees, models)
+  show that command to copy instead. Each asks its own box, naming what it does.
+- **Recommendations:** what Studio Lock measured about your own projects and agents, biggest first: long runs that
+  fail far more often than shorter ones, the same command run again and again on one commit, memory booked far above
+  use (or peaks above the booking), programs left running after jobs, tests that fail more when the computer is busy,
+  bursts of heavy jobs that make others wait, and an AI's time guesses far from what was measured. Each card says what
+  was seen and its measured size, with a suggested prompt for that project's AI and a Copy button: the prompt asks the
+  AI to check first whether the cause is real, say how sure it is, then suggest the smallest safe fix. The cause is a
+  suggestion, not a certainty. Studio Lock's own rule ideas are not on the page; they are for its maintainers
+  (`internal_recommendations`).
 - **History:** every job and decision, filtered by project, type and time, 50 to a page, with "Export everything" to
   a file on your computer.
 
-"Open on your phone" (or `studio_lock phone web`) shows a QR code; your phone's browser opens the same dashboard over
-your private Tailscale network, no app needed. Without Tailscale it explains the setup instead and opens nothing.
+"Open on your phone" shows a QR code; your phone's browser opens the same dashboard over your own Tailscale network, at
+home or away, no app needed. Without Tailscale it explains the setup instead and opens nothing. The code never runs out
+on you: while the panel is open, a fresh one appears before the old one ends. Each code works once, and all of it ends
+when you close the panel, leave the page or a phone pairs.
 
-Every switch on the page asks first, and switching back to "Share it" is confirmed in a box on your own screen.
+It is your computer, so there is also an owner's switch: "Connect directly over the internet". It is off by default. We
+advise using something like Tailscale instead, because a direct connection from your phone's browser isn't encrypted. Turn
+it on, click Yes, and the code appears: Studio Lock asks your router for the way in by itself. If your connection doesn't
+allow it, the page says so. SECURITY.md says what it exposes. Turning it off ends the phones paired that way, and on another
+network it stays "Not connected". We tested it with real router software on a test network, but not with a router from a shop, so
+please tell us how yours does.
+
+If the desktop icon or the Start menu entry goes missing, one line on the Overview offers to put it back.
+
+The switch at the top asks first. "I'm using it" and "Pause new jobs" ask on the page; going back to "Share it" gives
+agents more room, so it asks with the box on your screen. Break the glass (stop every job Studio Lock started and
+empty the line) and Restore ask with the box every time.
 
 ### Measuring the machine, and `studio_lock insights`
 
 Once a minute, while the background service or the dashboard runs, Studio Lock takes one cheap look at the whole
-machine and keeps hourly totals (about 0.6 KB an hour). `studio_lock insights` reads those and the job history and
-says how many jobs finished per day, how much capacity sat idle, why jobs waited and for how long, how much heavy work
-ran outside Studio Lock, and a short ranked list of Studio Lock changes that could raise output. It is computed on
-your computer and sent nowhere. `"machine_rollup": false` in the config turns the measuring off. Every field and unit
+machine and keeps small hourly totals. `studio_lock insights` reads those and the job history and says how many jobs
+finished per day, how much capacity sat idle, why jobs waited and for how long, how much heavy work ran outside
+Studio Lock, and the findings for your AIs that the Recommendations tab shows. It is computed on your computer and
+sent nowhere. `"machine_rollup": false` in the config turns the measuring off. Every field and unit
 is in [docs/METRICS.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/docs/METRICS.md).
 
 ### The AI Intake Form
@@ -78,8 +135,9 @@ for leaving one out, and the reply names what was missing: `--mem` and `--gpu-me
 `--minutes`, `--estimate guess|measured`, `--model-file` (only its size on disk is read), `--blocking
 none|step|project`, `--flex`, `--pausable yes|no`, `--ready-by`, and `--agent`, `--model`, `--effort`. Studio Lock
 blends those answers with what similar jobs really used and keeps score of how close each agent's claims were. The
-routing that acts on the answers is on by default; `studio_lock intake-routing off`, at your own terminal, turns it
-off, and then Studio Lock only records what it would have done.
+routing that acts on the answers is on by default. To turn it off, open "Your rules and settings" on the dashboard
+and set "Use the AIs' own estimates" to Off (or run `studio_lock intake-routing off` in your own terminal); then Studio
+Lock only records what it would have done.
 
 ### The route hook, for five agent tools
 
@@ -93,8 +151,8 @@ unchanged: light commands, pipes, chains, loops and subshells. It never stops a 
 Windows it rewrites only programs that resolve to a real `.exe` for now. The hook never decides a permission, steps
 aside where your own Claude Code `deny` or `ask` rule or Codex `forbidden` or `prompt` rule matches the command, reads
 only the command, and lets the command run as it is if anything goes wrong. `STUDIO_LOCK_HOOK=note` or `=off` in the
-tool's environment turns it down. OpenClaw's hook is a plugin you link yourself with `openclaw plugins install
---link` (setup never edits OpenClaw's config). Each tool's format, limits and sources are in
+tool's environment turns it down. OpenClaw's hook is a plugin: click Link under "Setup on this computer" on the dashboard, and after
+your Yes Studio Lock runs OpenClaw's own commands (setup never edits OpenClaw's config). Each tool's format, limits and sources are in
 [docs/HOOKS.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/docs/HOOKS.md).
 
 ### Run size: which test and build runs pass on this machine
@@ -107,21 +165,41 @@ came with something only Studio Lock could see, such as memory pressure. A "swee
 each have 20 or more runs in the last 14 days. It is what this machine measured, never a rule: nothing orders or
 admits jobs by it, and Studio Lock never stops a job at an agent's own `--timeout`.
 
+### NO ACCESS is not busy
+
+When Studio Lock can't write its folder from where an agent runs it (most often the agent's sandbox, or permissions,
+or a read-only drive), `run`, `claim`, `start`, `release` and `status` answer NO ACCESS at once (exit code 77,
+`"state": "no_access"`) instead of saying the board is busy. The message names the folder, the error and the fix for
+the agent that ran it: for Codex, add the folder to `writable_roots`; for Claude Code, to
+`sandbox.filesystem.allowWrite` (setup does both); for Antigravity, a `write_file` rule; for Gemini CLI, a read-write
+mount or a Seatbelt profile. Or, with your yes, the agent runs Studio Lock's commands outside its sandbox. Agents are
+told not to retry and to tell you what it printed.
+
 ### Also new
 
+- **First run with no terminal.** Opening `studio_lock.py` with no command (a double-click) asks with the Studio Lock
+  box, sets Studio Lock up for you only (your agent tools' hooks and sandbox folders, the shortcuts, the background
+  service, no administrator) and opens the dashboard; after that it just opens the dashboard. What setup did is written
+  to `first-run.log`.
+- **Its own icon.** The Start menu entry and the desktop icon carry Studio Lock's own icon. On Windows the desktop is
+  found where it really is, also when OneDrive moved it.
 - **One-step setup with a clean undo.** `studio_lock setup` finds the agent tools on the computer, shows every change
   as a diff, and prints how to undo it, the route hook included. It also lets Codex's sandbox and Claude Code's optional sandbox write Studio
   Lock's shared folder, while your own settings sit in a private folder that setup keeps out of every sandbox.
 - **Which agent ran it.** The history records which AI tool ran each job (Claude Code, Codex, Antigravity, Cursor,
   Gemini CLI, GitHub Copilot, OpenCode, Amp, Cline and others), so you can compare waits, run times and failures by
-  agent and model.
+  agent and model. When neither the job nor the environment names the model or effort, those two fields come from the
+  tool's own settings file (Codex, Claude Code, Antigravity's CLI), and the history says so: `model_from` and
+  `effort_from` are `flag`, `env` or `settings`. A settings value may not be what that session is using. Unknown stays
+  blank.
 - **A background service** for your login only, with no admin rights.
 - **`studio_lock bench`** runs the same mock workload with and without Studio Lock on your computer and gives you a
   result card. It never turns Studio Lock off for your real agents. See [BENCH.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/BENCH.md).
 - **Heat and fan readings per job** (Windows for now), watch only: heat never changes whether a job runs.
 - **Dashboard integrations:** `report --format prometheus`, `report --out FILE`, and `/metrics` on the local page. See
   [INTEGRATE.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/INTEGRATE.md).
-- **Phone link** for B7 Launcher on Android, off until you turn it on (needs Python 3.13 or newer). See
+- **Phone link** for B7 Launcher on Android, off until you turn it on. It needs Python 3.13 or newer; on an older one the
+  page says so before asking anything, and "Open on your phone" works on any version. See
   [PHONE-LINK.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/PHONE-LINK.md).
 
 ## Version 4's rules are the default
@@ -135,27 +213,44 @@ of owners gives version 4's rules to those agents only.
 
 ## Install
 
+**New to Studio Lock, no terminal:**
+
+- **Windows:** install Python from python.org (its installer makes .py files open with Python), download
+  `studio_lock.py` from this release into a folder of its own (such as `C:\StudioLock`), double-click it and click Yes
+  in the Studio Lock box. A console window flashes while it sets itself up, then the dashboard opens.
+- **Mac:** install Python from python.org (it brings Python Launcher), download `studio_lock.py` into `studio-lock` in
+  your home folder, right-click it, Open With, Python Launcher, and click Yes in the box. Without Python Launcher, run
+  `python3 ~/studio-lock/studio_lock.py` once in Terminal instead.
+- **Linux:** install Python 3 and zenity, download `studio_lock.py` into `studio-lock` in your home folder, allow
+  executing it as a program in its Properties, open it (choose Run if your file manager asks) and click Yes in the
+  box. Where the file manager won't run scripts, or there is no zenity, run `python3 ~/studio-lock/studio_lock.py`
+  once in a terminal instead.
+
+If you use Codex, or Claude Code with its sandbox on, setup also lets those sandboxes write Studio Lock's shared folder.
+It leaves them alone when `studio_lock.py` sits inside a git project or a folder agents work in, and in a terminal when
+you run it from the folder that holds `studio_lock.py`: run it from your home folder.
+
+**In a terminal, or through your AI agent:** use a copy of `studio_lock.py` in its own folder, not a git clone (setup
+won't add sandbox folders for a file inside a git work tree, an agent's project or the folder setup runs in). From
+your home folder, run:
+
+```
+python studio_lock.py setup --dry-run     show every change, write nothing
+python studio_lock.py setup               make the changes, print each one and how to undo it
+python studio_lock.py dashboard --open    the live page
+```
+
+with the full path to `studio_lock.py`. On Mac and Linux use `python3`; on Windows, if `python` isn't found, try
+`py`.
+
 **Coming from Studio Lock 3:** follow [docs/UPGRADE.md](https://github.com/karimabaz/studio-lock/blob/v4.0.0-beta.1/docs/UPGRADE.md). It keeps a copy of Studio Lock 3, swaps the
 file, and shows how to go back. Your board and history stay where they are, and your agents' Studio Lock 3 commands
 keep working.
 
-**New to Studio Lock:**
-
-1. Download `studio_lock.py` from this release into its own folder (for example `C:\StudioLock` on Windows or
-   `~/studio-lock` on Mac or Linux). Use a copy in its own folder, not a git clone: setup won't add sandbox folders
-   for a file that sits inside a git work tree or an agent's project.
-2. From your home folder, run:
-
-   ```
-   python studio_lock.py setup --dry-run     show every change, write nothing
-   python studio_lock.py setup               make the changes, print each one and how to undo it
-   python studio_lock.py dashboard --open    the live page
-   ```
-
-   with the full path to `studio_lock.py`. On Mac and Linux use `python3`; on Windows, if `python` isn't found, try
-   `py`.
-
 ## Undo
+
+On the dashboard: "Your rules and settings", then "Setup on this computer", then **Undo setup**, and Yes in the Studio
+Lock box. Or in a terminal:
 
 ```
 python studio_lock.py setup --undo
@@ -171,6 +266,9 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
 - **Real Macs and real Linux machines.** Daily use is on one Windows PC. The automated test suite runs on Windows (x64
   and Arm), macOS on Apple silicon and Linux (x64 and Arm), but nobody has run version 4 on a real Mac or Linux setup
   yet. That's the main thing this beta is for.
+- **Moving an item to a real Recycle Bin on a real desktop.** The test suite moves test folders to the Recycle Bin on
+  Windows test machines, and the refusals are tested with stand-ins.
+- **Linking OpenClaw's plugin from the dashboard** was tested with a stand-in for OpenClaw, not the real program.
 - **The phone's browser link through a Windows firewall.** It hasn't been tried with Windows Firewall or other
   firewalls between the phone and the PC.
 - **NVIDIA DGX Spark and RTX Spark** are covered only by tests that feed Studio Lock their documented readings, not by
@@ -189,6 +287,9 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
 - **Some readings are Windows only for now** (heat and fan). macOS gives no graphics busy reading without admin, so
   Studio Lock leaves it out there.
 - **Intel Macs aren't supported.** On a Mac, version 4 needs Apple silicon.
+- **A terminal is still needed for a few things:** the first run on a Mac without Python Launcher or a Linux desktop
+  that won't run scripts, going back to Studio Lock 3 (docs/UPGRADE.md), and `STUDIO_LOCK_V4_OWNERS`. On a computer with
+  no desktop session, every confirmation is a typed word in a terminal.
 - **Claude Code has no sandbox on native Windows**, so there setup adds only deny rules for Studio Lock's private
   folders; they keep Claude Code's edit tools out but don't hold back a command it runs.
 - **The route hook leaves some things alone:** programs you add in `catalog.json` (`studio_lock run` still knows
@@ -204,17 +305,20 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
 - what you saw: a job that waited when it shouldn't have, one that didn't wait when it should, anything that was slow
   or confusing, and anything that went wrong moving over or going back
 
-A bench share file (`studio_lock bench`, then `bench --export`) helps if you made one. Studio Lock never sends anything
-anywhere, so read anything you paste first and share only what you're comfortable sharing.
+A bench share file (`studio_lock bench`, then `bench --export`) helps if you made one. Studio Lock never sends it
+anywhere by itself, so read anything you paste first and share only what you're comfortable sharing.
 
 ## Privacy
 
-- **No account, no cloud, no telemetry.** Studio Lock never starts a network connection. There is no B7 server and no
-  relay.
-- **The dashboard listens only on 127.0.0.1**, opens when you ask for it, and closes after 30 minutes unused.
-- **The phone's browser view** listens only on this computer's private Tailscale address, only after you pair a phone
-  or press the button, and every request needs that phone's own key. **Phone link** is off until you turn it on,
-  answers only your own networks' addresses, and is encrypted with a key only your paired phone and your computer have.
+- **No account, no cloud, no telemetry.** Studio Lock never starts a network connection, except to your own router while the
+  owner's switch ("Connect directly over the internet") is on. There is no B7 server and no relay.
+- **The dashboard listens only on 127.0.0.1**, and every request needs the page's key. Its port opens the first time
+  someone asks for the dashboard and then stays open while Studio Lock runs, unless you pick "Close the dashboard when
+  I'm not using it" in Customize.
+- **The phone's browser view** listens only on this computer's private Tailscale address (unless you turn on the
+  override, the owner's switch), only after you pair a phone
+  or press the button, and every request needs that phone's own key. Away from home it travels over your own Tailscale. **Phone link** is off until you turn it on,
+  answers only your own networks' addresses (unless you turn on the override), and is encrypted with a key only your paired phone and your computer have.
 - **It never reads or stores agent tokens, API keys or model traffic.** The route hook reads only the command, never
   the prompt, chat or transcript some tools send along with it. Job names and commands it keeps are redacted
   (anything that looks like a token, password or key becomes `***`).
@@ -223,9 +327,14 @@ anywhere, so read anything you paste first and share only what you're comfortabl
 - **Your numbers stay on your computer.** `studio_lock export --month YYYY-MM` and `studio_lock bench --export` write
   a file on your own computer (the bench's share file leaves out your computer's name, your user name and your paths;
   the monthly export keeps owner and job names, redacted). Studio Lock never sends either one.
-- **It never stops a job on its own.** The memory guard pauses and resumes; only you can stop jobs
-  (`studio_lock break-glass`, confirmed at your own terminal). The one exception is cleanup: a program that a finished
-  job left running is stopped only once it sits idle.
+- **It never stops a job on its own.** The memory guard pauses and resumes; only you can stop jobs, with Stop this job
+  or Break the glass on the dashboard, each confirmed with Yes in a Studio Lock box on your own screen (or
+  `studio_lock break-glass` in your own terminal, with a typed word). The one exception is cleanup: a program that a
+  finished job started and left running is stopped only once it has sat idle for 15 minutes.
+- **Cleanup never deletes files.** Space you could get back goes to the Recycle Bin or Trash, after your Yes, and can
+  be restored from there, or it stays where it is.
+- **It never reads a sign-in file.** For the model and effort it reads two named fields of the agent tool's settings file
+  and keeps nothing else from it.
 - **No admin rights.** Setup and the background service run for your login only.
 
 Free and open source under the Apache License 2.0. Studio Lock by B7. Copyright B7 Collective LLC.
