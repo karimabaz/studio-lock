@@ -27899,7 +27899,8 @@ class DirectAccess:
         if self.fd is not None:
             return True
         try:
-            fd = os.open(person_path("phone-direct.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fd = os.open(person_path("phone-direct.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                         0o600)                         # safe-write: only locked, never written; no links followed
         except OSError:
             return False
         try:
@@ -36760,7 +36761,7 @@ $("prefs-form").addEventListener("submit", async (ev) => {
   } catch (e) { $("prefs-err").textContent = "Not saved. Is Studio Lock still running?"; }
 });
 
-/* mode: every switch asks first */
+/* mode: every switch asks first. */
 const MODE_RANK = { normal: 0, using: 1, paused: 2 };
 const MODE_NAME = { normal: "Share it", using: "I'm using it", paused: "Pause new jobs" };
 const MODE_DOES = { normal: "Agents share this computer as usual and can start heavy jobs again.", using: "Only light jobs start while you use the computer, and running jobs keep going.", paused: "Nothing new starts, and running jobs finish on their own." };
