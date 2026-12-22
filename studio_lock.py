@@ -24688,7 +24688,7 @@ GUARD_RESUME_GAP_SECONDS = 20
 GUARD_ALONE_SECONDS = 120       # nothing runs and only paused jobs are left: while there is room (guard_room), one
 GUARD_ALONE_MAX_SECONDS = 600   # goes on after this long (twice as long each time it was paused, at most the second)
 GUARD_NO_ROOM = "There isn't enough memory for it to go on. It waits until there is, unless you resume or stop it"
-GUARD_NO_END = "It was starting processes without end, so it stays paused until you resume or stop it"
+GUARD_NO_END = "It was starting processes without end, so it waits until memory is back to normal, unless you resume or stop it"
 GUARD_EFFECT_SECONDS = 45       # after a pause, the next waits this long: paging a paused job out takes a while
 RUNAWAY_PROCS = 200
 COMMIT_WHY = "the system's commit limit is almost full"
@@ -25108,7 +25108,7 @@ def _guard_tick(force, startup, cfg, own=False):
     # Paused jobs keep their memory, so with every job paused memory may never come back and nothing would ever end.
     # Then one paused job goes on although memory is short, while there is measured room for it: a job that never stops
     # growing would else be let go again and again until nothing is left (never in "ask", and never one that was
-    # starting processes without end: there the person decides).
+    # starting processes without end: that one waits until memory is back to normal).
     runs = {h["id"] for h in holds if h["id"] not in paused and trees[h["id"]][-1][1]}
     stuck = [x for x in items if x.get("kind") == "memory" and x.get("host") in (None, host) and not item_ended(x, t)
              and not x.get("runaway") and not (x.get("ask") and mode == "ask")] if not runs else []
@@ -25132,8 +25132,6 @@ def _guard_tick(force, startup, cfg, own=False):
             need = x.get("for") in live
         elif mode == "off" or x is goes:
             need = False
-        elif x.get("runaway"):
-            need = True
         elif (x.get("ask") and mode == "ask") or level != "normal":    # back to auto: ask-paused ones resume
             need = True
         elif startup:
@@ -25144,8 +25142,8 @@ def _guard_tick(force, startup, cfg, own=False):
         if need or resume_item(x, t):                   # (its marker unreadable right now: kept, tried again)
             keep.append(x)
             if x["kind"] == "memory":                   # why it doesn't go on by itself, for the person
-                held = None if x.get("ask") and mode == "ask" else GUARD_NO_END if x.get("runaway") else \
-                    GUARD_NO_ROOM if x in stuck and level != "normal" and not guard_room(
+                held = None if x.get("ask") and mode == "ask" or level == "normal" else \
+                    GUARD_NO_END if x.get("runaway") else GUARD_NO_ROOM if x in stuck and not guard_room(
                         gm or {}, 1.25 if x.get("held") else 1.0) else None
                 if held != x.get("held"):
                     x["held"], wrote = held, True
@@ -25206,7 +25204,8 @@ def _guard_tick(force, startup, cfg, own=False):
                     n = st.setdefault("pauses", {})
                     n[v["id"]] = x["n"] = int(n.get(v["id"]) or 0) + 1       # paused again: it waits longer to resume
                     if v in fast:
-                        x["runaway"], x["held"] = True, GUARD_NO_END   # it never goes on by itself
+                        x["runaway"] = True             # it never goes on by itself while memory is short
+                        x["held"] = GUARD_NO_END if mode != "ask" else None
                     st["pauses"] = {k: c for k, c in n.items() if k in {h["id"] for h in b["holds"]}}
                     st["last_pause"], st["on_room"] = tnow, None
                     keep.append(x)
@@ -25217,7 +25216,8 @@ def _guard_tick(force, startup, cfg, own=False):
                     log_event("guard_pause", owner=v.get("owner"), job=v.get("job"), hold=v["id"], why=reason,
                               avail_mb=mb, pressure=pressure)
                     notify("Paused %s's job %s (not stopped): memory was critically short. %s" % (
-                        v.get("owner"), v.get("job"), "It resumes by itself." if mode != "ask" and v not in fast else
+                        v.get("owner"), v.get("job"), "It resumes by itself%s." % (
+                            " once memory is back to normal" if v in fast else "") if mode != "ask" else
                         "Run `studio_lock guard resume %s` or `guard stop %s`." % (v["id"], v["id"])))
         st["bucket"] = 0.0
     if level != "normal" and mode != "off" and t:

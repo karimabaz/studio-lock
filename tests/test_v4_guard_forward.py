@@ -185,7 +185,7 @@ class Forward(Jobs):
         self.assertEqual(self.look([h], alone_since=time.time() - 5000), {h["id"]})
         self.assertFalse(self.moving(f))
 
-    def test_a_job_starting_processes_without_end_is_paused_even_as_the_last_one_and_never_goes_on_by_itself(self):
+    def test_a_job_starting_processes_without_end_is_paused_even_as_the_last_one_and_never_goes_on_while_memory_is_short(self):
         jobs = [self.job(owner=o) for o in ("a", "b")]
         holds = [h for _, _, h in jobs]
         self.board(holds=holds)
@@ -195,13 +195,30 @@ class Forward(Jobs):
             self.assertEqual(len(self.look(holds)), 2)
         still = self.look(holds, alone_since=time.time() - 5000)
         self.assertEqual(still, {last["id"]})           # the ordinary job goes on first
-        self.board(holds=[dict(last, paused="memory")])
+        self.board(holds=[x for x in self.read_board()["holds"] if x["id"] == last["id"]])
         self.assertEqual(self.look([last], alone_since=time.time() - 5000), {last["id"]})   # this one not, with all the
-        self.live("cpu=10,avail=12,total=16,room=20")                                       # room there is
-        self.assertEqual(self.look([last], level="normal", bucket=0, resumed=0,
-                                   normal_since=time.time() - 9000), {last["id"]})
+        self.live(SHORT + ",room=12")                                                       # room there is
+        self.assertEqual(self.look([last], alone_since=time.time() - 50000), {last["id"]})
+        self.live("cpu=10,avail=1.4,total=16,room=12")  # and not while it is only tight
+        self.assertEqual(self.look([last], bucket=0, alone_since=time.time() - 50000), {last["id"]})
         self.assertEqual([x["held"] for x in sl.guard_status()["paused"]], [sl.GUARD_NO_END])
+        self.assertIn("it waits until memory is back to normal", self.said())
         self.assertFalse(self.moving(next(f for _, f, h in jobs if h is last)))
+
+    def test_a_job_that_started_many_processes_resumes_like_any_other_when_memory_is_back_to_normal(self):
+        p, f, h = self.job()
+        self.board(holds=[h])
+        told = []
+        with mock.patch.object(sl, "RUNAWAY_PROCS", 0), mock.patch.object(sl, "notify", told.append):
+            self.assertEqual(self.look([h]), {h["id"]})
+        self.assertIn("It resumes by itself once memory is back to normal.", told[-1])
+        self.assertTrue(sl.paused_items()[0]["runaway"])
+        self.live("cpu=10,avail=12,total=16,room=20")
+        calm = dict(level="normal", bucket=0, resumed=0)
+        self.assertEqual(self.look([h], normal_since=time.time() - sl.GUARD_RESUME_SECONDS + 15, **calm), {h["id"]})
+        self.assertIsNone(sl.guard_status()["paused"][0]["held"])        # the same wait as any other, nothing to click
+        self.assertEqual(self.look([h], normal_since=time.time() - sl.GUARD_RESUME_SECONDS - 1, **calm), set())
+        self.assertTrue(self.moving(f))
 
 
 class Computer:
