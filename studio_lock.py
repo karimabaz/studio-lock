@@ -321,13 +321,33 @@ def safe_append_fd(p, opener=None):
                                          getattr(os, "O_BINARY", 0), 0o600)   # safe-write: checked append
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (hasattr(os, "getuid") and st.st_uid != os.getuid()) \
-                or (pre is not None and (st.st_ino, st.st_dev) != (pre.st_ino, pre.st_dev)):
+        if _link_like(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (
+                hasattr(os, "getuid") and st.st_uid != os.getuid()) or (
+                pre is not None and (st.st_ino, st.st_dev) != (pre.st_ino, pre.st_dev)):
             _refuse(p, "it changed into something else while it was opened")
     except BaseException:
         os.close(fd)
         raise
     return fd
+
+
+def append_row(p, row):
+    """One row at the end of a file that several processes write at the same moment (the history, the audit log, the
+    hours file): in one write, whatever its length, so no two rows ever cover or split each other. (Older builds on Windows,
+    and the kit, find the end first and write then: beside one of those a row can still be lost.)"""
+    data = (row + "\n").encode("utf-8")
+    for attempt in range(3):
+        try:
+            fd = append_fd(p)
+            break
+        except OSError as e:                            # it was rotated just as it was opened: the new one
+            if e.errno != errno.ELOOP or attempt == 2:      # (a link is refused each time)
+                raise
+    try:
+        while data:                                     # once; a disk that is just full takes a part, then says so
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
 
 
 def write_bytes_safe(dest, data=b""):
@@ -482,8 +502,7 @@ def log_event(kind, **row):
         row.setdefault("resource", "pc")
     try:
         os.makedirs(home_dir(), exist_ok=True)
-        with os.fdopen(safe_append_fd(history_path()), "a", encoding="utf-8") as f:   # never through a link
-            f.write(json.dumps(row) + "\n")
+        append_row(history_path(), json.dumps(row))     # never through a link
         if not os.environ.get("STUDIO_LOCK_HISTORY") and os.path.getsize(history_path()) > HISTORY_ROTATE_BYTES:
             rotate_history()                            # never another tool's history (the kit's): it isn't ours
     except OSError:
@@ -4718,7 +4737,7 @@ def rotate_history():
             learned_stats()
             if _STATS.get("hp") == (hp, home_dir()) and _STATS["saved"] < _STATS["size"]:
                 _save_stats(_STATS, os.stat(hp))         # the cache holds everything before the file moves
-            os.replace(hp, hp + ".1")                   # on Windows this fails while another write is open: next time
+            os.replace(hp, hp + ".1")                   # on Windows this fails while a reader has it open: next time
     except OSError:
         pass
     finally:
@@ -19257,8 +19276,9 @@ def ticket_queued(t, busy_why=None):
 
 def append_fd(p):
     """A file descriptor that always writes at the end of the file, even when several processes share it: O_APPEND
-    on POSIX; on Windows a handle with only append access (there O_APPEND is emulated per process, so a ticket's job
-    and its runner would overwrite each other's lines)."""
+    on POSIX; on Windows a handle with only append access (there O_APPEND is emulated per process: a seek, then a write, so
+    a ticket's job and its runner, or two processes writing the history, would overwrite each other's lines). It lets others
+    rename the file meanwhile, so a rotation never waits for it: a row on its way then lands in the older file."""
     if not IS_WIN:
         return safe_append_fd(p)
     return safe_append_fd(p, _win_append_fd)
@@ -19275,7 +19295,8 @@ def _win_append_fd(p):
     h = k.CreateFileW(p, 0x0004 | 0x0080 | 0x00100000, 0x7, None, 4, 0x80 | 0x00200000, None)   # safe-write: append
     #                                     only, never through a reparse point (FILE_FLAG_OPEN_REPARSE_POINT; checked)
     if not h or h == wintypes.HANDLE(-1).value:
-        raise OSError("can't open %s for appending (error %d)" % (p, ctypes.get_last_error()))
+        code = ctypes.get_last_error()                  # (as os.open would say it: a PermissionError and so on)
+        raise OSError(0, ctypes.FormatError(code).strip(), p, code)
     return msvcrt.open_osfhandle(h, os.O_APPEND | os.O_WRONLY)
 
 
@@ -20248,8 +20269,7 @@ def audit(action, text, done=True, **row):
                     pass
             if os.path.islink(p):
                 continue                                     # never through a link
-            with os.fdopen(safe_append_fd(p), "a", encoding="utf-8") as f:
-                f.write(json.dumps(row) + "\n")
+            append_row(p, json.dumps(row))
             return
         except OSError:
             continue
@@ -21598,8 +21618,7 @@ def machine_fold(state, raw, t, cost_ms=None):
 
 def _machine_append(line):
     hours, _, _ = machine_files()
-    with os.fdopen(safe_append_fd(hours), "a", encoding="utf-8") as f:   # never through a link
-        f.write(json.dumps(line, separators=(",", ":")) + "\n")
+    append_row(hours, json.dumps(line, separators=(",", ":")))   # never through a link
     if os.path.getsize(hours) > MACHINE_ROTATE_BYTES:
         try:
             os.replace(hours, hours + ".1")             # one old file kept: the oldest months fall off
