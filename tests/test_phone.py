@@ -217,7 +217,7 @@ class Off(Phones):
         there = self.path("copy")
         shutil.copytree(os.path.dirname(phone.__file__), os.path.join(there, "studiolock"),
                         ignore=shutil.ignore_patterns("phone*", "__pycache__"))
-        program = os.path.join(there, "studiolock", "__main__.py")
+        program = os.path.join(there, "studiolock")     # the folder, as Studio Lock starts itself
         self.assertEqual(self.sl("run", "--", *python("print('ran')"), program=program), (0, "ran" + os.linesep))
         self.assertEqual(json.loads(self.sl("report", program=program)[1])["phone"], {"on": False, "phones": 0})
         self.assertIn("isn't in this copy", self.sl("phone", "list", program=program)[1])
