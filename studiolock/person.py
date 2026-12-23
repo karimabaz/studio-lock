@@ -24,7 +24,8 @@ def switch():
     hold it, this version's and the one the B7 kit uses; the stricter counts."""
     found = [_read(file_path) for file_path in _files()]
     if os.path.lexists(_glass_file()):                  # its being there is the sign, whatever it says
-        found.append({"mode": "glass", "set": None, "until": None})
+        said = store.read_json(_glass_file())
+        found.append({"mode": "glass", "set": said.get("since") if isinstance(said, dict) else None, "until": None})
     return max(found, key=lambda one: ORDER.index(one["mode"]))
 
 

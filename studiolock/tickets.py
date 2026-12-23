@@ -143,6 +143,8 @@ def read(ticket_id):
         ticket = store.read_json(_file(ticket_id, "json"))
     if not isinstance(ticket, dict) or not isinstance(ticket.get("state"), str):
         return None
+    if ticket["state"] == "lost":
+        return _with_its_job(ticket)
     if ticket["state"] in LIVE:
         if not ticket.get("runner_pid"):
             if (store.seconds_since(ticket.get("created")) or 1e9) > 60:
@@ -151,9 +153,24 @@ def read(ticket_id):
             again = store.read_json(_file(ticket_id, "json")) or ticket         # it may have ended properly just now
             if again["state"] not in LIVE:
                 return again
-            return _lost(ticket, "its runner ended with the shell that started it" if ticket.get("kept_in_shell") else
+            return _lost(_with_its_job(ticket), "its runner ended with the shell that started it" if ticket.get("kept_in_shell") else
                          "its runner was stopped")
     return ticket
+
+
+def _with_its_job(ticket):
+    """A runner killed just as its job began hadn't written down the job's process, but the board has it."""
+    if not ticket.get("job_pid"):
+        with contextlib.suppress(board.BoardError):
+            for hold in (board.read() or board.empty())["holds"]:
+                if hold.get("ticket") == ticket["id"] and hold.get("job_pid"):
+                    ticket.update(job_pid=hold["job_pid"], job_pid_start=hold.get("job_pid_start"))
+    return ticket
+
+
+def began(ticket):
+    """May its job have run?"""
+    return bool(ticket.get("job_pid")) or os.path.lexists(_file(ticket["id"], "once"))
 
 
 def job_still_runs(ticket):

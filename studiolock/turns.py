@@ -14,6 +14,7 @@ LOOK_SECONDS = 1.0              # how often anyone comes by
 READINGS_KEPT = 4               # growth is seen over the last few
 READINGS_KEPT_SECONDS = 12.0    # but nobody goes by one older than this
 SEEN_SECONDS = 600.0            # how often the board says anew who still waits
+FROZEN_SECONDS = 30.0           # a program that doesn't take its turn for this long is passed over until it comes by again
 ENGINE = 5                      # marks the entries this version made; only their processes are ever paused
 
 
@@ -29,10 +30,16 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
         for dead in board.clean(now):
             _tell_lost(dead)
         if hold and not (ended and ended.is_set()):
-            if all(one["id"] != hold["id"] for one in now["holds"]):
+            there = next((one for one in now["holds"] if one["id"] == hold["id"]), None)
+            if there is None:
                 now["holds"].append(hold)
                 process.resume(processes(hold))         # the board that is gone may have been the only one to know of a pause
+            else:                                       # (the copy that took a damaged board's place may not know the process)
+                there.update(job_pid=hold["job_pid"], job_pid_start=hold["job_pid_start"])
         readings, fresh = _read_computer(now, bool(ask and ask["card"]))
+        if ask and ask["id"] in _passed_over(readings[-1]):
+            del readings[-1]["ready"][ask["id"]]
+            _keep(readings)
         if fresh:
             _last_resort(now, readings)
         booking = why = None
@@ -62,7 +69,7 @@ def name_process(hold, pid, started):
             there = dict(hold)                          # the board was lost
             now["holds"].append(there)
         there.update(job_pid=pid, job_pid_start=started)
-        board.save(now)
+        board.save(now, copy=False)
     if person.switch()["mode"] == "glass":              # (broken later than this, the glass finds the process on the board)
         raise board.BoardError("the person broke the glass")
 
@@ -71,7 +78,7 @@ def _only_waits(ask):
     """A look without the lock, which changes nothing: does this job still wait, with nothing to do on the board? Whatever
     else it finds is looked at again under the lock."""
     readings = last_readings()
-    now = None if _old(readings) or _claim_ended(ask) else board.read()
+    now = None if _old(readings) or ask["id"] in _passed_over(readings[-1]) or _claim_ended(ask) else board.read()
     if not now:
         return False
     before, dead = _signature(now), board.clean(now)
@@ -115,7 +122,7 @@ def _read_computer(now, asks_for_card):
     wants_card = asks_for_card or any(entry.get("card") for entry in now["holds"] + now["queue"])
     if kept and time.time() - kept[-1]["time"] < LOOK_SECONDS:
         if wants_card and not kept[-1].get("graphics"):         # the first job that asks for them
-            kept[-1]["graphics"] = graphics.now()
+            kept[-1].update(_graphics())
             _keep(kept)
         return kept, False
     everything, before = process.table(), kept[-1] if kept else None
@@ -123,11 +130,10 @@ def _read_computer(now, asks_for_card):
     one = dict(machine.memory(), time=time.time(), times=times, used={}, card_used={},
                processor=machine.processor_percent(before and before["times"], times))
     one["ports_in_use"] = _ports_in_use(now)
-    known = before and before.get("graphics")           # (a chip that shares the memory stays one: no need to look again)
-    one["graphics"] = (known if known and known["kind"] == "shared" else graphics.now()) if wants_card else None
+    one.update(_graphics(before) if wants_card else {"graphics": None, "card": None})
     families = {hold["id"]: processes(hold, everything) for hold in now["holds"]}
-    card_users = graphics.memory_by_process(one["graphics"], {pid for pids in families.values() for pid in pids}) if \
-        _card(one) else {}
+    card_users = graphics.memory_by_process(one["card"], {pid for pids in families.values() for pid in pids}) if \
+        one["card"] else {}
     for hold in now["holds"]:
         pids = families[hold["id"]]
         one["used"][hold["id"]] = round(process.memory_gb(pids, everything), 3)
@@ -136,6 +142,7 @@ def _read_computer(now, asks_for_card):
             if now_used[hold["id"]] > hold.get(most, 0.0) + 0.02:
                 hold[most] = now_used[hold["id"]]
     kept = kept[1 - READINGS_KEPT:] + [one]
+    one["ready"] = _ready(now, kept, before.get("ready", {}) if before else {})
     _keep(kept)
     return kept, True
 
@@ -145,10 +152,25 @@ def _keep(readings):
         store.write_json(store.path("computer.json"), readings)
 
 
-def _card(reading):
-    """The graphics card as far as it limits anything: one with memory of its own that can be read, else None."""
-    found = reading.get("graphics")
-    return found if found and found["kind"] == "card" else None
+def _graphics(before=None):
+    """The part of a reading about the graphics. `card`: as far as they limit anything, a card with memory of its own that can
+    be read, else None."""
+    known = before and before.get("graphics")           # (a chip that shares the memory stays one: no need to look again)
+    found = known if known and known["kind"] == "shared" else graphics.now()
+    return {"graphics": found, "card": found if found["kind"] == "card" else None}
+
+
+def _ready(now, readings, earlier):
+    """{ask id: since when it could have started}. Its own program starts it within a second or so, unless that is stopped
+    (Ctrl+Z, a suspended agent): then it would hold everyone back for good."""
+    readings[-1]["ready"] = earlier
+    over = _passed_over(readings[-1]) & {ask["id"] for ask in waiting(now)}
+    return {name: earlier.get(name, time.time()) for name in
+            over.union(name for name, wait in decide(now, readings).items() if wait is None)}
+
+
+def _passed_over(reading):
+    return {name for name, since in reading.get("ready", {}).items() if time.time() - since > FROZEN_SECONDS}
 
 
 def processes(hold, everything=None):
@@ -233,17 +255,18 @@ def move(ask_id, before_id):
 
 
 def decide(now, readings, ports_in_use=None):
-    """rules.decide for this board: {ask id: None (it starts now) or a rules.Wait}. A claim only holds its things: it may be
+    """rules.decide for this board: {ask id: None (it starts now) or a rules.Wait}, without those passed over. A claim only holds its things: it may be
     there all day, and what its process uses shows in free memory already. `ports_in_use`: as of now, else the last reading
     says which."""
-    latest, asks = readings[-1], waiting(now)
+    latest, over = readings[-1], _passed_over(readings[-1])
+    asks = [ask for ask in waiting(now) if ask["id"] not in over]
     ports_in_use = latest.get("ports_in_use", []) if ports_in_use is None else ports_in_use
     line = [{"id": ask["id"], "title": "%s (%s)" % (ask["job"], ask["owner"]), "names": ask["resources"],
              "size": ask["mem_gb"], "inside": bool(ask.get("inside")), "card": ask.get("card"),
              "waited": max(0.0, time.time() - ask.get("room_since", 1e12))} for ask in asks]
     running = [_as_rules_see(hold, readings) for hold in now["holds"] if not hold.get("inside") and hold.get("via") != "claim"]
     computer = {"free": latest["free"], "committed": latest["committed"], "limit": latest["limit"],
-                "cushion": rules.cushion(latest["total"] or 0), "card": _card(latest)}
+                "cushion": rules.cushion(latest["total"] or 0), "card": latest.get("card")}
     return rules.decide(line, running, computer, _taken(now, ports_in_use), person.switch()["mode"])
 
 

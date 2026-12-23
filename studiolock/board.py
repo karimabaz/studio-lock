@@ -214,10 +214,13 @@ def read(file_path=None):
     return board
 
 
-def save(board):
-    """Write the board, its copy first and for certain: whatever happens, a power cut too, one of the two is whole."""
+def save(board, copy=True):
+    """Write the board, its copy first and for certain: whatever happens, a power cut too, one of the two is whole. The copy may
+    stay behind (`copy=False`, several times faster) where the change only names a job's process or takes a booking off: when
+    the copy is needed, that process has ended and the booking falls away by itself."""
     try:
-        store.write_json(_copy_path(), board, lasting=True)
+        if copy:
+            store.write_json(_copy_path(), board, lasting=True)
         store.write_json(store.board_path(), board)
     except OSError as error:
         raise BoardError("the board can't be saved: %s" % error, "disk")

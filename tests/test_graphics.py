@@ -17,7 +17,7 @@ GB = 2 ** 30
 @contextlib.contextmanager
 def computer(system, nvidia=None, names=(), arm=False, drm="nowhere", apple=None):
     """This computer answers as another one. `nvidia`: what nvidia-smi prints, None when there is none."""
-    def output(command):
+    def output(command, seconds=10):
         if "sysctl" in command[0]:
             return apple
         return nvidia if "--query-gpu" in command[1] else ""
@@ -63,6 +63,8 @@ class Kinds(unittest.TestCase):
             self.assertEqual(self.kind("windows", names=["Intel(R) UHD Graphics 770", name]), "unreadable", name)
         self.assertEqual(self.kind("linux", nvidia="NVIDIA GeForce RTX 3080, [GPU requires reset], [GPU requires reset]\n"),
                          "unreadable")
+        for numbers in ("nan, 24564", "-5, 24564", "25000, 24564", "0, 0"):
+            self.assertEqual(self.kind("linux", nvidia="Tesla T4, %s\n" % numbers), "unreadable", numbers)
         self.assertEqual(self.kind("mac", apple="0\n"), "unreadable")
         self.assertEqual(self.kind("windows"), "none")
         self.assertEqual(self.kind("linux"), "none")
@@ -73,6 +75,7 @@ class Kinds(unittest.TestCase):
         cases = (("shared", "0000:c5:00.0", "0x1002", dict(amd, mem_info_vram_total=96 * GB), "in1_input"),     # set aside
                  ("card", "0000:03:00.0", "0x1002", amd, "freq2_input"),
                  ("unreadable", "0000:03:00.0", "0x1002", {}, "temp1_input"),       # the older driver
+                 ("unreadable", "0000:03:00.0", "0x1002", dict(amd, mem_info_vram_used="busy"), "freq2_input"),
                  ("shared", "0000:00:02.0", "0x8086", {}, None), ("unreadable", "0000:03:00.0", "0x8086", {}, None),
                  ("unreadable", "0000:01:00.0", "0x10de", {}, None), ("shared", "soc-gpu", None, {}, None))
         for kind, address, vendor, files, sensor in cases:

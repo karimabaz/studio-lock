@@ -12,7 +12,7 @@ from unittest import mock
 
 from helpers import NOTE, PROGRAM, PYTHON, ROOT, SLEEP, SMALL_COMPUTER, OwnFolder, python
 
-from studiolock import board, jobs, machine, person, process, report, store, tickets, turns
+from studiolock import board, cli, jobs, machine, person, process, report, store, tickets, turns
 
 WINDOWS = os.name == "nt"
 GROW = """import os, sys, time
@@ -195,6 +195,8 @@ class Running(OwnFolder):
     def test_of_two_that_return_for_one_job_together_only_the_first_gets_its_old_place(self):
         self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
         gone, between, first, second = (jobs.ask_for("x", name, ["phone"], python(name)) for name in ("a", "b", "a", "a"))
+        second["at"] += 1                               # (Windows' clock may give all four the same time)
+        between["at"] = gone["at"] + 0.001
         turns.take(gone)
         turns.take(between)
         now = board.load()
@@ -210,6 +212,43 @@ class Running(OwnFolder):
         with mock.patch.object(turns, "LOOK_SECONDS", 60.0), mock.patch.object(board, "locked", side_effect=first_the_other):
             turns.take(second)
         self.assertEqual([ask["id"] for ask in turns.waiting(board.load())], [first["id"], between["id"], second["id"]])
+
+    def test_a_program_that_is_stopped_holds_nobody_back_and_keeps_its_place(self):
+        """Ctrl+Z, or a suspended agent: it lives, but doesn't take its turn."""
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        stopped, second, third = (jobs.ask_for("x", name, ["phone"], python(name)) for name in "abc")
+        second["at"], third["at"] = stopped["at"] + 0.001, stopped["at"] + 0.002
+        with mock.patch.multiple(turns, FROZEN_SECONDS=1.0, LOOK_SECONDS=0.1):
+            for ask in (stopped, second, third):
+                turns.take(ask)
+            jobs.release(jobs.project(), everything=True)
+            until, booking = time.monotonic() + 0.8, None
+            while time.monotonic() < until:
+                self.assertIsNone(turns.take(second))
+                time.sleep(0.05)
+            booking = self.until(lambda: turns.take(second), 5)
+            waiting = report.document()["waiting"]
+            self.assertEqual([one["name"] for one in waiting], [stopped["id"], third["id"]])
+            self.assertIn("stopped answering", waiting[0]["why"])
+            self.assertIsNone(turns.take(stopped))      # it goes on: not its turn now, but its old place again
+            jobs._give_back(booking, "ok")
+            time.sleep(0.2)
+            self.assertIsNone(turns.take(third))
+            self.assertTrue(turns.take(stopped))
+
+    def test_a_slow_computer_makes_nobody_lose_a_turn(self):
+        """Nobody comes by for longer than a stopped program is waited for."""
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        first, second = (jobs.ask_for("x", name, ["phone"], python(name)) for name in "ab")
+        second["at"] = first["at"] + 0.001
+        with mock.patch.multiple(turns, FROZEN_SECONDS=1.0, LOOK_SECONDS=0.1, READINGS_KEPT_SECONDS=0.5):
+            turns.take(first)
+            turns.take(second)
+            jobs.release(jobs.project(), everything=True)
+            self.assertIsNone(turns.take(second))
+            time.sleep(1.5)
+            self.assertIsNone(turns.take(second))
+            self.assertTrue(turns.take(first))
 
     def test_a_busy_board_is_one_more_reason_to_wait(self):
         busy, ask = board.BoardError("another program is changing the board"), jobs.ask_for("x", "x", [], python("pass"))
@@ -531,6 +570,22 @@ class Tickets(OwnFolder):
         time.sleep(1)
         with open(self.path("ran")) as file:
             self.assertEqual(file.read(), "x\n")
+
+    def test_a_runner_killed_before_it_wrote_the_job_down_does_not_run_it_again(self):
+        """The board knows the job already, the ticket doesn't."""
+        command = python(SLEEP, 60)
+        job, now = self.popen(program="-c", *command[2:]), board.load()
+        ask = jobs.ask_for("x", "x", [], command, "ticket")
+        gone = {"runner_pid": 2 ** 22 + 5, "runner_start": 1}
+        ticket = dict(gone, id="t0123abcd", state="waiting", owner="x", job="x", created=store.now_text(), ask=ask,
+                      command_hash=store.hashed(json.dumps([os.getcwd(), command])))
+        tickets._save(ticket)
+        now["holds"].append(dict(ask, pid=gone["runner_pid"], pid_start=1, ticket=ticket["id"], job_pid=job.pid,
+                                 job_pid_start=process.start_time(job.pid), **gone))
+        board.save(now)
+        self.assertIn("the job itself still runs", cli.ticket_words(tickets.read(ticket["id"])))
+        again, new = tickets.start(jobs.ask_for("x", "x", [], command, "ticket"), command)
+        self.assertEqual((again["id"], new), (ticket["id"], False))
 
     def test_a_ticket_started_inside_a_job_is_no_part_of_it_but_its_own_child_is(self):
         code = ("import subprocess, sys, time\nown = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"

@@ -35,7 +35,8 @@ def document(rows=None):
                  "gpu_percent": None, "commit_gb": _rounded(latest["committed"]),
                  "commit_limit_gb": _rounded(latest["limit"])},
         "graphics": _graphics(latest),
-        "mode": dict(switch, mode="paused") if switch["mode"] == "glass" else switch, "lockdown": switch["mode"] == "glass",
+        "mode": dict(switch, mode="paused") if switch["mode"] == "glass" else switch,
+        "lockdown": {"since": switch["set"] or ""} if switch["mode"] == "glass" else None,
         "running": [_running(hold, latest) for hold in now["holds"]],
         "waiting": _waiting(now, readings), "resources": _things(now),
         "week": _week(finished(7) if rows is None else rows), "phone": {"on": False, "phones": 0}, "agents": []}
@@ -62,7 +63,9 @@ def _running(hold, latest):
 
 def _waiting(now, readings):
     """Who waits, in the order they start, each with the reason as of the last reading."""
-    answers, unknown = turns.decide(now, readings) if readings else {}, rules.Wait("the computer can't be read now", False)
+    answers = turns.decide(now, readings) if readings else {}
+    unknown = rules.Wait("its program has stopped answering, so others go first until it does" if readings else
+                         "the computer can't be read now", False)
     found = []
     for place, ask in enumerate(turns.waiting(now)):
         answer = answers.get(ask["id"], unknown)
