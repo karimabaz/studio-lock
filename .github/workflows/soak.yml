@@ -11,20 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [macos-15-intel, macos-latest, ubuntu-latest]
         what:
-          - {name: surprise-1, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
-          - {name: surprise-2, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
-          - {name: surprise-3, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
-          - {name: surprise-4, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
-          - {name: surprise-5, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
-          - {name: surprise-6, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
-          - {name: surprise-7, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
-          - {name: surprise-8, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
-          - {name: overload-1, run: "overload"}
-          - {name: busy-1, run: "busy"}
-          - {name: clash-plain-1, run: "clash --plain --seed 2"}
-          - {name: clash-plain-2, run: "clash --plain --seed 5"}
+          - {name: clash, run: "clash"}
+          - {name: overload, run: "overload --observe"}
     name: ${{ matrix.os }} ${{ matrix.what.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
