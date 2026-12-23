@@ -775,8 +775,11 @@ class Clash:
                 for _ in range(3):
                     for job in self.job_pids(ask["name"]):
                         kill(job)
+                        while job in self.job_pids(ask["name"]):
+                            time.sleep(0.002)
+                        ask["killed_done"] = now()      # the moment the job was gone: from here on the thing is free
                     time.sleep(0.05)
-            ask["killed_done"] = now()
+            ask.setdefault("killed_done", now())
         thread = threading.Thread(target=act, daemon=True)
         thread.start()
         self.tail.append(thread)

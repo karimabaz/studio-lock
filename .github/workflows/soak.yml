@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  CODE: 868f18a                           # the commit under test: its studiolock/ and studio_lock.py
+  CODE: afd66bc                           # the commit under test: its studiolock/ and studio_lock.py
 jobs:
   soak:
     strategy:
@@ -13,10 +13,18 @@ jobs:
       matrix:
         os: [windows-latest]
         what:
-          - {name: clash-1, run: "clash"}
-          - {name: clash-2, run: "clash --seed 3"}
+          - {name: surprise-1, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-2, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-3, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-4, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-5, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-6, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-7, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-8, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: overload-1, run: "overload"}
+          - {name: busy-1, run: "busy"}
           - {name: clash-plain-1, run: "clash --plain --seed 2"}
-          - {name: speed, full: yes, run: "speed --full full/studio_lock.py"}
+          - {name: clash-plain-2, run: "clash --plain --seed 5"}
     name: ${{ matrix.os }} ${{ matrix.what.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
