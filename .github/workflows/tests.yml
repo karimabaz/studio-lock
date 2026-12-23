@@ -1,7 +1,6 @@
 name: tests
 on:
   push:
-    paths-ignore: ["diag/**", ".github/workflows/ticket-diag.yml"]
   pull_request:
 permissions:
   contents: read
