@@ -175,7 +175,8 @@ def pair(host, line, request, code_id):
     was used, because it may be the person's own phone and something else was quicker."""
     state = phone_state.use_code(code_id)
     if state == "used":
-        line.send(refusal(_id_of(request), "code_used", "This code was already used by another device; check the Studio Lock window"))
+        line.send(refusal(_id_of(request), "code_used",
+                          "This code was already used by another device; check the Studio Lock window"))
     if state != "ok":
         return
     line.send(welcome(request))

@@ -260,9 +260,10 @@ What the full Studio Lock 4 sends and this version doesn't, so a client may not 
 
 ## Limits
 
-- Connections that haven't proved who they are: 32 at once, 8 per address (an IPv6 address counts as its whole /64). When
-  full, one is closed to make room: from the busiest address, the oldest. So someone holding connections open, even from
-  many addresses, can't lock a phone out.
+- Connections that haven't proved who they are: 64 at once, 8 per address (an IPv6 address counts as its whole /64). When
+  full, one is closed to make room: from the busiest address, the oldest, and last of all one from an address where a
+  paired phone proved itself before. So someone holding connections open, even from many addresses, can't lock a phone
+  out. A phone whose connection closes in that crowd tries again.
 - 3 seconds for the TLS handshake and the proof together; 1 KB for the proof's line.
 - Connections that proved it: 8 at once, 4 per address; over that, a new one is closed. A connection idle for 120 seconds is
   closed (a `watch` counts as activity).
@@ -404,4 +405,5 @@ Version 1 never left its trials, and nothing answers it any more.
 | Pairing answer | `identity` | `who` in its place, and `c` |
 | To keep | identity, key | who, key, `c` |
 
-The keys, discovery, every other message, the limits and the report are the same; every answer's `v` is 2.
+The keys, discovery, every other message and the report are the same, and so are the limits but for the connections that
+may be arriving at once (64, not 32); every answer's `v` is 2.

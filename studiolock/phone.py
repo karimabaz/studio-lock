@@ -100,7 +100,7 @@ def _list(options, say, agrees):
         return
     say("Phone link is %s." % ("on, port %d" % now["port"] if now["on"] else "off"))
     if now["refused"]:
-        say("something else changed its file or its key, so it is off and every phone has to pair again.")
+        say("something else changed one of its files, so it is off and every phone has to pair again.")
     for phone in now["phones"]:
         print("  %-40s %s  paired %s, last seen %s" % (phone["name"], phone["id"][:8], phone["paired"],
                                                        phone["seen"] or "never"))

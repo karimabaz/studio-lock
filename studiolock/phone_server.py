@@ -25,7 +25,7 @@ except ImportError:                                     # a Python that was buil
 EVERYWHERE = ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::"))
 CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20"                 # for TLS 1.2; TLS 1.3 has its own
 HANDSHAKE_SECONDS = 3                                   # for TLS and the phone's proof of who it is
-MOST_ARRIVING, MOST_ARRIVING_EACH = 32, 8               # connections that proved nothing yet: in all, from one address
+MOST_ARRIVING, MOST_ARRIVING_EACH = 64, 8               # connections that proved nothing yet: in all, from one address
 MOST_VISITING, MOST_VISITING_EACH = 8, 4                # and those that did
 FAILURES, REFUSED_SECONDS = 10, 60                      # so many wrong proofs in this time, then refused this long
 PROBES_EACH, PROBES_CHECKED, PROBES_ANSWERED, PROBE_SECONDS = 5, 500, 50, 10
@@ -70,7 +70,7 @@ class Door:
                 arriving = [one for one in arriving if one.address == caller.address]
             elif len(arriving) < MOST_ARRIVING:
                 return True, None
-            return True, min(arriving, key=lambda one: (-from_there[one.address], one.since))
+            return True, min(arriving, key=lambda one: (one.address in self._phones_at, -from_there[one.address], one.since))
 
     def settle(self, caller, phone_id):
         """It proved who it is. False when it was told to go meanwhile, or there are enough connections already."""
@@ -250,7 +250,7 @@ class Host:
         until = time.monotonic() + HANDSHAKE_SECONDS
         try:
             with contextlib.suppress(OSError):          # it went
-                line = self._shake_hands(caller)
+                line = self._shake_hands(caller, until)
                 request = line.first(until)
                 if request is phone_session.WAITING:    # it said nothing in time
                     return
@@ -263,19 +263,21 @@ class Host:
             self.door.send_away(caller)
             caller.connection.close()
 
-    def _shake_hands(self, caller):
+    def _shake_hands(self, caller, until):
         """TLS as PHONE-LINK.md has it: this computer's certificate, always a fresh key exchange, and no way to come back
         without proving everything again. Returns the line to the caller; raises OSError when that fails."""
+        caller.connection.settimeout(HANDSHAKE_SECONDS)
+        caller.connection.recv(1, socket.MSG_PEEK)      # TLS costs time: none for one that says nothing
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)   # a new one each time: it would remember sessions
         tls.load_cert_chain(phone_state.file_path(phone_state.CERTIFICATE))
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.set_ciphers(CIPHERS)
         tls.options |= ssl.OP_NO_TICKET | ssl.OP_NO_COMPRESSION | getattr(ssl, "OP_NO_RENEGOTIATION", 0)    # LibreSSL
         tls.num_tickets = 0
-        caller.connection.settimeout(HANDSHAKE_SECONDS)
         caller.connection = tls.wrap_socket(caller.connection, server_side=True, do_handshake_on_connect=False)
         if caller not in self.door.callers:             # told to go in that moment
             raise OSError("told to go")
+        caller.connection.settimeout(max(0.01, until - time.monotonic()))
         caller.connection.do_handshake()
         return phone_session.Line(caller.connection, lambda: not self.ended.is_set())
 

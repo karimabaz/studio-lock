@@ -318,7 +318,8 @@ class Keys(Phones):
                      b"x" * 1100):
             host.door = phone_server.Door()
             self.assertEqual(json.loads(self.answer_to(phone, line)), dict(json.loads(known), id=None), line)
-        host.door = phone_server.Door()
+        host.door, host._nobody = phone_server.Door(), b"n" * 32             # not even the key that stands in for nobody's
+        self.assertEqual(self.answer_to(phone, dict(right, who="d:" + "e" * 32, key=text(b"n" * 32))), known)
         self.assertTrue(self.connect(phone).ask("ping")["ok"])
 
     def test_and_takes_the_same_time(self):
@@ -361,7 +362,7 @@ class Keys(Phones):
             self.assertEqual(before.stream.version(), version)
             again = self.reach(phone, tls12=tls12, before=before)
             self.assertFalse(again.stream.session_reused)
-            self.assertFalse(again.stream.session and again.stream.session.has_ticket)
+            self.assertFalse(before.stream.session and before.stream.session.has_ticket)
         for good in ("ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-CHACHA20-POLY1305"):
             self.assertEqual(self.reach(phone, tls12=True, ciphers=good).stream.cipher()[0], good)
         for weak in ("ECDHE-ECDSA-AES128-SHA256", "ECDHE-ECDSA-AES256-SHA"):
@@ -390,6 +391,10 @@ class Keys(Phones):
             self.until(host.is_listening)
             self.assertTrue(self.refused(dict(phone, c=code["c"])))
             phone = self.pair()
+
+    def test_a_certificate_that_was_there_before_is_never_used(self):
+        store.write_text(phone_state.file_path(phone_state.CERTIFICATE), "somebody else's")
+        self.paired()
 
     def test_the_certificate_stays_for_as_long_as_nothing_touches_it(self):
         host, phone = self.paired()
@@ -501,6 +506,16 @@ class WhoMayCome(Phones):
         self.assertEqual(host.door._failures, {})       # and nobody was refused for being pushed out or silent
         [one.close() for one in held]
 
+    def test_three_seconds_are_for_all_of_it_together(self):
+        host, phone = self.paired()
+        with socket.create_connection((HERE, self.port), timeout=5) as way:
+            begun = time.monotonic()
+            time.sleep(2)
+            way.sendall(b"\x16")                        # the first byte of a TLS hello, and no more
+            with contextlib.suppress(ConnectionResetError, ConnectionAbortedError):
+                self.assertEqual(way.recv(1), b"")
+            self.assertLess(time.monotonic() - begun, phone_server.HANDSHAKE_SECONDS + 1)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "only there 127.x.y.z are many addresses")
     def test_a_crowd_from_many_addresses_does_not_either(self):
         host, phone = self.paired()
@@ -566,8 +581,12 @@ class WhoMayCome(Phones):
         for number in range(phone_server.MOST_ARRIVING - 3):
             self.assertIsNone(comes("10.0.1.%d" % number, 10 + number)[1])
         self.assertIs(comes("10.9.9.9", 99)[1], busy[0])            # from the busiest address, the oldest
-        door.callers = [phone] + [phone_server.Caller(mock.Mock(), "10.0.2.%d" % number) for number in range(31)]
-        self.assertIs(comes("10.9.9.9", 99)[1], phone)              # all alike: the oldest
+        door.callers = [phone] + [phone_server.Caller(mock.Mock(), "10.0.2.%d" % number)
+                                  for number in range(phone_server.MOST_ARRIVING - 1)]
+        second, leaves = comes("10.9.9.9", 99)
+        self.assertIs(leaves, phone)                                # all alike: the oldest
+        door._phones_at["10.0.0.1"] = {"a phone"}                   # but one from where a phone proved itself before stays
+        self.assertIs(comes("10.9.9.8", 99)[1], second)
 
     def test_four_finished_connections_from_one_address(self):
         host, phone = self.paired()
@@ -605,7 +624,7 @@ class WhoMayCome(Phones):
         host, _ = self.paired()
         made = []
         with mock.patch.object(ssl.SSLContext, "wrap_socket", lambda tls, *given, **how: made.append(tls)):
-            self.assertRaises(OSError, host._shake_hands, phone_server.Caller(mock.Mock(), HERE))
+            self.assertRaises(OSError, host._shake_hands, phone_server.Caller(mock.Mock(), HERE), 0)
         self.assertTrue(made[0].options & getattr(ssl, "OP_NO_RENEGOTIATION", 0) or ssl.OPENSSL_VERSION.startswith("Libre"))
 
     def test_ipv6_has_a_listener_of_its_own(self):
@@ -917,14 +936,12 @@ class Shown(Phones):
             self.assertGreaterEqual(ask(dict(body, do="phone"))[0], 400)
         self.assertEqual(self.boxes, [])
         self.answer = False
+        self.replace(page, "QUIET_AFTER_NO_SECONDS", 0)
         self.assertEqual(ask({"do": "phone", "what": "pair", "number": 4821})[0], 403)
         self.assertFalse(phone_state.load()["on"])
         self.assertIn("4821", self.boxes[0])
         self.answer = True
-        with mock.patch.object(page, "QUIET_AFTER_NO_SECONDS", 0):
-            code, said = 409, None
-            with mock.patch.object(page.time, "monotonic", lambda then=time.monotonic: then() + 61):
-                code, said = ask({"do": "phone", "what": "pair", "number": 4821})
+        code, said = ask({"do": "phone", "what": "pair", "number": 4821})
         self.assertEqual(code, 200, said)
         opened, code = phone_state.load()["pairing"], self.open_code()
         now = ask()[1]["phone_link"]

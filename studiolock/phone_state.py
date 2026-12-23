@@ -131,7 +131,7 @@ def change(act):
         key = _person_key()
         if not key:
             raise board.BoardError("%s can't be read" % file_path("person.key"), "access")
-        if refused:
+        if refused or not os.path.lexists(file_path()):         # only one that a signed file vouches for is used again
             store.remove(file_path(CERTIFICATE))
         if state["on"] and not certificate():
             store.write_text(file_path(CERTIFICATE), phone_certificate.make(), lasting=True)
