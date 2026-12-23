@@ -34,7 +34,7 @@ def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=Fa
         raise ValueError("there is no process %d" % pid)
     return dict(board.identity(os.getpid()), id=uuid.uuid4().hex[:12], engine=turns.ENGINE, host=store.HOST,
                 owner=owner, app=owner, job=job, type="other", task_type="other", project=project(), via=via,
-                resources=names, cpu=1, mem_gb=turns.rules.size_of(before["memory"]), key=keys[0], keys=keys,
+                resources=names, cpu=1, mem_gb=0 if pid else turns.rules.size_of(before["memory"]), key=keys[0], keys=keys,
                 gpu=bool(graphics or before["card"]), card=before["card"] or ("?" if graphics else None),
                 since=store.now_text(), at=time.time(), seen=None, **claimed)
 

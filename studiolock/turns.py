@@ -162,12 +162,13 @@ def move(ask_id, before_id):
 
 
 def decide(now, readings):
-    """rules.decide for this board: {ask id: None (it starts now) or a rules.Wait}."""
+    """rules.decide for this board: {ask id: None (it starts now) or a rules.Wait}. A claim only holds its things: it may be
+    there all day, and what its process uses shows in free memory already."""
     latest = readings[-1]
     line = [{"id": ask["id"], "title": "%s (%s)" % (ask["job"], ask["owner"]), "names": ask["resources"],
              "size": ask["mem_gb"], "inside": bool(ask.get("inside")), "card": ask.get("card"),
              "waited": max(0.0, time.time() - ask.get("room_since", 1e12))} for ask in waiting(now)]
-    running = [_as_rules_see(hold, latest) for hold in now["holds"] if not hold.get("inside")]
+    running = [_as_rules_see(hold, latest) for hold in now["holds"] if not hold.get("inside") and hold.get("via") != "claim"]
     computer = {"free": latest["free"], "committed": latest["committed"], "limit": latest["limit"],
                 "cushion": rules.cushion(latest["total"] or 0), "processor_full": _processor_full(readings),
                 "card": latest["card"]}

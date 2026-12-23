@@ -74,6 +74,16 @@ class Running(OwnFolder):
         self.assertEqual([ask["since"] for ask in self.board()["queue"]], [asked["since"]])
         self.assertEqual([second.wait(30), again.wait(30)], [0, 0])
 
+    def test_a_claim_held_all_day_is_no_running_job(self):
+        me = board.identity(os.getpid())
+        with board.locked():
+            now = board.load()
+            now["holds"].append(dict(me, id="day", owner="x", app="x", job="phone", type="other", task_type="other", mem_gb=6,
+                                     resources=["phone"], started="2026-01-01T00:00:00+00:00", via="claim"))
+            board.save(now)
+        code, out = self.sl("run", "--wait", 0, "--", *python("pass"), program=SMALL_COMPUTER, PRETEND_GB="2.5")
+        self.assertEqual(code, 0, out)
+
     def test_a_port_somebody_else_listens_on_is_not_given_out(self):
         with socket.socket() as other:
             other.bind(("127.0.0.1", 0))
