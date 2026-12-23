@@ -40,15 +40,16 @@ async function call(path, body) {
 }
 
 async function act(body, meanwhile) {
-  if (asking) return;
-  asking = true;
+  const emergency = body.do === "break";                // never held back by another question
+  if (asking && !emergency) return;
+  asking = asking || !emergency;
   say(meanwhile);
   try {
     const said = await call("act", body);
     grant = said.grant || grant;
     say(said.said);
   } catch (error) { say(error.message); }
-  asking = false;
+  if (!emergency) asking = false;
   look();
 }
 

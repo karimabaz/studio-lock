@@ -51,7 +51,7 @@ def serve():
         return
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.key, server.grants, server.used = secrets.token_urlsafe(24), set(), time.monotonic()
-    server.question, server.quiet_until, server.timeout = threading.Lock(), 0.0, 5
+    server.question, server.emergency, server.quiet_until, server.timeout = threading.Lock(), threading.Lock(), 0.0, 5
     store.write_json(store.path("page.json"), dict(board.identity(os.getpid()), port=server.server_port, key=server.key))
     while time.monotonic() - server.used < CLOSES_AFTER_SECONDS:
         server.handle_request()
@@ -126,20 +126,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ------------------------------------------------------------ the buttons
 
     def _person_agrees(self, question):
-        """True after a Yes; anything else is Refused."""
-        if not self.server.question.acquire(blocking=False):
+        """True after a Yes; anything else is Refused. One question at a time, and a quiet minute after one that got no Yes:
+        but neither ever holds back the emergency stop."""
+        emergency = question == "break"
+        asking = self.server.emergency if emergency else self.server.question
+        if not asking.acquire(blocking=False):
             raise Refused(409, "Studio Lock is asking already. Look for its box on your screen")
         try:
-            if time.monotonic() < self.server.quiet_until:
+            if not emergency and time.monotonic() < self.server.quiet_until:
                 raise Refused(409, "not now: the last question got no Yes. Try again in a minute")
             answer = person.says_yes(person.QUESTIONS[question])
             if not answer:
-                self.server.quiet_until = time.monotonic() + QUIET_AFTER_NO_SECONDS
+                self.server.quiet_until = max(self.server.quiet_until, 0 if emergency else
+                                              time.monotonic() + QUIET_AFTER_NO_SECONDS)
                 raise Refused(403, "nothing changed" if answer is False else "nothing changed: Studio Lock can't show its "
                               "question on this screen. In your own terminal: studio_lock mode, break-glass or restore")
             return True
         finally:
-            self.server.question.release()
+            asking.release()
 
     def _do_switch(self, asked):
         mode = asked.get("mode")

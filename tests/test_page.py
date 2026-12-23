@@ -14,10 +14,12 @@ from studiolock import cli, jobs, page, person, process, store
 SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 
 
-class Page(OwnFolder):
+class Served(OwnFolder):
+    """A page's server in this process, with `answer` as what the person clicks: no test opens a real box."""
+
     def setUp(self):
         super().setUp()
-        self.answer = True                              # what the person clicks; the real box is never opened in tests
+        self.answer = True
         self.questions = []
         patch = mock.patch.object(person, "says_yes", lambda question: self.questions.append(question) or self.answer)
         patch.start()
@@ -38,6 +40,8 @@ class Page(OwnFolder):
         connection.close()
         return answer.status, answer.headers, json.loads(text) if "json" in answer.headers["Content-Type"] else text
 
+
+class Page(Served):
     def two_waiting(self):
         self.popen("run", "phone", "--job", "holder", "--", *python(SLEEP, 60))
         self.until(lambda: self.board()["holds"])
@@ -110,6 +114,36 @@ class Page(OwnFolder):
         self.assertEqual(self.ask("/act", {"do": "switch", "mode": "normal"})[0], 400)
         self.assertEqual(self.ask("/act", {"do": "restore"})[0], 200)
         self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 0)
+
+
+class Emergency(Served):
+    """Breaking the glass waits for no other question."""
+
+    def test_right_after_a_no(self):
+        self.answer = False
+        self.ask("/act", {"do": "restore"})
+        self.ask("/act", {"do": "break"})               # a No to this one makes no quiet minute either
+        self.answer = True
+        self.assertEqual(self.ask("/act", {"do": "break"})[0], 200)
+        self.assertEqual(person.switch()["mode"], "glass")
+
+    def test_while_another_question_is_open(self):
+        shown, close = threading.Event(), threading.Event()
+
+        def box(question):
+            if question == person.QUESTIONS["break"]:
+                return True
+            shown.set()
+            return not close.wait(30)
+        with mock.patch.object(person, "says_yes", box):
+            other = threading.Thread(target=self.ask, args=("/act", {"do": "move"}))
+            other.start()
+            self.assertTrue(shown.wait(10))
+            self.assertEqual(self.ask("/act", {"do": "restore"})[0], 409)
+            self.assertEqual(self.ask("/act", {"do": "break"})[0], 200)
+            close.set()
+            other.join()
+        self.assertEqual(person.switch()["mode"], "glass")
 
 
 class Glass(OwnFolder):
