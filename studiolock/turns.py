@@ -112,28 +112,24 @@ def _start_or_wait(now, readings, ask):
         now["queue"] = [one for one in now["queue"] if one["id"] != ask["id"]]
         board.save(now)
         raise ValueError("process %d has ended, so nothing was booked for it" % claimed["pid"])
-    mine = next((one for one in now["queue"] if one["id"] == ask["id"]), None)
-    if mine is None:
-        mine = _same_ask_before(now, ask)
-        if mine is None:
-            now["queue"].append(ask)
-            mine = ask
-        else:                                           # it asked before and went away: the same place in line
-            mine.update({key: value for key, value in ask.items() if key not in ("since", "at")})
-    ask.update(since=mine["since"], at=mine["at"])
+    before = next((one for one in now["queue"] if one["id"] == ask["id"]), None) or _same_ask_before(now, ask)
+    if before:                                          # it asked before: the same place in line, and nothing else of then
+        ask.update({name: before[name] for name in ("since", "at", "room_since", "seen") if name in before})
+        now["queue"].remove(before)
+    now["queue"].append(ask)
     answer = decide(now, readings)[ask["id"]]
-    mine["why"] = ask["why"] = answer.why if answer else None
+    ask["why"] = answer.why if answer else None
     if answer and answer.for_room:
-        mine.setdefault("room_since", time.time())
-    if (store.seconds_since(mine.get("seen")) or 1e9) > 60:
-        mine["seen"] = store.now_text()
+        ask.setdefault("room_since", time.time())
+    if (store.seconds_since(ask.get("seen")) or 1e9) > 60:
+        ask["seen"] = store.now_text()
     if person.switch()["mode"] == "glass":              # breaking the glass empties the line
         now["queue"] = []
     if answer:
         return None
-    booking = {key: value for key, value in mine.items() if key not in ("at", "seen", "why", "room_since")}
+    booking = {key: value for key, value in ask.items() if key not in ("at", "seen", "why", "room_since")}
     booking.update(booking.pop("for_process", {}), started=store.now_text())
-    now["queue"].remove(mine)
+    now["queue"].remove(ask)
     now["holds"].append(booking)
     return booking
 

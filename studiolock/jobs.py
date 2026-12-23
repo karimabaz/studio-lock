@@ -106,6 +106,11 @@ def run(booking, command, output=None, started=lambda child: None):
     return code
 
 
+def things_around(outer):
+    """The named things a command inside this booked job has already: the job's own, and those of the jobs around it."""
+    return sorted(set(outer["resources"]) | set(outer.get("around", ())))
+
+
 def own_environment():
     """This program's environment as the caller gave it, for the job: without the places Studio Lock filled in itself."""
     placed = os.environ.get("STUDIO_LOCK_PLACED", "").split() + ["STUDIO_LOCK_PLACED"]

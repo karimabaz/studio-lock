@@ -84,6 +84,18 @@ class Running(OwnFolder):
         code, out = self.sl("run", "--wait", 0, "--", *python("pass"), program=SMALL_COMPUTER, PRETEND_GB="2.5")
         self.assertEqual(code, 0, out)
 
+    def test_an_ask_from_inside_a_job_lends_nothing_to_the_same_ask_from_outside(self):
+        """Tried inside a job first, it needs no room and passes the person's pause; the same command later is a new job."""
+        self.popen("run", "phone", "--job", "holder", "--", *python(SLEEP, 3))
+        self.until(lambda: self.board()["holds"])
+        same = ["run", "phone", "--job", "same", "--wait", "0", "--"] + python("pass")
+        self.assertEqual(self.sl("run", "--job", "around", "--", PYTHON, PROGRAM, *same)[0], 75)
+        self.until(lambda: not self.board()["holds"])
+        person.set_switch("paused")
+        code, out = self.sl(*same)
+        self.assertEqual(code, 75)
+        self.assertIn("paused", out)
+
     def test_a_port_somebody_else_listens_on_is_not_given_out(self):
         with socket.socket() as other:
             other.bind(("127.0.0.1", 0))
