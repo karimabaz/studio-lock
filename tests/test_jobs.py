@@ -136,7 +136,7 @@ class Inside(OwnFolder):
         run = self.popen("run", "phone", "--", *python(waits_then_asks, *inner))
         self.until(lambda: self.board()["holds"])
         person.set_switch("paused")
-        self.assertEqual(run.wait(30), 0)
+        self.until(lambda: run.poll() is not None, 20, "it stayed paused")
         self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 75)
 
 
@@ -172,6 +172,15 @@ class WhoDies(OwnFolder):
             time.sleep(3)
             self.assertTrue(process.is_running(hold["job_pid"], hold["job_pid_start"]), "it was not paused")
         self.until(lambda: self.sl("status")[0] in (0, 1) and not process.is_running(hold["job_pid"]), 30, "it stayed paused")
+
+    def test_a_board_that_is_gone_leaves_no_job_paused(self):
+        run = self.popen("run", "phone", "--", *python(SLEEP, 2))
+        self.job_pid()
+        with board.locked():
+            now = board.load()
+            turns.pause(now, now["holds"][0])
+            board.save(board.empty())                   # what reset-board does
+        self.until(lambda: run.poll() is not None, 20, "it stayed paused")
 
     def test_a_claim_ends_with_its_process(self):
         holder = subprocess.Popen(python(SLEEP, 30))

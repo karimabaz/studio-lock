@@ -28,6 +28,7 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
             there = next((one for one in now["holds"] if one["id"] == hold["id"]), None)
             if there is None:
                 now["holds"].append(hold)
+                process.resume(processes(hold))         # the board that is gone may have been the only one to know of a pause
             elif not there.get("job_pid"):
                 there.update(job_pid=hold["job_pid"], job_pid_start=hold["job_pid_start"])
         readings, fresh = _read_computer(now)
