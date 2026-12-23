@@ -191,6 +191,22 @@ class OnceOnly(Base):
         except OSError:
             return 0
 
+    def test_a_ticket_refused_for_a_moment_is_still_listed(self):
+        """The helper these tests wait with: Windows refuses a ticket while its runner replaces it."""
+        import builtins
+        os.makedirs(os.path.join(self.home, "tickets"), exist_ok=True)
+        with open(os.path.join(self.home, "tickets", "t0000000a.json"), "w") as f:
+            f.write('{"id": "t0000000a", "state": "waiting"}')
+        real, left = open, [2]
+
+        def refused(p, *a, **k):
+            if str(p).endswith("t0000000a.json") and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "Permission denied")
+            return real(p, *a, **k)
+        with mock.patch.object(builtins, "open", refused):
+            self.assertEqual([t["state"] for t in self.tickets()], ["waiting"])
+
     def nothing_told(self, *outputs):
         with open(sl.history_path(), encoding="utf-8") as f:
             history = f.read()

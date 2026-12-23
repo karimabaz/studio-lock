@@ -71,9 +71,8 @@ class Base(unittest.TestCase):
         for n in (os.listdir(d) if os.path.isdir(d) else []):
             if n.endswith(".json"):
                 try:
-                    with open(os.path.join(d, n), encoding="utf-8") as f:
-                        out.append(json.load(f))
-                except (OSError, ValueError):
+                    out.append(self.read_json("tickets", n))   # (one Windows refuses for a moment isn't a ticket gone)
+                except (FileNotFoundError, ValueError):
                     pass
         return out
 
