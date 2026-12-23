@@ -138,6 +138,40 @@ class Graphics(Base):
             self.assertIn("waiting behind", why)
             self.assertTrue(self.book("plain", gpu=False)[0])
 
+    # ---- F: built-in graphics with shared memory has no wall at the part set aside for it
+    def test_built_in_graphics_may_use_the_computers_memory_too(self):
+        self.cards("win0:8:1.5:Radeon 8060S:apu")
+        live = {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=30,gpu=5"}
+        self.heavy("full check", 3)                         # 7.5 GB with the margin
+        self.heavy("model", 3, 20.0)                        # 23.5 GB: far past the 8 GB set aside
+        self.put([self.running("shots", gpu_card="win0", gpu_gb=3.0)])
+        with mock.patch.dict(os.environ, live):
+            ok, h = self.book("full check")
+            self.assertTrue(ok, h)                          # 5 of 8 GB are free: 2.5 GB come from the computer's memory
+            self.assertEqual((h["gpu_card"], h["gpu_gb"], h["mem_gb"]), ("win0", 7.5, 3.5))
+            self.put()
+            ok, h = self.book("model")
+            self.assertTrue(ok, h)
+            self.assertEqual((h["gpu_gb"], h["mem_gb"]), (23.5, 18.0))
+
+    def test_the_computers_memory_still_decides_for_built_in_graphics(self):
+        self.cards("win0:8:1.5:Radeon 8060S:apu")
+        self.heavy("model", 3, 20.0)
+        self.put([self.running("shots", gpu_card="win0", gpu_gb=1.0)])
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=12,gpu=5"}):
+            ok, why = self.book("model")
+        self.assertFalse(ok)
+        self.assertIn("memory", why)
+        self.assertNotIn("graphics", why)
+
+    def test_a_real_card_keeps_its_wall(self):
+        self.cards("nv0:8:1.5:Card")
+        self.heavy("full check", 3)
+        self.put([self.running("shots", gpu_card="nv0", gpu_gb=3.0)])
+        ok, why = self.book("full check")
+        self.assertFalse(ok)
+        self.assertIn("graphics memory", why)
+
     # ---- A: no known size is a small booking, not the whole card
     def test_graphics_jobs_of_no_known_size_share_the_card(self):
         self.put()
