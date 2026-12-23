@@ -211,7 +211,12 @@ class Host:
             if not self._listening:
                 self.ended.wait(0.5)
                 continue
-            for one in select.select(self._listening, [], [], 0.5)[0]:
+            try:
+                ready = select.select(self._listening, [], [], 0.5)[0]
+            except (OSError, ValueError):               # the network failed under them: they are opened anew
+                self._stop_listening()
+                continue
+            for one in ready:
                 self._try("arrival", self._welcome if one.type == socket.SOCK_STREAM else self._answer_probe, one)
 
     def _try(self, what, act, *given):

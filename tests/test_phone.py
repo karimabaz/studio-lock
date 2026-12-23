@@ -444,6 +444,22 @@ class WhoMayCome(Phones):
             thread.join()
             [one.close() for one in held]
 
+    def test_a_network_that_fails_ends_nothing(self):
+        host, phone = self.paired()
+        real, failed = select.select, []
+
+        def fails(*given):
+            if not failed:
+                failed.append(1)
+                raise OSError("the network is down")
+            return real(*given)
+        with mock.patch.object(phone_server.select, "select", fails):
+            self.until(lambda: failed)
+            self.until(host.is_listening)
+            self.assertTrue(self.connect(phone).ask("ping")["ok"])
+        phone_state.turn(False)
+        self.until(lambda: not self.is_open())
+
     def test_who_makes_room(self):
         door = phone_server.Door()
 
