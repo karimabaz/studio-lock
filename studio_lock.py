@@ -5003,6 +5003,20 @@ def alone_words(h):
             h["floor_alone"])
 
 
+def device_kept(b, e, names, m):
+    """Does waiting job `e` need a device (one this job, with `names`, doesn't) that nobody can say comes free soon: it
+    is down, in use without a booking (as its own last try found), or signed out by one job for FAIR_AFTER_MINUTES
+    already? Then nothing else is kept for it meanwhile."""
+    for n in [n for n in (e.get("resources") or []) if n not in names]:
+        users = [h for h in b["holds"] if n in (h.get("resources") or [])]
+        if n == "encoder" and not encoder_refusal(b, {"encoders": m.get("encoders")}):
+            users = []                                  # another encoder is free
+        if n in b["down"] or str(e.get("why") or "").startswith("%s is in use without a booking" % n) or (
+                users and all((minutes_since(h.get("started")) or 0.0) >= FAIR_AFTER_MINUTES for h in users)):
+            return True
+    return False
+
+
 def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False):
     """Why a gated owner's job waits, or None (it starts now). Never slower (Karim, Dec 17, 2026: "Under no
     circumstance should Studio Lock be slowing things down"): a job waits only for the person's own switch (paused,
@@ -5079,12 +5093,14 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
             shared = one_at_a_time(e.get("resources"), m) & set(names)
             # The card isn't kept for a job that waits for a phone or for memory, and while the card keeps it others
             # have the memory. After an hour the card is kept for it whatever else it waits for: else each would be
-            # given away while it waits for the other, for good.
-            elsewhere = (minutes_since(e["since"]) or 0.0) < 2 * FAIR_AFTER_MINUTES and (device_refusal(
+            # given away while it waits for the other, for good. But neither is kept while it waits for a device that
+            # may be gone all day (device_kept): that would only idle them.
+            stuck = device_kept(b, e, names, m)
+            elsewhere = stuck or (minutes_since(e["since"]) or 0.0) < 2 * FAIR_AFTER_MINUTES and (device_refusal(
                 b, [n for n in (e.get("resources") or []) if n not in names], untracked, {"encoders": m.get(
                     "encoders")}) or r is not None and theirs > r["room_gb"] + 1e-9)
             gpu_why = not elsewhere and gpu_clash(b, c, e, lv)
-            if mem_why and e.get("gpu") and graphics_fit(b, gpu_asked(e), lv)[0]:
+            if mem_why and (stuck or e.get("gpu") and graphics_fit(b, gpu_asked(e), lv)[0]):
                 mem_why = False
         if mem_why or gpu_why or shared:
             said = ([room_words(r, c["mem_gb"], theirs)] if mem_why else []) + (
@@ -24052,6 +24068,10 @@ def gpu_clash(b, x, y, lv=None):
     if not ours:
         return False
     info, cards = gpu_cards(), []
+    if info["cards"] and all(card.get("apu") for card in info["cards"]):    # a built-in chip never fills up: only what
+        why, fields = graphics_fit(b, x, lv)            # x itself would do there can keep y waiting (both guesses that
+        mine = dict(x, owner="?", job="?", started=iso(), **fields)     # load models, or one that wants it alone)
+        return not why and bool(graphics_fit(dict(b, holds=[mine]), y, {})[0])
     for card in info["cards"]:                          # would it start if Studio Lock's own jobs left the card?
         on = [h for h in ours if h.get("gpu_card") == card["id"]]
         use = sum(_num(h.get("gpu_gb")) or card["total_gb"] if _num(h.get("gpu_seen")) is None else

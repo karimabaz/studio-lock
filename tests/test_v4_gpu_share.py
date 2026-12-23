@@ -337,6 +337,75 @@ class Share(GraphicsBase):
                          peak_mem_gb=11.0 if i in (3, 4) else 4.0, avg_cores=1)
         self.assertEqual(sl.learned_v4("a", "test", "own", None)["mem_gb"], 13.0)
 
+    def chip_job(self, **more):
+        """A 14 GB graphics job of 2 GB of memory of its own, booked on a full built-in chip, just started."""
+        self.cards("win0:8:8:Radeon 8060S:apu")
+        self.put()
+        c = sl.job_cost(self.cfg, "a", "ai", "model", [], mem=2.0, gpu=True, intake={"gpu_mem_gb": 14.0})
+        ok, h = sl.try_book(self.cfg, "a", "model", 5, os.getpid(), "ai", [], c, "run")
+        self.assertTrue(ok, h)
+        b = sl.load_board()
+        b["holds"][0].update(more)
+        return sl.memory_room(sl.machine(self.cfg, v4=True), {"avail_gb": 40.0}, b), b["holds"][0]
+
+    def test_what_just_started_isnt_counted_twice_on_a_built_in_chip(self):
+        r, h = self.chip_job()
+        self.assertEqual((h["mem_gb"], h["gpu_over_gb"], h["gpu_in_mem"]), (16.0, 14.0, False))
+        self.assertEqual((r["fresh_gb"], r["graphics_gb"], r["coming_gb"]), (16.0, 0.0, 16.0))      # its booking, once
+        r, h = self.chip_job(started=ago(5), mem_now_gb=2.0)                # settled, its graphics still to load
+        self.assertEqual((r["fresh_gb"], r["graphics_gb"], r["coming_gb"]), (0.0, 14.0, 14.0))
+        r, h = self.chip_job(started=ago(5), mem_now_gb=2.0, gpu_seen=14.0)
+        self.assertEqual(r["coming_gb"], 0.0)
+
+    def test_a_measured_jobs_graphics_isnt_counted_twice_on_a_built_in_chip(self):
+        for _ in range(3):                                          # Windows: its measured peak holds its graphics
+            sl.log_event("released", owner="a", type="ai", job="model", job_key="model", held_minutes=4,
+                         peak_mem_gb=15.0, avg_cores=1, gpu_mem_gb=8.0)
+        r, h = self.chip_job()
+        self.assertTrue(h["gpu_in_mem"])
+        self.assertEqual((r["graphics_gb"], r["coming_gb"]), (0.0, h["mem_gb"]))
+        r, h = self.chip_job(started=ago(5), mem_now_gb=2.0)
+        self.assertEqual(r["graphics_gb"], 0.0)
+
+    def test_graphics_memory_past_the_chips_part_counts_as_the_jobs_use(self):
+        self.put([self.running("model", gpu_card="nv0", gpu_gb=6.0, gpu_guess="ai", gpu_in_mem=False)])
+        s = self.sampler("model")
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_GPU_SPILL": "77:5.5"}):
+            h = self.read(s, 7.5)
+            self.assertEqual((h["gpu_seen"], h["gpu_gb"]), (13.0, 15.5))
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_GPU_SPILL": "77:9.5"}):     # only the shared part grew
+            self.assertEqual(self.read(s, 7.5)["gpu_seen"], 17.0)
+
+    def test_an_old_reading_of_the_cards_is_never_believed(self):
+        v = {"cards": [dict(id="nv0", name="Card", total_gb=24.0, used_gb=2.0)], "unified": False, "encoders": 1}
+        p = os.path.join(self.home, "graphics.json")
+        with mock.patch.object(sl, "_fake_gpu", lambda: None), mock.patch.dict(sl._GPU, clear=True):
+            for age, more, seconds, good in ((3, {}, 10, True), (60, {}, 10, False), (-60, {}, 10, False),
+                                             (60, {}, None, True), (3, {"host": "elsewhere"}, 10, False),
+                                             (3, {"v": {"cards": [{"id": "nv0"}]}}, 10, False)):
+                sl.write_json(p, dict({"t": time.time() - age, "host": sl.socket.gethostname(), "v": v}, **more))
+                got = sl.gpu_recent(seconds)
+                self.assertEqual(bool(got), good, (age, more, seconds))
+            sl._GPU.update(t=time.time() - 60, v=v)                 # this process's own old one neither
+            os.remove(p)
+            self.assertIsNone(sl.gpu_recent(10))
+
+    def test_what_a_job_waits_for_that_may_be_gone_all_day(self):
+        e = self.waiting("big", 90, 1, resources=["phone"])
+        hog = self.running("hog", gpu=False, resources=["phone"])
+        b = {"holds": [dict(hog, started=ago(31))], "down": {}}
+        self.assertTrue(sl.device_kept(b, e, [], {}))
+        self.assertFalse(sl.device_kept(b, e, ["phone"], {}))       # this job needs the phone too: the line decides
+        self.assertFalse(sl.device_kept({"holds": [dict(hog, started=ago(29))], "down": {}}, e, [], {}))
+        self.assertFalse(sl.device_kept({"holds": [], "down": {}}, e, [], {}))
+        self.assertTrue(sl.device_kept({"holds": [], "down": {"phone": {"why": "cable"}}}, e, [], {}))
+        self.assertTrue(sl.device_kept({"holds": [], "down": {}}, dict(
+            e, why="phone is in use without a booking by: adb"), [], {}))
+        enc = [self.running("cut", gpu=False, resources=["encoder"], started=ago(50))]
+        self.assertTrue(sl.device_kept({"holds": enc, "down": {}}, dict(e, resources=["encoder"]), [], {"encoders": 1}))
+        self.assertFalse(sl.device_kept({"holds": enc, "down": {}}, dict(e, resources=["encoder"]), [],
+                                        {"encoders": 2}))           # another encoder is free
+
     def test_an_intel_chip_alone_on_linux_shares_the_computers_memory(self):
         real, glob = open, "/sys/class/drm/card0/device"
         for path, vendor, shared in (("0000:00:02.0", "0x8086", True), ("0000:03:00.0", "0x8086", False),
@@ -507,6 +576,26 @@ class Stream(Share):
             started, most, _ = self.play(jobs, card=card, outside=0.5, until="big")
             self.assertLessEqual(started.get("big", 999), 90, (card, names))
             self.assertLessEqual(most, card)
+
+    def test_a_phone_signed_out_all_day_idles_neither_the_card_nor_the_memory(self):
+        """The second review of Dec 23: after an hour the empty card was kept for a job that waited for such a phone."""
+        for chip, gb, gfx, kind, other in ((False, 1.5, 0.3, "test", dict(gfx=0.5)), (
+                True, 1.5, 0.3, "ai", dict(gfx=0.5, kind="ai")), (False, 30.0, 0.0, "test", dict(gb=8.0))):
+            jobs = [dict(at=0.0, name="hog", mins=200, names=("phone",)),
+                    dict(at=1.0, name="big", mins=20, names=("phone",), gb=gb, gfx=gfx, kind=kind)]
+            jobs += [dict(dict(at=4.0 + 4 * i, name="un%d %d" % (i % 4, i), mins=6), **other) for i in range(55)]
+            started = self.play(jobs, card=8.0 if chip else 24.0, chip=chip)[0]
+            slow = [n for n in started if n[:2] == "un" and started[n] > 25]
+            self.assertEqual((len(started), slow), (57, []), (chip, gb))
+            self.assertLessEqual(started["big"], 199 + 30)          # the phone came free after 200 minutes
+
+    def test_small_graphics_jobs_never_wait_behind_a_model_of_unknown_size_on_a_built_in_chip(self):
+        jobs = [dict(at=2.0 * i, name="ai%d %d" % (i % 4, i), kind="ai", mins=10, gb=2.0, gfx=3.0, lag=1.0)
+                for i in range(45)]
+        jobs += [dict(at=3.0 * i + 1, name="sm%d %d" % (i % 3, i), mins=5, gfx=0.5) for i in range(30)]
+        started = self.play(jobs, card=8.0, outside=1.5, chip=True, hours=1.7)[0]
+        small = [started.get(j["name"]) for j in jobs if j["name"][:2] == "sm"]
+        self.assertEqual((max(x for x in small if x is not None), small.count(None)), (0.0, 0))
 
     def test_an_agent_that_left_holds_a_turn_half_an_hour_at_most(self):
         jobs = [dict(at=0.0, name="tap 0", mins=100, names=("phone",)),
