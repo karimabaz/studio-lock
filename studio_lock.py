@@ -23870,6 +23870,16 @@ def gpu_unsettled(h, c):
     return age < (GPU_SLOW_MINUTES if slow else GPU_SETTLE_MINUTES)
 
 
+def gpu_counted(h, card):
+    """What a booking on this card counts for. A guess that gave no reading in 10 minutes (a claimed job, a card that
+    doesn't say who uses it) counts for what the card's use grew by since it started, not for its first need."""
+    gb, base = _num(h.get("gpu_gb")) or 0.0, _num(h.get("gpu_used0"))
+    if not h.get("gpu_guess") or _num(h.get("gpu_seen")) is not None or base is None or \
+            (minutes_since(h.get("started")) or 0.0) < GPU_SLOW_MINUTES:
+        return gb
+    return min(gb, max(GPU_LEAST_GB, card["used_gb"] - base))
+
+
 def gpu_pending(holds, card):
     """Booked graphics memory on this card that its jobs haven't taken yet, so the card's own reading doesn't show it:
     what is left of each booking after the job's own peak or, for one that just started and has no reading yet, what
@@ -23985,7 +23995,7 @@ def graphics_fit(b, c, lv, v4=True):
                           "what this job needs, so this one waits a few minutes for a reading (--gpu-mem GB says it)" % (
                               first["owner"], first["job"]))
             continue
-        booked = sum(_num(h.get("gpu_gb")) or 0.0 for h in mine)
+        booked = sum(gpu_counted(h, card) for h in mine)
         if booked + need <= card["total_gb"] - keep and \
                 card["total_gb"] - card["used_gb"] - gpu_pending(mine, card) - need >= keep:
             best = best or card

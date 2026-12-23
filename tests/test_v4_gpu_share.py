@@ -82,6 +82,17 @@ class Share(GraphicsBase):
         self.put([self.running("a", gpu_card="nv0", gpu_gb=6.0, gpu_used0=12.0, started=ago(0))])
         self.assertFalse(self.book("b", intake={"gpu_mem_gb": 5.0})[0])
 
+    def test_a_guess_without_a_reading_counts_for_what_the_card_shows(self):
+        h = self.running("claimed", via="claim", gpu_card="nv0", gpu_gb=18.0, gpu_guess="ai", gpu_used0=1.0)
+        self.cards("nv0:24:3:Card")
+        self.put([h])
+        self.assertFalse(self.book("known", intake={"gpu_mem_gb": 8.0})[0])     # 5 minutes: still its first need
+        self.put([dict(h, started=ago(11))])
+        self.assertTrue(self.book("known", intake={"gpu_mem_gb": 8.0})[0])
+        self.cards("nv0:24:15:Card")
+        self.put([dict(h, started=ago(11))])
+        self.assertFalse(self.book("known", intake={"gpu_mem_gb": 8.0})[0])
+
     # ---- B: the booking follows what the job really uses
     def test_an_idle_guess_shrinks_after_two_minutes(self):
         self.put([self.running("model", gpu_card="nv0", gpu_gb=18.0, gpu_guess="ai")])
