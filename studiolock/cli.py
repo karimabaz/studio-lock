@@ -285,7 +285,7 @@ def ticket_words(found):
         return "%s was %s: %s. Nothing to do." % (name, state, found["why"])
     if tickets.job_still_runs(found):
         return "%s lost its runner, but the job itself still runs. Don't start it again. %s" % (name, again)
-    if found.get("job_pid"):
+    if tickets.began(found):
         return ("%s lost its runner while the job ran. The job has ended, how is not known: look at `studio_lock ticket log %s` "
                 "before running it again." % (name, found["id"]))
     return "%s is lost: %s. The job never ran. Use `studio_lock run -- ...` and wait for it." % (name, found["why"])

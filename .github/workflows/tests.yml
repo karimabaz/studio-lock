@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ github.ref == 'refs/heads/claude/small-phone' && '3.13' || '3.12' }}     # Phone link needs 3.13
-      - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc
+      - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc 53824bd9785a1c317ea87057abba6f131b300c21
       - name: what Studio Lock adds to a job, beside beta.3
         if: always()
         shell: python
@@ -80,7 +80,7 @@ jobs:
           turns.LOOK_SECONDS = 600.0
           took("a look without the lock", lambda: turns.take(asks[0]))
           END
-      - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc
+      - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc 53824bd9785a1c317ea87057abba6f131b300c21
       - run: python -m unittest discover -v -s tests
   test:                                   # everywhere people use it
     if: github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/claude/small')

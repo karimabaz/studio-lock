@@ -23,6 +23,7 @@ if WINDOWS:
 
 DRM = "/sys/class/drm"          # where Linux lists its graphics
 AMD, NVIDIA, INTEL = "0x1002", "0x10de", "0x8086"
+NVIDIA_SECONDS = 3              # no longer: nvidia-smi is asked under the board's lock
 INTEL_BUILT_IN = "0000:00:02.0"                         # the place of Intel's built-in graphics in every computer
 
 # NVIDIA chips without memory of their own: nvidia-smi says "[N/A]" or "Not Supported" for its size or, on Windows, gives
@@ -45,6 +46,11 @@ def now():
         "kind": "unreadable" if "unreadable" in kinds else "shared" if kinds else "none"}
 
 
+def _card(free, total, **more):
+    """A card with this many GB; numbers that make no sense must not become a limit."""
+    return dict(more, kind="card", free=free, total=total) if 0 <= free <= total and total > 0 else {"kind": "unreadable"}
+
+
 def _apple_chip():
     with contextlib.suppress(OSError, subprocess.SubprocessError):          # (also under Rosetta, which hides it)
         return machine.output(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"]).strip() == "1"
@@ -57,7 +63,7 @@ def _ask_nvidia(question):
     """The rows nvidia-smi answers with, each as a list; empty when it isn't there or fails."""
     program = windows.find_program("nvidia-smi") if WINDOWS else shutil.which("nvidia-smi")
     try:
-        text = machine.output([program, question, "--format=csv,noheader,nounits"]) if program else ""
+        text = machine.output([program, question, "--format=csv,noheader,nounits"], NVIDIA_SECONDS) if program else ""
     except (OSError, subprocess.SubprocessError):
         return []
     return [[value.strip() for value in line.split(",")] for line in text.splitlines() if line.strip()]
@@ -69,8 +75,7 @@ def _nvidia():
         shared = SHARED_NVIDIA.search(name) or memory[-1:] and memory[-1].lower() in NO_MEMORY or \
             WINDOWS and windows.is_arm() and not NVIDIA_CARD.search(name)
         try:
-            found.append({"kind": "shared"} if shared else
-                         {"kind": "card", "free": float(memory[0]) / 1024, "total": float(memory[1]) / 1024})
+            found.append({"kind": "shared"} if shared else _card(float(memory[0]) / 1024, float(memory[1]) / 1024))
         except (ValueError, IndexError):                # "[Unknown Error]", "[GPU requires reset]"
             found.append({"kind": "unreadable"})
     return found
@@ -106,14 +111,14 @@ def _linux(nvidia):
 def _amd(device):
     """Built-in graphics have no memory clock of their own (the kernel's "GPU memory clock (dGPU only)"). The size alone tells
     nothing: up to 96 GB can be set aside for them."""
-    total, used = _read(device, "mem_info_vram_total"), _read(device, "mem_info_vram_used")
-    if not total or not used:
+    try:
+        total, used = [int(_read(device, "mem_info_vram_" + name) or "") / 2.0 ** 30 for name in ("total", "used")]
+    except ValueError:
         return {"kind": "unreadable"}
     with contextlib.suppress(OSError):
         folder = os.path.join(device, "hwmon")
         if any(os.path.exists(os.path.join(folder, name, "freq2_input")) for name in os.listdir(folder)):
-            return {"kind": "card", "free": (int(total) - int(used)) / 2.0 ** 30, "total": int(total) / 2.0 ** 30,
-                    "address": os.path.basename(device)}
+            return _card(total - used, total, address=os.path.basename(device))
     return {"kind": "shared"}
 
 

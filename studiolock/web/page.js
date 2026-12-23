@@ -118,11 +118,12 @@ function show(now) {
   const list = (id, rows, none) => byId(id).replaceChildren(...(rows.length ? rows : [make("li", none, "empty")]));
   const phone = now.mode.mode !== "normal" && now.turned_by.startsWith("phone: ") ? now.turned_by.slice(7) : "";
   byId("state").textContent = now.machine.name + ", live" + (phone && ". Your phone " + phone + " turned the switch");
-  byId("glass").hidden = now.lockdown;
-  byId("restore").hidden = !now.lockdown;
+  const broken = now.lockdown !== null;
+  byId("glass").hidden = broken;
+  byId("restore").hidden = !broken;
   for (const one of document.querySelectorAll("[data-mode]")) {
     one.setAttribute("aria-pressed", one.dataset.mode === now.mode.mode);
-    one.disabled = now.lockdown;
+    one.disabled = broken;
   }
   byId("memory").replaceChildren(
     ...now.running.map(one => part(one.memory_now_gb, total, one.job + ": " + gb(one.memory_now_gb), color(one.project || one.owner))),

@@ -63,7 +63,9 @@ def _running(hold, latest):
 
 def _waiting(now, readings):
     """Who waits, in the order they start, each with the reason as of the last reading."""
-    answers, unknown = turns.decide(now, readings) if readings else {}, rules.Wait("the computer can't be read now", False)
+    answers = turns.decide(now, readings) if readings else {}
+    unknown = rules.Wait("its program has stopped answering, so others go first until it does" if readings else
+                         "the computer can't be read now", False)
     found = []
     for place, ask in enumerate(turns.waiting(now)):
         answer = answers.get(ask["id"], unknown)

@@ -11,7 +11,7 @@ from unittest import mock
 
 from helpers import SLEEP, OwnFolder, python
 
-from studiolock import cli, jobs, page, person, process, store
+from studiolock import cli, jobs, page, person, process, report, store
 
 
 class Served(OwnFolder):
@@ -199,6 +199,11 @@ class Glass(OwnFolder):
 
 
 class Switch(OwnFolder):
+    def test_the_report_says_since_when_the_glass_is_broken(self):
+        self.assertIsNone(report.document()["lockdown"])
+        person.break_glass()
+        self.assertLess(store.seconds_since(report.document()["lockdown"]["since"]), 10)
+
     def test_only_what_lets_nothing_start_sooner_needs_no_yes(self):
         """Every pair of modes, each without an end, ending in one hour or in two."""
         ends, strict = (None, 1, 2), {"normal": 0, "using": 1, "paused": 2}

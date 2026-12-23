@@ -76,6 +76,7 @@ def _mac_info(pid, kind, size):
     ProcessLookupError when there is none, or it has ended and is only not collected yet."""
     info = ctypes.create_string_buffer(size)
     library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    ctypes.set_errno(0)
     if library.proc_pidinfo(pid, kind, ctypes.c_uint64(0), info, size) == size:
         return info.raw
     if ctypes.get_errno() == errno.ESRCH:

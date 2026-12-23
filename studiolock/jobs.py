@@ -177,7 +177,7 @@ def _give_back(booking, outcome, code=None, peak=None):
                 now = board.load()
                 hold = next((one for one in now["holds"] if one["id"] == booking["id"]), booking)
                 now["holds"] = [one for one in now["holds"] if one["id"] != booking["id"]]
-                board.save(now)
+                board.save(now, copy=False)
                 if peak is not None or "peak" in hold:
                     peak = max(peak or 0.0, hold.get("peak", 0.0))
                     store.add_peak(booking["keys"], peak, hold.get("card_peak"))
