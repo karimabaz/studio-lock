@@ -10,14 +10,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   windows:                                # while this version is being built: one Windows computer
-    if: github.event_name == 'push' && github.ref == 'refs/heads/claude/small'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/claude/small')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ github.ref == 'refs/heads/claude/small-phone' && '3.13' || '3.12' }}     # Phone link needs 3.13
       - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc
       - run: python -m unittest discover -v -s tests
       - name: what the flush to disk costs
@@ -43,7 +43,7 @@ jobs:
           print("run -- python -c pass:", took(lambda: subprocess.run(run, check=True), 15))
           print("python -c pass alone:", took(lambda: subprocess.run(run[4:], check=True), 15))
   test:                                   # everywhere people use it
-    if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small'
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/claude/small')
     strategy:
       fail-fast: false
       matrix:
@@ -72,7 +72,7 @@ jobs:
           architecture: ${{ matrix.arch }}
       - run: python -m unittest discover -v -s tests
   linux:                                  # each Linux family with the Python it brings, as an ordinary user
-    if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small'
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/claude/small')
     strategy:
       fail-fast: false
       matrix:

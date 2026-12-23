@@ -211,9 +211,12 @@ def phone_name(name):
 
 
 def forget(phone_id):
-    """This phone can't connect any more; a connection it has now ends within seconds."""
+    """This phone can't connect any more; a connection it has now ends within seconds. With the last one a used code goes too,
+    so that nothing stays open for nobody."""
     def act(state):
         state["devices"] = [phone for phone in state["devices"] if phone["id"] != phone_id]
+        if not state["devices"] and state["pairing"] and state["pairing"]["used"]:
+            state["pairing"] = None
     if any(phone["id"] == phone_id for phone in load()["devices"]):
         change(act)
         store.add_history("phone", action="forgotten", phone=phone_id[:8])

@@ -702,6 +702,13 @@ class Shown(Phones):
             text = answer.read()
             way.close()
             return answer.status, json.loads(text)
+
+        def end():                                      # or its phone host would answer for the next test
+            self.replace(page, "CLOSES_AFTER_SECONDS", 0)
+            with contextlib.suppress(OSError):
+                ask()
+            thread.join(15)
+        self.addCleanup(end)
         return ask, thread
 
     def test_the_page_pairs_shows_and_forgets_a_phone(self):
@@ -729,7 +736,8 @@ class Shown(Phones):
         now = ask()[1]["phone_link"]
         self.assertEqual((now["open_code"], [one["name"] for one in now["phones"]]), (None, ["Pixel 8"]))
         self.assertEqual(ask({"do": "phone", "what": "forget", "phone": phone_id})[0], 200)
-        self.assertEqual(phone_state.load()["devices"], [])
+        self.assertEqual((phone_state.load()["on"], phone_state.load()["devices"]), (False, []))
+        self.until(lambda: not self.is_open())
 
     def test_the_page_stays_while_a_phone_is_connected_and_then_closes_the_port(self):
         phone_state.open_code(self.port)

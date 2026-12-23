@@ -48,7 +48,7 @@ li button, #phone-buttons button { border: 1px solid var(--line); border-radius:
 [draggable] { cursor: grab; }
 li p::first-letter { text-transform: uppercase; }
 .over { box-shadow: 0 -3px 0 var(--amber); }
-#phone-buttons { margin-top: 12px; }
+#phone-buttons { margin: 12px 0 0 -6px; }
 #phone-code { display: block; width: min(100%, 300px); margin: 14px 0; border-radius: 8px; image-rendering: pixelated; }
 #message {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: calc(100vw - 28px); padding: 12px 20px;
