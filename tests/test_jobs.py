@@ -32,6 +32,15 @@ class Running(OwnFolder):
         self.assertEqual((row["outcome"], row["exit_code"]), ("failed", 7))
         self.assertEqual(self.board()["holds"], [])
 
+    def test_a_job_and_what_it_starts_run_below_normal_priority(self):
+        """On Windows even a program that asks for normal priority."""
+        show = "import ctypes; k = ctypes.windll.kernel32; print(k.GetPriorityClass(ctypes.c_void_p(-1)))" if WINDOWS else \
+            "import os; print(os.nice(0))"
+        start = "import subprocess, sys; subprocess.call([sys.executable, '-c', sys.argv[1]], creationflags=int(sys.argv[2]))"
+        code, out = self.sl("run", "--", *python(start, show, 0x20 if WINDOWS else 0))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(int(out), 0x4000 if WINDOWS else os.nice(0) + 5)
+
     def test_a_command_that_does_not_exist_leaves_nothing_booked(self):
         code, out = self.sl("run", "--", "no-such-program-here")
         self.assertEqual(code, 127)
@@ -112,7 +121,37 @@ class Running(OwnFolder):
         old = ("--minutes", 5, "--type", "test", "--cpu", 2, "--mem", 4, "--priority", "low", "--agent", "x", "--overnight")
         for words in (("--pausable", "phone"), ("--pausable", "yes", "phone"), ("--pausable=no", "phone"), ("phone", "--pausable")):
             self.assertEqual(self.sl("run", *words, *old, "--wait", 0, "--", *python("pass"))[0], 75, words)
-        self.assertEqual(self.sl("run", *old, "--pausable", "yes", "--", *python("print(1)")), (0, "1\n"))
+        code, out = self.sl("run", *old, "--pausable", "yes", "--", *python("print(1)"))
+        self.assertEqual((code, out.split()), (0, ["1"]))
+
+    def test_two_that_asked_at_the_very_same_moment_do_not_block_each_other(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        asks = [jobs.ask_for("x", name, ["phone"], python(name)) for name in ("one", "two", "three")]
+        for ask in asks:
+            ask["at"] = asks[0]["at"]
+            self.assertIsNone(turns.take(ask))
+        self.assertEqual(self.sl("release")[0], 0)
+        started = [ask["job"] for _ in range(3) for ask in asks if turns.take(ask)]
+        self.assertEqual(len(started), 1)
+
+    def test_moving_works_between_asks_of_the_same_moment_too(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        asks = [jobs.ask_for("x", str(n), ["phone"], python(str(n))) for n in range(4)]
+        for ask in asks:
+            ask["at"] = asks[0]["at"]
+            turns.take(ask)
+
+        def line():
+            return [ask["id"] for ask in turns.waiting(board.load())]
+        for mine, before in ((3, 0), (0, 2), (1, 0), (2, 1)):
+            wanted = line()
+            mine, before = wanted[mine], wanted[before]
+            wanted.remove(mine)
+            wanted.insert(wanted.index(before), mine)
+            turns.move(mine, before)
+            for ask in asks:                            # everyone looks again: the order stays
+                turns.take(ask)
+            self.assertEqual(line(), wanted)
 
     def test_a_port_somebody_else_listens_on_is_not_given_out(self):
         with socket.socket() as other:
@@ -246,7 +285,7 @@ class WhoDies(OwnFolder):
     def test_a_signal_never_goes_to_whoever_has_the_jobs_id_later(self):
         child = process.Child(python("pass"), turns.group_name("x"), dict(os.environ))
         child.wait()
-        with mock.patch.object(process, "is_running", lambda pid, started=None: started is None), \
+        with mock.patch.object(process, "_look", return_value=1), \
                 mock.patch.object(os, "kill") as kill:      # the id lives on as another process
             child.pass_on(signal.SIGTERM)
         kill.assert_not_called()

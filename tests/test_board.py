@@ -90,6 +90,15 @@ class Damage(OwnFolder):
             self.assertEqual(self.sl("run", "phone", "--wait", 0, "--", *python("pass"))[0], 75)
             self.assertEqual(len(self.board()["holds"]), 1)
 
+    def test_a_board_that_can_not_be_read_now_is_not_damaged(self):
+        self.write(holds=[dict(board.identity(os.getpid()), id="x", owner="x", job="x")])
+        with mock.patch.object(store, "read_text", side_effect=OSError(24, "Too many open files")):
+            with self.assertRaises(board.BoardError) as raised:
+                board.load()
+        self.assertEqual(raised.exception.kind, "disk")
+        self.assertEqual([name for name in os.listdir(self.home) if "damaged" in name], [])
+        self.assertEqual(len(board.load()["holds"]), 1)
+
     def test_the_copy_is_on_the_disk_before_the_board_changes(self):
         done, fsync, replace = [], os.fsync, os.replace
         with mock.patch.object(os, "fsync", lambda number: done.append("on disk") or fsync(number)), \
