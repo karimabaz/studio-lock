@@ -199,10 +199,9 @@ class Child:
     def pass_on(self, number):
         """Hand a signal this process got to the command."""
         resume({self.pid: self.started})
-        try:
-            os.kill(self.pid, number)
-        except OSError:
-            pass
+        if is_running(self.pid, self.started):
+            with contextlib.suppress(OSError):
+                os.kill(self.pid, number)
 
     def peak_gb(self):
         """The most memory it used, as the system counted it; None when it didn't. Call once, after wait()."""

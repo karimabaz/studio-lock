@@ -235,6 +235,14 @@ class WhoDies(OwnFolder):
             self.skipTest("start times never repeat on this system")
         self.assertFalse(board.owner_lives(dict(board.identity(os.getpid()), boot="another start-up")))
 
+    def test_a_signal_never_goes_to_whoever_has_the_jobs_id_later(self):
+        child = process.Child(python("pass"), turns.group_name("x"), dict(os.environ))
+        child.wait()
+        with mock.patch.object(process, "is_running", lambda pid, started=None: started is None), \
+                mock.patch.object(os, "kill") as kill:      # the id lives on as another process
+            child.pass_on(signal.SIGTERM)
+        kill.assert_not_called()
+
     @unittest.skipIf(WINDOWS, "Windows has no signal to pass on")
     def test_a_signal_to_end_reaches_the_job(self):
         run = self.popen("run", "--", *python(SLEEP, 30))
