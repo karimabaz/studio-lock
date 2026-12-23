@@ -256,8 +256,8 @@ def find_program(name):
     """The file Windows would start for this name, or None: never one from the current folder unless the name says so."""
     if "/" in name or "\\" in name:
         return shutil.which(name)
-    endings = ["" if ntpath.splitext(name)[1].lower() in (".exe", ".com", ".bat", ".cmd") else None]
-    endings = endings if endings[0] == "" else [".com", ".exe", ".bat", ".cmd"]
+    endings = (".com", ".exe", ".bat", ".cmd")
+    endings = ("",) if name.lower().endswith(endings) else endings
     here = os.path.normcase(os.path.realpath(os.getcwd()))
     for folder in os.environ.get("PATH", "").split(os.pathsep):
         if os.path.isabs(folder) and os.path.normcase(os.path.realpath(folder)) != here:

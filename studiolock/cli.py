@@ -165,8 +165,7 @@ def _seconds(options):
 
 
 def run(options, command):
-    if not command:
-        raise ValueError("put the command to run after --, for example: studio_lock run -- npm test")
+    _need(command, options)
     outer = jobs.outer_job()
     around = jobs.things_around(outer) if outer else []
     extra = set(options.things) - {"gpu"} - set(around)
@@ -193,9 +192,13 @@ def _started(options, command, act):
         return 127
 
 
-def start(options, command):
+def _need(command, options):
     if not command:
-        raise ValueError("put the command to run after --, for example: studio_lock start -- npm run build")
+        raise ValueError("put the command to run after --, for example: studio_lock %s -- npm test" % options.name)
+
+
+def start(options, command):
+    _need(command, options)
     made, new = tickets.start(_ask(options, command, "ticket"), command)
     again = "studio_lock ticket status %s --wait" % made["id"]
     if new and made["state"] == "lost":

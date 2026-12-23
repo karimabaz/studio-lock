@@ -31,8 +31,7 @@ def _linux_memory():
         for line in file:
             name, value = line.split(":", 1)
             kb[name] = int(value.split()[0])
-    total, free = kb["MemTotal"] / 2.0 ** 20, kb["MemAvailable"] / 2.0 ** 20
-    return total, free
+    return kb["MemTotal"] / 2.0 ** 20, kb["MemAvailable"] / 2.0 ** 20
 
 
 def _mac_memory():

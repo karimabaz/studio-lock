@@ -13,6 +13,8 @@ import socket
 import stat
 import time
 
+from . import rules
+
 if os.name == "nt":
     from . import windows
 
@@ -62,10 +64,6 @@ class NotOrdinary(OSError):
 
 def _is_link(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)   # also a junction
-
-
-def _ordinary(info):
-    return stat.S_ISREG(info.st_mode) and not _is_link(info) and info.st_nlink == 1
 
 
 def read_text(file_path, last=None):
@@ -142,7 +140,8 @@ def open_append(file_path):
         number = windows.open_append(file_path)
     else:
         number = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    if not _ordinary(os.fstat(number)):
+    info = os.fstat(number)
+    if not stat.S_ISREG(info.st_mode) or _is_link(info) or info.st_nlink != 1:
         os.close(number)
         raise OSError("%s is not an ordinary file" % file_path)
     return number
@@ -204,7 +203,6 @@ def read_history(last=2 * 2 ** 20):
 # A job is known by its command (numbers and paths reduced), else by its name. Neither is kept: only a hash of it, made
 # with a random number of this computer's own, so the files don't tell what was run.
 
-PEAKS_REMEMBERED = 10
 JOBS_REMEMBERED = 2000
 
 
@@ -254,7 +252,7 @@ def add_peak(keys, memory_gb, card_gb=None):
     known = _known()
     for key in keys:
         before = known.pop(key, {"memory": []})         # put back last: the ones not seen for longest go first
-        known[key] = {"memory": (before["memory"] + [round(memory_gb, 2)])[-PEAKS_REMEMBERED:],
+        known[key] = {"memory": (before["memory"] + [round(memory_gb, 2)])[-rules.PEAKS_KEPT:],
                       "card": round(card_gb, 2) if card_gb else None}
     write_json(path("sizes.json"), dict(list(known.items())[-JOBS_REMEMBERED:]))
 
@@ -268,7 +266,8 @@ def _known():
 
 
 def _learned_from_history():
-    """Peaks from the rows of the version before this one, which named each job's command."""
+    """Peaks from the rows of the version before this one, which named each job's command. To be removed once the studio PC
+    has measurements of its own."""
     known = {}
     for row in read_history(LARGEST_FILE):
         peak = row.get("peak_mem_gb")
@@ -277,7 +276,7 @@ def _learned_from_history():
             for text in (row.get("cmd_key"), "%s|%s" % (owner, row["job_key"]) if row.get("job_key") else None):
                 if text:
                     one = known.setdefault(hashed(text[:240]), {"memory": [], "card": None})
-                    one["memory"] = (one["memory"] + [peak])[-PEAKS_REMEMBERED:]
+                    one["memory"] = (one["memory"] + [peak])[-rules.PEAKS_KEPT:]
     return known
 
 

@@ -31,8 +31,7 @@ def translate(words):
     cut = words.index("--") if "--" in words else len(words)
     own, command = words[:cut], words[cut:]
     thing, own = _take_for(own)
-    at = next((place for place, word in enumerate(own) if not word.startswith("-") and
-               (place == 0 or own[place - 1] not in WITH_VALUE)), None)
+    at = next(iter(_plain(own)), None)
     if at is None:
         return own + command
     name, rest = own[at], own[at + 1:]
@@ -83,5 +82,6 @@ def _split_run(words):
 
 
 def _plain(words):
-    return [word for place, word in enumerate(words) if not word.startswith("-") and
+    """Where the words are that are neither an option nor an option's value."""
+    return [place for place, word in enumerate(words) if not word.startswith("-") and
             (place == 0 or words[place - 1] not in WITH_VALUE)]
