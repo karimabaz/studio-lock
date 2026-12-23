@@ -236,6 +236,18 @@ class Running(OwnFolder):
             self.assertIsNone(turns.take(third))
             self.assertTrue(turns.take(stopped))
 
+    def test_one_who_looks_just_as_its_time_runs_out_still_gets_its_turn(self):
+        """The 30 seconds may end between any two looks at the clock."""
+        turns.take()
+        reading = turns.last_readings()[-1]
+        for looks_before in range(5):
+            ask = jobs.ask_for("x", "x", [], python("pass"))
+            over = [set()] * looks_before + [{ask["id"]}] * 9
+            store.write_json(store.path("computer.json"), [dict(reading, time=time.time(), ready={ask["id"]: 0.0})])
+            with mock.patch.object(turns, "LOOK_SECONDS", 60.0), mock.patch.object(turns, "_passed_over", side_effect=over):
+                self.assertTrue(turns.take(ask))
+            board.save(board.empty())
+
     def test_a_slow_computer_makes_nobody_lose_a_turn(self):
         """Nobody comes by for longer than a stopped program is waited for."""
         self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
@@ -400,6 +412,7 @@ __main__.start()"""
         holder.kill()
         holder.wait()
         self.assertTrue(self.free())
+        self.assertEqual(self.history()[0]["outcome"], "ok")        # its usual end; "lost" is a job whose runner died
 
     def test_a_claim_that_got_busy_blocks_nobody(self):
         holder = self.popen("run", "phone", "--", *python(SLEEP, 2))

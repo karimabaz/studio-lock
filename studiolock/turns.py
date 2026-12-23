@@ -28,7 +28,7 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
         now = board.load()
         before = _signature(now)
         for dead in board.clean(now):
-            _tell_lost(dead)
+            _tell_ended(dead)
         if hold and not (ended and ended.is_set()):
             there = next((one for one in now["holds"] if one["id"] == hold["id"]), None)
             if there is None:
@@ -107,9 +107,10 @@ def _signature(now):
     return json.dumps([now["holds"], now["queue"], now["down"]], sort_keys=True)
 
 
-def _tell_lost(hold):
+def _tell_ended(hold):
+    """A booking whose processes are gone: the usual end of a claim, while a job gives its own back unless its runner died."""
     store.add_history("released", owner=hold["owner"], app=hold["owner"], job=hold.get("job"), hold=hold["id"],
-                      project=hold.get("project"), outcome="lost", resource="pc",
+                      project=hold.get("project"), outcome="ok" if hold.get("via") == "claim" else "lost", resource="pc",
                       held_minutes=round((store.seconds_since(hold.get("started")) or 0) / 60, 1))
 
 
@@ -164,9 +165,9 @@ def _ready(now, readings, earlier):
     """{ask id: since when it could have started}. Its own program starts it within a second or so, unless that is stopped
     (Ctrl+Z, a suspended agent): then it would hold everyone back for good."""
     readings[-1]["ready"] = earlier
-    over = _passed_over(readings[-1]) & {ask["id"] for ask in waiting(now)}
-    return {name: earlier.get(name, time.time()) for name in
-            over.union(name for name, wait in decide(now, readings).items() if wait is None)}
+    ready = {name for name, wait in decide(now, readings).items() if wait is None}
+    ready |= _passed_over(readings[-1]) & {ask["id"] for ask in waiting(now)}      # (after decide: whoever that left out is here)
+    return {name: earlier.get(name, time.time()) for name in ready}
 
 
 def _passed_over(reading):
@@ -205,7 +206,7 @@ def _start_or_wait(now, readings, ask, locked=False):
         now["queue"][now["queue"].index(before)] = ask
     else:
         now["queue"].append(ask)
-    answer = decide(now, readings, _ports_in_use(now) if locked else None)[ask["id"]]
+    answer = decide(now, readings, _ports_in_use(now) if locked else None, ask["id"])[ask["id"]]
     if answer and answer.for_room:
         ask.setdefault("room_since", time.time())
     if (store.seconds_since(ask.get("seen")) or 1e9) > SEEN_SECONDS:
@@ -254,11 +255,11 @@ def move(ask_id, before_id):
             board.save(now)
 
 
-def decide(now, readings, ports_in_use=None):
+def decide(now, readings, ports_in_use=None, mine=None):
     """rules.decide for this board: {ask id: None (it starts now) or a rules.Wait}, without those passed over. A claim only holds its things: it may be
     there all day, and what its process uses shows in free memory already. `ports_in_use`: as of now, else the last reading
-    says which."""
-    latest, over = readings[-1], _passed_over(readings[-1])
+    says which. `mine`: the ask of the one who looks, which is there and so never passed over."""
+    latest, over = readings[-1], _passed_over(readings[-1]) - {mine}
     asks = [ask for ask in waiting(now) if ask["id"] not in over]
     ports_in_use = latest.get("ports_in_use", []) if ports_in_use is None else ports_in_use
     line = [{"id": ask["id"], "title": "%s (%s)" % (ask["job"], ask["owner"]), "names": ask["resources"],
