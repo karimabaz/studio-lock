@@ -12,41 +12,68 @@ jobs:
   windows:                                # while this version is being built: one Windows computer
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/claude/small')
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: older                         # jobs may use a Python that can't answer phones
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ github.ref == 'refs/heads/claude/small-phone' && '3.13' || '3.12' }}     # Phone link needs 3.13
+      - name: a Python of Studio Lock's own, python.org's embeddable package as it is
+        shell: python
+        run: |
+          import hashlib, io, os, urllib.request, zipfile
+          data = urllib.request.urlopen("https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip").read()
+          found = hashlib.sha256(data).hexdigest()
+          assert found == "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964", found
+          folder = os.path.join(os.environ["RUNNER_TEMP"], "own-python")
+          zipfile.ZipFile(io.BytesIO(data)).extractall(folder)
+          with open(os.environ["GITHUB_ENV"], "a") as file:
+              file.write("TEST_OWN_PYTHON=%s\nTEST_OLDER_PYTHON=%s\n" % (folder, r"${{ steps.older.outputs.python-path }}"))
       - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc 53824bd9785a1c317ea87057abba6f131b300c21
-      - name: what Studio Lock adds to a job, beside beta.4, without and with a paired phone
+      - name: what Studio Lock adds to a job on the older Python, beside beta.4, without and with a paired phone
         if: always()
         shell: python
         run: |
-          import os, statistics, subprocess, sys, tempfile, time
-          before = "53824bd9785a1c317ea87057abba6f131b300c21"
+          import os, shutil, statistics, subprocess, sys, tempfile, time
+          older, before = os.environ["TEST_OLDER_PYTHON"], "53824bd9785a1c317ea87057abba6f131b300c21"
           subprocess.run("git fetch -q --depth 1 origin %s && git worktree add -q ../before FETCH_HEAD" % before, shell=True, check=True)
-          pair = """import sys; sys.path.insert(0, ".")
-          from studiolock import phone_state
-          code = phone_state.open_code(47823); phone_state.use_code(code); phone_state.add_phone(code, "Pixel 8")"""
-          job, seen, homes, ways = [sys.executable, "-S", "-c", "pass"], {}, {}, {}
-          for name, folder in (("beta.4", "../before"), ("this commit", "."), ("this commit, a phone paired", ".")):
+          job, seen, homes, ways = [older, "-S", "-c", "pass"], {}, {}, {}
+          for name, source in (("beta.4", "../before"), ("this commit", "."), ("this commit, a phone paired", ".")):
+              shared = tempfile.mkdtemp()                 # as put_in_place makes it
+              version = subprocess.run([sys.executable, "-c", "import studiolock; print(studiolock.__version__)"], cwd=source,
+                                       stdout=subprocess.PIPE).stdout.decode().strip()
+              for words in ([], ["--door", "none"], ["--use", version]):
+                  subprocess.run([sys.executable, source + "/rollout/put_in_place.py", shared] + words, check=True)
+              shutil.copytree(os.environ["TEST_OWN_PYTHON"], os.path.join(shared, "python"))
               homes[name] = dict(os.environ, STUDIO_LOCK_HOME=os.path.join(tempfile.mkdtemp(), "sl"))
-              ways[name] = [sys.executable, os.path.join(folder, "studio_lock.py"), "run", "--"] + job
-          subprocess.run([sys.executable, "-c", pair.replace("          ", "")], check=True, env=homes[name])
-          server = subprocess.Popen([sys.executable, "tests/phone_here.py", "_page"], env=homes[name])
-          time.sleep(5)
+              ways[name] = [older, os.path.join(shared, "studio_lock.py"), "run", "--"] + job
+          pair = "import sys; sys.path.insert(0, '.'); from studiolock import phone_state as p; " \
+                 "code = p.open_code(); p.use_code(code); p.add_phone(code, 'Pixel 8')"
+          subprocess.run([sys.executable, "-c", pair], check=True, env=homes[name])
           for turn in range(121):
               for name in sorted(ways, key=lambda name: (turn + list(ways).index(name)) % 3):       # each goes first as often
                   begun = time.perf_counter()
                   subprocess.run(ways[name], check=True, env=homes[name])
                   if turn:
                       seen.setdefault(name, []).append(1000 * (time.perf_counter() - begun))
+              if not turn:
+                  time.sleep(10)                          # the first job brought the server; its start is not what is timed
           for name, times in seen.items():
               print("%s: median %.1f ms, 90th %.1f ms" % (name, statistics.median(times), sorted(times)[108]))
-          print("server still there:", server.poll() is None)
-          server.kill()
+              page = os.path.join(homes[name]["STUDIO_LOCK_HOME"], "page.json")
+              print("  its server:", open(page).read().split('"root"')[1][-60:] if os.path.exists(page) else "none")
       - run: python -m unittest discover -v -s tests
+      - name: the phone tests on that very Python, which is what listens
+        shell: python
+        run: |
+          import os, subprocess
+          code = "import sys, unittest; sys.path[:0] = ['tests', '.']; " \
+                 "unittest.main(None, argv=['x', 'discover', '-v', '-s', 'tests', '-p', 'test_phone*.py'])"
+          subprocess.run([os.path.join(os.environ["TEST_OWN_PYTHON"], "python.exe"), "-c", code], check=True)
   mac:                                    # and one Mac, with what a reading costs there
     if: github.event_name == 'push' && github.ref == 'refs/heads/claude/small'
     runs-on: macos-latest

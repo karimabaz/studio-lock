@@ -11,6 +11,7 @@ import json
 import os
 import secrets
 import socketserver
+import sys
 import threading
 import time
 import webbrowser
@@ -31,17 +32,31 @@ QUIET_AFTER_NO_SECONDS = 60
 
 def address():
     """The page's address, with its key; the server is started when it isn't running."""
-    on_screen = person.has_screen()                     # then the page's questions have to be seen too
-    said = serving.running(on_screen=on_screen)
-    if not said:
-        serving.start()
-        until = time.monotonic() + 20
-        while not said and time.monotonic() < until:
-            time.sleep(0.1)
-            said = serving.running(on_screen=on_screen)
+    said = _server(serving.python_for_phones()) or _server(None)        # without phones when that Python is broken
     if not said:
         raise ValueError("the page didn't start")
     return "http://127.0.0.1:%d/#%s" % (said["port"], said["key"])
+
+
+def _server(for_phones):
+    """What page.json says of the server, started if need be on the Python `for_phones`, which can answer phones, else on
+    this one. None when it doesn't come."""
+    wanted = {"for_phones": bool(for_phones), "on_screen": person.has_screen()}     # the page's questions have to be seen
+    said = serving.running(**wanted)
+    if said:
+        return said
+    try:
+        child = serving.start(for_phones or sys.executable)
+    except ValueError:
+        return None
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        ended = child.poll() is not None                # (asked first: another one may have been quicker)
+        said = serving.running(**wanted)
+        if said or ended:
+            return said
+        time.sleep(0.1)
+    return None
 
 
 def show():
@@ -63,9 +78,12 @@ def serve():
     """The server's whole life. One that can answer phones, or show the person a question, takes the place of one that can't."""
     can = bool(phone) and not phone_server.why_not()
     with board.locked(lock=store.path("page.lock")):    # two starts at the same moment
-        if serving.running(for_phones=can, on_screen=person.has_screen()):
-            return
-        server = _new_server(can)
+        there = serving.running(for_phones=can, on_screen=person.has_screen())
+        server = None if there else _new_server(can)
+    if can:
+        serving.is_there()
+    if there:
+        return
     phones = phone_server.Host().start() if can else None
     while _stays(server, phones):
         server.handle_request()
