@@ -6,7 +6,6 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 import unittest
 from unittest import mock
 
@@ -118,6 +117,13 @@ class Page(Served):
 
 
 class Server(OwnFolder):
+    def test_it_starts_without_looking_up_the_computers_name(self):
+        """That took 35 seconds on a Mac, longer than anyone waits for the page."""
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("it asked for the name")):
+            server = page._new_server()
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.server_port, store.read_json(self.path("page.json"))["port"])
+
     def test_of_two_that_start_together_one_serves_and_only_it_takes_its_file_away(self):
         with mock.patch.object(page, "CLOSES_AFTER_SECONDS", 0):
             page.serve()
@@ -182,15 +188,13 @@ class Glass(OwnFolder):
             self.assertIn(words, said)
         self.assertEqual(run.wait(20), 1 if os.name == "nt" else 143)
 
-    def test_a_job_that_starts_just_as_the_glass_breaks_is_stopped_too(self):
+    def test_a_job_that_starts_just_as_the_glass_breaks_never_runs(self):
         command = python(SLEEP, 60)
         booking = jobs.wait_for_turn(jobs.ask_for("x", "job", [], command), 5)
         person.break_glass()                            # after its turn came, before its process was on the board
-        with mock.patch.object(jobs, "_pass_signals_on"):
-            begun = time.monotonic()
-            self.assertNotEqual(jobs.run(booking, command), 0)
-        self.assertLess(time.monotonic() - begun, 20)
-        self.assertEqual(self.history()[-1]["outcome"], "stopped")
+        with mock.patch.object(jobs, "_pass_signals_on"), self.assertRaisesRegex(jobs.NotNow, "broke the glass"):
+            jobs.run(booking, command)
+        self.assertEqual(self.board()["holds"], [])
 
 
 class Switch(OwnFolder):

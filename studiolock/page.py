@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import secrets
+import socketserver
 import threading
 import time
 import webbrowser
@@ -48,6 +49,11 @@ def _running():
 class Server(http.server.ThreadingHTTPServer):
     """On Windows a port that may be used again can be taken by another program while this one listens on it."""
     allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        """As the class above does it, but without looking up this computer's own name: that takes some Macs half a minute."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
 
 
 def serve():

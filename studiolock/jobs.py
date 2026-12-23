@@ -95,11 +95,15 @@ def _in_words(why):
 
 def run(booking, command, output=None, started=lambda child: None):
     """Run a booked job's command and give its booking back. Returns the command's own exit code. `output`: a file
-    descriptor for what it prints, instead of this program's own. `started` hears of the job's process. Raises OSError or
-    ValueError only when the command was never started."""
+    descriptor for what it prints, instead of this program's own. `started` hears of the job's process. Raises OSError,
+    ValueError or NotNow only when the command was never started."""
     try:
         child = process.Child(command, turns.group_name(booking["id"]), dict(own_environment(), **{INSIDE: booking["id"]}),
-                              output)
+                              output, lambda pid, begun: turns.name_process(booking, pid, begun))
+    except process.HeldBack:
+        _give_back(booking, "failed to start")
+        raise NotNow("the person broke the glass: nothing starts until they restore it" if person.switch()["mode"] == "glass"
+                     else "the job could not be put on the board")
     except BaseException:
         _give_back(booking, "failed to start")
         raise
@@ -145,19 +149,12 @@ def run_inside(command):
 
 
 def _come_by(booking, ended):
-    """While the job runs: take part in looking after the computer, about once a second. The first look puts the job's own
-    process on the board, so the booking lives as long as the job even if this program dies."""
-    on_board = False
+    """While the job runs: take part in looking after the computer, about once a second."""
     while not ended.is_set():
-        try:
-            if not on_board or turns.due():
+        with contextlib.suppress(board.BoardError, OSError, ValueError):    # busy just now, or a full disk: the job goes on
+            if turns.due():
                 turns.take(hold=booking, wait=0.5, ended=ended)
-                if not on_board and person.switch()["mode"] == "glass":     # broken before anyone could see this job
-                    process.stop(turns.processes(booking))
-                on_board = True
-        except (board.BoardError, OSError, ValueError):
-            pass                                        # busy just now, or a full disk: the job goes on
-        ended.wait(turns.LOOK_SECONDS if on_board else 0.05)
+        ended.wait(turns.LOOK_SECONDS)
 
 
 def _pass_signals_on(child):

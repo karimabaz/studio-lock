@@ -168,16 +168,26 @@ def terminate(pid):
 
 def job_object(name, process_handle):
     """A job object with this name, holding everything in it below normal priority, with the process put in. What it starts
-    stays inside, except a ticket's runner, which asks to leave. None when Windows refuses (it then runs outside one)."""
+    stays inside, except a ticket's runner, which asks to leave. Until let_outlive() it all ends when this program does. None
+    when Windows refuses (it then runs outside one)."""
     job = kernel32.CreateJobObjectW(None, name)
     if not job:
         return None
-    limits = ExtendedLimits(basic=BasicLimits(flags=PRIORITY_CLASS | BREAKAWAY_OK, priority=BELOW_NORMAL))
-    if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) or \
-            not kernel32.AssignProcessToJobObject(job, process_handle):
+    if not _limit(job, KILL_ON_CLOSE) or not kernel32.AssignProcessToJobObject(job, process_handle):
         kernel32.CloseHandle(job)
         return None
     return job
+
+
+def let_outlive(job):
+    """From now on what is in the job object goes on when this program ends."""
+    if job:
+        _limit(job)
+
+
+def _limit(job, more=0):
+    limits = ExtendedLimits(basic=BasicLimits(flags=PRIORITY_CLASS | BREAKAWAY_OK | more, priority=BELOW_NORMAL))
+    return kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
 
 
 def job_peak_gb(job):

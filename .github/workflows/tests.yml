@@ -20,6 +20,49 @@ jobs:
           python-version: "3.12"
       - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc
       - run: python -m unittest discover -v -s tests
+  mac:                                    # and one Mac, with what a reading costs there
+    if: github.event_name == 'push' && github.ref == 'refs/heads/claude/small'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: what each step of a reading costs
+        run: |
+          python - <<'END'
+          import os, statistics, sys, tempfile, time
+          sys.path.insert(0, os.getcwd())
+          os.environ["STUDIO_LOCK_HOME"] = tempfile.mkdtemp()
+          from studiolock import board, graphics, jobs, machine, process, turns
+          def took(what, act, times=40):
+              seen = []
+              for _ in range(times):
+                  begun = time.perf_counter(); act(); seen.append(1000 * (time.perf_counter() - begun))
+              seen.sort()
+              print("%-34s median %6.1f ms, 95th %6.1f, slowest %6.1f" % (what, seen[len(seen) // 2], seen[-3], seen[-1]))
+          def lock():
+              with board.locked():
+                  pass
+          turns.take(jobs.ask_for("x", "runs", ["phone"], ["runs"]))
+          asks = [jobs.ask_for("x", str(n), ["phone"], [str(n)]) for n in range(50)]
+          for ask in asks:
+              turns.take(ask)
+          now = board.load()
+          took("the lock alone", lock)
+          took("saving the board, 50 waiting", lambda: board.save(now))
+          took("all processes", process.table)
+          took("memory", machine.memory)
+          took("graphics", graphics.now)
+          print("%d processes, total and free: %s" % (len(process.table()), machine.memory()))
+          turns.LOOK_SECONDS = 0.0
+          took("a look that reads the computer", lambda: turns.take(asks[0]))
+          turns.LOOK_SECONDS = 600.0
+          took("a look without the lock", lambda: turns.take(asks[0]))
+          END
+      - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc
+      - run: python -m unittest discover -v -s tests
   test:                                   # everywhere people use it
     if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small'
     strategy:

@@ -19,7 +19,7 @@ ENGINE = 5                      # marks the entries this version made; only thei
 
 def take(ask=None, hold=None, wait=30.0, ended=None):
     """Come by once. With `ask` (a waiting job's entry): the booking when it starts now, else None, and the reason is in
-    ask["why"]. With `hold` (a running job's booking): what the board lacks of it is put back, unless
+    ask["why"]. With `hold` (a running job's booking): it is put back if the board lost it, unless
     the event `ended` says that the job is over. Raises ValueError when the process a claim is for has ended."""
     if ask and _only_waits(ask):
         return None
@@ -29,12 +29,9 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
         for dead in board.clean(now):
             _tell_lost(dead)
         if hold and not (ended and ended.is_set()):
-            there = next((one for one in now["holds"] if one["id"] == hold["id"]), None)
-            if there is None:
+            if all(one["id"] != hold["id"] for one in now["holds"]):
                 now["holds"].append(hold)
                 process.resume(processes(hold))         # the board that is gone may have been the only one to know of a pause
-            elif not there.get("job_pid"):
-                there.update(job_pid=hold["job_pid"], job_pid_start=hold["job_pid_start"])
         readings, fresh = _read_computer(now, bool(ask and ask["card"]))
         if fresh:
             _last_resort(now, readings)
@@ -51,6 +48,23 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
     if ask:
         ask["why"] = why
     return booking
+
+
+def name_process(hold, pid, started):
+    """Put a booked job's process on the board before it does anything: from here on the booking lives as long as the job,
+    whoever is killed. Raises an error when the job may not start: its booking is gone, or the person broke the glass."""
+    with board.locked():
+        now = board.load()
+        there = next((one for one in now["holds"] if one["id"] == hold["id"]), None)
+        if there is None:
+            if not board.owner_lives(hold):             # its runner was killed, and its things may be someone else's by now
+                raise board.BoardError("the booking has ended")
+            there = dict(hold)                          # the board was lost
+            now["holds"].append(there)
+        there.update(job_pid=pid, job_pid_start=started)
+        board.save(now)
+    if person.switch()["mode"] == "glass":              # (broken later than this, the glass finds the process on the board)
+        raise board.BoardError("the person broke the glass")
 
 
 def _only_waits(ask):

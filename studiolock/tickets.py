@@ -87,7 +87,7 @@ def runner(ticket_id, command):
     try:
         code = jobs.run(booking, command, output, started)
         ticket.update(state="done" if code == 0 else "failed", exit_code=code)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, jobs.NotNow) as error:
         ticket.update(state="failed", exit_code=127, why="the command could not be started: %s" % error)
     finally:
         os.close(output)

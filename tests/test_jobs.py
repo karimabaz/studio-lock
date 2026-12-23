@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import NOTE, PROGRAM, PYTHON, SLEEP, SMALL_COMPUTER, OwnFolder, python
+from helpers import NOTE, PROGRAM, PYTHON, ROOT, SLEEP, SMALL_COMPUTER, OwnFolder, python
 
 from studiolock import board, jobs, machine, person, process, report, store, tickets, turns
 
@@ -299,6 +299,37 @@ class WhoDies(OwnFolder):
         self.assertTrue(self.free())
         self.assertEqual(self.history()[0]["outcome"], "lost")
 
+    def test_the_runner_dies_between_its_jobs_start_and_the_jobs_place_on_the_board(self):
+        """The job then never runs, or runs with its booking: never beside the next one that gets the phone."""
+        killed = """import os, signal, subprocess, sys, time
+sys.path.insert(0, sys.argv.pop(1))
+from studiolock import __main__, process, turns
+name, runner, taken = turns.name_process, os.getpid(), sys.argv.pop(1)
+def after_the_runner_was_killed(*words):
+    if os.name == "nt":
+        os._exit(9)
+    os.kill(runner, signal.SIGKILL)
+    while process.is_running(runner):
+        time.sleep(0.01)
+    if taken:
+        subprocess.run([sys.executable, *taken.split("|")], check=True, stdout=subprocess.DEVNULL)
+    name(*words)
+turns.name_process = after_the_runner_was_killed
+__main__.start()"""
+        job = "import sys, time; f = open(sys.argv[1], 'a', 1); f.write('in\\n'); time.sleep(1); f.write('out\\n')"
+        next_one = [PROGRAM, "run", "phone", "--wait", "1", "--"] + python(NOTE, self.path("log"), "next")
+        for taken in ("", "|".join(next_one[:-3] + ["import sys; open(sys.argv[1], 'a').write('next\\n')", self.path("log")])):
+            run = subprocess.Popen(python(killed, ROOT, taken, "run", "phone", "--", *python(job, self.path("log"))),
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.started.append(run)
+            run.wait(60)
+            self.assertEqual(self.sl(*next_one[1:])[0], 0)
+            run.stdout.read()                           # until the job, if there is one, has ended too
+            with open(self.path("log")) as file:
+                log = file.read().split()
+            os.remove(self.path("log"))
+            self.assertIn(log, (["next", "next"],) if taken and not WINDOWS else (["in", "out", "next"], ["next"]))
+
     def test_a_paused_job_whose_runner_died_goes_on(self):
         run = self.popen("run", "--job", "held", "--", *python(SLEEP, 2))
         self.job_pid()
@@ -435,23 +466,13 @@ class Trouble(OwnFolder):
         with open(self.path("ran")) as file:
             self.assertEqual(file.read(), "x\n")
 
-    def test_a_job_the_board_missed_at_first_is_named_at_the_next_look(self):
-        locked, tries, on_board = board.locked, [], []
-
-        def busy_at_first(*more, **options):
-            tries.append(1)
-            if len(tries) == 1:
-                raise board.BoardError("busy")
-            return locked(*more, **options)
-
-        def started(child):
-            on_board.append(self.until(lambda: self.board()["holds"][0].get("job_pid"), 3) == child.pid)
-        command = python(SLEEP, 1)
+    def test_a_job_that_can_not_be_put_on_the_board_never_runs(self):
+        command = python(NOTE, self.path("ran"), "x")
         booking = jobs.wait_for_turn(jobs.ask_for("x", "job", ["phone"], command), 5)
-        with mock.patch.object(board, "locked", busy_at_first), mock.patch.object(jobs, "_pass_signals_on"):
-            jobs.run(booking, command, started=started)
-        self.assertEqual(on_board, [True])
-
+        with mock.patch.object(turns, "name_process", side_effect=board.BoardError("busy")), \
+                mock.patch.object(jobs, "_pass_signals_on"), self.assertRaises(jobs.NotNow):
+            jobs.run(booking, command)
+        self.assertEqual((os.path.exists(self.path("ran")), self.board()["holds"]), (False, []))
 
     def test_a_last_look_that_comes_late_does_not_bring_the_booking_back(self):
         take, looks, late = turns.take, [], []

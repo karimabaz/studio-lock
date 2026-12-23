@@ -175,11 +175,16 @@ def _send(pid, what):
 
 # ---------------------------------------------------------------- starting
 
+class HeldBack(Exception):
+    """The command was not started, because `before` refused."""
+
+
 class Child:
     """A command started at low priority, with its memory measured. Its input and output are this process's own, or
-    `output` (a file descriptor) and no input. Raises OSError or ValueError when it can't be started."""
+    `output` (a file descriptor) and no input. `before(pid, started)` hears of its process before that does anything; if it
+    raises, the command never runs. Raises OSError or ValueError when it can't be started, HeldBack when `before` raised."""
 
-    def __init__(self, command, group, env, output=None):
+    def __init__(self, command, group, env, output=None, before=lambda pid, started: None):
         self._job, streams = None, {}
         if output is not None:
             streams = {"stdin": subprocess.DEVNULL, "stdout": output, "stderr": output}
@@ -187,11 +192,23 @@ class Child:
             self._popen = subprocess.Popen(windows.command_line(command), env=env,
                                            creationflags=windows.SUSPENDED | windows.BELOW_NORMAL, **streams)
             self._job = windows.job_object(group, int(self._popen._handle))
+            try:                                        # until it runs it ends with this program
+                before(self._popen.pid, start_time(self._popen.pid))
+            except Exception as error:
+                self._popen.kill()
+                raise HeldBack(str(error))
             if not windows.resume(self._popen.pid):
                 self._popen.kill()
                 raise OSError("Windows would not let it run")
+            windows.let_outlive(self._job)
         else:
-            self._popen = subprocess.Popen(command, env=env, preexec_fn=_below_normal, **streams)
+            def first():                                # in the new process itself, which then becomes the command: so this
+                os.nice(5)                              # happens even if the program that started it is killed now
+                before(os.getpid(), start_time(os.getpid()))
+            try:
+                self._popen = subprocess.Popen(command, env=env, preexec_fn=first, **streams)
+            except subprocess.SubprocessError as error:
+                raise HeldBack(str(error))
         self.pid, self.started = self._popen.pid, start_time(self._popen.pid)
 
     def wait(self):
@@ -217,10 +234,6 @@ class Child:
         if WINDOWS:
             return None
         return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (GB if MAC else 2.0 ** 20)
-
-
-def _below_normal():
-    os.nice(5)
 
 
 def start_detached(command, folder, env, output):
