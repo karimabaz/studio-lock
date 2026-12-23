@@ -23,41 +23,46 @@ GB = 2.0 ** 30
 
 # ---------------------------------------------------------------- who a process is
 
+GONE = "gone"
+
+
 def start_time(pid):
-    """A number for when the process started, the same as long as it lives; None when there is no such process."""
-    try:
-        if WINDOWS:
-            return windows.start_time(int(pid))
-        if MAC:
-            return _mac_start_time(int(pid))
-        fields = _linux_fields(int(pid))
-        return None if fields[0] == "Z" else int(fields[19])        # ended, only not collected yet
-    except (OSError, ValueError, TypeError, IndexError):
-        return None
+    """A number for when the process started, the same as long as it lives; None when it is gone or can't be looked at."""
+    found = _look(pid)
+    return None if found == GONE else found
 
 
 def is_running(pid, started=None):
-    """Does this very process still run? `started` is what start_time said of it earlier (None: any with this id)."""
+    """Does this very process still run? `started` is what start_time said of it earlier (None: any with this id). When the
+    system can't tell, yes: a job that runs must never lose what it booked."""
+    found = _look(pid)
+    if found is None and WINDOWS:
+        return windows.is_running(int(pid), started)
+    return found is None or found != GONE and started in (None, found)
+
+
+def is_same(pid, started):
+    """Is it surely this very process? Only then may it be paused or stopped."""
+    return started is not None and _look(pid) == started
+
+
+def _look(pid):
+    """When the process started, GONE, or None when the system can't tell."""
     try:
         pid = int(pid)
-    except (TypeError, ValueError):
-        return False
-    if pid <= 0:
-        return False
-    now = start_time(pid)
-    if now is not None:
-        return started is None or now == started
-    if WINDOWS:
-        return windows.is_running(pid, started)
-    if not MAC:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
+        if pid <= 0:
+            return GONE
+        if WINDOWS:
+            return windows.start_time(pid)
+        if MAC:
+            os.kill(pid, 0)
+            return _mac_start_time(pid)
+        fields = _linux_fields(pid)
+        return GONE if fields[0] == "Z" else int(fields[19])        # Z: ended, only not collected yet
+    except (FileNotFoundError, ProcessLookupError, TypeError):
+        return GONE
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _linux_fields(pid):
@@ -133,7 +138,7 @@ def memory_gb(pids, everything):
 
 def pause(pids):
     """Hold these processes ({id: start time}) where they are. Returns the ones that are held."""
-    return {pid: started for pid, started in pids.items() if is_running(pid, started) and _send(pid, "STOP")}
+    return {pid: started for pid, started in pids.items() if is_same(pid, started) and _send(pid, "STOP")}
 
 
 def resume(pids):
@@ -144,17 +149,15 @@ def resume(pids):
 
 
 def stop(pids, patience=5.0):
-    """End these processes: asked first, ended for good after `patience` seconds. Only the person's Break the glass
-    does this."""
-    left = {pid: started for pid, started in pids.items() if is_running(pid, started)}
-    for pid in left:
-        _send(pid, "TERM")
-    until = time.monotonic() + (0 if WINDOWS else patience)
-    while left and time.monotonic() < until:
-        time.sleep(0.1)
-        left = {pid: started for pid, started in left.items() if is_running(pid, started)}
-    for pid in left:
-        _send(pid, "KILL")
+    """End these processes and see them gone: asked first, ended for good after `patience` seconds (Windows has no way to
+    ask). Only the person's Break the glass does this."""
+    for what, seconds in (("KILL", 5.0),) if WINDOWS else (("TERM", patience), ("KILL", 5.0)):
+        left = [pid for pid, started in pids.items() if is_same(pid, started)]
+        for pid in left:
+            _send(pid, what)
+        until = time.monotonic() + seconds
+        while time.monotonic() < until and any(is_same(pid, pids[pid]) for pid in left):
+            time.sleep(0.05)
 
 
 def _send(pid, what):
@@ -199,7 +202,7 @@ class Child:
     def pass_on(self, number):
         """Hand a signal this process got to the command."""
         resume({self.pid: self.started})
-        if is_running(self.pid, self.started):
+        if is_same(self.pid, self.started):
             with contextlib.suppress(OSError):
                 os.kill(self.pid, number)
 

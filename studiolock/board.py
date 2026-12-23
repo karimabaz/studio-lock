@@ -182,15 +182,18 @@ def empty():
 
 
 def _read(file_path):
-    """A board file's content, or None when it is missing or not a sound board."""
+    """A board file's content, or None when it is missing or not a sound board. Raises BoardError when the system can't read
+    it now: that says nothing about the board."""
     for _ in range(20):
         try:
             board = json.loads(store.read_text(file_path))
             break
         except PermissionError:                         # Windows, while it is being replaced
             time.sleep(0.05)
-        except (OSError, ValueError, RecursionError):
+        except (FileNotFoundError, store.NotOrdinary, ValueError, RecursionError):
             return None
+        except OSError as error:
+            raise trouble(error)
     else:
         raise BoardError("the board can't be read now")
     if not isinstance(board, dict) or board.get("version") != 3:
@@ -250,7 +253,8 @@ def boot():
 
 def owner_lives(entry):
     """Does anyone still answer for this entry: its own process, its runner, or the job itself?"""
-    if entry.get("boot") and entry["boot"] != boot():
+    now = boot()
+    if entry.get("boot") and now and entry["boot"] != now:
         return False
     return any(process.is_running(entry[pid], entry.get(started)) for pid, started in (
         ("pid", "pid_start"), ("runner_pid", "runner_start"), ("job_pid", "job_pid_start")) if entry.get(pid))

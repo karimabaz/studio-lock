@@ -115,9 +115,12 @@ class Running(OwnFolder):
         self.assertEqual(self.sl("run", *old, "--pausable", "yes", "--", *python("print(1)")), (0, "1\n"))
 
     def test_two_that_asked_at_the_very_same_moment_do_not_block_each_other(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
         asks = [jobs.ask_for("x", name, ["phone"], python(name)) for name in ("one", "two", "three")]
         for ask in asks:
             ask["at"] = asks[0]["at"]
+            self.assertIsNone(turns.take(ask))
+        self.assertEqual(self.sl("release")[0], 0)
         started = [ask["job"] for _ in range(3) for ask in asks if turns.take(ask)]
         self.assertEqual(len(started), 1)
 
@@ -272,7 +275,7 @@ class WhoDies(OwnFolder):
     def test_a_signal_never_goes_to_whoever_has_the_jobs_id_later(self):
         child = process.Child(python("pass"), turns.group_name("x"), dict(os.environ))
         child.wait()
-        with mock.patch.object(process, "is_running", lambda pid, started=None: started is None), \
+        with mock.patch.object(process, "_look", return_value=1), \
                 mock.patch.object(os, "kill") as kill:      # the id lives on as another process
             child.pass_on(signal.SIGTERM)
         kill.assert_not_called()

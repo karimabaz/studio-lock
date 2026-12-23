@@ -55,6 +55,10 @@ def make_folder(folder):
 
 # ---------------------------------------------------------------- reading and writing
 
+class NotOrdinary(OSError):
+    """A link, a folder or something else in the place of a file, or one of an unreasonable size."""
+
+
 def _is_link(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)   # also a junction
 
@@ -66,12 +70,12 @@ def _ordinary(info):
 def read_text(file_path, last=None):
     """An ordinary file's text (its `last` bytes only, when given). Raises FileNotFoundError or another OSError."""
     if _is_link(os.lstat(file_path)):
-        raise OSError("%s is a link" % file_path)
+        raise NotOrdinary("%s is a link" % file_path)
     with open(os.open(file_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) |
                       getattr(os, "O_BINARY", 0)), "rb") as file:
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode) or last is None and info.st_size > LARGEST_FILE:
-            raise OSError("%s is not an ordinary file of a sane size" % file_path)
+            raise NotOrdinary("%s is not an ordinary file of a sane size" % file_path)
         if last is not None and info.st_size > last:
             file.seek(-last, os.SEEK_END)
         return file.read().decode("utf-8", "replace")
