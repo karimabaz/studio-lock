@@ -17,3 +17,4 @@ for _ in range(int(sys.argv[1])):
         if sum(count.values()) - count["tests run"] < 12:
             print(text[-700:], flush=True)
 print(dict(count))
+# again, with the refusal test
