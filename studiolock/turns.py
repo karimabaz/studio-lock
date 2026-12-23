@@ -1,6 +1,7 @@
 """Whose turn it is. Every waiting and running Studio Lock process comes by here every second or so; there is no service
 in the background. One at a time, under the board's lock, each one drops what dead processes left, reads the computer (at
 most once a second for all of them together), acts when memory runs out, and learns whether its own job starts now.
+A waiting one looks without the lock first and takes it only when there is something to do, so a long line costs little.
 """
 import contextlib
 import json
@@ -12,13 +13,16 @@ from . import board, machine, person, process, rules, store
 LOOK_SECONDS = 1.0              # how often anyone comes by
 READINGS_KEPT_SECONDS = 12.0
 PROCESSOR_SECONDS = 9.5         # "10 seconds" of readings taken about a second apart
+SEEN_SECONDS = 600.0            # how often the board says anew who still waits
 ENGINE = 5                      # marks the entries this version made; only their processes are ever paused
 
 
 def take(ask=None, hold=None, wait=30.0, ended=None):
     """Come by once. With `ask` (a waiting job's entry): the booking when it starts now, else None, and the reason is in
     ask["why"]. With `hold` (a running job's booking): what the board lacks of it is put back, unless
-    the event `ended` says that the job is over."""
+    the event `ended` says that the job is over. Raises ValueError when the process a claim is for has ended."""
+    if ask and _only_waits(ask):
+        return None
     with board.locked(wait):
         now = board.load()
         before = _signature(now)
@@ -34,20 +38,52 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
         readings, fresh = _read_computer(now)
         if fresh:
             _last_resort(now, readings)
-        booking = _start_or_wait(now, readings, ask) if ask else None
+        booking = why = None
+        for_nobody = ask and _claim_ended(ask)
+        if for_nobody:
+            now["queue"] = [one for one in now["queue"] if one.get("id") != ask["id"]]
+        elif ask:
+            booking, why = _start_or_wait(now, readings, ask, locked=True)
         if _signature(now) != before:
             board.save(now)
-        return booking
+    if for_nobody:
+        raise ValueError("process %d has ended, so nothing was booked for it" % ask["for_process"]["pid"])
+    if ask:
+        ask["why"] = why
+    return booking
+
+
+def _only_waits(ask):
+    """A look without the lock, which changes nothing: does this job still wait, with nothing to do on the board? Whatever
+    else it finds is looked at again under the lock."""
+    readings = last_readings()
+    now = None if _old(readings) or _claim_ended(ask) else board.read()
+    if not now:
+        return False
+    before, dead = _signature(now), board.clean(now)
+    booking, why = _start_or_wait(now, readings, dict(ask))        # a copy: a place in line is only taken under the lock
+    if dead or booking or _signature(now) != before:
+        return False
+    ask["why"] = why
+    return True
+
+
+def _claim_ended(ask):
+    claimed = ask.get("for_process")
+    return bool(claimed) and not process.is_running(claimed["pid"], claimed["pid_start"])
 
 
 def due():
     """Is it a second since anyone read the computer? A cheap look before taking the lock."""
-    last = last_readings()
-    return not last or not 0 <= time.time() - last[-1]["time"] < LOOK_SECONDS
+    return _old(last_readings())
+
+
+def _old(readings):
+    return not readings or not 0 <= time.time() - readings[-1]["time"] < LOOK_SECONDS
 
 
 def _signature(now):
-    return json.dumps([now["holds"], now["queue"], now["down"]])
+    return json.dumps([now["holds"], now["queue"], now["down"]], sort_keys=True)
 
 
 def _tell_lost(hold):
@@ -69,6 +105,7 @@ def _read_computer(now):
                processor=machine.processor_percent(before and before["times"], times))
     wants_card = any(entry.get("card") for entry in now["holds"] + now["queue"])
     one["card"] = machine.card() if wants_card else None
+    one["ports_in_use"] = _ports_in_use(now)
     card_users = machine.card_memory_by_process() if one["card"] else {}
     for hold in now["holds"]:
         pids = processes(hold, everything)
@@ -105,34 +142,31 @@ def last_readings():
 
 # ---------------------------------------------------------------- deciding
 
-def _start_or_wait(now, readings, ask):
-    """Keep this ask's place in line and start it when it is its turn. Raises ValueError when the process a claim is for has
-    ended: its ask leaves the line."""
-    claimed = ask.get("for_process")
-    if claimed and not process.is_running(claimed["pid"], claimed["pid_start"]):
-        now["queue"] = [one for one in now["queue"] if one.get("id") != ask["id"]]
-        board.save(now)
-        raise ValueError("process %d has ended, so nothing was booked for it" % claimed["pid"])
+def _start_or_wait(now, readings, ask, locked=False):
+    """Keep this ask's place in line and start it when it is its turn. Returns (its booking or None, why it waits). The
+    reason stays off the board: its numbers are new at every look, and each would be a save. `status` works it out."""
+    ask.pop("why", None)
     before = next((one for one in now["queue"] if one.get("id") == ask["id"]), None) or _same_ask_before(now, ask)
     if before:                                          # it asked before: the same place in line, and nothing else of then
         ask.update({name: before[name] for name in ("since", "at", "room_since", "seen") if name in before})
-        now["queue"].remove(before)
-    now["queue"].append(ask)
-    answer = decide(now, readings)[ask["id"]]
-    ask["why"] = answer.why if answer else None
+        now["queue"][now["queue"].index(before)] = ask
+    else:
+        now["queue"].append(ask)
+    answer = decide(now, readings, _ports_in_use(now) if locked else None)[ask["id"]]
     if answer and answer.for_room:
         ask.setdefault("room_since", time.time())
-    if (store.seconds_since(ask.get("seen")) or 1e9) > 60:
-        ask["seen"] = store.now_text()
+    if (store.seconds_since(ask.get("seen")) or 1e9) > SEEN_SECONDS:
+        for one in waiting(now):                        # everyone's at once: one save, however long the line is
+            one["seen"] = store.now_text()
     if person.switch()["mode"] == "glass":              # breaking the glass empties the line
         now["queue"] = []
     if answer:
-        return None
-    booking = {key: value for key, value in ask.items() if key not in ("at", "seen", "why", "room_since")}
+        return None, answer.why
+    booking = {key: value for key, value in ask.items() if key not in ("at", "seen", "room_since")}
     booking.update(booking.pop("for_process", {}), started=store.now_text())
     now["queue"].remove(ask)
     now["holds"].append(booking)
-    return booking
+    return booking, None
 
 
 def _same_ask_before(now, ask):
@@ -167,32 +201,41 @@ def move(ask_id, before_id):
             board.save(now)
 
 
-def decide(now, readings):
+def decide(now, readings, ports_in_use=None):
     """rules.decide for this board: {ask id: None (it starts now) or a rules.Wait}. A claim only holds its things: it may be
-    there all day, and what its process uses shows in free memory already."""
-    latest = readings[-1]
+    there all day, and what its process uses shows in free memory already. `ports_in_use`: as of now, else the last reading
+    says which."""
+    latest, asks = readings[-1], waiting(now)
+    ports_in_use = latest.get("ports_in_use", []) if ports_in_use is None else ports_in_use
     line = [{"id": ask["id"], "title": "%s (%s)" % (ask["job"], ask["owner"]), "names": ask["resources"],
              "size": ask["mem_gb"], "inside": bool(ask.get("inside")), "card": ask.get("card"),
-             "waited": max(0.0, time.time() - ask.get("room_since", 1e12))} for ask in waiting(now)]
+             "waited": max(0.0, time.time() - ask.get("room_since", 1e12))} for ask in asks]
     running = [_as_rules_see(hold, latest) for hold in now["holds"] if not hold.get("inside") and hold.get("via") != "claim"]
     computer = {"free": latest["free"], "committed": latest["committed"], "limit": latest["limit"],
                 "cushion": rules.cushion(latest["total"] or 0), "processor_full": _processor_full(readings),
                 "card": latest["card"]}
-    return rules.decide(line, running, computer, _taken(now), person.switch()["mode"])
+    return rules.decide(line, running, computer, _taken(now, ports_in_use), person.switch()["mode"])
 
 
-def _taken(now):
+def _taken(now, ports_in_use):
     """The named things nobody can have now, and why."""
     taken = {name: "in use by %s (%s)" % (hold["job"], hold["owner"]) for hold in now["holds"]
              for name in hold["resources"]}
     taken.update({name: "down: %s" % (why.get("why") if isinstance(why, dict) else why)
                   for name, why in now["down"].items()})
-    for ask in waiting(now):                            # a claim is often for the program that has the port already
-        for name in ask["resources"] if ask.get("via") != "claim" else []:
-            port = re.match(r"port-(\d{1,5})$", name)
-            if port and name not in taken and int(port.group(1)) < 65536 and machine.port_in_use(int(port.group(1))):
-                taken[name] = "in use by a program outside Studio Lock"
-    return taken
+    return dict({name: "in use by a program outside Studio Lock" for name in ports_in_use}, **taken)
+
+
+def _ports_in_use(now):
+    """The ports somebody waits for that nobody booked and that a program has all the same. Only for the holder of the board's
+    lock: on Windows the look takes the port for a moment, and a job that just got it would find it in use."""
+    booked, found = {name for hold in now["holds"] for name in hold["resources"]}, []
+    asks = [ask for ask in waiting(now) if ask.get("via") != "claim"]       # a claim is often for the program that has it
+    for name in sorted({name for ask in asks for name in ask["resources"]} - booked):
+        port = re.match(r"port-(\d{1,5})$", name)
+        if port and int(port.group(1)) < 65536 and machine.port_in_use(int(port.group(1))):
+            found.append(name)
+    return found
 
 
 def _as_rules_see(hold, latest):
@@ -224,7 +267,7 @@ def _last_resort(now, readings):
         running.append(dict(seen, grew=(seen["used"] - earlier.get(hold["id"], 0.0)) / 3))
     history = [{"free": one["free"], "commit_left": one["limit"] - one["committed"] if one["limit"] else None}
                for one in readings]
-    act = rules.last_resort(running, history, rules.cushion(readings[-1]["total"] or 0))
+    act = rules.last_resort(running, history, readings[-1]["total"] or 0)
     for hold_id in act[1] if act else []:
         (pause if act[0] == "pause" else resume)(now, ours[hold_id])
 

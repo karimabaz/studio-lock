@@ -15,10 +15,14 @@ PROCESSOR_FULL = 95             # percent: no new starts while the processor has
 PASS_SECONDS = 30 * 60          # smaller jobs may start before one that doesn't fit, until it has waited this long for room
 USING_GB = 4.0                  # while the person says "I'm using it", only jobs up to this size start
 
-SHORT_SHARE = 0.25              # the last resort acts below this share of the cushion (1.5 of 6 GB)
-ENOUGH_SHARE = 0.5              # and a paused job goes on above this one (3 of 6 GB)
+SHORT_SHARE = 0.25              # memory is short, and the last resort acts, below this share of the cushion
+SHORT_GB = 1.5                  # or below this much, where that is more: Windows stands still well before nothing is left
+SHORT_OF_ALL = 0.15             # but on a small computer no more than this share of all its memory
+ENOUGH_SHARE = 0.5              # there is enough for a paused job to go on above this share of the cushion
+ENOUGH_ABOVE_SHORT_GB = 0.5     # and at least this much above short
+FLUTTER_GB = 0.1                # a smaller fall from one reading to the next is no fall then: free memory never stands still
 PAUSE_SECONDS = 120             # or after this long, whatever memory says
-READINGS_TO_ACT = 2             # or when, at this pace, it would all be gone within this many readings
+READINGS_TO_ACT = 2             # it acts too when, at this pace, memory would be gone within this many readings
 GROWING_GB = 0.01               # less than this from one reading to the next is not growing
 READINGS_AHEAD = 5              # it pauses as many jobs as it takes for memory to last this many readings more
 
@@ -147,28 +151,37 @@ def _card_full(job, running, machine):
     return "it needs %.1f GB of graphics memory and %.1f GB is free" % (job["card"], max(0.0, card["free"] - kept))
 
 
-def last_resort(running, readings, cushion_gb):
+def short_and_enough(total_gb):
+    """Free GB below which the last resort acts, and above which a paused job may go on."""
+    short = max(SHORT_SHARE * cushion(total_gb), min(SHORT_GB, SHORT_OF_ALL * total_gb))
+    return short, max(ENOUGH_SHARE * cushion(total_gb), short + ENOUGH_ABOVE_SHORT_GB)
+
+
+def last_resort(running, readings, total_gb):
     """What to do when memory runs out all the same: ("pause", ids), ("resume", ids) or None.
 
     running   jobs Studio Lock started: {id, started, grew (GB from one reading to the next), paused, paused_for (seconds)}
     readings  the last readings, oldest first: {free, commit_left}; commit_left is None where there is no commit limit
+    total_gb  all the computer's memory
 
     Pausing gives no memory back: it only stops the climb, so that a job which has what it needs can finish. It is
     never done to the only running job, and nothing is ever stopped.
     """
     if len(readings) < 3:
         return None
+    short, enough = short_and_enough(total_gb)
     going, held = [r for r in running if not r["paused"]], [r for r in running if r["paused"]]
     lefts = [[r[what] for r in readings[-3:]] for what in ("free", "commit_left") if readings[-1][what] is not None]
     for left in lefts:
         if None not in left and left[0] > left[1] > left[2]:
             soon = left[2] - READINGS_TO_ACT * (left[0] - left[2]) / 2
-            climbers = _to_pause(going, left[2]) if left[2] < SHORT_SHARE * cushion_gb or soon < 0 else None
+            climbers = _to_pause(going, left[2]) if left[2] < short or soon < 0 else None
             if climbers:
                 return "pause", climbers
     if held:
         first = min(held, key=lambda r: r["started"])
-        calm = all(left[1] is not None and left[2] >= left[1] and left[2] > ENOUGH_SHARE * cushion_gb for left in lefts)
+        calm = all(None not in left and left[2] > enough and
+                   max(left[0] - left[1], left[1] - left[2]) < FLUTTER_GB for left in lefts)
         if not going or calm or first["paused_for"] > PAUSE_SECONDS:
             return "resume", [first["id"]]
     return None
