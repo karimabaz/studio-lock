@@ -250,16 +250,18 @@ class Host:
 
     def _shake_hands(self, caller):
         """The TLS handshake, in 3 seconds at most. Returns whether the caller proved who it is and may stay."""
+        tls = self._tls(caller)
         try:
             caller.connection.settimeout(HANDSHAKE_SECONDS)
-            caller.connection = self._tls(caller).wrap_socket(caller.connection, server_side=True,
-                                                              do_handshake_on_connect=False)
+            caller.connection = tls.wrap_socket(caller.connection, server_side=True, do_handshake_on_connect=False)
             if caller not in self.door.callers:         # told to go in that moment
                 return False
             caller.connection.do_handshake()
         except (OSError, ValueError):
             self.door.failed(caller)
             return False
+        finally:
+            tls.set_psk_server_callback(None)           # it holds the caller, which holds it: a crowd would fill the memory
         is_phone = caller.named.startswith(phone_state.PHONE)
         return caller.known and self.door.settle(caller, caller.named[len(phone_state.PHONE):] if is_phone else None)
 

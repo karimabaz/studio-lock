@@ -1,5 +1,6 @@
 """Phone link with real sockets and TLS: who gets in, what a phone may do, and what it never can."""
 import contextlib
+import gc
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 import unittest
+import weakref
 from unittest import mock
 
 from helpers import SLEEP, OwnFolder, python
@@ -483,6 +485,24 @@ class WhoMayCome(Phones):
         self.assertFalse(door.let_in(phone_server.Caller(mock.Mock(), "10.0.0.1"))[0])
         door._phones_at["10.0.0.1"] = {"a", "b"}
         self.assertTrue(door.let_in(phone_server.Caller(mock.Mock(), "10.0.0.1"))[0])
+
+    def test_a_connection_that_ended_leaves_nothing_in_memory(self):
+        """Not even until Python's collector comes by: a crowd would fill the memory first."""
+        host, phone = self.paired()
+        seen, made = [], phone_server.Caller
+
+        def caller(*given):
+            one = made(*given)
+            seen.append(weakref.ref(one))
+            return one
+        self.replace(phone_server, "Caller", caller)
+        gc.disable()
+        self.addCleanup(gc.enable)
+        for key in (phone["key"], b"z" * 32):
+            self.refused(dict(phone, key=key))
+        with socket.create_connection((HERE, self.port), timeout=5) as way:
+            way.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        self.assertTrue(self.until(lambda: len(seen) == 3 and not any(one() for one in seen)))
 
     def test_what_it_remembers_has_an_end(self):
         door = phone_server.Door()
