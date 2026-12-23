@@ -793,6 +793,9 @@ class Shown(Phones):
         ask, thread = self.serve_page()
         self.until(self.is_open)
         self.replace(page, "CLOSES_AFTER_SECONDS", 0)
+        connection = self.connect(who)
+        self.assertTrue(connection.ask("ping")["ok"])
+        connection.close()                              # the phone falls asleep
         thread.join(7)
         self.assertTrue(thread.is_alive() and self.connect(who).ask("ping")["ok"])
         phone_state.forget(phone["id"])

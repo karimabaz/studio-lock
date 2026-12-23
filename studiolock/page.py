@@ -71,11 +71,15 @@ def serve():
 
 
 def _stays(server, phones):
-    """Someone looked lately or a phone is paired, and neither another server nor another version has taken over."""
+    """Someone looked lately, and neither another server nor another version has taken over. A paired phone may look at any
+    moment, so as long as there is one the half hour doesn't begin."""
     said = store.read_json(store.path("page.json"))
     if serving.is_replaced(serving.ROOT) or isinstance(said, dict) and said.get("key") != server.key:
         return False
-    return time.monotonic() - server.used < CLOSES_AFTER_SECONDS or bool(phones) and phones.is_wanted()
+    if phones and phones.is_wanted():
+        server.used = time.monotonic()
+        return True
+    return time.monotonic() - server.used < CLOSES_AFTER_SECONDS
 
 
 def _new_server(phones):

@@ -30,7 +30,7 @@ On older Python the page's card says so, `phone pair`, `phone on` and `phone ser
 **There is nothing to keep open.** While Phone link is on and a phone is paired, the small server behind Studio Lock's
 page stays in the background and answers phones. After a restart of the computer the first job Studio Lock runs brings
 it back, and so does opening the page. It is no system service and no login item. With Phone link off, or the last
-phone forgotten, it ends as it always did, half an hour after the page was last looked at. `studio_lock phone serve`
+phone forgotten, it ends half an hour later, or half an hour after the last look at the page. `studio_lock phone serve`
 answers from a terminal instead, for whoever wants to watch. Whichever has the port first answers; the others leave it
 alone.
 
