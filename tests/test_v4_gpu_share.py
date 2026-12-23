@@ -225,42 +225,6 @@ class Share(GraphicsBase):
         self.put([phone], [self.big(gpu_gb=21.0)])
         self.assertFalse(self.ask()[0])
 
-    def test_a_job_that_needs_the_card_and_much_memory_gets_both_in_turn(self):
-        """Neither is given away for good while it waits for the other (the review of Dec 23: it never started)."""
-        t0, at, run = sl.now(), [0], []
-        self.put([], [self.big(minutes=0, seen=0)])
-
-        def ask(job, dur, mem, gb):
-            c = dict(sl.job_cost(self.cfg, job[0], "test", job, [], mem=mem, gpu=bool(gb)), **(
-                {"gpu_gb": gb} if gb else {}))
-            free = 40.0 - sum(x[2] for x in run)
-            with mock.patch.dict(os.environ, {
-                    "STUDIO_LOCK_FAKE_GPU": "nv0:24:%s:Card" % (1 + sum(x[3] for x in run)),
-                    "STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=%s,gpu=0" % free}):
-                ok, h = sl.try_book(self.cfg, job[0], job, dur, os.getpid(), "test", [], c, "run", blocked=True)
-            if ok:
-                run.append((h["id"], at[0] + dur, mem, gb))
-            return ok
-        with mock.patch.object(sl, "now", lambda: t0 + datetime.timedelta(minutes=at[0])), \
-                mock.patch.object(sl, "memory_fall", lambda now: 0.0), \
-                mock.patch.object(sl, "awake_minutes_since", lambda t, clock=None: sl.minutes_since(t)):
-            for at[0] in range(0, 180):
-                gone = {x[0] for x in run if x[1] <= at[0]}
-                run[:] = [x for x in run if x[0] not in gone]
-                b = sl.load_board()
-                sl.write_json(os.path.join(self.home, "board.json"), dict(
-                    b, holds=[dict(h, mem_now_gb=h["mem_gb"], gpu_seen=h.get("gpu_gb")) for h in b["holds"]
-                              if h["id"] not in gone]))
-                if at[0] % 2 == 0:
-                    ask("small %d" % at[0], 10, 1.0, 2.0)
-                if at[0] % 3 == 0:
-                    ask("plain %d" % at[0], 9, 8.0, 0)
-                if ask("big", 20, 20.0, 18.0):
-                    break
-            else:
-                self.fail("the big job never started in 3 hours")
-        self.assertLessEqual(at[0], 90)
-
     def test_an_agent_that_asks_every_20_minutes_gets_a_contested_device(self):
         self.put()
         t0, at, ends = sl.now(), [0], None
@@ -457,6 +421,120 @@ class Share(GraphicsBase):
         self.assertIn("waiting 1;", sl.report_text(r))
         self.assertIn("asked once, not back 1;", sl.report_text(r))
         self.assertEqual(len(json.loads(json.dumps(sl.phone_report(self.cfg)))["asked_once"]), 1)
+
+
+class Stream(Share):
+    """Jobs arriving over modelled time through the real job_cost, try_book and gpu_note, on a modelled card, chip and
+    memory: what one look at a board can't show (a job that never starts, a device that idles, a card that fills up)."""
+    for _n in [_n for _n in dir(Share) if _n.startswith("test_")]:
+        locals()[_n] = None                                 # only the streams here, never Share's tests again
+    del _n
+
+    def play(self, jobs, card=24.0, outside=1.0, memory=40.0, chip=False, hours=4.0, until=None):
+        """`jobs`: dicts with at, name, mins and, as needed, gb (memory), gfx (graphics it takes), lag (minutes until it
+        does), said (--gpu-mem), kind, names, asks (how often it asks before it leaves), every (minutes between asks).
+        Returns ({name: minutes waited}, the most the card held, the least memory free)."""
+        t0, at, run, wait, started = sl.now(), [0.0], {}, [], {}
+        jobs = sorted((dict(dict(gb=1.0, gfx=0.0, lag=0.0, said=None, kind="test", names=(), asks=None, every=1.0,
+                                 next=0.0), **j) for j in jobs), key=lambda j: j["at"])
+        most, least = outside, memory
+
+        def state():
+            used, free = outside, memory
+            for j in run.values():
+                gfx = j["gfx"] if at[0] - j["t"] >= j["lag"] else 0.0
+                fits = max(0.0, min(gfx, card - used)) if chip else gfx
+                used, free = used + fits, free - (gfx - fits) - j["gb"]
+            return used, free
+
+        def pins():
+            used, free = state()
+            os.environ["STUDIO_LOCK_FAKE_GPU"] = "nv0:%s:%s:Card%s" % (card, min(card, used), ":apu" if chip else "")
+            os.environ["STUDIO_LOCK_FAKE_LIVE"] = "cpu=10,avail=%s,gpu=0" % max(0.1, free)
+        with mock.patch.dict(os.environ), mock.patch.object(sl, "memory_fall", lambda now: 0.0), \
+                mock.patch.object(sl, "note_activity", lambda b: None), \
+                mock.patch.object(sl, "now", lambda: t0 + datetime.timedelta(minutes=at[0])), \
+                mock.patch.object(sl, "awake_minutes_since", lambda t, clock=None: sl.minutes_since(t)):
+            self.put()
+            while at[0] < 60 * hours and (jobs or wait or run) and until not in started:
+                b = sl.load_board()
+                for h in list(b["holds"]):
+                    j = run[h["id"]]
+                    if at[0] - j["t"] >= j["mins"]:
+                        b["holds"].remove(h)
+                        del run[h["id"]]
+                    else:
+                        h["mem_now_gb"] = j["gb"]
+                sl.write_json(os.path.join(self.home, "board.json"), b)
+                for i, j in run.items():
+                    if j["gfx"]:
+                        s = j["sampler"]
+                        s.gpu_peak = max(s.gpu_peak, j["gfx"] if at[0] - j["t"] >= j["lag"] else 0.0)
+                        with mock.patch.object(sl.time, "time", lambda: 1e9 + 60 * at[0]):
+                            sl.gpu_note(s)
+                while jobs and jobs[0]["at"] <= at[0]:
+                    wait.append(jobs.pop(0))
+                for j in list(wait):
+                    if at[0] < j["next"]:
+                        continue
+                    pins()
+                    j["next"] = at[0] + j["every"]
+                    c = sl.job_cost(self.cfg, j["name"][:3], j["kind"], j["name"], list(j["names"]), mem=j["gb"], cpu=4,
+                                    gpu=bool(j["gfx"]), intake={"gpu_mem_gb": j["said"]} if j["said"] else {})
+                    ok, h = sl.try_book(self.cfg, j["name"][:3], j["name"], j["mins"], os.getpid(), j["kind"],
+                                        list(j["names"]), c, "run", blocked=j["asks"] is None)
+                    if ok:
+                        wait.remove(j)
+                        started[j["name"]] = at[0] - j["at"]
+                        run[h["id"]] = dict(j, t=at[0], sampler=self.sampler(h["id"], gpu_grew=1e9 + 60 * at[0]))
+                    elif j["asks"] is not None:
+                        j["asks"] -= 1
+                        if not j["asks"]:
+                            wait.remove(j)                  # its agent left; its place in line is still on the board
+                used, free = state()
+                most, least = max(most, used), min(least, free)
+                at[0] += 0.5
+        return started, most, least
+
+    def test_a_job_that_needs_the_card_and_much_memory_gets_both(self):
+        """The review of Dec 23: each was given away while it waited for the other, so it never started."""
+        for card, need, names in ((24.0, 18.0, ()), (8.0, 6.0, ()), (24.0, 18.0, ("phone",))):
+            jobs = [dict(at=30.0, name="big", mins=20, gb=20.0, gfx=need - 1, said=need, names=names)]
+            jobs += [dict(at=2.0 * i, name="sm%d %d" % (i % 3, i), mins=11, gfx=1.8, said=2.0) for i in range(80)]
+            jobs += [dict(at=3.0 * i + 0.5, name="pl%d %d" % (i % 3, i), mins=9, gb=8.0) for i in range(50)]
+            if names:
+                jobs += [dict(at=3.0 * i + 1, name="ph%d %d" % (i % 3, i), mins=5, names=names) for i in range(50)]
+            started, most, _ = self.play(jobs, card=card, outside=0.5, until="big")
+            self.assertLessEqual(started.get("big", 999), 90, (card, names))
+            self.assertLessEqual(most, card)
+
+    def test_an_agent_that_left_holds_a_turn_half_an_hour_at_most(self):
+        jobs = [dict(at=0.0, name="tap 0", mins=100, names=("phone",)),
+                dict(at=1.0, name="gone", mins=5, names=("phone",), asks=2, every=50.0)]
+        jobs += [dict(at=95.0 + 5 * i, name="tap %d" % (i + 1), mins=4, names=("phone",)) for i in range(6)]
+        started = self.play(jobs)[0]                        # it asked at 1 and 51 minutes, then never again
+        self.assertNotIn("gone", started)
+        self.assertLessEqual(started["tap 1"], 5.5)         # the phone is free at 100: 49 minutes after it last asked
+        jobs[0]["mins"] = 60
+        started = self.play(jobs + [dict(at=59.0, name="early", mins=4, names=("phone",))])[0]
+        self.assertTrue(20 <= started["early"] <= 23, started)      # at 60 its turn still holds: until 81
+
+    def test_jobs_slow_to_load_never_fill_the_card(self):
+        for kind, gfx in (("ai", 14.0), ("test", 14.0), ("ai", 20.0)):
+            jobs = [dict(at=0.25 * i, name="mo%d" % i, kind=kind, mins=12, gfx=gfx, lag=6.0) for i in range(6)]
+            _, most, _ = self.play(jobs)
+            self.assertLessEqual(most, 24.0, (kind, gfx))
+        jobs = [dict(at=0.25 * i, name="mo%d" % i, kind="ai", mins=12, gfx=14.0, lag=6.0) for i in range(3)]
+        jobs += [dict(at=3 + 2.5 * i, name="kn%d" % i, mins=10, gfx=3.0, said=3.0) for i in range(10)]
+        self.assertLessEqual(self.play(jobs, outside=5.0)[1], 24.0)     # jobs of a known size beside it neither
+
+    def test_graphics_on_a_built_in_chip_never_uses_the_memory_up(self):
+        for lag, said in ((1.0, None), (5.0, None), (5.0, 14.0)):
+            jobs = [dict(at=0.25 * i, name="mo%d" % i, kind="ai", mins=20, gb=2.0, gfx=14.0, lag=lag, said=said)
+                    for i in range(8)]
+            started, _, least = self.play(jobs, card=8.0, outside=1.5, memory=45.0, chip=True)
+            self.assertEqual(len(started), 8)
+            self.assertGreaterEqual(least, 0.0, (lag, said))
 
 
 if __name__ == "__main__":

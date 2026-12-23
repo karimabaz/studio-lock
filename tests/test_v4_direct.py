@@ -609,7 +609,8 @@ class Kept(DirectBase):
         r.maps.clear()                                                   # it forgot everything
         self.access.at["web"]["next"] = 0.0
         self.assertTrue(self.until(lambda: r.asked.count("AddPortMapping") > n and port in r.maps, 15))
-        self.assertEqual(sl.direct_now("web"), (addr, port))             # the same port: a paired phone still finds it
+        self.assertTrue(self.until(lambda: sl.direct_now("web") == (addr, port), 15),       # the same port: a paired
+                        sl.direct_now("web"))                            # phone still finds it (once it is written down)
 
     def test_another_network_is_noticed(self):
         r = self.router("pcp")
