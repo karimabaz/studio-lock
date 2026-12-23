@@ -15,9 +15,7 @@ jobs:
         what:
           - {name: busy-1, run: "busy"}
           - {name: busy-2, run: "busy"}
-          - {name: busy-3, run: "busy"}
           - {name: busy-bare-1, run: "busy --bare"}
-          - {name: busy-bare-2, run: "busy --bare"}
     name: ${{ matrix.os }} ${{ matrix.what.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15

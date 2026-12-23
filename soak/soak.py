@@ -116,6 +116,22 @@ def alive(pid, started=None):
         return False
 
 
+def priority(pid=None):
+    """The priority a process runs at, in the system's own number: Windows' class (0x20 normal, 0x4000 below normal, 0x40 idle),
+    elsewhere its niceness."""
+    pid = pid or os.getpid()
+    try:
+        if not NT:
+            return os.getpriority(os.PRIO_PROCESS, pid)
+        handle = K.OpenProcess(0x1000, 0, pid)
+        try:
+            return hex(K.GetPriorityClass(ctypes.c_void_p(handle)))
+        finally:
+            K.CloseHandle(handle)
+    except (OSError, TypeError):
+        return None
+
+
 def ends_within(pid, started, seconds):
     """How long until this very process is gone, in seconds; None when it still lives after `seconds`. Windows calls a process
     ended (its end time is set) a moment before the last of it is gone: that moment tells an ending program from a living one."""
@@ -1137,7 +1153,10 @@ def job_busy(a):
     notes = Notes(os.path.join(a[3], "ev"), a[0])
     notes.add("start", job=a[0])
     end = "import time; e = time.time() + %s\nwhile time.time() < e: sum(range(10000))" % a[1]
-    for one in [subprocess.Popen([PY, "-c", end]) for _ in range(int(a[2]))]:
+    children = [subprocess.Popen([PY, "-c", end]) for _ in range(int(a[2]))]
+    time.sleep(0.5)
+    notes.add("priority", of="job", own=priority(), children=[priority(one.pid) for one in children])
+    for one in children:
         one.wait()
     notes.add("end", job=a[0])
     os._exit(0)
@@ -1147,6 +1166,7 @@ def person(a):
     """_person KIND FOLDER: a program of the person's own, at normal priority. calculate: how long the same work takes, again and
     again; react: how late it wakes from a hundredth of a second of sleep; open: how long a small program takes to start."""
     kind, notes = a[0], Notes(os.path.join(a[1], "ev"), "person-" + a[0])
+    notes.add("priority", of="person", own=priority(), children=[])
     while not os.path.exists(os.path.join(a[1], "watch-end")):
         begun = now()
         if kind == "calculate":
@@ -1165,7 +1185,8 @@ def busy(options):
     if not options.bare:
         b.open_page()
         b.sl("run", "--owner", "agent", "--job", "busy", "--", PY, ME, "_busy", "busya", "1", "4", b.folder)     # its size is known
-    people = [b.popen([PY, ME, "_person", kind, b.folder], stdout=subprocess.DEVNULL) for kind in ("calculate", "react", "open")]
+    people = [b.popen([PY, ME, "_person", kind, b.folder], stdout=subprocess.DEVNULL,
+                      **({"creationflags": 0x20} if NT else {})) for kind in ("calculate", "react", "open")]
     time.sleep(3)
     quiet = now()
     time.sleep(30)
@@ -1190,6 +1211,9 @@ def busy(options):
     ends = sorted(e["t"] for e in events if e["what"] == "end" and e["t"] > full)
     at_once = [sum(t <= x for t in starts) - sum(t <= x for t in ends) for x in (full + 15, full + 30, full + 45, done)]
     r = b.result
+    r["priorities"] = dict(test=priority(), **{who: collections.Counter(str((e["own"], sorted(set(e["children"])))) for e in events
+                                                                      if e["what"] == "priority" and e["of"] == who)
+                                               for who in ("person", "job")})
     r.update(started=len(starts), at_once_after_15_30_45_72_s=at_once)
     for kind in ("calculate", "react", "open"):
         parts = {}
