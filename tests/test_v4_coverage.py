@@ -196,7 +196,7 @@ class McpRelease(Base):
         self.assertEqual(self.read_board()["holds"], [])
         out = self.rpc(self.call(2, "status"))
         self.assertEqual(sorted(json.loads(out[0]["result"]["content"][0]["text"])),
-                         ["booked", "machine", "mode", "running", "waiting"])
+                         ["asked_once", "booked", "machine", "mode", "running", "waiting"])
 
     def test_errors_get_a_reply_and_never_end_the_conversation(self):
         out = self.rpc("this is not json", {"jsonrpc": "2.0", "id": 1, "method": "nonsense"},

@@ -26,7 +26,8 @@ STABLE_NAMES = {   # the documented metric names (INTEGRATE.md): renaming one br
     "studio_lock_cores_budget", "studio_lock_cores_booked", "studio_lock_cores_free", "studio_lock_memory_total_bytes",
     "studio_lock_memory_kept_bytes", "studio_lock_memory_budget_bytes", "studio_lock_memory_booked_bytes",
     "studio_lock_memory_free_bytes", "studio_lock_memory_available_bytes", "studio_lock_cpu_percent",
-    "studio_lock_gpu_booked", "studio_lock_jobs_running", "studio_lock_jobs_waiting", "studio_lock_jobs_paused",
+    "studio_lock_gpu_booked", "studio_lock_jobs_running", "studio_lock_jobs_waiting", "studio_lock_jobs_asked_once",
+    "studio_lock_jobs_paused",
     "studio_lock_wait_longest_seconds", "studio_lock_mode", "studio_lock_guard_mode", "studio_lock_guard_level",
     "studio_lock_lockdown", "studio_lock_service_running", "studio_lock_device_busy", "studio_lock_device_down"}
 

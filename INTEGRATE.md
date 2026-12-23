@@ -310,6 +310,7 @@ Every metric is a gauge with a `machine` label (the report's `machine.id`). Thes
 | `studio_lock_gpu_booked` | | 1 when a running job has the graphics card |
 | `studio_lock_jobs_running` | | Jobs running |
 | `studio_lock_jobs_waiting` | | Jobs waiting |
+| `studio_lock_jobs_asked_once` | | Jobs whose agent asked and hasn't come back (not in the line, holding nobody up) |
 | `studio_lock_jobs_paused` | | Jobs the memory guard paused |
 | `studio_lock_wait_longest_seconds` | | How long the longest-waiting job has waited |
 | `studio_lock_mode` | `mode` (`normal`, `using`, `paused`) | 1 for the current mode, 0 for the others |

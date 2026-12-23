@@ -86,7 +86,8 @@ starts the background service for your login only and adds the shortcuts. `setup
 - **Jobs start on measured memory, not on bookings.** Nothing is set aside: a job starts when measured free memory would
   stay above a floor, 10% of the computer's memory or 4 GB, whichever is larger (60% of the memory on computers under
   about 7 GB). On Windows the commit limit is checked the same way. On Apple silicon and AMD Strix Halo class
-  machines, graphics jobs fall under the same memory rule.
+  machines, graphics jobs fall under the same memory rule. A graphics job that gives its size (`--gpu-mem GB`) can
+  start sooner: one of unknown size may wait until another is measured.
 - **You come first.** Agent jobs run at lower priority than your own apps (below normal on Windows, 5 steps lower on
   Mac and Linux).
 - **Every wait names its numbers**, for example "starting now would leave 3.1 GB of memory free, below the 6.4 GB
