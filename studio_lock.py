@@ -4377,15 +4377,20 @@ def learned_cost(owner, task_type, job):
         return None
     cpu = max(1, math.ceil(max(r[0] for r in runs) * 1.25))
     mem = math.ceil(max(r[1] for r in runs) * 1.25 + 0.5)
-    return cpu, float(mem), any(r[2] >= 50 for r in runs)
+    return cpu, float(mem), gpu_learned(owner, task_type, job, None)["itself"]     # never the whole card's load
 
 
 def job_cost(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False, cmd_key=None, command=None,
              intake=None, ctx=None):
     """`intake` (the AI Intake Form's fields, {} when none were given) adds the Intake's estimate (intake_cost): always
     recorded, used for the booking only while intake_routing is on. None: no estimate (the bench's own jobs)."""
+    alone = bool((intake or {}).get("gpu_alone"))       # --gpu-mem all
+    gpu = gpu or alone
     if v4_owner(owner):
         c = job_cost_v4(cfg, owner, task_type, job, names, cpu, mem, gpu, cmd_key, command)
+        if alone:
+            c = dict({x: v for x, v in c.items() if x not in ("gpu_gb", "gpu_basis", "gpu_guess", "gpu_like",
+                                                              "gpu_multi")}, gpu_alone=True)
         return c if intake is None else intake_cost(cfg, c, owner, task_type, job, cmd_key, command, intake, ctx)
     d_cpu, d_mem, d_gpu = TYPES.get(task_type, TYPES["other"])
     learned = learned_cost(owner, task_type, job)
@@ -4759,8 +4764,8 @@ def waiter_gone(q):
     if q.get("ticket") or q.get("host") not in (None, socket.gethostname()):
         return False
     age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
-    if not q.get("wait_pid"):
-        return age is None or age >= ASKER_GONE_MINUTES
+    if not q.get("wait_pid"):                           # one that asks every 20 minutes keeps its turn between asks
+        return age is None or age >= max(ASKER_GONE_MINUTES, 1.5 * (_num(q.get("ask_gap")) or 0.0))
     return (age is None or age >= WAITER_GONE_MINUTES) and bool(proc_gone(q["wait_pid"], q.get("wait_pid_start")))
 
 
@@ -5036,21 +5041,14 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
                 mem_why = gpu_why = False
                 shared = set()
         else:
-            gpu_why = bool(c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e)))
             shared = one_at_a_time(e.get("resources"), m) & set(names)
-            if e.get("gpu"):
-                e2 = dict(e, gpu_unknown=not e.get("gpu_gb"))
-                kept = graphics_fit(b, e2, lv)[0]
-                if kept:                                # no memory is held for it while the graphics card keeps it
-                    mem_why = False
-                if c["gpu"] and not gpu_why:
-                    g = [h for h in b["holds"] if h.get("gpu")]
-                    if not kept:                        # it could start now: not if this one takes the card first
-                        mine = dict(c, owner="", job="", **graphics_fit(b, c, lv)[1])
-                        gpu_why = bool(graphics_fit(dict(b, holds=b["holds"] + [mine]), e2, lv)[0])
-                    elif g:                             # let the card empty only if that would let it start
-                        ours = sum(float(h.get("gpu_gb") or 0) for h in g)
-                        gpu_why = any(x["used_gb"] - ours <= x["total_gb"] / 2 for x in gpu_cards()["cards"])
+            # The card is kept for it only while the card is all it waits for: a job waiting for a phone or memory
+            # leaves the card to the others, and one the card keeps leaves them the memory.
+            elsewhere = r is not None and theirs > r["room_gb"] + 1e-9 or device_refusal(
+                b, [n for n in (e.get("resources") or []) if n not in names], untracked, {"encoders": m.get("encoders")})
+            gpu_why = not elsewhere and gpu_clash(b, c, e, lv)
+            if mem_why and e.get("gpu") and graphics_fit(b, gpu_asked(e), lv)[0]:
+                mem_why = False
         if mem_why or gpu_why or shared:
             said = ([room_words(r, c["mem_gb"], theirs)] if mem_why else []) + (
                 ["it needs the graphics card, which this job would take%s" % (
@@ -5129,7 +5127,7 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
         for i, q in enumerate(b["queue"]):
             age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
             if not same(q, me) and age is not None and age < PLANNER_ACTIVE_MINUTES and q.get("lane") != "overnight" \
-                    and not (q.get("gpu") and graphics_fit(b, dict(q, gpu_unknown=not q.get("gpu_gb")), {})[0]):
+                    and not (q.get("gpu") and graphics_fit(b, gpu_asked(q), {})[0]):    # (the card keeps it: later)
                 waiting.append(entry("q%d" % i, q["owner"], q["job"], q.get("type") or "other", q, q.get("resources"),
                                      q.get("expected_minutes"), minutes_since(q.get("since")) or 0.0,
                                      bool(q.get("waiting_on_purpose")), q))
@@ -5893,11 +5891,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     v4, night = v4_owner(owner), extra.get("lane") == "overnight"
     project, PLAN_NOTE["wait"] = extra.pop("project", None) or project_of(where), None
     slow = not is_light(c) or c["gpu"] or night
-    if v4 and c["gpu"] and not c.get("gpu_gb") and not c.get("gpu_multi"):
-        if gpu_cards()["unified"]:
-            c = dict(c, gpu_shared=True)                # unified memory: the memory rules cover graphics
-        elif gpu_cards()["cards"]:                      # no size learned: what the agent said, else a small one
-            c = dict(c, gpu_gb=(c.get("intake_est") or {}).get("gpu_gb") or GPU_UNKNOWN_GB, gpu_unknown=True)
+    if v4:
+        c = gpu_first(c, task_type)                     # graphics of a size nobody knows yet: a first need
     if v4:                                              # memory is always read (below): it is the hard limit
         guard_tick()
     else:
@@ -5906,6 +5901,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         b = load_board()
         tidy(b)
         mine = [x for h in b["holds"] for x in (h.get("pid"), h.get("runner_pid")) if x]
+        gfx = v4 and (c["gpu"] or "encoder" in names or any(x.get("gpu") for x in b["holds"] + b["queue"]))
     procs = list_processes() if any((cfg["resources"].get(n) or {}).get("processes") for n in names) else []
     untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid], procs)
                  for n in names}
@@ -5925,7 +5921,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     if v4:      # the processor and the disk are read only where they can decide: the person at the computer (would a
         #         start make it unresponsive?) or the overnight lane. Away, a start never waits a second to sample.
         lv = live_v4(with_gpu=c["gpu"], with_cpu=slow and (lane or (pres or {}).get("state") == "active"))
-    with BoardLock():
+    with gpu_held(gpu_cards() if gfx else None), BoardLock():   # the cards are read once, before the decision
         b = load_board()
         tidy(b, activity=True)
         if extra.get("ticket"):                         # booked already (the service's word got lost): that one
@@ -5940,11 +5936,12 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                       "gpu": c["gpu"], "expected_minutes": minutes, "waiting_on_purpose": blocked,
                       "host": socket.gethostname(), "project": project}, **dict(cores, **extra))
         waiter = blocked and via in ("run", "claim")    # the process waiting on purpose: is it still there?
+        gap = awake_minutes_since(q.get("seen"), q.get("seen_clock")) if q else None
+        if gap is not None and gap >= WAITER_GONE_MINUTES:      # how far apart this agent's asks are (waiter_gone)
+            entry["ask_gap"] = round(max(gap, 0.5 * (_num(q.get("ask_gap")) or 0.0)), 1)
         entry.update(wait_pid=os.getpid() if waiter else None, wait_pid_start=pid_start(os.getpid()) if waiter
                      else None)
-        for x in ("gpu_gb", "gpu_shared"):
-            if c.get(x):
-                entry[x] = c[x]
+        entry.update({x: c[x] for x in GPU_ASK if c.get(x)})
         first = queued_at(q or {}) or extra.get("since") or iso()
         if night:   # v3 and the kit treat an entry 30 minutes old as a fair turn; an overnight job never is one there
             entry.update(since=iso(), queued=first)
@@ -6067,7 +6064,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 save_board(b)
             else:
                 was, seen = {x: v for x, v in q.items() if x not in SEEN_KEYS}, minutes_since(q.get("seen"))
-                q.pop("soft_cpu", None)
+                for x in ("soft_cpu",) + GPU_ASK:
+                    q.pop(x, None)
                 q.update({x: v for x, v in entry.items() if x != "since" or night})
                 if {x: v for x, v in q.items() if x not in SEEN_KEYS} != was or seen is None or \
                         not 0 <= seen < SEEN_SAVE_MINUTES:
@@ -6095,8 +6093,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 hold[x] = c[x]
         if flex_set:
             hold.update(flex_width=flex_set, cost_basis="its learned peak %d cores wide (--flex)" % flex_set)
-        if v4 and c["gpu"]:                             # which card, how much of it (or all of it)
-            hold.update(graphics_fit(b, c, lv)[1])
+        if v4 and c["gpu"]:                             # which card, how much of it (or all of it), and who said so
+            hold.update(gpu_placed(graphics_fit(b, c, lv)[1]), gpu_by=c.get("gpu_by"))
         if v4:
             below = floor_refusal(b, me, c, lv, m0, m0.get("beside"))
             if below:                                   # it started only because it is alone (alone_here)
@@ -6155,8 +6153,10 @@ def claim(cfg, owner, job, minutes, pid, task_type, names, cpu=None, mem=None, g
                 extra["cost_basis"] = c["basis"]
             log_machine_row(cfg)
             room = {k: v for k, v in room_fields(owner, job).items() if k not in ("ask_mb", "ask_cores")}
-            if c.get("gpu_gb"):
+            if c.get("gpu_gb") and not c.get("gpu_guess"):
                 room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
+            if c.get("gpu_by"):
+                room["gpu_by"] = c["gpu_by"]
             log_event("claimed", owner=owner, job=job, type=task_type, resources=names, cpu=c["cpu"],
                       mem_gb=got.get("mem_gb", c["mem_gb"]), gpu=c["gpu"], cost_source=got.get("cost_source",
                                                                                              c["source"]),
@@ -6256,7 +6256,7 @@ def release(owner, hold_id=None, everything=False, outcome="ok", exit_code=None,
             row["exit_code"] = exit_code
         if h.get("cmd_key"):
             row["cmd_key"] = h["cmd_key"]
-        for x in ("intake", "intake_est", "tool", "flex_width"):   # the AI Intake Form and its estimate, kept beside
+        for x in ("intake", "intake_est", "tool", "flex_width", "gpu_by"):   # the AI Intake Form and its estimate, kept beside
             if h.get(x) is not None:                                # what really happened
                 row[x] = h[x]
         if "crowd" in h:                                # Studio Lock 4: did anything else run next to it?
@@ -6947,6 +6947,8 @@ class Sampler:
         self.spill_read, self.spill_peak = False, 0.0   # graphics memory spilled into the computer's memory
         self.ws_peak = None                             # Windows: the job's working set at graphics samples
         self.gpu_card_peak = {}                         # card id: the job's own graphics memory peak there
+        self.gpu_told, self.gpu_grew, self.gpu_settled = None, time.time(), False    # what its booking says (gpu_note)
+        self.gpu_card, self.gpu_used0, self.gpu_doubt, self.gpu_told_doubt = None, None, False, False
         self.heat_peak, self.heat_src = {}, set()       # heat and fan while it ran (watch-only, never decides)
         self.heat_on = True                             # "heat": false in the config: never read
         self.t0, self.tree_peak_at = time.time(), None  # when in the run the tree's memory peaked (the Intake)
@@ -7029,6 +7031,12 @@ class Sampler:
         for k, v in per.items():                        # each card's own peak (the diagnostics' booked card)
             self.gpu_card_peak[k] = max(self.gpu_card_peak.get(k, 0.0), v)
         self.gpu_cards_used |= {k for k, v in per.items() if v >= 0.1}
+        if self.gpu_job and self.hold:
+            try:
+                self.gpu_doubt = self.gpu_peak < 0.1 and (self.gpu_doubt or gpu_unexplained(self))
+                gpu_note(self)
+            except (BoardError, OSError, ValueError, KeyError, TypeError):
+                pass                                    # a busy board: the next reading tries again
 
     def heat_sample(self, cached_only=False):
         """Heat and fan at this sample (heat_reading: Windows only, reused for 5 seconds, never waiting more than a
@@ -7945,6 +7953,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         sampler.hold = info.get("hold")
         sampler.gpu_every = 2 if info.get("gpu") else 6   # graphics jobs every 10 s, others every 30 s
         sampler.gpu_job = bool(info.get("gpu"))
+        sampler.gpu_card, sampler.gpu_used0 = info.get("gpu_card"), info.get("gpu_used0")
         sampler.gpu_on = gpu_on
     token = job_token() if v4 else None
     info["token"] = token
@@ -8142,7 +8151,7 @@ def run_watched(cmd, v4=False, info=None, out=None, on_start=None, log=None, wid
         m["peak_mem_gb"] = round(max(peak or 0.0, sampler.tree_peak) + grew, 2)
         if sampler.emergency:
             m["mem_emergency"] = 1
-        if sampler.gpu_read:                            # graphics memory, when it could be read
+        if sampler.gpu_read and not sampler.gpu_doubt:  # graphics memory, when it could be read
             if len(sampler.gpu_cards_used) > 1:
                 m["gpu_multi"] = True
             else:
@@ -8315,7 +8324,8 @@ def snapshot(cfg, offers=False, quick=False):
             out["stoppable"] = _glass_ours(h, socket.gethostname())
             out["late_minutes"] = max(0, round(age - float(h.get("expected_minutes") or 0), 1))
             out["likely_stuck"] = stuck_info(h, cfg, beside)
-        for x in ("ticket", "lane", "ready_by", "paused", "paused_why", "paused_held", "disk_gb", "gpu_gb", "gpu_card", "gpu_shared"):
+        for x in ("ticket", "lane", "ready_by", "paused", "paused_why", "paused_held", "disk_gb", "gpu_gb", "gpu_card",
+                  "gpu_shared", "gpu_alone", "gpu_guess", "gpu_by"):
             if h.get(x):
                 out[x] = h[x]
         return out
@@ -8325,6 +8335,8 @@ def snapshot(cfg, offers=False, quick=False):
                     why=WHY_WORDS.get(q.get("why"), q.get("why")) if isinstance(q.get("why"), str) else None,
                     level=level_of(q, pr)[0], parts=[{"why": w, "points": round(p, 1)} for w, p in parts],
                     project=project_name(q), project_level=(project_level(q, pr["data"]) or (None, "normal"))[1])
+    left = [q for q, _, _ in order if waiter_gone(q)]   # asked once and not again: shown apart, never counted
+    order = [x for x in order if not any(x[0] is q for q in left)]
     devices = []
     held = {n for h in b["holds"] for n in (h.get("resources") or [])}
     named = dict({n: {"note": BUILTIN.get(n) or ("Network port %d." % port_of(n) if port_of(n) else "")}
@@ -8354,7 +8366,7 @@ def snapshot(cfg, offers=False, quick=False):
                                  if k in ("id", "name", "total_gb", "used_gb", "apu", "spill_gb")},
                                 booked_gb=round(sum(float(h.get("gpu_gb") or 0) for h in b["holds"]
                                                     if h.get("gpu_card") == c_["id"]), 1),
-                                whole=any(h.get("gpu_card") == c_["id"] and h.get("gpu_whole") for h in b["holds"]))
+                                whole=any(h.get("gpu_card") == c_["id"] and (h.get("gpu_whole") or h.get("gpu_alone")) for h in b["holds"]))
                            for c_ in gfx["cards"]])
     return {
         "schema": REPORT_SCHEMA, "studio_lock": __version__, "time": iso(t), "host": socket.gethostname(),
@@ -8372,6 +8384,8 @@ def snapshot(cfg, offers=False, quick=False):
         "mode": mode_now(), "presence": {"state": presence(b)["state"]},   # the state only: never idle time
         "running": [job(h) for h in b["holds"]],
         "waiting": [waiting_job(i, q, sc, parts) for i, (q, sc, parts) in enumerate(order)],
+        "asked_once": [dict(job(q, True), name=handle(q), asked_minutes_ago=round(awake_minutes_since(
+            q.get("seen"), q.get("seen_clock")) or 0.0, 1)) for q in left],
         "resources": devices, "week": week(),
         "priorities": {"mode": pr["data"].get("mode", "auto"), "ignored": pr["ignored"],
                        "stuck_beside_minutes": beside},
@@ -8441,8 +8455,9 @@ def status_text(cfg):
     def gfx(j):
         if not j["gpu"]:
             return ""
-        if j.get("gpu_gb"):
-            return ", graphics %.1f GB on card %s" % (j["gpu_gb"], j.get("gpu_card"))
+        if j.get("gpu_gb") and not j.get("gpu_alone"):
+            return ", graphics %.1f GB on card %s%s" % (j["gpu_gb"], j.get("gpu_card"), " (a first guess, until its use "
+                                                        "is measured)" if j.get("gpu_guess") else "")
         return ", graphics (shared, unified memory)" if j.get("gpu_shared") else ", the whole graphics card%s" % (
             " %s" % j["gpu_card"] if j.get("gpu_card") else "")
     for j in s["running"]:
@@ -8464,6 +8479,9 @@ def status_text(cfg):
             j["position"], j["owner"], j["job"], j["minutes"], j["name"],
             " (overnight lane)" if j.get("lane") == "overnight" else ""))
         lines.append("           priority %.1f: %s" % (j["score"], j["priority"]))
+    for j in s["asked_once"]:
+        lines.append("  not back %-16s %s: asked %.0f min ago and hasn't come back; it holds nobody up and keeps its "
+                     "old place if it asks again" % (j["owner"], j["job"], j["asked_minutes_ago"]))
     if s.get("lockdown"):
         lines.insert(2, "  LOCKED DOWN: the glass was broken at %s; nothing new starts. To end it: `studio_lock "
                         "restore`" % s["lockdown"]["since"][11:16])
@@ -14768,19 +14786,31 @@ def job_cost_v4(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False
         if d_mem < t_mem or d_cpu < t_cpu:
             d_mem, d_cpu = max(d_mem, t_mem), max(d_cpu, t_cpu)
             basis += ", raised to the %s default because it uses a shared daemon" % task_type
-    if cpu is not None or mem is not None or gpu:
-        src, basis = "given", "what the agent asked for"
+    asked = [n for n, x in (("cores", cpu is not None), ("memory", mem is not None), ("graphics", gpu)) if x]
+    if asked:                                           # who decided what: only the parts the agent gave are its own
+        rest = [n for n in ("cores", "memory") if n not in asked]
+        src, basis = "given", "what the agent asked for (%s)%s" % (", ".join(asked), "; %s (%s)" % (
+            basis, ", ".join(rest)) if rest else "")
     named_gpu = any((cfg["resources"].get(n) or {}).get("gpu") for n in names)
     disk, disk_basis = learned_disk(owner, task_type, job, cmd_key)
-    g_gb, g_basis = learned_gpu(owner, task_type, job, cmd_key)
+    g = gpu_learned(owner, task_type, job, cmd_key)
+    by = "asked" if gpu else "type" if d_gpu else "tool" if named_gpu else "learned" if g["itself"] else None
     out = {"cpu": min(m["cores"], max(1, int(cpu if cpu is not None else d_cpu))),
            "mem_gb": min(m["budget_memory_gb"], max(0.5, float(mem if mem is not None else d_mem))),
-           "gpu": bool(gpu or d_gpu or named_gpu or (g_gb or 0) >= 0.25), "source": src, "basis": basis,
+           "gpu": bool(by), "source": src, "basis": basis,
            "disk_gb": disk, "disk_basis": disk_basis}
-    if g_basis == "multi":
+    if by:
+        out["gpu_by"] = by                              # who made it a graphics job
+    if g["multi"]:
         out["gpu_multi"] = True
-    elif g_gb and g_gb >= 0.25 and out["gpu"]:          # a learned graphics need: booked on one card, shared
-        out.update(gpu_gb=g_gb, gpu_basis=g_basis)
+    elif by and g["gb"] is not None:                    # a learned graphics need: booked on one card, shared
+        if not g["others"]:                             # its own runs. A shared server (Ollama) does the graphics
+            if g["gb"] or not uses_daemon(command or str(job).split()):     # work elsewhere: "none" says nothing then
+                out.update(gpu_gb=max(GPU_LEAST_GB, g["gb"]), gpu_basis=g["basis"])
+        elif g["small"] and gpu_share(task_type) <= GPU_FIRST_REST:     # every one of the owner's others was small
+            out.update(gpu_gb=GPU_UNKNOWN_GB, gpu_basis=g["basis"], gpu_like=True)
+        elif g["gb"] > GPU_UNKNOWN_GB:                  # half of them or more were not: a guess, until measured
+            out.update(gpu_gb=g["gb"], gpu_basis=g["basis"], gpu_like=True, gpu_guess="like")
     return out
 
 
@@ -14991,7 +15021,10 @@ def intake_from(a):
     path). A model path that doesn't exist is left out with a note."""
     d, notes = {}, []
     for k, attr in (("mem_gb", "mem"), ("gpu_mem_gb", "gpu_mem"), ("minutes", "minutes"), ("flex", "flex")):
-        v = _num(getattr(a, attr, None))
+        v = getattr(a, attr, None)
+        if k == "gpu_mem_gb" and v == "all":
+            d["gpu_alone"] = True                       # the whole card, for itself (a graphics benchmark)
+        v = _num(v)
         if v is not None and math.isfinite(v) and v >= 0:
             d[k] = int(v) if k == "flex" else round(v, 3)
     for k in ("estimate", "blocking"):
@@ -15039,7 +15072,7 @@ def intake_given(d):
     """The form's fields given, by their names in INTAKE_FORM."""
     d = d or {}
     return [k for k in INTAKE_FORM if (k == "model_files" and (d.get("model_files") or d.get("model_missing")))
-            or (k != "model_files" and d.get(k) not in (None, False))] + [k for k in INTAKE_SIZE_FORM
+            or (k == "gpu_mem_gb" and d.get("gpu_alone")) or (k != "model_files" and d.get(k) not in (None, False))] + [k for k in INTAKE_SIZE_FORM
                                                                         if d.get(k) is not None]
 
 
@@ -15047,7 +15080,7 @@ def intake_used(d):
     """Did the AI use the Intake Form (a field beyond the older flags)? Only then does the reply list what was
     missing: a zero-flag `run` stays as quiet as before."""
     d = d or {}
-    return any(d.get(k) is not None for k in ("gpu_mem_gb", "estimate", "model_gb", "model_missing", "blocking",
+    return any(d.get(k) is not None for k in ("gpu_mem_gb", "gpu_alone", "estimate", "model_gb", "model_missing", "blocking",
                                                "flex", "pausable"))
 
 
@@ -15073,7 +15106,7 @@ def size_form(d):
 
 def intake_entry(d):
     """What a queue entry and a booking keep of the form: numbers and short words only."""
-    keep = ("mem_gb", "gpu_mem_gb", "minutes", "estimate", "model_gb", "model_files", "model_missing", "blocking",
+    keep = ("mem_gb", "gpu_mem_gb", "gpu_alone", "minutes", "estimate", "model_gb", "model_files", "model_missing", "blocking",
             "flex", "pausable")                         # never the size fields: a form's presence changes
     #                                                     the planner's minutes (intake_minutes), so they ride apart
     out = {k: d[k] for k in keep if isinstance(d, dict) and d.get(k) is not None}
@@ -15304,7 +15337,7 @@ def intake_cost(cfg, c, owner, task_type, job, cmd_key, command, form, ctx):
     out = dict(c, intake_est=est, tool=tool)
     gpu_claim = _num((form or {}).get("gpu_mem_gb"))
     if gpu_claim is not None:
-        learned = _num(c.get("gpu_gb"))
+        learned = _num(c.get("gpu_gb")) if not c.get("gpu_like") else None     # its own runs, never other jobs'
         est["gpu_gb"] = round(max(learned, (3 * learned + 2 * gpu_claim) / 5) if learned else gpu_claim, 2)
     if not on:
         return out
@@ -15316,6 +15349,7 @@ def intake_cost(cfg, c, owner, task_type, job, cmd_key, command, form, ctx):
         out["expect_peak_gb"] = mem                     # Studio Lock's own measurements: a settled job's peak to come
     if gpu_claim is not None and c.get("gpu") and not c.get("gpu_multi") and est.get("gpu_gb"):
         out.update(gpu_gb=est["gpu_gb"], gpu_basis="the Intake estimate")
+        out.pop("gpu_guess", None)
     return out
 
 
@@ -15407,7 +15441,7 @@ def intake_hold_refusal(b, entry, c, names, m, pr, st=None):
         if room is not None and c["mem_gb"] + theirs > room + 1e-9:
             clash.append("memory for both (%.1f GB room, %.1f GB and %.1f GB asked)" % (max(0.0, room), c["mem_gb"],
                                                                                         theirs))
-        if c.get("gpu") and q.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(q)):
+        if gpu_clash(b, c, q):
             clash.append("the graphics card")
         shared = one_at_a_time(q.get("resources"), m) & set(names)
         if shared:
@@ -17220,7 +17254,7 @@ def job_extra(a):
 def run_info(a, h, cmd_key):
     """What run_watched is told about a booked job, the same for `run` and a ticket's runner."""
     return {"owner": a.owner, "job": a.job, "hold": h["id"], "gpu": h.get("gpu"), "gpu_card": h.get("gpu_card"),
-            "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key), "commit": repo_commit()}
+            "gpu_used0": h.get("gpu_used0"), "sample_gpu": gpu_worth_sampling(a.owner, a.task_type, a.job, cmd_key), "commit": repo_commit()}
 
 
 HEX_SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -18554,13 +18588,12 @@ def rank_refusal(b, me, m, k, pr, pres, lv, mode, hours):
             continue
         qm, qr, qres = float(q.get("mem_gb") or 0), one_at_a_time(q.get("resources"), m), q.get("resources") or []
         qc = {"cpu": asked_cpu(q), "mem_gb": qm, "gpu": bool(q.get("gpu")), "source": "its booking",
-              "gpu_gb": q.get("gpu_gb"), "gpu_shared": q.get("gpu_shared")}
+              **{x: q.get(x) for x in GPU_ASK}}
         qkey = (q.get("owner"), q.get("job"), q["ticket"]) if q.get("ticket") else (q.get("owner"), q.get("job"))
         if (mem + qm > m["budget_memory_gb"] + 1e-9 or (gpu_exclusive(q) and gpu) or qr & taken
                 or refusal_v4(b, qkey, qc, sorted(qres), lv, {}, mode, m, m.get("beside"))):
             continue                                    # it can't start now anyway (mode, load, memory, devices)
-        if (mem + qm + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9 or (q.get("gpu") and me["gpu"] and (
-                gpu_exclusive(q) or gpu_exclusive(me)))
+        if (mem + qm + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9 or gpu_clash(b, me, q, lv)
                 or qr & set(me["resources"])):
             PLAN_NOTE["ahead_mem"] = qm
             return "waiting behind %s (%r), ahead in line: %s" % (q.get("owner"), q.get("job"), explain(parts))
@@ -19206,8 +19239,10 @@ def run_ticket(tid, command):
         return _ticket_stopped(t)
     log_machine_row(cfg)
     room = {k: v for k, v in room_fields(a.owner, a.job).items() if k not in ("ask_mb", "ask_cores")}
-    if c.get("gpu_gb"):
+    if c.get("gpu_gb") and not c.get("gpu_guess"):
         room["gpu_mem_predicted"] = int(c["gpu_gb"] * 1024)
+    if c.get("gpu_by"):
+        room["gpu_by"] = c["gpu_by"]
     log_event("claimed", owner=a.owner, job=a.job, type=a.task_type, resources=a.resources, cpu=c["cpu"],
               mem_gb=h.get("mem_gb", c["mem_gb"]), gpu=c["gpu"], cost_source=h.get("cost_source", c["source"]),
               hold=h["id"], expected_minutes=a.minutes,
@@ -19367,6 +19402,8 @@ def _ticket_wsl(t, plan, command):
                     ("--agent-src", agent_src_text(who)), ("--agent-reported", who.get("agent_reported"))):
         if v is not None:
             argv += [flag, str(v)]
+    if (t.get("intake") or {}).get("gpu_alone"):
+        argv += ["--gpu-mem", "all"]
     argv += (["--gpu"] if t.get("gpu") else []) + (["--overnight"] if t.get("lane") else []) + (
         ["--pausable"] if t.get("pausable") else []) + (["--pausable", "no"] if t.get("pausable_no") else [])
     form = dict(t.get("intake") or {}, **(t.get("size_form") or {}))   # the Intake Form, as the Windows side
@@ -19803,7 +19840,8 @@ MCP_TOOLS = [
          "effort": {"type": "string", "description": "your effort or reasoning level, in your tool's words"},
          # the AI Intake Form: every field optional; the job is never refused for leaving one out
          "mem_gb": {"type": "number", "description": "memory in GB the job will use, if you know it"},
-         "gpu_mem_gb": {"type": "number", "description": "graphics memory in GB the job will use, if you know it"},
+         "gpu_mem_gb": {"type": ["number", "string"], "description": "graphics memory in GB the job will use, if you "
+                        "know it; \"all\" keeps the whole card for this job alone (a graphics benchmark)"},
          "estimate": {"type": "string", "enum": list(INTAKE_ESTIMATES),
                       "description": "whether mem_gb, gpu_mem_gb and minutes are a guess or were measured"},
          "model_files": {"type": "array", "items": {"type": "string"}, "description": "local AI model files (or "
@@ -19837,6 +19875,9 @@ def mcp_intake(args):
                          ("tests", "tests", 1), ("timeout_minutes", "timeout", 0.1)):
         v = args.get(k)
         if v is None:
+            continue
+        if k == "gpu_mem_gb" and v == "all":
+            out[flag] = v
             continue
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < low or v > 1e6:
             raise ValueError("%s is a number of at least %s" % (k, low))
@@ -19929,7 +19970,7 @@ def mcp_call(name, args):
             bad = release(args["owner"], args.get("booking")) != 0
         elif name == "status":
             s = snapshot(cfg)
-            data = {k: s[k] for k in ("running", "waiting", "mode", "booked", "machine")}
+            data = {k: s[k] for k in ("running", "waiting", "asked_once", "mode", "booked", "machine")}
         else:
             raise ValueError("no tool %r" % name)
     text = buf.getvalue() + (json.dumps(alias_doc(data)) if data is not None else "")   # say() shows its own
@@ -20624,6 +20665,7 @@ METRICS = collections.OrderedDict([   # the Prometheus names: stable (renaming o
     ("studio_lock_gpu_booked", "1 when a running job has booked the graphics card."),
     ("studio_lock_jobs_running", "Jobs running now."),
     ("studio_lock_jobs_waiting", "Jobs waiting in line."),
+    ("studio_lock_jobs_asked_once", "Jobs whose agent asked and hasn't come back: not in the line, holding nobody up."),
     ("studio_lock_jobs_paused", "Jobs the memory guard has paused (they resume by themselves)."),
     ("studio_lock_wait_longest_seconds", "How long the job waiting longest has waited (0 when none waits)."),
     ("studio_lock_mode", "The person's switch: 1 for the current mode (normal, using or paused), 0 for the others."),
@@ -20690,6 +20732,7 @@ def report_prometheus(s):
     waiting = s.get("waiting") or []
     g("studio_lock_jobs_running", len(s.get("running") or []))
     g("studio_lock_jobs_waiting", len(waiting))
+    g("studio_lock_jobs_asked_once", len(s.get("asked_once") or []))
     g("studio_lock_jobs_paused", len((s.get("guard") or {}).get("paused") or []))
     g("studio_lock_wait_longest_seconds", int(round(max([float(w.get("minutes") or 0) for w in waiting] or [0]) * 60)))
     mode = (s.get("mode") or {}).get("mode") or "normal"
@@ -20729,6 +20772,9 @@ def report_text(s):
             f(h.get("owner")), f(h.get("job")), h.get("cpu"), h.get("memory_gb"), h.get("minutes")) for h in run)),
         "waiting %d%s" % (len(wait), "".join("; %s: %s (%s min)" % (
             f(q.get("owner")), f(q.get("job")), q.get("minutes")) for q in wait))]
+    if s.get("asked_once"):
+        lines.append("asked once, not back %d%s" % (len(s["asked_once"]), "".join("; %s: %s (%s min ago)" % (
+            f(q.get("owner")), f(q.get("job")), q.get("asked_minutes_ago")) for q in s["asked_once"])))
     busy = ["%s (%s)" % (f(d.get("name")), f((d.get("held_by") or {}).get("owner"))) for d in s.get("resources") or []
             if d.get("held_by")]
     down = [f(d.get("name")) for d in s.get("resources") or [] if d.get("down")]
@@ -20856,7 +20902,7 @@ def _in_home(p):
 REPORT_FILES_SECONDS = 10
 REPORT_FILES_LIVE_SECONDS = 60     # the live numbers alone (processor, memory, disk) are written at most this often
 REPORT_FILES_STEADY = ("time", "live", "disk")     # left out when deciding whether the report changed
-JOB_CLOCK = ("minutes", "late_minutes", "likely_stuck", "score", "priority", "parts")   # and these of each job
+JOB_CLOCK = ("minutes", "asked_minutes_ago", "late_minutes", "likely_stuck", "score", "priority", "parts")   # and these of each job
 GPU_EVERY_SECONDS = 60      # while a job has the graphics card, the service reads the cards this often
 _REPORT_FILES = {"t": 0.0, "last": None, "written": 0.0, "thread": None, "told": 0.0, "cpu": None}
 
@@ -20912,7 +20958,7 @@ def refresh_report_files(cfg=None, force=False):
     st = _REPORT_FILES
     s = shared_report(cfg or load_config(config_path()), quick=True)
     same = {k: v for k, v in s.items() if k not in REPORT_FILES_STEADY}
-    for k in ("running", "waiting"):                    # how long each has run or waited moves every minute
+    for k in ("running", "waiting", "asked_once"):      # how long each has run or waited moves every minute
         same[k] = [{x: y for x, y in j.items() if x not in JOB_CLOCK} for j in same.get(k) or []]
     g = same.get("graphics") or {}
     same["graphics"] = dict(g, cards=[{x: y for x, y in c.items() if x != "used_gb"} for c in g.get("cards") or []])
@@ -23410,10 +23456,27 @@ def arch_text():
             "faster" % (a["machine"], a["python"], a["machine"]))
 
 
+_GPU_HELD = threading.local()
+
+
+class gpu_held:
+    """gpu_cards() answers `info` inside, in this thread (None: as always). A decision reads the cards once, before it
+    takes the board's lock and starts its plan: a reading can take longer than the whole plan may."""
+    def __init__(self, info):
+        self.info = info
+
+    def __enter__(self):
+        self.was = getattr(_GPU_HELD, "v", None)
+        _GPU_HELD.v = self.info if self.info is not None else self.was
+
+    def __exit__(self, *_):
+        _GPU_HELD.v = self.was
+
+
 def gpu_cards(fresh=False):
     """{"cards": [{"id", "name", "total_gb", "used_gb", "src", "uuid"?}], "unified": bool, "encoders": count}: the
     dedicated graphics cards whose size and use can be read (cached a few seconds)."""
-    got = _fake_gpu()
+    got = getattr(_GPU_HELD, "v", None) or _fake_gpu()
     if got is not None:
         return got
     if not fresh and time.time() - _GPU.get("t", 0) < 5:
@@ -23623,13 +23686,15 @@ def gpu_procs(pids, counters=None):
         uuids = {c.get("uuid"): c["id"] for c in info["cards"] if c.get("uuid")}
         if uuids:
             code, text = nvidia_smi("--query-compute-apps=pid,gpu_uuid,used_memory", "--format=csv,noheader,nounits")
+            hidden = False
             for line in text.splitlines() if code == 0 else []:
                 x = [v.strip() for v in line.split(",")]
+                hidden = hidden or len(x) == 3 and x[0].isdigit() and int(x[0]) in pids and nv_number(x[2]) is None
                 if len(x) == 3 and x[0].isdigit() and nv_number(x[2]) is not None:     # never "[N/A]"
                     read = True
                     if int(x[0]) in pids:
                         out.setdefault(int(x[0]), {})[uuids.get(x[1], x[1])] = nv_number(x[2]) / 1024
-            read = read or code == 0
+            read = (read or code == 0) and (bool(out) or not hidden)     # on the card, its use not said
         if IS_WIN and not out:
             got = (counters if counters is not None else win_gpu_counters()).get(GPU_DEDICATED_PROC)
             if got is not None:
@@ -23674,27 +23739,153 @@ def _kib(v):
     return int(m.group(1)) * {"KiB": 2 ** -20, "MiB": 2 ** -10, "GiB": 1.0}.get(m.group(2), 2 ** -30) if m else 0.0
 
 
-def learned_gpu(owner, task_type, job, cmd_key):
-    """(graphics GB, basis) from 3 or more runs that read a single card's use, or (None, None). From the owner's other
-    jobs of this type only what half of them or more used: one heavy test doesn't make the others heavy."""
+def gpu_learned(owner, task_type, job, cmd_key):
+    """What 3 or more runs that read a single card's use say: {"gb": what to book (0.0: next to nothing, None: not
+    known), "basis", "others": from the owner's other jobs of this type, "small": every one of them was, "itself": it
+    is a graphics job even if nobody says so, "multi": it used several cards}. Only the jobs' own use counts, never
+    the whole card's load, and one reading never makes a graphics job. From other jobs only what half of them or more
+    used, and only 1 GB or more: one heavy test doesn't make the others heavy. A command whose script name was hidden (***) can be any other
+    script, so it is no evidence."""
     learn = learned_stats().get("learn", {})
     keys = learn_keys(owner, task_type, job, cmd_key)
+    out = {"gb": None, "basis": None, "others": False, "small": False, "itself": False, "multi": False}
     for key in keys:
-        if any(len(r) > 8 and r[8] for r in learn.get(key, [])[-10:]):
-            return None, "multi"                        # it used several cards: it books all graphics
+        others, rows = key == keys[-1], learn.get(key, [])[-10:]
+        if not others and "***" in key:
+            continue
+        multi = sum(1 for r in rows if len(r) > 8 and r[8])
+        if multi and (not others or 2 * multi >= len(rows)):
+            return dict(out, basis="multi", multi=True)     # it used several cards: it books all graphics
         got = [r[5] for r in learn.get(key, []) if len(r) > 5 and r[5] is not None][-10:]
         if len(got) >= 3:
-            others = key == keys[-1]
             peak = quantile(got, 0.5 if others else 0.9)
-            return (math.ceil((peak * 1.15 + 0.25) * 2) / 2 if (peak if others else max(got)) >= 0.1 else 0.0,
-                    "the learned graphics peak of %d runs" % len(got))
-    return None, None
+            gb = gpu_margin(peak) if (peak if others else max(got)) >= 0.1 else 0.0
+            return dict(out, gb=gb, others=others, small=max(got) <= GPU_UNKNOWN_GB,
+                        itself=peak >= GPU_UNKNOWN_GB if others else gb > 0 and sum(1 for x in got if x >= 0.1) >= 2,
+                        basis="the learned graphics peak of %d runs%s" % (
+                            len(got), " of this owner's other %s jobs" % task_type if others else ""))
+    return out
+
+
+def learned_gpu(owner, task_type, job, cmd_key):
+    """(graphics GB, basis) as learned, or (None, None): gpu_learned in short."""
+    g = gpu_learned(owner, task_type, job, cmd_key)
+    return g["gb"], g["basis"]
+
+
+def gpu_margin(gb):
+    """What a measured graphics peak books: a margin on top, in half GB steps."""
+    return math.ceil((gb * 1.15 + 0.25) * 2) / 2
+
+
+# A graphics job of a size nobody knows (--gpu, no --gpu-mem, not measured 3 times) books a share of the card by its
+# type, and its booking says it is a guess (gpu_guess). Until its own readings settle it (2 minutes without growing),
+# no other guess starts beside it, so two jobs that each want most of the card never load together. One of a type that
+# loads models or scenes, still at nothing, keeps other such guesses out for 10 minutes: it may be slow to load. Then
+# the booking becomes what the job was measured to use, and any booking grows if its job's use does (gpu_note). Jobs
+# whose size is known, or whose owner's other jobs of that type are all small, never wait for that.
+GPU_LEAST_GB = 0.5              # the smallest graphics booking
+GPU_DOUBT_GB = 1.0              # the card filled by this much and nobody's reading shows it: "none" isn't believed
+GPU_FIRST = {"ai": 0.75, "render": 0.5}    # an unknown need, as a share of the card, by type (the rest: GPU_FIRST_REST)
+GPU_FIRST_REST = 0.25
+GPU_SETTLE_MINUTES = 2          # no growth for this long: what it uses is what it needs
+GPU_SLOW_MINUTES = 10           # a model or a scene can take this long before it reaches the card
+GPU_ASK = ("gpu_gb", "gpu_shared", "gpu_guess", "gpu_multi", "gpu_alone")   # what a waiting job's entry keeps
+
+
+def gpu_share(guess):
+    """A guess's share of the card: by type; None for one taken from the owner's other jobs, which is in GB."""
+    return GPU_FIRST.get(guess, GPU_FIRST_REST)
+
+
+def gpu_first(c, task_type):
+    """A job's cost (or waiting entry) with its graphics need filled in where nobody measured one."""
+    if not c.get("gpu") or any(c.get(x) for x in GPU_ASK):
+        return c
+    info = gpu_cards()
+    if info["unified"]:
+        return dict(c, gpu_shared=True)                 # unified memory: the memory rules cover graphics
+    if not info["cards"]:
+        return c                                        # no card to read: graphics jobs take turns
+    said = _num((c.get("intake_est") or {}).get("gpu_gb"))
+    if said:
+        return dict(c, gpu_gb=said, gpu_basis="what the agent said")
+    c = dict(c, gpu_guess=task_type or "other")
+    return dict(c, gpu_gb=gpu_need(c, max(info["cards"], key=lambda x: x["total_gb"])))
+
+
+def gpu_asked(q):
+    """A waiting job as graphics_fit reads it: an older build's entry without a size gets the first need it will get
+    when it asks again. One under Studio Lock 3's rules keeps wanting the whole card."""
+    return gpu_first(q, q.get("type")) if v4_owner(q.get("owner")) else q
+
+
+def gpu_need(c, card):
+    """GB this job books on this card: a guess by type is a share of the card itself."""
+    if c.get("gpu_guess") and c["gpu_guess"] != "like":
+        return round(max(GPU_LEAST_GB, card["total_gb"] * gpu_share(c["gpu_guess"])), 1)
+    return _num(c.get("gpu_gb")) or 0.0
+
+
+def gpu_unsettled(h, c):
+    """Is this running guess's real graphics need still unknown, to a job `c` that is a guess too?"""
+    if not h.get("gpu_guess"):
+        return False
+    age, seen = minutes_since(h.get("started")) or 0.0, _num(h.get("gpu_seen"))
+    if seen is not None and seen >= 0.1:
+        return (minutes_since(h.get("gpu_seen_at")) or 0.0) < GPU_SETTLE_MINUTES
+    slow = seen is None or all(x.get("gpu_guess") == "like" or gpu_share(x.get("gpu_guess")) > GPU_FIRST_REST
+                               for x in (h, c))
+    return age < (GPU_SLOW_MINUTES if slow else GPU_SETTLE_MINUTES)
+
+
+def gpu_pending(holds, card):
+    """Booked graphics memory on this card that its jobs haven't taken yet, so the card's own reading doesn't show it:
+    what is left of each booking after the job's own peak or, for one that just started and has no reading yet, what
+    the card's use hasn't grown by since."""
+    out, fresh, base = 0.0, 0.0, []
+    for h in holds:
+        gb, seen = _num(h.get("gpu_gb")) or 0.0, _num(h.get("gpu_seen"))
+        if seen is not None:
+            out += max(0.0, gb - seen)
+        elif _num(h.get("gpu_used0")) is not None and (minutes_since(h.get("started")) or 0) < GPU_SETTLE_MINUTES:
+            fresh, base = fresh + gb, base + [_num(h["gpu_used0"])]
+    return out + (max(0.0, fresh - max(0.0, card["used_gb"] - min(base))) if fresh else 0.0)
+
+
+def gpu_placed(fields):
+    """A booking's graphics fields with its card's use at the start, so what it has yet to take is known."""
+    card = next((x for x in gpu_cards()["cards"] if x["id"] == fields.get("gpu_card")), None)
+    return dict(fields, gpu_used0=round(card["used_gb"], 2)) if card else fields
+
+
+def gpu_clash(b, x, y, lv=None):
+    """Would starting graphics job `x` now keep graphics job `y`, which goes first, from the card? Not when something
+    else keeps it: another program's use of the card is no reason to hold anyone."""
+    if not (x.get("gpu") and y.get("gpu")):
+        return False
+    x, y, lv = gpu_asked(x), gpu_asked(y), lv or {}
+    ours = [h for h in b["holds"] if h.get("gpu")]
+    if not graphics_fit(b, y, lv)[0]:                   # it could start now: could it still, beside x?
+        why, fields = graphics_fit(b, x, lv)
+        mine = dict(x, owner=x.get("owner") or "?", job=x.get("job") or "?", started=iso(), **gpu_placed(fields))
+        return not why and bool(graphics_fit(dict(b, holds=b["holds"] + [mine]), y, lv)[0])
+    if not ours:
+        return False
+    info, cards = gpu_cards(), []
+    for card in info["cards"]:                          # would it start if Studio Lock's own jobs left the card?
+        on = [h for h in ours if h.get("gpu_card") == card["id"]]
+        use = sum(_num(h.get("gpu_gb")) or card["total_gb"] if _num(h.get("gpu_seen")) is None else
+                  float(h["gpu_seen"]) for h in on)
+        cards.append(dict(card, used_gb=max(0.0, card["used_gb"] - use)))
+    with gpu_held(dict(info, cards=cards)):
+        return not graphics_fit(dict(b, holds=[h for h in b["holds"] if not h.get("gpu")]), y, {})[0]
 
 
 def gpu_exclusive(x):
     """A booking or waiting job that takes all graphics (v3's slot, a whole card): only these keep others out in the
     planner's and the line's view; shared graphics bookings are checked per card when they book."""
-    return bool(x.get("gpu")) and not (x.get("gpu_gb") or x.get("gpu_shared"))
+    return bool(x.get("gpu")) and bool(x.get("gpu_alone") or not (x.get("gpu_gb") or x.get("gpu_shared")))
 
 
 def gpu_keep(card):
@@ -23717,41 +23908,102 @@ def graphics_fit(b, c, lv, v4=True):
         return "the graphics card is busy outside Studio Lock right now (%.0f%%)" % lv["gpu"], {}
     if not v4 or not (info["cards"] or info["unified"]):
         return (taken(holds[0]) if holds else None), {}
+    if c.get("gpu_alone") and not info["cards"]:
+        return (taken(holds[0]) if holds else None), {"gpu_alone": True}
     if info["unified"]:                                 # graphics memory is regular memory: the memory rules count it
         return (taken(holds[0]) if any(not h.get("gpu_shared") for h in holds) else None), {"gpu_shared": True}
-    need = float(c.get("gpu_gb") or 0)
     if c.get("gpu_multi"):
         return (taken(holds[0]) if holds else None), {}
-    best, why = None, None
-    for card in sorted(info["cards"], key=lambda x: x["used_gb"] - x["total_gb"]):
-        mine = [h for h in holds if h.get("gpu_card") == card["id"]]
-        if not need or c.get("gpu_unknown") and not mine:   # no learned need, a card with no booking: it starts
-            if not mine:
-                out = dict({"gpu_card": card["id"]}, **({"gpu_gb": need} if need else {"gpu_whole": True}))
-                if len(info["cards"]) > 1 and card.get("uuid"):
-                    out["gpu_pin"] = card["uuid"]       # several cards: the job sees the one it booked
-                return None, out
-            why = why or taken(mine[0])
+    guess, best, room_for, why = c.get("gpu_guess"), None, None, None
+    biggest = max(x["total_gb"] for x in info["cards"])
+
+    def on(card):
+        return [h for h in holds if h.get("gpu_card") == card["id"]]
+    for card in sorted(info["cards"], key=lambda x: (bool(guess and on(x)), x["used_gb"] - x["total_gb"])):
+        mine, need, keep = on(card), gpu_need(c, card), gpu_keep(card)
+        whole = next((h for h in mine if h.get("gpu_whole") or h.get("gpu_alone")), None)
+        if whole or mine and (c.get("gpu_alone") or not need):
+            why = why or taken(whole or mine[0])
             continue
-        if any(h.get("gpu_whole") for h in mine):
-            why = why or taken(next(h for h in mine if h.get("gpu_whole")))
+        if not mine and (guess or c.get("gpu_alone") or not need):
+            best = best or card                         # nothing of Studio Lock's on it: it starts, as always
             continue
-        booked, keep = sum(float(h.get("gpu_gb") or 0) for h in mine), gpu_keep(card)
-        if not mine and card["used_gb"] <= card["total_gb"] / 2:
-            best = best or card                         # alone on the card, as a job of no known size: what the desktop
-            continue                                    # always uses must never keep a big job waiting for good
-        if booked + need <= card["total_gb"] - keep and card["total_gb"] - card["used_gb"] - need >= keep:
+        first = next((h for h in mine if guess and gpu_unsettled(h, c)), None)
+        if first:
+            why = why or ("%s's %r just started on the graphics card and what it needs there isn't known yet, nor is "
+                          "what this job needs, so this one waits a few minutes for a reading (--gpu-mem GB says it)" % (
+                              first["owner"], first["job"]))
+            continue
+        booked = sum(_num(h.get("gpu_gb")) or 0.0 for h in mine)
+        if booked + need <= card["total_gb"] - keep and \
+                card["total_gb"] - card["used_gb"] - gpu_pending(mine, card) - need >= keep:
             best = best or card
-        else:
-            why = why or ("not enough graphics memory: this job needs %.1f GB (%s); on %s %.1f GB of %.0f GB is "
-                          "booked and %.1f GB in use" % (need, c.get("gpu_basis") or "learned", card["name"], booked,
-                                                         card["total_gb"], card["used_gb"]))
-    if best:
-        out = {"gpu_card": best["id"], "gpu_gb": need}
-        if len(info["cards"]) > 1 and best.get("uuid"):
-            out["gpu_pin"] = best["uuid"]
-        return None, out
-    return why, {}
+            continue
+        if not mine and card["used_gb"] <= card["total_gb"] / 2 and (need <= card["total_gb"] or
+                                                                     card["total_gb"] == biggest):
+            room_for = room_for or card                 # alone on a card big enough for it: what the desktop always
+            continue                                    # uses must never keep a big job waiting for good
+        why = why or ("not enough graphics memory: this job needs %.1f GB (%s); on %s %.1f GB of %.0f GB is "
+                      "booked and %.1f GB in use" % (need, "a first guess" if guess and guess != "like" else
+                                                     c.get("gpu_basis") or "its booking", card["name"], booked,
+                                                     card["total_gb"], card["used_gb"]))
+    best = best or room_for
+    if not best:
+        return why, {}
+    need = gpu_need(c, best)
+    out = {"gpu_card": best["id"], "gpu_gb": need} if need else {"gpu_card": best["id"], "gpu_whole": True}
+    if c.get("gpu_alone"):                              # booked at its full size too: older builds read it right
+        out = {"gpu_card": best["id"], "gpu_gb": round(best["total_gb"], 1), "gpu_alone": True}
+    if guess:
+        out["gpu_guess"] = guess
+    if len(info["cards"]) > 1 and best.get("uuid"):
+        out["gpu_pin"] = best["uuid"]                   # several cards: the job sees the one it booked
+    return None, out
+
+
+def gpu_note(s):
+    """From a running job's own sampler, after each graphics reading: its measured peak goes on its booking (gpu_seen)
+    and, once settled, a guess becomes what was measured; use past any booking raises it. The board is written only
+    when that changes something. A job that asked for the card alone keeps it."""
+    t = time.time()
+    if s.gpu_told is None or s.gpu_peak > s.gpu_told + 0.25 or s.gpu_doubt != s.gpu_told_doubt:
+        s.gpu_grew = t
+    elif s.gpu_settled or t - s.gpu_grew < 60 * GPU_SETTLE_MINUTES:
+        return
+    with BoardLock(wait=2):
+        b = load_board()
+        h = next((h for h in b["holds"] if h.get("id") == s.hold), None)
+        settled = t - s.gpu_grew >= 60 * GPU_SETTLE_MINUTES
+        if h and h.get("gpu_card") and not h.get("gpu_alone"):
+            peak = s.gpu_card_peak.get(h["gpu_card"], 0.0) if s.gpu_card_peak else s.gpu_peak
+            if s.gpu_doubt and s.gpu_peak < 0.1:        # it reads as nothing while the card fills: not a reading
+                h.pop("gpu_seen", None)
+                h.pop("gpu_seen_at", None)
+            else:
+                if s.gpu_grew == t:
+                    h.update(gpu_seen=round(peak, 2), gpu_seen_at=iso())
+                if peak > (_num(h.get("gpu_gb")) or 0.0) or settled and h.get("gpu_guess"):
+                    h["gpu_gb"] = gpu_margin(peak)
+            save_board(b)
+        s.gpu_told, s.gpu_told_doubt, s.gpu_settled = s.gpu_peak, s.gpu_doubt, settled
+
+
+def gpu_unexplained(s):
+    """Did the card fill by 1 GB or more since this job started while its own processes show none, and no job that
+    started later explains it? Then "none" is no reading: some tools list only compute programs, and a shared server
+    may do the work."""
+    card = next((x for x in gpu_cards()["cards"] if x["id"] == s.gpu_card), None)
+    if card is None or s.gpu_used0 is None or card["used_gb"] - s.gpu_used0 < GPU_DOUBT_GB:
+        return False
+    holds = load_board()["holds"]
+    me = next((h for h in holds if h.get("id") == s.hold), {})
+    since = parse_time(me.get("started"))
+    for h in holds:
+        if h is not me and h.get("gpu_card") == s.gpu_card and since and (parse_time(h.get("started")) or since) >= since:
+            seen = _num(h.get("gpu_seen"))
+            s_gb = seen if seen is not None else _num(h.get("gpu_gb")) or 0.0
+            card = dict(card, used_gb=card["used_gb"] - s_gb)
+    return card["used_gb"] - s.gpu_used0 >= GPU_DOUBT_GB
 
 
 ENCODER_RX = re.compile(r"_(nvenc|qsv|amf|videotoolbox|vaapi|mf)\b|^(nvenc|qsv|vce|mf|vt)_")
@@ -24590,13 +24842,11 @@ def person_level(q, pr):
 def urgent_refusal(b, me, m, pr):
     mine = LEVELS.index(level_of(me, pr)[0])
     mem = sum(counted_mem(h, m.get("beside"), me) for h in b["holds"])
-    gpu = any(gpu_exclusive(h) for h in b["holds"])
     for q in b["queue"]:
         lvl = person_level(q, pr) if active(q) and wait_key(q) != wait_key(me) else None
         if lvl and LEVELS.index(lvl) > mine and (
                 mem + float(q.get("mem_gb") or 0) + float(me["mem_gb"]) > m["budget_memory_gb"] + 1e-9
-                or (me["gpu"] and ((q.get("gpu") and (gpu_exclusive(q) or gpu_exclusive(me))) or gpu or (
-                    gpu_exclusive(me) and booked(b)[2])))
+                or gpu_clash(b, me, q)
                 or one_at_a_time(q.get("resources"), m) & set(me["resources"])):
             PLAN_NOTE["ahead_mem"] = float(q.get("mem_gb") or 0)
             return "holding new starts for %s's %r (%s, set by the person), so it gets the next room" % (
@@ -29845,6 +30095,11 @@ def _count(kind, flag, least):
             raise argparse.ArgumentTypeError("%s must be at least %s" % (flag, least))
         return v
     return read
+
+
+def _gpu_mem(text):
+    """--gpu-mem: GB, or "all" for the whole card."""
+    return "all" if text.strip().lower() == "all" else _count(float, "--gpu-mem", 0.0)(text)
 
 
 def _stdout_gone():
@@ -36029,8 +36284,11 @@ def main(argv=None):
                        "itself (overnight jobs are pausable). no: if memory runs critically short, the memory guard "
                        "pauses another job first")
         # The AI Intake Form (Dec 17, 2026): every field is optional; a job is never refused for leaving one out.
-        p.add_argument("--gpu-mem", dest="gpu_mem", type=_count(float, "--gpu-mem", 0.0), metavar="GB",
-                       help="graphics memory in GB the job will use, if you know it")
+        p.add_argument("--gpu-mem", dest="gpu_mem", type=_gpu_mem, metavar="GB",
+                       help="graphics memory in GB the job will use, if you know it. Without it the job books a share "
+                       "of the card until it is measured. `--gpu-mem all` keeps the whole card for this job alone: "
+                       "only for a job whose result depends on it, such as a graphics benchmark, since every other "
+                       "graphics job waits meanwhile")
         p.add_argument("--estimate", choices=INTAKE_ESTIMATES, help="whether your --mem, --gpu-mem and --minutes "
                        "are a guess or were measured")
         p.add_argument("--model-file", dest="model_file", action="append", metavar="PATH", help="a local AI model "
@@ -37210,6 +37468,7 @@ details.more p { font-size: 14px; color: var(--soft); margin-top: 6px; }
       <p class="lede" id="queue-how">In the order they start, and why each one waits.</p>
       <div class="split" id="reorder-box" hidden><button type="button" class="btn" id="reorder-ask" data-tip="Lets this page reorder the line and set project priorities. A Studio Lock box opens on your screen; click Yes there. Only you can; agents can't.">Let me reorder</button><span class="note" id="reorder-step" role="status" aria-live="polite"></span></div>
       <ol class="line" id="queue"></ol>
+      <p class="lede" id="left" hidden data-tip="They hold nobody up, and get their old place if they ask again."></p>
       <div class="projprio" id="proj-box" hidden>
         <h3 id="h-proj" data-tip="How each project's jobs are ordered when they wait. Normal unless you change it. Agents can't change these.">Project priorities</h3>
         <p class="note" id="proj-how">High and Urgent jobs go ahead of lower ones when both are waiting, and a lower job may pause (never stop) to make room. Low jobs wait behind Normal ones.</p>
@@ -37595,6 +37854,8 @@ function renumber() {   /* a move asks first (askReorder) */
   items.forEach((li, i) => { li.children[1].textContent = "#" + (i + 1); li.children[0].disabled = !can; li.children[3].children[0].disabled = !can || !i; li.children[3].children[1].disabled = !can || i === items.length - 1; });
 }
 function renderQueue(s) {
+  const l = s.asked_once || [];
+  $("left").hidden = !l.length; $("left").textContent = "Asked once, hasn't come back: " + l.map((j) => j.owner + "'s " + j.job + " (" + mins(j.asked_minutes_ago) + " ago)").join("; ");
   const ol = $("queue"), can = s.dashboard && s.dashboard.reorder;
   $("queue-n").textContent = s.waiting.length ? s.waiting.length + " waiting, in the order they start" : "";
   $("order-mode").textContent = s.priorities.mode === "auto" ? "Auto" : "My order"; $("order-mode").dataset.mode = s.priorities.mode; $("order-mode").disabled = REMOTE;

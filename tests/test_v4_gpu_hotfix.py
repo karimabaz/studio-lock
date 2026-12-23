@@ -22,7 +22,7 @@ def ago(minutes):
     return sl.iso(sl.now() - datetime.timedelta(minutes=minutes))
 
 
-class Graphics(Base):
+class GraphicsBase(Base):
     def setUp(self):
         super().setUp()
         self.env.pop("STUDIO_LOCK_V4_OWNERS")               # everyone on Studio Lock 4's rules, the default
@@ -54,6 +54,13 @@ class Graphics(Base):
         c = sl.job_cost(self.cfg, owner, kind, job, list(names), mem=1.0, gpu=gpu, **more)
         return sl.try_book(self.cfg, owner, job, 5, os.getpid(), kind, list(names), c, "run")
 
+    def heavy(self, job, n=1, gb=6.0):
+        for _ in range(n):
+            sl.log_event("released", owner="a", type="test", job=job, job_key=job, held_minutes=4, peak_mem_gb=2,
+                         avg_cores=1, gpu_max=5, gpu_mem_gb=gb)
+
+
+class Graphics(GraphicsBase):
     # ---- D: the whole card's load is not the job's
     def test_a_busy_neighbor_on_the_card_makes_nobody_a_graphics_job(self):
         for _ in range(4):                                  # a build, while another program drew at 60%
@@ -72,11 +79,6 @@ class Graphics(Base):
         self.assertEqual((c["gpu"], c["gpu_gb"]), (True, 4.0))
 
     # ---- E: one heavy test never makes the owner's other tests heavy, and a big job is never locked out for good
-    def heavy(self, job, n=1, gb=6.0):
-        for _ in range(n):
-            sl.log_event("released", owner="a", type="test", job=job, job_key=job, held_minutes=4, peak_mem_gb=2,
-                         avg_cores=1, gpu_max=5, gpu_mem_gb=gb)
-
     def test_one_heavy_test_says_nothing_about_the_owners_other_tests(self):
         self.heavy("full check")
         self.heavy("story check", 2, 0.0)
@@ -101,11 +103,12 @@ class Graphics(Base):
 
     def test_a_job_waiting_for_the_card_holds_no_memory_back(self):
         self.cards("nv0:8:1.5:Card")
-        old = self.waiting("big", 45, 1, gpu=True, gpu_gb=6.0, mem_gb=500.0, wait_pid=os.getpid(),
+        old = self.waiting("big", 45, 1, gpu=True, gpu_gb=6.0, mem_gb=33.0, wait_pid=os.getpid(),
                            wait_pid_start=sl.pid_start(os.getpid()))
         self.put([self.running("shots", gpu_card="nv0", gpu_gb=1.0)], [old])
         with mock.patch.object(sl, "is_light", lambda c: False):
             self.assertTrue(self.book("plain", gpu=False)[0])
+            self.put([self.running("shots", gpu_card="nv0", gpu_gb=1.0)], [old])
             ok, why = self.book("more shots")               # graphics jobs let the card empty for it
             self.assertFalse(ok)
             self.assertIn("waiting behind", why)
@@ -141,6 +144,7 @@ class Graphics(Base):
     # ---- A: no known size is a small booking, not the whole card
     def test_graphics_jobs_of_no_known_size_share_the_card(self):
         self.put()
+        self.heavy("sketch", 3, 0.3)                        # this owner's other tests are all small
         for i in range(4):
             ok, h = self.book("shots %s" % "abcd"[i])
             self.assertTrue(ok, h)
@@ -154,7 +158,7 @@ class Graphics(Base):
         self.put([self.running(gpu_card="nv0", gpu_gb=3.0)])
         ok, h = self.book("shots")
         self.assertTrue(ok, h)
-        self.assertEqual(h["gpu_gb"], 1.0)
+        self.assertEqual(h["gpu_gb"], 0.5)
 
     def test_the_size_the_agent_gave_is_booked(self):
         self.put([self.running(gpu_card="nv0", gpu_gb=3.0)])
@@ -179,7 +183,7 @@ class Graphics(Base):
         self.put([self.running(gpu_card="nv0", gpu_gb=8.0)])
         ok, h = self.book("shots")
         self.assertTrue(ok, h)
-        self.assertEqual((h["gpu_card"], h["gpu_pin"], h["gpu_gb"]), ("nv1", "GPU-nv1", 1.0))
+        self.assertEqual((h["gpu_card"], h["gpu_pin"], h["gpu_gb"]), ("nv1", "GPU-nv1", 3.0))
         c = dict(sl.job_cost(self.cfg, "a", "ai", "both", [], gpu=True), gpu_multi=True)
         ok, why = sl.try_book(self.cfg, "a", "both", 5, os.getpid(), "ai", [], c, "run")
         self.assertIn("taken by", why)
@@ -294,13 +298,13 @@ class KitBuilds(KitBase):
             self.skipTest("the build before this change is not in this copy's git history")
         return mk.build(*[p.stdout.decode("utf-8").replace("\r\n", "\n") for p in got], "*")
 
-    def start(self, name):
+    def start(self, name, *more):
         """A graphics job through the kit's command line that runs until let_go; back once it has started."""
         up, stop = os.path.join(self.dir, name + ".up"), os.path.join(self.dir, "stop")
         body = ("import os, time; open(%r, 'w').close(); t = time.time()\n"
                 "while not os.path.exists(%r) and time.time() - t < 90: time.sleep(0.1)" % (up, stop))
         p = subprocess.Popen([sys.executable, "-I", self.file, "--for", "pc", "run", "--job", name, "--type", "test",
-                              "--gpu", "--mem", "1", "--minutes", "5", "--", sys.executable, "-c", body],
+                              "--gpu", *more, "--mem", "1", "--minutes", "5", "--", sys.executable, "-c", body],
                              env=dict(self.env, STUDIO_APP="App " + name), cwd=self.dir, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs.append(p)
@@ -318,8 +322,8 @@ class KitBuilds(KitBase):
 
     def test_the_kit_build_starts_books_runs_and_releases(self):
         self.put(kit_text("*"))
-        self.assertTrue(self.start("one") and self.start("two"))
-        self.assertEqual(self.holds(), {"one": (1.0, None), "two": (1.0, None)})
+        self.assertTrue(self.start("one") and self.start("two", "--gpu-mem", "1"))
+        self.assertEqual(self.holds(), {"one": (6.0, None), "two": (1.0, None)})
         self.assertEqual(self.let_go(), [0, 0])
         self.assertEqual((self.board()["holds"], self.board()["queue"]), ([], []))
 
@@ -329,17 +333,17 @@ class KitBuilds(KitBase):
         self.assertEqual(self.holds(), {"old": (None, True)})   # the whole card
         self.put(kit_text("*"))
         self.assertTrue(self.start("new"))
-        self.assertEqual(self.holds(), {"old": (1.0, None), "new": (1.0, None)})
+        self.assertEqual(self.holds(), {"old": (1.0, None), "new": (6.0, None)})
         self.assertEqual(self.let_go(), [0, 0])
         self.assertEqual((self.board()["holds"], self.board()["queue"]), ([], []))
 
     def test_the_old_build_put_back_while_this_one_runs_jobs(self):
         old = self.old_text()
         self.put(kit_text("*"))
-        self.assertTrue(self.start("one") and self.start("two"))
+        self.assertTrue(self.start("one") and self.start("two", "--gpu-mem", "1"))
         self.put(old)
         self.assertFalse(self.start("three"))               # the old build wants the whole card: it waits its turn
-        self.assertEqual(self.holds(), {"one": (1.0, None), "two": (1.0, None)})
+        self.assertEqual(self.holds(), {"one": (6.0, None), "two": (1.0, None)})
         self.assertEqual(self.let_go()[:2], [0, 0])
         os.remove(os.path.join(self.dir, "stop"))
         self.assertTrue(self.start("three"))
