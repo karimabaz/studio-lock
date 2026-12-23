@@ -5901,7 +5901,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         b = load_board()
         tidy(b)
         mine = [x for h in b["holds"] for x in (h.get("pid"), h.get("runner_pid")) if x]
-        gfx = v4 and (c["gpu"] or "encoder" in names or any(x.get("gpu") for x in b["holds"] + b["queue"]))
+        gfx = v4 and (c["gpu"] or "encoder" in names or any(x.get("gpu") for x in b["queue"]))
     procs = list_processes() if any((cfg["resources"].get(n) or {}).get("processes") for n in names) else []
     untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid], procs)
                  for n in names}
