@@ -1,13 +1,14 @@
 """The person's switch, and the question on their own screen. An agent runs as the person, so anything that gives agents
 more room (going back to normal, moving a job, breaking or mending the glass) needs a Yes in a box only a person sees.
 """
+import datetime
 import os
 import re
 import shutil
 import subprocess
 import sys
 
-from . import store
+from . import board, store
 
 ORDER = ("normal", "using", "paused", "glass")          # from the most room for agents to none
 ANSWER_SECONDS = 60
@@ -27,12 +28,25 @@ def switch():
     return max(found, key=lambda one: ORDER.index(one["mode"]))
 
 
-def set_switch(mode, hours=None):
-    """Turn the switch to normal, using or paused, for some hours or until it is turned again."""
-    until = None
-    if hours and mode != "normal":
-        import datetime
-        until = (datetime.datetime.now().astimezone() + datetime.timedelta(hours=hours)).isoformat(timespec="seconds")
+def turn(mode, hours, agrees):
+    """Turn the switch to normal, using or paused, for some hours or until it is turned again. Whatever would let any job
+    start sooner than now needs `agrees()`, the person's Yes. Returns whether it was turned."""
+    if hours is not None and not 0 < hours <= 10000:
+        raise ValueError("--hours takes a number above 0")
+    until = None if hours is None or mode == "normal" else (
+        datetime.datetime.now().astimezone() + datetime.timedelta(hours=hours)).isoformat()
+    with board.locked(lock=store.path("switch.lock")):  # nothing may change between the look and the turn
+        if not gives_room(mode, until):
+            set_switch(mode, until)
+            return True
+    if not agrees():
+        return False
+    set_switch(mode, until)
+    return True
+
+
+def set_switch(mode, until=None):
+    """Write the switch, without asking."""
     for file_path in _files():
         store.write_json(file_path, {"mode": mode, "set": store.now_text(), "until": until, "by": "the person"})
     store.add_history("mode", mode=mode, until=until)
@@ -50,9 +64,15 @@ def restore_glass():
     store.add_history("glass", state="whole")
 
 
-def gives_room(mode):
-    """Would turning the switch to this give agents more room than they have now?"""
-    return ORDER.index(mode) < ORDER.index(switch()["mode"])
+def gives_room(mode, until=None):
+    """Would turning the switch to this let any job start sooner than it can now? Also by ending earlier: a stricter mode
+    that runs out in a second would otherwise undo one the person set for good."""
+    now = switch()
+    if now["mode"] == "normal":
+        return False
+    if ORDER.index(mode) < ORDER.index(now["mode"]):
+        return True
+    return until is not None and (now["until"] is None or store.seconds_since(until) > store.seconds_since(now["until"]))
 
 
 def _files():

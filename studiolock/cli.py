@@ -323,9 +323,8 @@ def mode(options, command):
     if person.switch()["mode"] == "glass":
         say(options, "nothing changed: the glass is broken. `studio_lock restore` mends it.")
         return 1
-    if person.gives_room(options.mode) and not _person_agrees(options, "Let agents start more jobs again (%s)?" % options.mode):
+    if not person.turn(options.mode, options.hours, lambda: _person_agrees(options, person.QUESTIONS["switch"])):
         return 1
-    person.set_switch(options.mode, options.hours)
     say(options, "the switch is on %s%s." % (options.mode, " for %g hours" % options.hours if options.hours else ""))
 
 

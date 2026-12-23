@@ -83,6 +83,13 @@ class OnThePC(OwnFolder):
         self.app("--for", "phone", "release")
         self.assertEqual(self.app("--for", "phone", "status")[0], 0)
 
+    @unittest.skipIf(os.name == "nt", "there the question would open on a real screen")
+    def test_the_kits_owner_word_asks_like_mode_does(self):
+        self.assertEqual(self.app("owner", "paused")[0], 0)
+        self.assertEqual(self.app("owner", "paused", "--hours", "0.0001")[0], 1)
+        self.assertEqual(self.app("owner", "normal")[0], 1)
+        self.assertEqual(self.app("run", "--wait", "0", "--job", "x", "--", *python("pass"))[0], 75)
+
     def test_a_ticket_from_a_launcher_runs_on_the_same_board(self):
         code, out = self.app("start", "phone", "--json", "--", *python(SLEEP, 1))
         self.assertEqual(code, 0, out)

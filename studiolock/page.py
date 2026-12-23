@@ -126,6 +126,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ------------------------------------------------------------ the buttons
 
     def _person_agrees(self, question):
+        """True after a Yes; anything else is Refused."""
         if not self.server.question.acquire(blocking=False):
             raise Refused(409, "Studio Lock is asking already. Look for its box on your screen")
         try:
@@ -136,6 +137,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.quiet_until = time.monotonic() + QUIET_AFTER_NO_SECONDS
                 raise Refused(403, "nothing changed" if answer is False else "nothing changed: Studio Lock can't show its "
                               "question on this screen. In your own terminal: studio_lock mode, break-glass or restore")
+            return True
         finally:
             self.server.question.release()
 
@@ -143,9 +145,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         mode = asked.get("mode")
         if mode not in ("normal", "using", "paused") or person.switch()["mode"] == "glass":
             raise Refused(400, "the switch can't be turned that way now")
-        if person.gives_room(mode):
-            self._person_agrees("switch")
-        person.set_switch(mode)
+        person.turn(mode, None, lambda: self._person_agrees("switch"))
         return {"said": {"normal": "Agents may start jobs again.", "using": "Only small jobs start now.",
                          "paused": "Nothing new starts. What runs goes on."}[mode]}
 

@@ -111,6 +111,37 @@ class Page(OwnFolder):
         self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 0)
 
 
+class Switch(OwnFolder):
+    def test_only_what_lets_nothing_start_sooner_needs_no_yes(self):
+        """Every pair of modes, each without an end, ending in one hour or in two."""
+        ends, strict = (None, 1, 2), {"normal": 0, "using": 1, "paused": 2}
+        for old in strict:
+            for old_end in ends:
+                for new in strict:
+                    for new_end in ends:
+                        person.turn("normal", None, lambda: True)
+                        person.turn(old, old_end, lambda: True)
+                        asked = []
+                        turned = person.turn(new, new_end, lambda: asked.append(1))
+                        shorter = new != "normal" and (new_end or 99) < (old_end or 99)
+                        sooner = old != "normal" and (strict[new] < strict[old] or shorter)
+                        case = "%s for %s to %s for %s" % (old, old_end, new, new_end)
+                        self.assertEqual((bool(asked), turned), (sooner, not sooner), case)
+                        self.assertEqual(person.switch()["mode"], old if sooner else new, case)
+
+    def test_hours_that_are_no_time_are_refused(self):
+        for hours in ("0", "-1", "nan", "inf", "1e300"):
+            self.assertEqual(self.sl("mode", "using", "--hours", hours)[0], 2, hours)
+        self.assertEqual(person.switch()["mode"], "normal")
+
+    @unittest.skipIf(os.name == "nt", "there the question would open on a real screen")
+    def test_a_pause_can_not_be_replaced_by_one_that_runs_out(self):
+        self.sl("mode", "paused")
+        for words in (("mode", "paused", "--hours", "0.0001"), ("mode", "using"), ("mode", "normal")):
+            self.assertEqual(self.sl(*words)[0], 1, words)
+        self.assertEqual((person.switch()["mode"], person.switch()["until"]), ("paused", None))
+
+
 class Commands(OwnFolder):
     def test_the_page_starts_by_itself_and_only_once(self):
         first, second = (self.sl("page", "--address")[1].strip() for _ in range(2))
