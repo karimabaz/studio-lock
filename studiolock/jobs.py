@@ -56,7 +56,11 @@ def outer_job():
     outer = os.environ.get(INSIDE)
     if not outer:
         return None
-    return next((hold for hold in board.load()["holds"] if hold["id"] == outer), None)
+    now = board.read()
+    if now is None:                                     # missing or damaged: only the holder of the lock mends it
+        with board.locked():
+            now = board.load()
+    return next((hold for hold in now["holds"] if hold["id"] == outer), None)
 
 
 def wait_for_turn(ask, seconds, tell=lambda why: None, given_up=lambda: False):

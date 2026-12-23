@@ -12,7 +12,7 @@ from unittest import mock
 
 from helpers import PROGRAM, PYTHON, SMALL_COMPUTER, OwnFolder, python
 
-from studiolock import board, jobs, person, process, report, store, tickets, turns
+from studiolock import board, jobs, machine, person, process, report, store, tickets, turns
 
 WINDOWS = os.name == "nt"
 NOTE = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')"
@@ -194,6 +194,25 @@ class Running(OwnFolder):
         self.assertEqual(save.call_count, 1)
         self.assertNotIn(long_ago, [one["seen"] for one in self.board()["queue"]])
 
+    def test_of_two_that_return_for_one_job_together_only_the_first_gets_its_old_place(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        gone, between, first, second = (jobs.ask_for("x", name, ["phone"], python(name)) for name in ("a", "b", "a", "a"))
+        turns.take(gone)
+        turns.take(between)
+        now = board.load()
+        now["queue"][0].update(pid=2 ** 22 + 5, pid_start=1)        # the agent that asked first has left
+        board.save(now)
+        locked, came = board.locked, []
+
+        def first_the_other(*words):                    # both have looked; the other one is quicker to the lock
+            if not came:
+                came.append(first)
+                turns.take(first)
+            return locked(*words)
+        with mock.patch.object(turns, "LOOK_SECONDS", 60.0), mock.patch.object(board, "locked", side_effect=first_the_other):
+            turns.take(second)
+        self.assertEqual([ask["id"] for ask in turns.waiting(board.load())], [first["id"], between["id"], second["id"]])
+
     def test_a_busy_board_is_one_more_reason_to_wait(self):
         busy, ask = board.BoardError("another program is changing the board"), jobs.ask_for("x", "x", [], python("pass"))
         told = []
@@ -211,6 +230,31 @@ class Running(OwnFolder):
             code, out = self.sl("run", "port-%d" % other.getsockname()[1], "--wait", 0, "--", *python("pass"))
         self.assertEqual(code, 75)
         self.assertIn("outside Studio Lock", out)
+
+    def test_a_port_is_only_tried_by_the_holder_of_the_lock_and_not_by_everyone_every_time(self):
+        """On Windows trying a port takes it for a moment, and the job that just got it would find it in use."""
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            port = other.getsockname()[1]
+            asks = [jobs.ask_for("x", str(n), ["port-%d" % port], python(str(n))) for n in range(45)]
+            for ask in asks:
+                turns.take(ask)
+            os.remove(self.path("computer.json"))
+            turns.take()                                # a new reading, which says that the port is in use
+            with mock.patch.object(turns, "LOOK_SECONDS", 60.0), \
+                    mock.patch.object(machine, "port_in_use", side_effect=AssertionError("a look tried the port")), \
+                    mock.patch.object(board, "locked", side_effect=AssertionError("a look took the lock")):
+                for ask in asks:
+                    self.assertIsNone(turns.take(ask))
+                    self.assertIn("outside Studio Lock", ask["why"])
+                self.assertIn("outside Studio Lock", report.document()["waiting"][0]["why"])
+        os.remove(self.path("computer.json"))
+        in_use, tried_with = machine.port_in_use, []
+        with mock.patch.object(machine, "port_in_use", lambda number: tried_with.append(
+                os.path.exists(self.path("board.json.lock"))) or in_use(number)):
+            self.assertEqual([ask["job"] for ask in asks if turns.take(ask)], ["0"])
+        self.assertEqual(set(tried_with), {True})
 
 
 class Inside(OwnFolder):

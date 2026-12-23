@@ -20,6 +20,7 @@ SHORT_GB = 1.5                  # or below this much, where that is more: Window
 SHORT_OF_ALL = 0.15             # but on a small computer no more than this share of all its memory
 ENOUGH_SHARE = 0.5              # there is enough for a paused job to go on above this share of the cushion
 ENOUGH_ABOVE_SHORT_GB = 0.5     # and at least this much above short
+FLUTTER_GB = 0.1                # a smaller fall from one reading to the next is no fall then: free memory never stands still
 PAUSE_SECONDS = 120             # or after this long, whatever memory says
 READINGS_TO_ACT = 2             # it acts too when, at this pace, memory would be gone within this many readings
 GROWING_GB = 0.01               # less than this from one reading to the next is not growing
@@ -176,7 +177,8 @@ def last_resort(running, readings, total_gb):
                 return "pause", climbers
     if held:
         first = min(held, key=lambda r: r["started"])
-        calm = all(None not in left and left[0] <= left[1] <= left[2] and left[2] > enough for left in lefts)
+        calm = all(None not in left and left[2] > enough and
+                   max(left[0] - left[1], left[1] - left[2]) < FLUTTER_GB for left in lefts)
         if not going or calm or first["paused_for"] > PAUSE_SECONDS:
             return "resume", [first["id"]]
     return None
