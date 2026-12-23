@@ -104,7 +104,7 @@ class Page(OwnFolder):
         self.until(lambda: not process.is_running(pid))
         self.until(lambda: not self.board()["holds"] and not self.board()["queue"], what="something is left on the board")
         self.assertEqual([child.wait(20) for child in waiting], [75, 75])
-        self.assertIn("was stopped", self.sl("ticket", "status", ticket)[1])
+        self.until(lambda: "was stopped" in self.sl("ticket", "status", ticket)[1], what="its runner still waits")
         self.assertEqual(self.history()[-1]["outcome"], "stopped")
         self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 75)
         self.assertEqual(self.ask("/act", {"do": "switch", "mode": "normal"})[0], 400)
