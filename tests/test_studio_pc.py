@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import unittest
 
-from helpers import PROGRAM, PYTHON, ROOT, OwnFolder, python
+from helpers import PYTHON, ROOT, OwnFolder, python
 
 from studiolock import studio_pc
 
@@ -42,17 +42,22 @@ class OnThePC(OwnFolder):
         super().setUp()
         self.shared = self.path("shared", "studio_lock.py")
         os.makedirs(self.path("shared"))
-        shutil.copyfile(PROGRAM, self.shared)
+        with open(self.shared, "w") as file:            # the file every project calls until today
+            file.write("print('the file from before')")
         self.put()
+        self.put("--door", "before")
         self.put("--use", "5.0.0", "--place", "studio_pc")
         with open(self.path("launcher.py"), "w") as file:
             file.write(LAUNCHER % (self.shared, "Palm Garden"))
         os.environ["STUDIO_DIR"] = self.path("B7Dev")
         del os.environ["STUDIO_LOCK_HOME"]
 
-    def put(self, *words):
-        subprocess.run([PYTHON, os.path.join(ROOT, "rollout", "put_in_place.py"), self.path("shared")] + list(words), check=True,
-                       stdout=subprocess.DEVNULL)
+    def put(self, *words, works=True):
+        """put_in_place.py: what it said."""
+        done = subprocess.run([PYTHON, os.path.join(ROOT, "rollout", "put_in_place.py"), self.path("shared")] + list(words),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(done.returncode == 0, works, done.stdout)
+        return done.stdout.decode()
 
     def app(self, *words, **more):
         return self.sl(*words, program=self.path("launcher.py"), **more)
@@ -63,6 +68,30 @@ class OnThePC(OwnFolder):
                 return json.load(file)
         except (OSError, ValueError):
             return {"holds": [], "queue": []}
+
+    def test_the_door_and_the_version_are_two_steps_and_both_go_back(self):
+        shared, before = self.path("other"), "print('the file from before')"
+        os.makedirs(shared)
+        with open(os.path.join(shared, "studio_lock.py"), "w", newline="\r\n") as file:
+            file.write(before + "\n")
+        put = [PYTHON, os.path.join(ROOT, "rollout", "put_in_place.py"), shared]
+
+        def step(*words):
+            return subprocess.run(put + list(words), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        def starts():
+            return self.sl("--version", program=os.path.join(shared, "studio_lock.py"))[1].strip()
+        self.assertEqual((step().returncode, starts()), (0, "the file from before"))
+        refused = step("--use", "5.0.0")                # it would change nothing, so it must not say it did
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(b"nothing changed", refused.stdout)
+        self.assertEqual((step("--door", "before").returncode, starts()), (0, "the file from before"))
+        self.assertNotEqual(step("--door", "again").returncode, 0)
+        self.assertEqual((step("--use", "5.0.0").returncode, starts()), (0, "studio_lock 5.0.0"))
+        self.assertNotEqual(step("--use", "none").returncode, 0)
+        self.assertEqual((step("--use", "before").returncode, starts()), (0, "the file from before"))
+        os.remove(os.path.join(shared, "versions", "current.txt"))
+        self.assertIn("no version is chosen", starts())
 
     def test_a_launchers_job_runs_on_the_shared_board_under_the_apps_name(self):
         look = "import json, os, sys; print(sorted(name for name in os.environ if name.startswith('STUDIO_LOCK')))"
@@ -107,7 +136,8 @@ class OnThePC(OwnFolder):
                 file.write(data)
         subprocess.run([PYTHON, self.path("make.py"), "--v4", self.path("full.py"), "--front", self.path("front.py"), "--out",
                         self.path("kit.py"), "--owners", "*"], check=True, stdout=subprocess.DEVNULL)
-        self.put("--add", "4-full", self.path("kit.py"))
+        os.makedirs(self.path("shared", "versions", "4-full"))
+        shutil.copyfile(self.path("kit.py"), self.path("shared", "versions", "4-full", "studio_lock.py"))
         words = ("--for", "phone", "run", "--wait", "0", "--job")
         for first, then in ((("4-full", ""), ("5.0.0", "studio_pc")), (("5.0.0", "studio_pc"), ("4-full", ""))):
             self.put("--use", first[0], "--place", first[1])

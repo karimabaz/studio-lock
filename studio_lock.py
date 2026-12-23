@@ -31,5 +31,7 @@ if __name__ == "__main__":
         sys.path.insert(0, version)
         from studiolock.__main__ import start
         start(words)
+    elif version == os.path.dirname(os.path.abspath(__file__)):         # else the door would open itself without end
+        sys.exit("studio_lock: no version is chosen here. Tell the person")
     else:                                               # a version from before this one was a single file
         runpy.run_path(os.path.join(version, "studio_lock.py"), run_name="__main__")
