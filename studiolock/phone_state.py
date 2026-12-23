@@ -13,7 +13,6 @@ import os
 import secrets
 import stat
 import time
-import urllib.parse
 
 from . import board, store
 
@@ -66,10 +65,10 @@ def _signature(key, state):
     return hmac.new(key, LABEL + b"phones.json\x00" + text, "sha256").hexdigest()
 
 
-def load():
+def load(tries=10):
     """{"on", "port", "devices": [{"id", "name", "paired"}], "pairing": {"id", "expires", "used"} or None, "refused"}.
     Refused: there is a file, but it isn't as Studio Lock signed it, so it counts as off with no phones."""
-    for _ in range(10):                                 # Windows: a file can't be opened while it is being replaced
+    for _ in range(tries):                              # Windows: a file can't be opened while it is being replaced
         if not os.path.lexists(file_path()):
             return dict(_OFF, devices=[], refused=False)
         state = _signed(store.read_json(file_path()))
@@ -117,6 +116,22 @@ def change(act):
     return said
 
 
+def has_phones():
+    """Is Phone link on with a phone paired? Every job asks: it costs next to nothing."""
+    state = load(tries=1)
+    return bool(state["on"] and state["devices"])
+
+
+def may_write():
+    """May this program write here? An agent's sandbox may not, and a server started inside it could answer nobody."""
+    try:
+        os.close(store.create(file_path("may-write")))
+    except OSError:
+        return False
+    store.remove(file_path("may-write"))
+    return True
+
+
 def summary():
     """What the report says: on or off and how many phones, never which."""
     state = load()
@@ -156,16 +171,6 @@ def open_code(port=None):
     change(lambda state: state.update(on=True, pairing=code, port=port or state["port"]))
     store.add_history("phone", action="code_opened")
     return code["id"]
-
-
-def code_link(code_id, machine, addresses):
-    """What the QR code of the open code says. `machine`: this computer's {"id", "name"}."""
-    state, identity, name = load(), CODE + code_id, machine["name"]
-    while len(urllib.parse.quote(name, safe="")) > 64:
-        name = name[:-1]
-    return "b7sl://pair?v=1&id=%s&n=%s&h=%s&p=%d&s=%s&i=%s" % (
-        urllib.parse.quote(machine["id"], safe=""), urllib.parse.quote(name, safe=""), ",".join(addresses[:8]), state["port"],
-        as_text(keys(state)[identity]), identity)
 
 
 def use_code(code_id):

@@ -2,28 +2,33 @@
 has the `phone` commands and what the page's card asks for. It is a part of its own: nothing else in Studio Lock needs it.
 
 Off until the person turns it on, with a Yes in a box on their own screen; off and forget ask for less, so anyone may."""
-import contextlib
 import ipaddress
 import json
 import secrets
 import signal
 import time
+import urllib.parse
 
-from . import phone_network, phone_qr, phone_server, phone_state, report
+from . import phone_network, phone_qr, phone_server, phone_state, report, serving
 
 SCAN = "Scan this in B7 Launcher (Connect to Studio Lock) or another app that speaks Phone link."
-
-
-def start_host():
-    """Answer phones for as long as this program runs. Returns the phone_server.Host, or None when this Python can't."""
-    return None if phone_server.why_not() else phone_server.Host().start()
 
 
 def _new_code(addresses, port=None):
     """Open a code; the person agreed. Returns (its id, its QR code)."""
     code = phone_state.open_code(port)
-    link = phone_state.code_link(code, report.identity(), addresses)
+    link = code_link(code, report.identity(), addresses)
     return code, phone_qr.code(link.encode())
+
+
+def code_link(code_id, machine, addresses):
+    """What the QR code of the open code says. `machine`: this computer's {"id", "name"}."""
+    state, identity, name = phone_state.load(), phone_state.CODE + code_id, machine["name"]
+    while len(urllib.parse.quote(name, safe="")) > 64:
+        name = name[:-1]
+    return "b7sl://pair?v=1&id=%s&n=%s&h=%s&p=%d&s=%s&i=%s" % (
+        urllib.parse.quote(machine["id"], safe=""), urllib.parse.quote(name, safe=""), ",".join(addresses[:8]), state["port"],
+        phone_state.as_text(phone_state.keys(state)[identity]), identity)
 
 
 # ---------------------------------------------------------------- the page
@@ -76,7 +81,8 @@ def _on(options, say, agrees):
     if not agrees("phone_on"):
         return 1
     phone_state.turn(True)
-    say("Phone link is on. It answers while Studio Lock's page or `studio_lock phone serve` runs.")
+    serving.keep_for_phones()
+    say("Phone link is on. Your phones find this computer whenever it is on; there is nothing to keep open.")
 
 
 def _off(options, say, agrees):
@@ -110,16 +116,20 @@ def _forget(options, say, agrees):
 
 
 def _serve(options, say, agrees):
+    """Answer phones from this window instead of from the page's server, for whoever wants to watch it."""
     if not phone_state.load()["on"]:
         say("Phone link is off, so there is nobody to answer. Only the person turns it on: `studio_lock phone pair`.")
         return 1
-    with _answering(say):
-        say("answering the paired phones while this runs. Ctrl+C ends it.")
+    say("answering the paired phones while this runs, unless Studio Lock's page does already. Ctrl+C ends it.")
+    host = phone_server.Host().start()
+    try:
         _wait_until(lambda: False)
+    finally:
+        host.stop()
 
 
 def _pair(options, say, agrees):
-    """Show a code, say which phone used it, and go on answering until Ctrl+C."""
+    """Show a code and say which phone used it. The page's server answers the phone, now and later."""
     if options.port is not None and not 1024 <= options.port <= 65535:
         raise ValueError("--port takes a number from 1024 to 65535")
     addresses = [str(ipaddress.ip_address(text)) for text in options.host or []] or phone_network.addresses()
@@ -132,39 +142,23 @@ def _pair(options, say, agrees):
     def new_phone():
         return next((phone for phone in phone_state.load()["devices"] if phone["id"] not in before), None)
     try:
-        with _answering(say):
-            print("%s\n%s It works once, for 10 minutes.\nIt has this computer's addresses: %s. `--host ADDRESS` puts another one "
-                  "in." % (phone_qr.text(squares), SCAN, ", ".join(addresses) or "none was found"), flush=True)
-            _wait_until(lambda: new_phone() or (phone_state.load()["pairing"] or {}).get("id") != code)
-            phone = new_phone()
-            if not phone:
-                say("no phone paired. Use `studio_lock phone pair` again for a new code.")
-                return 1
-            say("Paired: %s, just now. Not your phone? `studio_lock phone forget %s`." % (phone["name"], phone["id"][:8]))
-            say("this window answers it now. Ctrl+C ends that; Studio Lock's page answers it too while it is open.")
-            _wait_until(lambda: False)
+        if not serving.running(for_phones=True):
+            serving.start()
+        print("%s\n%s It works once, for 10 minutes.\nIt has this computer's addresses: %s. `--host ADDRESS` puts another one "
+              "in." % (phone_qr.text(squares), SCAN, ", ".join(addresses) or "none was found"), flush=True)
+        _wait_until(lambda: new_phone() or (phone_state.load()["pairing"] or {}).get("id") != code)
+        phone = new_phone()
+        if not phone:
+            say("no phone paired. If yours could not connect, another program may have the port: try again with --port.")
+            return 1
+        say("Paired: %s, just now. It finds this computer whenever it is on. Not your phone? `studio_lock phone forget "
+            "%s`." % (phone["name"], phone["id"][:8]))
     finally:
         phone_state.close_code(code)
 
 
 def _wait_until(done):
+    """Wait. Being told to end counts as Ctrl+C, so that a code is closed then too."""
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     while not done():
         time.sleep(0.25)
-
-
-@contextlib.contextmanager
-def _answering(say):
-    """Answer phones meanwhile. Ctrl+C, or being told to end, ends what is inside, quietly."""
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
-    host = start_host()
-    try:
-        until = time.monotonic() + 3
-        while not host.is_listening() and time.monotonic() < until:
-            time.sleep(0.1)
-        if not host.is_listening():
-            say("another program has the port. If that isn't Studio Lock's page, pair again with --port and another number.")
-        yield
-    except KeyboardInterrupt:
-        pass
-    finally:
-        host.stop()

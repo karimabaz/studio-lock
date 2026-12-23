@@ -41,7 +41,7 @@ function showPhones(link) {
   if (askedNumber) return;
   byId("phone-words").textContent = link.why_not ? link.why_not + "." :
     openCode ? "Scan this with B7 Launcher (Connect to Studio Lock). It works once, for 10 minutes." :
-      link.on ? "On: your phone can see this computer from your own network while this page is open." :
+      link.on ? "On: a paired phone finds this computer whenever it is on. There is nothing to keep open." :
         "Off. See what runs here on your phone, with B7 Launcher.";
   byId("phone-buttons").replaceChildren(...link.why_not && !link.on ? [] : [
     openCode ? button("Close the code", "Close the code", () => phoneAct({ what: "close", code: openCode }, "")) :

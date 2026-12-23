@@ -1,6 +1,7 @@
 """The person's page: a small web server for this computer only, and its buttons.
 
-It listens on 127.0.0.1 while the page is open and ends by itself half an hour after the last look. Every request needs the
+It listens on 127.0.0.1 while the page is open and ends by itself half an hour after the last look, or stays while a phone is
+paired, because it answers phones too (phone.py). Every request needs the
 key the page was opened with. The key only lets one look and ask for less; whatever gives agents more room, moves a job or
 breaks the glass needs a Yes in a box on the person's own screen, so a program that finds the key gains nothing.
 """
@@ -13,10 +14,10 @@ import threading
 import time
 import webbrowser
 
-from . import board, jobs, person, process, report, store, tickets, turns
+from . import board, jobs, person, report, serving, store, turns
 
 try:
-    from . import phone
+    from . import phone, phone_server
 except ImportError:                                     # a copy without Phone link
     phone = None
 
@@ -29,13 +30,13 @@ QUIET_AFTER_NO_SECONDS = 60
 
 def address():
     """The page's address, with its key; the server is started when it isn't running."""
-    said = _running()
+    said = serving.running()
     if not said:
-        process.start_detached(tickets.RUNNER + ["_page"], store.make_folder(store.home()), jobs.placed_environment(), None)
+        serving.start()
         until = time.monotonic() + 20
         while not said and time.monotonic() < until:
             time.sleep(0.1)
-            said = _running()
+            said = serving.running()
     if not said:
         raise ValueError("the page didn't start")
     return "http://127.0.0.1:%d/#%s" % (said["port"], said["key"])
@@ -46,24 +47,20 @@ def show():
     webbrowser.open(address())
 
 
-def _running():
-    said = store.read_json(store.path("page.json"))
-    return said if isinstance(said, dict) and process.is_running(said.get("pid"), said.get("pid_start")) else None
-
-
 class Server(http.server.ThreadingHTTPServer):
     """On Windows a port that may be used again can be taken by another program while this one listens on it."""
     allow_reuse_address = os.name != "nt"
 
 
 def serve():
-    """The server's whole life."""
+    """The server's whole life. One that can answer phones takes the place of one that can't."""
+    can = bool(phone) and not phone_server.why_not()
     with board.locked(lock=store.path("page.lock")):    # two starts at the same moment
-        if _running():
+        if serving.running(for_phones=can):
             return
-        server = _new_server()
-    phones = phone and phone.start_host()
-    while time.monotonic() - server.used < CLOSES_AFTER_SECONDS or phones and phones.has_visitors():
+        server = _new_server(can)
+    phones = phone_server.Host().start() if can else None
+    while _stays(server, phones):
         server.handle_request()
     server.server_close()
     if phones:
@@ -73,11 +70,20 @@ def serve():
             store.remove(store.path("page.json"))
 
 
-def _new_server():
+def _stays(server, phones):
+    """Someone looked lately or a phone is paired, and neither another server nor another version has taken over."""
+    said = store.read_json(store.path("page.json"))
+    if serving.is_replaced(serving.ROOT) or isinstance(said, dict) and said.get("key") != server.key:
+        return False
+    return time.monotonic() - server.used < CLOSES_AFTER_SECONDS or bool(phones) and phones.is_wanted()
+
+
+def _new_server(phones):
     server = Server(("127.0.0.1", 0), Handler)
     server.key, server.grants, server.used = secrets.token_urlsafe(24), set(), time.monotonic()
     server.question, server.emergency, server.quiet_until, server.timeout = threading.Lock(), threading.Lock(), 0.0, 5
-    store.write_json(store.path("page.json"), dict(board.identity(os.getpid()), port=server.server_port, key=server.key))
+    store.write_json(store.path("page.json"), dict(board.identity(os.getpid()), port=server.server_port, key=server.key,
+                                                   root=serving.ROOT, phones=phones))
     return server
 
 

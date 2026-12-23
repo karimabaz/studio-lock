@@ -13,7 +13,7 @@ from unittest import mock
 from helpers import ROOT, OwnFolder
 from phone_client import LABEL, scan
 
-from studiolock import phone_network, phone_qr, phone_state, report, store
+from studiolock import phone, phone_network, phone_qr, phone_state, report, store
 
 HOME = "192.168.1.20"
 TAILSCALE, TAILSCALE_6 = "100.101.102.103", "fd7a:115c:a1e0::5"
@@ -120,7 +120,7 @@ class Keys(OwnFolder):
         self.assertEqual((said["key"], said["name"]), (bytes(range(32)), "Studio PC"))
         code = phone_state.open_code(said["port"])
         with mock.patch.object(phone_state, "keys", lambda state: {"slp1:p:" + code: bytes(range(32))}):
-            made = phone_state.code_link(code, {"id": said["machine"], "name": said["name"]}, said["addresses"])
+            made = phone.code_link(code, {"id": said["machine"], "name": said["name"]}, said["addresses"])
         self.assertEqual(made.replace(code, said["identity"][7:]), EXAMPLE)
 
     def test_the_example_keys(self):
@@ -137,7 +137,7 @@ class Keys(OwnFolder):
         state = phone_state.load()
         with open(phone_state.file_path("person.key"), "rb") as file:
             person_key = file.read()
-        told = scan(phone_state.code_link(code, report.identity(), []))
+        told = scan(phone.code_link(code, report.identity(), []))
         self.assertEqual(told["key"], hmac.new(person_key, LABEL + b"pairing secret\0%s\0%d" % (
             code.encode(), state["pairing"]["expires"]), "sha256").digest())
         self.assertEqual((told["port"], told["addresses"], told["machine"]), (47823, [], report.identity()["id"]))
@@ -145,10 +145,10 @@ class Keys(OwnFolder):
     def test_any_name_and_id_keep_the_link_whole(self):
         code = phone_state.open_code()
         for name in ("\u0627\u0633\u062a\u0648\u062f\u064a\u0648 " * 10, "a&h=6.6.6.6&s=x#?", "\U0001f600" * 20, "x" * 200):
-            told = scan(phone_state.code_link(code, {"id": "f" * 32, "name": name}, [HOME]))
+            told = scan(phone.code_link(code, {"id": "f" * 32, "name": name}, [HOME]))
             self.assertTrue(told["name"] and name.startswith(told["name"]))
             self.assertEqual(told["addresses"], [HOME])
-        self.assertIn("id=f%26h%3D6.6.6.6&n=", phone_state.code_link(code, {"id": "f&h=6.6.6.6", "name": "x"}, []))
+        self.assertIn("id=f%26h%3D6.6.6.6&n=", phone.code_link(code, {"id": "f&h=6.6.6.6", "name": "x"}, []))
 
     def test_the_folder_is_beside_the_board_or_in_the_persons_profile(self):
         self.assertEqual(phone_state.folder(), self.home + "-private")
@@ -181,13 +181,13 @@ class Keys(OwnFolder):
             file.write(full.stdout)
         code = phone_state.open_code()
         phone_state.use_code(code)
-        phone = phone_state.add_phone(code, "Pixel 8")
+        paired = phone_state.add_phone(code, "Pixel 8")
         out = self.sl("phone", "list", program=self.path("full.py"))[1]
         self.assertIn("Phone link is on", out)
-        self.assertIn(phone["id"][:8], out)
+        self.assertIn(paired["id"][:8], out)
         self.sl("phone", "off", program=self.path("full.py"))
         now = phone_state.load()
-        self.assertEqual((now["on"], [one["id"] for one in now["devices"]], now["refused"]), (False, [phone["id"]], False))
+        self.assertEqual((now["on"], [one["id"] for one in now["devices"]], now["refused"]), (False, [paired["id"]], False))
 
 
 if __name__ == "__main__":

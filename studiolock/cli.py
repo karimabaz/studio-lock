@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-from . import __version__, board, jobs, person, report, store, tickets
+from . import __version__, board, jobs, person, report, serving, store, tickets
 
 BUSY, NO_ACCESS = 75, 77
 GUIDE = """Studio Lock: several AI agents share one computer without clashing over it or bringing it to a halt.
@@ -28,6 +28,8 @@ def main(argv):
             stream.reconfigure(errors="replace")
     cut = argv.index("--") if "--" in argv else len(argv)
     options, command = parser().parse_args(_without_pausable(argv[:cut])), argv[cut + 1:]
+    if options.name in ("run", "start"):
+        serving.keep_for_phones()
     try:
         return options.act(options, command) or 0
     except jobs.NotNow as error:

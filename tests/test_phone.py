@@ -14,14 +14,15 @@ import unittest
 import weakref
 from unittest import mock
 
-from helpers import SLEEP, OwnFolder, python
+from helpers import PYTHON, ROOT, SLEEP, OwnFolder, python
 from phone_client import Connection, hello_without_key_exchange, looks_for, raw, scan
 
-from studiolock import (board, page, person, phone, phone_network, phone_qr, phone_server, phone_session, phone_state, report,
-                        store, turns)
+from studiolock import (board, page, person, phone, phone_network, phone_qr, phone_server, phone_session, phone_state, process,
+                        report, serving, store, tickets, turns)
 
 NEEDS_PSK = unittest.skipIf(phone_server.why_not(), "Phone link needs Python 3.13 with TLS-PSK")
 HERE = "127.0.0.1"
+PHONE_HERE = os.path.join(ROOT, "tests", "phone_here.py")
 
 
 def free_port():
@@ -44,6 +45,10 @@ class Phones(OwnFolder):
         self.port = free_port()
         self.replace(phone_server, "EVERYWHERE", ((socket.AF_INET, HERE),))
 
+    def tearDown(self):
+        self.end_server()
+        super().tearDown()
+
     def replace(self, place, name, value):
         patch = mock.patch.object(place, name, value)
         patch.start()
@@ -60,7 +65,7 @@ class Phones(OwnFolder):
         return self.open_code()
 
     def open_code(self):
-        return scan(phone_state.code_link(phone_state.load()["pairing"]["id"], report.identity(), ["192.168.1.20"]))
+        return scan(phone.code_link(phone_state.load()["pairing"]["id"], report.identity(), ["192.168.1.20"]))
 
     def add_phone(self):
         """A paired phone, without the way there."""
@@ -102,6 +107,12 @@ class Phones(OwnFolder):
             return True
         finally:
             connection.close()
+
+    def end_server(self):
+        """End what a job or `phone pair` started in the background."""
+        said = store.read_json(self.path("page.json"))
+        if said and said["pid"] != os.getpid():
+            process.stop({said["pid"]: said["pid_start"]})
 
     def is_open(self):
         try:
@@ -162,7 +173,6 @@ class Off(Phones):
     def test_an_older_python_says_so_in_a_sentence_and_all_else_works(self):
         with mock.patch.object(ssl, "HAS_PSK", False, create=True):
             self.assertIn("Python 3.13", phone_server.why_not())
-            self.assertIsNone(phone.start_host())
             for what in ("pair", "on", "serve"):
                 said = []
                 self.assertEqual(phone.command(mock.Mock(what=what), said.append, None), 1)
@@ -751,7 +761,7 @@ class Shown(Phones):
         opened, code = phone_state.load()["pairing"], self.open_code()
         now = ask()[1]["phone_link"]
         self.assertEqual((now["on"], now["open_code"], said["code"]), (True, opened["id"], opened["id"]))
-        self.assertNotIn(phone_state.as_text(code["key"]), json.dumps(ask()[1]))      # only the page that asked has it, as squares
+        self.assertNotIn(phone_state.as_text(code["key"]), json.dumps(ask()[1]))      # only who asked has it
         self.until(self.is_open)
         phone_id = self.connect(code).ask("pair", name="Pixel 8")["device"]["id"]
         now = ask()[1]["phone_link"]
@@ -760,44 +770,41 @@ class Shown(Phones):
         self.assertEqual((phone_state.load()["on"], phone_state.load()["devices"]), (False, []))
         self.until(lambda: not self.is_open())
 
-    def test_the_page_stays_while_a_phone_is_connected_and_then_closes_the_port(self):
+    def test_the_server_stays_while_a_phone_is_paired_and_ends_after_that(self):
         phone_state.open_code(self.port)
         phone = self.add_phone()
         who = {"identity": "slp1:d:" + phone["id"], "key": phone["key"]}
         ask, thread = self.serve_page()
         self.until(self.is_open)
-        connection = self.connect(who)
-        self.assertTrue(connection.ask("ping")["ok"])
         self.replace(page, "CLOSES_AFTER_SECONDS", 0)
         thread.join(7)
-        self.assertTrue(thread.is_alive() and connection.ask("ping")["ok"])
-        connection.close()
+        self.assertTrue(thread.is_alive() and self.connect(who).ask("ping")["ok"])
+        phone_state.forget(phone["id"])
         thread.join(15)
-        self.assertFalse(thread.is_alive() or self.is_open())
+        self.assertFalse(thread.is_alive() or self.is_open() or os.path.exists(self.path("page.json")))
 
-    def test_the_terminal_pairs_and_answers_until_it_is_ended(self):
-        said, printed, ended = [], [], threading.Event()
-        self.replace(phone, "_wait_until", lambda done: self.until(lambda: ended.is_set() or done(), 60))
+    def test_the_terminal_shows_a_code_and_says_who_paired(self):
+        said, printed = [], []
         options = mock.Mock(what="pair", port=self.port, host=["192.168.1.9"], json=False)
+        self.replace(tickets, "RUNNER", [PYTHON, PHONE_HERE])
         with mock.patch.object(phone.signal, "signal"), \
                 mock.patch.object(phone_qr, "text", lambda squares: "%d squares" % len(squares)), \
                 mock.patch.object(phone, "print", lambda *words, **more: printed.append(words[0]), create=True):
             thread = threading.Thread(target=lambda: said.append(phone.command(options, said.append, lambda *given: True)))
             thread.start()
             self.until(self.is_open)
-            self.connect(self.open_code()).ask("pair", name="Pixel")
-            self.until(lambda: any("Paired: Pixel, just now" in str(one) for one in said))
-            ended.set()
+            known = self.connect(self.open_code()).ask("pair", name="Pixel")
             thread.join(15)
-        self.assertEqual(said[-1], None)
-        self.assertIn("squares", printed[0])
-        self.assertFalse(self.is_open())
+        self.assertIsNone(said[-1])
+        self.assertIn("Paired: Pixel, just now", said[-2])
+        self.assertIn("192.168.1.9", printed[0])
         self.assertEqual((phone_state.load()["on"], phone_state.load()["pairing"]), (True, None))
+        self.assertTrue(self.connect({"identity": known["identity"], "key": raw(known["key"])}).ask("ping")["ok"])
 
     def test_serve_runs_as_a_program_of_its_own(self):
         phone_state.open_code(self.port)
         phone = self.add_phone()
-        child = self.popen("phone", "serve", program=os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone_here.py"))
+        child = self.popen("phone", "serve", program=PHONE_HERE)
         self.until(self.is_open)
         who = {"identity": "slp1:d:" + phone["id"], "key": phone["key"]}
         self.assertTrue(self.connect(who).ask("ping")["ok"])
@@ -805,6 +812,126 @@ class Shown(Phones):
         self.until(lambda: not self.is_open())
         self.assertIsNone(child.poll())
         self.assertEqual(self.sl("phone", "serve")[0], 1)           # off: nobody to answer
+
+
+
+@NEEDS_PSK
+class AlwaysThere(Phones):
+    """A paired phone finds the computer whenever it is on, with nothing to start or keep open."""
+
+    def job(self, *words, **env):
+        """Run a job that does nothing; what it starts in the background stays on 127.0.0.1."""
+        self.assertEqual(self.sl(*words or ("run",), "--", *python("pass"), program=PHONE_HERE, **env)[0], 0)
+
+    def test_after_a_restart_the_first_job_brings_it_back(self):
+        paired = self.add_phone()
+        store.write_json(self.path("page.json"), {"pid": 1, "pid_start": -1, "key": "x", "phones": True, "root": ROOT})
+        for words in (("run",), ("start",)):            # what an earlier start-up left names a process that is gone
+            self.job(*words)
+            self.until(self.is_open)
+            self.assertTrue(self.connect({"identity": "slp1:d:" + paired["id"], "key": paired["key"]}).ask("ping")["ok"])
+            before = serving.running()
+            self.job(*words)
+            time.sleep(1)
+            self.assertEqual(serving.running(), before)     # there already: no second one
+            self.end_server()
+            self.until(lambda: not serving.running() and not self.is_open())
+
+    def test_no_job_starts_it_without_a_paired_phone(self):
+        def nothing():
+            self.job()
+            time.sleep(1)
+            self.assertFalse(os.path.exists(self.path("page.json")))
+        nothing()
+        paired = self.add_phone()
+        phone_state.turn(False)
+        nothing()
+        phone_state.turn(True)
+        phone_state.forget(paired["id"])
+        nothing()
+
+    def test_none_from_inside_a_job_or_a_sandbox_or_beside_another(self):
+        self.add_phone()
+        started = []
+        self.replace(serving, "start", lambda: started.append(1))
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_JOB": "x"}):
+            serving.keep_for_phones()
+        with mock.patch.object(store, "create", side_effect=PermissionError("a sandbox")):
+            serving.keep_for_phones()
+        self.assertEqual(started, [])
+        serving.keep_for_phones()
+        self.assertEqual(started, [1])
+        store.write_json(self.path("page.json"), dict(board.identity(os.getpid()), phones=True, root=serving.ROOT))
+        serving.keep_for_phones()                       # there is one now
+        self.assertEqual(started, [1])
+
+    def test_trouble_there_never_reaches_the_job(self):
+        self.add_phone()
+        for broken in ("running", "start"):
+            with mock.patch.object(serving, broken, side_effect=RuntimeError("broken")):
+                serving.keep_for_phones()
+        store.write_text(phone_state.file_path(), "{")
+        begun = time.monotonic()
+        serving.keep_for_phones()
+        self.assertLess(time.monotonic() - begun, 0.1)  # a job doesn't wait for a file to become whole
+
+    def test_it_costs_a_job_next_to_nothing(self):
+        def took():
+            begun = time.perf_counter()
+            for _ in range(50):
+                serving.keep_for_phones()
+            return 1000 * (time.perf_counter() - begun) / 50
+        without = took()
+        self.add_phone()
+        store.write_json(self.path("page.json"), dict(board.identity(os.getpid()), phones=True, root=serving.ROOT))
+        with_one = took()
+        print("\n  the look costs a job %.2f ms, with a phone paired %.2f ms" % (without, with_one))
+        self.assertLess(max(without, with_one), 10)
+
+    def test_a_server_that_can_not_answer_phones_makes_room_for_one_that_can(self):
+        with mock.patch.object(phone_server, "why_not", lambda: "an older Python"):
+            old = threading.Thread(target=page.serve, daemon=True)
+            old.start()
+            self.until(serving.running)
+        self.assertFalse(serving.running()["phones"])
+        self.add_phone()
+        self.job()
+        self.until(self.is_open)
+        self.assertTrue(serving.running()["phones"])
+        old.join(10)
+        self.assertFalse(old.is_alive())
+        self.assertTrue(serving.running())                  # and it left the other one's file alone
+
+    def test_a_new_version_takes_over_and_nothing_old_goes_on_listening(self):
+        """With the real door: versions/current.txt changes while the old version's server answers phones."""
+        self.add_phone()
+        shared = self.path("shared")
+        for name in ("4.1", "4.2"):
+            there = os.path.join(shared, "versions", name, "studiolock")
+            shutil.copytree(os.path.join(ROOT, "studiolock"), there, ignore=shutil.ignore_patterns("__pycache__"))
+            with open(os.path.join(there, "phone_server.py"), "a") as file:         # a test opens nothing to the network
+                file.write('\nEVERYWHERE = ((socket.AF_INET, "127.0.0.1"),)\n')
+        door, chosen = os.path.join(shared, "studio_lock.py"), os.path.join(shared, "versions", "current.txt")
+        shutil.copyfile(os.path.join(ROOT, "studio_lock.py"), door)
+
+        def job(version):
+            store.write_text(chosen, version + "\n")
+            self.assertEqual(self.sl("run", "--", *python("pass"), program=door)[0], 0)
+        job("4.1")
+        old = self.until(lambda: store.read_json(self.path("page.json")))
+        self.until(self.is_open)
+        self.assertEqual(os.path.basename(old["root"]), "4.1")
+        store.write_text(chosen, "4.2\n")               # it ends by itself, before any job
+        self.until(lambda: not process.is_running(old["pid"], old["pid_start"]), 12)
+        self.assertFalse(self.is_open() or os.path.exists(self.path("page.json")))
+        job("4.2")
+        new = self.until(lambda: store.read_json(self.path("page.json")))
+        self.assertEqual(os.path.basename(new["root"]), "4.2")
+        self.until(self.is_open)
+        job("4.1")                                      # and back at once, with a job right after the change
+        self.until(lambda: os.path.basename((store.read_json(self.path("page.json")) or {}).get("root", "")) == "4.1")
+        self.until(lambda: not process.is_running(new["pid"], new["pid_start"]), 12)
+        self.until(self.is_open)
 
 
 if __name__ == "__main__":

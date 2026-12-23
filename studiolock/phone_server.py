@@ -153,9 +153,9 @@ class Host:
     def is_listening(self):
         return bool(self._listening)
 
-    def has_visitors(self):
-        """Is a paired phone connected now?"""
-        return any(caller.phone_id for caller in list(self.door.callers))
+    def is_wanted(self):
+        """Is Phone link on with a phone paired? Then someone answers for as long as the computer is on."""
+        return any(name.startswith(phone_state.PHONE) for name in self._keys)
 
     def knows(self, phone_id):
         """Is this phone still paired, and Phone link on?"""
