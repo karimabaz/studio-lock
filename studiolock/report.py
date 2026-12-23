@@ -2,10 +2,13 @@
 Its shape is schema 1, which B7 Admin and B7 Launcher read: a field may be added, never renamed."""
 import os
 import secrets
+import time
 
-from . import __version__, board, machine, person, rules, store, turns
+from . import __version__, board, graphics, machine, person, rules, store, turns
 
 SCHEMA = 1
+GRAPHICS_SECONDS = 10.0         # how long the page goes by one look at the graphics when no job uses them
+_graphics_seen = {}
 NO_READING = dict(machine.NOTHING, processor=None, used={})
 
 
@@ -31,6 +34,7 @@ def document(rows=None):
         "live": {"cpu_percent": _rounded(latest["processor"]), "free_memory_gb": _rounded(latest["free"]),
                  "gpu_percent": None, "commit_gb": _rounded(latest["committed"]),
                  "commit_limit_gb": _rounded(latest["limit"])},
+        "graphics": _graphics(latest),
         "mode": dict(switch, mode="paused") if switch["mode"] == "glass" else switch, "lockdown": switch["mode"] == "glass",
         "running": [_running(hold, latest) for hold in now["holds"]],
         "waiting": _waiting(now, readings), "resources": _things(now),
@@ -65,6 +69,19 @@ def _waiting(now, readings):
         found.append(dict(_job(ask, "since"), position=place + 1, name=ask["id"],
                           why=answer.why if answer else "it starts in a moment"))
     return found
+
+
+def _graphics(latest):
+    """Which kind they are, for people in `words`; free_gb and total_gb only for a card that can be read."""
+    found = latest.get("graphics")
+    if not found:
+        if time.monotonic() - _graphics_seen.get("time", -1e9) > GRAPHICS_SECONDS:
+            _graphics_seen.update(time=time.monotonic(), found=graphics.now())
+        found = _graphics_seen["found"]
+    free, total = _rounded(found.get("free")), _rounded(found.get("total"))
+    words = {"shared": "Graphics: shares this computer's memory", "unreadable": "Graphics card: its memory can't be read",
+             "none": None, "card": "Graphics card: %s of %s GB free" % (free, total)}[found["kind"]]
+    return {"kind": found["kind"], "free_gb": free, "total_gb": total, "words": words}
 
 
 def _rounded(number):
@@ -128,6 +145,8 @@ def as_text(now):
     lines = ["Studio Lock %s on %s: %s of %s GB memory free, processor %s%% busy, switch: %s" % (
         now["studio_lock"], now["machine"]["name"], _shown(live["free_memory_gb"]), _shown(now["machine"]["memory_gb"]),
         _shown(live["cpu_percent"]), "the glass is broken" if now["lockdown"] else now["mode"]["mode"])]
+    if now["graphics"]["words"]:
+        lines.append("  " + now["graphics"]["words"])
     for one in now["running"]:
         lines.append("  runs   %s (%s) for %.0f min, %s of %.1f GB%s%s" % (
             one["job"], one["owner"], one["minutes"], _shown(one["memory_now_gb"]), one["memory_gb"], _with(one),
@@ -135,7 +154,7 @@ def as_text(now):
     for one in now["waiting"]:
         lines.append("  waits  %s (%s) for %.0f min%s: %s" % (one["job"], one["owner"], one["minutes"], _with(one),
                                                               one["why"]))
-    if len(lines) == 1:
+    if not now["running"] and not now["waiting"]:
         lines.append("  nothing runs and nothing waits")
     for one in now["resources"]:
         holder = one["held_by"]

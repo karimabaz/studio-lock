@@ -128,6 +128,7 @@ function show(now) {
   byId("memory-words").textContent = gb(free) + " free of " + gb(total);
   byId("processor").replaceChildren(part(busy || 0, 100, "processor"));
   byId("processor-words").textContent = busy === null ? "?" : Math.round(busy) + "% busy";
+  byId("graphics").textContent = now.graphics.words || "";
   list("running", now.running.map(runs), "Nothing runs.");
   if (!dragged) list("waiting", now.waiting.map(waits), "Nothing waits.");
   list("things", now.resources.map(thing), "Phones, ports and other named things show here when a job uses one.");

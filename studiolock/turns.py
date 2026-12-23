@@ -8,7 +8,7 @@ import json
 import re
 import time
 
-from . import board, machine, person, process, rules, store
+from . import board, graphics, machine, person, process, rules, store
 
 LOOK_SECONDS = 1.0              # how often anyone comes by
 READINGS_KEPT = 4               # growth is seen over the last few
@@ -35,7 +35,7 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
                 process.resume(processes(hold))         # the board that is gone may have been the only one to know of a pause
             elif not there.get("job_pid"):
                 there.update(job_pid=hold["job_pid"], job_pid_start=hold["job_pid_start"])
-        readings, fresh = _read_computer(now)
+        readings, fresh = _read_computer(now, bool(ask and ask["card"]))
         if fresh:
             _last_resort(now, readings)
         booking = why = None
@@ -94,30 +94,47 @@ def _tell_lost(hold):
 
 # ---------------------------------------------------------------- reading the computer
 
-def _read_computer(now):
-    """(the readings of the last seconds, oldest first, and whether this call made a new one)."""
+def _read_computer(now, asks_for_card):
+    """(the readings of the last seconds, oldest first, and whether this call made a new one). The graphics are looked at only
+    while a job uses them or asks to."""
     kept = [one for one in last_readings() if 0 <= time.time() - one["time"] < READINGS_KEPT_SECONDS]
+    wants_card = asks_for_card or any(entry.get("card") for entry in now["holds"] + now["queue"])
     if kept and time.time() - kept[-1]["time"] < LOOK_SECONDS:
+        if wants_card and not kept[-1].get("graphics"):         # the first job that asks for them
+            kept[-1]["graphics"] = graphics.now()
+            _keep(kept)
         return kept, False
     everything, before = process.table(), kept[-1] if kept else None
     times = machine.processor_times()
     one = dict(machine.memory(), time=time.time(), times=times, used={}, card_used={},
                processor=machine.processor_percent(before and before["times"], times))
-    wants_card = any(entry.get("card") for entry in now["holds"] + now["queue"])
-    one["card"] = machine.card() if wants_card else None
     one["ports_in_use"] = _ports_in_use(now)
-    card_users = machine.card_memory_by_process() if one["card"] else {}
+    known = before and before.get("graphics")           # (a chip that shares the memory stays one: no need to look again)
+    one["graphics"] = (known if known and known["kind"] == "shared" else graphics.now()) if wants_card else None
+    families = {hold["id"]: processes(hold, everything) for hold in now["holds"]}
+    card_users = graphics.memory_by_process(one["graphics"], {pid for pids in families.values() for pid in pids}) if \
+        _card(one) else {}
     for hold in now["holds"]:
-        pids = processes(hold, everything)
+        pids = families[hold["id"]]
         one["used"][hold["id"]] = round(process.memory_gb(pids, everything), 3)
         one["card_used"][hold["id"]] = round(sum(card_users.get(pid, 0.0) for pid in pids), 3)
         for most, now_used in (("peak", one["used"]), ("card_peak", one["card_used"])):
             if now_used[hold["id"]] > hold.get(most, 0.0) + 0.02:
                 hold[most] = now_used[hold["id"]]
     kept = kept[1 - READINGS_KEPT:] + [one]
-    with contextlib.suppress(OSError):                  # a full disk: the next look reads the computer again
-        store.write_json(store.path("computer.json"), kept)
+    _keep(kept)
     return kept, True
+
+
+def _keep(readings):
+    with contextlib.suppress(OSError):                  # a full disk: the next look reads the computer again
+        store.write_json(store.path("computer.json"), readings)
+
+
+def _card(reading):
+    """The graphics card as far as it limits anything: one with memory of its own that can be read, else None."""
+    found = reading.get("graphics")
+    return found if found and found["kind"] == "card" else None
 
 
 def processes(hold, everything=None):
@@ -212,7 +229,7 @@ def decide(now, readings, ports_in_use=None):
              "waited": max(0.0, time.time() - ask.get("room_since", 1e12))} for ask in asks]
     running = [_as_rules_see(hold, latest) for hold in now["holds"] if not hold.get("inside") and hold.get("via") != "claim"]
     computer = {"free": latest["free"], "committed": latest["committed"], "limit": latest["limit"],
-                "cushion": rules.cushion(latest["total"] or 0), "card": latest["card"]}
+                "cushion": rules.cushion(latest["total"] or 0), "card": _card(latest)}
     return rules.decide(line, running, computer, _taken(now, ports_in_use), person.switch()["mode"])
 
 
@@ -238,8 +255,11 @@ def _ports_in_use(now):
 
 
 def _as_rules_see(hold, latest):
-    paused = hold.get("paused") or {}
-    return {"id": hold["id"], "size": float(hold.get("mem_gb") or 0), "used": latest["used"].get(hold["id"], 0.0),
+    """A booking for the rules. One that another version made counts at what its job really uses, which free memory shows
+    already: its size is a guess, and its pause is that version's own affair."""
+    ours = hold.get("engine") == ENGINE
+    paused, size = (hold.get("paused"), hold.get("mem_gb")) if ours else (None, None)
+    return {"id": hold["id"], "size": float(size or 0), "used": latest["used"].get(hold["id"], 0.0),
             "age": store.seconds_since(hold.get("started")) or 0.0, "started": str(hold.get("started")),
             "paused": bool(paused), "paused_for": time.time() - paused["time"] if paused else 0.0,
             "card": hold.get("card"), "card_used": latest["card_used"].get(hold["id"], 0.0)}

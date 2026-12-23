@@ -44,6 +44,7 @@ li:first-child { border-top: 0; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--color); }
 .more, .end, .empty, .meter span, #state { color: var(--soft); font-size: 14px; }
 .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+#graphics { margin-top: 12px; }
 li button { border: 1px solid var(--line); border-radius: 10px; min-height: 36px; padding: 4px 12px; margin-left: 6px; }
 [draggable] { cursor: grab; }
 li p::first-letter { text-transform: uppercase; }

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import time
+import winreg
 from ctypes import wintypes
 
 GB = 2.0 ** 30
@@ -232,6 +233,28 @@ def processor_times():
     if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
         return None
     return idle.value, kernel.value + user.value        # kernel time includes the idle time
+
+
+def graphics_names():
+    """The names of the graphics drivers in use, or that were."""
+    names, drivers = [], r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    for number in range(32):
+        with contextlib.suppress(OSError):
+            names.append(str(_registry(r"%s\%04d" % (drivers, number), "DriverDesc")))
+    return names
+
+
+def is_arm():
+    """Is the processor itself an Arm one? A Python made for the other kind isn't told so in its environment."""
+    try:
+        return _registry(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "PROCESSOR_ARCHITECTURE") == "ARM64"
+    except OSError:
+        return False
+
+
+def _registry(key, name):
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as opened:
+        return winreg.QueryValueEx(opened, name)[0]
 
 
 def open_append(path):
