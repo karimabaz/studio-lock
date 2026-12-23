@@ -7,10 +7,11 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from helpers import PROGRAM, PYTHON, SMALL_COMPUTER, OwnFolder, python
 
-from studiolock import board, person, process, store, turns
+from studiolock import board, jobs, person, process, store, tickets, turns
 
 WINDOWS = os.name == "nt"
 NOTE = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')"
@@ -191,6 +192,66 @@ class WhoDies(OwnFolder):
         self.assertEqual(run.wait(20), 128 + signal.SIGTERM)
         self.assertFalse(process.is_running(pid))
         self.assertEqual(self.board()["holds"], [])
+
+
+class Trouble(OwnFolder):
+    """Studio Lock's own files fail while a job runs: the job goes on, keeps its booking and ends as it ended."""
+
+    def run_here(self, command, started=lambda child: None):
+        booking = jobs.wait_for_turn(jobs.ask_for("x", "job", ["phone"], command), 5)
+        return booking, jobs.run(booking, command, started=started)
+
+    def test_what_fails_after_the_start_neither_frees_the_booking_nor_changes_the_end(self):
+        seen = []
+
+        def started(child):
+            seen.append(child)
+            raise OSError(28, "the disk is full")
+        with mock.patch.object(jobs, "_pass_signals_on", side_effect=OSError("no signals")):
+            code = self.run_here(python("import sys, time; time.sleep(1); sys.exit(5)"), started)[1]
+        self.assertEqual((code, len(seen)), (5, 1))
+        self.assertFalse(process.is_running(seen[0].pid, seen[0].started))
+        self.assertEqual((self.board()["holds"], self.history()[-1]["exit_code"]), ([], 5))
+
+    def test_a_ticket_that_can_not_be_saved_waits_on_and_ends_right(self):
+        """Its file refuses every save but the first while it waits and starts; the end is saved."""
+        save, refusals = tickets._save, []
+
+        def failing(ticket, tries=1):
+            if tries == 1 and ticket["state"] in ("waiting", "running") and (ticket.get("why") or ticket.get("job_pid")):
+                refusals.append(ticket["state"])
+                raise OSError(28, "the disk is full")
+            return save(ticket, tries)
+        command = python(NOTE + "; sys.exit(3)", self.path("ran"), "x")
+        self.popen("run", "phone", "--", *python(SLEEP, 2))
+        self.until(lambda: self.board()["holds"])
+        ask = jobs.ask_for("x", "job", ["phone"], command, "ticket")
+        ticket = {"id": "t0123abcd", "state": "waiting", "ask": ask, "created": store.now_text(), "cwd": self.home}
+        save(ticket)
+        with mock.patch.object(tickets, "_save", failing), mock.patch.object(jobs, "_pass_signals_on"):
+            tickets.runner(ticket["id"], command)
+        self.assertEqual(refusals, ["waiting", "running"])
+        found = tickets.read(ticket["id"])
+        self.assertEqual((found["state"], found["exit_code"]), ("failed", 3))
+        with open(self.path("ran")) as file:
+            self.assertEqual(file.read(), "x\n")
+
+    def test_a_job_the_board_missed_at_first_is_named_at_the_next_look(self):
+        locked, tries, on_board = board.locked, [], []
+
+        def busy_at_first(*more, **options):
+            tries.append(1)
+            if len(tries) == 1:
+                raise board.BoardError("busy")
+            return locked(*more, **options)
+
+        def started(child):
+            on_board.append(self.until(lambda: self.board()["holds"][0].get("job_pid"), 3) == child.pid)
+        command = python(SLEEP, 1)
+        booking = jobs.wait_for_turn(jobs.ask_for("x", "job", ["phone"], command), 5)
+        with mock.patch.object(board, "locked", busy_at_first), mock.patch.object(jobs, "_pass_signals_on"):
+            jobs.run(booking, command, started=started)
+        self.assertEqual(on_board, [True])
 
 
 class Tickets(OwnFolder):

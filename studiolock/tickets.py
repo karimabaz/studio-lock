@@ -104,7 +104,8 @@ def _wait(ticket, ask):
     """The booking once it is this ticket's turn, or None: canceled, stopped by the person, or no access to the board."""
     def tell(why):
         ticket["why"] = why
-        _save(ticket)
+        with contextlib.suppress(OSError):              # a full disk must not end the runner: the job keeps its place
+            _save(ticket)
 
     def canceled():
         return os.path.lexists(_file(ticket["id"], "cancel"))

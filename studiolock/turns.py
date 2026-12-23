@@ -2,6 +2,7 @@
 in the background. One at a time, under the board's lock, each one drops what dead processes left, reads the computer (at
 most once a second for all of them together), acts when memory runs out, and learns whether its own job starts now.
 """
+import contextlib
 import json
 import re
 import time
@@ -16,14 +17,18 @@ ENGINE = 5                      # marks the entries this version made; only thei
 
 def take(ask=None, hold=None, wait=30.0):
     """Come by once. With `ask` (a waiting job's entry): the booking when it starts now, else None, and the reason is in
-    ask["why"]. With `hold` (a running job's booking): put back should the board have lost it."""
+    ask["why"]. With `hold` (a running job's booking): what the board lacks of it is put back."""
     with board.locked(wait):
         now = board.load()
         before = _signature(now)
         for dead in board.clean(now):
             _tell_lost(dead)
-        if hold and all(one["id"] != hold["id"] for one in now["holds"]):
-            now["holds"].append(hold)
+        if hold:
+            there = next((one for one in now["holds"] if one["id"] == hold["id"]), None)
+            if there is None:
+                now["holds"].append(hold)
+            elif not there.get("job_pid"):
+                there.update(job_pid=hold["job_pid"], job_pid_start=hold["job_pid_start"])
         readings, fresh = _read_computer(now)
         if fresh:
             _last_resort(now, readings)
@@ -72,7 +77,8 @@ def _read_computer(now):
             if now_used[hold["id"]] > hold.get(most, 0.0) + 0.02:
                 hold[most] = now_used[hold["id"]]
     kept.append(one)
-    store.write_json(store.path("computer.json"), kept)
+    with contextlib.suppress(OSError):                  # a full disk: the next look reads the computer again
+        store.write_json(store.path("computer.json"), kept)
     return kept, True
 
 

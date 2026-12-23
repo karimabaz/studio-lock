@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest import mock
 
-from helpers import PROGRAM, OwnFolder, python
+from helpers import OwnFolder, python
 
 from studiolock import page, person, process, store
 

@@ -3,6 +3,7 @@
 A process id alone is never trusted, because the system gives it to another process later: every question and every
 action here takes the id together with the time that process started. Knows nothing about bookings or files.
 """
+import contextlib
 import ctypes
 import os
 import signal
@@ -191,11 +192,9 @@ class Child:
     def wait(self):
         """The command's exit code, once it has ended. Ctrl+C reached the command too: it decides, this waits."""
         while True:
-            try:
+            with contextlib.suppress(KeyboardInterrupt):
                 code = self._popen.wait()
                 return 128 - code if code < 0 else code          # ended by a signal: 128 and its number, as shells say
-            except KeyboardInterrupt:
-                continue
 
     def pass_on(self, number):
         """Hand a signal this process got to the command."""

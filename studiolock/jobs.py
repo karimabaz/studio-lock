@@ -1,4 +1,5 @@
 """Jobs: run a command when there is room, book a thing for a process started some other way, give it back."""
+import contextlib
 import os
 import re
 import signal
@@ -84,28 +85,25 @@ def _in_words(why):
 
 def run(booking, command, output=None, started=lambda child: None):
     """Run a booked job's command and give its booking back. Returns the command's own exit code. `output`: a file
-    descriptor for what it prints, instead of this program's own."""
-    outcome, code, peak, ended = "failed to start", None, None, threading.Event()
-    env = dict(own_environment(), **{INSIDE: booking["id"]})
+    descriptor for what it prints, instead of this program's own. `started` hears of the job's process. Raises OSError or
+    ValueError only when the command was never started."""
     try:
-        child = process.Child(command, turns.group_name(booking["id"]), env, output)
-        _pass_signals_on(child)
-        _name_the_job(booking, child)
-        threading.Thread(target=_come_by, args=(booking, ended), daemon=True).start()
-        started(child)
-        code = child.wait()
-        outcome, peak = "ok" if code == 0 else "failed", child.peak_gb()
-        if code and person.switch()["mode"] == "glass":
-            outcome = "stopped"
-        return code
-    finally:
-        ended.set()
-        _give_back(booking, outcome, code, peak)
-
-
-def things_around(outer):
-    """The named things a command inside this booked job has already: the job's own, and those of the jobs around it."""
-    return sorted(set(outer["resources"]) | set(outer.get("around", ())))
+        child = process.Child(command, turns.group_name(booking["id"]), dict(own_environment(), **{INSIDE: booking["id"]}),
+                              output)
+    except BaseException:
+        _give_back(booking, "failed to start")
+        raise
+    booking.update(job_pid=child.pid, job_pid_start=child.started)
+    ended = threading.Event()                           # from here to the job's end nothing may leave this function: the
+    for step in (lambda: _pass_signals_on(child),       # job runs, and must keep its booking and its ticket
+                 threading.Thread(target=_come_by, args=(booking, ended), daemon=True).start, lambda: started(child)):
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            step()
+    code = child.wait()
+    ended.set()
+    outcome = "ok" if code == 0 else "stopped" if person.switch()["mode"] == "glass" else "failed"
+    _give_back(booking, outcome, code, child.peak_gb())
+    return code
 
 
 def own_environment():
@@ -129,33 +127,25 @@ def run_inside(command):
     return child.wait()
 
 
-def _name_the_job(booking, child):
-    """Put the job's own process on the board, so the booking lives as long as the job even if this program dies."""
-    booking.update(job_pid=child.pid, job_pid_start=child.started)
-    try:
-        with board.locked():
-            now = board.load()
-            for hold in now["holds"]:
-                if hold["id"] == booking["id"]:
-                    hold.update(job_pid=child.pid, job_pid_start=child.started)
-            board.save(now)
-    except board.BoardError:
-        pass                                            # the job runs already; _come_by puts it right
-
-
 def _come_by(booking, ended):
-    """While the job runs: take part in looking after the computer, about once a second."""
-    while not ended.wait(turns.LOOK_SECONDS):
+    """While the job runs: take part in looking after the computer, about once a second. The first look puts the job's own
+    process on the board, so the booking lives as long as the job even if this program dies."""
+    on_board = False
+    while not ended.is_set():
         try:
-            if turns.due():
+            if not on_board or turns.due():
                 turns.take(hold=booking, wait=0.5)
+                on_board = True
         except (board.BoardError, OSError, ValueError):
             pass                                        # busy just now, or a full disk: the job goes on
+        ended.wait(turns.LOOK_SECONDS if on_board else 0.05)
 
 
 def _pass_signals_on(child):
-    """A signal that would end this program goes to the job instead, which decides; this program ends with it."""
+    """A signal that would end this program goes to the job instead, which decides; this program ends with it. Ctrl+C reaches
+    both by itself."""
     if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         for name in ("SIGTERM", "SIGHUP"):
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), lambda number, frame: child.pass_on(number))
@@ -163,7 +153,7 @@ def _pass_signals_on(child):
 
 # ---------------------------------------------------------------- giving back
 
-def _give_back(booking, outcome, code, peak):
+def _give_back(booking, outcome, code=None, peak=None):
     """Free everything the job had, and remember how it went."""
     seen = [one["used"].get(booking["id"], 0.0) for one in turns.last_readings()]
     on_card = [one["card_used"].get(booking["id"], 0.0) for one in turns.last_readings()]
