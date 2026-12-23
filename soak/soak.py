@@ -1313,6 +1313,10 @@ if __name__ == "__main__":
     top.add_argument("--seconds", type=float, default=180)
     top.add_argument("--full")
     chosen = top.parse_args()
+    if NT:                                              # GitHub runs its steps below normal; a person's agents run at normal
+        K.GetCurrentProcess.restype = ctypes.c_void_p
+        K.SetPriorityClass(ctypes.c_void_p(K.GetCurrentProcess()), 0x20)
+        print("priority: %s" % priority(), flush=True)
     sys.exit(overload(chosen) if chosen.what == "overload" else overload(chosen, False) if chosen.what == "nolock" else
              Clash(chosen).go() if chosen.what == "clash" else wobble(chosen) if chosen.what == "wobble" else
              busy(chosen) if chosen.what == "busy" else speed(chosen))
