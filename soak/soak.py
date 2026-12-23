@@ -11,7 +11,9 @@ In `clash` the program runs inside a thin wrapper (`_sl`) that writes down when 
 `--plain` leaves the wrapper out. All times are time.perf_counter(), which every process on one machine shares.
 """
 import argparse
+import atexit
 import collections
+import contextlib
 import ctypes
 import json
 import os
@@ -192,12 +194,16 @@ def job_memory(a):
         gb /= 2
         child = subprocess.Popen([PY, ME, "_mem", name + "-child", str(gb), str(speed / 2), str(hold), "0", folder])
         speed /= 2
-    kept, block, last, longest, reached = [], os.urandom(8 * 2 ** 20), now(), 0.0, None
+    kept, block, last, longest, reached, said = [], os.urandom(8 * 2 ** 20), now(), 0.0, None, 0.0
+    due = now()
     try:
         while len(kept) < gb * 128:
-            due = begun + len(kept) / 128.0 / speed
+            due = max(due, now() - 0.25) + 1 / 128.0 / speed          # after a standstill it doesn't hurry to catch up
             if due > now():
                 time.sleep(due - now())
+            if now() - said > 1:
+                said = now()
+                notes.add("at", job=name, gb=round(len(kept) / 128.0, 2))
             kept.append(bytearray(block))               # random bytes: no system can squeeze them small
             longest, last = max(longest, now() - last), now()
         reached = now()
@@ -308,7 +314,21 @@ def observed(words):
     def write(what, **facts):
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps(dict(facts, what=what, t=now(), pid=os.getpid()), default=str) + "\n")
-    is_running, save, same = process.is_running, board.save, turns._same_ask_before
+    is_running, save, same, locked = process.is_running, board.save, turns._same_ask_before, board.locked
+    looks = {"looks": 0, "saves": 0, "waited": [], "held": []}
+
+    @contextlib.contextmanager
+    def watched_locked(wait=30.0, lock=None):
+        asked = now()
+        with locked(wait, lock):
+            got = now()
+            try:
+                yield
+            finally:
+                if lock is None:
+                    looks["looks"] += 1
+                    looks["waited"].append(round(got - asked, 4))
+                    looks["held"].append(round(now() - got, 4))
 
     def watched_is_running(pid, started=None):
         answer = is_running(pid, started)
@@ -320,6 +340,7 @@ def observed(words):
         return answer
 
     def watched_save(now_board):
+        looks["saves"] += 1
         ats, things = collections.Counter(), collections.Counter()
         for ask in now_board["queue"]:
             if alive(ask.get("pid"), ask.get("pid_start")):
@@ -339,6 +360,8 @@ def observed(words):
             write("LIVE_PLACE_TAKEN" if living else "place_inherited", of=found.get("pid"), ask=found.get("id"), by=ask["id"])
         return found
     process.is_running, board.save, turns._same_ask_before = watched_is_running, watched_save, watched_same
+    board.locked = watched_locked
+    atexit.register(lambda: write("looks", **looks))
     tickets.RUNNER = [PY, ME, "_sl"]
     at = float(os.environ.pop("SOAK_AT", "0"))
     while now() < at:
@@ -358,7 +381,7 @@ class Bench:
         self.name, self.failures, self.result, self.children = name, [], {}, []
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("STUDIO_")}
         self.env.update(STUDIO_LOCK_HOME=os.path.join(self.folder, "home"), SOAK_FOLDER=self.folder, PYTHONUTF8="1")
-        self.program = [PY, PROGRAM]
+        self.program, self.other = [PY, PROGRAM], None
         self.page_seen, self.page_errors, self.over = [], [], threading.Event()
 
     def home(self, *names):
@@ -394,8 +417,19 @@ class Bench:
 
     # a page left open: asked for the status once a second, the way page.js does
     def open_page(self):
-        code, out = self.sl("page", "--address")
-        address, key = out.strip().split("#")
+        if MAC:
+            import socket
+            begun = now()
+            socket.getfqdn("127.0.0.1")
+            print("this Mac takes %.1f s to look up its own name" % (now() - begun), flush=True)
+        for attempt in range(5):
+            begun = now()
+            code, out = self.sl("page", "--address", seconds=120)
+            print("page --address: code %s after %.1f s" % (code, now() - begun), flush=True)
+            if "#" in out:
+                break
+            self.fail("the page didn't open (try %d): code %s, %s" % (attempt + 1, code, out.strip()[-600:]))
+        address, key = out.strip().splitlines()[-1].split("#")
         self.page_pid = (load(self.home("page.json")) or {}).get("pid")
 
         def poll():
@@ -510,6 +544,8 @@ def mem_command(job, folder):
 
 def overload(options, lock=True):
     bench = Bench("overload" if lock else "nolock")
+    if options.program:                                 # the full version: no page of this kind, other words in its history
+        bench.program, bench.other = [PY, os.path.abspath(options.program)], options.program
     total, chance = options.total or memory()["total"], random.Random(options.seed)
     print("machine: %.1f GB, %s cores, %s" % (total, os.cpu_count(), json.dumps(memory())))
     watch = bench.popen([PY, ME, "_watch", bench.folder], stdout=subprocess.DEVNULL)
@@ -519,7 +555,7 @@ def overload(options, lock=True):
                                "print('there',flush=True)\ntime.sleep(3600)" % (options.ballast * total * 128)])
         ballast.stdout.readline()
         print("other programs hold %.1f GB" % (options.ballast * total))
-    if lock:
+    if lock and not bench.other:
         bench.open_page()
     jobs, bench.result["rounds"] = big_jobs(total, chance), []
     if options.surprise:                                # measured small yesterday, big today
@@ -531,12 +567,12 @@ def overload(options, lock=True):
         for name in os.listdir(os.path.join(bench.folder, "ev")):
             os.remove(os.path.join(bench.folder, "ev", name))
         chance.shuffle(jobs)
-    for number in (1, 2) if lock else (1,):
+    for number in range(1, 1 + (options.rounds if lock else 1)):
         if number == 2:                                 # most have been measured now; four were never seen before
             for place in chance.sample(range(len(jobs)), 4):
                 jobs[place] = dict(jobs[place], name="new" + jobs[place]["name"])
         bench.result["rounds"].append(one_round(bench, jobs, number, lock, total))
-    if lock:
+    if lock and not bench.other:
         bench.close_page()
     open(os.path.join(bench.folder, "watch-end"), "w").close()
     watch.wait(10)
@@ -587,8 +623,8 @@ def one_round(bench, jobs, number, lock, total):
     stops = [s for s in samples if "SAFETY_STOP" in s]
     plain = [s for s in samples if "jobs" in s]
     waits = sorted(starts[j]["t"] - asked[j]["asked"] for j in asked if j in starts)
-    paused = [r for r in history if r["kind"] == "paused"]
-    resumed = [r for r in history if r["kind"] == "resumed"]
+    paused = [r for r in history if r["kind"] in ("paused", "guard_pause")]
+    resumed = [r for r in history if r["kind"] in ("resumed", "guard_resume")]
     edges = sorted([(e["t"], 1) for j, e in starts.items() if j in asked] + [(e["t"], -1) for j, e in ends.items() if j in asked])
     most, running = 0, 0
     for _, step in edges:
@@ -608,6 +644,8 @@ def one_round(bench, jobs, number, lock, total):
              each={j: dict(gb=a["gb"], speed=a["speed"], waited=round(starts[j]["t"] - a["asked"], 1) if j in starts else None,
                            took=ends[j]["took"] if j in ends else None, standstill=ends[j]["longest_gap"] if j in ends else None,
                            code=a["returned"], reasons=a["reasons"][:12]) for j, a in asked.items()})
+    r["clock"] = time.time() - now()                    # the history's times against these
+    r["pause_times"] = [(h["time"], h["kind"], h.get("job")) for h in paused + resumed]
     print("\n== round %d ==" % number)
     print(json.dumps({k: v for k, v in r.items() if k != "each"}, indent=1))
     for job, one in sorted(r["each"].items(), key=lambda x: x[1]["waited"] or 1e9):
@@ -623,10 +661,11 @@ def one_round(bench, jobs, number, lock, total):
     bench.check(not r["no_memory"], "%s: no job was refused memory %s" % (mark, r["no_memory"]))
     if lock:
         board = load(bench.home("board.json")) or {}
-        bench.check(not board.get("holds") and not board.get("queue"), "%s: the board is empty afterwards (%d, %d)" % (
-            mark, len(board.get("holds", [])), len(board.get("queue", []))))
-        open_pauses = collections.Counter(p["hold"] for p in paused)
-        open_pauses.subtract(p["hold"] for p in resumed)
+        waiting = [q for q in board.get("queue", []) if alive(q.get("pid"), q.get("pid_start"))]     # asks of agents that
+        bench.check(not board.get("holds") and not waiting, "%s: nobody is on the board afterwards (%d run, %d wait)" % (
+            mark, len(board.get("holds", [])), len(waiting)))                       # went away are kept a while on purpose
+        open_pauses = collections.Counter(p.get("hold") for p in paused)
+        open_pauses.subtract(p.get("hold") for p in resumed)
         ended = {h["hold"] for h in history if h["kind"] == "released"}
         bench.check(not [h for h, n in open_pauses.items() if n > 0 and h not in ended], "%s: nothing is left paused (%d pauses)"
                     % (mark, len(paused)))
@@ -841,8 +880,8 @@ class Clash:
                 a["name"] not in started and a["asked"] + 3 < since]
 
     def watch(self):
-        """A thing free for 10 seconds while somebody waits: keep the board as evidence. Two with the same place in line (the
-        known M12): end one of the two so that the test goes on. Anything else is left alone."""
+        """A thing free for 10 seconds while somebody waits: keep the board as evidence, and leave it alone. TIED: two in line
+        asked at the same time, which says nothing yet about the cause."""
         told = {}
         while not self.b.over.wait(2):
             uses = self.use_of_things()
@@ -857,7 +896,7 @@ class Clash:
                 line = [q for q in board.get("queue", []) if alive(q.get("pid"), q.get("pid_start"))]
                 ats = collections.Counter(q.get("at") for q in line)
                 tied = [q for q in line if ats[q.get("at")] > 1 and thing in q["resources"]]
-                stall = dict(thing=thing, t=now(), free_for=round(now() - last, 1), kind="M12" if tied else "OTHER",
+                stall = dict(thing=thing, t=now(), free_for=round(now() - last, 1), kind="TIED" if tied else "OTHER",
                              waiting=[w["name"] for w in waiting], line=line, holds=board.get("holds"), down=board.get("down"),
                              lock=os.path.exists(self.b.home("board.json.lock")), computer=load(self.b.home("computer.json")),
                              tick=time.time())
@@ -865,17 +904,19 @@ class Clash:
                 self.stalls.append(stall)
                 print("STALL %s: %s free for %.1f s, %d wait; %s" % (stall["kind"], thing, now() - last, len(waiting),
                                                                      [(q["job"], q["at"], q.get("why")) for q in line][:6]), flush=True)
-                if tied:
-                    ask = self.asks.get(tied[0]["job"])
-                    if ask:
-                        ask["killed"], ask["how"], ask["killed_done"] = now(), "by the tester, to end M12", now()
-                    kill(tied[0]["pid"])
 
     # -------------------------------------------------- judging
 
     def judge(self):
         b, events = self.b, self.b.events()
         kinds = collections.Counter(e["what"] for e in events)
+        looks = [e for e in events if e["what"] == "looks"]
+        waited, held = (sorted(x for e in looks for x in e[k]) for k in ("waited", "held"))
+        if waited:                                      # the board's lock: how long waited for, how long held
+            b.result["lock"] = dict(looks=sum(e["looks"] for e in looks), saves=sum(e["saves"] for e in looks), **{
+                "%s_%s_ms" % (name, part): round(1000 * times[min(len(times) - 1, int(len(times) * share))], 1)
+                for name, times in (("waited", waited), ("held", held))
+                for part, share in (("middle", 0.5), ("95th", 0.95), ("longest", 1.0))})
         starts, ends = collections.Counter(), collections.Counter()
         for e in events:
             if e["what"] == "start":
@@ -936,7 +977,7 @@ class Clash:
                     waited = until - max(before[1], w["asked"] + 3)
                     if w["things"] == [thing] and waited > 10:
                         known = [s for s in self.stalls if s["thing"] == thing and before[1] - 1 <= s["t"] <= after[0] + 1]
-                        overlaps_with = "M12" if any(s["kind"] == "M12" for s in known) else "OTHER"
+                        overlaps_with = "TIED" if any(s["kind"] == "TIED" for s in known) else "OTHER"
                         self.long_gaps.append(dict(thing=thing, free_for=round(handed, 1), kind=overlaps_with, waiter=w["name"],
                                                    waited=round(waited, 1), reason=[s[1] for s in w["said"]][-1:], t=before[1]))
                         break
@@ -963,10 +1004,8 @@ class Clash:
         b.check(not r["port_refused"], "the port was free for each job that got it (%d refused)" % len(r["port_refused"]))
         b.check(not [w for w in wrong], "each job once, its own exit code, none lost in silence (%d wrong: %s)" % (
             len(wrong), wrong[:8]))
-        m12 = [g for g in self.long_gaps if g["kind"] == "M12"]
-        other = [g for g in self.long_gaps if g["kind"] != "M12"]
-        b.check(not m12, "no standstill from two with one place in line (M12: %d)" % len(m12))
-        b.check(not other, "no other standstill over 10 s (%d: %s)" % (len(other), other[:3]))
+        b.check(not self.long_gaps, "no standstill over 10 s (%d, of them with two asks of one time in line: %d): %s" % (
+            len(self.long_gaps), sum(g["kind"] == "TIED" for g in self.long_gaps), self.long_gaps[:3]))
         b.check(not r["live_called_gone"], "no living program was called gone (%d)" % len(r["live_called_gone"]))
         board = load(b.home("board.json")) or {}
         b.check(not board.get("holds"), "no booking is left (%d)" % len(board.get("holds", [])))
@@ -1078,6 +1117,8 @@ if __name__ == "__main__":
     top.add_argument("what", choices=["overload", "nolock", "clash", "speed"])
     top.add_argument("--ballast", type=float, default=0.0)
     top.add_argument("--seed", type=int, default=1)
+    top.add_argument("--program", help="overload: another version of studio_lock.py to test in place of this one")
+    top.add_argument("--rounds", type=int, default=2)
     top.add_argument("--total", type=float, help="pretend the machine has this many GB (to try this script itself)")
     top.add_argument("--surprise", type=int, default=0, metavar="N", help="the N biggest jobs were measured as small before")
     top.add_argument("--plain", action="store_true")
