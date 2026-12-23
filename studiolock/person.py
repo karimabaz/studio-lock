@@ -23,7 +23,7 @@ def switch():
     """{"mode": normal, using, paused or glass (broken), "set": when, "until": when it ends by itself or None}. Two files can
     hold it, this version's and the one the B7 kit uses; the stricter counts."""
     found = [_read(file_path) for file_path in _files()]
-    if store.read_json(_glass_file()) or os.path.lexists(_glass_file()):
+    if os.path.lexists(_glass_file()):                  # its being there is the sign, whatever it says
         found.append({"mode": "glass", "set": None, "until": None})
     return max(found, key=lambda one: ORDER.index(one["mode"]))
 
@@ -76,7 +76,7 @@ def gives_room(mode, until=None):
 
 
 def _files():
-    return [store.path("mode.json")] + [name for name in [os.environ.get("STUDIO_LOCK_OWNER_FILE")] if name]
+    return [name for name in (store.path("mode.json"), os.environ.get("STUDIO_LOCK_OWNER_FILE")) if name]
 
 
 def _glass_file():
@@ -120,12 +120,14 @@ def _ask_windows(question):
     return None if answer == 0 else answer == 6
 
 
+MAC_BOX = ('on run argv\nset answer to display dialog (item 1 of argv) with title "Studio Lock" buttons {"No", "Yes"} '
+           'default button "No" giving up after %d\nreturn button returned of answer\nend run' % ANSWER_SECONDS)
+
+
 def _ask_mac(question):
     if os.environ.get("SSH_CONNECTION"):
         return None
-    script = ('on run words\nset answer to display dialog (item 1 of words) with title "Studio Lock" buttons {"No", "Yes"} '
-              'default button "No" giving up after %d\nreturn button returned of answer\nend run' % ANSWER_SECONDS)
-    done = _run(["/usr/bin/osascript", "-e", script, question])
+    done = _run(["/usr/bin/osascript", "-e", MAC_BOX, question])
     return done.stdout.strip() == b"Yes" if done.returncode == 0 else None
 
 

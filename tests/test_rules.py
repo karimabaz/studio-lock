@@ -42,22 +42,30 @@ class WhoStarts(unittest.TestCase):
         self.waits(decide(line, [runs()], full)["me"], "goes first: big")
         self.waits(decide(line[1:], [runs()], full)["me"], "processor")
         self.waits(decide(line[1:], [runs()], dict(full, processor_full=False))["me"], "95.0 of the 100.0 GB")
-        self.waits(decide(line[1:], [runs()], computer(10))["me"], "needs 9.0 GB of memory and 10.0 GB is free")
+        self.waits(decide(line[1:], [runs()], computer(10))["me"], "Needs 9.0 GB of memory. 10.0 GB is free")
         self.starts(decide(line[1:], [runs()], computer(30))["me"])
 
     def test_the_cushion_stays_free(self):
         self.starts(decide([ask("a", 4)], [runs()], computer(10))["a"])
         self.waits(decide([ask("a", 4.1)], [runs()], computer(10))["a"], "always stays free")
 
+    def test_the_reason_reads_like_sentences(self):
+        young = runs(size=4, used=1, age=5)
+        self.assertEqual(decide([ask("a", 3)], [young], computer(6.8, cushion=2.0))["a"],
+                         "Needs 3.0 GB of memory. 6.8 GB is free, but 3.0 GB of it is kept for jobs that just started and 2 GB "
+                         "always stays free. Smaller jobs may go first for another 30 minutes")
+        self.assertEqual(decide([ask("a", 3, waited=9999)], [runs()], computer(4.0, cushion=2.0))["a"],
+                         "Needs 3.0 GB of memory. 4.0 GB is free, but 2 GB always stays free. Nothing goes before it now")
+
     def test_what_a_young_job_has_not_used_yet_is_kept_back(self):
         young = runs(size=8, used=2, age=59)
-        self.waits(decide([ask("a", 4)], [young], computer(15.9))["a"], "6.0 GB kept for jobs that just started")
+        self.waits(decide([ask("a", 4)], [young], computer(15.9))["a"], "6.0 GB of it is kept for jobs that just started")
         self.starts(decide([ask("a", 4)], [dict(young, age=61)], computer(15.9))["a"])
 
     def test_two_that_fit_one_by_one_do_not_start_together_when_both_do_not_fit(self):
         answers = decide([ask("a", 5), ask("b", 5)], [runs()], computer(12))
         self.starts(answers["a"])
-        self.waits(answers["b"], "5.0 GB kept")
+        self.waits(answers["b"], "5.0 GB of it is kept")
 
     def test_alone_it_starts_whatever_its_size_but_not_past_the_commit_limit(self):
         self.starts(decide([ask("a", 500)], [], computer(1, processor_full=True))["a"])
@@ -70,10 +78,10 @@ class WhoStarts(unittest.TestCase):
 
     def test_smaller_jobs_may_pass_one_that_does_not_fit_for_thirty_minutes_and_it_says_so(self):
         answers = decide([ask("big", 50, waited=1799), ask("small", 1)], [runs()])
-        self.waits(answers["big"], "smaller jobs may start before it for another 1 minutes")
+        self.waits(answers["big"], "Smaller jobs may go first for another 1 minute")
         self.starts(answers["small"])
         answers = decide([ask("big", 50, waited=1800), ask("small", 0.1)], [runs()])
-        self.waits(answers["big"], "nothing starts before it now")
+        self.waits(answers["big"], "Nothing goes before it now")
         self.waits(answers["small"], "goes first: big")
 
     def test_a_job_that_waits_for_a_thing_only_never_starts_the_thirty_minutes(self):

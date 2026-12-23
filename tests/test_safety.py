@@ -4,12 +4,9 @@ import subprocess
 import unittest
 from unittest import mock
 
-from helpers import OwnFolder, python
+from helpers import NOTE, SLEEP, OwnFolder, python
 
 from studiolock import board, process, store, tickets
-
-SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
-NOTE = "import sys; open(sys.argv[1], 'a').write('x')"
 
 
 class Files(OwnFolder):
@@ -90,7 +87,7 @@ class Whom(OwnFolder):
     def test_a_second_runner_of_a_ticket_runs_nothing(self):
         """Whatever went wrong before: the job runs for whoever makes the "once" file, and for nobody after."""
         from studiolock import jobs
-        command = python(NOTE, self.path("ran"))
+        command = python(NOTE, self.path("ran"), "x")
         store.write_json(self.path("tickets", "t0123abcd.json"), {"id": "t0123abcd", "state": "waiting", "cwd": self.home,
                          "created": store.now_text(), "ask": jobs.ask_for("x", "job", [], command, "ticket")})
         os.close(store.create(self.path("tickets", "t0123abcd.once")))

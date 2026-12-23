@@ -10,13 +10,11 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import PROGRAM, PYTHON, SMALL_COMPUTER, OwnFolder, python
+from helpers import NOTE, PROGRAM, PYTHON, SLEEP, SMALL_COMPUTER, OwnFolder, python
 
 from studiolock import board, jobs, person, process, store, tickets, turns
 
 WINDOWS = os.name == "nt"
-NOTE = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')"
-SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 GROW = """import sys, time
 kept = []
 for step in range(int(sys.argv[1])):

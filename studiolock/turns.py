@@ -42,8 +42,8 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
 
 def due():
     """Is it a second since anyone read the computer? A cheap look before taking the lock."""
-    last = store.read_json(store.path("computer.json"))
-    return not isinstance(last, list) or not last or not 0 <= time.time() - last[-1]["time"] < LOOK_SECONDS
+    last = last_readings()
+    return not last or not 0 <= time.time() - last[-1]["time"] < LOOK_SECONDS
 
 
 def _signature(now):
@@ -60,8 +60,7 @@ def _tell_lost(hold):
 
 def _read_computer(now):
     """(the readings of the last seconds, oldest first, and whether this call made a new one)."""
-    kept = store.read_json(store.path("computer.json"))
-    kept = [one for one in kept if 0 <= time.time() - one["time"] < READINGS_KEPT_SECONDS] if isinstance(kept, list) else []
+    kept = [one for one in last_readings() if 0 <= time.time() - one["time"] < READINGS_KEPT_SECONDS]
     if kept and time.time() - kept[-1]["time"] < LOOK_SECONDS:
         return kept, False
     everything, before = process.table(), kept[-1] if kept else None
@@ -99,7 +98,7 @@ def group_name(hold_id):
 
 
 def last_readings():
-    """The newest readings, for the page and `status`; empty when nobody took one lately."""
+    """The readings kept from the last seconds in which anyone looked, oldest first; empty when there are none."""
     kept = store.read_json(store.path("computer.json"))
     return kept if isinstance(kept, list) else []
 

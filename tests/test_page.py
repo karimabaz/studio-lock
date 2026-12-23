@@ -3,16 +3,16 @@ import http.client
 import json
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import unittest
 from unittest import mock
 
-from helpers import OwnFolder, python
+from helpers import SLEEP, OwnFolder, python
 
 from studiolock import cli, jobs, page, person, process, store
-
-SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 
 
 class Served(OwnFolder):
@@ -231,6 +231,29 @@ class Commands(OwnFolder):
         self.assertEqual(first, second)
         process.stop({store.read_json(self.path("page.json"))["pid"]: store.read_json(self.path("page.json"))["pid_start"]})
 
+    def test_mode_with_nothing_after_it_says_what_the_switch_is_on(self):
+        for mode, hours, words in (("normal", None, "is on normal."), ("using", 2, "is on using until 20"),
+                                   ("paused", None, "is on paused.")):
+            person.turn(mode, hours, lambda: True)
+            code, out = self.sl("mode")
+            self.assertEqual(code, 0)
+            self.assertIn(words, out)
+            self.assertEqual(person.switch()["mode"], mode)
+        person.break_glass()
+        self.assertIn("the glass is broken", self.sl("mode")[1])
+
+    def test_the_old_pages_shortcuts_open_this_page(self):
+        for words in (["dashboard", "--open"], ["dashboard", "--open", "--reorder"]):
+            with mock.patch.object(page, "show") as show:
+                self.assertEqual(cli.main(words), 0)
+            show.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == "darwin", "the Mac's own question box")
+    def test_the_macs_box_is_a_sound_script(self):
+        """Only translated, never run: no test opens a real box."""
+        done = subprocess.run(["/usr/bin/osacompile", "-o", self.path("box.scpt"), "-e", person.MAC_BOX], stderr=subprocess.PIPE)
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+
     def test_a_typed_yes_counts_on_linux_only(self):
         """An agent can make a terminal of its own and type into it; Windows and the Mac always have a screen to ask on."""
         person.set_switch("paused")
@@ -243,7 +266,7 @@ class Commands(OwnFolder):
     def test_an_agent_can_not_give_itself_room(self):
         self.assertEqual(self.sl("mode", "paused")[0], 0)
         if os.name != "nt":                             # there the question would open on a real screen
-            for words in (("mode", "normal"), ("restore",), ("break-glass",)):
+            for words in (("restore",), ("break-glass",)):
                 code, out = self.sl(*words)
                 self.assertEqual(code, 1)
                 self.assertIn("only the person", out)

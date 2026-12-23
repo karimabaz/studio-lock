@@ -43,11 +43,12 @@ def locked(wait=30.0, lock=None):
             refused_since = None
             _free_if_abandoned(lock)
         except OSError as error:
-            if trouble(error).kind != "access":
-                raise trouble(error)
+            problem = trouble(error)
+            if problem.kind != "access":
+                raise problem
             refused_since = refused_since or time.monotonic()       # Windows refuses for a moment now and then, a
             if time.monotonic() - refused_since > min(2.0, wait):   # sandbox always
-                raise trouble(error)
+                raise problem
         if time.monotonic() > until:
             raise BoardError("another program is changing the board (waited %.0f seconds)" % wait)
         time.sleep(0.01 + 0.03 * secrets.randbelow(100) / 100)

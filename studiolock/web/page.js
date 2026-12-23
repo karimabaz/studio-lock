@@ -4,7 +4,7 @@
 const KEY = location.hash.slice(1) || sessionStorage.getItem("key") || "";
 sessionStorage.setItem("key", KEY);
 history.replaceState(null, "", "/");                    // the key doesn't stay in the address
-const COLORS = ["#2bb3a9", "#f07b5a", "#8f87ee", "#5dbb85", "#6aa9e9", "#e68bc9", "#a9c24f", "#f08a9b"];
+const COLORS = ["#2bb3a9", "#f07b5a", "#8f87ee", "#5dbb85", "#6aa9e9", "#e68bc9", "#a9c24f", "#b83280"];
 const YES = "Studio Lock asks on your screen. Click Yes there.";
 const byId = id => document.getElementById(id);
 let grant = "", dragged = null, asking = false;         // grant: from the person's Yes, for as long as this page is open
@@ -80,7 +80,7 @@ function waits(one, place, all) {
   const made = row(one, make("span", "", "",
     button("↑", "Move up: " + one.job, () => move(one.name, all[place - 1].name), place === 0),
     button("↓", "Move down: " + one.job, () => move(all[place + 1].name, one.name), place === all.length - 1)),
-  make("p", one.why), make("p", "waiting " + time(one.minutes), "more"));
+  make("p", one.why + "."), make("p", "waiting " + time(one.minutes), "more"));
   made.draggable = true;
   made.ondragstart = () => { dragged = one.name; };
   made.ondragend = () => { dragged = null; };
