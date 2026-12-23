@@ -796,6 +796,25 @@ class Shown(Phones):
         self.assertEqual((phone_state.load()["on"], phone_state.load()["devices"]), (False, []))
         self.until(lambda: not self.is_open())
 
+    def test_a_yes_to_another_programs_box_gives_nobody_a_code(self):
+        """The person clicks "Pair a phone" while a box that another program asked for is open."""
+        shown, click, said = threading.Event(), threading.Event(), []
+
+        def box(question):
+            shown.set()
+            return click.wait(20)
+        ask, _ = self.serve_page()
+        with mock.patch.object(person, "says_yes", box):
+            other = threading.Thread(target=lambda: said.append(ask({"do": "phone", "what": "pair", "number": 1111})))
+            other.start()
+            self.assertTrue(shown.wait(10))
+            code, answer = ask({"do": "phone", "what": "pair", "number": 4821})
+            self.assertEqual((code, answer["error"]), (409, "Another program is asking. Click No in its box, then try again"))
+            click.set()
+            other.join(10)
+        self.assertEqual((said[0][0], phone_state.load()["on"]), (409, False))
+        self.assertEqual(ask({"do": "phone", "what": "pair", "number": 4821})[0], 200)      # and then at once
+
     def test_a_no_to_turn_on_changes_nothing(self):
         self.add_phone()
         phone_state.turn(False)

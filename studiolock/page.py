@@ -86,6 +86,7 @@ def _new_server(phones):
     server = Server(("127.0.0.1", 0), Handler)
     server.key, server.grants, server.used = secrets.token_urlsafe(24), set(), time.monotonic()
     server.question, server.emergency, server.quiet_until, server.timeout = threading.Lock(), threading.Lock(), 0.0, 5
+    server.two_want_a_code = False
     store.write_json(store.path("page.json"), dict(board.identity(os.getpid()), port=server.server_port, key=server.key,
                                                    root=serving.ROOT, phones=phones))
     return server
@@ -162,15 +163,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _person_agrees(self, question, *words):
         """True after a Yes; anything else is Refused. One question at a time, and a quiet minute after one that got no Yes:
-        but neither ever holds back the emergency stop."""
+        but neither ever holds back the emergency stop. When two ask for a phone's code at once neither gets one: the box
+        that is open may be another program's, and a Yes to it would let that one in."""
         emergency = question == "break"
         asking = self.server.emergency if emergency else self.server.question
         if not asking.acquire(blocking=False):
+            if question == "pair":
+                self.server.two_want_a_code = True
+                raise Refused(409, "Another program is asking. Click No in its box, then try again")
             raise Refused(409, "Studio Lock is asking already. Look for its box on your screen")
         try:
             if not emergency and time.monotonic() < self.server.quiet_until:
                 raise Refused(409, "not now: the last question got no Yes. Try again in a minute")
+            self.server.two_want_a_code = False
             answer = person.says_yes(person.QUESTIONS[question] % words)
+            if question == "pair" and self.server.two_want_a_code:
+                raise Refused(409, "two programs asked for a code at once, so neither gets one. Try again")
             if not answer:
                 self.server.quiet_until = max(self.server.quiet_until, 0 if emergency else
                                               time.monotonic() + QUIET_AFTER_NO_SECONDS)
