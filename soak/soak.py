@@ -656,6 +656,9 @@ def one_round(bench, jobs, number, lock, total):
              each={j: dict(gb=a["gb"], speed=a["speed"], waited=round(starts[j]["t"] - a["asked"], 1) if j in starts else None,
                            took=ends[j]["took"] if j in ends else None, standstill=ends[j]["longest_gap"] if j in ends else None,
                            code=a["returned"], reasons=a["reasons"][:12]) for j, a in asked.items()})
+    late = max([e["t"] for j, e in starts.items() if j in asked] or [begun])
+    between = [s["free"] for s in plain if begun + 1 <= s["t"] <= late - 1]
+    r["free_while_jobs_waited"] = round(statistics.mean(between), 1) if between else None
     r["clock"] = time.time() - now()                    # the history's times against these
     r["pause_times"] = [(h["time"], h["kind"], h.get("job")) for h in paused + resumed]
     seen = [e for e in events if e["what"] == "reading"]
@@ -1127,6 +1130,85 @@ def speed(options):
     return b.finish()
 
 
+# ================================================================ a full processor
+
+def job_busy(a):
+    """_busy NAME SECONDS PROCESSES FOLDER: keeps that many processes calculating."""
+    notes = Notes(os.path.join(a[3], "ev"), a[0])
+    notes.add("start", job=a[0])
+    end = "import time; e = time.time() + %s\nwhile time.time() < e: sum(range(10000))" % a[1]
+    for one in [subprocess.Popen([PY, "-c", end]) for _ in range(int(a[2]))]:
+        one.wait()
+    notes.add("end", job=a[0])
+    os._exit(0)
+
+
+def person(a):
+    """_person KIND FOLDER: a program of the person's own, at normal priority. calculate: how long the same work takes, again and
+    again; react: how late it wakes from a hundredth of a second of sleep; open: how long a small program takes to start."""
+    kind, notes = a[0], Notes(os.path.join(a[1], "ev"), "person-" + a[0])
+    while not os.path.exists(os.path.join(a[1], "watch-end")):
+        begun = now()
+        if kind == "calculate":
+            sum(n * n for n in range(1500000))
+        elif kind == "react":
+            time.sleep(0.01)
+        else:
+            subprocess.run([PY, "-I", "-S", "-c", "pass"], stdin=subprocess.DEVNULL)
+        notes.add(kind, took=round(now() - begun, 5))
+        time.sleep({"calculate": 0.05, "react": 0.04, "open": 1.0}[kind])
+
+
+def busy(options):
+    """Agents ask for processor-heavy jobs, one every 3 seconds, on a machine where the person works too."""
+    b = Bench("busy" if not options.bare else "busy-bare")
+    if not options.bare:
+        b.open_page()
+        b.sl("run", "--owner", "agent", "--job", "busy", "--", PY, ME, "_busy", "busya", "1", "4", b.folder)     # its size is known
+    people = [b.popen([PY, ME, "_person", kind, b.folder], stdout=subprocess.DEVNULL) for kind in ("calculate", "react", "open")]
+    time.sleep(3)
+    quiet = now()
+    time.sleep(30)
+    full, commands = now(), []
+    jobs = []
+    for n in range(24):
+        words = [] if options.bare else b.program + ["run", "--wait", "10", "--owner", "agent", "--job", "busy", "--"]
+        jobs.append(b.popen(words + [PY, ME, "_busy", "busy" + WORDS[n], "60", str(os.cpu_count()), b.folder],
+                            stdout=subprocess.DEVNULL))
+        time.sleep(3)
+        if not options.bare and n % 3 == 0:
+            begun = now()
+            b.sl("status")
+            commands.append(now() - begun)
+    done = now()
+    open(os.path.join(b.folder, "watch-end"), "w").close()
+    page = [t for t, _, _ in b.page_seen]
+    if not options.bare:
+        b.close_page()
+    events = b.events()
+    starts = sorted(e["t"] for e in events if e["what"] == "start" and e["t"] > full)
+    ends = sorted(e["t"] for e in events if e["what"] == "end" and e["t"] > full)
+    at_once = [sum(t <= x for t in starts) - sum(t <= x for t in ends) for x in (full + 15, full + 30, full + 45, done)]
+    r = b.result
+    r.update(started=len(starts), at_once_after_15_30_45_72_s=at_once)
+    for kind in ("calculate", "react", "open"):
+        parts = {}
+        for name, a, z in (("quiet", quiet, full), ("full", full + 15, done)):
+            took = sorted(e["took"] for e in events if e["what"] == kind and a <= e["t"] <= z)
+            parts[name] = dict(times=len(took), middle_ms=round(1000 * statistics.median(took), 1),
+                               p95_ms=round(1000 * took[int(0.95 * len(took))], 1), slowest_ms=round(1000 * took[-1], 1))
+        r[kind] = dict(parts, times_slower=round(parts["full"]["middle_ms"] / parts["quiet"]["middle_ms"], 2))
+    if page:
+        r["page_ms"] = dict(middle=round(1000 * statistics.median(page)), slowest=round(1000 * max(page)))
+        r["status_command_ms"] = dict(middle=round(1000 * statistics.median(commands)), slowest=round(1000 * max(commands)))
+    print(json.dumps(r, indent=1, default=str))
+    for child in jobs + people:
+        kill(child.pid)
+    for child in jobs:                                  # and what they started
+        child.wait()
+    return b.finish()
+
+
 # ================================================================ how much free memory wobbles by itself
 
 def wobble(options):
@@ -1188,14 +1270,16 @@ shutil.rmtree(folder, ignore_errors=True)
 # ================================================================
 
 if __name__ == "__main__":
-    inner = {"_mem": job_memory, "_short": job_short, "_user": job_user, "_watch": watcher, "_sl": observed}
+    inner = {"_mem": job_memory, "_short": job_short, "_user": job_user, "_watch": watcher, "_sl": observed,
+             "_busy": job_busy, "_person": person}
     if sys.argv[1:2] and sys.argv[1] in inner:
         sys.exit(inner[sys.argv[1]](sys.argv[2:]))
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    top.add_argument("what", choices=["overload", "nolock", "clash", "speed", "wobble"])
+    top.add_argument("what", choices=["overload", "nolock", "clash", "speed", "wobble", "busy"])
     top.add_argument("--ballast", type=float, default=0.0)
     top.add_argument("--seed", type=int, default=1)
     top.add_argument("--program", help="overload: another version of studio_lock.py to test in place of this one")
+    top.add_argument("--bare", action="store_true", help="busy: the same jobs with no Studio Lock")
     top.add_argument("--observe", action="store_true", help="overload: write down each reading Studio Lock takes and acts on")
     top.add_argument("--rounds", type=int, default=2)
     top.add_argument("--total", type=float, help="pretend the machine has this many GB (to try this script itself)")
@@ -1206,4 +1290,5 @@ if __name__ == "__main__":
     top.add_argument("--full")
     chosen = top.parse_args()
     sys.exit(overload(chosen) if chosen.what == "overload" else overload(chosen, False) if chosen.what == "nolock" else
-             Clash(chosen).go() if chosen.what == "clash" else wobble(chosen) if chosen.what == "wobble" else speed(chosen))
+             Clash(chosen).go() if chosen.what == "clash" else wobble(chosen) if chosen.what == "wobble" else
+             busy(chosen) if chosen.what == "busy" else speed(chosen))
