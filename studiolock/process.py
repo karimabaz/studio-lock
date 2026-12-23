@@ -55,8 +55,10 @@ def _look(pid):
         if WINDOWS:
             return windows.start_time(pid)
         if MAC:
-            os.kill(pid, 0)
-            return _mac_start_time(pid)
+            started = _mac_start_time(pid)
+            if started is None:
+                os.kill(pid, 0)                         # not a signal, only the question whether it is there
+            return started
         fields = _linux_fields(pid)
         return GONE if fields[0] == "Z" else int(fields[19])        # Z: ended, only not collected yet
     except (FileNotFoundError, ProcessLookupError, TypeError):
