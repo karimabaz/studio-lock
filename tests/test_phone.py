@@ -820,6 +820,19 @@ class Shown(Phones):
         self.assertEqual((said[0][0], phone_state.load()["on"]), (409, False))
         self.assertEqual(ask({"do": "phone", "what": "pair", "number": 4821})[0], 200)      # and then at once
 
+    def test_a_page_that_closes_ends_its_code_but_not_a_phone_that_uses_it(self):
+        ask, _ = self.serve_page()
+        close = lambda code: ask({"do": "phone", "what": "close", "code": code})        # noqa: E731
+        first, second = (ask({"do": "phone", "what": "pair", "number": 4821})[1]["code"] for _ in range(2))
+        close(first)
+        self.assertEqual(phone_state.load()["pairing"]["id"], second)
+        phone_state.use_code(second)
+        close(second)
+        self.assertTrue(phone_state.add_phone(second, "Pixel 8"))
+        third = ask({"do": "phone", "what": "pair", "number": 4821})[1]["code"]
+        close(third)
+        self.assertIsNone(phone_state.load()["pairing"])
+
     def test_a_no_to_turn_on_changes_nothing(self):
         self.add_phone()
         phone_state.turn(False)

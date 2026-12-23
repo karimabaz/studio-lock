@@ -358,8 +358,15 @@ device key     = HMAC-SHA256(person.key, "studio-lock phone link v1" 0x00 "devic
 
 `phones.json` (on or off, port, paired phones' ids and names, a pairing in progress) holds no secret and is signed with
 `person.key`; edited outside Studio Lock it is ignored and Phone link is off. If `person.key` is replaced, every phone
-must pair again. A program running as the same user that reads `person.key` could act as a phone, the same limit as the
-rest of Studio Lock: it protects from the network and from other users, not from the person's own programs.
+must pair again.
+
+**What no box can prevent.** Any program that runs as the person can turn Phone link on without a box and without a Yes:
+it reads `person.key` and signs a `phones.json` of its own, or puts an older one back. With that key it can also pair a
+phone, or act as one that is paired. So the box stops an agent that keeps to Studio Lock's page and commands, not a
+program that sets out to get around it. What that means: such a program already has the person's own rights on this
+computer and could open a port or send files anywhere without Studio Lock. Through Phone link it gains only what Phone
+link gives: the report, a stricter switch, a job's place in line. Phone link protects from the network and from other
+users of the computer, not from the person's own programs.
 
 Test vectors (person.key = 64 ASCII `0` characters, device id `00112233445566778899aabbccddeeff`, nonce = bytes
 0x00 to 0x0f, port 47823):

@@ -53,7 +53,7 @@ def page_asks(asked, agrees):
     elif what == "forget":
         phone_state.forget(str(asked.get("phone")))
     elif what == "close":
-        phone_state.close_code(asked.get("code"))
+        phone_state.close_code(asked.get("code"), unused_only=True)
     elif phone_server.why_not() or what not in ("on", "pair") or what == "pair" and type(number) is not int:
         raise ValueError(phone_server.why_not() or "that is no request of Studio Lock's page")
     elif what == "on":

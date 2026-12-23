@@ -31,9 +31,9 @@ function say(words) {
   say.timer = setTimeout(() => say(""), 6000);
 }
 
-async function call(path, body) {
+async function call(path, body, more) {
   const headers = { "X-Studio-Lock-Key": KEY, "X-Studio-Lock-Grant": grant };
-  const answer = await fetch(path, body ? { method: "POST", headers, body: JSON.stringify(body) } : { headers });
+  const answer = await fetch(path, body ? { method: "POST", headers, body: JSON.stringify(body), ...more } : { headers });
   const said = await answer.json();
   if (!answer.ok) throw new Error(said.error);
   return said;

@@ -49,3 +49,7 @@ function showPhones(link) {
     ...link.on ? [button("Turn off", "Turn Phone link off", () => phoneAct({ what: "off" }, ""))] :
       link.phones.length ? [button("Turn on", "Turn Phone link on", () => phoneAct({ what: "on" }, YES))] : []]);
 }
+
+addEventListener("pagehide", () => {                    // the tab closes: nobody sees the code any more
+  if (openCode) call("act", { do: "phone", what: "close", code: openCode }, { keepalive: true });
+});

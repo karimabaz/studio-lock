@@ -190,10 +190,11 @@ def use_code(code_id):
     return change(act)
 
 
-def close_code(code_id):
-    """End this code; a newer one stays."""
+def close_code(code_id, unused_only=False):
+    """End this code; a newer one stays. `unused_only`: one that a phone is using right now stays too."""
     def act(state):
-        if state["pairing"] and state["pairing"]["id"] == code_id:
+        code = state["pairing"]
+        if code and code["id"] == code_id and not (unused_only and code["used"]):
             state["pairing"] = None
     if os.path.lexists(file_path()):
         change(act)
