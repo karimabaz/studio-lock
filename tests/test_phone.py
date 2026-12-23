@@ -796,6 +796,14 @@ class Shown(Phones):
         self.assertEqual((phone_state.load()["on"], phone_state.load()["devices"]), (False, []))
         self.until(lambda: not self.is_open())
 
+    def test_a_no_to_turn_on_changes_nothing(self):
+        self.add_phone()
+        phone_state.turn(False)
+        ask, _ = self.serve_page()
+        self.answer = False
+        self.assertEqual(ask({"do": "phone", "what": "on"})[0], 403)
+        self.assertEqual((self.boxes, phone_state.load()["on"]), ([person.QUESTIONS["phone_on"]], False))
+
     def test_the_server_stays_while_a_phone_is_paired_and_ends_after_that(self):
         phone_state.open_code(self.port)
         phone = self.add_phone()
