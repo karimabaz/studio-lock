@@ -120,12 +120,14 @@ def _ask_windows(question):
     return None if answer == 0 else answer == 6
 
 
+MAC_BOX = ('on run argv\nset answer to display dialog (item 1 of argv) with title "Studio Lock" buttons {"No", "Yes"} '
+           'default button "No" giving up after %d\nreturn button returned of answer\nend run' % ANSWER_SECONDS)
+
+
 def _ask_mac(question):
     if os.environ.get("SSH_CONNECTION"):
         return None
-    script = ('on run words\nset answer to display dialog (item 1 of words) with title "Studio Lock" buttons {"No", "Yes"} '
-              'default button "No" giving up after %d\nreturn button returned of answer\nend run' % ANSWER_SECONDS)
-    done = _run(["/usr/bin/osascript", "-e", script, question])
+    done = _run(["/usr/bin/osascript", "-e", MAC_BOX, question])
     return done.stdout.strip() == b"Yes" if done.returncode == 0 else None
 
 

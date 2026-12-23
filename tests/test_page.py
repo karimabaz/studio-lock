@@ -3,6 +3,8 @@ import http.client
 import json
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -247,6 +249,12 @@ class Commands(OwnFolder):
             with mock.patch.object(page, "show") as show:
                 self.assertEqual(cli.main(words), 0)
             show.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == "darwin", "the Mac's own question box")
+    def test_the_macs_box_is_a_sound_script(self):
+        """Only translated, never run: no test opens a real box."""
+        done = subprocess.run(["/usr/bin/osacompile", "-o", self.path("box.scpt"), "-e", person.MAC_BOX], stderr=subprocess.PIPE)
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
 
     def test_a_typed_yes_counts_on_linux_only(self):
         """An agent can make a terminal of its own and type into it; Windows and the Mac always have a screen to ask on."""
