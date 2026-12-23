@@ -48,7 +48,7 @@ def is_running(pid, started=None):
     if now is not None:
         return started is None or now == started
     if WINDOWS:
-        return windows.is_running(pid)
+        return windows.is_running(pid, started)
     if not MAC:
         return False
     try:

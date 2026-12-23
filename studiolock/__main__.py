@@ -12,7 +12,8 @@ def start(place=""):
             from studiolock import studio_pc
             studio_pc.set_places()
             words = studio_pc.translate(words)
-        sys.exit(main(words))
+        code = main(words)
+        sys.exit(code - 2 ** 32 if code >= 2 ** 31 else code)       # Windows: a crash's code is too big for sys.exit as it is
     except KeyboardInterrupt:
         sys.exit(130)
     except BrokenPipeError:                             # whoever read this program's output has gone

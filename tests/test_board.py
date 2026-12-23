@@ -127,5 +127,23 @@ class Refused(OwnFolder):
             self.assertEqual(cli.main(["run", "--"] + python("raise SystemExit(4)")), 4)
 
 
+@unittest.skipUnless(os.name == "nt", "how Windows answers")
+class Windows(OwnFolder):
+    def test_only_a_clear_answer_makes_a_process_gone(self):
+        from studiolock import windows
+        now, before = windows.start_time(os.getpid()), windows._computer_started() - 1
+        self.assertGreater(now, windows._computer_started())
+        for error, started, runs in ((87, now, False), (87, None, False), (5, now, True), (5, None, True), (5, before, False),
+                                     (8, now, True), (8, before, True)):
+            with mock.patch.object(windows, "kernel32", mock.Mock(wraps=windows.kernel32, OpenProcess=lambda *asked: None)), \
+                    mock.patch.object(windows.ctypes, "get_last_error", lambda: error):
+                self.assertEqual(process.is_running(4321, started), runs, (error, started))
+
+    def test_an_exit_code_with_the_highest_bit_comes_through(self):
+        crash = python("import os; os._exit(-1073741819)")      # 0xC0000005, an access violation
+        self.assertEqual(subprocess.run(crash).returncode, 0xC0000005)
+        self.assertEqual(self.sl("run", "--", *crash)[0], 0xC0000005)
+
+
 if __name__ == "__main__":
     unittest.main()

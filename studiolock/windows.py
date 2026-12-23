@@ -6,13 +6,14 @@ import ntpath
 import os
 import re
 import shutil
+import time
 from ctypes import wintypes
 
 GB = 2.0 ** 30
 SUSPENDED, BELOW_NORMAL = 0x00000004, 0x00004000        # how a job's first process is created
 NO_WINDOW, NEW_GROUP, BREAKAWAY = 0x08000000, 0x00000200, 0x01000000
 QUERY, SUSPEND_RESUME, TERMINATE = 0x1000, 0x0800, 0x0001
-STILL_ACTIVE, ACCESS_DENIED, MORE_DATA = 259, 5, 234
+STILL_ACTIVE, ACCESS_DENIED, NO_SUCH_PROCESS, MORE_DATA = 259, 5, 87, 234
 KILL_ON_CLOSE, MAY_BREAK_AWAY = 0x2000, 0x1800          # limits of a job object
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -55,6 +56,7 @@ def _type(library, name, result, *arguments):
 
 
 _type(kernel32, "OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+_type(kernel32, "GetTickCount64", ctypes.c_ulonglong)
 _type(kernel32, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
 _type(kernel32, "GetExitCodeProcess", wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
 _type(kernel32, "GetProcessTimes", wintypes.BOOL, wintypes.HANDLE, *[ctypes.POINTER(ctypes.c_ulonglong)] * 4)
@@ -92,13 +94,22 @@ def _process(pid, access=QUERY):
 
 # ---------------------------------------------------------------- processes
 
-def is_running(pid):
-    """Is there a process with this id now? One that may not be opened exists: it belongs to someone else."""
+def is_running(pid, started=None):
+    """Does the process with this id, `started` then, still run? False only when Windows says so. One that may not be opened
+    exists, but it is another one when `started` is from before the computer started: the system has that id now."""
     with _process(pid) as handle:
         if not handle:
-            return ctypes.get_last_error() == ACCESS_DENIED
+            error = ctypes.get_last_error()
+            if error == ACCESS_DENIED and started is not None:
+                return started >= _computer_started()
+            return error != NO_SUCH_PROCESS
         code = wintypes.DWORD()
-        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == STILL_ACTIVE
+        return not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == STILL_ACTIVE
+
+
+def _computer_started():
+    """When this start-up of the computer began, counted as start_time() counts."""
+    return int((time.time() + 11644473600) * 10 ** 7) - kernel32.GetTickCount64() * 10 ** 4
 
 
 def start_time(pid):
