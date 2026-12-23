@@ -220,7 +220,8 @@ class Pairing(Phones):
         self.assertTrue(phone_state.load()["on"])
         self.until(host.is_listening)
         time.sleep(2)
-        self.assertTrue(self.refused(code))
+        with self.assertRaises(OSError):                # not even the handshake
+            self.connect(code)
         self.until(lambda: not host.is_listening())
         self.assertEqual((phone_state.load()["on"], phone_state.load()["devices"]), (False, []))
 
@@ -235,9 +236,12 @@ class Pairing(Phones):
     def test_a_phone_that_used_its_code_in_time_may_finish(self):
         host, _ = self.paired()
         with mock.patch.object(phone_state, "CODE_SECONDS", 2):
-            connection = self.connect(self.code())
+            code = self.code()
+        connection = self.connect(code)
         self.assertTrue(connection.ask("hello")["ok"])
         time.sleep(2.5)
+        with self.assertRaises(OSError):                # but nobody else
+            self.connect(code)
         self.assertTrue(connection.ask("pair", name="slow")["ok"])
 
     def test_sixteen_phones_at_most(self):
@@ -318,6 +322,25 @@ class Keys(Phones):
         self.assertTrue(self.refused(phone))
         self.assertTrue(stays.ask("ping")["ok"])
 
+    def test_a_watch_ends_too_when_the_report_does_not_change(self):
+        host, phone = self.paired()
+        connection = self.connect(phone)
+        with mock.patch.object(host.report, "now", lambda: ("same", {})):
+            connection.send({"op": "watch", "etag": "same", "seconds": 30})
+            time.sleep(0.5)
+            phone_state.forget(phone["id"])
+            self.assertEqual(connection.hear(5)["event"], "revoked")
+
+    def test_a_phone_that_never_pauses_hears_it_too(self):
+        host, phone = self.paired()
+        connection = self.connect(phone)
+        phone_state.forget(phone["id"])
+        for _ in range(30):                             # a request that comes a letter at a time
+            with contextlib.suppress(OSError):
+                connection.send(b"{")
+            time.sleep(0.1)
+        self.assertEqual(connection.hear(1)["event"], "revoked")
+
     def test_off_tells_the_phone_closes_the_port_and_keeps_the_pairing(self):
         host, phone = self.paired()
         connection = self.connect(phone)
@@ -375,6 +398,7 @@ class WhoMayCome(Phones):
         begun = time.monotonic()
         self.assertTrue(self.connect(phone).ask("ping")["ok"])
         self.assertLess(time.monotonic() - begun, 2)
+        held[0].settimeout(0.5)
         with contextlib.suppress(ConnectionResetError, ConnectionAbortedError):
             self.assertEqual(held[0].recv(1), b"")      # the oldest made room
         time.sleep(phone_server.HANDSHAKE_SECONDS + 1)
@@ -454,6 +478,13 @@ class WhoMayCome(Phones):
         self.assertTrue(self.connect(phone).ask("ping")["ok"])
         self.assertTrue(self.refused(tablet))
 
+    def test_an_address_that_waits_is_let_in_once_a_second_phone_shares_it(self):
+        door = phone_server.Door()
+        door._refused_until["10.0.0.1"] = time.monotonic() + 60
+        self.assertFalse(door.let_in(phone_server.Caller(mock.Mock(), "10.0.0.1"))[0])
+        door._phones_at["10.0.0.1"] = {"a", "b"}
+        self.assertTrue(door.let_in(phone_server.Caller(mock.Mock(), "10.0.0.1"))[0])
+
     def test_what_it_remembers_has_an_end(self):
         door = phone_server.Door()
         for number in range(phone_server.REMEMBERED + 50):
@@ -476,6 +507,7 @@ class WhoMayCome(Phones):
         self.assertEqual(answers, [self.port] * phone_server.PROBES_EACH + [None] * 3)
         host._finder = phone_server.Finder()
         code = self.code()                              # a code's secret finds nothing
+        self.until(lambda: code["identity"] in host._keys)
         self.assertIsNone(looks_for(self.port, code["key"], seconds=0.5))
 
 
@@ -488,7 +520,7 @@ class Messages(Phones):
             connection.send(line)
             said = connection.hear()
             self.assertEqual((said["ok"], said["error"]), (False, "bad_request"), line)
-        for op in ("priority", "_say_revoked", "run", "__init__", "pair"):
+        for op in ("priority", "say_revoked", "answer", "run", "__init__", "pair"):
             self.assertEqual(connection.ask(op)["error"], "unknown_op")
 
     def test_ids_come_back_only_when_they_are_sane(self):
