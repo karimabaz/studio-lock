@@ -8,7 +8,7 @@ import os
 import threading
 import time
 
-from . import __version__, board, person, phone_state, report, store, turns
+from . import __version__, board, jobs, person, phone_state, report, store, turns
 
 PROTOCOL = 1
 PAIR_SECONDS, IDLE_SECONDS, WATCH_SECONDS, SEND_SECONDS = 30, 120, 30, 10
@@ -29,8 +29,9 @@ class Report:
         with self._lock:
             if self._now is None or time.monotonic() - self._made >= REPORT_SECONDS:
                 document = _without_secrets(report.document())
-                lasting = dict(document, time=None, live=None,
-                               running=[dict(job, memory_now_gb=None) for job in document["running"]])
+                lasting = dict(document, time=None, live=None, graphics=None,
+                               running=[dict(job, memory_now_gb=None) for job in document["running"]],
+                               waiting=[dict(job, why=jobs.in_words(job["why"] or "")) for job in document["waiting"]])
                 etag = hashlib.sha256(json.dumps(lasting, sort_keys=True).encode()).hexdigest()[:16]
                 self._now, self._made = (etag, document), time.monotonic()
             return self._now

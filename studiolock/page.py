@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import secrets
+import socketserver
 import threading
 import time
 import webbrowser
@@ -51,6 +52,11 @@ class Server(http.server.ThreadingHTTPServer):
     """On Windows a port that may be used again can be taken by another program while this one listens on it."""
     allow_reuse_address = os.name != "nt"
 
+    def server_bind(self):
+        """As the class above does it, but without looking up this computer's own name: that takes some Macs half a minute."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
 
 def serve():
     """The server's whole life. One that can answer phones takes the place of one that can't."""
@@ -82,7 +88,7 @@ def _stays(server, phones):
     return time.monotonic() - server.used < CLOSES_AFTER_SECONDS
 
 
-def _new_server(phones):
+def _new_server(phones=False):
     server = Server(("127.0.0.1", 0), Handler)
     server.key, server.grants, server.used = secrets.token_urlsafe(24), set(), time.monotonic()
     server.question, server.emergency, server.quiet_until, server.timeout = threading.Lock(), threading.Lock(), 0.0, 5

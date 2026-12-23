@@ -128,7 +128,7 @@ class Keys(OwnFolder):
             now = board.load()
             now["holds"] = [dict(board.identity(os.getpid()), id="h", owner="x", type="other", job="x", resources=["thing"],
                                  started=store.now_text(), paused={"time": 0, "pids": []})]
-            now["queue"] = [dict(now["holds"][0], id="q", engine=turns.ENGINE, at=0.0, why="x")]
+            now["queue"] = [dict(now["holds"][0], id="q", engine=turns.ENGINE, at=0.0, mem_gb=1.0)]
             board.save(now)
         described = PROTOCOL.split("## The report")[1].split("What the full Studio Lock 4 sends")[0]
         for name, value in report.document().items():

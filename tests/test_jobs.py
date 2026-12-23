@@ -10,9 +10,9 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import NOTE, PROGRAM, PYTHON, SLEEP, SMALL_COMPUTER, OwnFolder, python
+from helpers import NOTE, PROGRAM, PYTHON, ROOT, SLEEP, SMALL_COMPUTER, OwnFolder, python
 
-from studiolock import board, jobs, person, process, store, tickets, turns
+from studiolock import board, jobs, machine, person, process, report, store, tickets, turns
 
 WINDOWS = os.name == "nt"
 GROW = """import sys, time
@@ -151,6 +151,76 @@ class Running(OwnFolder):
                 turns.take(ask)
             self.assertEqual(line(), wanted)
 
+    def test_a_line_where_nothing_happens_only_reads(self):
+        """However long it is, and though the reasons have new numbers at each look."""
+        room = jobs.ask_for("x", "runs", [], python("runs"))
+        self.assertTrue(turns.take(room))
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        asks = []
+        for length in (2, 10, 45):
+            while len(asks) < length:
+                asks.append(jobs.ask_for("x", str(len(asks)), ["phone"] if len(asks) % 2 else [], python(str(len(asks)))))
+                asks[-1]["mem_gb"] = 1e6
+                turns.take(asks[-1])
+            reading, reasons = turns.last_readings()[-1], set()
+            for look in range(4):
+                store.write_json(store.path("computer.json"), [dict(reading, time=time.time(), free=8.0 - look)])
+                with mock.patch.object(store, "write_text", side_effect=AssertionError("a look wrote")), \
+                        mock.patch.object(turns, "LOOK_SECONDS", 60.0), \
+                        mock.patch.object(board, "locked", side_effect=AssertionError("a look took the lock")):
+                    for ask in asks:
+                        self.assertIsNone(turns.take(ask))
+                reasons.add(asks[0]["why"])
+            self.assertEqual(len(reasons), 4)
+            waiting = report.document()["waiting"]
+            self.assertEqual([one["name"] for one in waiting], [ask["id"] for ask in asks])
+            self.assertIn("phone is in use by a claim", waiting[1]["why"])
+            self.assertIn("GB is free", waiting[0]["why"])
+
+    def test_who_still_waits_is_written_down_for_the_whole_line_at_once(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        asks = [jobs.ask_for("x", str(n), ["phone"], python(str(n))) for n in range(5)]
+        for ask in asks:
+            turns.take(ask)
+        now, long_ago = board.load(), "2020-01-01T00:00:00+00:00"
+        for one in now["queue"]:
+            one["seen"] = long_ago
+        board.save(now)
+        with mock.patch.object(board, "save", side_effect=board.save) as save:
+            for ask in asks:
+                turns.take(ask)
+        self.assertEqual(save.call_count, 1)
+        self.assertNotIn(long_ago, [one["seen"] for one in self.board()["queue"]])
+
+    def test_of_two_that_return_for_one_job_together_only_the_first_gets_its_old_place(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        gone, between, first, second = (jobs.ask_for("x", name, ["phone"], python(name)) for name in ("a", "b", "a", "a"))
+        turns.take(gone)
+        turns.take(between)
+        now = board.load()
+        now["queue"][0].update(pid=2 ** 22 + 5, pid_start=1)        # the agent that asked first has left
+        board.save(now)
+        locked, came = board.locked, []
+
+        def first_the_other(*words):                    # both have looked; the other one is quicker to the lock
+            if not came:
+                came.append(first)
+                turns.take(first)
+            return locked(*words)
+        with mock.patch.object(turns, "LOOK_SECONDS", 60.0), mock.patch.object(board, "locked", side_effect=first_the_other):
+            turns.take(second)
+        self.assertEqual([ask["id"] for ask in turns.waiting(board.load())], [first["id"], between["id"], second["id"]])
+
+    def test_a_busy_board_is_one_more_reason_to_wait(self):
+        busy, ask = board.BoardError("another program is changing the board"), jobs.ask_for("x", "x", [], python("pass"))
+        told = []
+        with mock.patch.object(turns, "take", side_effect=[busy, busy, "the booking"]):
+            self.assertEqual(jobs.wait_for_turn(ask, 60, told.append), "the booking")
+        self.assertEqual(told, [str(busy)])
+        for error, seconds in ((busy, 0), (board.BoardError("no", "access"), 60), (board.BoardError("full", "disk"), 60)):
+            with mock.patch.object(turns, "take", side_effect=error), self.assertRaises(board.BoardError):
+                jobs.wait_for_turn(ask, seconds)
+
     def test_a_port_somebody_else_listens_on_is_not_given_out(self):
         with socket.socket() as other:
             other.bind(("127.0.0.1", 0))
@@ -158,6 +228,31 @@ class Running(OwnFolder):
             code, out = self.sl("run", "port-%d" % other.getsockname()[1], "--wait", 0, "--", *python("pass"))
         self.assertEqual(code, 75)
         self.assertIn("outside Studio Lock", out)
+
+    def test_a_port_is_only_tried_by_the_holder_of_the_lock_and_not_by_everyone_every_time(self):
+        """On Windows trying a port takes it for a moment, and the job that just got it would find it in use."""
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            port = other.getsockname()[1]
+            asks = [jobs.ask_for("x", str(n), ["port-%d" % port], python(str(n))) for n in range(45)]
+            for ask in asks:
+                turns.take(ask)
+            os.remove(self.path("computer.json"))
+            turns.take()                                # a new reading, which says that the port is in use
+            with mock.patch.object(turns, "LOOK_SECONDS", 60.0), \
+                    mock.patch.object(machine, "port_in_use", side_effect=AssertionError("a look tried the port")), \
+                    mock.patch.object(board, "locked", side_effect=AssertionError("a look took the lock")):
+                for ask in asks:
+                    self.assertIsNone(turns.take(ask))
+                    self.assertIn("outside Studio Lock", ask["why"])
+                self.assertIn("outside Studio Lock", report.document()["waiting"][0]["why"])
+        os.remove(self.path("computer.json"))
+        in_use, tried_with = machine.port_in_use, []
+        with mock.patch.object(machine, "port_in_use", lambda number: tried_with.append(
+                os.path.exists(self.path("board.json.lock"))) or in_use(number)):
+            self.assertEqual([ask["job"] for ask in asks if turns.take(ask)], ["0"])
+        self.assertEqual(set(tried_with), {True})
 
 
 class Inside(OwnFolder):
@@ -203,6 +298,37 @@ class WhoDies(OwnFolder):
         self.until(lambda: not process.is_running(pid))
         self.assertTrue(self.free())
         self.assertEqual(self.history()[0]["outcome"], "lost")
+
+    def test_the_runner_dies_between_its_jobs_start_and_the_jobs_place_on_the_board(self):
+        """The job then never runs, or runs with its booking: never beside the next one that gets the phone."""
+        killed = """import os, signal, subprocess, sys, time
+sys.path.insert(0, sys.argv.pop(1))
+from studiolock import __main__, process, turns
+name, runner, taken = turns.name_process, os.getpid(), sys.argv.pop(1)
+def after_the_runner_was_killed(*words):
+    if os.name == "nt":
+        os._exit(9)
+    os.kill(runner, signal.SIGKILL)
+    while process.is_running(runner):
+        time.sleep(0.01)
+    if taken:
+        subprocess.run([sys.executable, *taken.split("|")], check=True, stdout=subprocess.DEVNULL)
+    name(*words)
+turns.name_process = after_the_runner_was_killed
+__main__.start()"""
+        job = "import sys, time; f = open(sys.argv[1], 'a', 1); f.write('in\\n'); time.sleep(1); f.write('out\\n')"
+        next_one = [PROGRAM, "run", "phone", "--wait", "1", "--"] + python(NOTE, self.path("log"), "next")
+        for taken in ("", "|".join(next_one[:-3] + ["import sys; open(sys.argv[1], 'a').write('next\\n')", self.path("log")])):
+            run = subprocess.Popen(python(killed, ROOT, taken, "run", "phone", "--", *python(job, self.path("log"))),
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.started.append(run)
+            run.wait(60)
+            self.assertEqual(self.sl(*next_one[1:])[0], 0)
+            run.stdout.read()                           # until the job, if there is one, has ended too
+            with open(self.path("log")) as file:
+                log = file.read().split()
+            os.remove(self.path("log"))
+            self.assertIn(log, (["next", "next"],) if taken and not WINDOWS else (["in", "out", "next"], ["next"]))
 
     def test_a_paused_job_whose_runner_died_goes_on(self):
         run = self.popen("run", "--job", "held", "--", *python(SLEEP, 2))
@@ -340,23 +466,13 @@ class Trouble(OwnFolder):
         with open(self.path("ran")) as file:
             self.assertEqual(file.read(), "x\n")
 
-    def test_a_job_the_board_missed_at_first_is_named_at_the_next_look(self):
-        locked, tries, on_board = board.locked, [], []
-
-        def busy_at_first(*more, **options):
-            tries.append(1)
-            if len(tries) == 1:
-                raise board.BoardError("busy")
-            return locked(*more, **options)
-
-        def started(child):
-            on_board.append(self.until(lambda: self.board()["holds"][0].get("job_pid"), 3) == child.pid)
-        command = python(SLEEP, 1)
+    def test_a_job_that_can_not_be_put_on_the_board_never_runs(self):
+        command = python(NOTE, self.path("ran"), "x")
         booking = jobs.wait_for_turn(jobs.ask_for("x", "job", ["phone"], command), 5)
-        with mock.patch.object(board, "locked", busy_at_first), mock.patch.object(jobs, "_pass_signals_on"):
-            jobs.run(booking, command, started=started)
-        self.assertEqual(on_board, [True])
-
+        with mock.patch.object(turns, "name_process", side_effect=board.BoardError("busy")), \
+                mock.patch.object(jobs, "_pass_signals_on"), self.assertRaises(jobs.NotNow):
+            jobs.run(booking, command)
+        self.assertEqual((os.path.exists(self.path("ran")), self.board()["holds"]), (False, []))
 
     def test_a_last_look_that_comes_late_does_not_bring_the_booking_back(self):
         take, looks, late = turns.take, [], []
@@ -437,7 +553,7 @@ class Tickets(OwnFolder):
 
     def test_nothing_kept_tells_the_command(self):
         """Neither its words nor a hash anyone could make of a guess."""
-        command = python("import sys; print(len(sys.argv[1]))", "pin-4711")
+        command = python("import sys; print(len(sys.argv[1]))", "pin-4711081547110815")
         self.sl("ticket", "status", self.ticket(*command), "--wait", 30)
         guess = hashlib.sha256(json.dumps([os.getcwd(), command]).encode()).hexdigest()
         kept = 0
@@ -446,7 +562,7 @@ class Tickets(OwnFolder):
                 with open(os.path.join(folder, name), "rb") as file:
                     text = file.read()
                 kept += 1
-                self.assertNotIn(b"4711", text, name)
+                self.assertNotIn(b"4711081547110815", text, name)
                 self.assertNotIn(guess[:20].encode(), text, name)
         self.assertGreater(kept, 4)
 
@@ -489,8 +605,9 @@ class Memory(OwnFolder):
         self.assertGreater(self.burst(8, 28, 0.01, 1, learned=(28, 0.01, 1)), 1.7)
         self.assertEqual(self.history("paused"), [])
 
-    def test_jobs_never_seen_before_do_not_start_together(self):
-        self.assertGreater(self.burst(6, 28, 0.01, 1), 1.7)
+    def test_jobs_never_seen_before_leave_enough_free(self):
+        """They count at 0.5 GB there and take 0.7."""
+        self.assertGreater(self.burst(6, 28, 0.01, 1), 0.6)
 
     def test_jobs_that_turn_out_far_bigger_are_paused_in_time_and_all_end(self):
         self.assertGreater(self.burst(8, 28, 0.2, 2, learned=(4, 0.01, 1)), 0.0)

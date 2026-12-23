@@ -198,9 +198,9 @@ Answer: `{"v":1,"id":<the request's id>,"ok":true, ...}` or
 | `reorder` | `move`, `before`: two waiting jobs' `name`s from `report.waiting[]` | nothing more: `move` now goes before `before` |
 
 Use `watch` in a loop for live updates: one open request at a time, a fresh `watch` as soon as one answers. The report
-is computed at most every 2 seconds for all phones together. `etag` ignores `time`, `live` (the processor and memory
-now) and each running job's `memory_now_gb`, so `watch` answers when something a person would notice changed; poll
-`report` every 10 to 30 seconds when the live numbers matter.
+is computed at most every 2 seconds for all phones together. `etag` ignores `time`, `live` and `graphics` (the
+processor and memory now), each running job's `memory_now_gb` and the numbers in a waiting job's `why`, so `watch`
+answers when something a person would notice changed; poll `report` every 10 to 30 seconds when the live numbers matter.
 
 Error codes: `bad_request` (not JSON, no op, wrong fields), `unknown_op`, `too_large` (a request line over 16 KB, and
 the connection then ends; or an answer that would be over 1 MiB, and it goes on), `slow_down` (see limits), `busy`
@@ -235,6 +235,7 @@ What this version sends:
 | `schema`, `studio_lock`, `time`, `host` | 1, the version, when it was made, the computer's network name |
 | `machine` | `id`, `name`, `cores`, `memory_gb`, `floor_gb` (memory that always stays free), and the older `keep_*` and `budget_*` |
 | `live` | `cpu_percent`, `free_memory_gb`, `commit_gb`, `commit_limit_gb`; `gpu_percent` is always `null` |
+| `graphics` | `kind`: `card` (one with memory of its own), `shared` (it uses the computer's memory), `unreadable` or `none`; `free_gb` and `total_gb` for a `card`, else `null`; `words`, a line for people, or `null` |
 | `booked` | `cores`, `memory_gb`, `gpu` of the jobs that run |
 | `mode`, `lockdown` | `mode`, `set`, `until`; `lockdown` is `null`, or `{"since": ...}` while the glass is broken (`since` may be `""`) |
 | `running[]` | `owner`, `project`, `job`, `type`, `resources`, `cpu`, `memory_gb`, `memory_now_gb`, `gpu`, `since`, `minutes`, `ticket`, `hold`; `paused` and `paused_why` while it is paused; `expected_minutes` is always `null` and `late_minutes` always 0 |
@@ -246,8 +247,8 @@ What this version sends:
 
 What the full Studio Lock 4 sends and this version doesn't, so a client may not find it:
 
-- at the top: `disk`, `graphics`, `guard`, `observe`, `observe_until`, `offers`, `presence`, `priorities`, `service`,
-  `settings`, `tickets`;
+- at the top: `disk`, `guard`, `observe`, `observe_until`, `offers`, `presence`, `priorities`, `service`, `settings`,
+  `tickets`; and its `graphics` holds other fields: `cards` (a list), `unified`, `graphics_stale`;
 - in `live`: `heat`, `memory_pressure`; in `machine`: `rules`, `v4_owners`; in `resources[].held_by`: `ai`;
 - in `running[]` and `waiting[]`: `agent`, `agent_version`, `ai`, `model`, `effort`, `effort_from`, `lane`, `ready_by`,
   `disk_gb`, `gpu_gb`, `gpu_card`, `gpu_shared`;

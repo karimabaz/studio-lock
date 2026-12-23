@@ -16,7 +16,7 @@ def runs(name="r", size=1.0, used=1.0, age=600.0, **more):
 
 
 def computer(free=30.0, **more):
-    return dict({"free": free, "cushion": 6.0, "processor_full": False, "committed": None, "limit": None, "card": None}, **more)
+    return dict({"free": free, "cushion": 6.0, "committed": None, "limit": None, "card": None}, **more)
 
 
 def decide(line, running=(), seen=None, taken=None, person="normal"):
@@ -34,14 +34,13 @@ class WhoStarts(unittest.TestCase):
 
     def test_first_match_wins_in_the_order_of_the_design(self):
         line = [ask("big", 100, waited=1800), ask("me", 9, ["phone"])]
-        full = computer(10, processor_full=True, committed=95, limit=100)
+        full = computer(10, committed=95, limit=100)
         taken = {"phone": "in use by x"}
         self.waits(decide(line, [runs()], full, taken, "glass")["me"], "broke the glass")
         self.waits(decide(line, [runs()], full, taken, "paused")["me"], "paused new jobs")
         self.waits(decide(line, [runs()], full, taken)["me"], "phone is in use by x")
         self.waits(decide(line, [runs()], full)["me"], "goes first: big")
-        self.waits(decide(line[1:], [runs()], full)["me"], "processor")
-        self.waits(decide(line[1:], [runs()], dict(full, processor_full=False))["me"], "95.0 of the 100.0 GB")
+        self.waits(decide(line[1:], [runs()], full)["me"], "95.0 of the 100.0 GB")
         self.waits(decide(line[1:], [runs()], computer(10))["me"], "Needs 9.0 GB of memory. 10.0 GB is free")
         self.starts(decide(line[1:], [runs()], computer(30))["me"])
 
@@ -68,7 +67,7 @@ class WhoStarts(unittest.TestCase):
         self.waits(answers["b"], "5.0 GB of it is kept")
 
     def test_alone_it_starts_whatever_its_size_but_not_past_the_commit_limit(self):
-        self.starts(decide([ask("a", 500)], [], computer(1, processor_full=True))["a"])
+        self.starts(decide([ask("a", 500)], [], computer(1))["a"])
         self.waits(decide([ask("a", 1)], [], computer(1, committed=93, limit=100))["a"], "promised")
 
     def test_a_job_that_waits_for_a_thing_holds_nobody_back(self):
@@ -154,17 +153,25 @@ class GraphicsCard(unittest.TestCase):
 
 
 class Sizes(unittest.TestCase):
-    def test_a_job_counts_at_the_highest_of_its_last_three_peaks_or_three_gb(self):
-        self.assertEqual(rules.size_of([9.0, 1.0, 2.5, 2.0]), 2.5)
-        self.assertEqual(rules.size_of([]), 3.0)
+    def test_a_job_counts_at_the_highest_of_its_last_three_peaks_or_at_what_the_computer_allows(self):
+        self.assertEqual(rules.size_of([9.0, 1.0, 2.5, 2.0], 16), 2.5)
+        self.assertEqual([rules.size_of([], gb) for gb in (None, 55.65, 24, 16, 8, 2)], [3, 3, 3, 2, 1, 0.5])
 
     def test_the_cushion_is_a_tenth_between_two_and_eight(self):
         self.assertEqual([rules.cushion(gb) for gb in (4, 16, 55.65, 64, 256)], [2, 2, 6, 7, 8])
 
 
 class LastResort(unittest.TestCase):
-    def act(self, running, free, commit=(None, None, None)):
-        return rules.last_resort(running, [{"free": f, "commit_left": c} for f, c in zip(free, commit)], 6.0)
+    def act(self, running, free, commit=(None, None, None), total=55.65):
+        return rules.last_resort(running, [{"free": f, "commit_left": c} for f, c in zip(free, commit)], total)
+
+    def test_what_counts_as_short_and_as_enough_on_each_size_of_computer(self):
+        for total, short, enough in ((4, 0.6, 1.1), (8, 1.2, 1.7), (16, 1.5, 2.0), (32, 1.5, 2.0), (55.65, 1.5, 3.0),
+                                     (128, 2.0, 4.0)):
+            self.assertEqual([round(gb, 2) for gb in rules.short_and_enough(total)], [short, enough], total)
+        jobs = [runs("a", grew=0.3), runs("b", grew=0.1)]
+        self.assertEqual(self.act(jobs, (2, 1.7, 1.45), total=16), ("pause", ["a"]))
+        self.assertIsNone(self.act(jobs, (2, 1.7, 1.55), total=16))
 
     def test_it_pauses_growing_jobs_fastest_first_and_leaves_one(self):
         jobs = [runs("a", grew=0.5), runs("b", grew=0.9), runs("c", grew=0.0)]
@@ -178,7 +185,7 @@ class LastResort(unittest.TestCase):
     def test_never_while_there_is_memory_or_it_does_not_fall_or_for_one_job(self):
         jobs = [runs("a", grew=0.5), runs("b", grew=0.9)]
         self.assertIsNone(self.act(jobs, (4, 3.5, 3)))
-        self.assertIsNone(self.act(jobs, (3, 1.3, 1.4)))
+        self.assertIsNone(self.act(jobs, (1.35, 1.3, 1.4)))
         self.assertIsNone(self.act(jobs[:1], (3, 2, 1.4)))
         self.assertIsNone(self.act([runs("a", grew=0.0), runs("b", grew=0.0)], (3, 2, 1.4)))
 
@@ -186,15 +193,31 @@ class LastResort(unittest.TestCase):
         self.assertEqual(self.act([runs("a", grew=2), runs("b", grew=2)], (16, 12, 8)), None)
         self.assertEqual(self.act([runs("a", grew=2), runs("b", grew=2.1)], (16, 12, 7.9)), ("pause", ["b"]))
 
+    def test_a_small_computer_acts_four_readings_ahead(self):
+        jobs = [runs("a", grew=0.5), runs("b", grew=0.4)]
+        self.assertEqual(self.act(jobs, (5.4, 4.4, 3.4), total=16), ("pause", ["a"]))
+        self.assertIsNone(self.act(jobs, (5.4, 4.4, 3.4), total=55.65))
+        self.assertIsNone(self.act(jobs, (6.4, 5.4, 4.4), total=16))
+
+    def test_when_memory_is_short_one_small_job_that_ends_hides_no_climb(self):
+        jobs = [runs("a", grew=0.3), runs("b", grew=0.1)]
+        self.assertEqual(self.act(jobs, (1.73, 1.86, 1.44), total=16), ("pause", ["a"]))
+        self.assertIsNone(self.act(jobs, (1.3, 1.2, 1.4), total=16))
+        self.assertIsNone(self.act(jobs, (3.73, 3.86, 3.44), total=16))
+
     def test_the_commit_limit_counts_too(self):
         jobs = [runs("a", grew=0.5), runs("b", grew=0.9)]
         self.assertEqual(self.act(jobs, (9, 9, 9), (3, 2, 1.4))[0], "pause")
 
     def test_it_resumes_the_oldest_when_memory_is_calm_or_two_minutes_passed_or_nothing_else_runs(self):
         held = [runs("new", paused=True, started=2), runs("old", paused=True, started=1)]
-        self.assertEqual(self.act(held + [runs("x")], (1, 3.2, 3.2)), ("resume", ["old"]))
+        self.assertEqual(self.act(held + [runs("x")], (3.1, 3.2, 3.2)), ("resume", ["old"]))
         self.assertIsNone(self.act(held + [runs("x")], (1, 2.5, 2.5)))
         self.assertIsNone(self.act(held + [runs("x")], (6, 5, 4)))
+        self.assertIsNone(self.act(held + [runs("x")], (6, 4, 4.1)))      # one small job ended while the others still grow
+        self.assertIsNone(self.act(held + [runs("x")], (9, 9, 9), (6, 4, 4.1)))
+        self.assertEqual(self.act(held + [runs("x")], (20, 19.95, 19.9), (30, 29.92, 29.95)), ("resume", ["old"]))
+        self.assertIsNone(self.act(held + [runs("x")], (20.3, 20.15, 20)))              # slow, but it does fall
         self.assertEqual(self.act([dict(held[1], paused_for=121), runs("x")], (1, 1, 1)), ("resume", ["old"]))
         self.assertEqual(self.act(held, (1, 1, 1)), ("resume", ["old"]))
 

@@ -1,8 +1,7 @@
-"""The computer right now: memory, the commit limit, the processor and a graphics card. Reads only, decides nothing."""
+"""The computer right now: memory, the commit limit, the processor and ports. Reads only, decides nothing."""
 import contextlib
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -35,8 +34,8 @@ def _linux_memory():
 
 
 def _mac_memory():
-    total = int(_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) / 2.0 ** 30
-    text = _output(["/usr/bin/vm_stat"])
+    total = int(output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) / 2.0 ** 30
+    text = output(["/usr/bin/vm_stat"])
     page = int(re.search(r"page size of (\d+)", text).group(1))
     pages = sum(int(re.search(r"Pages %s:\s+(\d+)" % kind, text).group(1)) for kind in
                 ("free", "inactive", "speculative"))
@@ -83,40 +82,8 @@ def port_in_use(port):
     return False
 
 
-def card():
-    """{free, total} in GB of the graphics card with memory of its own that has the most free, or None. Read through
-    nvidia-smi: a chip that shares the computer's memory needs no reading, the memory rule covers it."""
-    program = _nvidia_smi()
-    if not program:
-        return None
-    try:
-        rows = [line.split(",") for line in _output([program, "--query-gpu=memory.free,memory.total",
-                                                     "--format=csv,noheader,nounits"]).splitlines()]
-        cards = [{"free": float(free) / 1024, "total": float(total) / 1024} for free, total in rows]
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return max(cards, key=lambda one: one["free"]) if cards else None
-
-
-def card_memory_by_process():
-    """{process id: GB of graphics memory} on such a card."""
-    program, found = _nvidia_smi(), {}
-    if program:
-        try:
-            for line in _output([program, "--query-compute-apps=pid,used_memory",
-                                 "--format=csv,noheader,nounits"]).splitlines():
-                pid, mb = line.split(",")
-                found[int(pid)] = found.get(int(pid), 0.0) + float(mb) / 1024
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return {}
-    return found
-
-
-def _nvidia_smi():
-    return windows.find_program("nvidia-smi") if os.name == "nt" else shutil.which("nvidia-smi")
-
-
-def _output(command):
+def output(command):
+    """What a program of the system prints. Raises OSError or SubprocessError when it can't be asked or fails."""
     flags = {"creationflags": windows.NO_WINDOW} if os.name == "nt" else {}
     return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                           timeout=10, check=True, **flags).stdout.decode("utf-8", "replace")

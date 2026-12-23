@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import time
+import winreg
 from ctypes import wintypes
 
 GB = 2.0 ** 30
@@ -167,16 +168,26 @@ def terminate(pid):
 
 def job_object(name, process_handle):
     """A job object with this name, holding everything in it below normal priority, with the process put in. What it starts
-    stays inside, except a ticket's runner, which asks to leave. None when Windows refuses (it then runs outside one)."""
+    stays inside, except a ticket's runner, which asks to leave. Until let_outlive() it all ends when this program does. None
+    when Windows refuses (it then runs outside one)."""
     job = kernel32.CreateJobObjectW(None, name)
     if not job:
         return None
-    limits = ExtendedLimits(basic=BasicLimits(flags=PRIORITY_CLASS | BREAKAWAY_OK, priority=BELOW_NORMAL))
-    if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) or \
-            not kernel32.AssignProcessToJobObject(job, process_handle):
+    if not _limit(job, KILL_ON_CLOSE) or not kernel32.AssignProcessToJobObject(job, process_handle):
         kernel32.CloseHandle(job)
         return None
     return job
+
+
+def let_outlive(job):
+    """From now on what is in the job object goes on when this program ends."""
+    if job:
+        _limit(job)
+
+
+def _limit(job, more=0):
+    limits = ExtendedLimits(basic=BasicLimits(flags=PRIORITY_CLASS | BREAKAWAY_OK | more, priority=BELOW_NORMAL))
+    return kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
 
 
 def job_peak_gb(job):
@@ -232,6 +243,28 @@ def processor_times():
     if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
         return None
     return idle.value, kernel.value + user.value        # kernel time includes the idle time
+
+
+def graphics_names():
+    """The names of the graphics drivers in use, or that were."""
+    names, drivers = [], r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    for number in range(32):
+        with contextlib.suppress(OSError):
+            names.append(str(_registry(r"%s\%04d" % (drivers, number), "DriverDesc")))
+    return names
+
+
+def is_arm():
+    """Is the processor itself an Arm one? A Python made for the other kind isn't told so in its environment."""
+    try:
+        return _registry(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "PROCESSOR_ARCHITECTURE") == "ARM64"
+    except OSError:
+        return False
+
+
+def _registry(key, name):
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as opened:
+        return winreg.QueryValueEx(opened, name)[0]
 
 
 def open_append(path):

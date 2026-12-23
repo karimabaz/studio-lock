@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 
-from . import board, person, process, store, turns
+from . import board, machine, person, process, rules, store, turns
 
 WAIT_SECONDS = 30.0             # how long `run` and `claim` wait for their turn when nobody says how long
 LONGEST_WAIT_MINUTES = 60
@@ -28,13 +28,13 @@ def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=Fa
         raise ValueError("%r can't be the name of a thing: letters, numbers, dot, dash and underscore" % wrong)
     owner, job = store.clean_name(owner, 60), store.clean_name(job)
     keys = store.job_keys(owner, job, command)
-    before = store.peaks(keys)
+    before, computer = store.peaks(keys), (turns.last_readings() or [machine.memory()])[-1]
     claimed = {"for_process": board.identity(pid)} if pid else {}
     if pid and claimed["for_process"]["pid_start"] is None:
         raise ValueError("there is no process %d" % pid)
     return dict(board.identity(os.getpid()), id=uuid.uuid4().hex[:12], engine=turns.ENGINE, host=store.HOST,
                 owner=owner, app=owner, job=job, type="other", task_type="other", project=project(), via=via,
-                resources=names, cpu=1, mem_gb=0 if pid else turns.rules.size_of(before["memory"]), key=keys[0], keys=keys,
+                resources=names, cpu=1, mem_gb=0 if pid else rules.size_of(before["memory"], computer["total"]), key=keys[0], keys=keys,
                 gpu=bool(graphics or before["card"]), card=before["card"] or ("?" if graphics else None),
                 since=store.now_text(), at=time.time(), seen=None, **claimed)
 
@@ -56,27 +56,37 @@ def outer_job():
     outer = os.environ.get(INSIDE)
     if not outer:
         return None
-    with board.locked():
-        return next((hold for hold in board.load()["holds"] if hold["id"] == outer), None)
+    now = board.read()
+    if now is None:                                     # missing or damaged: only the holder of the lock mends it
+        with board.locked():
+            now = board.load()
+    return next((hold for hold in now["holds"] if hold["id"] == outer), None)
 
 
 def wait_for_turn(ask, seconds, tell=lambda why: None, given_up=lambda: False):
     """Stay in line until this job starts and return its booking. Raises NotNow after `seconds` (its place in line is kept
-    for a while) or once the person broke the glass. `tell` hears each new reason; `given_up` is asked between looks."""
+    for a while) or once the person broke the glass. `tell` hears each new reason; `given_up` is asked between looks. A busy
+    board is a reason to wait like any other: BoardError only when it can't be used at all, or is busy to the end."""
     until, told = time.monotonic() + seconds, None
     while True:
-        booking = turns.take(ask)
-        if booking:
-            return booking
-        if _in_words(ask["why"]) != told:
-            told = _in_words(ask["why"])
-            tell(ask["why"])
+        try:
+            booking = turns.take(ask)
+            if booking:
+                return booking
+            why = ask["why"]
+        except board.BoardError as error:
+            if error.kind != "busy" or time.monotonic() >= until:
+                raise
+            why = str(error)
+        if in_words(why) != told:
+            told = in_words(why)
+            tell(why)
         if time.monotonic() >= until or given_up() or person.switch()["mode"] == "glass":
-            raise NotNow(ask["why"])
+            raise NotNow(why)
         time.sleep(min(turns.LOOK_SECONDS, max(0.05, until - time.monotonic())))
 
 
-def _in_words(why):
+def in_words(why):
     """The reason without its numbers: a new number alone is no news."""
     return re.sub(r"\d+(\.\d+)?", "#", why)
 
@@ -85,11 +95,15 @@ def _in_words(why):
 
 def run(booking, command, output=None, started=lambda child: None):
     """Run a booked job's command and give its booking back. Returns the command's own exit code. `output`: a file
-    descriptor for what it prints, instead of this program's own. `started` hears of the job's process. Raises OSError or
-    ValueError only when the command was never started."""
+    descriptor for what it prints, instead of this program's own. `started` hears of the job's process. Raises OSError,
+    ValueError or NotNow only when the command was never started."""
     try:
         child = process.Child(command, turns.group_name(booking["id"]), dict(own_environment(), **{INSIDE: booking["id"]}),
-                              output)
+                              output, lambda pid, begun: turns.name_process(booking, pid, begun))
+    except process.HeldBack:
+        _give_back(booking, "failed to start")
+        raise NotNow("the person broke the glass: nothing starts until they restore it" if person.switch()["mode"] == "glass"
+                     else "the job could not be put on the board")
     except BaseException:
         _give_back(booking, "failed to start")
         raise
@@ -135,19 +149,12 @@ def run_inside(command):
 
 
 def _come_by(booking, ended):
-    """While the job runs: take part in looking after the computer, about once a second. The first look puts the job's own
-    process on the board, so the booking lives as long as the job even if this program dies."""
-    on_board = False
+    """While the job runs: take part in looking after the computer, about once a second."""
     while not ended.is_set():
-        try:
-            if not on_board or turns.due():
+        with contextlib.suppress(board.BoardError, OSError, ValueError):    # busy just now, or a full disk: the job goes on
+            if turns.due():
                 turns.take(hold=booking, wait=0.5, ended=ended)
-                if not on_board and person.switch()["mode"] == "glass":     # broken before anyone could see this job
-                    process.stop(turns.processes(booking))
-                on_board = True
-        except (board.BoardError, OSError, ValueError):
-            pass                                        # busy just now, or a full disk: the job goes on
-        ended.wait(turns.LOOK_SECONDS if on_board else 0.05)
+        ended.wait(turns.LOOK_SECONDS)
 
 
 def _pass_signals_on(child):

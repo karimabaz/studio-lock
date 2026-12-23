@@ -752,13 +752,19 @@ class WhatAPhoneMayDo(Phones):
             self.assertIn("etag", connection.ask("watch", etag="other", seconds=seconds))
 
     def test_what_is_used_right_now_is_no_news(self):
-        seen = dict(report.document(), running=[{"job": "x", "minutes": 1.0, "memory_now_gb": 1.0}])
+        seen = dict(report.document(), running=[{"job": "x", "minutes": 1.0, "memory_now_gb": 1.0}],
+                    waiting=[{"job": "y", "why": "it needs 3.0 GB and 2.1 GB is free"}])
         with mock.patch.object(phone_session, "REPORT_SECONDS", 0), \
                 mock.patch.object(report, "document", lambda: json.loads(json.dumps(seen))):
             made = phone_session.Report()
             etag = made.now()[0]
             seen["running"][0]["memory_now_gb"], seen["live"], seen["time"] = 2.0, {}, "later"
             self.assertEqual((made.now()[0], made.now()[1]["running"][0]["memory_now_gb"]), (etag, 2.0))
+            seen["waiting"][0]["why"], seen["graphics"] = "it needs 3.0 GB and 2.4 GB is free", {"free_gb": 7.0}
+            self.assertEqual((made.now()[0], made.now()[1]["waiting"][0]["why"][-14:]), (etag, "2.4 GB is free"))
+            seen["waiting"][0]["why"] = "the person paused new jobs"
+            self.assertNotEqual(made.now()[0], etag)
+            etag = made.now()[0]
             seen["running"][0]["minutes"] = 2.0
             self.assertNotEqual(made.now()[0], etag)
 
