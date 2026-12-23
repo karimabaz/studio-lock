@@ -19282,8 +19282,10 @@ def append_fd(p):
     if IS_WIN:
         try:
             return safe_append_fd(p, _win_append_fd)
-        except (ImportError, AttributeError, TypeError, ValueError):   # a Python whose ctypes doesn't work: the plain way,
-            pass                                        # since a log never breaks a job (a refusal, an OSError, stands)
+        except OSError:                                 # refused: that stands
+            raise
+        except Exception:                               # a Python whose ctypes doesn't work: the plain way, since a log
+            pass                                        # never breaks a job
     return safe_append_fd(p)
 
 

@@ -111,6 +111,18 @@ class Append(Base):
         self.assertEqual(len(sizes), 3)
         self.assertGreater(sizes[0], 200000)
 
+    def test_a_write_cut_short_is_finished(self):
+        """A disk that is nearly full may take only a part of the row at first."""
+        real, left = os.write, [7, 1]
+
+        def short(fd, data):
+            return real(fd, data[:left.pop(0)] if left else data)
+        with mock.patch.object(sl.os, "write", short):
+            sl.log_event("probe", n=1)
+        self.assertEqual(left, [])
+        sl.log_event("probe", n=2)
+        self.assertEqual(self.rows(sl.history_path()), [1, 2])
+
     def test_one_rotated_just_as_it_was_opened_takes_the_row_all_the_same(self):
         """The history that was looked at is gone and a new one is there: the row goes into the new one."""
         sl.log_event("probe", n=1)
@@ -130,14 +142,15 @@ class Append(Base):
         self.assertEqual(self.rows(sl.history_path()), [1, 2])
 
     def test_without_a_working_ctypes_the_row_is_written_the_plain_way(self):
-        for e in (ImportError("no _ctypes"), AttributeError("WinDLL"), TypeError("an integer is required")):
+        for e in (ImportError("no _ctypes"), AttributeError("WinDLL"), TypeError("an integer is required"),
+                  RuntimeError("anything else")):
             with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_append_fd", side_effect=e):
                 sl.append_row(sl.history_path(), '{"n": 1}')
-        self.assertEqual(self.rows(sl.history_path()), [1, 1, 1])
+        self.assertEqual(self.rows(sl.history_path()), [1] * 4)
         with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(
                 sl, "_win_append_fd", side_effect=PermissionError(13, "Permission denied")):
             self.assertRaises(PermissionError, sl.append_row, sl.history_path(), '{"n": 2}')   # a refusal stands
-        self.assertEqual(self.rows(sl.history_path()), [1, 1, 1])
+        self.assertEqual(self.rows(sl.history_path()), [1] * 4)
 
     @unittest.skipUnless(sl.IS_WIN, "Windows says it in its own way")
     def test_a_file_windows_refuses_is_a_permission_error_and_the_audit_line_goes_beside_the_board(self):
