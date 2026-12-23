@@ -5003,9 +5003,19 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
         else:
             gpu_why = bool(c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e)))
             shared = one_at_a_time(e.get("resources"), m) & set(names)
-            if e.get("gpu") and graphics_fit(b, dict(e, gpu_unknown=not e.get("gpu_gb")), lv)[0]:
-                mem_why = False                         # the graphics card keeps it, so memory is not held for it; but
-                gpu_why = bool(gpu_why or c["gpu"] and booked(b)[2])    # Studio Lock's graphics jobs let the card empty
+            if e.get("gpu"):
+                e2 = dict(e, gpu_unknown=not e.get("gpu_gb"))
+                kept = graphics_fit(b, e2, lv)[0]
+                if kept:                                # no memory is held for it while the graphics card keeps it
+                    mem_why = False
+                if c["gpu"] and not gpu_why:
+                    g = [h for h in b["holds"] if h.get("gpu")]
+                    if not kept:                        # it could start now: not if this one takes the card first
+                        mine = dict(c, owner="", job="", **graphics_fit(b, c, lv)[1])
+                        gpu_why = bool(graphics_fit(dict(b, holds=b["holds"] + [mine]), e2, lv)[0])
+                    elif g:                             # let the card empty only if that would let it start
+                        ours = sum(float(h.get("gpu_gb") or 0) for h in g)
+                        gpu_why = any(x["used_gb"] - ours <= x["total_gb"] / 2 for x in gpu_cards()["cards"])
         if mem_why or gpu_why or shared:
             said = ([room_words(r, c["mem_gb"], theirs)] if mem_why else []) + (
                 ["it needs the graphics card, which this job would take%s" % (
@@ -5083,7 +5093,8 @@ def planner_refusal(b, me, task_type, c, names, minutes, blocked, k, m, weigh=No
                          minutes_since(mine["since"]) or 0.0 if mine else 0.0, blocked, me_entry)]
         for i, q in enumerate(b["queue"]):
             age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
-            if not same(q, me) and age is not None and age < PLANNER_ACTIVE_MINUTES and q.get("lane") != "overnight":
+            if not same(q, me) and age is not None and age < PLANNER_ACTIVE_MINUTES and q.get("lane") != "overnight" \
+                    and not (q.get("gpu") and graphics_fit(b, dict(q, gpu_unknown=not q.get("gpu_gb")), {})[0]):
                 waiting.append(entry("q%d" % i, q["owner"], q["job"], q.get("type") or "other", q, q.get("resources"),
                                      q.get("expected_minutes"), minutes_since(q.get("since")) or 0.0,
                                      bool(q.get("waiting_on_purpose")), q))
@@ -22216,15 +22227,18 @@ def _kib(v):
 
 
 def learned_gpu(owner, task_type, job, cmd_key):
-    """(graphics GB, basis) from 3 or more runs that read a single card's use, or (None, None). Only from this command
-    or this job: one heavy test says nothing about the owner's other tests."""
+    """(graphics GB, basis) from 3 or more runs that read a single card's use, or (None, None). From the owner's other
+    jobs of this type only what half of them or more used: one heavy test doesn't make the others heavy."""
     learn = learned_stats().get("learn", {})
-    for key in learn_keys(owner, task_type, job, cmd_key)[:-1]:     # (the last one is all the owner's jobs of a type)
+    keys = learn_keys(owner, task_type, job, cmd_key)
+    for key in keys:
         if any(len(r) > 8 and r[8] for r in learn.get(key, [])[-10:]):
             return None, "multi"                        # it used several cards: it books all graphics
         got = [r[5] for r in learn.get(key, []) if len(r) > 5 and r[5] is not None][-10:]
         if len(got) >= 3:
-            return (math.ceil((quantile(got, 0.9) * 1.15 + 0.25) * 2) / 2 if max(got) >= 0.1 else 0.0,
+            others = key == keys[-1]
+            peak = quantile(got, 0.5 if others else 0.9)
+            return (math.ceil((peak * 1.15 + 0.25) * 2) / 2 if (peak if others else max(got)) >= 0.1 else 0.0,
                     "the learned graphics peak of %d runs" % len(got))
     return None, None
 

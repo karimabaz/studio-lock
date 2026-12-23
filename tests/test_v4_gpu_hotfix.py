@@ -113,6 +113,31 @@ class Graphics(Base):
             self.cards("nv0:8:5:Card")                      # only another program keeps it: nobody waits behind it
             self.assertNotIn("waiting behind", str(self.book("more shots")[1]))
 
+    def test_an_owner_whose_jobs_are_all_heavy_books_that_for_a_new_name(self):
+        for i in range(4):
+            self.heavy("full check %s" % "abcd"[i], 1, 5.0)
+        self.assertEqual(sl.job_cost(self.cfg, "a", "test", "another check", [])["gpu_gb"], 6.0)
+
+    def test_the_planner_holds_no_room_for_a_job_the_card_keeps(self):
+        self.cards("nv0:8:1.5:Card")
+        old = self.waiting("big", 45, 0.2, gpu=True, gpu_gb=6.0, mem_gb=12.0, wait_pid=os.getpid(),
+                           wait_pid_start=sl.pid_start(os.getpid()))
+        self.put([self.running("shots", gpu_card="nv0", gpu_gb=1.0)], [old])
+        with mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=28,gpu=5"}):
+            c = sl.job_cost(self.cfg, "a", "test", "plain", [], mem=10.0)
+            ok, why = sl.try_book(self.cfg, "a", "plain", 5, os.getpid(), "test", [], c, "run")
+        self.assertTrue(ok, why)
+
+    def test_a_newcomer_never_takes_the_card_from_a_big_job_that_could_start(self):
+        self.cards("nv0:8:1.5:Card")
+        self.put([], [self.waiting("big", 45, 1, gpu=True, gpu_gb=6.0, wait_pid=os.getpid(),
+                                   wait_pid_start=sl.pid_start(os.getpid()))])
+        with mock.patch.object(sl, "is_light", lambda c: False):
+            ok, why = self.book("shots")
+            self.assertFalse(ok)
+            self.assertIn("waiting behind", why)
+            self.assertTrue(self.book("plain", gpu=False)[0])
+
     # ---- A: no known size is a small booking, not the whole card
     def test_graphics_jobs_of_no_known_size_share_the_card(self):
         self.put()
