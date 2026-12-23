@@ -5003,6 +5003,9 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
         else:
             gpu_why = bool(c["gpu"] and e.get("gpu") and (gpu_exclusive(c) or gpu_exclusive(e)))
             shared = one_at_a_time(e.get("resources"), m) & set(names)
+            if e.get("gpu") and graphics_fit(b, dict(e, gpu_unknown=not e.get("gpu_gb")), lv)[0]:
+                mem_why = False                         # the graphics card keeps it, so memory is not held for it; but
+                gpu_why = bool(gpu_why or c["gpu"] and booked(b)[2])    # Studio Lock's graphics jobs let the card empty
         if mem_why or gpu_why or shared:
             said = ([room_words(r, c["mem_gb"], theirs)] if mem_why else []) + (
                 ["it needs the graphics card, which this job would take%s" % (
@@ -22213,9 +22216,10 @@ def _kib(v):
 
 
 def learned_gpu(owner, task_type, job, cmd_key):
-    """(graphics GB, basis) from 3 or more runs that read a single card's use, or (None, None)."""
+    """(graphics GB, basis) from 3 or more runs that read a single card's use, or (None, None). Only from this command
+    or this job: one heavy test says nothing about the owner's other tests."""
     learn = learned_stats().get("learn", {})
-    for key in learn_keys(owner, task_type, job, cmd_key):
+    for key in learn_keys(owner, task_type, job, cmd_key)[:-1]:     # (the last one is all the owner's jobs of a type)
         if any(len(r) > 8 and r[8] for r in learn.get(key, [])[-10:]):
             return None, "multi"                        # it used several cards: it books all graphics
         got = [r[5] for r in learn.get(key, []) if len(r) > 5 and r[5] is not None][-10:]
@@ -22271,6 +22275,9 @@ def graphics_fit(b, c, lv, v4=True):
             why = why or taken(next(h for h in mine if h.get("gpu_whole")))
             continue
         booked, keep = sum(float(h.get("gpu_gb") or 0) for h in mine), gpu_keep(card)
+        if not mine and card["used_gb"] <= card["total_gb"] / 2:
+            best = best or card                         # alone on the card, as a job of no known size: what the desktop
+            continue                                    # always uses must never keep a big job waiting for good
         if booked + need <= card["total_gb"] - keep and card["total_gb"] - card["used_gb"] - need >= keep:
             best = best or card
         else:

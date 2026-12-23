@@ -71,6 +71,48 @@ class Graphics(Base):
         c = sl.job_cost(self.cfg, "a", "build", "bake", [])
         self.assertEqual((c["gpu"], c["gpu_gb"]), (True, 4.0))
 
+    # ---- E: one heavy test never makes the owner's other tests heavy, and a big job is never locked out for good
+    def heavy(self, job, n=1, gb=6.0):
+        for _ in range(n):
+            sl.log_event("released", owner="a", type="test", job=job, job_key=job, held_minutes=4, peak_mem_gb=2,
+                         avg_cores=1, gpu_max=5, gpu_mem_gb=gb)
+
+    def test_one_heavy_test_says_nothing_about_the_owners_other_tests(self):
+        self.heavy("full check")
+        self.heavy("story check", 2, 0.0)
+        c = sl.job_cost(self.cfg, "a", "test", "map check", [])
+        self.assertEqual((c["gpu"], c.get("gpu_gb")), (False, None))
+        self.heavy("full check", 2)                         # its own three runs still count
+        self.assertEqual(sl.job_cost(self.cfg, "a", "test", "full check", [])["gpu_gb"], 7.5)
+
+    def test_what_the_desktop_uses_never_locks_a_big_job_out(self):
+        self.cards("nv0:8:1.5:Card")                        # 7.5 GB can never fit beside 1.5 GB on an 8 GB card
+        self.heavy("full check", 3)
+        self.put()
+        ok, h = self.book("full check")
+        self.assertTrue(ok, h)
+        self.assertEqual(h["gpu_gb"], 7.5)
+        self.assertFalse(self.book("shots")[0])             # its booking still keeps the card from filling
+        self.cards("nv0:8:5:Card")                          # another program really uses the card: it waits
+        self.put()
+        ok, why = self.book("full check")
+        self.assertFalse(ok)
+        self.assertIn("not enough graphics memory", why)
+
+    def test_a_job_waiting_for_the_card_holds_no_memory_back(self):
+        self.cards("nv0:8:1.5:Card")
+        old = self.waiting("big", 45, 1, gpu=True, gpu_gb=6.0, mem_gb=500.0, wait_pid=os.getpid(),
+                           wait_pid_start=sl.pid_start(os.getpid()))
+        self.put([self.running("shots", gpu_card="nv0", gpu_gb=1.0)], [old])
+        with mock.patch.object(sl, "is_light", lambda c: False):
+            self.assertTrue(self.book("plain", gpu=False)[0])
+            ok, why = self.book("more shots")               # graphics jobs let the card empty for it
+            self.assertFalse(ok)
+            self.assertIn("waiting behind", why)
+            self.put([], [dict(old)])
+            self.cards("nv0:8:5:Card")                      # only another program keeps it: nobody waits behind it
+            self.assertNotIn("waiting behind", str(self.book("more shots")[1]))
+
     # ---- A: no known size is a small booking, not the whole card
     def test_graphics_jobs_of_no_known_size_share_the_card(self):
         self.put()
