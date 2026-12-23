@@ -968,6 +968,13 @@ class AlwaysThere(Phones):
             self.end_server()
             self.until(lambda: not serving.running() and not self.is_open())
 
+    def test_a_job_that_waits_brings_it_back_too(self):
+        self.add_phone()
+        person.set_switch("paused")
+        waits = self.popen("run", "--wait", 1, "--", *python("pass"), program=PHONE_HERE)
+        self.until(self.is_open)
+        self.assertIsNone(waits.poll())
+
     def test_no_job_starts_it_without_a_paired_phone(self):
         def nothing():
             self.job()

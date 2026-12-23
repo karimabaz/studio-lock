@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-from . import __version__, board, jobs, person, report, serving, store, tickets
+from . import __version__, board, jobs, person, report, store, tickets
 
 BUSY, NO_ACCESS = 75, 77
 GUIDE = """Studio Lock: several AI agents share one computer without clashing over it or bringing it to a halt.
@@ -28,8 +28,6 @@ def main(argv):
             stream.reconfigure(errors="replace")
     cut = argv.index("--") if "--" in argv else len(argv)
     options, command = parser().parse_args(_without_pausable(argv[:cut])), argv[cut + 1:]
-    if options.name in ("run", "start"):
-        serving.keep_for_phones()
     try:
         return options.act(options, command) or 0
     except jobs.NotNow as error:
@@ -181,14 +179,23 @@ def run(options, command):
     ask = _ask(options, command)
     if outer:                                           # it already has its room: only the new things are asked for
         ask.update(inside=True, resources=sorted(extra), around=around)
+
+    def tell(why):
+        say(options, "waiting: %s." % why, state="waiting")
+        _keep_for_phones()
     try:
-        booking = jobs.wait_for_turn(ask, 0 if options.ticket else _seconds(options),
-                                     lambda why: say(options, "waiting: %s." % why, state="waiting"))
+        booking = jobs.wait_for_turn(ask, 0 if options.ticket else _seconds(options), tell)
     except jobs.NotNow:
         if not options.ticket:
             raise
         return start(options, command) or BUSY
-    return _started(options, command, lambda: jobs.run(booking, command))
+    return _started(options, command, lambda: jobs.run(booking, command, started=_keep_for_phones))
+
+
+def _keep_for_phones(child=None):
+    """See to it that paired phones find this computer. Only while a job runs or waits, so that it costs none of them time."""
+    from . import serving
+    serving.keep_for_phones()
 
 
 def _started(options, command, act):
@@ -207,6 +214,7 @@ def _need(command, options):
 def start(options, command):
     _need(command, options)
     made, new = tickets.start(_ask(options, command, "ticket"), command)
+    _keep_for_phones()
     again = "studio_lock ticket status %s --wait" % made["id"]
     if new and made["state"] == "lost":
         say(options, "the job is not in line: %s. Nothing ran. Use `studio_lock run -- ...` instead." % made["why"],

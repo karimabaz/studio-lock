@@ -41,8 +41,8 @@ def is_replaced(root):
 
 def keep_for_phones():
     """A paired phone finds this computer whenever it is on: when the server isn't there, after a restart for example, the
-    next job starts it. A look at a few small files; the job never waits for it and never hears of trouble. Not from inside
-    a job: the server would be one of its processes."""
+    next job starts it. A look at a few small files, while the job runs already; it never hears of trouble. Not from inside a
+    job: the server would be one of its processes."""
     if sys.version_info < (3, 13) or os.environ.get(jobs.INSIDE):
         return
     with contextlib.suppress(Exception):
