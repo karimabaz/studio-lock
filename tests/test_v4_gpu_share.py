@@ -100,14 +100,19 @@ class Share(GraphicsBase):
         self.assertFalse(self.book("known", intake={"gpu_mem_gb": 8.0})[0])
 
     # ---- B: the booking follows what the job really uses
-    def test_an_idle_guess_shrinks_after_two_minutes(self):
+    def test_a_guess_becomes_what_was_measured(self):
         self.put([self.running("model", gpu_card="nv0", gpu_gb=18.0, gpu_guess="ai")])
         s = self.sampler("model")
         self.assertEqual(self.read(s, 0)["gpu_gb"], 18.0)
         self.assertEqual(self.read(s, 0, 1)["gpu_gb"], 18.0)        # one minute: too early
         self.assertFalse(self.book("known", intake={"gpu_mem_gb": 8.0})[0])
-        self.assertEqual(self.read(s, 0, 2.1)["gpu_gb"], 0.5)
+        self.assertEqual(self.read(s, 0, 9)["gpu_gb"], 18.0)        # still at nothing: it may be slow to load
+        self.assertEqual(self.read(s, 0, 10.1)["gpu_gb"], 0.5)
         self.assertTrue(self.book("known", intake={"gpu_mem_gb": 8.0})[0])
+        self.put([self.running("model", gpu_card="nv0", gpu_gb=18.0, gpu_guess="ai")])
+        s = self.sampler("model")
+        self.read(s, 3.0)
+        self.assertEqual(self.read(s, 3.0, 2.1)["gpu_gb"], 4.0)     # it loaded and stood still for 2 minutes
 
     def test_use_that_grows_later_raises_the_booking(self):
         self.put([self.running("model", gpu_card="nv0", gpu_gb=0.5)])
@@ -124,7 +129,7 @@ class Share(GraphicsBase):
         s = self.sampler("client", gpu_used0=1.0)
         self.read(s, 0)
         self.cards("nv0:24:15:Card")                                # the card fills; its own processes show nothing
-        h = self.read(s, 0, 2.1)
+        h = self.read(s, 0, 10.1)
         self.assertEqual((h["gpu_gb"], h.get("gpu_seen")), (18.0, None))
         self.assertTrue(s.gpu_doubt)
         self.heavy("server job", 3, 0.0)
@@ -210,7 +215,7 @@ class Share(GraphicsBase):
         ok, h = self.ask()
         self.assertTrue(ok, h)
 
-    def test_a_big_job_waiting_for_a_phone_or_memory_leaves_the_card(self):
+    def test_a_big_job_waiting_for_a_phone_leaves_the_card(self):
         phone = self.running("tap", gpu=False, resources=["phone"])
         self.put([phone], [self.big(resources=["phone"])])
         ok, h = self.ask()
@@ -219,8 +224,42 @@ class Share(GraphicsBase):
         self.assertTrue(self.ask()[0])                              # 18 and 1 fit together
         self.put([phone], [self.big(gpu_gb=21.0)])
         self.assertFalse(self.ask()[0])
-        self.put([phone], [self.big(gpu_gb=21.0, mem_gb=50.0)])     # it waits for memory: only memory is held for it
-        self.assertNotIn("graphics", self.ask()[1])
+
+    def test_a_job_that_needs_the_card_and_much_memory_gets_both_in_turn(self):
+        """Neither is given away for good while it waits for the other (the review of Dec 23: it never started)."""
+        t0, at, run = sl.now(), [0], []
+        self.put([], [self.big(minutes=0, seen=0)])
+
+        def ask(job, dur, mem, gb):
+            c = dict(sl.job_cost(self.cfg, job[0], "test", job, [], mem=mem, gpu=bool(gb)), **(
+                {"gpu_gb": gb} if gb else {}))
+            free = 40.0 - sum(x[2] for x in run)
+            with mock.patch.dict(os.environ, {
+                    "STUDIO_LOCK_FAKE_GPU": "nv0:24:%s:Card" % (1 + sum(x[3] for x in run)),
+                    "STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=%s,gpu=0" % free}):
+                ok, h = sl.try_book(self.cfg, job[0], job, dur, os.getpid(), "test", [], c, "run", blocked=True)
+            if ok:
+                run.append((h["id"], at[0] + dur, mem, gb))
+            return ok
+        with mock.patch.object(sl, "now", lambda: t0 + datetime.timedelta(minutes=at[0])), \
+                mock.patch.object(sl, "memory_fall", lambda now: 0.0), \
+                mock.patch.object(sl, "awake_minutes_since", lambda t, clock=None: sl.minutes_since(t)):
+            for at[0] in range(0, 180):
+                gone = {x[0] for x in run if x[1] <= at[0]}
+                run[:] = [x for x in run if x[0] not in gone]
+                b = sl.load_board()
+                sl.write_json(os.path.join(self.home, "board.json"), dict(
+                    b, holds=[dict(h, mem_now_gb=h["mem_gb"], gpu_seen=h.get("gpu_gb")) for h in b["holds"]
+                              if h["id"] not in gone]))
+                if at[0] % 2 == 0:
+                    ask("small %d" % at[0], 10, 1.0, 2.0)
+                if at[0] % 3 == 0:
+                    ask("plain %d" % at[0], 9, 8.0, 0)
+                if ask("big", 20, 20.0, 18.0):
+                    break
+            else:
+                self.fail("the big job never started in 3 hours")
+        self.assertLessEqual(at[0], 90)
 
     def test_an_agent_that_asks_every_20_minutes_gets_a_contested_device(self):
         self.put()
@@ -239,6 +278,7 @@ class Share(GraphicsBase):
         self.assertLessEqual(at[0], 85)
         self.assertTrue(sl.waiter_gone(self.waiting("j", 90, 31, ask_gap=20)))
         self.assertFalse(sl.waiter_gone(self.waiting("j", 90, 29, ask_gap=20)))
+        self.assertTrue(sl.waiter_gone(self.waiting("j", 90, 31, ask_gap=50)))      # one long gap never idles a device
 
     def test_a_job_too_big_for_the_free_card_waits_for_the_card_it_fits(self):
         self.cards("nv0:24:12:A,nv1:8:0:B")
@@ -277,10 +317,13 @@ class Share(GraphicsBase):
             c = sl.job_cost(self.cfg, "a", "ai", "chat", [], gpu=True)
             ok, h = sl.try_book(self.cfg, "a", "chat", 5, os.getpid(), "ai", [], c, "run")
             self.assertTrue(ok, h)
-            self.assertEqual((h["gpu_gb"], h["mem_gb"], h.get("gpu_over_gb")), (14.5, mem, 6.5 if mem > 6 else None))
+            self.assertEqual((h["gpu_gb"], h["mem_gb"], h["gpu_over_gb"]), (14.5, mem, mem - 6.0))
         now = dict(h, started=ago(9), mem_now_gb=4.0, cost_source="measured")
-        self.assertEqual(sl.memory_coming({"holds": [now]})[0][2], 8.5)     # nothing of it on the chip yet
-        self.assertEqual(sl.memory_coming({"holds": [dict(now, gpu_seen=14.5)]})[0][2], 2.0)    # all of it is there
+        self.assertEqual(sl.memory_coming({"holds": [now]})[0][2], 2.0)     # its own memory
+        self.assertEqual(sl.gpu_to_come({"holds": [now]}), 6.5)             # its graphics: 8 of 14.5 GB fit the chip
+        self.assertEqual(sl.gpu_to_come({"holds": [dict(now, gpu_seen=14.5)]}), 0.0)    # all of it is there
+        self.assertEqual(sl.gpu_to_come({"holds": [dict(now, started=ago(11))]}), 0.0)
+        self.assertEqual(sl.gpu_to_come({"holds": [dict(now, gpu_in_mem=True)]}), 0.0)  # Windows: in its own memory
 
     def test_the_driver_says_whether_a_linux_amd_card_is_built_in(self):
         if os.name == "nt":
@@ -362,8 +405,11 @@ class Share(GraphicsBase):
                     "encoders": 1}
         with mock.patch.object(sl, "_fake_gpu", fake), mock.patch.object(sl, "BoardLock", Lock):
             ok, got = self.book("plain", gpu=False)
-        self.assertTrue(ok, got)
-        self.assertEqual(reads, [False])
+            self.assertTrue(ok, got)
+            self.assertEqual(reads, [False])
+            self.put([], [self.waiting("q", 5, 0.1, resources=["encoder"])])    # an encoder job waits
+            self.book("plain two", gpu=False)
+        self.assertEqual(reads, [False, False])
         self.assertIs(sl.gpu_cards, real)
 
     def test_a_plan_on_a_slow_computer_keeps_the_best_order_found_in_time(self):

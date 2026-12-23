@@ -4757,6 +4757,9 @@ WAITER_GONE_MINUTES = 5         # a waiter whose process ended keeps its turn th
 ASKER_GONE_MINUTES = 15         # an agent that asks now and then, with nothing waiting for it, keeps it this long
 
 
+ASKER_SLOW_MINUTES = 30         # and one whose asks are further apart at most this long: a device never idles for hours
+
+
 def waiter_gone(q):
     """A job that nothing waits for (its waiting process ended, or its agent asked once and has neither that nor a
     ticket) and that hasn't asked again for a while: it no longer holds others back (its entry is forgotten
@@ -4765,7 +4768,8 @@ def waiter_gone(q):
         return False
     age = awake_minutes_since(q.get("seen"), q.get("seen_clock"))
     if not q.get("wait_pid"):                           # one that asks every 20 minutes keeps its turn between asks
-        return age is None or age >= max(ASKER_GONE_MINUTES, 1.5 * (_num(q.get("ask_gap")) or 0.0))
+        return age is None or age >= max(ASKER_GONE_MINUTES, min(ASKER_SLOW_MINUTES, 1.5 * (_num(q.get("ask_gap"))
+                                                                                            or 0.0)))
     return (age is None or age >= WAITER_GONE_MINUTES) and bool(proc_gone(q["wait_pid"], q.get("wait_pid_start")))
 
 
@@ -4864,12 +4868,36 @@ def memory_coming(b, beside=None, me=None):
             continue
         gb = (counted_mem(h, beside, me) if h.get("cost_source") == "measured" else
               min(counted_mem(h, beside, me), expect)) - float(h["mem_now_gb"])
-        over = _num(h.get("gpu_over_gb"))               # graphics booked in the computer's memory that the job's own
-        if over:                                        # memory never shows (Linux): what is there already isn't to come
-            gb -= max(0.0, min(over, (_num(h.get("gpu_seen")) or 0.0) - (_num(h.get("gpu_gb")) or 0.0) + over))
+        if not h.get("gpu_in_mem"):                     # its graphics is gpu_to_come's, never counted twice
+            gb -= _num(h.get("gpu_over_gb")) or 0.0
         if gb > 0.05:
             out.append((h.get("owner"), h.get("job"), round(gb, 2)))
     return out
+
+
+def gpu_loading(h):
+    """Does this running job on a built-in chip still have graphics memory to take? For its first GPU_SLOW_MINUTES."""
+    return h.get("gpu_in_mem") is not None and (minutes_since(h.get("started")) or 0.0) < GPU_SLOW_MINUTES
+
+
+def gpu_to_come(b):
+    """GB of the computer's memory that graphics jobs on a built-in chip booked and haven't taken yet: what is left of
+    their graphics bookings once the free rest of the chip's own part is full. A job whose own memory was measured
+    before has its graphics in that (gpu_in_mem): it only takes its share of the chip's part here. What job_fresh
+    already counts isn't counted again."""
+    holds = [h for h in b["holds"] if gpu_loading(h)]
+    card = next((x for x in gpu_cards()["cards"] if x.get("apu")), None) if holds else None
+    if not card:
+        return 0.0
+    left, others, counted = max(0.0, card["total_gb"] - card["used_gb"]), 0.0, 0.0
+    for h in holds:
+        gb = max(0.0, (_num(h.get("gpu_gb")) or 0.0) - (_num(h.get("gpu_seen")) or 0.0))
+        if h["gpu_in_mem"]:
+            left = max(0.0, left - gb)
+        else:
+            others += gb
+            counted += min(gb, _num(h.get("gpu_over_gb")) or 0.0) if job_fresh(h) else 0.0
+    return max(0.0, others - left - counted)
 
 
 def memory_room(m, lv, b, beside=None, me=None):
@@ -4891,10 +4919,11 @@ def memory_room(m, lv, b, beside=None, me=None):
     # two peak at once. Jobs that just started have shown little yet, so each counts at its booking (summed) while
     # job_fresh says so: four starting at once must not all be let in on the same free memory.
     fresh_gb, settled_gb = sum(x[2] for x in fresh), max([x[2] for x in coming] or [0.0])
-    gb = fresh_gb + settled_gb
+    gfx_gb = gpu_to_come(b)                             # graphics booked on a built-in chip and not used yet
+    gb = fresh_gb + settled_gb + gfx_gb
     return {"avail_gb": round(avail, 2), "free_gb": round(float(lv["avail_gb"]), 2), "reclaim_gb": round(back, 2),
             "floor_gb": floor, "fall_gb": fall, "coming": coming, "fresh": fresh, "fresh_gb": round(fresh_gb, 2),
-            "settled_gb": round(settled_gb, 2), "coming_gb": round(gb, 2),
+            "settled_gb": round(settled_gb, 2), "graphics_gb": round(gfx_gb, 2), "coming_gb": round(gb, 2),
             "room_gb": round(avail - floor - fall - gb, 2),
             "floor_why": floor_words(m["memory_gb"])}
 
@@ -4929,6 +4958,9 @@ def room_words(r, need, waiting_gb=0.0):
                          (", ..." if len(r["fresh"]) > 3 else ""), "its" if one else "their",
                          "its" if one else "their", "its" if one else "their", COMING_FRESH_MINUTES,
                          "its" if one else "their", "its" if one else "their"))
+    if r.get("graphics_gb"):
+        extra.append("%.1f GB is kept for graphics that running jobs booked and haven't used yet (the chip uses the "
+                     "computer's memory)" % r["graphics_gb"])
     if r["coming"]:
         o, j, gb = max(r["coming"], key=lambda x: x[2])
         extra.append("%.1f GB is kept in hand for the running job most likely to still grow toward its measured "
@@ -5045,10 +5077,12 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
                 shared = set()
         else:
             shared = one_at_a_time(e.get("resources"), m) & set(names)
-            # The card is kept for it only while the card is all it waits for: a job waiting for a phone or memory
-            # leaves the card to the others, and one the card keeps leaves them the memory.
-            elsewhere = r is not None and theirs > r["room_gb"] + 1e-9 or device_refusal(
-                b, [n for n in (e.get("resources") or []) if n not in names], untracked, {"encoders": m.get("encoders")})
+            # The card isn't kept for a job that waits for a phone or for memory, and while the card keeps it others
+            # have the memory. After an hour the card is kept for it whatever else it waits for: else each would be
+            # given away while it waits for the other, for good.
+            elsewhere = (minutes_since(e["since"]) or 0.0) < 2 * FAIR_AFTER_MINUTES and (device_refusal(
+                b, [n for n in (e.get("resources") or []) if n not in names], untracked, {"encoders": m.get(
+                    "encoders")}) or r is not None and theirs > r["room_gb"] + 1e-9)
             gpu_why = not elsewhere and gpu_clash(b, c, e, lv)
             if mem_why and e.get("gpu") and graphics_fit(b, gpu_asked(e), lv)[0]:
                 mem_why = False
@@ -5904,7 +5938,9 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         b = load_board()
         tidy(b)
         mine = [x for h in b["holds"] for x in (h.get("pid"), h.get("runner_pid")) if x]
-        gfx = v4 and (c["gpu"] or "encoder" in names or any(x.get("gpu") for x in b["queue"]))
+        gfx = v4 and (c["gpu"] or "encoder" in names or any(
+            x.get("gpu") or "encoder" in (x.get("resources") or []) for x in b["queue"]) or any(
+                gpu_loading(h) for h in b["holds"]))
     procs = list_processes() if any((cfg["resources"].get(n) or {}).get("processes") for n in names) else []
     untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid], procs)
                  for n in names}
@@ -5924,7 +5960,12 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
     if v4:      # the processor and the disk are read only where they can decide: the person at the computer (would a
         #         start make it unresponsive?) or the overnight lane. Away, a start never waits a second to sample.
         lv = live_v4(with_gpu=c["gpu"], with_cpu=slow and (lane or (pres or {}).get("state") == "active"))
-    with gpu_held(gpu_cards() if gfx else None), BoardLock():   # the cards are read once, before the decision
+    # The cards are read once, before the decision. A job that wants no graphics itself needs only a recent reading;
+    # a graphics job that joins the line this very moment is judged by the last one there is.
+    if v4:
+        cards = gpu_cards() if c["gpu"] or "encoder" in names else gpu_recent(GPU_RECENT_SECONDS) or gpu_cards() \
+            if gfx else gpu_recent() or {"cards": [], "unified": False, "encoders": 0}
+    with gpu_held(cards if v4 else None), BoardLock():
         b = load_board()
         tidy(b, activity=True)
         if extra.get("ticket"):                         # booked already (the service's word got lost): that one
@@ -6102,8 +6143,10 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             hold.update(flex_width=flex_set, cost_basis="its learned peak %d cores wide (--flex)" % flex_set)
         if v4 and c["gpu"]:                             # which card, how much of it (or all of it), and who said so
             hold.update(gpu_placed(graphics_fit(b, c, lv)[1]), gpu_by=c.get("gpu_by"))
-            if c.get("gpu_over_gb") and any(x.get("mem_apart") for x in gpu_cards()["cards"]):
-                hold["gpu_over_gb"] = round(c["gpu_over_gb"], 2)
+            chip = next((x for x in gpu_cards()["cards"] if x.get("apu") and x["id"] == hold.get("gpu_card")), None)
+            if chip and not hold.get("gpu_alone"):      # for gpu_to_come
+                hold.update(gpu_over_gb=round(c.get("gpu_over_gb") or 0.0, 2),
+                            gpu_in_mem=bool(c.get("mem_seen_gb") and not chip.get("mem_apart")))
         if v4:
             below = floor_refusal(b, me, c, lv, m0, m0.get("beside"))
             if below:                                   # it started only because it is alone (alone_here)
@@ -23544,7 +23587,35 @@ def gpu_cards(fresh=False):
         enc = _win_encoders()
     v = {"cards": cards, "unified": unified, "encoders": enc}
     _GPU.update(t=time.time(), v=v)
+    if cards or unified:
+        try:                                            # for the other processes (gpu_recent)
+            write_json(path("graphics.json"), {"t": _GPU["t"], "host": socket.gethostname(), "v": v})
+        except OSError:
+            pass
     return v
+
+
+GPU_RECENT_SECONDS = 10
+
+
+def gpu_recent(seconds=None):
+    """The last reading of the cards, by this process or any other of Studio Lock's (graphics.json), if it is at most
+    `seconds` old (None: however old), else None. Never reads the cards itself."""
+    got = _fake_gpu()
+    if got is not None:
+        return got
+    d = _GPU if _GPU.get("v") else {}
+    if seconds is None and d or d and 0 <= time.time() - d["t"] < (seconds or 0):
+        return d["v"]
+    r = _read_json(path("graphics.json"), {}) or {}
+    v, t = (r.get("v"), _num(r.get("t"))) if isinstance(r, dict) and r.get("host") == socket.gethostname() else (
+        None, None)
+    if t is None or seconds is not None and not 0 <= time.time() - t < seconds or not isinstance(v, dict) or \
+            not isinstance(v.get("cards"), list) or not all(
+                isinstance(x, dict) and isinstance(x.get("id"), str) and _num(x.get("total_gb")) is not None and
+                _num(x.get("used_gb")) is not None and isinstance(x.get("name"), str) for x in v["cards"]):
+        return None
+    return dict(v, unified=bool(v.get("unified")), encoders=int(_num(v.get("encoders")) or 0))
 
 
 INTEL_CARD_RX = re.compile(r"\bArc(?:\(TM\))?\s+(?:Pro\s+)?(?:A[3-7]\d0M?|A[3-6]0M?|B5[78]0|B[5-7]0)\b|\bDG1\b|Data Center|\bMax\b",
@@ -23891,6 +23962,11 @@ def gpu_share(guess):
     return GPU_FIRST.get(guess, GPU_FIRST_REST)
 
 
+def gpu_loads(guess):
+    """Is this a guess for a job of a kind that loads a model or a scene?"""
+    return guess == "like" or gpu_share(guess) > GPU_FIRST_REST
+
+
 def gpu_first(c, task_type):
     """A job's cost (or waiting entry) with its graphics need filled in where nobody measured one."""
     if not c.get("gpu") or any(c.get(x) for x in GPU_ASK):
@@ -24049,10 +24125,12 @@ def graphics_fit(b, c, lv, v4=True):
         if not mine and (guess or c.get("gpu_alone") or not need):
             best = best or card                         # nothing of Studio Lock's on it: it starts, as always
             continue
-        if card.get("apu"):                             # built-in graphics with shared memory: what doesn't fit its own
-            best = best or card                         # part goes into the computer's memory (apu_memory books it)
+        apu = bool(card.get("apu"))                     # built-in graphics with shared memory: what doesn't fit its own
+        first = next((h for h in mine if guess and gpu_unsettled(h) and (       # part goes into the computer's memory
+            not apu or gpu_loads(guess) and gpu_loads(h["gpu_guess"]))), None)  # (apu_memory books it)
+        if apu and not first:
+            best = best or card
             continue
-        first = next((h for h in mine if guess and gpu_unsettled(h)), None)
         if first:
             why = why or ("%s's %r just started on the graphics card and what it needs there isn't known yet, nor is "
                           "what this job needs, so this one waits up to %d minutes for a reading (--gpu-mem GB says it)" % (
@@ -24089,17 +24167,19 @@ def gpu_note(s):
     """From a running job's own sampler, after each graphics reading: its measured peak goes on its booking (gpu_seen)
     and, once settled, a guess becomes what was measured; use past any booking raises it. The board is written only
     when that changes something. A job that asked for the card alone keeps it."""
-    t = time.time()
-    if s.gpu_told is None or s.gpu_peak > s.gpu_told + 0.25 or s.gpu_doubt != s.gpu_told_doubt:
+    t, use = time.time(), s.gpu_peak + s.spill_peak
+    if s.gpu_told is None or use > s.gpu_told + 0.25 or s.gpu_doubt != s.gpu_told_doubt:
         s.gpu_grew = t
-    elif s.gpu_settled or t - s.gpu_grew < 60 * GPU_SETTLE_MINUTES:
-        return
+    elif s.gpu_settled or t - s.gpu_grew < 60 * (GPU_SETTLE_MINUTES if use >= 0.1 else GPU_SLOW_MINUTES):
+        return                                          # (at nothing for 2 minutes says little: it may load yet)
     with BoardLock(wait=2):
         b = load_board()
         h = next((h for h in b["holds"] if h.get("id") == s.hold), None)
-        settled = t - s.gpu_grew >= 60 * GPU_SETTLE_MINUTES
+        settled = s.gpu_grew < t
         if h and h.get("gpu_card") and not h.get("gpu_alone"):
             peak = s.gpu_card_peak.get(h["gpu_card"], 0.0) if s.gpu_card_peak else s.gpu_peak
+            if h.get("gpu_in_mem") is not None:         # a built-in chip: with what it keeps in the computer's memory
+                peak += s.spill_peak
             if s.gpu_doubt and s.gpu_peak < 0.1:        # it reads as nothing while the card fills: not a reading
                 h.pop("gpu_seen", None)
                 h.pop("gpu_seen_at", None)
@@ -24109,7 +24189,7 @@ def gpu_note(s):
                 if peak > (_num(h.get("gpu_gb")) or 0.0) or settled and h.get("gpu_guess"):
                     h["gpu_gb"] = gpu_margin(peak)
             save_board(b)
-        s.gpu_told, s.gpu_told_doubt, s.gpu_settled = s.gpu_peak, s.gpu_doubt, settled
+        s.gpu_told, s.gpu_told_doubt, s.gpu_settled = use, s.gpu_doubt, settled
 
 
 def gpu_unexplained(s):
