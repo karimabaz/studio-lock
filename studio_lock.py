@@ -4864,6 +4864,9 @@ def memory_coming(b, beside=None, me=None):
             continue
         gb = (counted_mem(h, beside, me) if h.get("cost_source") == "measured" else
               min(counted_mem(h, beside, me), expect)) - float(h["mem_now_gb"])
+        over = _num(h.get("gpu_over_gb"))               # graphics booked in the computer's memory that the job's own
+        if over:                                        # memory never shows (Linux): what is there already isn't to come
+            gb -= max(0.0, min(over, (_num(h.get("gpu_seen")) or 0.0) - (_num(h.get("gpu_gb")) or 0.0) + over))
         if gb > 0.05:
             out.append((h.get("owner"), h.get("job"), round(gb, 2)))
     return out
@@ -6099,6 +6102,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             hold.update(flex_width=flex_set, cost_basis="its learned peak %d cores wide (--flex)" % flex_set)
         if v4 and c["gpu"]:                             # which card, how much of it (or all of it), and who said so
             hold.update(gpu_placed(graphics_fit(b, c, lv)[1]), gpu_by=c.get("gpu_by"))
+            if c.get("gpu_over_gb") and any(x.get("mem_apart") for x in gpu_cards()["cards"]):
+                hold["gpu_over_gb"] = round(c["gpu_over_gb"], 2)
         if v4:
             below = floor_refusal(b, me, c, lv, m0, m0.get("beside"))
             if below:                                   # it started only because it is alone (alone_here)
@@ -14740,13 +14745,15 @@ def infer_owner(env=None):
 def learned_v4(owner, task_type, job, cmd_key, crowded=None):
     """What the history says this job costs, from the most specific match with 3 or more clean runs: the command
     fingerprint, then the job name, then this owner's jobs of this type. Memory is a high quantile of the peaks (the
-    90th percentile of the last 10) with a safety margin; minutes are the median, from runs alone or crowded to match
+    90th percentile of the last 10; of the last 20 for the owner's other jobs of this type, where one heavy run says
+    less) with a safety margin; minutes are the median, from runs alone or crowded to match
     the moment when there are enough of those. None when nothing matches."""
     learn = learned_stats().get("learn", {})
     labels = (["this exact command"] if cmd_key else []) + ["this job", "this owner's %s jobs" % task_type]
-    for label, key in zip(labels, learn_keys(owner, task_type, job, cmd_key)):
+    keys = learn_keys(owner, task_type, job, cmd_key)
+    for label, key in zip(labels, keys):
         rows = learn.get(key, [])
-        mems = [r[0] for r in rows if r[0] is not None][-10:]
+        mems = [r[0] for r in rows if r[0] is not None][-(LEARN_KEEP if key == keys[-1] else 10):]
         if len(mems) < 3:
             continue
         cores = [r[1] for r in rows if r[1] is not None][-10:]
@@ -23324,8 +23331,8 @@ def _fake_gpu():
         k = x.split(":")
         cards.append({"id": k[0], "total_gb": float(k[1]), "used_gb": float(k[2]), "name": k[3] if len(k) > 3 else
                       k[0], "src": "test", "uuid": "GPU-" + k[0], "encoder": True})
-        if k[4:] == ["apu"]:
-            cards[-1].update(apu=True, carveout=True)
+        if k[4:] in (["apu"], ["apu-linux"]):
+            cards[-1].update(apu=True, carveout=True, mem_apart=k[4] == "apu-linux")
     return {"cards": cards, "unified": False, "encoders": len(cards)}
 
 
@@ -23525,6 +23532,8 @@ def gpu_cards(fresh=False):
                 cards.append({"id": os.path.basename(os.path.dirname(dev)), "name": "AMD graphics (%s)" %
                               os.path.basename(os.path.dirname(dev)), "total_gb": total, "used_gb": used,
                               "src": "amdgpu", "pdev": os.path.basename(os.path.realpath(dev))})
+                if _linux_amd_apu(dev):              # the part set aside is no wall, and a process's memory on
+                    cards[-1].update(apu=True, carveout=True, mem_apart=True)    # Linux never holds its graphics'
             small = small or not cards and _linux_intel_only()      # it shares the computer's memory
         elif IS_WIN and not cards and not small:        # (an NVIDIA chip with shared memory: its carve-out is
             cards, small, enc = _win_gpu_cards()        # no card to book either)
@@ -23544,6 +23553,50 @@ INTEL_CARD_RX = re.compile(r"\bArc(?:\(TM\))?\s+(?:Pro\s+)?(?:A[3-7]\d0M?|A[3-6]
 
 def intel_built_in(name):
     return "intel" in name.lower() and not INTEL_CARD_RX.search(name)
+
+
+_APU = {}
+
+
+def _linux_amd_apu(dev):
+    """Linux: is this AMD card a built-in chip, whose graphics memory goes on in the computer's own once the part set
+    aside for it is full? The driver says so (AMDGPU_IDS_FLAGS_FUSION). It is asked once per process, only on a
+    processor with Radeon graphics and never while the card sleeps (a built-in chip doesn't: that one is a card of its
+    own). Where this user may not ask, the processor's only AMD graphics is the built-in chip."""
+    if dev in _APU:
+        return _APU[dev]
+    got = "radeon" in (bench_processor() or "").lower() and _sys_text(dev, "power", "runtime_status") != "suspended"
+    if got:
+        try:
+            import fcntl
+            node = next(n for n in sorted(os.listdir(os.path.join(dev, "drm"))) if n.startswith("renderD"))
+            buf = bytearray(144)                        # struct drm_amdgpu_info_device up to ids_flags, at 136
+            import ctypes
+            at = ctypes.addressof((ctypes.c_char * len(buf)).from_buffer(buf))
+            fd = os.open("/dev/dri/" + node, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            try:                                        # DRM_IOCTL_AMDGPU_INFO, AMDGPU_INFO_DEV_INFO
+                fcntl.ioctl(fd, 0x40206445, struct.pack("=QII16x", at, len(buf), 0x16))
+            finally:
+                os.close(fd)
+            got = bool(struct.unpack_from("=Q", buf, 136)[0] & 1)
+        except (OSError, StopIteration, ImportError, ValueError):
+            got = _linux_amd_count() == 1
+    _APU[dev] = got
+    return got
+
+
+def _sys_text(*parts):
+    try:
+        with open(os.path.join(*parts)) as f:
+            return f.read().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def _linux_amd_count():
+    import glob
+    return len({os.path.realpath(os.path.dirname(d)) for d in glob.glob(
+        "/sys/class/drm/card[0-9]*/device/mem_info_vram_total")})
 
 
 def _linux_intel_only():
@@ -23747,6 +23800,7 @@ def gpu_procs(pids, counters=None):
         elif sys.platform.startswith("linux") and any(c["src"] == "amdgpu" for c in info["cards"]):
             read = True
             pdev = {c.get("pdev"): c["id"] for c in info["cards"]}
+            apus = {c.get("pdev") for c in info["cards"] if c.get("apu")}
             for p in pids:
                 seen = {}
                 try:
@@ -23761,7 +23815,8 @@ def gpu_procs(pids, counters=None):
                         continue
                     if "drm-pdev" not in kv or kv["drm-pdev"].strip() not in pdev:
                         continue
-                    gb = max([_kib(kv.get(k)) for k in ("drm-memory-vram", "drm-resident-vram", "drm-total-vram")])
+                    gb = sum(max(_kib(kv.get("drm-%s-%s" % (k, part))) for k in ("memory", "resident", "total"))
+                             for part in (("vram", "gtt") if kv["drm-pdev"].strip() in apus else ("vram",)))
                     seen[(kv["drm-pdev"].strip(), kv.get("drm-client-id", fd).strip())] = gb
                 for (dev, _), gb in seen.items():
                     if gb > 0:
@@ -23818,8 +23873,8 @@ def gpu_margin(gb):
 
 # A graphics job of a size nobody knows (--gpu, no --gpu-mem, not measured 3 times) books a share of the card by its
 # type, and its booking says it is a guess (gpu_guess). Until its own readings settle it (2 minutes without growing),
-# no other guess starts beside it, so two jobs that each want most of the card never load together. One of a type that
-# loads models or scenes, still at nothing, keeps other such guesses out for 10 minutes: it may be slow to load. Then
+# no other guess starts beside it, so two jobs that each want most of the card never load together. One still at
+# nothing keeps other guesses out for 10 minutes, whatever its type: it may be slow to load. After the 2 minutes
 # the booking becomes what the job was measured to use, and any booking grows if its job's use does (gpu_note). Jobs
 # whose size is known, or whose owner's other jobs of that type are all small, never wait for that.
 GPU_LEAST_GB = 0.5              # the smallest graphics booking
@@ -23867,16 +23922,14 @@ def gpu_need(c, card):
     return _num(c.get("gpu_gb")) or 0.0
 
 
-def gpu_unsettled(h, c):
-    """Is this running guess's real graphics need still unknown, to a job `c` that is a guess too?"""
+def gpu_unsettled(h):
+    """Is this running guess's real graphics need still unknown (to another guess that wants to start beside it)?"""
     if not h.get("gpu_guess"):
         return False
     age, seen = minutes_since(h.get("started")) or 0.0, _num(h.get("gpu_seen"))
     if seen is not None and seen >= 0.1:
         return (minutes_since(h.get("gpu_seen_at")) or 0.0) < GPU_SETTLE_MINUTES
-    slow = seen is None or all(x.get("gpu_guess") == "like" or gpu_share(x.get("gpu_guess")) > GPU_FIRST_REST
-                               for x in (h, c))
-    return age < (GPU_SLOW_MINUTES if slow else GPU_SETTLE_MINUTES)
+    return age < GPU_SLOW_MINUTES
 
 
 def gpu_counted(h, card):
@@ -23945,8 +23998,8 @@ def gpu_keep(card):
 def apu_memory(cfg, b, c):
     """The memory (GB) to book for a graphics job on a built-in chip (an AMD APU), whose graphics memory goes on in the
     computer's own memory once the part set aside for it is full. A job measured before books at least what it was
-    measured at: Windows counts all its graphics memory in that already. One never measured books what won't fit on
-    top of its own size. Never more than the computer can give; every other card and job keeps its size."""
+    measured at: Windows counts all its graphics memory in that already. One never measured, and on Linux (whose
+    process memory leaves graphics out) every one, books what won't fit on top of its own size. Never more than the computer can give; every other card and job keeps its size."""
     need = float(c.get("gpu_gb") or 0) if c.get("gpu") and not c.get("gpu_multi") else 0.0
     card = next((x for x in gpu_cards()["cards"] if x.get("apu")), None) if need else None
     if not card:
@@ -23955,7 +24008,8 @@ def apu_memory(cfg, b, c):
     over = need - max(0.0, card["total_gb"] - max(card["used_gb"], booked))
     if over <= 0:
         return c["mem_gb"]
-    mem = max(c["mem_gb"], c["mem_seen_gb"]) if c.get("mem_seen_gb") else c["mem_gb"] + over
+    mem = max(c["mem_gb"], c["mem_seen_gb"]) if c.get("mem_seen_gb") and not card.get("mem_apart") else \
+        c["mem_gb"] + over
     return max(c["mem_gb"], min(round(mem, 2), machine(cfg, v4=True)["budget_memory_gb"]))
 
 
@@ -23998,11 +24052,11 @@ def graphics_fit(b, c, lv, v4=True):
         if card.get("apu"):                             # built-in graphics with shared memory: what doesn't fit its own
             best = best or card                         # part goes into the computer's memory (apu_memory books it)
             continue
-        first = next((h for h in mine if guess and gpu_unsettled(h, c)), None)
+        first = next((h for h in mine if guess and gpu_unsettled(h)), None)
         if first:
             why = why or ("%s's %r just started on the graphics card and what it needs there isn't known yet, nor is "
-                          "what this job needs, so this one waits a few minutes for a reading (--gpu-mem GB says it)" % (
-                              first["owner"], first["job"]))
+                          "what this job needs, so this one waits up to %d minutes for a reading (--gpu-mem GB says it)" % (
+                              first["owner"], first["job"], GPU_SLOW_MINUTES))
             continue
         booked = sum(gpu_counted(h, card) for h in mine)
         if booked + need <= card["total_gb"] - keep and \

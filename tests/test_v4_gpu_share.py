@@ -65,13 +65,19 @@ class Share(GraphicsBase):
         self.assertFalse(ok)
         self.assertIn("a first guess", why)
 
-    def test_a_slow_loader_keeps_other_model_loaders_out_longer(self):
-        h = self.running("model", gpu_card="nv0", gpu_gb=0.5, gpu_guess="ai", gpu_seen=0.0, gpu_seen_at=ago(5))
+    def test_a_slow_loader_keeps_other_unknown_jobs_out_for_ten_minutes(self):
+        for kind in ("ai", "test"):
+            h = self.running("model", gpu_card="nv0", gpu_gb=0.5, gpu_guess=kind, gpu_seen=0.0, gpu_seen_at=ago(5))
+            for other in ("ai", "test"):
+                self.put([h])                                       # 5 minutes and nothing on the card yet
+                self.assertFalse(self.book("another", kind=other)[0], (kind, other))
+                self.put([dict(h, started=ago(11))])
+                self.assertTrue(self.book("another", kind=other)[0], (kind, other))
+            self.put([h])
+            self.assertTrue(self.book("known", intake={"gpu_mem_gb": 2.0})[0])
+        self.heavy("sketch", 3, 0.3)                                # this owner's other tests are all small
         self.put([h])
-        self.assertFalse(self.book("another", kind="ai")[0])
-        self.assertTrue(self.book("shots")[0])                      # a small kind of job starts beside it
-        self.put([dict(h, started=ago(11))])
-        self.assertTrue(self.book("another", kind="ai")[0])
+        self.assertTrue(self.book("shots")[0])
 
     def test_bookings_not_yet_on_the_card_count(self):
         self.cards("nv0:24:12:Card")                                # 12 GB used by other programs
@@ -260,6 +266,69 @@ class Share(GraphicsBase):
         self.assertIn("graphics chip win0 (Radeon 8060S, shares the computer's memory)", text)
         self.assertNotIn("8 GB)", text)
         self.assertIn("taken by", self.book("bench", intake={"gpu_alone": True})[1])
+
+    def test_a_built_in_chip_on_linux_books_its_graphics_on_top_of_the_jobs_memory(self):
+        for _ in range(3):
+            sl.log_event("released", owner="a", type="ai", job="chat", job_key="chat", held_minutes=4, peak_mem_gb=5.0,
+                         avg_cores=1, gpu_mem_gb=12.0)              # 6 GB of memory and 14.5 GB of graphics are booked
+        for text, mem in (("win0:8:0:Radeon 8060S:apu", 6.0), ("card0:8:0:AMD graphics:apu-linux", 12.5)):
+            self.cards(text)
+            self.put()
+            c = sl.job_cost(self.cfg, "a", "ai", "chat", [], gpu=True)
+            ok, h = sl.try_book(self.cfg, "a", "chat", 5, os.getpid(), "ai", [], c, "run")
+            self.assertTrue(ok, h)
+            self.assertEqual((h["gpu_gb"], h["mem_gb"], h.get("gpu_over_gb")), (14.5, mem, 6.5 if mem > 6 else None))
+        now = dict(h, started=ago(9), mem_now_gb=4.0, cost_source="measured")
+        self.assertEqual(sl.memory_coming({"holds": [now]})[0][2], 8.5)     # nothing of it on the chip yet
+        self.assertEqual(sl.memory_coming({"holds": [dict(now, gpu_seen=14.5)]})[0][2], 2.0)    # all of it is there
+
+    def test_the_driver_says_whether_a_linux_amd_card_is_built_in(self):
+        if os.name == "nt":
+            self.skipTest("Linux's own interface")
+        import fcntl
+        dev = os.path.join(self.home, "device")
+        os.makedirs(os.path.join(dev, "drm", "renderD128"))
+        os.makedirs(os.path.join(dev, "power"))
+        null, real = os.path.join(self.home, "node"), os.open
+        open(null, "w").close()
+        state, asked = {"flag": 1, "deny": False}, []
+
+        def ioctl(fd, code, arg):
+            asked.append((code,) + __import__("struct").unpack("=QII16x", arg)[1:])
+            if state["deny"]:
+                raise PermissionError(13, "no")
+            import ctypes
+            ctypes.memmove(__import__("struct").unpack("=QII16x", arg)[0] + 136, bytes([state["flag"]]), 1)
+
+        def ask(cpu="AMD RYZEN AI MAX+ 395 w/ Radeon 8060S", power="active", count=1):
+            sl._APU.clear()
+            with open(os.path.join(dev, "power", "runtime_status"), "w") as f:
+                f.write(power + "\n")
+            with mock.patch.object(sl, "bench_processor", lambda: cpu), mock.patch.object(fcntl, "ioctl", ioctl), \
+                    mock.patch.object(sl, "_linux_amd_count", lambda: count), \
+                    mock.patch.object(sl.os, "open", lambda p, *a: real(null if str(p).startswith("/dev/dri/") else p,
+                                                                        *a)):
+                return sl._linux_amd_apu(dev)
+        self.assertTrue(ask())
+        self.assertEqual(asked, [(0x40206445, 144, 0x16)])
+        state["flag"] = 0
+        self.assertFalse(ask())                                     # a card of its own beside the built-in chip
+        state["deny"] = True
+        self.assertEqual((ask(), ask(count=2)), (True, False))      # may not ask: the only AMD graphics, or unknown
+        n = len(asked)
+        self.assertEqual((ask(cpu="AMD Ryzen 9 7950X 16-Core Processor"), ask(cpu=None), ask(power="suspended")),
+                         (False, False, False))
+        self.assertEqual(len(asked), n)                             # nothing is asked, so no sleeping card is woken
+
+    def test_one_heavy_run_among_eleven_doesnt_size_every_new_job(self):
+        for i in range(12):
+            sl.log_event("released", owner="a", type="test", job="t%s" % "abcdefghijkl"[i], held_minutes=4,
+                         job_key="t%s" % "abcdefghijkl"[i], peak_mem_gb=11.0 if i == 7 else 4.0, avg_cores=1)
+        self.assertEqual(sl.learned_v4("a", "test", "new", None)["mem_gb"], 5.0)
+        for i in range(12):                                         # its own runs: the last 10, as before
+            sl.log_event("released", owner="a", type="test", job="own", job_key="own", held_minutes=4,
+                         peak_mem_gb=11.0 if i in (3, 4) else 4.0, avg_cores=1)
+        self.assertEqual(sl.learned_v4("a", "test", "own", None)["mem_gb"], 13.0)
 
     def test_an_intel_chip_alone_on_linux_shares_the_computers_memory(self):
         real, glob = open, "/sys/class/drm/card0/device"
