@@ -284,11 +284,11 @@ text from each file and leaves everything else as it was. Then delete `studio_lo
   it is not a wall against hostile software.
 - **One computer.** Bookings and device checks only see this machine.
 - **Estimates start rough.** A job's size is a guess until it has run a few times.
+- **Some readings are Windows only for now** (heat and fan). macOS gives no graphics busy reading without admin, so
+  Studio Lock leaves it out there.
 - **A graphics job that loads late can still overfill a graphics card.** One of unknown size that takes much more of the
   card than such jobs usually do, minutes after it started, or that takes nothing in its first 10 minutes, can meet
   others that started meanwhile. Give its size (`--gpu-mem GB`) and the room is kept for it.
-- **Some readings are Windows only for now** (heat and fan). macOS gives no graphics busy reading without admin, so
-  Studio Lock leaves it out there.
 - **Intel Macs aren't supported.** On a Mac, version 4 needs Apple silicon.
 - **A terminal is still needed for a few things:** the first run on a Mac without Python Launcher or a Linux desktop
   that won't run scripts, going back to Studio Lock 3 (docs/UPGRADE.md), and `STUDIO_LOCK_V4_OWNERS`. On a computer with
