@@ -27,7 +27,7 @@ def main(argv):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     cut = argv.index("--") if "--" in argv else len(argv)
-    options, command = parser().parse_args(argv[:cut]), argv[cut + 1:]
+    options, command = parser().parse_args(_without_pausable(argv[:cut])), argv[cut + 1:]
     try:
         return options.act(options, command) or 0
     except jobs.NotNow as error:
@@ -45,6 +45,15 @@ def main(argv):
     except ValueError as error:
         say(options, "%s. Nothing ran." % error, state="refused")
         return 2
+
+
+def _without_pausable(words):
+    """An old option that took "yes", "no" or nothing: what follows it otherwise is a thing the job needs."""
+    left = []
+    for place, word in enumerate(words):
+        if word.split("=")[0] != "--pausable" and not (word in ("yes", "no") and words[place - 1:place] == ["--pausable"]):
+            left.append(word)
+    return left
 
 
 def say(options, text, **facts):
@@ -83,7 +92,6 @@ def parser():
         for old in IGNORED:
             add(old, action="append", help=argparse.SUPPRESS)
         add("--overnight", action="store_true", help=argparse.SUPPRESS)
-        add("--pausable", nargs="?", help=argparse.SUPPRESS)
         if name == "claim":
             add("--pid", type=int, required=True, help="the process; the booking ends when it does")
     add = command("ticket", ticket, "a ticket's state or output, or cancel it")

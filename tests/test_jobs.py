@@ -106,6 +106,13 @@ class Running(OwnFolder):
         self.assertEqual(self.sl("up", "phone")[0], 0)
         self.assertEqual(self.sl("run", "phone", "--wait", 0, "--", *python("pass"))[0], 0)
 
+    def test_old_options_are_taken_without_a_word_and_swallow_no_thing(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        old = ("--minutes", 5, "--type", "test", "--cpu", 2, "--mem", 4, "--priority", "low", "--agent", "x", "--overnight")
+        for words in (("--pausable", "phone"), ("--pausable", "yes", "phone"), ("--pausable=no", "phone"), ("phone", "--pausable")):
+            self.assertEqual(self.sl("run", *words, *old, "--wait", 0, "--", *python("pass"))[0], 75, words)
+        self.assertEqual(self.sl("run", *old, "--pausable", "yes", "--", *python("print(1)")), (0, "1\n"))
+
     def test_a_port_somebody_else_listens_on_is_not_given_out(self):
         with socket.socket() as other:
             other.bind(("127.0.0.1", 0))
