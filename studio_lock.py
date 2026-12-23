@@ -24014,7 +24014,7 @@ def graphics_fit(b, c, lv, v4=True):
     need = gpu_need(c, best)
     out = {"gpu_card": best["id"], "gpu_gb": need} if need else {"gpu_card": best["id"], "gpu_whole": True}
     if c.get("gpu_alone"):                              # booked at its full size too: older builds read it right
-        out = {"gpu_card": best["id"], "gpu_gb": round(best["total_gb"], 1), "gpu_alone": True}
+        out = {"gpu_card": best["id"], "gpu_gb": round(best["total_gb"], 1), "gpu_whole": True, "gpu_alone": True}
     if guess:
         out["gpu_guess"] = guess
     if len(info["cards"]) > 1 and best.get("uuid"):
@@ -30117,7 +30117,7 @@ numbers: --agent codex --model gpt-5 --effort high (or STUDIO_LOCK_AGENT, STUDIO
 The AI Intake Form: tell Studio Lock what you know when you ask for a turn (run, start, claim, or the MCP tool's
 fields of the same names). Every field is optional, a job is never refused for leaving one out, and the reply names
 what was missing.
-  --mem GB, --gpu-mem GB     memory and graphics memory the job will use
+  --mem GB, --gpu-mem GB     memory and graphics memory the job will use (--gpu-mem all: the whole card, alone)
   --minutes N                how long it will run
   --estimate guess|measured  whether those numbers are guesses or measured
   --model-file PATH          a local AI model file or folder the job loads (repeatable); only its size on disk is read

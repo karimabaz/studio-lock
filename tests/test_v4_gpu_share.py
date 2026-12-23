@@ -129,7 +129,7 @@ class Share(GraphicsBase):
         self.put()
         ok, h = self.book("bench", intake={"gpu_alone": True})
         self.assertTrue(ok, h)
-        self.assertEqual((h["gpu_alone"], h["gpu_gb"]), (True, 24.0))
+        self.assertEqual((h["gpu_alone"], h["gpu_whole"], h["gpu_gb"]), (True, True, 24.0))    # (older builds too)
         h = self.read(self.sampler(h["id"], gpu_grew=0.0, gpu_told=0.0), 0, 5)
         self.assertEqual(h["gpu_gb"], 24.0)
         ok, why = self.book("small", intake={"gpu_mem_gb": 0.5})
