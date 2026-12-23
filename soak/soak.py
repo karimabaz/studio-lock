@@ -1128,6 +1128,64 @@ def speed(options):
     return b.finish()
 
 
+# ================================================================ how much free memory wobbles by itself
+
+def wobble(options):
+    """Free memory and commit once a second: on a quiet machine, then while ordinary jobs run that keep no more and more."""
+    b = Bench("wobble")
+    work = """import os, sys, tempfile, compileall, shutil, sysconfig, json, zipfile
+folder = tempfile.mkdtemp()
+lib = sysconfig.get_paths()["stdlib"]
+for name in ("json", "email", "unittest", "asyncio", "xml", "http", "logging", "concurrent"):
+    shutil.copytree(os.path.join(lib, name), os.path.join(folder, name), ignore=shutil.ignore_patterns("__pycache__"))
+compileall.compile_dir(folder, quiet=2, workers=int(sys.argv[1]))
+rows = [{"n": n, "t": str(n) * 5} for n in range(300000)]
+json.loads(json.dumps(rows))
+with zipfile.ZipFile(os.path.join(folder, "z.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    for top, _, files in os.walk(folder):
+        for f in files:
+            if f != "z.zip": z.write(os.path.join(top, f))
+shutil.rmtree(folder, ignore_errors=True)
+"""
+    stop = now() + 100000
+
+    def agent(n):
+        while now() < stop_at[0]:
+            b.popen(b.program + ["run", "--wait", "5", "--owner", "agent%d" % n, "--", PY, "-c", work, "2"],
+                    stdout=subprocess.DEVNULL).wait()
+    stop_at = [stop]
+    for part in ("quiet", "ordinary jobs"):
+        agents = []
+        if part != "quiet":
+            agents = [threading.Thread(target=agent, args=(n,), daemon=True) for n in range(4)]
+            for one in agents:
+                one.start()
+            time.sleep(15)
+        else:
+            time.sleep(20)
+        seen = []
+        for _ in range(121):
+            begun = now()
+            seen.append(memory())
+            time.sleep(max(0, begun + 1 - now()))
+        stop_at[0] = 0
+        for one in agents:
+            one.join(60)
+        stop_at[0] = stop
+        for what in ("free", "committed"):
+            if seen[0][what] is None:
+                continue
+            falls = [(x[what] - y[what]) * (1 if what == "free" else -1) for x, y in zip(seen, seen[1:])]
+            sizes = sorted(abs(f) for f in falls)
+            b.result["%s, %s" % (part, what)] = one = dict(
+                middle=round(statistics.median(sizes), 3), p95=round(sizes[int(0.95 * len(sizes))], 3), largest=round(sizes[-1], 3),
+                largest_fall=round(max(falls), 3), falls_over={str(x): sum(f > x for f in falls) for x in (0.02, 0.05, 0.1, 0.2)},
+                three_level={str(x): sum(all(f <= x for f in falls[i:i + 3]) for i in range(len(falls) - 2)) for x in (0, 0.1)},
+                all=[round(f, 3) for f in falls])
+            print("%-14s %-10s %s" % (part, what, {k: v for k, v in one.items() if k != "all"}), flush=True)
+    return b.finish()
+
+
 # ================================================================
 
 if __name__ == "__main__":
@@ -1135,7 +1193,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] and sys.argv[1] in inner:
         sys.exit(inner[sys.argv[1]](sys.argv[2:]))
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    top.add_argument("what", choices=["overload", "nolock", "clash", "speed"])
+    top.add_argument("what", choices=["overload", "nolock", "clash", "speed", "wobble"])
     top.add_argument("--ballast", type=float, default=0.0)
     top.add_argument("--seed", type=int, default=1)
     top.add_argument("--program", help="overload: another version of studio_lock.py to test in place of this one")
@@ -1149,4 +1207,4 @@ if __name__ == "__main__":
     top.add_argument("--full")
     chosen = top.parse_args()
     sys.exit(overload(chosen) if chosen.what == "overload" else overload(chosen, False) if chosen.what == "nolock" else
-             Clash(chosen).go() if chosen.what == "clash" else speed(chosen))
+             Clash(chosen).go() if chosen.what == "clash" else wobble(chosen) if chosen.what == "wobble" else speed(chosen))

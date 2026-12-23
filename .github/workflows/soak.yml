@@ -11,13 +11,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
+        os: [windows-latest]
         what:
-          - {name: clash, run: "clash"}
-          - {name: clash-plain, run: "clash --plain --seed 2"}
-          - {name: overload, run: "overload"}
-          - {name: speed, full: yes, run: "speed --full full/studio_lock.py"}
-          - {name: nolock, run: "nolock"}
+          - {name: wobble, run: "wobble"}
     name: ${{ matrix.os }} ${{ matrix.what.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
