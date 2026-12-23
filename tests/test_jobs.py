@@ -114,6 +114,32 @@ class Running(OwnFolder):
             self.assertEqual(self.sl("run", *words, *old, "--wait", 0, "--", *python("pass"))[0], 75, words)
         self.assertEqual(self.sl("run", *old, "--pausable", "yes", "--", *python("print(1)")), (0, "1\n"))
 
+    def test_two_that_asked_at_the_very_same_moment_do_not_block_each_other(self):
+        asks = [jobs.ask_for("x", name, ["phone"], python(name)) for name in ("one", "two", "three")]
+        for ask in asks:
+            ask["at"] = asks[0]["at"]
+        started = [ask["job"] for _ in range(3) for ask in asks if turns.take(ask)]
+        self.assertEqual(len(started), 1)
+
+    def test_moving_works_between_asks_of_the_same_moment_too(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        asks = [jobs.ask_for("x", str(n), ["phone"], python(str(n))) for n in range(4)]
+        for ask in asks:
+            ask["at"] = asks[0]["at"]
+            turns.take(ask)
+
+        def line():
+            return [ask["id"] for ask in turns.waiting(board.load())]
+        for mine, before in ((3, 0), (0, 2), (1, 0), (2, 1)):
+            wanted = line()
+            mine, before = wanted[mine], wanted[before]
+            wanted.remove(mine)
+            wanted.insert(wanted.index(before), mine)
+            turns.move(mine, before)
+            for ask in asks:                            # everyone looks again: the order stays
+                turns.take(ask)
+            self.assertEqual(line(), wanted)
+
     def test_a_port_somebody_else_listens_on_is_not_given_out(self):
         with socket.socket() as other:
             other.bind(("127.0.0.1", 0))

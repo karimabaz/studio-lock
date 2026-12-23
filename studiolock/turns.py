@@ -137,25 +137,34 @@ def _start_or_wait(now, readings, ask):
 
 
 def _same_ask_before(now, ask):
-    return next((one for one in now["queue"] if one.get("key") == ask["key"] and one["resources"] == ask["resources"] and
-                 one.get("engine") == ENGINE and not board.owner_lives(one)), None)
+    """The place in line of the same job that asked before and went away, the earliest one."""
+    return next((one for one in _in_line(now) if one.get("key") == ask["key"] and one["resources"] == ask["resources"] and
+                 not board.owner_lives(one)), None)
+
+
+def _in_line(now):
+    """All asks of this version in the order they start. It is the same order for everyone who looks, also when two asks have
+    the same time (Windows' clock may stand still for 15 ms): else each could see the other first, for good."""
+    return sorted((ask for ask in now["queue"] if ask.get("engine") == ENGINE), key=lambda ask: (ask["at"], ask["id"]))
 
 
 def waiting(now):
     """The asks somebody waits for, in the order they start."""
-    return sorted((ask for ask in now["queue"] if ask.get("engine") == ENGINE and board.owner_lives(ask)),
-                  key=lambda ask: ask["at"])
+    return [ask for ask in _in_line(now) if board.owner_lives(ask)]
 
 
 def move(ask_id, before_id):
     """Put one waiting job just before another. Only the person does this."""
     with board.locked():
         now = board.load()
-        line = waiting(now)
+        line = _in_line(now)
         mine, before = (next((ask for ask in line if ask["id"] == name), None) for name in (ask_id, before_id))
         if mine and before and mine is not before:
-            earlier = [ask["at"] for ask in line if ask["at"] < before["at"] and ask is not mine]
-            mine["at"] = (earlier[-1] + before["at"]) / 2 if earlier else before["at"] - 1
+            first = line[0]["at"]
+            line.remove(mine)
+            line.insert(line.index(before), mine)
+            for place, ask in enumerate(line):          # new times, a millisecond apart, all before anyone who comes later
+                ask["at"] = first + 0.001 * (place - len(line))
             board.save(now)
 
 
