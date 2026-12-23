@@ -84,7 +84,8 @@ def _signed(kept):
     key, state = _person_key(), kept.get("data") if isinstance(kept, dict) else None
     if not key or not isinstance(state, dict):
         return None
-    return state if hmac.compare_digest(_signature(key, state).encode(), str(kept.get("sig")).encode()) else None
+    signature = str(kept.get("sig")).encode("utf-8", "replace")
+    return state if hmac.compare_digest(_signature(key, state).encode(), signature) else None
 
 
 def _settled(state):
@@ -98,6 +99,8 @@ def _settled(state):
 
 def change(act):
     """Let act(state) change the state while nobody else does, and save it signed. Returns what act returned."""
+    if os.name == "nt":                                 # with the access list of the person's profile: the one Python makes for
+        os.makedirs(folder(), exist_ok=True)            # a private folder names its "owner", which the full version refuses
     store.make_folder(folder())
     if not _is_private():
         raise board.BoardError("other users may write in %s, so Phone link won't keep its key there" % folder(), "access")

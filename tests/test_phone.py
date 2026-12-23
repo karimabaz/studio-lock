@@ -3,6 +3,7 @@ import contextlib
 import gc
 import json
 import os
+import select
 import shutil
 import socket
 import ssl
@@ -336,10 +337,9 @@ class Keys(Phones):
         host, phone = self.paired()
         connection = self.connect(phone)
         phone_state.forget(phone["id"])
-        for _ in range(30):                             # a request that comes a letter at a time
-            with contextlib.suppress(OSError):
-                connection.send(b"{")
-            time.sleep(0.1)
+        until = time.monotonic() + 5
+        while time.monotonic() < until and not select.select([connection.stream], [], [], 0.1)[0]:
+            connection.send(b"{")                       # a request that comes a letter at a time
         self.assertEqual(connection.hear(1)["event"], "revoked")
 
     def test_off_tells_the_phone_closes_the_port_and_keeps_the_pairing(self):
