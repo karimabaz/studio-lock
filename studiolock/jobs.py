@@ -1,0 +1,207 @@
+"""Jobs: run a command when there is room, book a thing for a process started some other way, give it back."""
+import os
+import re
+import signal
+import threading
+import time
+import uuid
+
+from . import board, person, process, store, turns
+
+WAIT_SECONDS = 30.0             # how long `run` and `claim` wait for their turn when nobody says how long
+LONGEST_WAIT_MINUTES = 60
+INSIDE = "STUDIO_LOCK_JOB"      # tells a command that it runs inside a booked job, and which
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class NotNow(Exception):
+    """Nothing ran: it isn't this job's turn yet. The message says why."""
+
+
+def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=False):
+    """A job's entry for the line. Raises ValueError for a thing that has no proper name."""
+    names = sorted(set(names) - {"gpu"})
+    wrong = next((name for name in names if not NAME.match(name)), None)
+    if wrong is not None:
+        raise ValueError("%r can't be the name of a thing: letters, numbers, dot, dash and underscore" % wrong)
+    owner, job = store.clean_name(owner, 60), store.clean_name(job)
+    keys = store.job_keys(owner, job, command)
+    before = store.peaks(keys)
+    return dict(board.identity(pid or os.getpid()), id=uuid.uuid4().hex[:12], engine=turns.ENGINE, host=store.HOST,
+                owner=owner, app=owner, job=job, type="other", task_type="other", project=project(), via=via,
+                resources=names, cpu=1, mem_gb=turns.rules.size_of(before["memory"]), key=keys[0], keys=keys,
+                gpu=bool(graphics or before["card"]), card=before["card"] or ("?" if graphics else None),
+                since=store.now_text(), at=time.time(), seen=None)
+
+
+def project(folder=None):
+    """The name of the git project this folder is in, else the folder's own name."""
+    folder = here = os.path.abspath(folder or os.getcwd())
+    while not os.path.exists(os.path.join(here, ".git")):
+        above = os.path.dirname(here)
+        if above == here:
+            here = folder
+            break
+        here = above
+    return store.clean_name(os.path.basename(here) or "home", 60)
+
+
+def outer_job():
+    """The booking of the job this program runs inside, or None."""
+    outer = os.environ.get(INSIDE)
+    if not outer:
+        return None
+    with board.locked():
+        return next((hold for hold in board.load()["holds"] if hold["id"] == outer), None)
+
+
+def wait_for_turn(ask, seconds, tell=lambda why: None, given_up=lambda: False):
+    """Stay in line until this job starts and return its booking. Raises NotNow after `seconds` (its place in line is kept
+    for a while) or once the person broke the glass. `tell` hears each new reason; `given_up` is asked between looks."""
+    until, told = time.monotonic() + seconds, None
+    while True:
+        booking = turns.take(ask)
+        if booking:
+            return booking
+        if _in_words(ask["why"]) != told:
+            told = _in_words(ask["why"])
+            tell(ask["why"])
+        if time.monotonic() >= until or given_up() or person.switch()["mode"] == "glass":
+            raise NotNow(ask["why"])
+        time.sleep(min(turns.LOOK_SECONDS, max(0.05, until - time.monotonic())))
+
+
+def _in_words(why):
+    """The reason without its numbers: a new number alone is no news."""
+    return re.sub(r"\d+(\.\d+)?", "#", why)
+
+
+# ---------------------------------------------------------------- run
+
+def run(booking, command, output=None, started=lambda child: None):
+    """Run a booked job's command and give its booking back. Returns the command's own exit code. `output`: a file
+    descriptor for what it prints, instead of this program's own."""
+    outcome, code, peak, ended = "failed to start", None, None, threading.Event()
+    env = dict(os.environ, **{INSIDE: booking["id"]})
+    try:
+        child = process.Child(command, turns.group_name(booking["id"]), env, output)
+        _pass_signals_on(child)
+        _name_the_job(booking, child)
+        threading.Thread(target=_come_by, args=(booking, ended), daemon=True).start()
+        started(child)
+        code = child.wait()
+        outcome, peak = "ok" if code == 0 else "failed", child.peak_gb()
+        if code and person.switch()["mode"] == "glass":
+            outcome = "stopped"
+        return code
+    finally:
+        ended.set()
+        _give_back(booking, outcome, code, peak)
+
+
+def things_around(outer):
+    """The named things a command inside this booked job has already: the job's own, and those of the jobs around it."""
+    return sorted(set(outer["resources"]) | set(outer.get("around", ())))
+
+
+def run_inside(command):
+    """Run a command that is part of a job already booked: it needs no booking of its own. Raises NotNow once the person
+    broke the glass, which ends the job around it too."""
+    if person.switch()["mode"] == "glass":
+        raise NotNow("the person broke the glass: nothing starts until they restore it")
+    child = process.Child(command, turns.group_name(uuid.uuid4().hex[:12]), dict(os.environ))
+    _pass_signals_on(child)
+    return child.wait()
+
+
+def _name_the_job(booking, child):
+    """Put the job's own process on the board, so the booking lives as long as the job even if this program dies."""
+    booking.update(job_pid=child.pid, job_pid_start=child.started)
+    try:
+        with board.locked():
+            now = board.load()
+            for hold in now["holds"]:
+                if hold["id"] == booking["id"]:
+                    hold.update(job_pid=child.pid, job_pid_start=child.started)
+            board.save(now)
+    except board.BoardError:
+        pass                                            # the job runs already; _come_by puts it right
+
+
+def _come_by(booking, ended):
+    """While the job runs: take part in looking after the computer, about once a second."""
+    while not ended.wait(turns.LOOK_SECONDS):
+        try:
+            if turns.due():
+                turns.take(hold=booking, wait=0.5)
+        except (board.BoardError, OSError, ValueError):
+            pass                                        # busy just now, or a full disk: the job goes on
+
+
+def _pass_signals_on(child):
+    """A signal that would end this program goes to the job instead, which decides; this program ends with it."""
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), lambda number, frame: child.pass_on(number))
+
+
+# ---------------------------------------------------------------- giving back
+
+def _give_back(booking, outcome, code, peak):
+    """Free everything the job had, and remember how it went."""
+    seen = [one["used"].get(booking["id"], 0.0) for one in turns.last_readings()]
+    on_card = [one["card_used"].get(booking["id"], 0.0) for one in turns.last_readings()]
+    for _ in range(10):
+        try:
+            with board.locked():
+                now = board.load()
+                hold = next((one for one in now["holds"] if one["id"] == booking["id"]), booking)
+                now["holds"] = [one for one in now["holds"] if one["id"] != booking["id"]]
+                board.save(now)
+                if peak is not None or any(seen):
+                    peak = max([peak or 0.0, hold.get("peak", 0.0)] + seen)
+                    store.add_peak(booking["keys"], peak, max([hold.get("card_peak", 0.0)] + on_card))
+            break
+        except (board.BoardError, OSError):
+            time.sleep(1)                               # else the booking ends by itself: this process does too
+    _write_down(booking, outcome, code, peak)
+
+
+def _write_down(hold, outcome, code=None, peak=None):
+    ran = store.seconds_since(hold.get("started")) or 0.0
+    waited = max(0.0, (store.seconds_since(hold.get("since")) or 0.0) - ran)
+    store.add_history("released", owner=hold["owner"], app=hold["owner"], project=hold.get("project"), job=hold["job"],
+                      key=hold.get("key"), hold=hold["id"], resources=hold["resources"], outcome=outcome, exit_code=code,
+                      resource="phone" if "phone" in hold["resources"] else "pc", waited_minutes=round(waited / 60, 1),
+                      held_minutes=round(ran / 60, 1), peak_mem_gb=None if peak is None else round(peak, 2))
+
+
+def release(owner, hold_id=None, everything=False, outcome="ok"):
+    """Give back what this owner booked with `claim`: the booking with this id, all of them, or the newest. Returns the
+    bookings given back. A job `run` or `start` started gives its own back when it ends, and only then."""
+    with board.locked():
+        now = board.load()
+        claims = [hold for hold in now["holds"] if hold.get("via") == "claim" and hold["owner"] == owner and
+                  hold_id in (None, hold["id"])]
+        given = claims if everything or hold_id else sorted(claims, key=lambda hold: str(hold.get("started")))[-1:]
+        now["holds"] = [hold for hold in now["holds"] if hold not in given]
+        board.save(now)
+    for hold in given:
+        _write_down(hold, outcome)
+    return given
+
+
+def stop_all():
+    """End every job Studio Lock started, paused ones too. Only for the person's Break the glass, once the glass is broken
+    and nothing new can start. Returns how many jobs were ended; each gives its own booking back."""
+    with board.locked():
+        now = board.load()
+        started = [hold for hold in now["holds"] if hold.get("job_pid") and board.owner_lives(hold)]
+        families = [turns.processes(hold) for hold in started]
+        for hold in started:
+            if hold.get("paused"):
+                turns.resume(now, hold)
+        board.save(now)
+    process.stop({pid: begun for family in families for pid, begun in family.items()})
+    return len(started)

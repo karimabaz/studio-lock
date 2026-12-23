@@ -1,0 +1,215 @@
+"""Whose turn it is. Every waiting and running Studio Lock process comes by here every second or so; there is no service
+in the background. One at a time, under the board's lock, each one drops what dead processes left, reads the computer (at
+most once a second for all of them together), acts when memory runs out, and learns whether its own job starts now.
+"""
+import json
+import re
+import time
+
+from . import board, machine, person, process, rules, store
+
+LOOK_SECONDS = 1.0              # how often anyone comes by
+READINGS_KEPT_SECONDS = 12.0
+PROCESSOR_SECONDS = 9.5         # "10 seconds" of readings taken about a second apart
+ENGINE = 5                      # marks the entries this version made; only their processes are ever paused
+
+
+def take(ask=None, hold=None, wait=30.0):
+    """Come by once. With `ask` (a waiting job's entry): the booking when it starts now, else None, and the reason is in
+    ask["why"]. With `hold` (a running job's booking): put back should the board have lost it."""
+    with board.locked(wait):
+        now = board.load()
+        before = _signature(now)
+        for dead in board.clean(now):
+            _tell_lost(dead)
+        if hold and all(one["id"] != hold["id"] for one in now["holds"]):
+            now["holds"].append(hold)
+        readings, fresh = _read_computer(now)
+        if fresh:
+            _last_resort(now, readings)
+        booking = _start_or_wait(now, readings, ask) if ask else None
+        if _signature(now) != before:
+            board.save(now)
+        return booking
+
+
+def due():
+    """Is it a second since anyone read the computer? A cheap look before taking the lock."""
+    last = store.read_json(store.path("readings.json"))
+    return not isinstance(last, list) or not last or not 0 <= time.time() - last[-1]["time"] < LOOK_SECONDS
+
+
+def _signature(now):
+    return json.dumps([now["holds"], now["queue"], now["down"]])
+
+
+def _tell_lost(hold):
+    store.add_history("released", owner=hold["owner"], app=hold["owner"], job=hold.get("job"), hold=hold["id"],
+                      project=hold.get("project"), outcome="lost", resource="pc",
+                      held_minutes=round((store.seconds_since(hold.get("started")) or 0) / 60, 1))
+
+
+# ---------------------------------------------------------------- reading the computer
+
+def _read_computer(now):
+    """(the readings of the last seconds, oldest first, and whether this call made a new one)."""
+    kept = store.read_json(store.path("readings.json"))
+    kept = [one for one in kept if 0 <= time.time() - one["time"] < READINGS_KEPT_SECONDS] if isinstance(kept, list) else []
+    if kept and time.time() - kept[-1]["time"] < LOOK_SECONDS:
+        return kept, False
+    everything, before = process.table(), kept[-1] if kept else None
+    times = machine.processor_times()
+    one = dict(machine.memory(), time=time.time(), times=times, used={}, card_used={},
+               processor=machine.processor_percent(before and before["times"], times))
+    wants_card = any(entry.get("card") for entry in now["holds"] + now["queue"])
+    one["card"] = machine.card() if wants_card else None
+    card_users = machine.card_memory_by_process() if one["card"] else {}
+    for hold in now["holds"]:
+        pids = processes(hold, everything)
+        one["used"][hold["id"]] = round(process.memory_gb(pids, everything), 3)
+        one["card_used"][hold["id"]] = round(sum(card_users.get(pid, 0.0) for pid in pids), 3)
+        for most, now_used in (("peak", one["used"]), ("card_peak", one["card_used"])):
+            if now_used[hold["id"]] > hold.get(most, 0.0) + 0.02:
+                hold[most] = now_used[hold["id"]]
+    kept.append(one)
+    store.write_json(store.path("readings.json"), kept)
+    return kept, True
+
+
+def processes(hold, everything=None):
+    """{id: start time} of everything a booked job runs. `everything`: a process table just read."""
+    pid, started = (hold["job_pid"], hold.get("job_pid_start")) if hold.get("job_pid") else (
+        hold.get("pid"), hold.get("pid_start"))
+    if not pid or hold.get("host") not in (None, store.HOST):
+        return {}
+    return process.family(pid, started, everything or process.table(), group_name(hold["id"]))
+
+
+def group_name(hold_id):
+    """The name Windows keeps a job's processes together under."""
+    return "Local\\studio-lock-%s" % hold_id
+
+
+def last_readings():
+    """The newest readings, for the page and `status`; empty when nobody took one lately."""
+    kept = store.read_json(store.path("readings.json"))
+    return kept if isinstance(kept, list) else []
+
+
+# ---------------------------------------------------------------- deciding
+
+def _start_or_wait(now, readings, ask):
+    """Keep this ask's place in line and start it when it is its turn."""
+    mine = next((one for one in now["queue"] if one["id"] == ask["id"]), None)
+    if mine is None:
+        mine = _same_ask_before(now, ask)
+        if mine is None:
+            now["queue"].append(ask)
+            mine = ask
+        else:                                           # it asked before and went away: the same place in line
+            mine.update({key: value for key, value in ask.items() if key not in ("since", "at")})
+    ask.update(since=mine["since"], at=mine["at"])
+    answer = decide(now, readings)[ask["id"]]
+    mine["why"] = ask["why"] = answer.why if answer else None
+    if answer and answer.for_room:
+        mine.setdefault("room_since", time.time())
+    if (store.seconds_since(mine.get("seen")) or 1e9) > 60:
+        mine["seen"] = store.now_text()
+    if answer:
+        return None
+    booking = {key: value for key, value in mine.items() if key not in ("at", "seen", "why", "room_since")}
+    booking["started"] = store.now_text()
+    now["queue"].remove(mine)
+    now["holds"].append(booking)
+    return booking
+
+
+def _same_ask_before(now, ask):
+    return next((one for one in now["queue"] if one.get("key") == ask["key"] and one["resources"] == ask["resources"] and
+                 one.get("engine") == ENGINE and not board.owner_lives(one)), None)
+
+
+def waiting(now):
+    """The asks somebody waits for, in the order they start."""
+    return sorted((ask for ask in now["queue"] if ask.get("engine") == ENGINE and board.owner_lives(ask)),
+                  key=lambda ask: ask["at"])
+
+
+def decide(now, readings):
+    """rules.decide for this board: {ask id: None (it starts now) or a rules.Wait}."""
+    latest = readings[-1]
+    line = [{"id": ask["id"], "title": "%s (%s)" % (ask["job"], ask["owner"]), "names": ask["resources"],
+             "size": ask["mem_gb"], "inside": bool(ask.get("inside")), "card": ask.get("card"),
+             "waited": time.time() - ask.get("room_since", time.time())} for ask in waiting(now)]
+    running = [_as_rules_see(hold, latest) for hold in now["holds"] if not hold.get("inside")]
+    computer = {"free": latest["free"], "committed": latest["committed"], "limit": latest["limit"],
+                "cushion": rules.cushion(latest["total"] or 0), "processor_full": _processor_full(readings),
+                "card": latest["card"]}
+    return rules.decide(line, running, computer, _taken(now), person.switch()["mode"])
+
+
+def _taken(now):
+    """The named things nobody can have now, and why."""
+    taken = {name: "in use by %s (%s)" % (hold["job"], hold["owner"]) for hold in now["holds"]
+             for name in hold["resources"]}
+    taken.update({name: "down: %s" % (why.get("why") if isinstance(why, dict) else why)
+                  for name, why in now["down"].items()})
+    for ask in waiting(now):                            # a claim is often for the program that has the port already
+        for name in ask["resources"] if ask.get("via") != "claim" else []:
+            port = re.match(r"port-(\d{1,5})$", name)
+            if port and name not in taken and int(port.group(1)) < 65536 and machine.port_in_use(int(port.group(1))):
+                taken[name] = "in use by a program outside Studio Lock"
+    return taken
+
+
+def _as_rules_see(hold, latest):
+    paused = hold.get("paused") or {}
+    return {"id": hold["id"], "size": float(hold.get("mem_gb") or 0), "used": latest["used"].get(hold["id"], 0.0),
+            "age": store.seconds_since(hold.get("started")) or 0.0, "started": str(hold.get("started")),
+            "paused": bool(paused), "paused_for": time.time() - paused["time"] if paused else 0.0,
+            "card": hold.get("card"), "card_used": latest["card_used"].get(hold["id"], 0.0)}
+
+
+def _processor_full(readings):
+    lately = [one["processor"] for one in readings if one["time"] > readings[-1]["time"] - PROCESSOR_SECONDS - 1]
+    long_enough = readings[-1]["time"] - readings[0]["time"] >= PROCESSOR_SECONDS
+    return long_enough and None not in lately and min(lately) > rules.PROCESSOR_FULL
+
+
+# ---------------------------------------------------------------- the last resort
+
+def _last_resort(now, readings):
+    """Pause or resume jobs when rules.last_resort says so."""
+    ours = {hold["id"]: hold for hold in now["holds"] if hold.get("engine") == ENGINE and hold.get("job_pid") and
+            not hold.get("inside")}
+    if readings[-1]["free"] is None or not ours:
+        return
+    earlier = readings[-4:][0]["used"]                  # memory comes in steps: growth is seen over three readings
+    running = []
+    for hold in ours.values():
+        seen = _as_rules_see(hold, readings[-1])
+        running.append(dict(seen, grew=(seen["used"] - earlier.get(hold["id"], 0.0)) / 3))
+    history = [{"free": one["free"], "commit_left": one["limit"] - one["committed"] if one["limit"] else None}
+               for one in readings]
+    act = rules.last_resort(running, history, rules.cushion(readings[-1]["total"] or 0))
+    for hold_id in act[1] if act else []:
+        (pause if act[0] == "pause" else resume)(now, ours[hold_id])
+
+
+def pause(now, hold):
+    """Hold a job where it is. Written on the board before it happens, so whoever comes by after a crash resumes it."""
+    pids = processes(hold)
+    hold["paused"] = {"time": time.time(), "pids": sorted(pids.items())}
+    board.save(now)
+    held = process.pause(pids)
+    more = {pid: started for pid, started in processes(hold).items() if pid not in pids}
+    held.update(process.pause(more))                    # what it started in that moment
+    hold["paused"]["pids"] = sorted(held.items())
+    store.add_history("paused", owner=hold["owner"], job=hold["job"], hold=hold["id"])
+
+
+def resume(now, hold):
+    """Let a paused job go on: what the board says was held, and anything the job has now."""
+    held = dict(hold.pop("paused")["pids"])
+    process.resume({**processes(hold), **held})
+    store.add_history("resumed", owner=hold["owner"], job=hold["job"], hold=hold["id"])

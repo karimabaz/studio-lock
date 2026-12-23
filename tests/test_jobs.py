@@ -1,0 +1,253 @@
+"""Real jobs in real processes: each runs once, things go to one at a time, and nothing is left behind whoever dies."""
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import unittest
+
+from helpers import PROGRAM, PYTHON, SMALL_COMPUTER, OwnFolder, python
+
+from studiolock import board, person, process, store, turns
+
+WINDOWS = os.name == "nt"
+NOTE = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')"
+SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
+GROW = """import sys, time
+kept = []
+for step in range(int(sys.argv[1])):
+    kept.append(b"x" * (25 * 2 ** 20)); time.sleep(float(sys.argv[2]))
+time.sleep(float(sys.argv[3]))"""
+
+
+class Running(OwnFolder):
+    def test_a_job_keeps_its_own_output_and_exit_code(self):
+        code, out = self.sl("run", "--", *python("print('hello'); raise SystemExit(7)"))
+        self.assertEqual((code, out.strip()), (7, "hello"))
+        row, = self.history()
+        self.assertEqual((row["outcome"], row["exit_code"]), ("failed", 7))
+        self.assertEqual(self.board()["holds"], [])
+
+    def test_a_command_that_does_not_exist_leaves_nothing_booked(self):
+        code, out = self.sl("run", "--", "no-such-program-here")
+        self.assertEqual(code, 127)
+        self.assertIn("could not be started", out)
+        self.assertEqual(self.board()["holds"], [])
+
+    def test_a_thing_goes_to_one_job_at_a_time_and_the_next_gets_it(self):
+        log = self.path("log.txt")
+        code = "import sys, time; f = open(sys.argv[1], 'a'); f.write('in\\n'); f.flush(); time.sleep(.4); f.write('out\\n')"
+        jobs = [self.popen("run", "phone", "--job", "j%d" % n, "--wait", 2, "--", *python(code, log)) for n in range(4)]
+        self.assertEqual([job.wait(60) for job in jobs], [0] * 4)
+        with open(log) as file:
+            self.assertEqual(file.read().split(), ["in", "out"] * 4)
+
+    def test_busy_is_75_with_the_reason_and_nothing_ran(self):
+        holder = self.popen("run", "phone", "--job", "holder", "--", *python(SLEEP, 30))
+        self.until(lambda: self.board()["holds"])
+        code, out = self.sl("run", "phone", "--wait", 0, "--", *python(NOTE, self.path("ran"), "x"))
+        self.assertEqual(code, 75)
+        self.assertIn("phone is in use by holder", out)
+        self.assertFalse(os.path.exists(self.path("ran")))
+        self.assertIsNone(holder.poll())
+
+    def test_twelve_at_once_each_run_once(self):
+        log = self.path("log.txt")
+        jobs = [self.popen("run", "--job", "same", "--wait", 5, "--", *python(NOTE, log, n)) for n in range(12)]
+        self.assertEqual([job.wait(120) for job in jobs], [0] * 12)
+        with open(log) as file:
+            self.assertEqual(sorted(map(int, file.read().split())), list(range(12)))
+        self.assertEqual(self.board()["holds"] + self.board()["queue"], [])
+
+    def test_an_agent_that_left_holds_nobody_back_and_finds_its_place_again(self):
+        self.popen("run", "phone", "--job", "holder", "--", *python(SLEEP, 3))
+        self.until(lambda: self.board()["holds"])
+        self.assertEqual(self.sl("run", "phone", "--job", "first", "--wait", 0, "--", *python("pass"))[0], 75)
+        asked = self.board()["queue"][0]
+        second = self.popen("run", "phone", "--job", "second", "--wait", 1, "--", *python(SLEEP, 3))
+        self.until(lambda: any(hold["job"] == "second" for hold in self.board()["holds"]))
+        again = self.popen("run", "phone", "--job", "first", "--wait", 1, "--", *python("pass"))
+        self.until(lambda: any(ask["pid"] != asked["pid"] for ask in self.board()["queue"]))
+        self.assertEqual([ask["since"] for ask in self.board()["queue"]], [asked["since"]])
+        self.assertEqual([second.wait(30), again.wait(30)], [0, 0])
+
+    def test_a_port_somebody_else_listens_on_is_not_given_out(self):
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            code, out = self.sl("run", "port-%d" % other.getsockname()[1], "--wait", 0, "--", *python("pass"))
+        self.assertEqual(code, 75)
+        self.assertIn("outside Studio Lock", out)
+
+
+class Inside(OwnFolder):
+    """A job's command may call Studio Lock itself: it never waits for the job around it."""
+
+    def nested(self, *things):
+        """run THING[0] -- run THING[1] -- ... -- print"""
+        command = python("print('the innermost ran')")
+        for thing in reversed(things):
+            command = [PYTHON, PROGRAM, "run", thing, "--wait", "0", "--"] + command
+        return command[2:]
+
+    def test_for_a_thing_its_own_job_has_and_for_one_further_out(self):
+        for things in (["phone", "phone"], ["phone", "port-47111", "phone"], ["a", "b", "c", "a", "b"]):
+            code, out = self.sl(*self.nested(*things))
+            self.assertEqual((code, out.strip()), (0, "the innermost ran"), things)
+
+    def test_it_goes_on_while_the_person_paused_new_jobs(self):
+        waits_then_asks = "import subprocess, sys, time; time.sleep(1); sys.exit(subprocess.call(sys.argv[1:]))"
+        inner = [PYTHON, PROGRAM] + self.nested("port-47112")
+        run = self.popen("run", "phone", "--", *python(waits_then_asks, *inner))
+        self.until(lambda: self.board()["holds"])
+        person.set_switch("paused")
+        self.assertEqual(run.wait(30), 0)
+        self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 75)
+
+
+class WhoDies(OwnFolder):
+    """The design's table: what happens when each of them dies."""
+
+    def job_pid(self):
+        return self.until(lambda: next((hold.get("job_pid") for hold in self.board()["holds"]), None))
+
+    def free(self):
+        return self.sl("run", "phone", "--wait", 0, "--", *python("pass"))[0] == 0
+
+    def test_the_runner_dies_and_the_booking_lives_as_long_as_the_job(self):
+        run = self.popen("run", "phone", "--", *python(SLEEP, 4))
+        pid = self.job_pid()
+        run.kill()
+        run.wait()
+        self.assertFalse(self.free())
+        self.until(lambda: not process.is_running(pid))
+        self.assertTrue(self.free())
+        self.assertEqual(self.history()[0]["outcome"], "lost")
+
+    def test_a_paused_job_whose_runner_died_goes_on(self):
+        run = self.popen("run", "--job", "held", "--", *python(SLEEP, 2))
+        self.job_pid()
+        with board.locked():
+            now = board.load()
+            hold = now["holds"][0]
+            turns.pause(now, hold)
+            board.save(now)
+            run.kill()                                  # while the board is held, so its own look can't resume the job
+            run.wait()
+            time.sleep(3)
+            self.assertTrue(process.is_running(hold["job_pid"], hold["job_pid_start"]), "it was not paused")
+        self.until(lambda: self.sl("status")[0] == 0 and not process.is_running(hold["job_pid"]), 30, "it stayed paused")
+
+    def test_a_claim_ends_with_its_process(self):
+        holder = subprocess.Popen(python(SLEEP, 30))
+        self.started.append(holder)
+        self.assertEqual(self.sl("claim", "phone", "--pid", holder.pid)[0], 0)
+        self.assertFalse(self.free())
+        holder.kill()
+        holder.wait()
+        self.assertTrue(self.free())
+
+    def test_a_process_id_used_again_is_not_the_old_process(self):
+        me = board.identity(os.getpid())
+        with board.locked():
+            now = board.load()
+            now["holds"].append(dict(me, pid_start=me["pid_start"] - 5, id="old", owner="x", app="x", job="old", type="other",
+                                     task_type="other", resources=["phone"], mem_gb=1, started=store.now_text(), via="claim"))
+            board.save(now)
+        self.assertTrue(self.free())
+
+    def test_the_computer_started_again(self):
+        if not board.boot():
+            self.skipTest("start times never repeat on this system")
+        self.assertFalse(board.owner_lives(dict(board.identity(os.getpid()), boot="another start-up")))
+
+    @unittest.skipIf(WINDOWS, "Windows has no signal to pass on")
+    def test_a_signal_to_end_reaches_the_job(self):
+        run = self.popen("run", "--", *python(SLEEP, 30))
+        pid = self.job_pid()
+        run.send_signal(signal.SIGTERM)
+        self.assertEqual(run.wait(20), 128 + signal.SIGTERM)
+        self.assertFalse(process.is_running(pid))
+        self.assertEqual(self.board()["holds"], [])
+
+
+class Tickets(OwnFolder):
+    def ticket(self, *command, things=()):
+        code, out = self.sl("start", *things, "--json", "--", *command)
+        self.assertEqual(code, 0, out)
+        return json.loads(out)["ticket"]
+
+    def hold_the_phone(self):
+        self.popen("run", "phone", "--job", "holder", "--", *python(SLEEP, 60))
+        self.until(lambda: self.board()["holds"])
+
+    def test_it_runs_once_and_gives_the_jobs_exit_code(self):
+        log = self.path("ran")
+        name = self.ticket(*python(NOTE + "; print('done here'); raise SystemExit(5)", log, "x"))
+        code, out = self.sl("ticket", "status", name, "--wait", 30)
+        self.assertEqual(code, 5, out)
+        self.assertIn("done here", out)
+        with open(log) as file:
+            self.assertEqual(file.read(), "x\n")
+
+    def test_the_same_command_twice_is_one_ticket(self):
+        command = python(NOTE + "; import time; time.sleep(2)", self.path("ran"), "x")
+        starts = [self.popen("start", "--json", "--", *command) for _ in range(4)]
+        names = {json.loads(start.communicate(timeout=60)[0].decode())["ticket"] for start in starts}
+        self.assertEqual(len(names), 1)
+        self.sl("ticket", "status", names.pop(), "--wait", 30)
+        with open(self.path("ran")) as file:
+            self.assertEqual(file.read(), "x\n")
+
+    def test_a_waiting_one_can_be_canceled_and_never_runs(self):
+        self.hold_the_phone()
+        name = self.ticket(*python(NOTE, self.path("ran"), "x"), things=["phone"])
+        self.until(lambda: "phone is in use" in self.sl("ticket", "status", name)[1])
+        self.assertEqual(self.sl("ticket", "status", name)[0], 75)
+        self.assertEqual(self.sl("ticket", "cancel", name)[0], 0)
+        self.assertFalse(os.path.exists(self.path("ran")))
+        self.assertEqual(self.board()["queue"], [])
+
+    def test_a_dead_runner_reads_as_lost_in_plain_words(self):
+        self.hold_the_phone()
+        name = self.ticket(*python("pass"), things=["phone"])
+        with open(self.path("tickets", name + ".json")) as file:
+            runner = json.load(file)["runner_pid"]
+        os.kill(runner, signal.SIGTERM if WINDOWS else signal.SIGKILL)
+        self.until(lambda: not process.is_running(runner))
+        code, out = self.sl("ticket", "status", name)
+        self.assertEqual(code, 1)
+        self.assertIn("The job never ran", out)
+
+
+class Memory(OwnFolder):
+    """A real burst on a computer that pretends to have 4 GB: started all at once, these jobs need more than that."""
+
+    def burst(self, count, *grow, learned=None):
+        env = {"program": SMALL_COMPUTER, "PRETEND_GB": "4"}
+        if learned:
+            self.assertEqual(self.sl("run", "--job", "grow", "--", *python(GROW, *learned), **env)[0], 0)
+        jobs = [self.popen("run", "--job", "grow", "--wait", 10, "--", *python(GROW, *grow), **env) for _ in range(count)]
+        self.assertEqual([job.wait(300) for job in jobs], [0] * count)
+        with open(self.path("pretend_free.txt")) as file:
+            lowest = min(map(float, file))
+        self.assertEqual(self.board()["holds"] + self.board()["queue"], [])
+        return lowest
+
+    def test_jobs_of_a_known_size_wait_until_they_fit(self):
+        self.assertGreater(self.burst(8, 28, 0.01, 1, learned=(28, 0.01, 1)), 1.7)
+        self.assertEqual(self.history("paused"), [])
+
+    def test_jobs_never_seen_before_do_not_start_together(self):
+        self.assertGreater(self.burst(6, 28, 0.01, 1), 1.7)
+
+    def test_jobs_that_turn_out_far_bigger_are_paused_in_time_and_all_end(self):
+        self.assertGreater(self.burst(8, 28, 0.2, 2, learned=(4, 0.01, 1)), 0.0)
+        self.assertTrue(self.history("paused"))
+        self.assertEqual(len(self.history("resumed")), len(self.history("paused")))
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())

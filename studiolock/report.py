@@ -1,0 +1,150 @@
+"""What runs, what waits and why, as one document. The page, `status`, `report` and a paired phone all show this one.
+Its shape is schema 1, which B7 Admin and B7 Launcher read: a field may be added, never renamed."""
+import os
+import secrets
+
+from . import __version__, board, person, rules, store, turns
+
+SCHEMA = 1
+NO_READING = {"total": None, "free": None, "limit": None, "committed": None, "processor": None, "used": {}}
+
+
+def document():
+    """The status now. Raises BoardError when the board can't be read."""
+    if turns.due():
+        try:
+            turns.take(wait=2.0)                        # nobody has looked lately: a fresh reading, dead jobs dropped
+        except (board.BoardError, OSError):
+            pass
+    now, readings = board.load(), turns.last_readings()
+    latest = readings[-1] if readings else NO_READING
+    total, cushion = latest["total"] or 0, rules.cushion(latest["total"] or 0)
+    cores, switch = os.cpu_count() or 1, person.switch()
+    return {
+        "schema": SCHEMA, "studio_lock": __version__, "time": store.now_text(), "host": store.HOST,
+        "machine": {"id": _machine_id(), "name": _machine_name(), "cores": cores, "memory_gb": round(total, 1),
+                    "keep_cores": 0, "keep_memory_gb": cushion, "budget_cores": cores,
+                    "budget_memory_gb": round(max(0.0, total - cushion), 1), "floor_gb": cushion},
+        "booked": {"cores": len(now["holds"]), "memory_gb": round(sum(hold.get("mem_gb") or 0 for hold in now["holds"]), 1),
+                   "gpu": any(hold.get("gpu") for hold in now["holds"])},
+        "live": {"cpu_percent": _rounded(latest["processor"]), "free_memory_gb": _rounded(latest["free"]),
+                 "gpu_percent": None, "commit_gb": _rounded(latest["committed"]),
+                 "commit_limit_gb": _rounded(latest["limit"])},
+        "mode": dict(switch, mode="paused") if switch["mode"] == "glass" else switch, "lockdown": switch["mode"] == "glass",
+        "running": [_running(hold, latest) for hold in now["holds"]],
+        "waiting": [dict(_job(ask, "since"), position=place + 1, name=ask["id"], why=ask.get("why"))
+                    for place, ask in enumerate(turns.waiting(now))],
+        "resources": _things(now), "week": _week(finished(7)), "phone": {"on": False, "phones": 0}, "agents": []}
+
+
+def _job(entry, since):
+    return {"owner": entry["owner"], "project": entry.get("project"), "job": entry.get("job"), "type": entry["type"],
+            "resources": entry["resources"], "cpu": entry.get("cpu") or 1, "memory_gb": round(entry.get("mem_gb") or 0, 1),
+            "gpu": bool(entry.get("gpu")), "since": entry.get(since), "ticket": entry.get("ticket"),
+            "minutes": round((store.seconds_since(entry.get(since)) or 0) / 60, 1)}
+
+
+def _running(hold, latest):
+    one = dict(_job(hold, "started"), hold=hold["id"], memory_now_gb=latest["used"].get(hold["id"]),
+               expected_minutes=None, late_minutes=0)
+    return dict(one, paused=True, paused_why="memory ran short; it goes on by itself") if hold.get("paused") else one
+
+
+def _rounded(number):
+    return None if number is None else round(number, 1)
+
+
+def _things(now):
+    """Every named thing: the person's own from config.json, and whatever is booked or down now."""
+    known = store.config().get("resources")
+    notes = {name: about.get("note", "") for name, about in known.items() if isinstance(about, dict)} if \
+        isinstance(known, dict) else {}
+    holders = {name: hold for hold in now["holds"] for name in hold["resources"]}
+    found = []
+    for name in sorted(set(notes) | set(holders) | set(now["down"])):
+        hold, why = holders.get(name), now["down"].get(name)
+        found.append({"name": name, "note": notes.get(name, ""), "gpu": False,
+                      "down": why.get("why") if isinstance(why, dict) else why,
+                      "held_by": hold and {"owner": hold["owner"], "job": hold.get("job"), "since": hold.get("started")}})
+    return found
+
+
+def _machine_id():
+    """This computer's lasting id: random, made once, so other programs can tell computers apart."""
+    kept = store.read_json(store.path("machine.json"))
+    if isinstance(kept, dict) and isinstance(kept.get("id"), str):
+        return kept["id"]
+    made = secrets.token_hex(16)
+    store.write_json(store.path("machine.json"), {"id": made, "created": store.now_text()})
+    return made
+
+
+def _machine_name():
+    about = store.config().get("machine")
+    name = about.get("name") if isinstance(about, dict) else None
+    return store.clean_name(name, 60) if isinstance(name, str) and name.strip() else store.HOST
+
+
+# ---------------------------------------------------------------- finished jobs
+
+def finished(days):
+    """The rows of jobs that ended in the last days, oldest first."""
+    return [row for row in store.read_history() if row.get("kind") == "released" and
+            (store.seconds_since(row.get("time")) or 0) < 86400 * days]
+
+
+def _week(rows):
+    owners = {}
+    for row in rows:
+        one = owners.setdefault(str(row.get("owner") or row.get("app") or "?"), {
+            "jobs": 0, "hours": 0.0, "waited_minutes": 0.0, "ran_long": 0, "failed": 0, "stuck": 0})
+        one["jobs"] += 1
+        one["hours"] = round(one["hours"] + (row.get("held_minutes") or 0) / 60, 2)
+        one["waited_minutes"] = round(one["waited_minutes"] + (row.get("waited_minutes") or 0), 1)
+        one["failed"] += row.get("outcome") not in ("ok", "lost", None)
+        one["stuck"] += row.get("outcome") == "lost"
+    return {"days": 7, "down_minutes": 0, "owners": owners}
+
+
+# ---------------------------------------------------------------- as text
+
+def as_text(now):
+    """The document as the lines `status` prints."""
+    live, machine = now["live"], now["machine"]
+    lines = ["Studio Lock %s on %s: %s of %s GB memory free, processor %s%% busy, switch: %s" % (
+        now["studio_lock"], machine["name"], _shown(live["free_memory_gb"]), _shown(machine["memory_gb"]),
+        _shown(live["cpu_percent"]), "the glass is broken" if now["lockdown"] else now["mode"]["mode"])]
+    for one in now["running"]:
+        lines.append("  runs   %s (%s) for %.0f min, %s of %.1f GB%s%s" % (
+            one["job"], one["owner"], one["minutes"], _shown(one["memory_now_gb"]), one["memory_gb"], _with(one),
+            ", paused: %s" % one["paused_why"] if one.get("paused") else ""))
+    for one in now["waiting"]:
+        lines.append("  waits  %s (%s) for %.0f min%s: %s" % (one["job"], one["owner"], one["minutes"], _with(one),
+                                                              one["why"]))
+    if len(lines) == 1:
+        lines.append("  nothing runs and nothing waits")
+    for one in now["resources"]:
+        holder = one["held_by"]
+        state = "down, %s" % one["down"] if one["down"] else \
+            "in use by %s (%s)" % (holder["job"], holder["owner"]) if holder else "free"
+        lines.append("  %s: %s" % (one["name"], state))
+    return "\n".join(lines)
+
+
+def _with(one):
+    return ", with %s" % " and ".join(one["resources"]) if one["resources"] else ""
+
+
+def _shown(number):
+    return "?" if number is None else "%.1f" % number
+
+
+def history_text(rows):
+    """Finished jobs as a table."""
+    lines = ["%-19s %-20s %-28s %8s %8s %9s  %s" % ("ended", "project", "job", "waited", "ran", "memory", "how")]
+    for row in rows[-200:]:
+        lines.append("%-19s %-20.20s %-28.28s %6.1f m %6.1f m %6s GB  %s" % (
+            str(row.get("time"))[:19], row.get("project") or row.get("owner") or "?", row.get("job") or "?",
+            row.get("waited_minutes") or 0, row.get("held_minutes") or 0, _shown(row.get("peak_mem_gb")),
+            row.get("outcome") or "?"))
+    return "\n".join(lines)
