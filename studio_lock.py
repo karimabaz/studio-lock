@@ -6557,19 +6557,28 @@ def best_order(waiting, running, m, k=None):
     if not waiting:
         c, s = cost([])
         return elders, s, c
+    quick = sorted(waiting, key=lambda w: -w["weight"] / max(0.1, w["dur"]))
+    stop = time.perf_counter() + PLANNER_BUDGET_SECONDS / 2     # on a busy computer: the best order found by then
     if len(waiting) <= EXACT_UP_TO:
         best = None
         for o in itertools.permutations(waiting):
-            c, s = cost(list(o))
+            late = time.perf_counter() > stop
+            c, s = cost(quick if late else list(o))
+            if late:
+                if best is None or c < best[0] - 1e-9:
+                    best = (c, quick, s)
+                break
             if best is None or c < best[0] - 1e-9:
                 best = (c, list(o), s)
         return elders + best[1], best[2], best[0]
-    o = sorted(waiting, key=lambda w: -w["weight"] / max(0.1, w["dur"]))
+    o = quick
     c, s = cost(o)
     improved = True
     while improved:
         improved = False
         for i in range(len(o) - 1):
+            if time.perf_counter() > stop:
+                return elders + o, s, c
             o2 = o[:i] + [o[i + 1], o[i]] + o[i + 2:]
             c2, s2 = cost(o2)
             if c2 < c - 1e-9:

@@ -297,6 +297,36 @@ class Share(GraphicsBase):
         self.assertEqual(reads, [False])
         self.assertIs(sl.gpu_cards, real)
 
+    def test_a_plan_on_a_slow_computer_keeps_the_best_order_found_in_time(self):
+        jobs = [dict(id=str(i), owner="a", job=str(i), type="test", cpu=1, mem_gb=9.0, gpu=False, resources=[],
+                     waited=1.0, blocked=False, dur=float(9 - i), weight=1.0) for i in range(6)]
+        m = {"budget_cores": 10 ** 6, "budget_memory_gb": 10.0}
+        real = sl.simulate
+
+        def slow(*a, **k):
+            time.sleep(0.004)
+            return real(*a, **k)
+        for n in (6, 5):
+            waiting = jobs[:n] + ([dict(jobs[0], id="6%d" % i) for i in range(8)] if n == 5 else [])
+            t = time.perf_counter()
+            with mock.patch.object(sl, "simulate", slow):
+                order = sl.best_order(waiting, [], m)[0]
+            self.assertLess(time.perf_counter() - t, sl.PLANNER_BUDGET_SECONDS)
+            self.assertEqual(sorted(w["id"] for w in order), sorted(w["id"] for w in waiting))
+            self.assertEqual(order[0]["dur"], min(w["dur"] for w in waiting))       # the quick order at least
+
+    def test_a_narrower_run_still_books_its_graphics_past_the_chips_part(self):
+        self.cards("win0:8:8:Radeon 8060S:apu")
+        self.put([self.running(gpu_card="win0", gpu_gb=8.0)])
+        with mock.patch.object(sl, "intake_flex", lambda *a: (2, 1.5)), \
+                mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=16,gpu=0"}):
+            c = sl.job_cost(self.cfg, "a", "ai", "model", [], mem=6.0, gpu=True, intake={"gpu_mem_gb": 7.5, "flex": 2,
+                                                                                        "mem_gb": 6.0})
+            ok, h = sl.try_book(self.cfg, "a", "model", 5, os.getpid(), "ai", [], c, "run",
+                                extra={"intake": {"gpu_mem_gb": 7.5, "flex": 2}})
+        self.assertTrue(ok, h)
+        self.assertEqual((h.get("flex_width"), h["mem_gb"]), (2, 9.0))
+
     # ---- shown apart
     def test_who_asked_once_is_shown_apart_and_not_counted(self):
         self.put([], [self.waiting("left", 66, 40), self.waiting("here", 5, 0.2)])
