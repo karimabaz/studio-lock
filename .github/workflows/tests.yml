@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   windows:                                # while this version is being built: one Windows computer
-    if: github.event_name == 'push' && github.ref == 'refs/heads/claude/small'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/claude/small-line'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -20,30 +20,35 @@ jobs:
           python-version: "3.12"
       - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc
       - run: python -m unittest discover -v -s tests
-      - name: what the flush to disk costs
+      - name: what one look costs with 45 in line
         if: always()
         shell: python
         run: |
-          import os, statistics, subprocess, sys, tempfile, time
+          import os, statistics, sys, tempfile, time
           sys.path.insert(0, os.getcwd())
           os.environ["STUDIO_LOCK_HOME"] = tempfile.mkdtemp()
-          from studiolock import board
-          def took(act, times=60):
+          from studiolock import board, jobs, turns
+          def took(what, act, times=60):
               seen = []
               for _ in range(times):
                   begun = time.perf_counter(); act(); seen.append(1000 * (time.perf_counter() - begun))
-              return "median %.1f ms, slowest %.1f ms" % (statistics.median(seen), max(seen))
-          full = dict(board.empty(), holds=[dict(board.identity(os.getpid()), id=str(n), owner="x", job="x") for n in range(8)])
-          print("saving the board:", took(lambda: board.save(full)))
-          fsync, os.fsync = os.fsync, lambda number: None
-          print("without the flush:", took(lambda: board.save(full)))
-          os.fsync = fsync
-          run = [sys.executable, "studio_lock.py", "run", "--", sys.executable, "-c", "pass"]
-          board.save(board.empty())
-          print("run -- python -c pass:", took(lambda: subprocess.run(run, check=True), 15))
-          print("python -c pass alone:", took(lambda: subprocess.run(run[4:], check=True), 15))
+              print("%s: median %.1f ms, slowest %.1f ms" % (what, statistics.median(seen), max(seen)))
+          def empty_lock():
+              with board.locked():
+                  pass
+          turns.take(jobs.ask_for("x", "runs", ["phone"], ["runs"]))
+          asks = [jobs.ask_for("x", str(n), ["phone"], [str(n)]) for n in range(45)]
+          for ask in asks:
+              turns.take(ask)
+          now = board.load()
+          took("the lock alone", empty_lock)
+          took("saving the board", lambda: board.save(now))
+          turns.LOOK_SECONDS = 0.0
+          took("a look that reads the computer, under the lock", lambda: turns.take(asks[0]))
+          turns.LOOK_SECONDS = 600.0
+          took("a look without the lock", lambda: turns.take(asks[0]))
   test:                                   # everywhere people use it
-    if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small'
+    if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small-line'
     strategy:
       fail-fast: false
       matrix:
@@ -72,7 +77,7 @@ jobs:
           architecture: ${{ matrix.arch }}
       - run: python -m unittest discover -v -s tests
   linux:                                  # each Linux family with the Python it brings, as an ordinary user
-    if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small'
+    if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small-line'
     strategy:
       fail-fast: false
       matrix:

@@ -32,8 +32,7 @@ def document():
                  "commit_limit_gb": _rounded(latest["limit"])},
         "mode": dict(switch, mode="paused") if switch["mode"] == "glass" else switch, "lockdown": switch["mode"] == "glass",
         "running": [_running(hold, latest) for hold in now["holds"]],
-        "waiting": [dict(_job(ask, "since"), position=place + 1, name=ask["id"], why=ask.get("why"))
-                    for place, ask in enumerate(turns.waiting(now))],
+        "waiting": _waiting(now, readings),
         "resources": _things(now), "week": _week(finished(7)), "phone": {"on": False, "phones": 0}, "agents": []}
 
 
@@ -54,6 +53,17 @@ def _running(hold, latest):
     one = dict(_job(hold, "started"), hold=hold["id"], memory_now_gb=latest["used"].get(hold["id"]),
                expected_minutes=None, late_minutes=0)
     return dict(one, paused=True, paused_why="memory ran short; it goes on by itself") if hold.get("paused") else one
+
+
+def _waiting(now, readings):
+    """Who waits, in the order they start, each with the reason as of the last reading."""
+    answers, unknown = turns.decide(now, readings) if readings else {}, rules.Wait("the computer can't be read now", False)
+    found = []
+    for place, ask in enumerate(turns.waiting(now)):
+        answer = answers.get(ask["id"], unknown)
+        found.append(dict(_job(ask, "since"), position=place + 1, name=ask["id"],
+                          why=answer.why if answer else "it starts in a moment"))
+    return found
 
 
 def _rounded(number):

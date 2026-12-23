@@ -12,7 +12,7 @@ from unittest import mock
 
 from helpers import PROGRAM, PYTHON, SMALL_COMPUTER, OwnFolder, python
 
-from studiolock import board, jobs, person, process, store, tickets, turns
+from studiolock import board, jobs, person, process, report, store, tickets, turns
 
 WINDOWS = os.name == "nt"
 NOTE = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')"
@@ -152,6 +152,57 @@ class Running(OwnFolder):
             for ask in asks:                            # everyone looks again: the order stays
                 turns.take(ask)
             self.assertEqual(line(), wanted)
+
+    def test_a_line_where_nothing_happens_only_reads(self):
+        """However long it is, and though the reasons have new numbers at each look."""
+        room = jobs.ask_for("x", "runs", [], python("runs"))
+        self.assertTrue(turns.take(room))
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        asks = []
+        for length in (2, 10, 45):
+            while len(asks) < length:
+                asks.append(jobs.ask_for("x", str(len(asks)), ["phone"] if len(asks) % 2 else [], python(str(len(asks)))))
+                asks[-1]["mem_gb"] = 1e6
+                turns.take(asks[-1])
+            reading, reasons = turns.last_readings()[-1], set()
+            for look in range(4):
+                store.write_json(store.path("computer.json"), [dict(reading, time=time.time(), free=8.0 - look)])
+                with mock.patch.object(store, "write_text", side_effect=AssertionError("a look wrote")), \
+                        mock.patch.object(turns, "LOOK_SECONDS", 60.0), \
+                        mock.patch.object(board, "locked", side_effect=AssertionError("a look took the lock")):
+                    for ask in asks:
+                        self.assertIsNone(turns.take(ask))
+                reasons.add(asks[0]["why"])
+            self.assertEqual(len(reasons), 4)
+            waiting = report.document()["waiting"]
+            self.assertEqual([one["name"] for one in waiting], [ask["id"] for ask in asks])
+            self.assertIn("phone is in use by a claim", waiting[1]["why"])
+            self.assertIn("GB is free", waiting[0]["why"])
+
+    def test_who_still_waits_is_written_down_for_the_whole_line_at_once(self):
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
+        asks = [jobs.ask_for("x", str(n), ["phone"], python(str(n))) for n in range(5)]
+        for ask in asks:
+            turns.take(ask)
+        now, long_ago = board.load(), "2020-01-01T00:00:00+00:00"
+        for one in now["queue"]:
+            one["seen"] = long_ago
+        board.save(now)
+        with mock.patch.object(board, "save", side_effect=board.save) as save:
+            for ask in asks:
+                turns.take(ask)
+        self.assertEqual(save.call_count, 1)
+        self.assertNotIn(long_ago, [one["seen"] for one in self.board()["queue"]])
+
+    def test_a_busy_board_is_one_more_reason_to_wait(self):
+        busy, ask = board.BoardError("another program is changing the board"), jobs.ask_for("x", "x", [], python("pass"))
+        told = []
+        with mock.patch.object(turns, "take", side_effect=[busy, busy, "the booking"]):
+            self.assertEqual(jobs.wait_for_turn(ask, 60, told.append), "the booking")
+        self.assertEqual(told, [str(busy)])
+        for error, seconds in ((busy, 0), (board.BoardError("no", "access"), 60), (board.BoardError("full", "disk"), 60)):
+            with mock.patch.object(turns, "take", side_effect=error), self.assertRaises(board.BoardError):
+                jobs.wait_for_turn(ask, seconds)
 
     def test_a_port_somebody_else_listens_on_is_not_given_out(self):
         with socket.socket() as other:

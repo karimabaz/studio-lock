@@ -56,23 +56,29 @@ def outer_job():
     outer = os.environ.get(INSIDE)
     if not outer:
         return None
-    with board.locked():
-        return next((hold for hold in board.load()["holds"] if hold["id"] == outer), None)
+    return next((hold for hold in board.load()["holds"] if hold["id"] == outer), None)
 
 
 def wait_for_turn(ask, seconds, tell=lambda why: None, given_up=lambda: False):
     """Stay in line until this job starts and return its booking. Raises NotNow after `seconds` (its place in line is kept
-    for a while) or once the person broke the glass. `tell` hears each new reason; `given_up` is asked between looks."""
+    for a while) or once the person broke the glass. `tell` hears each new reason; `given_up` is asked between looks. A busy
+    board is a reason to wait like any other: BoardError only when it can't be used at all, or is busy to the end."""
     until, told = time.monotonic() + seconds, None
     while True:
-        booking = turns.take(ask)
-        if booking:
-            return booking
-        if _in_words(ask["why"]) != told:
-            told = _in_words(ask["why"])
-            tell(ask["why"])
+        try:
+            booking = turns.take(ask)
+            if booking:
+                return booking
+            why = ask["why"]
+        except board.BoardError as error:
+            if error.kind != "busy" or time.monotonic() >= until:
+                raise
+            why = str(error)
+        if _in_words(why) != told:
+            told = _in_words(why)
+            tell(why)
         if time.monotonic() >= until or given_up() or person.switch()["mode"] == "glass":
-            raise NotNow(ask["why"])
+            raise NotNow(why)
         time.sleep(min(turns.LOOK_SECONDS, max(0.05, until - time.monotonic())))
 
 

@@ -165,9 +165,9 @@ def load():
     file_path = store.board_path()
     if not os.path.lexists(file_path) and not os.path.lexists(_copy_path()):
         return empty()
-    board = _read(file_path)
+    board = read(file_path)
     if board is None:
-        board = _read(_copy_path())
+        board = read(_copy_path())
         if board is None:
             raise BoardError("the board %s is damaged, so nothing starts. The person can start a new one with "
                              "`studio_lock reset-board`" % file_path, "damaged")
@@ -181,9 +181,10 @@ def empty():
     return {"version": 3, "holds": [], "queue": [], "down": {}}
 
 
-def _read(file_path):
-    """A board file's content, or None when it is missing or not a sound board. Raises BoardError when the system can't read
-    it now: that says nothing about the board."""
+def read(file_path=None):
+    """The board as it is, or another file of its kind, with nothing mended: None when it is missing or not a sound board.
+    Raises BoardError when the system can't read it now: that says nothing about the board."""
+    file_path = file_path or store.board_path()
     for _ in range(20):
         try:
             board = json.loads(store.read_text(file_path))
