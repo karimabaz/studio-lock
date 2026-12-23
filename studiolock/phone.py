@@ -9,7 +9,7 @@ import signal
 import time
 import urllib.parse
 
-from . import phone_network, phone_qr, phone_server, phone_state, report, serving
+from . import board, phone_network, phone_qr, phone_server, phone_state, report, serving
 
 SCAN = "Scan this in B7 Launcher (Connect to Studio Lock) or another app that speaks Phone link."
 
@@ -38,7 +38,10 @@ def code_link(code_id, machine, addresses):
 
 def for_page():
     """What the page's card shows, and `phone list`. The code itself goes only to the page that asked for it."""
-    state, seen = phone_state.load(), phone_state.seen()
+    try:
+        state, seen = phone_state.load(), phone_state.seen()
+    except board.BoardError as error:                   # the rest of the page doesn't need it
+        return {"why_not": str(error), "on": False, "port": None, "refused": False, "open_code": None, "phones": []}
     code = state["pairing"]
     return {"why_not": phone_server.why_not(), "on": state["on"], "port": state["port"], "refused": state["refused"],
             "open_code": code["id"] if code and not code["used"] else None,
@@ -98,7 +101,7 @@ def _list(options, say, agrees):
     if options.json:
         print(json.dumps(now, indent=1))
         return
-    say("Phone link is %s." % ("on, port %d" % now["port"] if now["on"] else "off"))
+    say(now["why_not"] or "Phone link is %s." % ("on, port %d" % now["port"] if now["on"] else "off"))
     if now["refused"]:
         say("something else changed one of its files, so it is off and every phone has to pair again.")
     for phone in now["phones"]:

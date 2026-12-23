@@ -14,6 +14,7 @@ GB = 2.0 ** 30
 SUSPENDED, BELOW_NORMAL = 0x00000004, 0x00004000        # how a job's first process is created
 NO_WINDOW, NEW_GROUP, BREAKAWAY = 0x08000000, 0x00000200, 0x01000000
 QUERY, SUSPEND_RESUME, TERMINATE = 0x1000, 0x0800, 0x0001
+CLOCK_MARGIN = 300 * 10 ** 7                             # 5 minutes, as start_time() counts: the clock may be set after a restart
 STILL_ACTIVE, ACCESS_DENIED, NO_SUCH_PROCESS, MORE_DATA = 259, 5, 87, 234
 KILL_ON_CLOSE, MAY_BREAK_AWAY = 0x2000, 0x1800          # limits of a job object
 PRIORITY_CLASS, BREAKAWAY_OK = 0x20, 0x800
@@ -98,12 +99,12 @@ def _process(pid, access=QUERY):
 
 def is_running(pid, started=None):
     """Does the process with this id, `started` then, still run? False only when Windows says so. One that may not be opened
-    exists, but it is another one when `started` is from before the computer started: the system has that id now."""
+    exists, but it is another one when `started` is well before the computer started: the system has that id now."""
     with _process(pid) as handle:
         if not handle:
             error = ctypes.get_last_error()
             if error == ACCESS_DENIED and started is not None:
-                return started >= _computer_started()
+                return started >= _computer_started() - CLOCK_MARGIN
             return error != NO_SUCH_PROCESS
         code = wintypes.DWORD()
         return not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == STILL_ACTIVE

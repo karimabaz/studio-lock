@@ -99,7 +99,7 @@ def write_text(file_path, text, lasting=False):
             if lasting:
                 file.flush()
                 os.fsync(file.fileno())
-        _retried(os.replace, part, file_path)
+        retried(os.replace, part, file_path)
     except BaseException:
         remove(part)
         raise
@@ -117,13 +117,13 @@ def create(file_path):
 def remove(file_path):
     """Delete a file if it is there."""
     try:
-        _retried(os.remove, file_path)
+        retried(os.remove, file_path)
     except OSError:
         pass
 
 
-def _retried(act, *paths):
-    """Windows refuses to move or delete a file while anything has it open, if only for a moment."""
+def retried(act, *paths):
+    """Windows refuses to read, move or delete a file while another program has it open for itself, if only for a moment."""
     for attempt in range(40):
         try:
             return act(*paths)
@@ -176,7 +176,7 @@ def add_history(kind, **row):
         finally:
             os.close(number)
         if size > HISTORY_TURNS_OVER and not os.environ.get("STUDIO_LOCK_HISTORY"):     # another tool's stays whole
-            _retried(os.replace, history_path(), history_path() + ".1")
+            retried(os.replace, history_path(), history_path() + ".1")
     except OSError:
         pass
 

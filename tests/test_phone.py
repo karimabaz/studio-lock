@@ -215,6 +215,36 @@ class Off(Phones):
 
 
 class Pairing(Phones):
+    def test_turning_it_off_while_the_certificate_is_made_has_the_last_word(self):
+        """And nobody waits for the certificate: everything else can change the state meanwhile."""
+        def made_while(act):
+            begun, goes_on, said = threading.Event(), threading.Event(), []
+
+            def slowly(make=phone_certificate.make):
+                begun.set()
+                goes_on.wait(20)
+                return make()
+
+            def ask():
+                try:
+                    said.append(phone_state.open_code(self.port))
+                except ValueError as error:
+                    said.append(str(error))
+            with mock.patch.object(phone_certificate, "make", slowly):
+                asks = threading.Thread(target=ask)
+                asks.start()
+                begun.wait(20)
+                before = time.monotonic()
+                act()
+                self.assertLess(time.monotonic() - before, 5)
+                goes_on.set()
+                asks.join(30)
+            return said[0]
+        self.assertRegex(made_while(lambda: self.assertEqual(self.sl("phone", "off")[0], 0)), "was turned off")
+        self.assertEqual((phone_state.load()["on"], phone_state.certificate()), (False, ""))
+        self.assertEqual(made_while(phone_state.load), phone_state.load()["pairing"]["id"])
+        self.assertTrue(phone_state.load()["on"])
+
     def test_a_code_lets_one_phone_in_once(self):
         host, _ = self.paired()
         code = self.code()
@@ -246,6 +276,7 @@ class Pairing(Phones):
 
     def test_a_code_that_ran_out_lets_nobody_in_and_turns_it_off_again(self):
         host = self.host()
+        self.code()                                     # which makes the certificate
         with mock.patch.object(phone_state, "CODE_SECONDS", 2):
             code = self.code()
         self.assertTrue(phone_state.load()["on"])
@@ -392,6 +423,59 @@ class Keys(Phones):
             self.until(host.is_listening)
             self.assertTrue(self.refused(dict(phone, c=code["c"])))
             phone = self.pair()
+
+    @contextlib.contextmanager
+    def held(self, name):
+        """Another program has this file open for itself, as a virus scanner does. (Only Windows knows that.)"""
+        if os.name != "nt":
+            def read(file_path, *more, read=store.read_text):
+                if file_path == phone_state.file_path(name):
+                    raise PermissionError(13, "held")
+                return read(file_path, *more)
+            with mock.patch.object(store, "read_text", read):
+                yield
+            return
+        holds = subprocess.Popen(python(
+            "import ctypes, sys; from ctypes import wintypes; opens = ctypes.WinDLL('kernel32').CreateFileW;"
+            "opens.restype, opens.argtypes = wintypes.HANDLE, [wintypes.LPCWSTR] + 2 * [wintypes.DWORD] + [ctypes.c_void_p] + "
+            "2 * [wintypes.DWORD] + [wintypes.HANDLE];"
+            "found = opens(sys.argv[1], 0x80000000, 0, None, 3, 0, None);"
+            "print(found not in (None, ctypes.c_void_p(-1).value), flush=True); sys.stdin.read()", phone_state.file_path(name)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        with holds:
+            self.assertEqual(holds.stdout.readline().strip(), b"True")
+            try:
+                yield
+            finally:
+                holds.stdin.close()
+
+    def test_a_file_that_can_not_be_read_now_ends_no_pairing(self):
+        host, mine = self.paired()
+        connection, pem = self.connect(mine), phone_state.certificate()
+        for name in ("phones.json", "person.key", phone_state.CERTIFICATE):
+            with self.held(name):
+                for act in (phone_state.load, lambda: phone_state.turn(False), lambda: phone_state.open_code(self.port),
+                            lambda: phone_state.forget(mine["id"])):
+                    with self.assertRaisesRegex(board.BoardError, "can't be read now", msg=name):
+                        act()
+                self.assertIn("can't be read now", phone.for_page()["why_not"])
+                self.assertEqual(report.document()["phone"], {"on": False, "phones": 0})
+                with contextlib.suppress(OSError):      # a phone that comes now hears nothing it could take for "forgotten"
+                    self.assertIsNone(self.said_to(mine))
+            self.assertEqual((phone_state.load()["on"], phone_state.certificate()), (True, pem), name)
+            self.assertTrue(self.connect(mine).ask("ping")["ok"])
+        self.assertTrue(connection.ask("ping")["ok"])   # and who was connected still is
+        self.assertEqual(host.door._failures, {})
+
+    @unittest.skipUnless(os.name == "nt", "only there one program keeps another out")
+    def test_a_file_that_is_held_for_a_moment_is_waited_for(self):
+        self.paired()
+        with self.held(phone_state.CERTIFICATE):
+            turns_off = threading.Thread(target=phone_state.turn, args=(False,))
+            turns_off.start()
+            time.sleep(0.3)
+        turns_off.join(10)
+        self.assertEqual((phone_state.load()["on"], len(phone_state.load()["devices"])), (False, 1))
 
     def test_a_certificate_that_was_there_before_is_never_used(self):
         store.write_text(phone_state.file_path(phone_state.CERTIFICATE), "somebody else's")
@@ -588,6 +672,38 @@ class WhoMayCome(Phones):
         self.assertIs(leaves, phone)                                # all alike: the oldest
         door._phones_at["10.0.0.1"] = {"a phone"}                   # but one from where a phone proved itself before stays
         self.assertIs(comes("10.9.9.8", 99)[1], second)
+        door._phones_at.clear()                         # the larger part makes room: a crowd that says nothing never pushes
+        for spoke in (True, False):                     # out who speaks, nor one that says half a word who has yet to speak
+            door.callers = [phone] + door.callers[-phone_server.MOST_ARRIVING + 1:]
+            for one in door.callers:
+                one.spoke = not spoke
+            phone.spoke = spoke
+            self.assertIsNot(comes("10.9.9.7", 99)[1], phone)
+
+    def test_sixty_from_one_address_in_ten_seconds(self):
+        door = phone_server.Door()
+
+        def comes(address):
+            caller = phone_server.Caller(mock.Mock(), address)
+            came = door.let_in(caller)[0]
+            door.callers.clear()
+            return came
+        came = [comes("10.0.0.1") for _ in range(phone_server.ARRIVALS_EACH + 5)]
+        self.assertEqual(came, [True] * phone_server.ARRIVALS_EACH + [False] * 5)
+        self.assertTrue(comes("10.0.0.2"))
+        door._phones_at["10.0.0.1"] = {"a phone"}       # one phone proved itself there: it, and all behind that address, may
+        self.assertTrue(comes("10.0.0.1"))
+        door._phones_at.clear()
+        with mock.patch.object(phone_server, "LATELY_SECONDS", 0):
+            self.assertTrue(comes("10.0.0.1"))
+
+    def test_no_tls_for_one_that_went_without_a_word(self):
+        host, _ = self.paired()
+        ours, theirs = socket.socketpair()
+        theirs.close()
+        with ours, mock.patch.object(ssl, "SSLContext", side_effect=AssertionError("TLS was begun")):
+            with self.assertRaises(OSError):
+                host._shake_hands(phone_server.Caller(ours, HERE), time.monotonic() + 3)
 
     def test_four_finished_connections_from_one_address(self):
         host, phone = self.paired()

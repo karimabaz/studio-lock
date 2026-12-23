@@ -144,10 +144,10 @@ class Refused(OwnFolder):
 class Windows(OwnFolder):
     def test_only_a_clear_answer_makes_a_process_gone(self):
         from studiolock import windows
-        now, before = windows.start_time(os.getpid()), windows._computer_started() - 1
+        now, before = windows.start_time(os.getpid()), windows._computer_started() - 2 * windows.CLOCK_MARGIN
         self.assertGreater(now, windows._computer_started())
         for error, started, runs in ((87, now, False), (87, None, False), (5, now, True), (5, None, True), (5, before, False),
-                                     (8, now, True), (8, before, True)):
+                                     (5, before + 1.5 * windows.CLOCK_MARGIN, True), (8, now, True), (8, before, True)):
             with mock.patch.object(windows, "kernel32", mock.Mock(wraps=windows.kernel32, OpenProcess=lambda *asked: None)), \
                     mock.patch.object(windows.ctypes, "get_last_error", lambda: error):
                 self.assertEqual(process.is_running(4321, started), runs, (error, started))

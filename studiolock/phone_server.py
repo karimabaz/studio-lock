@@ -28,7 +28,8 @@ HANDSHAKE_SECONDS = 3                                   # for TLS and the phone'
 MOST_ARRIVING, MOST_ARRIVING_EACH = 64, 8               # connections that proved nothing yet: in all, from one address
 MOST_VISITING, MOST_VISITING_EACH = 8, 4                # and those that did
 FAILURES, REFUSED_SECONDS = 10, 60                      # so many wrong proofs in this time, then refused this long
-PROBES_EACH, PROBES_CHECKED, PROBES_ANSWERED, PROBE_SECONDS = 5, 500, 50, 10
+ARRIVALS_EACH = 60                                      # connections from one address in 10 seconds
+PROBES_EACH, PROBES_CHECKED, PROBES_ANSWERED, LATELY_SECONDS = 5, 500, 50, 10
 REMEMBERED = 4096                                       # addresses, probes: never more than this of each
 NETWORKS_SECONDS = 60                                   # Tailscale may start or stop
 
@@ -42,12 +43,12 @@ def why_not():
 
 
 class Caller:
-    """One connection. `named`: who it says it is; `phone_id`: which phone, once it proved it."""
+    """One connection. `spoke`: it sent something; `named`: who it says it is; `phone_id`: which phone, once it proved it."""
 
     def __init__(self, connection, address):
         self.connection, self.address, self.since = connection, phone_network.household(address), time.monotonic()
         self.named = self.phone_id = self.leave_by = None
-        self.visiting = False
+        self.spoke = self.visiting = False
 
 
 class Door:
@@ -56,12 +57,14 @@ class Door:
 
     def __init__(self):
         self.lock, self.callers = threading.Lock(), []
-        self._failures, self._refused_until, self._phones_at = {}, {}, {}
+        self._came, self._failures, self._refused_until, self._phones_at = {}, {}, {}, {}
 
     def let_in(self, caller):
         """Take a new connection in, or not when its address has to wait. Returns (in or not, who has to go for it)."""
         with self.lock:
             if self._refused_until.get(caller.address, 0) > time.monotonic() and not self._is_shared(caller.address):
+                return False, None
+            if caller.address not in self._phones_at and not _may_ask(self._came, caller.address, ARRIVALS_EACH):
                 return False, None
             arriving = [one for one in self.callers if not one.visiting]
             from_there = collections.Counter(one.address for one in arriving)
@@ -70,7 +73,9 @@ class Door:
                 arriving = [one for one in arriving if one.address == caller.address]
             elif len(arriving) < MOST_ARRIVING:
                 return True, None
-            return True, min(arriving, key=lambda one: (one.address in self._phones_at, -from_there[one.address], one.since))
+            crowd = 2 * sum(one.spoke for one in arriving) > len(arriving)      # those that spoke, or those that didn't
+            return True, min(arriving, key=lambda one: (one.address in self._phones_at, one.spoke != crowd,
+                                                        -from_there[one.address], one.since))
 
     def settle(self, caller, phone_id):
         """It proved who it is. False when it was told to go meanwhile, or there are enough connections already."""
@@ -267,7 +272,9 @@ class Host:
         """TLS as PHONE-LINK.md has it: this computer's certificate, always a fresh key exchange, and no way to come back
         without proving everything again. Returns the line to the caller; raises OSError when that fails."""
         caller.connection.settimeout(HANDSHAKE_SECONDS)
-        caller.connection.recv(1, socket.MSG_PEEK)      # TLS costs time: none for one that says nothing
+        caller.spoke = bool(caller.connection.recv(1, socket.MSG_PEEK))
+        if not caller.spoke:                            # it went, or was told to: TLS would cost time for nobody
+            raise OSError("it said nothing")
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)   # a new one each time: it would remember sessions
         tls.load_cert_chain(phone_state.file_path(phone_state.CERTIFICATE))
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -282,11 +289,12 @@ class Host:
         return phone_session.Line(caller.connection, lambda: not self.ended.is_set())
 
     def _is_known(self, caller, request):
-        """Does its first line prove who it is? Whatever is wrong with it, the same work is done."""
+        """Does its first line prove who it is? Whatever is wrong with it, the same work is done. Raises OSError when nobody can
+        tell now."""
         caller.named, given = phone_session.proof(request)
-        key = None
-        if self._try("look", self._look) and not self.door.is_refused(caller, caller.named):    # what changed just now counts
-            key = self._keys.get(caller.named)
+        if not self._try("look", self._look):           # what changed just now counts
+            raise OSError("the phones can't be read")
+        key = None if self.door.is_refused(caller, caller.named) else self._keys.get(caller.named)
         right = hmac.compare_digest(phone_state.as_text(key or self._nobody).encode(), given)
         return right and bool(key)
 
@@ -345,7 +353,8 @@ class Finder:
             return
         nonce, proof = probe[4:20], probe[20:]
         if len(probe) != 52 or probe[:4] != b"SLD1" or not phone_network.is_own(address[0], networks) or \
-                nonce in self._used or not self._may_check(address[0]):
+                nonce in self._used or not _may_ask(self._asked, address[0], PROBES_EACH) or \
+                not _count(self._checked, PROBES_CHECKED):
             return
         for name, key in keys.items():
             finder = phone_state.derived(key, "discovery key")
@@ -357,21 +366,22 @@ class Finder:
                     listening.sendto(b"SLR1" + said + _proof(finder, b"answer" + nonce + said), address)
                 return
 
-    def _may_check(self, address):
-        lately = self._asked.pop(address, [])
-        self._asked[address] = lately
-        _keep_newest(self._asked)
-        return _count(lately, PROBES_EACH) and _count(self._checked, PROBES_CHECKED)
-
 
 def _proof(key, said):
     return hmac.new(key, said, "sha256").digest()
 
 
+def _may_ask(asked, address, most):
+    """Is there room for one more from this address in the last 10 seconds? Then it is counted."""
+    asked[address] = lately = asked.pop(address, [])
+    _keep_newest(asked)
+    return _count(lately, most)
+
+
 def _count(times, most):
     """Is there room for one more in the last 10 seconds? Then it is counted."""
     now = time.monotonic()
-    times[:] = [when for when in times if now - when < PROBE_SECONDS]
+    times[:] = [when for when in times if now - when < LATELY_SECONDS]
     if len(times) < most:
         times.append(now)
         return True

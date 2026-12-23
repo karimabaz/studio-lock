@@ -63,7 +63,8 @@ b7sl://pair?v=2&id=<machine id>&n=<name>&h=<addresses>&p=<port>&s=<pairing secre
 ```
 
 Fields come in this order, joined by `&`, each `key=value`. A client must not rely on the order, must ignore keys it
-doesn't know, and must refuse a URI whose `v` it doesn't support.
+doesn't know, and must refuse a URI whose `v` it doesn't support, or whose `c` is missing or is anything but 43 characters
+that decode to 32 bytes: without it the phone can't tell this computer from another.
 
 | Key | Format | Meaning |
 |---|---|---|
@@ -261,9 +262,12 @@ What the full Studio Lock 4 sends and this version doesn't, so a client may not 
 ## Limits
 
 - Connections that haven't proved who they are: 64 at once, 8 per address (an IPv6 address counts as its whole /64). When
-  full, one is closed to make room: from the busiest address, the oldest, and last of all one from an address where a
-  paired phone proved itself before. So someone holding connections open, even from many addresses, can't lock a phone
-  out. A phone whose connection closes in that crowd tries again.
+  full, one is closed to make room: one that sent nothing yet (or one that did, when those are the larger part), from the
+  busiest address, the oldest; and last of all one from an address where a paired phone proved itself before. So someone
+  holding connections open, even from many addresses, can't lock a phone out. A phone whose connection closes in that
+  crowd tries again.
+- 60 new connections from one address in 10 seconds; more are closed at once. An address where a paired phone proved itself
+  before has no such limit.
 - 3 seconds for the TLS handshake and the proof together; 1 KB for the proof's line.
 - Connections that proved it: 8 at once, 4 per address; over that, a new one is closed. A connection idle for 120 seconds is
   closed (a `watch` counts as activity).

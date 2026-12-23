@@ -13,7 +13,7 @@ from . import machine
 SECONDS = 60                                            # it takes one or two; a busy computer may need longer
 DAYS = 36500
 # No PowerShell commands, only .NET itself: which commands there are depends on who started this. [NullString]: with a name,
-# even an empty one, Windows would keep the key.
+# even an empty one, Windows would keep the key. [Console]: PowerShell's own output may be logged by Windows.
 WINDOWS = """$ErrorActionPreference = 'Stop'
 $wish = [System.Security.Cryptography.CngKeyCreationParameters]::new()
 $wish.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
@@ -23,8 +23,9 @@ $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::n
     [System.Security.Cryptography.ECDsaCng]::new($key), [System.Security.Cryptography.HashAlgorithmName]::SHA256)
 $now = [DateTimeOffset]::UtcNow
 $made = $request.CreateSelfSigned($now.AddDays(-1), $now.AddDays(%d))
-[Convert]::ToBase64String($key.Export([System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob))
-[Convert]::ToBase64String($made.RawData)""" % DAYS
+$secret = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)
+[Console]::Out.WriteLine([Convert]::ToBase64String($secret))
+[Console]::Out.WriteLine([Convert]::ToBase64String($made.RawData))""" % DAYS
 
 
 def maker():

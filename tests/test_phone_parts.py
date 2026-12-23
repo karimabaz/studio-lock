@@ -184,6 +184,9 @@ class Keys(OwnFolder):
     def test_the_example_link(self):
         said = scan(EXAMPLE)
         self.assertEqual((said["key"], said["name"], raw(said["c"])), (bytes(range(32)), "Studio PC", bytes(range(32, 64))))
+        for other in (EXAMPLE.split("&c=")[0], EXAMPLE[:-1], EXAMPLE + "A", EXAMPLE[:-1] + "+"):     # no "c", or another length
+            with self.assertRaises(ValueError):
+                scan(other)
         code = phone_state.open_code(said["port"])
         with mock.patch.object(phone_state, "keys", lambda state: {"p:" + code: bytes(range(32))}), \
                 mock.patch.object(phone_state, "fingerprint", lambda: phone_state.as_text(bytes(range(32, 64)))):
@@ -237,6 +240,7 @@ class Keys(OwnFolder):
             phone.code_link(first, report.identity(), [])
 
     def test_a_code_that_ran_out_can_not_be_used(self):
+        phone_state.open_code()                         # which makes the certificate
         with mock.patch.object(phone_state, "CODE_SECONDS", 0):
             self.assertEqual(phone_state.use_code(phone_state.open_code()), "over")
 

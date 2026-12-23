@@ -54,20 +54,26 @@ def _is_private():
     return stat.S_ISDIR(info.st_mode) and (os.name == "nt" or info.st_uid == os.getuid() and not info.st_mode & 0o022)
 
 
+def _text(name):
+    """What a private file holds; "" when it isn't there, or no file. One that can't be read, because a virus scanner has it
+    open for example, wasn't changed by anybody: that raises BoardError when it lasts for a second."""
+    try:
+        return store.retried(store.read_text, file_path(name))
+    except (FileNotFoundError, store.NotOrdinary):
+        return ""
+    except OSError as error:
+        raise board.BoardError("%s can't be read now (%s). Your phones stay paired" % (file_path(name), error.strerror),
+                               "access") from error
+
+
 def _person_key():
     """The key all others come from; None when there is none that can be trusted."""
-    try:
-        return store.read_text(file_path("person.key")).strip().encode() or None if _is_private() else None
-    except OSError:
-        return None
+    return _text("person.key").strip().encode() or None if _is_private() else None
 
 
 def certificate():
     """This computer's certificate and its key, as PEM text; "" when there is none."""
-    try:
-        return store.read_text(file_path(CERTIFICATE))
-    except (OSError, ValueError):
-        return ""
+    return _text(CERTIFICATE)
 
 
 def fingerprint():
@@ -82,25 +88,28 @@ def _signature(key, state):
 
 def load(tries=10):
     """{"on", "port", "devices": [{"id", "name", "paired"}], "pairing": {"id", "expires", "used"} or None, "refused"}.
-    Refused: there is a file, but it isn't as Studio Lock signed it, so it counts as off with no phones."""
+    Refused: there is a file, but it isn't as Studio Lock signed it, so it counts as off with no phones. Raises BoardError when
+    a file can't be read now."""
     for _ in range(tries):                              # Windows: a file can't be opened while it is being replaced
         if not os.path.lexists(file_path()):
             return dict(_OFF, devices=[], refused=False)
-        state = _signed(store.read_json(file_path()))
+        state = _signed()
         if state:
             return _settled(dict({name: state.get(name, usual) for name, usual in _OFF.items()}, refused=False))
         time.sleep(0.02)
     return dict(_OFF, devices=[], refused=True)
 
 
-def _signed(kept):
+def _signed():
     """What phones.json holds when Studio Lock signed it, else None."""
-    key, state = _person_key(), kept.get("data") if isinstance(kept, dict) else None
-    if not key or not isinstance(state, dict):
-        return None
+    key = _person_key()
     try:
+        kept = json.loads(_text("phones.json"))
+        state = kept.get("data") if isinstance(kept, dict) else None
+        if not key or not isinstance(state, dict):
+            return None
         right = _signature(key, state).encode()
-    except RecursionError:                              # read, but nested too deeply to write: nothing Studio Lock made
+    except (ValueError, RecursionError):                # damaged, or nested too deeply: nothing Studio Lock made
         return None
     return state if hmac.compare_digest(right, str(kept.get("sig")).encode("utf-8", "replace")) else None
 
@@ -115,8 +124,8 @@ def _settled(state):
 
 
 def change(act):
-    """Let act(state) change the state while nobody else does, and save it signed. Returns what act returned. The first time
-    it is on, and after anything else touched the files, this computer gets a new certificate."""
+    """Let act(state) change the state while nobody else does, and save it signed. Returns what act returned. Only a
+    certificate that the signed file vouches for is used again."""
     if os.name == "nt":                                 # with the access list of the person's profile: the one Python makes for
         os.makedirs(folder(), exist_ok=True)            # a private folder names its "owner", which the full version refuses
     store.make_folder(folder())
@@ -124,18 +133,15 @@ def change(act):
         raise board.BoardError("other users may write in %s, so Phone link won't keep its key there" % folder(), "access")
     with board.locked(10, lock=file_path("phones.json.lock")):
         state = load()
-        said = act(state)
-        refused = _settled(state).pop("refused")
         if not os.path.lexists(file_path("person.key")):
             store.write_text(file_path("person.key"), secrets.token_hex(32), lasting=True)
         key = _person_key()
         if not key:
             raise board.BoardError("%s can't be read" % file_path("person.key"), "access")
-        if refused or not os.path.lexists(file_path()):         # only one that a signed file vouches for is used again
+        if state.pop("refused") or not os.path.lexists(file_path()):
             store.remove(file_path(CERTIFICATE))
-        if state["on"] and not certificate():
-            store.write_text(file_path(CERTIFICATE), phone_certificate.make(), lasting=True)
-        store.write_json(file_path(), {"data": state, "sig": _signature(key, state)})
+        said = act(state)
+        store.write_json(file_path(), {"data": _settled(state), "sig": _signature(key, state)})
     return said
 
 
@@ -158,7 +164,10 @@ def may_write():
 
 def summary():
     """What the report says: on or off and how many phones, never which."""
-    state = load()
+    try:
+        state = load()
+    except board.BoardError:                            # the rest of the report doesn't need it
+        state = _OFF
     return {"on": state["on"], "phones": len(state["devices"])}
 
 
@@ -189,9 +198,22 @@ def as_text(raw):
 
 def open_code(port=None):
     """Turn Phone link on and let one phone pair in the next 10 minutes; the person agreed. Returns the code's id. It takes
-    the place of one that is still open."""
+    the place of one that is still open. The first time this computer's certificate is made: nobody has to wait for that,
+    and whoever turns Phone link off meanwhile has the last word."""
     code = {"id": secrets.token_hex(8), "expires": int(time.time()) + CODE_SECONDS, "used": False}
-    change(lambda state: state.update(on=True, pairing=code, port=port or state["port"]))
+
+    def begin(state):
+        state.update(on=bool(certificate()), pairing=code, port=port or state["port"])
+        return state["on"]
+
+    def finish(state):
+        if state["pairing"] != code:
+            raise ValueError("Phone link was turned off, or another code took the place of this one, just now")
+        store.write_text(file_path(CERTIFICATE), made, lasting=True)
+        state["on"] = True
+    if not change(begin):
+        made = phone_certificate.make()
+        change(finish)
     store.add_history("phone", action="code_opened")
     return code["id"]
 
@@ -271,7 +293,7 @@ def note_seen(phone_id):
     """Remember that this phone was here, once a minute at most."""
     before = seen()
     if (store.seconds_since(before.get(phone_id)) or 1e9) > 60:
-        paired = [phone["id"] for phone in load()["devices"]]
-        after = dict({name: when for name, when in before.items() if name in paired}, **{phone_id: store.now_text()})
-        with contextlib.suppress(OSError):              # a full disk ends no connection
+        with contextlib.suppress(OSError, board.BoardError):       # a full disk, or a file in use, ends no connection
+            paired = [phone["id"] for phone in load()["devices"]]
+            after = dict({name: when for name, when in before.items() if name in paired}, **{phone_id: store.now_text()})
             store.write_json(file_path("phones_seen.json"), after)
