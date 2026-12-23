@@ -602,6 +602,16 @@ class Messages(Phones):
         self.assertEqual(said[:phone_session.AT_ONCE], [None] * phone_session.AT_ONCE)
         self.assertIn("slow_down", said)
 
+    def test_a_phone_that_never_pauses_is_answered_twice_a_second(self):
+        host, phone = self.paired()
+        connection = self.connect(phone)
+        connection.send(b"\n" * 5000)
+        heard, until = 0, time.monotonic() + 3
+        while time.monotonic() < until:
+            with contextlib.suppress(TimeoutError):
+                heard += bool(connection.hear(0.5))
+        self.assertLess(heard, phone_session.AT_ONCE + 12)
+
     def test_an_answer_is_never_over_a_megabyte(self):
         big = {"schema": 1, "waiting": [{"name": str(number), "job": "x" * 200} for number in range(9000)], "running": ["one"]}
         said = {"v": 1, "id": 7, "ok": True, "report": big}

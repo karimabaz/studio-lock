@@ -195,6 +195,7 @@ class Visit:
             last = time.monotonic()
             if left < 1:
                 self.line.send(refusal(_id_of(request), "slow_down", "at most one request a second"))
+                self.host.ended.wait(0.5)               # or answering a phone that never pauses would keep a processor busy
                 continue
             left -= 1
             said = self._answer(request)
