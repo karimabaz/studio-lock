@@ -151,8 +151,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _do_break(self, asked):
         self._person_agrees("break")
-        person.break_glass()
-        return {"said": "Stopped %d jobs. Nothing starts until you restore it." % jobs.stop_all()}
+        return {"said": jobs.break_glass()}
 
     def _do_restore(self, asked):
         self._person_agrees("restore")

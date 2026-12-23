@@ -95,6 +95,17 @@ class Running(OwnFolder):
         self.assertEqual(code, 75)
         self.assertIn("paused", out)
 
+    def test_up_clears_what_an_older_version_marked_as_down(self):
+        with board.locked():
+            now = board.load()
+            now["down"]["phone"] = {"why": "unplugged", "since": store.now_text()}
+            board.save(now)
+        code, out = self.sl("run", "phone", "--wait", 0, "--", *python("pass"))
+        self.assertEqual(code, 75)
+        self.assertIn("phone is down: unplugged", out)
+        self.assertEqual(self.sl("up", "phone")[0], 0)
+        self.assertEqual(self.sl("run", "phone", "--wait", 0, "--", *python("pass"))[0], 0)
+
     def test_a_port_somebody_else_listens_on_is_not_given_out(self):
         with socket.socket() as other:
             other.bind(("127.0.0.1", 0))

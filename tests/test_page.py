@@ -3,12 +3,13 @@ import http.client
 import json
 import os
 import threading
+import time
 import unittest
 from unittest import mock
 
 from helpers import OwnFolder, python
 
-from studiolock import page, person, process, store
+from studiolock import jobs, page, person, process, store
 
 SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 
@@ -109,6 +110,28 @@ class Page(OwnFolder):
         self.assertEqual(self.ask("/act", {"do": "switch", "mode": "normal"})[0], 400)
         self.assertEqual(self.ask("/act", {"do": "restore"})[0], 200)
         self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 0)
+
+
+class Glass(OwnFolder):
+    def test_a_full_disk_keeps_no_job_from_being_stopped(self):
+        run = self.popen("run", "--", *python(SLEEP, 60))
+        pid = self.until(lambda: next((hold.get("job_pid") for hold in self.board()["holds"]), None))
+        with mock.patch.object(store, "create", side_effect=OSError(28, "No space left on device")):
+            said = jobs.break_glass()
+        self.assertFalse(process.is_running(pid))
+        for words in ("Stopped 1 jobs", "No space left on device", "new jobs may still start"):
+            self.assertIn(words, said)
+        self.assertEqual(run.wait(20), 1 if os.name == "nt" else 143)
+
+    def test_a_job_that_starts_just_as_the_glass_breaks_is_stopped_too(self):
+        command = python(SLEEP, 60)
+        booking = jobs.wait_for_turn(jobs.ask_for("x", "job", [], command), 5)
+        person.break_glass()                            # after its turn came, before its process was on the board
+        with mock.patch.object(jobs, "_pass_signals_on"):
+            begun = time.monotonic()
+            self.assertNotEqual(jobs.run(booking, command), 0)
+        self.assertLess(time.monotonic() - begun, 20)
+        self.assertEqual(self.history()[-1]["outcome"], "stopped")
 
 
 class Switch(OwnFolder):

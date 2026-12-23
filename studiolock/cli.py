@@ -328,8 +328,7 @@ def mode(options, command):
 def break_glass(options, command):
     if not _person_agrees(options, person.QUESTIONS["break"]):
         return 1
-    person.break_glass()
-    say(options, "the glass is broken: %d jobs stopped, nothing starts. `studio_lock restore` ends it." % jobs.stop_all())
+    say(options, jobs.break_glass())
 
 
 def restore(options, command):
@@ -364,5 +363,10 @@ def phone_status(options, command):
 
 
 def note(options, command):
+    if options.name == "up":                            # an older version may have marked it on the board
+        with board.locked():
+            now = board.load()
+            if now["down"].pop(options.thing, None):
+                board.save(now)
     store.add_history(options.name, resource=options.thing, app=os.environ.get("STUDIO_LOCK_OWNER"), why=options.why)
     say(options, "written down: %s is %s." % (options.thing, "down" if options.name == "down" else "working again"))

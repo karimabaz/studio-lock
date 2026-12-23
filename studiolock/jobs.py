@@ -140,6 +140,8 @@ def _come_by(booking, ended):
         try:
             if not on_board or turns.due():
                 turns.take(hold=booking, wait=0.5)
+                if not on_board and person.switch()["mode"] == "glass":     # broken before anyone could see this job
+                    process.stop(turns.processes(booking))
                 on_board = True
         except (board.BoardError, OSError, ValueError):
             pass                                        # busy just now, or a full disk: the job goes on
@@ -203,16 +205,22 @@ def release(owner, hold_id=None, everything=False, outcome="ok", thing=None, not
     return given
 
 
-def stop_all():
-    """End every job Studio Lock started, paused ones too. Only for the person's Break the glass, once the glass is broken
-    and nothing new can start. Returns how many jobs were ended; each gives its own booking back."""
-    with board.locked():
-        now = board.load()
-        started = [hold for hold in now["holds"] if hold.get("job_pid") and board.owner_lives(hold)]
-        families = [turns.processes(hold) for hold in started]
-        for hold in started:
-            if hold.get("paused"):
-                turns.resume(now, hold)
-        board.save(now)
-    process.stop({pid: begun for family in families for pid, begun in family.items()})
-    return len(started)
+def break_glass():
+    """The person broke the glass: nothing new starts and every job Studio Lock started ends, paused ones too. Returns what to
+    tell the person. Writing it down comes first, or waiting jobs would start in the gap, but no failure there keeps a job
+    from being stopped."""
+    trouble = ""
+    try:
+        person.break_glass()
+    except OSError as error:
+        trouble = " Not everything could be written down (%s)." % (error.strerror or error)
+        if person.switch()["mode"] != "glass":
+            trouble += " So new jobs may still start: free some disk space and break the glass again."
+    try:
+        started = [hold for hold in board.load()["holds"] if hold.get("job_pid") and board.owner_lives(hold)]
+    except board.BoardError as error:
+        return "Nothing was stopped: %s.%s" % (error, trouble)
+    family = {pid: begun for hold in started for pid, begun in turns.processes(hold).items()}
+    process.resume(family)                              # a paused process can't end by itself
+    process.stop(family)
+    return "Stopped %d jobs.%s" % (len(started), trouble or " Nothing starts until you restore it.")
