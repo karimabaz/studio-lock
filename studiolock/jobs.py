@@ -39,9 +39,9 @@ def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=Fa
                 since=store.now_text(), at=time.time(), seen=None, **claimed)
 
 
-def project(folder=None):
-    """The name of the git project this folder is in, else the folder's own name."""
-    folder = here = os.path.abspath(folder or os.getcwd())
+def project():
+    """The name of the git project the current folder is in, else the folder's own name."""
+    folder = here = os.getcwd()
     while not os.path.exists(os.path.join(here, ".git")):
         above = os.path.dirname(here)
         if above == here:

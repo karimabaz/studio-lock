@@ -36,12 +36,11 @@ def start(ask, command):
         if len(live) >= MOST:
             raise jobs.NotNow("%d tickets wait or run already" % len(live))
         ticket = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": ask["owner"], "job": ask["job"],
-                  "project": ask["project"], "resources": ask["resources"], "created": store.now_text(), "command_hash": same,
-                  "host": store.HOST, "cwd": os.getcwd(), "ask": ask}
+                  "created": store.now_text(), "command_hash": same, "ask": ask}
         _save(ticket)
         output = store.open_append(_file(ticket["id"], "log"))
         try:
-            runner = process.start_detached(RUNNER + ["_runner", ticket["id"], "--"] + command, ticket["cwd"],
+            runner = process.start_detached(RUNNER + ["_runner", ticket["id"], "--"] + command, os.getcwd(),
                                             jobs.placed_environment(), output)
         finally:
             os.close(output)
@@ -82,8 +81,7 @@ def runner(ticket_id, command):
         return
 
     def started(child):
-        ticket.update(state="running", why=None, started=store.now_text(), hold=booking["id"], job_pid=child.pid,
-                      job_pid_start=child.started)
+        ticket.update(state="running", why=None, job_pid=child.pid, job_pid_start=child.started)
         _save(ticket)
     output = store.open_append(_file(ticket_id, "log"))
     try:
