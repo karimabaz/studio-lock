@@ -5696,6 +5696,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         b = load_board()
         tidy(b)
         mine = [x for h in b["holds"] for x in (h.get("pid"), h.get("runner_pid")) if x]
+    if v4 and c.get("gpu_gb"):                          # before the queue entry: the plan sees the same size
+        c = dict(c, mem_gb=apu_memory(cfg, b, c))
     procs = list_processes() if any((cfg["resources"].get(n) or {}).get("processes") for n in names) else []
     untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid], procs)
                  for n in names}
@@ -5752,9 +5754,6 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
                 entry["mem_gb"] = pin
             if intake_blocking_note(b, entry):          # this AI had other work in its "blocked" project
                 save_board(b)
-            over = apu_overflow(b, c)
-            if over:                                    # graphics memory it will take from the computer's memory
-                c = dict(c, mem_gb=c["mem_gb"] + over)
         if v4:                                          # the person at the computer: a bigger share is kept for them
             m = machine(cfg, v4=True, present=(pres or {}).get("state") == "active" and mode["mode"] == "normal"
                         and not observing(cfg, pr))
@@ -13444,6 +13443,8 @@ def job_cost_v4(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False
            "mem_gb": min(m["budget_memory_gb"], max(0.5, float(mem if mem is not None else d_mem))),
            "gpu": bool(gpu or d_gpu or named_gpu or (g_gb or 0) >= 0.25), "source": src, "basis": basis,
            "disk_gb": disk, "disk_basis": disk_basis}
+    if got and not got["basis"].startswith("this owner's"):
+        out["mem_seen_gb"] = got["mem_gb"]              # measured on this very job (apu_memory)
     if g_basis == "multi":
         out["gpu_multi"] = True
     elif g_gb and g_gb >= 0.25 and out["gpu"]:          # a learned graphics need: booked on one card, shared
@@ -22258,16 +22259,21 @@ def gpu_keep(card):
     return max(GPU_KEEP[0], GPU_KEEP[1] * card["total_gb"])
 
 
-def apu_overflow(b, c):
-    """GB of a graphics job's need that don't fit in the part of the memory set aside for a built-in chip (an AMD APU)
-    now, so that the chip takes them from the computer's memory; 0.0 for every other card. The booking counts them as
-    regular memory, and the memory rules decide."""
-    card = next((x for x in gpu_cards()["cards"] if x.get("apu")), None)
+def apu_memory(cfg, b, c):
+    """The memory (GB) to book for a graphics job on a built-in chip (an AMD APU), whose graphics memory goes on in the
+    computer's own memory once the part set aside for it is full. A job measured before books at least what it was
+    measured at: Windows counts all its graphics memory in that already. One never measured books what won't fit on
+    top of its own size. Never more than the computer can give; every other card and job keeps its size."""
     need = float(c.get("gpu_gb") or 0) if c.get("gpu") and not c.get("gpu_multi") else 0.0
-    if not card or not need:
-        return 0.0
+    card = next((x for x in gpu_cards()["cards"] if x.get("apu")), None) if need else None
+    if not card:
+        return c["mem_gb"]
     booked = sum(float(h.get("gpu_gb") or 0) for h in b["holds"] if h.get("gpu_card") == card["id"])
-    return round(max(0.0, need - max(0.0, card["total_gb"] - max(card["used_gb"], booked))), 2)
+    over = need - max(0.0, card["total_gb"] - max(card["used_gb"], booked))
+    if over <= 0:
+        return c["mem_gb"]
+    mem = max(c["mem_gb"], c["mem_seen_gb"]) if c.get("mem_seen_gb") else c["mem_gb"] + over
+    return max(c["mem_gb"], min(round(mem, 2), machine(cfg, v4=True)["budget_memory_gb"]))
 
 
 def graphics_fit(b, c, lv, v4=True):
@@ -22306,7 +22312,7 @@ def graphics_fit(b, c, lv, v4=True):
             why = why or taken(next(h for h in mine if h.get("gpu_whole")))
             continue
         if card.get("apu"):                             # built-in graphics with shared memory: what doesn't fit its own
-            best = best or card                         # part goes into the computer's memory (apu_overflow books it)
+            best = best or card                         # part goes into the computer's memory (apu_memory books it)
             continue
         booked, keep = sum(float(h.get("gpu_gb") or 0) for h in mine), gpu_keep(card)
         if not mine and card["used_gb"] <= card["total_gb"] / 2:
