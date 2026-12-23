@@ -345,7 +345,8 @@ def mode(options, command):
     if not options.mode:
         now = person.switch()
         say(options, "the glass is broken: nothing starts until `studio_lock restore`." if now["mode"] == "glass" else
-            "the switch is on %s%s." % (now["mode"], " until %s" % now["until"] if now["until"] else ""), state=now["mode"])
+            "the switch is on %s%s%s." % (now["mode"], " until %s" % now["until"] if now["until"] else "", "" if
+                                          now["mode"] == "normal" else ", turned by " + person.turned_by()), state=now["mode"])
         return 0
     if person.switch()["mode"] == "glass":
         say(options, "nothing changed: the glass is broken. `studio_lock restore` mends it.")

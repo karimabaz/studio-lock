@@ -660,7 +660,12 @@ class WhatAPhoneMayDo(Phones):
             self.assertEqual(connection.ask("reorder", **wrong)["error"], "bad_request")
         mode = connection.ask("mode", mode="using")["mode"]
         self.assertEqual((set(mode), mode["mode"]), ({"mode", "set", "until", "by"}, "using"))
-        self.assertEqual(person.switch()["mode"], "using")
+        self.assertEqual((person.switch()["mode"], person.turned_by()), ("using", "phone: Pixel 8"))
+        self.assertIn("using, turned by phone: Pixel 8.", self.sl("mode")[1])
+        self.assertEqual(self.history("mode")[-1]["by"], "phone: Pixel 8")
+        self.assertNotIn("Pixel", self.sl("report")[1])             # the report never names a phone
+        person.turn("paused", None, None)
+        self.assertEqual(person.turned_by(), "the person")
 
     def test_a_phone_gives_agents_no_room(self):
         host, phone = self.paired()

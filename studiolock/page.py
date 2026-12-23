@@ -144,7 +144,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != "/status":
             raise Refused(404, "there is no such page")
         rows = report.finished(7)
-        now = dict(report.document(rows), finished=rows[:-31:-1], phone_link=phone and phone.for_page())
+        now = dict(report.document(rows), finished=rows[:-31:-1], phone_link=phone and phone.for_page(),
+                   turned_by=person.turned_by())
         return 200, json.dumps(now).encode(), "application/json"
 
     def _act(self):

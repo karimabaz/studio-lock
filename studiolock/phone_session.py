@@ -258,11 +258,12 @@ class Visit:
             return refusal(number, "bad_request", "mode is using or paused")
         if glass and mode != "paused":
             return refusal(number, "lockdown", "the glass is broken: click Restore on the Studio Lock page")
-        if not glass and not person.turn(mode, None, lambda: False):       # broken glass is paused already
+        by = "phone: " + self.phone["name"]
+        if not glass and not person.turn(mode, None, lambda: False, by):   # broken glass is paused already
             return refusal(number, "loosen", "only the person gives agents more room, in their own terminal",
                            how="studio_lock mode %s" % mode)
         self.host.report.forget()
-        return answer(number, mode=dict(person.switch(), mode=mode, by="phone: " + self.phone["name"]))
+        return answer(number, mode=dict(person.switch(), mode=mode, by=by))
 
     def _reorder(self, number, request):
         job, before = request.get("move"), request.get("before")

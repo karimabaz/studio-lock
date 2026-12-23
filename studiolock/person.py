@@ -32,7 +32,7 @@ def switch():
     return max(found, key=lambda one: ORDER.index(one["mode"]))
 
 
-def turn(mode, hours, agrees):
+def turn(mode, hours, agrees, by="the person"):
     """Turn the switch to normal, using or paused, for some hours or until it is turned again. Whatever would let any job
     start sooner than now needs `agrees()`, the person's Yes. Returns whether it was turned."""
     if hours is not None and not 0 < hours <= 10000:
@@ -41,19 +41,25 @@ def turn(mode, hours, agrees):
         datetime.datetime.now().astimezone() + datetime.timedelta(hours=hours)).isoformat()
     with board.locked(lock=store.path("switch.lock")):  # nothing may change between the look and the turn
         if not gives_room(mode, until):
-            set_switch(mode, until)
+            set_switch(mode, until, by)
             return True
     if not agrees():
         return False
-    set_switch(mode, until)
+    set_switch(mode, until, by)
     return True
 
 
-def set_switch(mode, until=None):
+def set_switch(mode, until=None, by="the person"):
     """Write the switch, without asking."""
     for file_path in _files():
-        store.write_json(file_path, {"mode": mode, "set": store.now_text(), "until": until, "by": "the person"})
-    store.add_history("mode", mode=mode, until=until)
+        store.write_json(file_path, {"mode": mode, "set": store.now_text(), "until": until, "by": by})
+    store.add_history("mode", mode=mode, until=until, by=by)
+
+
+def turned_by():
+    """Who turned the switch last: "the person", or one of their phones ("phone: Pixel 8")."""
+    said = store.read_json(store.path("mode.json"))
+    return store.clean_name(said.get("by") if isinstance(said, dict) and said.get("by") else "the person")
 
 
 def break_glass():

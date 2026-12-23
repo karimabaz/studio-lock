@@ -116,7 +116,8 @@ function show(now) {
   const total = now.machine.memory_gb || 1, free = now.live.free_memory_gb, busy = now.live.cpu_percent;
   const others = total - free - now.running.reduce((sum, one) => sum + (one.memory_now_gb || 0), 0);
   const list = (id, rows, none) => byId(id).replaceChildren(...(rows.length ? rows : [make("li", none, "empty")]));
-  byId("state").textContent = now.machine.name + ", live";
+  const phone = now.mode.mode !== "normal" && now.turned_by.startsWith("phone: ") ? now.turned_by.slice(7) : "";
+  byId("state").textContent = now.machine.name + ", live" + (phone && ". Your phone " + phone + " turned the switch");
   byId("glass").hidden = now.lockdown;
   byId("restore").hidden = !now.lockdown;
   for (const one of document.querySelectorAll("[data-mode]")) {
