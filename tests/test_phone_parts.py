@@ -13,7 +13,7 @@ from unittest import mock
 from helpers import ROOT, OwnFolder
 from phone_client import LABEL, scan
 
-from studiolock import phone, phone_network, phone_qr, phone_state, report, store
+from studiolock import board, phone, phone_network, phone_qr, phone_state, report, store, turns
 
 HOME = "192.168.1.20"
 TAILSCALE, TAILSCALE_6 = "100.101.102.103", "fd7a:115c:a1e0::5"
@@ -122,6 +122,19 @@ class Keys(OwnFolder):
         with mock.patch.object(phone_state, "keys", lambda state: {"slp1:p:" + code: bytes(range(32))}):
             made = phone.code_link(code, {"id": said["machine"], "name": said["name"]}, said["addresses"])
         self.assertEqual(made.replace(code, said["identity"][7:]), EXAMPLE)
+
+    def test_the_protocol_page_names_every_field_of_the_report(self):
+        with board.locked():
+            now = board.load()
+            now["holds"] = [dict(board.identity(os.getpid()), id="h", owner="x", type="other", job="x", resources=["thing"],
+                                 started=store.now_text(), paused={"time": 0, "pids": []})]
+            now["queue"] = [dict(now["holds"][0], id="q", engine=turns.ENGINE, at=0.0, why="x")]
+            board.save(now)
+        described = PROTOCOL.split("## The report")[1].split("What the full Studio Lock 4 sends")[0]
+        for name, value in report.document().items():
+            parts = value if isinstance(value, list) else [value]
+            for part in [name] + [name for one in parts if isinstance(one, dict) for name in one]:
+                self.assertRegex(described, r"`%s`|\W%s\[\]" % (part, part) if not part.startswith(("keep_", "budget_")) else "keep_")
 
     def test_the_example_keys(self):
         key = phone_state.derived(b"0" * 64, "device key", "00112233445566778899aabbccddeeff")
