@@ -16,7 +16,7 @@ import time
 
 from . import board, jobs, person, process, store
 
-RUNNER = [sys.executable, os.path.dirname(os.path.abspath(__file__))]    # how this same version is started
+RUNNER = [sys.executable, "-I", "-S", os.path.dirname(os.path.abspath(__file__))]    # how this same version is started
 ANSWER_SECONDS = 20.0           # a new runner says it is there within a second or two; a busy computer takes longer
 MOST = 64                       # tickets waiting or running at one time: each one is a process
 KEPT_DAYS = 2                   # a finished ticket and its output

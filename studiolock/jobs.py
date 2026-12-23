@@ -82,7 +82,7 @@ def run(booking, command, output=None, started=lambda child: None):
     """Run a booked job's command and give its booking back. Returns the command's own exit code. `output`: a file
     descriptor for what it prints, instead of this program's own."""
     outcome, code, peak, ended = "failed to start", None, None, threading.Event()
-    env = dict(os.environ, **{INSIDE: booking["id"]})
+    env = dict(own_environment(), **{INSIDE: booking["id"]})
     try:
         child = process.Child(command, turns.group_name(booking["id"]), env, output)
         _pass_signals_on(child)
@@ -104,12 +104,18 @@ def things_around(outer):
     return sorted(set(outer["resources"]) | set(outer.get("around", ())))
 
 
+def own_environment():
+    """This program's environment as the caller gave it, for the job: without the places Studio Lock filled in itself."""
+    placed = os.environ.get("STUDIO_LOCK_PLACED", "").split() + ["STUDIO_LOCK_PLACED"]
+    return {name: value for name, value in os.environ.items() if name not in placed}
+
+
 def run_inside(command):
     """Run a command that is part of a job already booked: it needs no booking of its own. Raises NotNow once the person
     broke the glass, which ends the job around it too."""
     if person.switch()["mode"] == "glass":
         raise NotNow("the person broke the glass: nothing starts until they restore it")
-    child = process.Child(command, turns.group_name(uuid.uuid4().hex[:12]), dict(os.environ))
+    child = process.Child(command, turns.group_name(uuid.uuid4().hex[:12]), own_environment())
     _pass_signals_on(child)
     return child.wait()
 
@@ -177,13 +183,14 @@ def _write_down(hold, outcome, code=None, peak=None):
                       held_minutes=round(ran / 60, 1), peak_mem_gb=None if peak is None else round(peak, 2))
 
 
-def release(owner, hold_id=None, everything=False, outcome="ok"):
-    """Give back what this owner booked with `claim`: the booking with this id, all of them, or the newest. Returns the
-    bookings given back. A job `run` or `start` started gives its own back when it ends, and only then."""
+def release(owner, hold_id=None, everything=False, outcome="ok", thing=None, not_thing=None):
+    """Give back what this owner booked with `claim`: the booking with this id, all of them, or the newest, of those
+    with `thing` and without `not_thing`. Returns the bookings given back. A job `run` or `start` started gives its own back when it ends."""
     with board.locked():
         now = board.load()
         claims = [hold for hold in now["holds"] if hold.get("via") == "claim" and hold["owner"] == owner and
-                  hold_id in (None, hold["id"])]
+                  hold_id in (None, hold["id"]) and (thing is None or thing in hold["resources"]) and
+                  not_thing not in hold["resources"]]
         given = claims if everything or hold_id else sorted(claims, key=lambda hold: str(hold.get("started")))[-1:]
         now["holds"] = [hold for hold in now["holds"] if hold not in given]
         board.save(now)

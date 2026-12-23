@@ -104,9 +104,11 @@ def parser():
     one.add_argument("--owner")
     one.add_argument("--hold", metavar="ID", help="this booking (default: the owner's newest)")
     one.add_argument("--all", action="store_true", help="everything this owner claimed")
+    one.add_argument("--thing", help="only one with this thing")
+    one.add_argument("--not-thing", metavar="THING", help="only one without it")
     one.add_argument("--outcome", choices=["ok", "failed", "stopped"], default="ok", help=argparse.SUPPRESS)
     one.add_argument("--json", action="store_true")
-    one = command("status", status, "what runs, what waits and why")
+    one = command("status", status, "what runs, what waits and why (exit code 0: a usual job would start now)")
     one.add_argument("--json", action="store_true")
     one = command("report", report_command, "the status as JSON, for other programs")
     one.add_argument("--format", choices=["json"], default="json", help=argparse.SUPPRESS)
@@ -125,6 +127,12 @@ def parser():
         one = command(name, act, "say that a thing %s" % ("is broken: nobody gets it" if name == "down" else "works again"))
         one.add_argument("thing")
         one.add_argument("--why", default="broken")
+    commands.add_parser("phone-status").set_defaults(act=phone_status)
+    for name in ("note-down", "note-up"):
+        one = commands.add_parser(name)
+        one.set_defaults(act=note_down_or_up)
+        one.add_argument("thing")
+        one.add_argument("--why")
     commands.add_parser("_runner").set_defaults(act=lambda options, command: tickets.runner(options.id, command))
     commands.choices["_runner"].add_argument("id")
     return top
@@ -217,7 +225,8 @@ def claim(options, command):
 
 def release(options, command):
     owner = options.owner or os.environ.get("STUDIO_LOCK_OWNER") or jobs.project()
-    given = jobs.release(store.clean_name(owner, 60), options.hold, options.all, options.outcome)
+    given = jobs.release(store.clean_name(owner, 60), options.hold, options.all, options.outcome, options.thing,
+                         options.not_thing)
     if not given:
         say(options, "%s has no claim to give back." % owner, state="nothing_booked")
     for hold in given:
@@ -282,6 +291,7 @@ def ticket_words(found):
 def status(options, command):
     now = report.document()
     print(json.dumps(now, indent=1) if options.json else report.as_text(now))
+    return 0 if now["mode"]["mode"] == "normal" and report.has_room(now) else 1
 
 
 def report_command(options, command):
@@ -360,6 +370,22 @@ def down(options, command):
 def up(options, command):
     _set_down(options.thing, None)
     say(options, "%s works again." % options.thing)
+
+
+def phone_status(options, command):
+    """The kit's `--for phone status`: free (0) or in use (1)."""
+    phone = next((one for one in report.document()["resources"] if one["name"] == "phone"), None) or {}
+    holder = phone.get("held_by")
+    print("studio_lock (phone): %s" % ("busy, held by %s for %s" % (holder["owner"], holder["job"]) if holder else
+                                       "down, %s" % phone["down"] if phone.get("down") else "free"))
+    return 1 if holder or phone.get("down") else 0
+
+
+def note_down_or_up(options, command):
+    """The kit's `--for X down` and `up`: written in the history, and nothing is held back."""
+    state = options.name.split("-")[1]
+    store.add_history(state, resource=options.thing, app=os.environ.get("STUDIO_LOCK_OWNER"), why=options.why)
+    say(options, "written down: %s is %s." % (options.thing, "down" if state == "down" else "working again"))
 
 
 def _set_down(thing, why):

@@ -102,12 +102,13 @@ def is_running(pid):
 
 
 def start_time(pid):
-    """When the process was created (a number that never repeats for the same id), or None."""
+    """When the process was created (a number that never repeats for the same id), or None. None too for one that has ended:
+    Windows still knows it while any program holds a handle on it."""
     with _process(pid) as handle:
-        times = [ctypes.c_ulonglong() for _ in range(4)]
-        if not handle or not kernel32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+        created, ended, kernel, user = [ctypes.c_ulonglong() for _ in range(4)]
+        if not handle or not kernel32.GetProcessTimes(handle, *map(ctypes.byref, (created, ended, kernel, user))):
             return None
-        return times[0].value
+        return None if ended.value else created.value
 
 
 def committed_gb(pid):

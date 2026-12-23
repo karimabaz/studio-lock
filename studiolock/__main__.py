@@ -3,11 +3,16 @@ import os
 import sys
 
 
-def start():
-    """Run the command line and end this program with its exit code."""
+def start(place=""):
+    """Run the command line and end this program with its exit code. `place`: "studio_pc" for the B7 studio PC's words."""
     from studiolock.cli import main
+    words = sys.argv[1:]
     try:
-        sys.exit(main())
+        if place == "studio_pc":
+            from studiolock import studio_pc
+            studio_pc.set_places()
+            words = studio_pc.translate(words)
+        sys.exit(main(words))
     except KeyboardInterrupt:
         sys.exit(130)
     except BrokenPipeError:                             # whoever read this program's output has gone

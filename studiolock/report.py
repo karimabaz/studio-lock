@@ -37,6 +37,12 @@ def document():
         "resources": _things(now), "week": _week(finished(7)), "phone": {"on": False, "phones": 0}, "agents": []}
 
 
+def has_room(now):
+    """Would a job of the usual size start now?"""
+    free = now["live"]["free_memory_gb"]
+    return not now["running"] or free is None or free - rules.UNMEASURED_GB >= now["machine"]["floor_gb"]
+
+
 def _job(entry, since):
     return {"owner": entry["owner"], "project": entry.get("project"), "job": entry.get("job"), "type": entry["type"],
             "resources": entry["resources"], "cpu": entry.get("cpu") or 1, "memory_gb": round(entry.get("mem_gb") or 0, 1),

@@ -18,6 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc
       - run: python -m unittest discover -v -s tests
   test:                                   # everywhere people use it
     if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small'
@@ -48,3 +49,26 @@ jobs:
           python-version: ${{ matrix.python }}
           architecture: ${{ matrix.arch }}
       - run: python -m unittest discover -v -s tests
+  linux:                                  # each Linux family with the Python it brings, as an ordinary user
+    if: github.event_name != 'push' || github.ref != 'refs/heads/claude/small'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: debian, image: "public.ecr.aws/docker/library/debian:stable", setup: "apt-get update -qq && apt-get install -y -qq python3 git >/dev/null"}
+          - {name: fedora, image: "quay.io/fedora/fedora:latest", setup: "dnf -y -q install python3 git util-linux shadow-utils"}
+          - {name: fedora-arm64, image: "quay.io/fedora/fedora:latest", setup: "dnf -y -q install python3 git util-linux shadow-utils", runner: ubuntu-24.04-arm}
+          - {name: rhel-family, image: "quay.io/rockylinux/rockylinux:9", setup: "dnf -y -q install python3 git util-linux shadow-utils"}
+          - {name: arch, image: "public.ecr.aws/docker/library/archlinux:latest", setup: "pacman -Sy --noconfirm --needed python git util-linux >/dev/null"}
+          - {name: opensuse, image: "registry.opensuse.org/opensuse/tumbleweed:latest", setup: "zypper -n -q in python3 git util-linux shadow"}
+    name: linux ${{ matrix.name }}
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 30
+    steps:
+      - run: ${{ matrix.setup }}
+      - uses: actions/checkout@v4
+      - run: |
+          useradd -m tester
+          chown -R tester "$GITHUB_WORKSPACE"
+          runuser -l tester -c "cd '$GITHUB_WORKSPACE' && python3 -m unittest discover -v -s tests"

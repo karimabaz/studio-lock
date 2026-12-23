@@ -138,7 +138,7 @@ class WhoDies(OwnFolder):
             run.wait()
             time.sleep(3)
             self.assertTrue(process.is_running(hold["job_pid"], hold["job_pid_start"]), "it was not paused")
-        self.until(lambda: self.sl("status")[0] == 0 and not process.is_running(hold["job_pid"]), 30, "it stayed paused")
+        self.until(lambda: self.sl("status")[0] in (0, 1) and not process.is_running(hold["job_pid"]), 30, "it stayed paused")
 
     def test_a_claim_ends_with_its_process(self):
         holder = subprocess.Popen(python(SLEEP, 30))
