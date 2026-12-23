@@ -19279,9 +19279,12 @@ def append_fd(p):
     on POSIX; on Windows a handle with only append access (there O_APPEND is emulated per process: a seek, then a write, so
     a ticket's job and its runner, or two processes writing the history, would overwrite each other's lines). It lets others
     rename the file meanwhile, so a rotation never waits for it: a row on its way then lands in the older file."""
-    if not IS_WIN:
-        return safe_append_fd(p)
-    return safe_append_fd(p, _win_append_fd)
+    if IS_WIN:
+        try:
+            return safe_append_fd(p, _win_append_fd)
+        except (ImportError, AttributeError, TypeError, ValueError):   # a Python whose ctypes doesn't work: the plain way,
+            pass                                        # since a log never breaks a job (a refusal, an OSError, stands)
+    return safe_append_fd(p)
 
 
 def _win_append_fd(p):

@@ -129,6 +129,16 @@ class Append(Base):
         self.assertEqual(moved, [1])
         self.assertEqual(self.rows(sl.history_path()), [1, 2])
 
+    def test_without_a_working_ctypes_the_row_is_written_the_plain_way(self):
+        for e in (ImportError("no _ctypes"), AttributeError("WinDLL"), TypeError("an integer is required")):
+            with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(sl, "_win_append_fd", side_effect=e):
+                sl.append_row(sl.history_path(), '{"n": 1}')
+        self.assertEqual(self.rows(sl.history_path()), [1, 1, 1])
+        with mock.patch.object(sl, "IS_WIN", True), mock.patch.object(
+                sl, "_win_append_fd", side_effect=PermissionError(13, "Permission denied")):
+            self.assertRaises(PermissionError, sl.append_row, sl.history_path(), '{"n": 2}')   # a refusal stands
+        self.assertEqual(self.rows(sl.history_path()), [1, 1, 1])
+
     @unittest.skipUnless(sl.IS_WIN, "Windows says it in its own way")
     def test_a_file_windows_refuses_is_a_permission_error_and_the_audit_line_goes_beside_the_board(self):
         self.assertTrue(sl.private_ready())
