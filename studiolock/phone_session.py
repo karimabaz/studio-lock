@@ -11,7 +11,7 @@ import time
 from . import __version__, board, person, phone_state, report, store, turns
 
 PROTOCOL = 1
-PAIR_SECONDS, IDLE_SECONDS, WATCH_SECONDS = 30, 120, 30
+PAIR_SECONDS, IDLE_SECONDS, WATCH_SECONDS, SEND_SECONDS = 30, 120, 30, 10
 LONGEST_REQUEST, LONGEST_ANSWER = 16 * 1024, 1024 * 1024
 AT_ONCE, A_SECOND = 20, 1.0     # requests: this many at once, then so many a second
 REPORT_SECONDS = 2.0
@@ -87,7 +87,7 @@ class Line:
             return b""
 
     def send(self, answer):
-        self._stream.settimeout(10)
+        self._stream.settimeout(SEND_SECONDS)
         self._stream.sendall(packed(answer))
 
 

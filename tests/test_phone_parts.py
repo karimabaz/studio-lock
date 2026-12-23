@@ -169,6 +169,16 @@ class Keys(OwnFolder):
         with self.assertRaisesRegex(ValueError, "another code took the place"):
             phone.code_link(first, report.identity(), [])
 
+    def test_a_code_that_ran_out_can_not_be_used(self):
+        with mock.patch.object(phone_state, "CODE_SECONDS", 0):
+            self.assertEqual(phone_state.use_code(phone_state.open_code()), "over")
+
+    @unittest.skipIf(os.name == "nt", "there the folder is in the person's own profile")
+    def test_a_folder_of_another_user_is_never_used(self):
+        phone_state.open_code()
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self.assertTrue(phone_state.load(1)["refused"])
+
     def test_a_file_nested_without_end_counts_as_refused(self):
         phone_state.open_code()
         with mock.patch.object(phone_state, "_signature", side_effect=RecursionError):      # from Python 3.14 on it can be read

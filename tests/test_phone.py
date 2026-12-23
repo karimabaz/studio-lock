@@ -485,6 +485,45 @@ class WhoMayCome(Phones):
             self.assertTrue(self.connect(phone).ask("ping")["ok"])
         self.assertTrue(self.refused(phone))
 
+    def test_eight_finished_connections_in_all(self):
+        door = phone_server.Door()
+        came = []
+        for number in range(phone_server.MOST_VISITING + 1):
+            caller = phone_server.Caller(mock.Mock(), "10.0.0.%d" % number)
+            door.let_in(caller)
+            came.append(door.settle(caller, "a phone"))
+        self.assertEqual(came, [True] * phone_server.MOST_VISITING + [False])
+
+    def test_what_ends_during_the_handshake_gets_no_answer(self):
+        host, phone = self.paired()
+        real = host.door.settle
+        for end in (lambda: phone_state.turn(False), lambda: phone_state.forget(phone["id"])):
+            phone_state.turn(True)
+            self.until(host.is_listening)
+
+            def ended(caller, phone_id):
+                stays = real(caller, phone_id)
+                end()
+                host._look()
+                return stays
+            with mock.patch.object(host.door, "settle", ended), mock.patch.object(phone_session, "Visit") as visit:
+                self.assertTrue(self.refused(phone))
+            self.assertFalse(visit.called)
+
+    def test_no_handshake_can_be_done_again_on_an_open_connection(self):
+        """No TLS library here lets a client ask for that, so this looks at what the server is told."""
+        host, _ = self.paired()
+        tls = host._tls(phone_server.Caller(mock.Mock(), HERE))
+        self.assertTrue(tls.options & ssl.OP_NO_RENEGOTIATION)
+
+    def test_ipv6_has_a_listener_of_its_own(self):
+        """One that took IPv4 too would keep the IPv4 one from its port, or see its callers under other addresses."""
+        opened = phone_server._open(socket.AF_INET6, socket.SOCK_STREAM, "::1", self.port)
+        if not opened:
+            self.skipTest("this computer has no IPv6")
+        with opened:
+            self.assertEqual(opened.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), 1)
+
     def test_failed_handshakes_make_an_address_wait(self):
         host, phone = self.paired()
         for _ in range(phone_server.FAILURES):
@@ -550,6 +589,10 @@ class WhoMayCome(Phones):
         host._finder = phone_server.Finder()
         answers = [looks_for(self.port, phone["key"], seconds=0.5) for _ in range(phone_server.PROBES_EACH + 3)]
         self.assertEqual(answers, [self.port] * phone_server.PROBES_EACH + [None] * 3)
+        for most, left in (("PROBES_CHECKED", 2), ("PROBES_ANSWERED", 2)):      # from everyone together
+            host._finder = phone_server.Finder()
+            with mock.patch.object(phone_server, most, left):
+                self.assertEqual([looks_for(self.port, phone["key"], seconds=0.5) for _ in range(3)], [self.port] * 2 + [None])
         host._finder = phone_server.Finder()
         code = self.code()                              # a code's secret finds nothing
         self.until(lambda: code["identity"] in host._keys)
@@ -587,6 +630,12 @@ class Messages(Phones):
             connection = self.connect(phone)
             connection.send(b"x" * (phone_session.LONGEST_REQUEST + 5000) + end)
             self.assertEqual((connection.hear()["error"], connection.hear()), ("too_large", None))
+
+    def test_a_phone_that_does_not_read_is_not_waited_for(self):
+        begun, (ours, theirs) = time.monotonic(), socket.socketpair()
+        with ours, theirs, mock.patch.object(phone_session, "SEND_SECONDS", 0.3), self.assertRaises(TimeoutError):
+            phone_session.Line(ours, lambda: True).send({"id": 1, "report": {"text": "x" * 1000000}})
+        self.assertLess(time.monotonic() - begun, 2)
 
     def test_a_silent_phone_is_seen_out(self):
         host, phone = self.paired()

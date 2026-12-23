@@ -181,7 +181,7 @@ def use_code(code_id):
     closed or ran out."""
     def act(state):
         code = state["pairing"]
-        if not state["on"] or not code or code["id"] != code_id or time.time() >= code["expires"]:
+        if not state["on"] or not code or code["id"] != code_id:       # (load() leaves out one that ran out)
             return "over"
         if code["used"]:
             return "used"
