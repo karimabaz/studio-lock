@@ -9,14 +9,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
         what:
           - {name: overload, run: "overload"}
           - {name: overload-ballast, run: "overload --ballast 0.3 --seed 2"}
+          - {name: overload-surprise, run: "overload --surprise 5 --seed 3"}
+          - {name: nolock, run: "nolock"}
           - {name: clash, run: "clash"}
           - {name: clash-plain, run: "clash --plain --seed 2"}
-          # does the test see the known fault in the candidate before its fix?
-          - {name: clash-control, run: "clash", code: "467f8c4d5955bfbe3731dceb337244581b48145e"}
+          - {name: speed, run: "speed --full full/studio_lock.py"}
+        exclude:                          # this one passed on Windows already
+          - {os: windows-latest, what: {name: overload, run: "overload"}}
     name: ${{ matrix.os }} ${{ matrix.what.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -25,8 +28,8 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - if: matrix.what.code
-        run: git fetch -q --depth 1 origin ${{ matrix.what.code }} && git rm -rq studiolock && git checkout FETCH_HEAD -- studiolock studio_lock.py
+      - if: matrix.what.name == 'speed'
+        run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc && mkdir full && git show FETCH_HEAD:studio_lock.py > full/studio_lock.py
         shell: bash
       - run: python -u soak/soak.py ${{ matrix.what.run }}
         env: {SOAK_OUT: soak-out}

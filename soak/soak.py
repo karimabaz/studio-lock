@@ -114,6 +114,17 @@ def alive(pid, started=None):
         return False
 
 
+def ends_within(pid, started, seconds):
+    """How long until this very process is gone, in seconds; None when it still lives after `seconds`. Windows calls a process
+    ended (its end time is set) a moment before the last of it is gone: that moment tells an ending program from a living one."""
+    begun = now()
+    while alive(pid, started):
+        if now() - begun > seconds:
+            return None
+        time.sleep(0.001)
+    return now() - begun
+
+
 def kill(pid):
     try:
         if NT:
@@ -302,9 +313,10 @@ def observed(words):
     def watched_is_running(pid, started=None):
         answer = is_running(pid, started)
         if not answer and started is not None and alive(pid, started):
-            caller = sys._getframe(1)
-            write("LIVE_CALLED_GONE", of=pid, started=started, asked_by="%s < %s" % (
-                caller.f_code.co_name, caller.f_back.f_code.co_name))
+            caller, gone_after = sys._getframe(1), ends_within(pid, started, 2.0)
+            write("LIVE_CALLED_GONE" if gone_after is None or gone_after > 0.3 else "ending_called_gone", of=pid,
+                  started=started, gone_after=gone_after, asked_by="%s < %s" % (
+                      caller.f_code.co_name, caller.f_back.f_code.co_name))
         return answer
 
     def watched_save(now_board):
@@ -510,6 +522,15 @@ def overload(options, lock=True):
     if lock:
         bench.open_page()
     jobs, bench.result["rounds"] = big_jobs(total, chance), []
+    if options.surprise:                                # measured small yesterday, big today
+        jobs = [dict(job, ticket=False) for job in sorted(jobs, key=lambda job: -job["gb"])]
+        for job in jobs[:options.surprise]:
+            code, out = bench.sl("run", "--owner", "agent-" + job["name"], "--job", job["name"], "--",
+                                 *mem_command(dict(job, gb=0.2, speed=1, hold=0.1, code="0"), bench.folder))
+            print("learned small: %s (%s)" % (job["name"], code))
+        for name in os.listdir(os.path.join(bench.folder, "ev")):
+            os.remove(os.path.join(bench.folder, "ev", name))
+        chance.shuffle(jobs)
     for number in (1, 2) if lock else (1,):
         if number == 2:                                 # most have been measured now; four were never seen before
             for place in chance.sample(range(len(jobs)), 4):
@@ -932,6 +953,7 @@ class Clash:
                  slowest_handover=round(handed[-1], 2), events=kinds, board_busy=lock_busy, reasons=reasons.most_common(12),
                  witness_late=[e for e in events if e["what"] == "witness_late"],
                  port_refused=[e for e in events if e["what"] == "port_refused"],
+                 slowest_ending=max([e["gone_after"] or 9 for e in events if "gone_after" in e] or [0]),
                  live_called_gone=[e for e in events if e["what"] in ("LIVE_CALLED_GONE", "LIVE_PLACE_TAKEN", "TWO_ON_BOARD")])
         print(json.dumps({k: v for k, v in r.items() if k not in ("stalls",)}, indent=1, default=str)[:12000])
         with open(os.path.join(b.folder, "asks.json"), "w") as f:
@@ -1057,6 +1079,7 @@ if __name__ == "__main__":
     top.add_argument("--ballast", type=float, default=0.0)
     top.add_argument("--seed", type=int, default=1)
     top.add_argument("--total", type=float, help="pretend the machine has this many GB (to try this script itself)")
+    top.add_argument("--surprise", type=int, default=0, metavar="N", help="the N biggest jobs were measured as small before")
     top.add_argument("--plain", action="store_true")
     top.add_argument("--agents", type=int, default=40)
     top.add_argument("--seconds", type=float, default=180)
