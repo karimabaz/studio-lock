@@ -6,12 +6,10 @@ import ipaddress
 import json
 import secrets
 import signal
-import subprocess
-import sys
 import time
 import urllib.parse
 
-from . import jobs, phone_network, phone_qr, phone_server, phone_state, report, serving, tickets
+from . import phone_network, phone_qr, phone_server, phone_state, report, serving
 
 SCAN = "Scan this in B7 Launcher (Connect to Studio Lock) or another app that speaks Phone link."
 
@@ -72,7 +70,7 @@ def page_asks(asked, agrees):
 
 def command(options, say, agrees):
     """`studio_lock phone ...`. `say(text)` tells the person; `agrees(question, ...)` is their Yes. Returns the exit code."""
-    if options.what in ("pair", "on", "serve") and not serving.python_for_phones():
+    if options.what in ("pair", "on", "serve") and phone_server.why_not():
         say(phone_server.why_not())
         return 1
     return {"pair": _pair, "on": _on, "off": _off, "list": _list, "forget": _forget, "serve": _serve}[options.what](
@@ -86,7 +84,7 @@ def _on(options, say, agrees):
     if not agrees("phone_on"):
         return 1
     phone_state.turn(True)
-    serving.answer_phones()
+    serving.keep_for_phones()
     say("Phone link is on. Your phones find this computer whenever it is on; there is nothing to keep open.")
 
 
@@ -96,7 +94,7 @@ def _off(options, say, agrees):
 
 
 def _list(options, say, agrees):
-    now = dict(for_page(), why_not=None if serving.python_for_phones() else phone_server.why_not())
+    now = for_page()
     if options.json:
         print(json.dumps(now, indent=1))
         return
@@ -125,12 +123,6 @@ def _serve(options, say, agrees):
     if not phone_state.load()["on"]:
         say("Phone link is off, so there is nobody to answer. Only the person turns it on: `studio_lock phone pair`.")
         return 1
-    python = serving.python_for_phones()
-    if python != sys.executable:                        # Studio Lock's own: the same command there, in this window
-        try:
-            return subprocess.call([python] + tickets.RUNNER[1:] + ["phone", "serve"], env=jobs.placed_environment())
-        except OSError as error:
-            raise ValueError("%s can't be started: %s" % (python, error))
     say("answering the paired phones while this runs, unless Studio Lock's page does already. Ctrl+C ends it.")
     host = phone_server.Host().start()
     try:
@@ -153,7 +145,8 @@ def _pair(options, say, agrees):
     def new_phone():
         return next((phone for phone in phone_state.load()["devices"] if phone["id"] not in before), None)
     try:
-        serving.answer_phones()
+        if not serving.running(for_phones=True):
+            serving.start()
         print("%s\n%s It works once, for 10 minutes.\nIt has this computer's addresses: %s. `--host ADDRESS` puts another one "
               "in." % (phone_qr.text(squares), SCAN, ", ".join(addresses) or "none was found"), flush=True)
         _wait_until(lambda: new_phone() or (phone_state.load()["pairing"] or {}).get("id") != code)

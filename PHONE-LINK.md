@@ -27,13 +27,6 @@ Python 3.13 or newer with TLS-PSK in its `ssl` module (every python.org build an
 On older Python the page's card says so, `phone pair`, `phone on` and `phone serve` print
 `Phone link needs Python 3.13 or newer`, and everything else in Studio Lock keeps working on 3.8 and newer.
 
-**When jobs use an older Python,** Studio Lock can have one of its own that only answers phones and shows the page: a whole
-Python 3.13 or newer in a folder `python` beside `studio_lock.py` and `versions` (on Windows `python\python.exe`, elsewhere
-`python/bin/python3`). On Windows that is python.org's "embeddable package", unpacked there as it is. There is nothing to
-set up: with the folder there, the page and every `phone` command work from the older Python too. Jobs always run on
-the Python they were started with. If that copy can't be started, the page opens without Phone link, and jobs try it again
-every 10 minutes at most. It gets no updates by itself: put a newer package in its place when there is one.
-
 **There is nothing to keep open.** While Phone link is on and a phone is paired, the small server behind Studio Lock's
 page stays in the background and answers phones. After a restart of the computer the first job Studio Lock runs brings
 it back, and so does opening the page. It is no system service and no login item. With Phone link off, or the last
@@ -43,7 +36,7 @@ alone.
 
 **Windows firewall.** The first time Phone link listens, Windows asks whether Python may accept connections. Choose
 **Private networks** only (your home network), never Public. If you said no by mistake, allow Python for Private
-networks in "Allow an app through Windows Firewall". It asks once for each Python: also for one of Studio Lock's own.
+networks in "Allow an app through Windows Firewall".
 
 ## Commands
 

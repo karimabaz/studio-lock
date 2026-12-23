@@ -7,25 +7,22 @@ import select
 import shutil
 import socket
 import ssl
-import subprocess
 import sys
 import threading
 import time
 import unittest
-import urllib.request
 import weakref
 from unittest import mock
 
 import phone_here
-from helpers import PYTHON, ROOT, SLEEP, OwnFolder, python
+from helpers import ROOT, SLEEP, OwnFolder, python
 from phone_client import Connection, hello_without_key_exchange, looks_for, raw, scan
 
-from studiolock import (__version__, board, page, person, phone, phone_network, phone_qr, phone_server, phone_session, phone_state, process,
+from studiolock import (board, page, person, phone, phone_network, phone_qr, phone_server, phone_session, phone_state, process,
                         report, serving, store, tickets, turns)
 
 NEEDS_PSK = unittest.skipIf(phone_server.why_not(), "Phone link needs Python 3.13 with TLS-PSK")
 HERE = "127.0.0.1"
-OLDER = os.environ.get("TEST_OLDER_PYTHON") or shutil.which("python3.12")       # one that can't answer phones
 PHONE_HERE = phone_here.__file__
 
 
@@ -127,24 +124,6 @@ class Phones(OwnFolder):
         with contextlib.suppress(FileNotFoundError), open(self.path("background.txt")) as file:
             process.stop({int(pid): int(started) for pid, started in map(str.split, file) if started != "None"})
 
-    def listen_here_only(self, version):
-        """Have this copy of Studio Lock listen on 127.0.0.1 only: a test opens nothing to the network."""
-        with open(os.path.join(version, "studiolock", "phone_server.py"), "a") as file:
-            file.write('\nEVERYWHERE = ((socket.AF_INET, "127.0.0.1"),)\n')
-
-    def layout(self, *names):
-        """The real door with these versions beside it, each a copy of this one that listens on 127.0.0.1 only. Returns the door
-        and the file that names the version used, which is the first."""
-        shared = self.path("shared")
-        for name in names:
-            shutil.copytree(os.path.join(ROOT, "studiolock"), os.path.join(shared, "versions", name, "studiolock"),
-                            ignore=shutil.ignore_patterns("__pycache__"))
-            self.listen_here_only(os.path.join(shared, "versions", name))
-        door, chosen = os.path.join(shared, "studio_lock.py"), os.path.join(shared, "versions", "current.txt")
-        shutil.copyfile(os.path.join(ROOT, "studio_lock.py"), door)
-        store.write_text(chosen, names[0] + "\n")
-        return door, chosen
-
     def is_open(self):
         try:
             socket.create_connection((HERE, self.port), timeout=2).close()
@@ -217,7 +196,7 @@ class Off(Phones):
         there = self.path("copy")
         shutil.copytree(os.path.dirname(phone.__file__), os.path.join(there, "studiolock"),
                         ignore=shutil.ignore_patterns("phone*", "__pycache__"))
-        program = os.path.join(there, "studiolock")     # the folder, as Studio Lock starts itself
+        program = os.path.join(there, "studiolock", "__main__.py")
         self.assertEqual(self.sl("run", "--", *python("print('ran')"), program=program), (0, "ran" + os.linesep))
         self.assertEqual(json.loads(self.sl("report", program=program)[1])["phone"], {"on": False, "phones": 0})
         self.assertIn("isn't in this copy", self.sl("phone", "list", program=program)[1])
@@ -1012,25 +991,22 @@ class AlwaysThere(Phones):
     def test_none_from_inside_a_job_or_a_sandbox_or_where_it_would_not_help(self):
         self.add_phone()
         started = []
-        self.replace(serving, "start", started.append)
+        self.replace(serving, "start", lambda: started.append(1))
         with mock.patch.dict(os.environ, {"STUDIO_LOCK_JOB": "x"}):
             serving.keep_for_phones()
         with mock.patch.object(store, "create", side_effect=PermissionError("a sandbox")):
             serving.keep_for_phones()
         with mock.patch.object(phone_server, "why_not", lambda: "no TLS-PSK"):
             serving.keep_for_phones()
-        store.write_json(self.path(serving.TRIED), time.time() - serving.TRY_AGAIN_SECONDS + 60)
-        serving.keep_for_phones()                       # an earlier start came to nothing
         self.assertEqual(started, [])
-        store.write_json(self.path(serving.TRIED), time.time() - serving.TRY_AGAIN_SECONDS - 1)
         with mock.patch.object(store, "remove"):        # what a try left behind stands in nobody's way
             phone_state.may_write()
             self.assertTrue(phone_state.may_write())
         serving.keep_for_phones()
-        self.assertEqual(started, [sys.executable])
+        self.assertEqual(started, [1])
         store.write_json(self.path("page.json"), dict(board.identity(os.getpid()), phones=True, root=serving.ROOT))
         serving.keep_for_phones()                       # there is one now
-        self.assertEqual(started, [sys.executable])
+        self.assertEqual(started, [1])
 
     def test_trouble_there_never_reaches_the_job(self):
         self.add_phone()
@@ -1098,7 +1074,14 @@ class AlwaysThere(Phones):
     def test_a_new_version_takes_over_and_nothing_old_goes_on_listening(self):
         """With the real door: versions/current.txt changes while the old version's server answers phones."""
         self.add_phone()
-        door, chosen = self.layout("4.1", "4.2")
+        shared = self.path("shared")
+        for name in ("4.1", "4.2"):
+            there = os.path.join(shared, "versions", name, "studiolock")
+            shutil.copytree(os.path.join(ROOT, "studiolock"), there, ignore=shutil.ignore_patterns("__pycache__"))
+            with open(os.path.join(there, "phone_server.py"), "a") as file:         # a test opens nothing to the network
+                file.write('\nEVERYWHERE = ((socket.AF_INET, "127.0.0.1"),)\n')
+        door, chosen = os.path.join(shared, "studio_lock.py"), os.path.join(shared, "versions", "current.txt")
+        shutil.copyfile(os.path.join(ROOT, "studio_lock.py"), door)
 
         def job(version):
             store.write_text(chosen, version + "\n")
@@ -1118,143 +1101,6 @@ class AlwaysThere(Phones):
         self.until(lambda: os.path.basename((store.read_json(self.path("page.json")) or {}).get("root", "")) == "4.1")
         self.until(lambda: not process.is_running(new["pid"], new["pid_start"]), 12)
         self.until(self.is_open)
-
-
-
-@NEEDS_PSK
-@unittest.skipUnless(OLDER, "needs an older Python too: TEST_OLDER_PYTHON")
-class OwnPython(Phones):
-    """Jobs and the page's icon use an older Python, and Studio Lock has one of its own beside the door."""
-
-    def setUp(self):
-        super().setUp()
-        for words in ((), ("--door", "none"), ("--use", __version__)):
-            subprocess.run([PYTHON, os.path.join(ROOT, "rollout", "put_in_place.py"), self.path("shared")] + list(words),
-                           check=True, stdout=subprocess.DEVNULL)
-        self.version = self.path("shared", "versions", __version__)
-        self.listen_here_only(self.version)
-        self.older = {"program": self.path("shared", "studio_lock.py"), "on": OLDER}
-        self.own = self.path("shared", "python", *(["python.exe"] if os.name == "nt" else ["bin", "python3"]))
-
-    def put_own(self):
-        """The Python that TEST_OWN_PYTHON names, a folder on Windows, else the one that runs this test."""
-        if os.environ.get("TEST_OWN_PYTHON"):
-            shutil.copytree(os.environ["TEST_OWN_PYTHON"], self.path("shared", "python"))
-        else:
-            os.makedirs(os.path.dirname(self.own))
-            os.symlink(sys.executable, self.own)
-
-    def job(self):
-        begun = time.monotonic()
-        self.assertEqual(self.sl("run", "--", *python("pass"), **self.older)[0], 0)
-        return time.monotonic() - begun
-
-    def status(self, address):
-        """What the page at this address shows."""
-        where, key = address.strip().split("/#")
-        ask = urllib.request.Request(where + "/status", headers={"X-Studio-Lock-Key": key})
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(ask, timeout=20) as answer:
-            return json.load(answer)
-
-    def test_a_job_and_the_page_have_a_server_that_answers_phones(self):
-        self.put_own()
-        paired = self.add_phone()
-        who = {"identity": "slp1:d:" + paired["id"], "key": paired["key"]}
-        for _ in range(2):                              # the second time as after a restart
-            self.job()
-            self.until(self.is_open)
-            self.assertTrue(self.connect(who).ask("report")["ok"])
-            self.assertFalse(os.path.exists(self.path(serving.TRIED)))
-            before = store.read_json(self.path("page.json"))
-            now = self.status(self.sl("page", "--address", **self.older)[1])
-            self.assertEqual((now["phone_link"]["why_not"], now["phone_link"]["on"]), (None, True))
-            self.assertEqual(store.read_json(self.path("page.json")), before)               # the same server
-            self.end_server()
-            self.until(lambda: not self.is_open())
-        self.assertIsNone(json.loads(self.sl("phone", "list", "--json", **self.older)[1])["why_not"])
-        serve = self.popen("phone", "serve", **self.older)
-        self.until(self.is_open)
-        self.assertTrue(self.connect(who).ask("ping")["ok"])
-        process.stop({serve.pid: process.start_time(serve.pid), **process.family(
-            serve.pid, process.start_time(serve.pid), process.table())})
-
-    def test_the_page_opened_from_the_older_one_offers_pairing(self):
-        self.put_own()
-        now = self.status(self.sl("page", "--address", **self.older)[1])
-        self.assertEqual((now["phone_link"]["why_not"], store.read_json(self.path("page.json"))["phones"]), (None, True))
-
-    def test_without_one_nothing_is_different(self):
-        self.add_phone()
-        self.job()
-        time.sleep(1)
-        self.assertFalse(os.path.exists(self.path("page.json")) or os.path.exists(self.path(serving.TRIED)))
-        for what in ("pair", "on", "serve"):
-            code, out = self.sl("phone", what, **self.older)
-            self.assertEqual((code, "needs Python 3.13" in out), (1, True), out)
-        now = self.status(self.sl("page", "--address", **self.older)[1])
-        self.assertIn("needs Python 3.13", now["phone_link"]["why_not"])
-
-    def test_a_broken_one_holds_nothing_up_and_is_not_tried_again_and_again(self):
-        """An empty file, and a program that starts but is no Python."""
-        self.add_phone()
-        without = min(self.job() for _ in range(3))
-        os.makedirs(os.path.dirname(self.own))
-        for broken in (None, os.path.join(os.environ.get("SystemRoot", ""), "System32", "whoami.exe") if os.name == "nt" else
-                       "/bin/false"):
-            if broken:
-                shutil.copy(broken, self.own)
-            else:
-                open(self.own, "w").close()
-            os.chmod(self.own, 0o755)
-            store.remove(self.path(serving.TRIED))
-            self.assertLess(min(self.job() for _ in range(3)), without + 0.5)
-            tried = self.until(lambda: store.read_json(self.path(serving.TRIED)))
-            self.job()
-            self.assertEqual(store.read_json(self.path(serving.TRIED)), tried)
-            begun = time.monotonic()
-            now = self.status(self.sl("page", "--address", **self.older)[1])                # it opens, without phones
-            self.assertLess(time.monotonic() - begun, 15)
-            self.assertIn("needs Python 3.13", now["phone_link"]["why_not"])
-            code, out = self.sl("phone", "serve", **self.older)
-            self.assertNotEqual(code, 0)
-            self.assertTrue(broken or "can't be started" in out, out)
-            self.end_server()
-
-    def test_a_job_neither_loads_ssl_nor_starts_a_program_to_find_out(self):
-        self.put_own()
-        self.add_phone()
-        code = """import sys
-sys.path.insert(0, sys.argv[1])
-from studiolock import cli, process
-started = []
-process.start_detached = lambda command, *more: started.append(command[0])
-cli.main(["run", "--", sys.executable, "-c", "pass"])
-print([started, "ssl" in sys.modules, "http.server" in sys.modules])"""
-        done = subprocess.run([OLDER, "-c", code, self.version], stdout=subprocess.PIPE)
-        self.assertEqual(done.stdout.decode().strip(), str([[self.own], False, False]))
-
-    @unittest.skipUnless(os.name == "nt", "the box is Windows' own")
-    def test_the_box_can_be_answered(self):
-        """Studio Lock's own Python opens the real box, and a Yes in it counts. (Where there is no screen it says so.)"""
-        self.put_own()
-        code = """import ctypes, sys, threading, time
-sys.path.insert(0, sys.argv[1])
-from studiolock import person
-def click():
-    user32 = ctypes.WinDLL("user32")
-    user32.FindWindowW.restype = ctypes.c_void_p
-    for _ in range(200):
-        box = user32.FindWindowW(None, "Studio Lock")
-        if box:
-            user32.PostMessageW(ctypes.c_void_p(box), 0x0111, ctypes.c_void_p(6), None)     # as a click on Yes
-        time.sleep(0.05)
-threading.Thread(target=click, daemon=True).start()
-print(person.has_screen(), person.says_yes("A test asks. Never mind"))"""
-        with open(self.path("box.py"), "w") as file:
-            file.write(code)
-        done = subprocess.run([self.own, "-I", "-S", self.path("box.py"), self.version], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
-        print("\n  screen and answer:", done.stdout.decode().strip())
-        self.assertIn(done.stdout.decode().strip(), ("True True", "False None"))
 
 
 if __name__ == "__main__":

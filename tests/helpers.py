@@ -67,15 +67,15 @@ class OwnFolder(unittest.TestCase):
     def path(self, *names):
         return os.path.join(self.home, *names)
 
-    def popen(self, *words, program=PROGRAM, on=PYTHON, **env):
-        child = subprocess.Popen([on, program] + [str(word) for word in words], stdout=subprocess.PIPE,
+    def popen(self, *words, program=PROGRAM, **env):
+        child = subprocess.Popen([PYTHON, program] + [str(word) for word in words], stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ, **env))
         self.started.append(child)
         return child
 
-    def sl(self, *words, program=PROGRAM, on=PYTHON, seconds=120, **env):
+    def sl(self, *words, program=PROGRAM, seconds=120, **env):
         """(exit code, what it printed) of one Studio Lock command."""
-        child = self.popen(*words, program=program, on=on, **env)
+        child = self.popen(*words, program=program, **env)
         out = child.communicate(timeout=seconds)[0].decode("utf-8", "replace")
         return child.returncode, out
 
