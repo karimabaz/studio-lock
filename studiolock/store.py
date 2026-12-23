@@ -39,9 +39,10 @@ def history_path():
     return os.path.abspath(os.environ.get("STUDIO_LOCK_HISTORY") or path("history.jsonl"))
 
 
-def config():
-    """The person's config.json, or {} when there is none or it can't be read."""
+def config(part):
+    """One part of the person's config.json, or {} when it isn't there or can't be read."""
     found = read_json(os.environ.get("STUDIO_LOCK_CONFIG") or path("config.json"))
+    found = found.get(part) if isinstance(found, dict) else None
     return found if isinstance(found, dict) else {}
 
 

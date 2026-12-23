@@ -33,6 +33,11 @@ def size_of(peaks):
     return max(peaks[-PEAKS_KEPT:]) if peaks else UNMEASURED_GB
 
 
+def fits(size_gb, free_gb, cushion_gb):
+    """Does this much memory leave the cushion free? Yes when nobody can tell how much is free."""
+    return free_gb is None or free_gb - size_gb >= cushion_gb
+
+
 def kept_back(job):
     """GB a running job is still expected to take, which free memory doesn't show yet."""
     young = job["age"] < YOUNG_SECONDS or job["paused"]
@@ -110,10 +115,8 @@ def _commit_full(machine):
 
 
 def _memory_short(job, running, machine):
-    if machine["free"] is None:
-        return None
     kept = sum(kept_back(other) for other in running)
-    if machine["free"] - kept - job["size"] >= machine["cushion"]:
+    if fits(kept + job["size"], machine["free"], machine["cushion"]):
         return None
     young = "%.1f GB of it is kept for jobs that just started and " % kept if kept >= 0.05 else ""
     return "Needs %.1f GB of memory. %.1f GB is free, but %s%.0f GB always stays free" % (

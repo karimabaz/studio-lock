@@ -3,14 +3,15 @@ Its shape is schema 1, which B7 Admin and B7 Launcher read: a field may be added
 import os
 import secrets
 
-from . import __version__, board, person, rules, store, turns
+from . import __version__, board, machine, person, rules, store, turns
 
 SCHEMA = 1
-NO_READING = {"total": None, "free": None, "limit": None, "committed": None, "processor": None, "used": {}}
+NO_READING = dict(machine.NOTHING, processor=None, used={})
 
 
-def document():
-    """The status now. Raises BoardError when the board can't be read."""
+def document(rows=None):
+    """The status now. `rows`: this week's finished jobs, when they were read already. Raises BoardError when the board can't
+    be read."""
     if turns.due():
         try:
             turns.take(wait=2.0)                        # nobody has looked lately: a fresh reading, dead jobs dropped
@@ -34,13 +35,13 @@ def document():
         "running": [_running(hold, latest) for hold in now["holds"]],
         "waiting": [dict(_job(ask, "since"), position=place + 1, name=ask["id"], why=ask.get("why"))
                     for place, ask in enumerate(turns.waiting(now))],
-        "resources": _things(now), "week": _week(finished(7)), "phone": {"on": False, "phones": 0}, "agents": []}
+        "resources": _things(now), "week": _week(finished(7) if rows is None else rows), "phone": {"on": False, "phones": 0}, "agents": []}
 
 
 def has_room(now):
     """Would a job of the usual size start now?"""
     free = now["live"]["free_memory_gb"]
-    return not now["running"] or free is None or free - rules.UNMEASURED_GB >= now["machine"]["floor_gb"]
+    return not now["running"] or rules.fits(rules.UNMEASURED_GB, free, now["machine"]["floor_gb"])
 
 
 def _job(entry, since):
@@ -62,9 +63,7 @@ def _rounded(number):
 
 def _things(now):
     """Every named thing: the person's own from config.json, and whatever is booked or down now."""
-    known = store.config().get("resources")
-    notes = {name: about.get("note", "") for name, about in known.items() if isinstance(about, dict)} if \
-        isinstance(known, dict) else {}
+    notes = {name: about.get("note", "") for name, about in store.config("resources").items() if isinstance(about, dict)}
     holders = {name: hold for hold in now["holds"] for name in hold["resources"]}
     found = []
     for name in sorted(set(notes) | set(holders) | set(now["down"])):
@@ -86,8 +85,7 @@ def _machine_id():
 
 
 def _machine_name():
-    about = store.config().get("machine")
-    name = about.get("name") if isinstance(about, dict) else None
+    name = store.config("machine").get("name")
     return store.clean_name(name, 60) if isinstance(name, str) and name.strip() else store.HOST
 
 
@@ -116,9 +114,9 @@ def _week(rows):
 
 def as_text(now):
     """The document as the lines `status` prints."""
-    live, machine = now["live"], now["machine"]
+    live = now["live"]
     lines = ["Studio Lock %s on %s: %s of %s GB memory free, processor %s%% busy, switch: %s" % (
-        now["studio_lock"], machine["name"], _shown(live["free_memory_gb"]), _shown(machine["memory_gb"]),
+        now["studio_lock"], now["machine"]["name"], _shown(live["free_memory_gb"]), _shown(now["machine"]["memory_gb"]),
         _shown(live["cpu_percent"]), "the glass is broken" if now["lockdown"] else now["mode"]["mode"])]
     for one in now["running"]:
         lines.append("  runs   %s (%s) for %.0f min, %s of %.1f GB%s%s" % (
