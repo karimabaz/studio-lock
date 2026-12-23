@@ -52,12 +52,9 @@ class OnThePC(OwnFolder):
         os.environ["STUDIO_DIR"] = self.path("B7Dev")
         del os.environ["STUDIO_LOCK_HOME"]
 
-    def put(self, *words, works=True):
-        """put_in_place.py: what it said."""
-        done = subprocess.run([PYTHON, os.path.join(ROOT, "rollout", "put_in_place.py"), self.path("shared")] + list(words),
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.assertEqual(done.returncode == 0, works, done.stdout)
-        return done.stdout.decode()
+    def put(self, *words):
+        subprocess.run([PYTHON, os.path.join(ROOT, "rollout", "put_in_place.py"), self.path("shared")] + list(words), check=True,
+                       stdout=subprocess.DEVNULL)
 
     def app(self, *words, **more):
         return self.sl(*words, program=self.path("launcher.py"), **more)

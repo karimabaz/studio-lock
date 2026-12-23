@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import socket
 import threading
 import time
 import unittest
@@ -114,6 +115,30 @@ class Page(Served):
         self.assertEqual(self.ask("/act", {"do": "switch", "mode": "normal"})[0], 400)
         self.assertEqual(self.ask("/act", {"do": "restore"})[0], 200)
         self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 0)
+
+
+class Server(OwnFolder):
+    def test_of_two_that_start_together_one_serves_and_only_it_takes_its_file_away(self):
+        with mock.patch.object(page, "CLOSES_AFTER_SECONDS", 0):
+            page.serve()
+            self.assertFalse(os.path.exists(self.path("page.json")))
+
+            def another_took_over(server):
+                server.socket.close()
+                store.write_json(self.path("page.json"), {"key": "another's"})
+            with mock.patch.object(page.Server, "server_close", another_took_over):
+                page.serve()
+        self.assertEqual(store.read_json(self.path("page.json")), {"key": "another's"})
+        os.remove(self.path("page.json"))
+        both = [self.popen("_page") for _ in range(2)]
+        self.until(lambda: any(one.poll() is not None for one in both))
+        self.assertEqual(sorted(one.poll() is None for one in both), [False, True])
+
+    def test_nobody_else_can_listen_on_its_port(self):
+        with page.Server(("127.0.0.1", 0), page.Handler) as server, socket.socket() as other:
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(OSError):
+                other.bind(("127.0.0.1", server.server_port))
 
 
 class Emergency(Served):

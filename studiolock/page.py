@@ -45,17 +45,31 @@ def _running():
     return said if isinstance(said, dict) and process.is_running(said.get("pid"), said.get("pid_start")) else None
 
 
+class Server(http.server.ThreadingHTTPServer):
+    """On Windows a port that may be used again can be taken by another program while this one listens on it."""
+    allow_reuse_address = os.name != "nt"
+
+
 def serve():
     """The server's whole life."""
-    if _running():
-        return
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    with board.locked(lock=store.path("page.lock")):    # two starts at the same moment
+        if _running():
+            return
+        server = _new_server()
+    while time.monotonic() - server.used < CLOSES_AFTER_SECONDS:
+        server.handle_request()
+    server.server_close()
+    with board.locked(lock=store.path("page.lock")):
+        if (store.read_json(store.path("page.json")) or {}).get("key") == server.key:
+            store.remove(store.path("page.json"))
+
+
+def _new_server():
+    server = Server(("127.0.0.1", 0), Handler)
     server.key, server.grants, server.used = secrets.token_urlsafe(24), set(), time.monotonic()
     server.question, server.emergency, server.quiet_until, server.timeout = threading.Lock(), threading.Lock(), 0.0, 5
     store.write_json(store.path("page.json"), dict(board.identity(os.getpid()), port=server.server_port, key=server.key))
-    while time.monotonic() - server.used < CLOSES_AFTER_SECONDS:
-        server.handle_request()
-    store.remove(store.path("page.json"))
+    return server
 
 
 class Refused(Exception):

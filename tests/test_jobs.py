@@ -379,6 +379,25 @@ class Tickets(OwnFolder):
         with open(self.path("ran")) as file:
             self.assertEqual(file.read(), "x\n")
 
+    def test_a_ticket_started_inside_a_job_is_no_part_of_it_but_its_own_child_is(self):
+        code = ("import subprocess, sys, time\nown = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "open(sys.argv[1], 'w').write(str(own.pid))\nsubprocess.call(sys.argv[2:])\ntime.sleep(60)")
+        for name in ("outer", "inner"):                 # known to be small, so the two fit any computer together
+            self.sl("run", "--job", name, "--", *python("pass"))
+        self.popen("run", "--job", "outer", "--", *python(code, self.path("own"), PYTHON, PROGRAM, "start", "--job", "inner",
+                                                          "--", *python(SLEEP, 60)))
+        inner = self.until(lambda: next((hold for hold in self.board()["holds"] if hold.get("ticket") and
+                                         hold.get("job_pid")), None))
+        time.sleep(1)
+        outer = next(hold for hold in self.board()["holds"] if hold["job"] == "outer")
+        with open(self.path("own")) as file:
+            own = int(file.read())
+        found = turns.processes(outer)
+        process.stop(turns.processes(inner))
+        self.assertIn(own, found)
+        self.assertEqual({inner["runner_pid"], inner["job_pid"]} & set(found), set())
+        process.stop(found)
+
     def test_nothing_kept_tells_the_command(self):
         """Neither its words nor a hash anyone could make of a guess."""
         command = python("import sys; print(len(sys.argv[1]))", "pin-4711")

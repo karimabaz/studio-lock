@@ -165,12 +165,12 @@ def terminate(pid):
 # ---------------------------------------------------------------- job objects: a job's processes as one
 
 def job_object(name, process_handle):
-    """A job object with this name, holding everything in it below normal priority, with the process put in. None when
-    Windows refuses (the process then runs outside one)."""
+    """A job object with this name, holding everything in it below normal priority, with the process put in. What it starts
+    stays inside, except a ticket's runner, which asks to leave. None when Windows refuses (it then runs outside one)."""
     job = kernel32.CreateJobObjectW(None, name)
     if not job:
         return None
-    limits = BasicLimits(flags=0x20, priority=BELOW_NORMAL)
+    limits = BasicLimits(flags=0x20 | 0x800, priority=BELOW_NORMAL)
     kernel32.SetInformationJobObject(job, 2, ctypes.byref(limits), ctypes.sizeof(limits))
     if not kernel32.AssignProcessToJobObject(job, process_handle):
         kernel32.CloseHandle(job)
