@@ -975,7 +975,10 @@ class M4bNits(Jobs):
         p = subprocess.Popen([sys.executable, script, "service", "run", "--seconds", "60"], env=self.env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=self.cwd)
         self.addCleanup(lambda: p.poll() is None and p.kill())
-        time.sleep(3)
+        end = time.monotonic() + 60                      # until the service runs, however slow this computer is
+        while time.monotonic() < end and (sl._read_json(os.path.join(self.home, "service.json")) or {}).get("pid") != p.pid:
+            self.assertIsNone(p.poll())
+            time.sleep(0.1)
         with open(script, "w") as f:
             f.write('import sys\nprint("v3")\nif __name__ == "__main__":\n    sys.exit(0)\n')
         out = p.communicate(timeout=40)[0].decode("utf-8", "replace")

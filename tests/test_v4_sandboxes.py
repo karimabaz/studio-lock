@@ -112,7 +112,9 @@ class PrivateFolder(Base):
             if sl._inside(p, self.private):
                 raise PermissionError(13, "Permission denied", p)
             return real(p, *a, **k)
-        with mock.patch.object(sl.os, "open", no_private):
+        opens = sl._win_append_fd                       # (rows are opened this way on Windows)
+        with mock.patch.object(sl.os, "open", no_private), mock.patch.object(
+                sl, "_win_append_fd", lambda p: no_private(p, os.O_RDONLY) if sl._inside(p, self.private) else opens(p)):
             sl.audit("test", "from a sandbox")
         with open(os.path.join(self.home, "audit.jsonl"), encoding="utf-8") as f:
             self.assertEqual(json.loads(f.readline())["what"], "from a sandbox")

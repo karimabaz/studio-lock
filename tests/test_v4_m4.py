@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -90,8 +91,41 @@ class Service(Base):
         self.assertIn("ran", out)
 
 
-COUNTER = ("import os, sys, time\nn = 0\nwhile True:\n    n += 1\n    open(sys.argv[1] + '.tmp', 'w').write(str(n))\n"
-           "    os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n    time.sleep(0.1)\n")
+# (Windows refuses the replace while the test reads the file: the counter tries again, or it ends and looks paused)
+COUNTER = ("import os, sys, time\nn = refused = 0\nwhile True:\n    n += 1\n    open(sys.argv[1] + '.tmp', 'w').write(str(n))\n"
+           "    try:\n        os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n        refused = 0\n"
+           "    except PermissionError:\n        refused += 1\n        if refused > 50: raise\n    time.sleep(0.1)\n")
+
+
+class CounterItself(unittest.TestCase):
+    def count(self, refusals, ends=KeyboardInterrupt):
+        """What the counter wrote when its first replaces are refused; it ends at its 60th pause."""
+        real, left, naps = os.replace, [refusals], []
+
+        def replace(a, b):
+            if left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "Access is denied")
+            real(a, b)
+
+        def nap(s):
+            naps.append(s)
+            if len(naps) == 60:
+                raise KeyboardInterrupt
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "count")
+            with mock.patch.object(os, "replace", replace), mock.patch.object(time, "sleep", nap), \
+                    mock.patch.object(sys, "argv", ["-c", f]), self.assertRaises(ends):
+                exec(COUNTER, {})
+            if os.path.exists(f):
+                with open(f) as x:
+                    return x.read()
+
+    def test_it_counts_on_after_a_refused_replace(self):
+        self.assertEqual(self.count(3), "60")
+
+    def test_it_ends_when_every_replace_is_refused(self):
+        self.assertIsNone(self.count(1000, PermissionError))
 
 
 class Jobs(Base):

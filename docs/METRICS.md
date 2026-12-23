@@ -118,6 +118,10 @@ reason changes. The cause is one word, from the sentence (`busy_cause`): `device
 
 ### Other kinds
 
+`ticket_lost` (a ticket whose runner is gone: `why`; `runner_seen`, whether it ever answered; `after_seconds` since the
+ticket was made; `runner_exit`, its exit code when `start` saw it end; on Windows `runner_out`, whether Windows let it start
+outside the shell's job object, and the limit flags of the job objects the shell and the runner were in, `shell_job` and
+`runner_job`: 8192 among them means "ends everything in it when it closes", -1 unreadable),
 `machine` (the computer's size, once a day: `cores`, `total_memory_mb`, `gpu_model`, `gpu_vram_mb`, `os`, `host_id`,
 a hash), `memory` (the guard's level changed: `level`, `why`), `guard_pause`, `guard_resume`, `guard_relief`
 (the memory guard acted), `priority_pause`, `intake_would` (the Intake's routing is off and would have
