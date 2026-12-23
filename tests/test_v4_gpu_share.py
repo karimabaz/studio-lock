@@ -267,8 +267,8 @@ class Share(GraphicsBase):
         self.assertIn("hasn't come back", text)
         self.assertEqual(text.count("  waiting  #"), 1)
         r = sl.shared_report(self.cfg)
-        self.assertIn("studio_lock_jobs_waiting 1\n", sl.report_prometheus(r))
-        self.assertIn("studio_lock_jobs_asked_once 1\n", sl.report_prometheus(r))
+        for name in ("studio_lock_jobs_waiting", "studio_lock_jobs_asked_once"):
+            self.assertRegex(sl.report_prometheus(r), r"(?m)^%s\{[^}]*\} 1$" % name)
         self.assertIn("waiting 1;", sl.report_text(r))
         self.assertIn("asked once, not back 1;", sl.report_text(r))
         self.assertEqual(len(json.loads(json.dumps(sl.phone_report(self.cfg)))["asked_once"]), 1)

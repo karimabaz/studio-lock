@@ -94,6 +94,7 @@ reason changes. The cause is one word, from the sentence (`busy_cause`): `device
 | `daemon_mem_gb` | GB | Growth of shared build daemons (Gradle, Kotlin, and the like) during the job |
 | `gpu_mem_gb`, `peak_gpu_mb`, `gpu_spill_gb` | GB, MB, GB | Graphics memory the job used on the card; the same in MB; graphics memory spilled into the computer's memory |
 | `gpu_avg`, `gpu_max` | percent | Graphics busy while it ran, when sampled |
+| `gpu_by` | text | Who made it a graphics job: `asked` (the agent), `type` (its kind of job), `tool` (a named tool that uses the card) or `learned` (its own measured graphics memory, in 2 runs or more; never the whole card's load) |
 | `gpu_multi`, `gpu_neighbor` | flags | It used more than one card; another graphics job ran beside it |
 | `diag_commit_gb`, `diag_working_set_gb`, `diag_daemon_growth_gb`, `diag_gpu_dedicated_gb`, `diag_gpu_shared_gb` | GB | Windows graphics jobs: the job object's peak commit, its working set, daemons' growth, graphics memory on the card and in shared memory, side by side |
 | `disk_gb`, `disk_shared` | GB, flag | How much the job's drive filled while it ran; another job wrote there too |
