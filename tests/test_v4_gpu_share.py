@@ -597,7 +597,7 @@ class Stream(Share):
         self.assertLessEqual(self.play(jobs, until="big")[0].get("big", 999), 100)
 
     def test_small_graphics_jobs_never_wait_behind_a_model_of_unknown_size_on_a_built_in_chip(self):
-        jobs = [dict(at=2.0 * i, name="ai%d %d" % (i % 4, i), kind="ai", mins=10, gb=2.0, gfx=3.0, lag=1.0)
+        jobs = [dict(at=2.0 * i, name="ai%d %d" % (i % 4, i), kind="ai", mins=10, gb=2.0, gfx=3.0, lag=3.0)
                 for i in range(45)]
         jobs += [dict(at=3.0 * i + 1, name="sm%d %d" % (i % 3, i), mins=5, gfx=0.5) for i in range(30)]
         started = self.play(jobs, card=8.0, outside=1.5, chip=True, hours=1.7)[0]
