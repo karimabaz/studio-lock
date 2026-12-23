@@ -320,9 +320,9 @@ def history(options, command):
 # ---------------------------------------------------------------- the person's own
 
 def _person_agrees(options, question):
-    """A Yes from the person's own screen; without a screen, typed at a terminal that no program is behind."""
+    """A Yes from the person's own screen. On Linux, where there may be no screen, one typed at a terminal counts too."""
     answer = person.says_yes(question)
-    if answer is None and sys.stdin and sys.stdin.isatty() and sys.stdout.isatty():
+    if answer is None and sys.platform.startswith("linux") and sys.stdin and sys.stdin.isatty() and sys.stdout.isatty():
         answer = input("%s Type yes: " % question).strip().lower() == "yes"
     if not answer:
         say(options, "nothing changed: only the person at this computer decides that%s." % (

@@ -9,7 +9,7 @@ from unittest import mock
 
 from helpers import OwnFolder, python
 
-from studiolock import jobs, page, person, process, store
+from studiolock import cli, jobs, page, person, process, store
 
 SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 
@@ -171,6 +171,15 @@ class Commands(OwnFolder):
         self.assertRegex(first, r"^http://127\.0\.0\.1:\d+/#\S{20,}$")
         self.assertEqual(first, second)
         process.stop({store.read_json(self.path("page.json"))["pid"]: store.read_json(self.path("page.json"))["pid_start"]})
+
+    def test_a_typed_yes_counts_on_linux_only(self):
+        """An agent can make a terminal of its own and type into it; Windows and the Mac always have a screen to ask on."""
+        person.set_switch("paused")
+        for system, mode in (("win32", "paused"), ("darwin", "paused"), ("linux", "normal")):
+            with mock.patch.object(person, "says_yes", return_value=None), mock.patch("builtins.input", return_value="yes"), \
+                    mock.patch.object(cli, "sys", mock.Mock(platform=system)), mock.patch.object(cli, "say"):
+                cli.mode(mock.Mock(mode="normal", hours=None), [])
+            self.assertEqual(person.switch()["mode"], mode, system)
 
     def test_an_agent_can_not_give_itself_room(self):
         self.assertEqual(self.sl("mode", "paused")[0], 0)
