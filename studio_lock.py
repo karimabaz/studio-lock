@@ -446,9 +446,11 @@ JOB_WORDS = []                  # this process's job: the words of its command l
 
 
 def job_words(command):
-    """Remember the command this process was given, for error_text."""
+    """Remember the command this process was given, for error_text: each word as it is, and as Python writes it in an
+    error (a quote, a line end, every backslash of a Windows path)."""
     xs = [str(x) for x in command or []]
-    JOB_WORDS[:] = sorted({w for w in xs[1:] + (xs[0].split()[1:] if xs else []) if len(w) > 3}, key=len, reverse=True)
+    words = {w for w in xs[1:] + (xs[0].split()[1:] if xs else []) if len(w) > 3}
+    JOB_WORDS[:] = sorted(words | {repr(w)[1:-1] for w in words}, key=len, reverse=True)
 
 
 def error_text(e, kind=True):
@@ -19704,8 +19706,8 @@ def say_ticket(d):
                                                                                           again, tid)
     elif d.get("job_pid"):
         text = "ticket %s lost its runner while its job ran; the job has ended, but its exit code is unknown. Next: " \
-               "read `studio_lock ticket log %s` and start it again only if the output shows it didn't finish." % (
-                   tid, tid)
+               "read `studio_lock ticket log %s`. Only if the output shows it didn't finish, run the job with `studio_lock " \
+               "run -- ...` and wait for it (a new ticket from the same shell could be lost the same way)." % (tid, tid)
     else:
         text = "ticket %s is lost: %s. Next: run the job with `studio_lock run -- ...` and wait for it (a new ticket from " \
                "the same shell could be lost the same way)." % (tid, d.get("why"))

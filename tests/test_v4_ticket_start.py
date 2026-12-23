@@ -124,11 +124,12 @@ class Answered(Base):
             self.assertEqual((row["runner_seen"], row.get("runner_job")), (True, limits))
 
     def test_twelve_at_once_each_run_exactly_once(self):
-        f = os.path.join(self.home, "ran.txt")
+        """Each run makes a file of its own (never one shared file: Windows appends by a seek and then a write, so one
+        job's line can cover another's)."""
         ps = [subprocess.Popen([sys.executable, SCRIPT, "start", "--owner", "o%d" % (i % 3), "--job", "j%d" % i,
                                 "--minutes", "1", "--cpu", "1", "--mem", "1", "--"] + self.py(
-                                    "import os; fd = os.open(%r, os.O_WRONLY | os.O_APPEND | os.O_CREAT); "
-                                    "os.write(fd, b'%d\\n')" % (f, i)), env=self.env, cwd=self.cwd,
+                                    "import os; os.close(os.open(%r + str(os.getpid()), os.O_WRONLY | os.O_CREAT | os.O_EXCL))"
+                                    % os.path.join(self.home, "ran-%d-" % i)), env=self.env, cwd=self.cwd,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for i in range(12)]
         said = [p.communicate(timeout=170)[0].decode("utf-8", "replace") for p in ps]
         self.assertEqual([p.returncode for p in ps], [0] * 12, said)
@@ -136,8 +137,34 @@ class Answered(Base):
         end = time.monotonic() + 120
         while time.monotonic() < end and any(t["state"] in sl.TICKET_LIVE for t in self.tickets()):
             time.sleep(0.5)
-        with open(f) as x:
-            self.assertEqual(sorted(map(int, x.read().split())), list(range(12)))
+        ran = sorted(int(n.split("-")[1]) for n in os.listdir(self.home) if n.startswith("ran-"))
+        self.assertEqual(ran, list(range(12)), self.records())
+        self.assertEqual([t["state"] for t in self.tickets()], ["done"] * 12, self.records())
+
+    def records(self):
+        """Every ticket and its log, for a failure's message."""
+        out = []
+        for t in self.tickets():
+            try:
+                with open(os.path.join(self.home, "tickets", t["id"] + ".log"), encoding="utf-8", errors="replace") as f:
+                    log = f.read()[-1500:]
+            except OSError as e:
+                log = str(e)
+            out.append("%s %s: %s\n%s" % (t.get("job"), t["id"], {k: t.get(k) for k in (
+                "state", "why", "created", "started", "ended", "exit_code", "runner_pid", "job_pid")}, log))
+        return "\n".join([""] + out)
+
+    def test_one_lost_while_its_job_ran_is_never_sent_back_to_start(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        with mock.patch.object(sl, "spawn_runner", lambda t, c: sl.save_ticket(dict(
+                t, state="running", runner_pid=gone.pid, runner_start=1, job_pid=gone.pid, job_pid_start=1)) or mock.Mock(
+                    poll=lambda: None)):
+            t, _ = self.start()
+        code, out = self.cli("ticket", "status", t["id"])
+        self.assertIn("lost its runner while its job ran", out)
+        self.assertIn("Only if the output shows it didn't finish, run the job with `studio_lock run -- ...` and wait", out)
+        self.assertNotIn("start it again", out)
 
 
 SECRET = "Xq7-made-up"                       # no known kind of secret: only the command line itself gives it away
@@ -395,6 +422,13 @@ class OnceOnly(Base):
                         (KeyError(SECRET), "KeyError: details hidden (about something in the job's own command)")):
             self.assertEqual(sl.error_text(e), want)
             self.assertEqual(sl.error_text(e, kind=False), want.split(": ", 1)[1])
+        for w in ("C:\\Users\\someone\\a job.txt", "it's " + SECRET, "both ' and \" " + SECRET, "two\nlines", "a\ttab"):
+            sl.job_words(["tool", w])
+            for e in (OSError(2, "No such file or directory", w), KeyError(w), ValueError("bad: %r" % w), ValueError(w)):
+                for text in (sl.error_text(e), sl.error_text(e, kind=False)):
+                    self.assertIn("(about something in the job's own command)", text)
+                    self.assertNotIn(w, text)
+                    self.assertNotIn(repr(w)[1:-1], text)
 
     def test_a_lost_tickets_row_holds_no_word_of_the_command(self):
         with mock.patch.object(sl, "self_command", lambda *a, **k: [sys.executable, "-c", "raise SystemExit(7)"]):
