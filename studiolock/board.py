@@ -250,8 +250,6 @@ def boot():
 
 def owner_lives(entry):
     """Does anyone still answer for this entry: its own process, its runner, or the job itself?"""
-    if entry.get("host") not in (None, store.HOST):
-        return True
     if entry.get("boot") and entry["boot"] != boot():
         return False
     return any(process.is_running(entry[pid], entry.get(started)) for pid, started in (

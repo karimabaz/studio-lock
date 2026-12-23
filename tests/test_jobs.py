@@ -220,6 +220,16 @@ class WhoDies(OwnFolder):
             board.save(now)
         self.assertTrue(self.free())
 
+    def test_a_computer_that_changed_its_name_still_knows_its_jobs(self):
+        ended = subprocess.Popen(python("pass"))
+        ended.wait()
+        self.assertFalse(board.owner_lives({"pid": ended.pid, "host": "its-name-on-another-network"}))
+        here = dict(board.identity(os.getpid()), id="x", host="its-name-on-another-network")
+        self.assertTrue(board.owner_lives(here))
+        child = subprocess.Popen(python(SLEEP, 30))
+        self.started.append(child)
+        self.assertIn(child.pid, turns.processes(dict(here, job_pid=child.pid, job_pid_start=process.start_time(child.pid))))
+
     def test_the_computer_started_again(self):
         if not board.boot():
             self.skipTest("start times never repeat on this system")

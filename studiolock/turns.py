@@ -88,7 +88,7 @@ def processes(hold, everything=None):
     """{id: start time} of everything a booked job runs. `everything`: a process table just read."""
     pid, started = (hold["job_pid"], hold.get("job_pid_start")) if hold.get("job_pid") else (
         hold.get("pid"), hold.get("pid_start"))
-    if not pid or hold.get("host") not in (None, store.HOST):
+    if not pid:
         return {}
     return process.family(pid, started, everything or process.table(), group_name(hold["id"]))
 
