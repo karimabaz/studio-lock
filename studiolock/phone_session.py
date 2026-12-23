@@ -162,7 +162,7 @@ def _paired(host, number, name):
         return refusal(number, "too_many_phones", "Phone link is off, or %d phones are paired: forget one first" %
                        phone_state.MOST_PHONES)
     return answer(number, device={"id": phone["id"], "name": phone["name"]}, identity=phone_state.PHONE + phone["id"],
-                  key=phone_state.as_text(phone_state.phone_key(phone["id"])), machine=report.identity(), port=host.port)
+                  key=phone_state.as_text(phone["key"]), machine=report.identity(), port=host.port)
 
 
 def _greeting(number, phone, ops):

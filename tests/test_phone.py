@@ -54,8 +54,11 @@ class Phones(OwnFolder):
 
     def code(self):
         """A new code, as the phone reads it from the QR code."""
-        code = phone_state.open_code(self.port)
-        return scan(phone_state.code_link(code, report.identity(), ["192.168.1.20"]))
+        phone_state.open_code(self.port)
+        return self.open_code()
+
+    def open_code(self):
+        return scan(phone_state.code_link(phone_state.load()["pairing"]["id"], report.identity(), ["192.168.1.20"]))
 
     def connect(self, who, **how):
         connection = Connection(self.port, who["identity"], who["key"], **how)
@@ -348,7 +351,7 @@ class Keys(Phones):
         host, phone = self.paired()
         os.remove(phone_state.file_path("person.key"))
         self.until(lambda: not host.is_listening())
-        self.pair_again = phone_state.open_code(self.port)
+        phone_state.open_code(self.port)
         self.until(host.is_listening)
         self.assertTrue(self.refused(phone))
 
@@ -389,10 +392,10 @@ class WhoMayCome(Phones):
                     return
                 one = socket.socket()
                 one.settimeout(1)
+                held.append(one)
                 with contextlib.suppress(OSError):
                     one.bind(("127.1.%d.%d" % (number // 250 % 250 + 1, number % 250 + 1), 0))
                     one.connect((HERE, self.port))
-                    held.append(one)
                     while len(held) > 300:
                         held.pop(0).close()
         thread = threading.Thread(target=crowd)
@@ -684,14 +687,12 @@ class Shown(Phones):
             with mock.patch.object(page.time, "monotonic", lambda then=time.monotonic: then() + 61):
                 code, said = ask({"do": "phone", "what": "pair", "number": 4821})
         self.assertEqual(code, 200, said)
-        opened = phone_state.load()["pairing"]
+        opened, code = phone_state.load()["pairing"], self.open_code()
         now = ask()[1]["phone_link"]
         self.assertEqual((now["on"], now["open_code"], said["code"]), (True, opened["id"], opened["id"]))
-        secret = phone_state.as_text(phone_state.code_secret(opened))
-        self.assertNotIn(secret, json.dumps(ask()[1]))  # only the page that asked has the code, and only as squares
+        self.assertNotIn(phone_state.as_text(code["key"]), json.dumps(ask()[1]))  # only the page that asked has the code, and only as squares
         self.until(self.is_open)
-        connection = self.connect({"identity": "slp1:p:" + opened["id"], "key": phone_state.code_secret(opened)})
-        phone_id = connection.ask("pair", name="Pixel 8")["device"]["id"]
+        phone_id = self.connect(code).ask("pair", name="Pixel 8")["device"]["id"]
         now = ask()[1]["phone_link"]
         self.assertEqual((now["open_code"], [one["name"] for one in now["phones"]]), (None, ["Pixel 8"]))
         self.assertEqual(ask({"do": "phone", "what": "forget", "phone": phone_id})[0], 200)
@@ -700,7 +701,7 @@ class Shown(Phones):
     def test_the_page_stays_while_a_phone_is_connected_and_then_closes_the_port(self):
         phone_state.open_code(self.port)
         phone = phone_state.add_phone("Pixel 8")
-        who = {"identity": "slp1:d:" + phone["id"], "key": phone_state.phone_key(phone["id"])}
+        who = {"identity": "slp1:d:" + phone["id"], "key": phone["key"]}
         ask, thread = self.serve_page()
         self.until(self.is_open)
         connection = self.connect(who)
@@ -722,8 +723,7 @@ class Shown(Phones):
             with mock.patch.object(phone, "print", lambda *words, **more: printed.append(words[0]), create=True):
                 thread.start()
                 self.until(self.is_open)
-                code = phone_state.load()["pairing"]
-                self.connect({"identity": "slp1:p:" + code["id"], "key": phone_state.code_secret(code)}).ask("pair", name="Pixel")
+                self.connect(self.open_code()).ask("pair", name="Pixel")
                 self.until(lambda: any("Paired: Pixel, just now" in str(one) for one in said))
                 ended.set()
                 thread.join(15)
@@ -737,7 +737,7 @@ class Shown(Phones):
         phone = phone_state.add_phone("Pixel 8")
         child = self.popen("phone", "serve", program=os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone_here.py"))
         self.until(self.is_open)
-        who = {"identity": "slp1:d:" + phone["id"], "key": phone_state.phone_key(phone["id"])}
+        who = {"identity": "slp1:d:" + phone["id"], "key": phone["key"]}
         self.assertTrue(self.connect(who).ask("ping")["ok"])
         phone_state.turn(False)
         self.until(lambda: not self.is_open())

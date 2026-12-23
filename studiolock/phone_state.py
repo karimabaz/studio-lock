@@ -85,7 +85,8 @@ def load():
 
 def _settled(state):
     """The state without a code that ran out. With no phone and no code there is nobody to answer: Phone link is off."""
-    if state["pairing"] and is_over(state["pairing"]):
+    code = state["pairing"]
+    if code and time.time() >= code["expires"] + (FINISH_SECONDS if code["used"] else 0):
         state["pairing"] = None
     state["on"] = state["on"] and bool(state["devices"] or state["pairing"])
     return state
@@ -112,32 +113,20 @@ def summary():
 
 # ---------------------------------------------------------------- keys
 
-def _derived(what, *parts):
-    key = _person_key()
-    return key and hmac.new(key, LABEL + b"\x00".join([what] + [str(part).encode() for part in parts]), "sha256").digest()
-
-
-def phone_key(phone_id):
-    """A paired phone's own key, or None when person.key is gone."""
-    return _derived(b"device key", phone_id)
-
-
-def code_secret(code):
-    """The secret in a code's QR code, or None when person.key is gone."""
-    return _derived(b"pairing secret", code["id"], code["expires"])
-
-
-def finder_key(key):
-    """What a phone with this key proves itself with when it looks for the computer."""
-    return hmac.new(key, LABEL + b"discovery key", "sha256").digest()
+def derived(key, *parts):
+    """The secret for one purpose, made from a more general one."""
+    return hmac.new(key, LABEL + b"\x00".join(str(part).encode() for part in parts), "sha256").digest()
 
 
 def keys(state):
     """{the name a phone gives in the handshake: its key} for everyone who may connect now, the one-time code included."""
-    found = {PHONE + phone["id"]: phone_key(phone["id"]) for phone in state["devices"]}
-    if state["pairing"]:
-        found[CODE + state["pairing"]["id"]] = code_secret(state["pairing"])
-    return {name: key for name, key in found.items() if key} if state["on"] else {}
+    key, code = _person_key(), state["pairing"]
+    if not key or not state["on"]:
+        return {}
+    found = {PHONE + phone["id"]: derived(key, "device key", phone["id"]) for phone in state["devices"]}
+    if code:
+        found[CODE + code["id"]] = derived(key, "pairing secret", code["id"], code["expires"])
+    return found
 
 
 def as_text(raw):
@@ -148,25 +137,22 @@ def as_text(raw):
 # ---------------------------------------------------------------- the one-time code
 
 def open_code(port=None):
-    """Turn Phone link on and let one phone pair in the next 10 minutes; the person agreed. Returns the code. It takes the
-    place of one that is still open."""
-    def act(state):
-        code = {"id": secrets.token_hex(8), "expires": int(time.time()) + CODE_SECONDS, "used": False}
-        state.update(on=True, pairing=code, port=port or state["port"])
-        return dict(code, port=state["port"])
-    code = change(act)
-    store.add_history("phone", action="code_opened", port=code["port"])
-    return code
+    """Turn Phone link on and let one phone pair in the next 10 minutes; the person agreed. Returns the code's id. It takes
+    the place of one that is still open."""
+    code = {"id": secrets.token_hex(8), "expires": int(time.time()) + CODE_SECONDS, "used": False}
+    change(lambda state: state.update(on=True, pairing=code, port=port or state["port"]))
+    store.add_history("phone", action="code_opened")
+    return code["id"]
 
 
-def code_link(code, machine, addresses):
-    """What the QR code says."""
-    name = machine["name"]
+def code_link(code_id, machine, addresses):
+    """What the QR code of the open code says. `machine`: this computer's {"id", "name"}."""
+    state, identity, name = load(), CODE + code_id, machine["name"]
     while len(urllib.parse.quote(name, safe="")) > 64:
         name = name[:-1]
-    return "b7sl://pair?v=1&id=%s&n=%s&h=%s&p=%d&s=%s&i=%s%s" % (
-        urllib.parse.quote(machine["id"], safe=""), urllib.parse.quote(name, safe=""), ",".join(addresses[:8]), code["port"],
-        as_text(code_secret(code)), CODE, code["id"])
+    return "b7sl://pair?v=1&id=%s&n=%s&h=%s&p=%d&s=%s&i=%s" % (
+        urllib.parse.quote(machine["id"], safe=""), urllib.parse.quote(name, safe=""), ",".join(addresses[:8]), state["port"],
+        as_text(keys(state)[identity]), identity)
 
 
 def use_code(code_id):
@@ -192,25 +178,19 @@ def close_code(code_id):
         change(act)
 
 
-def is_over(code):
-    """Has this code run out, the time its phone has left to finish included?"""
-    return time.time() >= code["expires"] + (FINISH_SECONDS if code["used"] else 0)
-
-
 # ---------------------------------------------------------------- phones
 
 def add_phone(name):
-    """Pair one more phone. Returns its {"id", "name", "paired"}, or None when Phone link is off or 16 are paired already."""
+    """Pair one more phone. Returns its {"id", "name", "paired"} and "key", or None when Phone link is off or 16 are paired."""
     phone = {"id": secrets.token_hex(16), "name": phone_name(name), "paired": store.now_text()}
 
     def act(state):
         if state["on"] and len(state["devices"]) < MOST_PHONES:
             state["devices"].append(phone)
-            return phone
-    added = change(act)
-    if added:
+            return True
+    if change(act):
         store.add_history("phone", action="paired", phone=phone["id"][:8])
-    return added
+        return dict(phone, key=derived(_person_key(), "device key", phone["id"]))
 
 
 def phone_name(name):

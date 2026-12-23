@@ -133,8 +133,8 @@ class Host:
     def __init__(self):
         self.ended, self.report, self.door = threading.Event(), phone_session.Report(), Door()
         self.port, self._listening, self._finder = None, [], Finder()
-        self._looking, self._state, self._keys, self._files = threading.Lock(), None, {}, None
-        self._networks, self._networks_at = [], None
+        self._looking, self._state, self._keys = threading.Lock(), None, {}
+        self._networks, self._networks_until = [], 0.0
         self._nobody, self._told = secrets.token_bytes(32), set()
         self._thread = threading.Thread(target=self._run, name="phone-link", daemon=True)
 
@@ -164,14 +164,10 @@ class Host:
     # ------------------------------------------------------------ the state
 
     def _look(self):
-        """Read Phone link's state again when its files changed, and the networks once a minute."""
+        """Read who may connect now. One thread at a time, so that an older answer never replaces a newer one."""
         with self._looking:
-            files = [_mark(phone_state.file_path(name)) for name in ("phones.json", "person.key")]
-            if files != self._files or self._state["pairing"] and phone_state.is_over(self._state["pairing"]):
-                self._state = phone_state.load()
-                self._keys, self._files = phone_state.keys(self._state), files
-            if self._networks_at is None or time.monotonic() - self._networks_at > NETWORKS_SECONDS:
-                self._networks, self._networks_at = phone_network.own_networks(), time.monotonic()
+            self._state = phone_state.load()
+            self._keys = phone_state.keys(self._state)
 
     def _tidy(self):
         """Once a second: listen while Phone link is on and only then, and see out who may not stay. A forgotten phone has 2
@@ -180,6 +176,8 @@ class Host:
         port = self._state["port"] if self._keys else None
         if self._listening and self.port != port:
             self._stop_listening()
+        if port and time.monotonic() > self._networks_until:
+            self._networks, self._networks_until = phone_network.own_networks(), time.monotonic() + NETWORKS_SECONDS
         if port and not self._listening:
             self._listen(port)
         for caller in list(self.door.callers):
@@ -297,17 +295,9 @@ class Host:
         with contextlib.suppress(OSError):              # the phone went
             if not caller.phone_id:
                 phone_session.pair(self, line, caller.named[len(phone_state.CODE):])
+                self._look()                            # the new phone may look for this computer at once
             elif phone and self.knows(phone["id"]):     # else it was forgotten during the handshake
                 phone_session.Visit(self, line, phone).run()
-
-
-def _mark(file_path):
-    """What changes about a file whenever it is written; None when it isn't there."""
-    try:
-        info = os.lstat(file_path)
-        return info.st_ino, info.st_mtime_ns, info.st_size
-    except OSError:
-        return None
 
 
 def _open(kind, way, address, port):
@@ -350,7 +340,7 @@ class Finder:
         if len(probe) != 52 or probe[:4] != b"SLD1" or not phone_network.is_own(address[0], networks) or \
                 nonce in self._used or not self._may_check(address[0]):
             return
-        for finder in (phone_state.finder_key(key) for name, key in keys.items() if name.startswith(phone_state.PHONE)):
+        for finder in (phone_state.derived(key, "discovery key") for name, key in keys.items() if name.startswith(phone_state.PHONE)):
             if hmac.compare_digest(_proof(finder, b"probe" + nonce), proof):
                 if _count(self._answered, PROBES_ANSWERED):
                     self._used[nonce] = True
