@@ -7,6 +7,7 @@ import select
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -1049,7 +1050,9 @@ class AlwaysThere(Phones):
 
     def test_after_a_restart_the_first_job_brings_it_back(self):
         paired = self.add_phone()
-        store.write_json(self.path("page.json"), {"pid": 1, "pid_start": -1, "key": "x", "root": ROOT})
+        gone = subprocess.Popen(python("pass"))
+        gone.wait()
+        store.write_json(self.path("page.json"), {"pid": gone.pid, "pid_start": 1, "key": "x", "root": ROOT})
         for words in (("run",), ("start",)):            # what an earlier start-up left names a process that is gone
             self.job(*words)
             self.until(self.is_open)
