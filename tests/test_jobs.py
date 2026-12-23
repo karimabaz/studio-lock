@@ -86,11 +86,10 @@ class Running(OwnFolder):
 
     def test_an_ask_from_inside_a_job_lends_nothing_to_the_same_ask_from_outside(self):
         """Tried inside a job first, it needs no room and passes the person's pause; the same command later is a new job."""
-        self.popen("run", "phone", "--job", "holder", "--", *python(SLEEP, 3))
-        self.until(lambda: self.board()["holds"])
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid())[0], 0)
         same = ["run", "phone", "--job", "same", "--wait", "0", "--"] + python("pass")
         self.assertEqual(self.sl("run", "--job", "around", "--", PYTHON, PROGRAM, *same)[0], 75)
-        self.until(lambda: not self.board()["holds"])
+        self.assertEqual(self.sl("release")[0], 0)
         person.set_switch("paused")
         code, out = self.sl(*same)
         self.assertEqual(code, 75)
