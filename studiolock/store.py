@@ -85,21 +85,25 @@ def read_json(file_path):
         return None
 
 
-def write_text(file_path, text):
-    """Replace a whole file in one step: a reader sees the old text or the new, never a part."""
+def write_text(file_path, text, lasting=False):
+    """Replace a whole file in one step: a reader sees the old text or the new, never a part. `lasting`: it is on the disk
+    itself before it takes the old one's place, so a power cut can't leave it empty (that costs a few milliseconds)."""
     folder = make_folder(os.path.dirname(file_path))
     part = os.path.join(folder, ".%s.%s" % (os.path.basename(file_path), secrets.token_hex(6)))
     try:
         with open(create(part), "w", encoding="utf-8") as file:
             file.write(text)
+            if lasting:
+                file.flush()
+                os.fsync(file.fileno())
         _retried(os.replace, part, file_path)
     except BaseException:
         remove(part)
         raise
 
 
-def write_json(file_path, value):
-    write_text(file_path, json.dumps(value, separators=(",", ":")))
+def write_json(file_path, value, lasting=False):
+    write_text(file_path, json.dumps(value, separators=(",", ":")), lasting)
 
 
 def create(file_path):

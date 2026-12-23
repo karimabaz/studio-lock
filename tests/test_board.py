@@ -90,6 +90,13 @@ class Damage(OwnFolder):
             self.assertEqual(self.sl("run", "phone", "--wait", 0, "--", *python("pass"))[0], 75)
             self.assertEqual(len(self.board()["holds"]), 1)
 
+    def test_the_copy_is_on_the_disk_before_the_board_changes(self):
+        done, fsync, replace = [], os.fsync, os.replace
+        with mock.patch.object(os, "fsync", lambda number: done.append("on disk") or fsync(number)), \
+                mock.patch.object(os, "replace", lambda *names: done.append(os.path.basename(names[1])) or replace(*names)):
+            board.save(board.empty())
+        self.assertEqual(done, ["on disk", "board.json.copy", "board.json"])
+
     def test_an_older_versions_waiting_job_without_an_id_is_no_trouble(self):
         """Studio Lock 3 and the full version 4 give an id to what runs, never to what waits."""
         self.write(queue=[{"owner": "x", "job": "x", "since": store.now_text(), "seen": store.now_text(), "resources": []}])

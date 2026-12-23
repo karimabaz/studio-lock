@@ -210,9 +210,9 @@ def _read(file_path):
 
 
 def save(board):
-    """Write the board, its copy first: whatever happens in between, one of the two is whole and has every booking."""
+    """Write the board, its copy first and for certain: whatever happens, a power cut too, one of the two is whole."""
     try:
-        store.write_json(_copy_path(), board)
+        store.write_json(_copy_path(), board, lasting=True)
         store.write_json(store.board_path(), board)
     except OSError as error:
         raise BoardError("the board can't be saved: %s" % error, "disk")
