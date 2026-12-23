@@ -82,9 +82,9 @@ def load():
 def _signed(kept):
     """What phones.json holds when Studio Lock signed it, else None."""
     key, state = _person_key(), kept.get("data") if isinstance(kept, dict) else None
-    if key and isinstance(state, dict) and hmac.compare_digest(_signature(key, state).encode(), str(kept.get("sig")).encode()):
-        return state
-    return None
+    if not key or not isinstance(state, dict):
+        return None
+    return state if hmac.compare_digest(_signature(key, state).encode(), str(kept.get("sig")).encode()) else None
 
 
 def _settled(state):

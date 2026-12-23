@@ -276,7 +276,7 @@ class Host:
         return tls
 
     def _key_for(self, caller, name):
-        """The key of whoever this name belongs to. A stranger gets one nobody has, so it fails exactly as a wrong key does."""
+        """The key of whoever has this name. A stranger gets one nobody has, so it fails exactly as a wrong key does."""
         caller.named, key = name or "nobody", None
         if self._try("look", self._look) and not self.door.is_refused(caller, name):    # what changed a moment ago counts
             key = self._keys.get(name)

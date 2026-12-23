@@ -12,7 +12,7 @@ _BLOCKS = (     # for each version: error correction bytes in a block, then how 
     (26, 3, 41, 13, 42))
 _MASKS = (lambda y, x: (x + y) % 2, lambda y, x: y % 2, lambda y, x: x % 3, lambda y, x: (x + y) % 3,
           lambda y, x: (x // 3 + y // 2) % 2, lambda y, x: x * y % 2 + x * y % 3,
-          lambda y, x: (x * y % 2 + x * y % 3) % 2, lambda y, x: ((x + y) % 2 + x * y % 3) % 2)     # a 0 turns the square over
+          lambda y, x: (x * y % 2 + x * y % 3) % 2, lambda y, x: ((x + y) % 2 + x * y % 3) % 2)     # 0 turns a square over
 _BORDER = 4
 
 

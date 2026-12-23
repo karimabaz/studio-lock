@@ -23,7 +23,7 @@ EXAMPLE = re.search(r"^b7sl://pair\?v=1&id=8f\S+$", PROTOCOL, re.M).group()
 
 
 def digest(squares):
-    """A QR code as 16 letters. The ones below were made with another maker (python-qrcode) and read back by a scanner (zbar)."""
+    """A QR code as 16 letters. The ones below came from another maker (python-qrcode) and a scanner (zbar) read them back."""
     return hashlib.sha256("\n".join("".join("01"[dark] for dark in row) for row in squares).encode()).hexdigest()[:16]
 
 
@@ -91,8 +91,9 @@ class Networks(OwnFolder):
         self.assertEqual(len(many), len(self.answered(HOME)) + phone_network.MOST_ADDED)
 
     def test_the_addresses_in_the_code(self):
-        with mock.patch.object(phone_network, "_this_computers", lambda: [
-                "fe80::1", TAILSCALE_6, "127.0.0.1", TAILSCALE, "8.8.8.8", HOME, HOME, "::1"] + ["10.0.0.%d" % n for n in range(9)]):
+        many = ["fe80::1", TAILSCALE_6, "127.0.0.1", TAILSCALE, "8.8.8.8", HOME, HOME, "::1"]
+        many += ["10.0.0.%d" % number for number in range(9)]
+        with mock.patch.object(phone_network, "_this_computers", lambda: many):
             self.assertEqual(phone_network.addresses(), [HOME] + ["10.0.0.%d" % number for number in range(7)])
         with mock.patch.object(phone_network, "_this_computers", lambda: [TAILSCALE_6, TAILSCALE, HOME]):
             self.assertEqual(phone_network.addresses(), [HOME, TAILSCALE, TAILSCALE_6])

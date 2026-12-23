@@ -729,7 +729,7 @@ class Shown(Phones):
         opened, code = phone_state.load()["pairing"], self.open_code()
         now = ask()[1]["phone_link"]
         self.assertEqual((now["on"], now["open_code"], said["code"]), (True, opened["id"], opened["id"]))
-        self.assertNotIn(phone_state.as_text(code["key"]), json.dumps(ask()[1]))  # only the page that asked has the code, and only as squares
+        self.assertNotIn(phone_state.as_text(code["key"]), json.dumps(ask()[1]))      # only the page that asked has it, as squares
         self.until(self.is_open)
         phone_id = self.connect(code).ask("pair", name="Pixel 8")["device"]["id"]
         now = ask()[1]["phone_link"]
