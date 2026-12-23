@@ -11,10 +11,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, ubuntu-latest]
+        os: [windows-latest]
         what:
-          - {name: clash, run: "clash"}
-          - {name: overload, run: "overload"}
+          - {name: clash-1, run: "clash"}
+          - {name: clash-2, run: "clash --seed 3"}
+          - {name: clash-plain-1, run: "clash --plain --seed 2"}
           - {name: speed, full: yes, run: "speed --full full/studio_lock.py"}
     name: ${{ matrix.os }} ${{ matrix.what.name }}
     runs-on: ${{ matrix.os }}

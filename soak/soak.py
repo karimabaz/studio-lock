@@ -116,6 +116,13 @@ def alive(pid, started=None):
         return False
 
 
+def number_of(pid):
+    """The number that tells this process from a later one with the same id, as Studio Lock counts it."""
+    sys.path.insert(0, ROOT)
+    from studiolock import process
+    return process.start_time(pid)
+
+
 def priority(pid=None):
     """The priority a process runs at, in the system's own number: Windows' class (0x20 normal, 0x4000 below normal, 0x40 idle),
     elsewhere its niceness."""
@@ -267,7 +274,7 @@ class Witness:
 def use(name, things, seconds, folder, notes):
     """Use the things for a while, and say at once if somebody else does."""
     import socket
-    notes.add("start", job=name, things=things)
+    notes.add("start", job=name, things=things, number=number_of(os.getpid()))
     held = []
     for thing in things:
         witness, begun = Witness(folder, thing), now()
@@ -748,16 +755,18 @@ class Clash:
         """The living processes of this job, by its own notes."""
         folder, found = os.path.join(self.b.folder, "ev"), []
         for file in os.listdir(folder):
-            if file.startswith(name + ".") and alive(file.split(".")[1]):
-                found.append(int(file.split(".")[1]))
+            if file.startswith(name + "."):             # the very process: its id may be another's by now
+                first = (rows(os.path.join(folder, file)) or [{}])[0]
+                if first.get("number") and alive(first["pid"], first["number"]):
+                    found.append(first["pid"])
         return found
 
     def later_kill(self, ask, runner):
         """Kill the runner, or the runner and the job, after a random moment."""
         def act():
             time.sleep(0.1 + ask["r"][1] ** 2 * 12)
-            pid = runner()
-            if ask["over"] or not pid or not alive(pid):
+            pid, number = runner()
+            if ask["over"] or not pid or not alive(pid, number):
                 return
             both = ask["r"][2] < 0.5
             ask["killed"], ask["how"] = now(), "both" if both else "runner"
@@ -796,7 +805,8 @@ class Clash:
         child = self.b.popen(self.b.program + ["run"] + ask["things"] + self.words(ask) + (
             [] if wait is None else ["--wait", str(wait)]) + ["--"] + self.command(ask), env=extra)
         if ask["r"][0] < 0.25:
-            self.later_kill(ask, lambda: child.pid)
+            number = number_of(child.pid)
+            self.later_kill(ask, lambda: (child.pid, number))
         ask["code"] = self.listen(ask, child)
         ask["over"] = now()
 
@@ -819,7 +829,7 @@ class Clash:
             return
         ticket = self.b.home("tickets", ask["tickets"][0] + ".json")
         if ask["r"][0] < 0.25:
-            self.later_kill(ask, lambda: (load(ticket) or {}).get("runner_pid"))
+            self.later_kill(ask, lambda: [(load(ticket) or {}).get(what) for what in ("runner_pid", "runner_start")])
 
     def ticket_end(self, ask):
         """What the ticket says in the end, asked for the way an agent does."""
