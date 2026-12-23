@@ -1,0 +1,21 @@
+name: ticket-diag
+on:
+  push:
+    branches: [claude/v4-ticket-start]
+    paths: ["diag/**"]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - shell: bash
+        run: d="$RUNNER_TEMP/Zoë Ångström 李 temp"; mkdir -p "$d"; echo "TMP=$(cygpath -w "$d")" >> "$GITHUB_ENV"; echo "TEMP=$(cygpath -w "$d")" >> "$GITHUB_ENV"
+      - run: python -X utf8 diag/twelve.py 900 0
+      - run: python -X utf8 diag/twelve.py 900 6
+        if: always()
