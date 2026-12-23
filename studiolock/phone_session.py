@@ -70,17 +70,21 @@ class Line:
                 continue
             if time.monotonic() > until() or not self._still():
                 return
-            self._stream.settimeout(0.5)
-            try:
-                more = self._stream.recv(4096)
-            except TimeoutError:
-                yield WAITING
-                continue
-            except OSError:
+            more = self._receive()
+            if more == b"":
                 return
-            if not more:
-                return
-            kept += more
+            kept += more or b""
+            yield WAITING
+
+    def _receive(self):
+        """What came in the next half second: None when nothing did, b"" when the phone is gone."""
+        self._stream.settimeout(0.5)
+        try:
+            return self._stream.recv(4096)
+        except TimeoutError:
+            return None
+        except OSError:
+            return b""
 
     def send(self, answer):
         self._stream.settimeout(10)
@@ -151,13 +155,13 @@ def pair(host, line, code_id):
         if op == "hello":
             line.send(_greeting(number, None, ("hello", "pair")))
             continue
-        line.send(_paired(host, number, request.get("name")) if op == "pair" else
+        line.send(_paired(host, number, code_id, request.get("name")) if op == "pair" else
                   refusal(number, "not_paired", "send pair first"))
         return
 
 
-def _paired(host, number, name):
-    phone = phone_state.add_phone(name)
+def _paired(host, number, code_id, name):
+    phone = phone_state.add_phone(code_id, name)
     if not phone:
         return refusal(number, "too_many_phones", "Phone link is off, or %d phones are paired: forget one first" %
                        phone_state.MOST_PHONES)
@@ -201,8 +205,8 @@ class Visit:
         self._say_revoked()
 
     def _say_revoked(self):
-        """Tell the phone that it was forgotten or Phone link was turned off, only when the signed file says so now: an app that
-        hears this throws its key away. For any other end the connection just closes."""
+        """Tell the phone that it was forgotten or Phone link was turned off, only when the signed file says so now: an app
+        that hears this throws its key away. For any other end the connection just closes."""
         state = phone_state.load()
         there = state["on"] and any(phone["id"] == self.phone["id"] for phone in state["devices"])
         if there or state["refused"] or not os.path.lexists(phone_state.file_path()):

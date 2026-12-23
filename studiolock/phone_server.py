@@ -25,7 +25,7 @@ MOST_ARRIVING, MOST_ARRIVING_EACH = 32, 8               # connections still in t
 MOST_VISITING, MOST_VISITING_EACH = 8, 4                # and past it
 FAILURES, REFUSED_SECONDS = 10, 60                      # so many failed handshakes in this time, then refused this long
 PROBES_EACH, PROBES_CHECKED, PROBES_ANSWERED, PROBE_SECONDS = 5, 500, 50, 10
-REMEMBERED = 1024                                       # addresses, probes: never more than this of each
+REMEMBERED = 4096                                       # addresses, probes: never more than this of each
 NETWORKS_SECONDS = 60                                   # Tailscale may start or stop
 
 
@@ -51,8 +51,8 @@ class Caller:
 
 
 class Door:
-    """Who may come in, so that nobody keeps the person's phone out: a full doorway makes room, and an address whose handshakes
-    keep failing waits a minute."""
+    """Who may come in, so that nobody keeps the person's phone out: a full doorway makes room, and an address whose
+    handshakes keep failing waits a minute."""
 
     def __init__(self):
         self.lock, self.callers = threading.Lock(), []
@@ -215,9 +215,10 @@ class Host:
                 self._try("arrival", self._welcome if one.type == socket.SOCK_STREAM else self._answer_probe, one)
 
     def _try(self, what, act, *given):
-        """Do it. Trouble there never ends Phone link; each kind is written down once."""
+        """Do it and return True. Trouble there never ends Phone link; each kind is written down once."""
         try:
             act(*given)
+            return True
         except Exception as error:
             if (what, type(error)) not in self._told:
                 self._told.add((what, type(error)))
@@ -263,8 +264,8 @@ class Host:
         return caller.known and self.door.settle(caller, caller.named[len(phone_state.PHONE):] if is_phone else None)
 
     def _tls(self, caller):
-        """TLS as PHONE-LINK.md has it: a key of the caller's own and always a fresh key exchange with it, no certificates and
-        no way to come back without the key."""
+        """TLS as PHONE-LINK.md has it: a key of the caller's own and always a fresh key exchange with it, no certificates
+        and no way to come back without the key."""
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.set_ciphers(CIPHERS)
@@ -277,14 +278,8 @@ class Host:
     def _key_for(self, caller, name):
         """The key of whoever this name belongs to. A stranger gets one nobody has, so it fails exactly as a wrong key does."""
         caller.named, key = name or "nobody", None
-        try:
-            self._look()                                # a code opened, or a phone forgotten, a moment ago counts now
-            key = None if self.door.is_refused(caller, name) else self._keys.get(name)
-            code = self._state["pairing"]
-            if key and name.startswith(phone_state.CODE) and time.time() >= code["expires"]:
-                key = None
-        except Exception as error:
-            self._told.add(("look", type(error)))
+        if self._try("look", self._look) and not self.door.is_refused(caller, name):    # what changed a moment ago counts
+            key = self._keys.get(name)
         caller.known = bool(key)
         return key or hmac.new(self._nobody, caller.named.encode("utf-8", "replace"), "sha256").digest()
 
@@ -340,8 +335,9 @@ class Finder:
         if len(probe) != 52 or probe[:4] != b"SLD1" or not phone_network.is_own(address[0], networks) or \
                 nonce in self._used or not self._may_check(address[0]):
             return
-        for finder in (phone_state.derived(key, "discovery key") for name, key in keys.items() if name.startswith(phone_state.PHONE)):
-            if hmac.compare_digest(_proof(finder, b"probe" + nonce), proof):
+        for name, key in keys.items():
+            finder = phone_state.derived(key, "discovery key")
+            if name.startswith(phone_state.PHONE) and hmac.compare_digest(_proof(finder, b"probe" + nonce), proof):
                 if _count(self._answered, PROBES_ANSWERED):
                     self._used[nonce] = True
                     _keep_newest(self._used)

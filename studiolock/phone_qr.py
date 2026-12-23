@@ -8,7 +8,8 @@ import sys
 _BLOCKS = (     # for each version: error correction bytes in a block, then how many blocks with how many data bytes
     (10, 1, 16), (16, 1, 28), (26, 1, 44), (18, 2, 32), (24, 2, 43), (16, 4, 27), (18, 4, 31), (22, 2, 38, 2, 39),
     (22, 3, 36, 2, 37), (26, 4, 43, 1, 44), (30, 1, 50, 4, 51), (22, 6, 36, 2, 37), (22, 8, 37, 1, 38), (24, 4, 40, 5, 41),
-    (24, 5, 41, 5, 42), (28, 7, 45, 3, 46), (28, 10, 46, 1, 47), (26, 9, 43, 4, 44), (26, 3, 44, 11, 45), (26, 3, 41, 13, 42))
+    (24, 5, 41, 5, 42), (28, 7, 45, 3, 46), (28, 10, 46, 1, 47), (26, 9, 43, 4, 44), (26, 3, 44, 11, 45),
+    (26, 3, 41, 13, 42))
 _MASKS = (lambda y, x: (x + y) % 2, lambda y, x: y % 2, lambda y, x: x % 3, lambda y, x: (x + y) % 3,
           lambda y, x: (x // 3 + y // 2) % 2, lambda y, x: x * y % 2 + x * y % 3,
           lambda y, x: (x * y % 2 + x * y % 3) % 2, lambda y, x: ((x + y) % 2 + x * y % 3) % 2)     # a 0 turns the square over

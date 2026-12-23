@@ -29,7 +29,7 @@ _OFF = {"on": False, "port": PORT, "devices": [], "pairing": None}
 # ---------------------------------------------------------------- the files
 
 def folder():
-    """The person's private folder, where the full Studio Lock 4 has it too: beside the board's folder, because agents'
+    """The person's private folder, the same as the full Studio Lock 4's: beside the board's folder, because agents'
     sandboxes may write in that one. On Windows it is in the person's own profile when the board isn't: on the drive itself
     every user may write."""
     place = os.path.dirname(store.board_path())
@@ -53,11 +53,8 @@ def _is_private():
     return stat.S_ISDIR(info.st_mode) and (os.name == "nt" or info.st_uid == os.getuid() and not info.st_mode & 0o022)
 
 
-def _person_key(make=False):
-    """The key all others come from; None when there is none that can be trusted. `make`: a new one then."""
-    if make and not os.path.lexists(file_path("person.key")):
-        with open(store.create(file_path("person.key")), "w") as file:
-            file.write(secrets.token_hex(32))
+def _person_key():
+    """The key all others come from; None when there is none that can be trusted."""
     try:
         return store.read_text(file_path("person.key")).strip().encode() or None if _is_private() else None
     except OSError:
@@ -72,15 +69,22 @@ def _signature(key, state):
 def load():
     """{"on", "port", "devices": [{"id", "name", "paired"}], "pairing": {"id", "expires", "used"} or None, "refused"}.
     Refused: there is a file, but it isn't as Studio Lock signed it, so it counts as off with no phones."""
-    for _ in range(10):                                 # Windows: it can't be opened while it is being replaced
-        kept, there = store.read_json(file_path()), os.path.lexists(file_path())
-        if kept or not there:
-            break
+    for _ in range(10):                                 # Windows: a file can't be opened while it is being replaced
+        if not os.path.lexists(file_path()):
+            return dict(_OFF, devices=[], refused=False)
+        state = _signed(store.read_json(file_path()))
+        if state:
+            return _settled(dict({name: state.get(name, usual) for name, usual in _OFF.items()}, refused=False))
         time.sleep(0.02)
+    return dict(_OFF, devices=[], refused=True)
+
+
+def _signed(kept):
+    """What phones.json holds when Studio Lock signed it, else None."""
     key, state = _person_key(), kept.get("data") if isinstance(kept, dict) else None
-    if key and isinstance(state, dict) and hmac.compare_digest(str(kept.get("sig")).encode(), _signature(key, state).encode()):
-        return _settled(dict({name: state.get(name, usual) for name, usual in _OFF.items()}, refused=False))
-    return dict(_OFF, devices=[], refused=there)
+    if key and isinstance(state, dict) and hmac.compare_digest(_signature(key, state).encode(), str(kept.get("sig")).encode()):
+        return state
+    return None
 
 
 def _settled(state):
@@ -101,7 +105,12 @@ def change(act):
         state = load()
         said = act(state)
         del _settled(state)["refused"]
-        store.write_json(file_path(), {"data": state, "sig": _signature(_person_key(make=True), state)})
+        if not os.path.lexists(file_path("person.key")):
+            store.write_text(file_path("person.key"), secrets.token_hex(32), lasting=True)
+        key = _person_key()
+        if not key:
+            raise board.BoardError("%s can't be read" % file_path("person.key"), "access")
+        store.write_json(file_path(), {"data": state, "sig": _signature(key, state)})
     return said
 
 
@@ -119,12 +128,13 @@ def derived(key, *parts):
 
 
 def keys(state):
-    """{the name a phone gives in the handshake: its key} for everyone who may connect now, the one-time code included."""
+    """{the name a phone gives in the handshake: its key} for everyone who may connect now, the one-time code included until
+    it runs out."""
     key, code = _person_key(), state["pairing"]
     if not key or not state["on"]:
         return {}
     found = {PHONE + phone["id"]: derived(key, "device key", phone["id"]) for phone in state["devices"]}
-    if code:
+    if code and time.time() < code["expires"]:
         found[CODE + code["id"]] = derived(key, "pairing secret", code["id"], code["expires"])
     return found
 
@@ -180,12 +190,14 @@ def close_code(code_id):
 
 # ---------------------------------------------------------------- phones
 
-def add_phone(name):
-    """Pair one more phone. Returns its {"id", "name", "paired"} and "key", or None when Phone link is off or 16 are paired."""
+def add_phone(code_id, name):
+    """Pair the phone that used this code. Returns its {"id", "name", "paired", "key"}; None when 16 are paired already, or
+    the code was closed or Phone link turned off meanwhile."""
     phone = {"id": secrets.token_hex(16), "name": phone_name(name), "paired": store.now_text()}
 
     def act(state):
-        if state["on"] and len(state["devices"]) < MOST_PHONES:
+        code = state["pairing"]
+        if state["on"] and code and code["id"] == code_id and code["used"] and len(state["devices"]) < MOST_PHONES:
             state["devices"].append(phone)
             return True
     if change(act):
@@ -202,8 +214,9 @@ def forget(phone_id):
     """This phone can't connect any more; a connection it has now ends within seconds."""
     def act(state):
         state["devices"] = [phone for phone in state["devices"] if phone["id"] != phone_id]
-    change(act)
-    store.add_history("phone", action="forgotten", phone=phone_id[:8])
+    if any(phone["id"] == phone_id for phone in load()["devices"]):
+        change(act)
+        store.add_history("phone", action="forgotten", phone=phone_id[:8])
 
 
 def turn(on):

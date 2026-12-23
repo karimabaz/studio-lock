@@ -1,5 +1,5 @@
-"""Phone link: a phone app sees what runs and waits here, and asks agents for less. PHONE-LINK.md is its protocol. This file has
-the `phone` commands and what the page's card asks for. It is a part of its own: nothing else in Studio Lock needs it.
+"""Phone link: a phone app sees what runs and waits here, and asks agents for less. PHONE-LINK.md is its protocol. This file
+has the `phone` commands and what the page's card asks for. It is a part of its own: nothing else in Studio Lock needs it.
 
 Off until the person turns it on, with a Yes in a box on their own screen; off and forget ask for less, so anyone may."""
 import contextlib
@@ -93,7 +93,8 @@ def _list(options, say, agrees):
     if now["refused"]:
         say("something else changed its file or its key, so it is off and every phone has to pair again.")
     for phone in now["phones"]:
-        print("  %-40s %s  paired %s, last seen %s" % (phone["name"], phone["id"][:8], phone["paired"], phone["seen"] or "never"))
+        print("  %-40s %s  paired %s, last seen %s" % (phone["name"], phone["id"][:8], phone["paired"],
+                                                       phone["seen"] or "never"))
 
 
 def _forget(options, say, agrees):
@@ -156,7 +157,9 @@ def _answering(say):
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     host = start_host()
     try:
-        time.sleep(0.5)
+        until = time.monotonic() + 3
+        while not host.is_listening() and time.monotonic() < until:
+            time.sleep(0.1)
         if not host.is_listening():
             say("another program has the port. If that isn't Studio Lock's page, pair again with --port and another number.")
         yield

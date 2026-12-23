@@ -12,10 +12,10 @@ import unittest
 from unittest import mock
 
 from helpers import OwnFolder, python
-from phone_client import Connection, hello_without_key_exchange, looks_for, scan
+from phone_client import Connection, hello_without_key_exchange, looks_for, raw, scan
 
-from studiolock import (board, cli, page, person, phone, phone_network, phone_server, phone_session, phone_state, report, store,
-                        turns)
+from studiolock import (board, page, person, phone, phone_network, phone_qr, phone_server, phone_session, phone_state, report,
+                        store, turns)
 
 NEEDS_PSK = unittest.skipIf(phone_server.why_not(), "Phone link needs Python 3.13 with TLS-PSK")
 SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
@@ -60,6 +60,12 @@ class Phones(OwnFolder):
     def open_code(self):
         return scan(phone_state.code_link(phone_state.load()["pairing"]["id"], report.identity(), ["192.168.1.20"]))
 
+    def add_phone(self):
+        """A paired phone, without the way there."""
+        code = phone_state.open_code(self.port)
+        phone_state.use_code(code)
+        return phone_state.add_phone(code, "Pixel 8")
+
     def connect(self, who, **how):
         connection = Connection(self.port, who["identity"], who["key"], **how)
         self.addCleanup(connection.close)
@@ -71,7 +77,7 @@ class Phones(OwnFolder):
         said = connection.ask("pair", name=name)
         self.assertTrue(said["ok"], said)
         self.assertIsNone(connection.hear())            # then the computer closes the connection
-        return {"identity": said["identity"], "key": scan_key(said["key"]), "id": said["device"]["id"]}
+        return {"identity": said["identity"], "key": raw(said["key"]), "id": said["device"]["id"]}
 
     def paired(self):
         """(the host, a paired phone), with the pairing connection gone."""
@@ -101,11 +107,6 @@ class Phones(OwnFolder):
             return True
         except OSError:
             return False
-
-
-def scan_key(text):
-    from phone_client import raw
-    return raw(text)
 
 
 class Off(Phones):
@@ -140,7 +141,7 @@ class Off(Phones):
 
     def test_only_a_yes_turns_it_on_and_anyone_turns_it_off(self):
         phone_state.open_code(self.port)
-        phone_state.add_phone("Pixel 8")
+        self.add_phone()
         self.assertEqual(self.sl("phone", "off")[0], 0)
         self.assertEqual(phone_state.load()["on"], False)
         words = {"json": False, "host": None, "port": self.port, "which": None}
@@ -242,7 +243,7 @@ class Pairing(Phones):
     def test_sixteen_phones_at_most(self):
         self.paired()
         for _ in range(phone_state.MOST_PHONES - 1):
-            phone_state.add_phone("x")
+            self.add_phone()
         self.assertEqual(self.connect(self.code()).ask("pair", name="one more")["error"], "too_many_phones")
 
     def test_no_secret_is_in_the_file_and_a_name_is_made_fit(self):
@@ -556,7 +557,7 @@ class WhatAPhoneMayDo(Phones):
         self.assertEqual(set(said), {"v", "id", "ok", "device", "identity", "key", "machine", "port"})
         self.assertRegex(said["identity"], "^slp1:d:[0-9a-f]{32}$")
         self.assertEqual((said["machine"]["id"], said["port"]), (code["machine"], self.port))
-        connection = self.connect({"identity": said["identity"], "key": scan_key(said["key"])})
+        connection = self.connect({"identity": said["identity"], "key": raw(said["key"])})
         hello = connection.ask("hello")
         self.assertEqual((hello["protocol"], hello["device"]), (1, said["device"]))
         self.assertEqual(hello["ops"], ["hello", "ping", "report", "watch", "mode", "reorder"])
@@ -700,7 +701,7 @@ class Shown(Phones):
 
     def test_the_page_stays_while_a_phone_is_connected_and_then_closes_the_port(self):
         phone_state.open_code(self.port)
-        phone = phone_state.add_phone("Pixel 8")
+        phone = self.add_phone()
         who = {"identity": "slp1:d:" + phone["id"], "key": phone["key"]}
         ask, thread = self.serve_page()
         self.until(self.is_open)
@@ -717,16 +718,16 @@ class Shown(Phones):
         said, printed, ended = [], [], threading.Event()
         self.replace(phone, "_wait_until", lambda done: self.until(lambda: ended.is_set() or done(), 60))
         options = mock.Mock(what="pair", port=self.port, host=["192.168.1.9"], json=False)
-        with mock.patch.object(phone.signal, "signal"), mock.patch.object(phone, "print", printed.append, create=True), \
-                mock.patch.object(phone_qr_module(), "text", lambda squares: "%d squares" % len(squares) ** 2):
+        with mock.patch.object(phone.signal, "signal"), \
+                mock.patch.object(phone_qr, "text", lambda squares: "%d squares" % len(squares)), \
+                mock.patch.object(phone, "print", lambda *words, **more: printed.append(words[0]), create=True):
             thread = threading.Thread(target=lambda: said.append(phone.command(options, said.append, lambda *given: True)))
-            with mock.patch.object(phone, "print", lambda *words, **more: printed.append(words[0]), create=True):
-                thread.start()
-                self.until(self.is_open)
-                self.connect(self.open_code()).ask("pair", name="Pixel")
-                self.until(lambda: any("Paired: Pixel, just now" in str(one) for one in said))
-                ended.set()
-                thread.join(15)
+            thread.start()
+            self.until(self.is_open)
+            self.connect(self.open_code()).ask("pair", name="Pixel")
+            self.until(lambda: any("Paired: Pixel, just now" in str(one) for one in said))
+            ended.set()
+            thread.join(15)
         self.assertEqual(said[-1], None)
         self.assertIn("squares", printed[0])
         self.assertFalse(self.is_open())
@@ -734,7 +735,7 @@ class Shown(Phones):
 
     def test_serve_runs_as_a_program_of_its_own(self):
         phone_state.open_code(self.port)
-        phone = phone_state.add_phone("Pixel 8")
+        phone = self.add_phone()
         child = self.popen("phone", "serve", program=os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone_here.py"))
         self.until(self.is_open)
         who = {"identity": "slp1:d:" + phone["id"], "key": phone["key"]}
@@ -743,12 +744,6 @@ class Shown(Phones):
         self.until(lambda: not self.is_open())
         self.assertIsNone(child.poll())
         self.assertEqual(self.sl("phone", "serve")[0], 1)           # off: nobody to answer
-        self.assertIsNotNone(cli)
-
-
-def phone_qr_module():
-    from studiolock import phone_qr
-    return phone_qr
 
 
 if __name__ == "__main__":
