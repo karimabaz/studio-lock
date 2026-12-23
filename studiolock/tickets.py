@@ -26,10 +26,10 @@ ID = re.compile(r"t[0-9a-f]{8}$")
 
 def start(ask, command):
     """Make a ticket for this job and its runner. Returns (ticket, whether it was made now): the same command waiting or
-    running already is never started twice. Raises NotNow when there are too many."""
+    running already, even without its runner, is never started twice. Raises NotNow when there are too many."""
     with board.locked(lock=store.path("tickets.lock")):     # two starts of one command at the same moment
         _tidy()
-        live = [ticket for ticket in every() if ticket["state"] in LIVE]
+        live = [ticket for ticket in every() if ticket["state"] in LIVE or job_still_runs(ticket)]
         same = hashlib.sha256(json.dumps([os.getcwd(), command]).encode("utf-8", "replace")).hexdigest()
         there = next((ticket for ticket in live if ticket.get("command_hash") == same), None)
         if there:

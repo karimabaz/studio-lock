@@ -186,7 +186,7 @@ def start(options, command):
         raise ValueError("put the command to run after --, for example: studio_lock start -- npm run build")
     made, new = tickets.start(_ask(options, command, "ticket"), command)
     again = "studio_lock ticket status %s --wait" % made["id"]
-    if made["state"] == "lost":
+    if new and made["state"] == "lost":
         say(options, "the job is not in line: %s. Nothing ran. Use `studio_lock run -- ...` instead." % made["why"],
             state="lost", ticket=made["id"])
         return 1

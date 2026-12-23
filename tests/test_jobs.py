@@ -292,6 +292,19 @@ class Tickets(OwnFolder):
         with open(self.path("ran")) as file:
             self.assertEqual(file.read(), "x\n")
 
+    def test_a_job_that_outlived_its_runner_is_not_started_again(self):
+        command = python(NOTE + "; import time; time.sleep(4)", self.path("ran"), "x")
+        name = self.ticket(*command)
+        self.until(lambda: os.path.exists(self.path("ran")))
+        with open(self.path("tickets", name + ".json")) as file:
+            runner = json.load(file)["runner_pid"]
+        os.kill(runner, signal.SIGTERM if WINDOWS else signal.SIGKILL)
+        self.until(lambda: not process.is_running(runner))
+        self.assertEqual(self.ticket(*command), name)
+        time.sleep(1)
+        with open(self.path("ran")) as file:
+            self.assertEqual(file.read(), "x\n")
+
     def test_a_waiting_one_can_be_canceled_and_never_runs(self):
         self.hold_the_phone()
         name = self.ticket(*python(NOTE, self.path("ran"), "x"), things=["phone"])
