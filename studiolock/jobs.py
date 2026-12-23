@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 
-from . import board, person, process, store, turns
+from . import board, machine, person, process, rules, store, turns
 
 WAIT_SECONDS = 30.0             # how long `run` and `claim` wait for their turn when nobody says how long
 LONGEST_WAIT_MINUTES = 60
@@ -28,13 +28,13 @@ def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=Fa
         raise ValueError("%r can't be the name of a thing: letters, numbers, dot, dash and underscore" % wrong)
     owner, job = store.clean_name(owner, 60), store.clean_name(job)
     keys = store.job_keys(owner, job, command)
-    before = store.peaks(keys)
+    before, computer = store.peaks(keys), (turns.last_readings() or [machine.memory()])[-1]
     claimed = {"for_process": board.identity(pid)} if pid else {}
     if pid and claimed["for_process"]["pid_start"] is None:
         raise ValueError("there is no process %d" % pid)
     return dict(board.identity(os.getpid()), id=uuid.uuid4().hex[:12], engine=turns.ENGINE, host=store.HOST,
                 owner=owner, app=owner, job=job, type="other", task_type="other", project=project(), via=via,
-                resources=names, cpu=1, mem_gb=0 if pid else turns.rules.size_of(before["memory"]), key=keys[0], keys=keys,
+                resources=names, cpu=1, mem_gb=0 if pid else rules.size_of(before["memory"], computer["total"]), key=keys[0], keys=keys,
                 gpu=bool(graphics or before["card"]), card=before["card"] or ("?" if graphics else None),
                 since=store.now_text(), at=time.time(), seen=None, **claimed)
 

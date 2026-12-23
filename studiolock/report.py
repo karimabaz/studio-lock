@@ -44,7 +44,7 @@ def document(rows=None):
 def has_room(now):
     """Would a job of the usual size start now?"""
     free = now["live"]["free_memory_gb"]
-    return not now["running"] or rules.fits(rules.UNMEASURED_GB, free, now["machine"]["floor_gb"])
+    return not now["running"] or rules.fits(rules.size_of([], now["machine"]["memory_gb"]), free, now["machine"]["floor_gb"])
 
 
 def _job(entry, since):

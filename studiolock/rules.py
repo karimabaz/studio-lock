@@ -8,7 +8,9 @@ import collections
 import math
 
 PEAKS_KEPT = 3                  # a job counts at the highest of its own last measured peaks
-UNMEASURED_GB = 3.0             # a job that was never measured counts as this much
+UNMEASURED_GB = 3.0             # a job that was never measured counts as this much,
+UNMEASURED_SHARE = 0.125        # or as this share of the computer's memory where that is less,
+UNMEASURED_LEAST_GB = 0.5       # but never as less than this
 YOUNG_SECONDS = 60              # for its first minute, what a job hasn't used yet is kept back for it
 COMMIT_FULL = 0.92              # Windows: no new starts above this share of the commit limit
 PASS_SECONDS = 30 * 60          # smaller jobs may start before one that doesn't fit, until it has waited this long for room
@@ -21,7 +23,9 @@ ENOUGH_SHARE = 0.5              # there is enough for a paused job to go on abov
 ENOUGH_ABOVE_SHORT_GB = 0.5     # and at least this much above short
 FLUTTER_GB = 0.1                # a smaller fall from one reading to the next is no fall then: free memory never stands still
 PAUSE_SECONDS = 120             # or after this long, whatever memory says
-READINGS_TO_ACT = 2             # it acts too when, at this pace, memory would be gone within this many readings
+READINGS_TO_ACT = 2             # it acts too when, at this pace, memory would be gone within this many readings,
+READINGS_TO_ACT_SMALL = 4       # and sooner on a small computer, where little is left by then
+SMALL_COMPUTER_GB = 32.0
 GROWING_GB = 0.01               # less than this from one reading to the next is not growing
 READINGS_AHEAD = 5              # it pauses as many jobs as it takes for memory to last this many readings more
 
@@ -31,9 +35,11 @@ def cushion(total_gb):
     return min(8.0, max(2.0, math.ceil(0.1 * total_gb)))
 
 
-def size_of(peaks):
-    """What a job is counted at, from its own measured peaks (oldest first)."""
-    return max(peaks[-PEAKS_KEPT:]) if peaks else UNMEASURED_GB
+def size_of(peaks, total_gb):
+    """What a job is counted at, from its own measured peaks (oldest first) and the computer's memory (None: not known)."""
+    if peaks:
+        return max(peaks[-PEAKS_KEPT:])
+    return min(UNMEASURED_GB, max(UNMEASURED_LEAST_GB, UNMEASURED_SHARE * total_gb)) if total_gb else UNMEASURED_GB
 
 
 def fits(size_gb, free_gb, cushion_gb):
@@ -166,11 +172,14 @@ def last_resort(running, readings, total_gb):
         return None
     short, enough = short_and_enough(total_gb)
     going, held = [r for r in running if not r["paused"]], [r for r in running if r["paused"]]
+    ahead = READINGS_TO_ACT_SMALL if total_gb < SMALL_COMPUTER_GB else READINGS_TO_ACT
     lefts = [[r[what] for r in readings[-3:]] for what in ("free", "commit_left") if readings[-1][what] is not None]
     for left in lefts:
-        if None not in left and left[0] > left[1] > left[2]:
-            soon = left[2] - READINGS_TO_ACT * (left[0] - left[2]) / 2
-            climbers = _to_pause(going, left[2]) if left[2] < short or soon < 0 else None
+        if None in left:
+            continue
+        gone_soon = left[0] > left[1] > left[2] and left[2] < ahead * (left[0] - left[2]) / 2
+        if gone_soon or left[2] < min(short, left[0]):          # (short: one small job that ends hides no climb)
+            climbers = _to_pause(going, left[2])
             if climbers:
                 return "pause", climbers
     if held:

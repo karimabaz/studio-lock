@@ -153,9 +153,9 @@ class GraphicsCard(unittest.TestCase):
 
 
 class Sizes(unittest.TestCase):
-    def test_a_job_counts_at_the_highest_of_its_last_three_peaks_or_three_gb(self):
-        self.assertEqual(rules.size_of([9.0, 1.0, 2.5, 2.0]), 2.5)
-        self.assertEqual(rules.size_of([]), 3.0)
+    def test_a_job_counts_at_the_highest_of_its_last_three_peaks_or_at_what_the_computer_allows(self):
+        self.assertEqual(rules.size_of([9.0, 1.0, 2.5, 2.0], 16), 2.5)
+        self.assertEqual([rules.size_of([], gb) for gb in (None, 55.65, 24, 16, 8, 2)], [3, 3, 3, 2, 1, 0.5])
 
     def test_the_cushion_is_a_tenth_between_two_and_eight(self):
         self.assertEqual([rules.cushion(gb) for gb in (4, 16, 55.65, 64, 256)], [2, 2, 6, 7, 8])
@@ -185,13 +185,25 @@ class LastResort(unittest.TestCase):
     def test_never_while_there_is_memory_or_it_does_not_fall_or_for_one_job(self):
         jobs = [runs("a", grew=0.5), runs("b", grew=0.9)]
         self.assertIsNone(self.act(jobs, (4, 3.5, 3)))
-        self.assertIsNone(self.act(jobs, (3, 1.3, 1.4)))
+        self.assertIsNone(self.act(jobs, (1.35, 1.3, 1.4)))
         self.assertIsNone(self.act(jobs[:1], (3, 2, 1.4)))
         self.assertIsNone(self.act([runs("a", grew=0.0), runs("b", grew=0.0)], (3, 2, 1.4)))
 
     def test_it_acts_early_when_memory_would_be_gone_within_two_readings(self):
         self.assertEqual(self.act([runs("a", grew=2), runs("b", grew=2)], (16, 12, 8)), None)
         self.assertEqual(self.act([runs("a", grew=2), runs("b", grew=2.1)], (16, 12, 7.9)), ("pause", ["b"]))
+
+    def test_a_small_computer_acts_four_readings_ahead(self):
+        jobs = [runs("a", grew=0.5), runs("b", grew=0.4)]
+        self.assertEqual(self.act(jobs, (5.4, 4.4, 3.4), total=16), ("pause", ["a"]))
+        self.assertIsNone(self.act(jobs, (5.4, 4.4, 3.4), total=55.65))
+        self.assertIsNone(self.act(jobs, (6.4, 5.4, 4.4), total=16))
+
+    def test_when_memory_is_short_one_small_job_that_ends_hides_no_climb(self):
+        jobs = [runs("a", grew=0.3), runs("b", grew=0.1)]
+        self.assertEqual(self.act(jobs, (1.73, 1.86, 1.44), total=16), ("pause", ["a"]))
+        self.assertIsNone(self.act(jobs, (1.3, 1.2, 1.4), total=16))
+        self.assertIsNone(self.act(jobs, (3.73, 3.86, 3.44), total=16))
 
     def test_the_commit_limit_counts_too(self):
         jobs = [runs("a", grew=0.5), runs("b", grew=0.9)]
