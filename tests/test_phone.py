@@ -634,7 +634,8 @@ class Messages(Phones):
     def test_a_phone_that_does_not_read_is_not_waited_for(self):
         begun, (ours, theirs) = time.monotonic(), socket.socketpair()
         with ours, theirs, mock.patch.object(phone_session, "SEND_SECONDS", 0.3), self.assertRaises(TimeoutError):
-            phone_session.Line(ours, lambda: True).send({"id": 1, "report": {"text": "x" * 1000000}})
+            for _ in range(1000):                       # Windows takes in a lot before it says that nobody reads
+                phone_session.Line(ours, lambda: True).send({"id": 1, "report": {"text": "x" * 1000000}})
         self.assertLess(time.monotonic() - begun, 2)
 
     def test_a_silent_phone_is_seen_out(self):
