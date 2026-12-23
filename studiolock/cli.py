@@ -110,6 +110,10 @@ def parser():
     one.add_argument("--json", action="store_true")
     one = command("status", status, "what runs, what waits and why (exit code 0: a usual job would start now)")
     one.add_argument("--json", action="store_true")
+    one = commands.add_parser("page", aliases=["dashboard"], help="the same as a page in the browser, with the person's buttons")
+    one.set_defaults(act=open_page)
+    one.add_argument("--address", action="store_true", help="print its address instead")
+    one.add_argument("--open", action="store_true", help=argparse.SUPPRESS)
     one = command("report", report_command, "the status as JSON, for other programs")
     one.add_argument("--format", choices=["json"], default="json", help=argparse.SUPPRESS)
     one.add_argument("--out", metavar="FILE", help="write it to a file instead")
@@ -127,6 +131,7 @@ def parser():
         one = command(name, act, "say that a thing %s" % ("is broken: nobody gets it" if name == "down" else "works again"))
         one.add_argument("thing")
         one.add_argument("--why", default="broken")
+    commands.add_parser("_page").set_defaults(act=serve_page)
     commands.add_parser("phone-status").set_defaults(act=phone_status)
     for name in ("note-down", "note-up"):
         one = commands.add_parser(name)
@@ -292,6 +297,19 @@ def status(options, command):
     now = report.document()
     print(json.dumps(now, indent=1) if options.json else report.as_text(now))
     return 0 if now["mode"]["mode"] == "normal" and report.has_room(now) else 1
+
+
+def open_page(options, command):
+    from . import page                                  # only here: the other commands start faster without a web server
+    if options.address:
+        print(page.address())
+    else:
+        page.show()
+
+
+def serve_page(options, command):
+    from . import page
+    page.serve()
 
 
 def report_command(options, command):

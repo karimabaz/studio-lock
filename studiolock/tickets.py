@@ -42,9 +42,9 @@ def start(ask, command):
                   "host": store.HOST, "cwd": os.getcwd(), "ask": ask}
         _save(ticket)
         output = store.open_append(_file(ticket["id"], "log"))
-        env = {name: value for name, value in os.environ.items() if name != jobs.INSIDE}
         try:
-            runner = process.start_detached(RUNNER + ["_runner", ticket["id"], "--"] + command, ticket["cwd"], env, output)
+            runner = process.start_detached(RUNNER + ["_runner", ticket["id"], "--"] + command, ticket["cwd"],
+                                            jobs.placed_environment(), output)
         finally:
             os.close(output)
     return _answered(ticket, runner), True

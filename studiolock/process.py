@@ -221,7 +221,8 @@ def _below_normal():
 
 
 def start_detached(command, folder, env, output):
-    """Start a program that outlives this one and its terminal, with its output going to `output`."""
+    """Start a program that outlives this one and its terminal, with its output going to `output` (None: nowhere)."""
+    output = subprocess.DEVNULL if output is None else output
     streams = {"stdin": subprocess.DEVNULL, "stdout": output, "stderr": output, "cwd": folder, "env": env}
     if not WINDOWS:
         return subprocess.Popen(command, start_new_session=True, **streams)

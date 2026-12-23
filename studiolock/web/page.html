@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio Lock</title>
+<link rel="icon" href="icon.ico">
+<link rel="stylesheet" href="page.css">
+<script src="page.js" defer></script>
+<header>
+  <img src="icon.ico" alt="" width="46" height="46">
+  <div class="name"><h1>Studio Lock</h1><p id="state" role="status"></p></div>
+  <div class="switch" role="group" aria-label="Your switch">
+    <button data-mode="normal">Share it</button>
+    <button data-mode="using">I'm using it</button>
+    <button data-mode="paused">Pause new jobs</button>
+  </div>
+  <button id="glass" class="red">Break the glass</button>
+  <button id="restore" class="red" hidden>The glass is broken. Restore</button>
+</header>
+<main>
+  <section class="wide">
+    <h2>This computer</h2>
+    <div class="meter"><b>Memory</b><div class="bar" id="memory"></div><span id="memory-words"></span></div>
+    <div class="meter"><b>Processor</b><div class="bar" id="processor"></div><span id="processor-words"></span></div>
+  </section>
+  <section><h2>Running</h2><ul id="running"></ul></section>
+  <section><h2>Waiting</h2><ol id="waiting"></ol></section>
+  <section><h2>One at a time</h2><ul id="things"></ul></section>
+  <section><h2>Finished</h2><ul id="finished"></ul></section>
+</main>
+<p id="message" role="alert" hidden></p>

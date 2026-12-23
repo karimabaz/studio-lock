@@ -1,0 +1,133 @@
+"""The page's server, asked the way a browser, another website and a program with the key would ask it."""
+import http.client
+import json
+import os
+import threading
+import time
+import unittest
+from unittest import mock
+
+from helpers import PROGRAM, OwnFolder, python
+
+from studiolock import board, page, person, process, store
+
+SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
+
+
+class Page(OwnFolder):
+    def setUp(self):
+        super().setUp()
+        self.answer = True                              # what the person clicks; the real box is never opened in tests
+        self.questions = []
+        patch = mock.patch.object(person, "says_yes", lambda question: self.questions.append(question) or self.answer)
+        patch.start()
+        self.addCleanup(patch.stop)
+        threading.Thread(target=page.serve, daemon=True).start()
+        self.said = self.until(lambda: store.read_json(self.path("page.json")))
+        self.here = "127.0.0.1:%d" % self.said["port"]
+
+    def ask(self, path="/status", body=None, **headers):
+        """(HTTP status, headers, the answer)."""
+        sent = {"Host": self.here, "X-Studio-Lock-Key": self.said["key"], "Origin": "http://" + self.here}
+        sent.update({name.replace("_", "-"): value for name, value in headers.items()})
+        connection = http.client.HTTPConnection("127.0.0.1", self.said["port"], timeout=30)
+        connection.request("POST" if body is not None else "GET", path, body if body is None or isinstance(body, bytes) else
+                           json.dumps(body), sent)
+        answer = connection.getresponse()
+        text = answer.read()
+        connection.close()
+        return answer.status, answer.headers, json.loads(text) if "json" in answer.headers["Content-Type"] else text
+
+    def two_waiting(self):
+        self.popen("run", "phone", "--job", "holder", "--", *python(SLEEP, 60))
+        self.until(lambda: self.board()["holds"])
+        for name in ("one", "two"):
+            self.popen("run", "phone", "--job", name, "--wait", 5, "--", *python("pass"))
+            self.until(lambda: any(ask["job"] == name for ask in self.board()["queue"]))
+        return [one["name"] for one in self.ask()[2]["waiting"]]
+
+    def test_it_shows_what_runs_and_its_own_files(self):
+        self.popen("run", "phone", "--job", "<b>bold</b>", "--", *python(SLEEP, 30))
+        self.until(lambda: self.board()["holds"])
+        code, _, now = self.ask()
+        self.assertEqual((code, now["running"][0]["job"], now["schema"]), (200, "<b>bold</b>", 1))
+        for name, words in (("/", b"Studio Lock"), ("/page.js", b"textContent"), ("/page.css", b"--paper")):
+            code, headers, text = self.ask(name, X_Studio_Lock_Key="")
+            self.assertEqual(code, 200)
+            self.assertIn(words, text)
+            self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+            self.assertNotIn(self.said["key"].encode(), text)
+        self.assertNotIn(b"innerHTML", self.ask("/page.js")[2])
+
+    def test_nobody_else_gets_in(self):
+        self.assertEqual(self.ask(X_Studio_Lock_Key="wrong")[0], 403)
+        self.assertEqual(self.ask(Host="evil.example")[0], 403)
+        self.assertEqual(self.ask("/", Host="localhost")[0], 403)
+        paused = {"do": "switch", "mode": "paused"}
+        self.assertEqual(self.ask("/act", paused, Origin="http://evil.example")[0], 403)
+        self.assertEqual(self.ask("/act", paused, X_Studio_Lock_Key="")[0], 403)
+        self.assertEqual(self.ask("/../store.py")[0], 404)
+        for body in (b"[]", b"{", b"x" * 3000, {"do": "_check_key"}, {"do": "switch", "mode": "glass"}, {"do": "switch"}):
+            self.assertGreaterEqual(self.ask("/act", body)[0], 400, body)
+        self.assertEqual(person.switch()["mode"], "normal")
+
+    def test_asking_for_less_needs_nobody_and_giving_room_needs_a_yes(self):
+        self.assertEqual(self.ask("/act", {"do": "switch", "mode": "paused"})[0], 200)
+        self.assertEqual((person.switch()["mode"], self.questions), ("paused", []))
+        self.answer = False
+        self.assertEqual(self.ask("/act", {"do": "switch", "mode": "normal"})[0], 403)
+        self.assertEqual((person.switch()["mode"], len(self.questions)), ("paused", 1))
+        self.answer = True                              # after a No, no new question for a minute
+        self.assertEqual(self.ask("/act", {"do": "switch", "mode": "normal"})[0], 409)
+        self.assertEqual((person.switch()["mode"], len(self.questions)), ("paused", 1))
+
+    def test_moving_asks_once_for_this_page_only(self):
+        one, two = self.two_waiting()
+        code, _, said = self.ask("/act", {"do": "move", "job": two, "before": one})
+        self.assertEqual(code, 200)
+        self.assertEqual([ask["name"] for ask in self.ask()[2]["waiting"]], [two, one])
+        self.assertEqual(self.ask("/act", {"do": "move", "job": one, "before": two},
+                                  X_Studio_Lock_Grant=said["grant"])[0], 200)
+        self.assertEqual([ask["name"] for ask in self.ask()[2]["waiting"]], [one, two])
+        self.assertEqual(len(self.questions), 1)
+        self.answer = None
+        self.assertEqual(self.ask("/act", {"do": "move", "job": two, "before": one}, X_Studio_Lock_Grant="made up")[0], 403)
+        self.assertEqual([ask["name"] for ask in self.ask()[2]["waiting"]], [one, two])
+
+    def test_breaking_the_glass_stops_everything_until_it_is_restored(self):
+        self.two_waiting()
+        code, out = self.sl("start", "phone", "--json", "--", *python("pass"))
+        ticket = json.loads(out)["ticket"]
+        pid = self.until(lambda: self.board()["holds"][0].get("job_pid"))
+        waiting = [child for child in self.started if child.poll() is None][1:]
+        self.assertEqual(self.ask("/act", {"do": "break"})[0], 200)
+        self.until(lambda: not process.is_running(pid))
+        self.until(lambda: not self.board()["holds"] and not self.board()["queue"], what="something is left on the board")
+        self.assertEqual([child.wait(20) for child in waiting], [75, 75])
+        self.assertIn("was stopped", self.sl("ticket", "status", ticket)[1])
+        self.assertEqual(self.history()[-1]["outcome"], "stopped")
+        self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 75)
+        self.assertEqual(self.ask("/act", {"do": "switch", "mode": "normal"})[0], 400)
+        self.assertEqual(self.ask("/act", {"do": "restore"})[0], 200)
+        self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 0)
+
+
+class Commands(OwnFolder):
+    def test_the_page_starts_by_itself_and_only_once(self):
+        first, second = (self.sl("page", "--address")[1].strip() for _ in range(2))
+        self.assertRegex(first, r"^http://127\.0\.0\.1:\d+/#\S{20,}$")
+        self.assertEqual(first, second)
+        process.stop({store.read_json(self.path("page.json"))["pid"]: store.read_json(self.path("page.json"))["pid_start"]})
+
+    def test_an_agent_can_not_give_itself_room(self):
+        self.assertEqual(self.sl("mode", "paused")[0], 0)
+        if os.name != "nt":                             # there the question would open on a real screen
+            for words in (("mode", "normal"), ("restore",), ("break-glass",)):
+                code, out = self.sl(*words)
+                self.assertEqual(code, 1)
+                self.assertIn("only the person", out)
+        self.assertEqual(person.switch()["mode"], "paused")
+
+
+if __name__ == "__main__":
+    unittest.main()

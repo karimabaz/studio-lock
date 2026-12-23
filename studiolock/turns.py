@@ -115,6 +115,8 @@ def _start_or_wait(now, readings, ask):
         mine.setdefault("room_since", time.time())
     if (store.seconds_since(mine.get("seen")) or 1e9) > 60:
         mine["seen"] = store.now_text()
+    if person.switch()["mode"] == "glass":              # breaking the glass empties the line
+        now["queue"] = []
     if answer:
         return None
     booking = {key: value for key, value in mine.items() if key not in ("at", "seen", "why", "room_since")}
@@ -135,12 +137,24 @@ def waiting(now):
                   key=lambda ask: ask["at"])
 
 
+def move(ask_id, before_id):
+    """Put one waiting job just before another. Only the person does this."""
+    with board.locked():
+        now = board.load()
+        line = waiting(now)
+        mine, before = (next((ask for ask in line if ask["id"] == name), None) for name in (ask_id, before_id))
+        if mine and before and mine is not before:
+            earlier = [ask["at"] for ask in line if ask["at"] < before["at"] and ask is not mine]
+            mine["at"] = (earlier[-1] + before["at"]) / 2 if earlier else before["at"] - 1
+            board.save(now)
+
+
 def decide(now, readings):
     """rules.decide for this board: {ask id: None (it starts now) or a rules.Wait}."""
     latest = readings[-1]
     line = [{"id": ask["id"], "title": "%s (%s)" % (ask["job"], ask["owner"]), "names": ask["resources"],
              "size": ask["mem_gb"], "inside": bool(ask.get("inside")), "card": ask.get("card"),
-             "waited": time.time() - ask.get("room_since", time.time())} for ask in waiting(now)]
+             "waited": max(0.0, time.time() - ask.get("room_since", 1e12))} for ask in waiting(now)]
     running = [_as_rules_see(hold, latest) for hold in now["holds"] if not hold.get("inside")]
     computer = {"free": latest["free"], "committed": latest["committed"], "limit": latest["limit"],
                 "cushion": rules.cushion(latest["total"] or 0), "processor_full": _processor_full(readings),

@@ -110,6 +110,11 @@ def own_environment():
     return {name: value for name, value in os.environ.items() if name not in placed}
 
 
+def placed_environment():
+    """The environment for another Studio Lock process: with those places, and not as part of the job around this one."""
+    return {name: value for name, value in os.environ.items() if name != INSIDE}
+
+
 def run_inside(command):
     """Run a command that is part of a job already booked: it needs no booking of its own. Raises NotNow once the person
     broke the glass, which ends the job around it too."""
