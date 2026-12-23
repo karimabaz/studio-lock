@@ -504,7 +504,7 @@ class Stream(Share):
         does), said (--gpu-mem), kind, names, asks (how often it asks before it leaves), every (minutes between asks).
         Returns ({name: minutes waited}, the most the card held, the least memory free)."""
         t0, at, run, wait, started = sl.now(), [0.0], {}, [], {}
-        jobs = sorted((dict(dict(gb=1.0, gfx=0.0, lag=0.0, said=None, kind="test", names=(), asks=None, every=1.0,
+        jobs = sorted((dict(dict(gb=1.0, gfx=0.0, lag=0.0, said=None, cpu=4, kind="test", names=(), asks=None, every=1.0,
                                  next=0.0), **j) for j in jobs), key=lambda j: j["at"])
         most, least = outside, memory
 
@@ -548,7 +548,7 @@ class Stream(Share):
                         continue
                     pins()
                     j["next"] = at[0] + j["every"]
-                    c = sl.job_cost(self.cfg, j["name"][:3], j["kind"], j["name"], list(j["names"]), mem=j["gb"], cpu=4,
+                    c = sl.job_cost(self.cfg, j["name"][:3], j["kind"], j["name"], list(j["names"]), mem=j["gb"], cpu=j["cpu"],
                                     gpu=bool(j["gfx"]), intake={"gpu_mem_gb": j["said"]} if j["said"] else {})
                     ok, h = sl.try_book(self.cfg, j["name"][:3], j["name"], j["mins"], os.getpid(), j["kind"],
                                         list(j["names"]), c, "run", blocked=j["asks"] is None)
@@ -588,6 +588,13 @@ class Stream(Share):
             slow = [n for n in started if n[:2] == "un" and started[n] > 25]
             self.assertEqual((len(started), slow), (57, []), (chip, gb))
             self.assertLessEqual(started["big"], 199 + 30)          # the phone came free after 200 minutes
+
+    def test_a_phone_that_light_jobs_keep_taking_still_comes_to_the_big_job(self):
+        jobs = [dict(at=36.0 * i, name="ph%d %d" % (i % 3, i), mins=40, names=("phone",), cpu=1) for i in range(6)]
+        jobs += [dict(at=5.0, name="big", mins=20, gb=20.0, gfx=17.0, said=18.0, names=("phone",))]
+        jobs += [dict(at=2.0 * i, name="sm%d %d" % (i % 3, i), mins=11, gfx=1.8, said=2.0) for i in range(90)]
+        jobs += [dict(at=3.0 * i + 0.5, name="pl%d %d" % (i % 3, i), mins=9, gb=8.0) for i in range(60)]
+        self.assertLessEqual(self.play(jobs, until="big")[0].get("big", 999), 100)
 
     def test_small_graphics_jobs_never_wait_behind_a_model_of_unknown_size_on_a_built_in_chip(self):
         jobs = [dict(at=2.0 * i, name="ai%d %d" % (i % 4, i), kind="ai", mins=10, gb=2.0, gfx=3.0, lag=1.0)

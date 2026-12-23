@@ -5070,6 +5070,16 @@ def refusal_v4(b, me, c, names, lv, untracked, mode, m, beside=None, claim=False
                 return "the computer is busy right now (processor at %.0f%% or more for %.0f s; you are at the " \
                        "computer, so new jobs wait above %d%%)" % (low, secs, m["busy_cpu"])
     elders = elders_before(b, me)
+    if is_light(c) and names:
+        # A light job never waits for the line, but it leaves a device that comes free to a job that has waited an hour
+        # for it: the card and memory are kept for that one only once the device is free (device_kept), so it could
+        # never start at a gap that light jobs fill at once.
+        for e in elders:
+            shared = one_at_a_time(e.get("resources"), m) & set(names)
+            if shared and (minutes_since(e["since"]) or 0.0) >= 2 * FAIR_AFTER_MINUTES and \
+                    not device_kept(b, e, names, m):
+                return "waiting behind %s (%r), which has waited %.0f minutes; it needs %s, which this job would take" % (
+                    e["owner"], e["job"], minutes_since(e["since"]), ", ".join(sorted(shared)))
     if elders and not is_light(c):
         e = elders[0]
         theirs = float(e.get("mem_gb") or 0)
