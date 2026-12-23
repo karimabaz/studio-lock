@@ -1,0 +1,36 @@
+name: ticket-diag
+on:
+  push:
+    branches: [claude/v4-ticket-start]
+    paths: ["diag/**"]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: the new code, 20 times
+        run: python -X utf8 diag/append.py 20
+      - name: the old code (aa7905e), 5 times
+        if: always()
+        shell: bash
+        run: |
+          mkdir old && git archive aa7905e | tar -x -C old && cp tests/test_v4_append.py old/tests/
+          python -X utf8 diag/append.py 5 old
+      - name: rows kept, new and old
+        if: always()
+        shell: bash
+        run: python -X utf8 diag/rows.py . && python -X utf8 diag/rows.py old
+      - name: the neighbors
+        if: always()
+        shell: bash
+        run: |
+          cd tests && python -X utf8 -W ignore -m unittest test_v4_board_access test_v4_output_files test_v4_sandboxes test_v4_compat test_v4_m3 test_v4_m4 test_v4_m5_metrics 2>&1 | tail -40
+          exit ${PIPESTATUS[0]}
