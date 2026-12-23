@@ -19,7 +19,8 @@ class NotNow(Exception):
 
 
 def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=False):
-    """A job's entry for the line. Raises ValueError for a thing that has no proper name."""
+    """A job's entry for the line. Until its turn it belongs to this program, which asks; `pid`: the process a claim is for,
+    which gets the booking. Raises ValueError for a thing that has no proper name, or a process that isn't there."""
     names = sorted(set(names) - {"gpu"})
     wrong = next((name for name in names if not NAME.match(name)), None)
     if wrong is not None:
@@ -27,11 +28,14 @@ def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=Fa
     owner, job = store.clean_name(owner, 60), store.clean_name(job)
     keys = store.job_keys(owner, job, command)
     before = store.peaks(keys)
-    return dict(board.identity(pid or os.getpid()), id=uuid.uuid4().hex[:12], engine=turns.ENGINE, host=store.HOST,
+    claimed = {"for_process": board.identity(pid)} if pid else {}
+    if pid and claimed["for_process"]["pid_start"] is None:
+        raise ValueError("there is no process %d" % pid)
+    return dict(board.identity(os.getpid()), id=uuid.uuid4().hex[:12], engine=turns.ENGINE, host=store.HOST,
                 owner=owner, app=owner, job=job, type="other", task_type="other", project=project(), via=via,
                 resources=names, cpu=1, mem_gb=turns.rules.size_of(before["memory"]), key=keys[0], keys=keys,
                 gpu=bool(graphics or before["card"]), card=before["card"] or ("?" if graphics else None),
-                since=store.now_text(), at=time.time(), seen=None)
+                since=store.now_text(), at=time.time(), seen=None, **claimed)
 
 
 def project(folder=None):

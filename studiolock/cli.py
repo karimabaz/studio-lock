@@ -202,10 +202,7 @@ def start(options, command):
 
 
 def claim(options, command):
-    ask = _ask(options, None, "claim", options.pid)
-    if ask["pid_start"] is None:
-        raise ValueError("there is no process %d" % options.pid)
-    booking = jobs.wait_for_turn(ask, _seconds(options))
+    booking = jobs.wait_for_turn(_ask(options, None, "claim", options.pid), _seconds(options))
     say(options, "booked %s for %s (booking %s). It ends with process %d, or with `studio_lock release --hold %s`." % (
         " and ".join(booking["resources"]) or "room", booking["job"], booking["id"], options.pid, booking["id"]),
         state="booked", booking=booking["id"])

@@ -149,6 +149,26 @@ class WhoDies(OwnFolder):
         holder.wait()
         self.assertTrue(self.free())
 
+    def test_a_claim_that_got_busy_blocks_nobody(self):
+        holder = self.popen("run", "phone", "--", *python(SLEEP, 2))
+        self.until(lambda: self.board()["holds"])
+        self.assertEqual(self.sl("claim", "phone", "--pid", os.getpid(), "--wait", 0)[0], 75)
+        holder.wait()
+        self.assertTrue(self.free(), "the claim nobody waits for holds the phone")
+
+    def test_the_process_a_claim_waits_for_ends(self):
+        self.popen("run", "phone", "--", *python(SLEEP, 60))
+        self.until(lambda: self.board()["holds"])
+        claimed = subprocess.Popen(python(SLEEP, 60))
+        self.started.append(claimed)
+        claim = self.popen("claim", "phone", "--pid", claimed.pid, "--wait", 5)
+        self.until(lambda: self.board()["queue"])
+        claimed.kill()
+        claimed.wait()
+        self.assertEqual(claim.wait(20), 2)
+        self.assertIn(b"has ended, so nothing was booked", claim.stdout.read())
+        self.assertEqual((len(self.board()["holds"]), self.board()["queue"]), (1, []))
+
     def test_a_process_id_used_again_is_not_the_old_process(self):
         me = board.identity(os.getpid())
         with board.locked():

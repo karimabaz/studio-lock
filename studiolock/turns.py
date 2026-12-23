@@ -99,7 +99,13 @@ def last_readings():
 # ---------------------------------------------------------------- deciding
 
 def _start_or_wait(now, readings, ask):
-    """Keep this ask's place in line and start it when it is its turn."""
+    """Keep this ask's place in line and start it when it is its turn. Raises ValueError when the process a claim is for has
+    ended: its ask leaves the line."""
+    claimed = ask.get("for_process")
+    if claimed and not process.is_running(claimed["pid"], claimed["pid_start"]):
+        now["queue"] = [one for one in now["queue"] if one["id"] != ask["id"]]
+        board.save(now)
+        raise ValueError("process %d has ended, so nothing was booked for it" % claimed["pid"])
     mine = next((one for one in now["queue"] if one["id"] == ask["id"]), None)
     if mine is None:
         mine = _same_ask_before(now, ask)
@@ -120,7 +126,7 @@ def _start_or_wait(now, readings, ask):
     if answer:
         return None
     booking = {key: value for key, value in mine.items() if key not in ("at", "seen", "why", "room_since")}
-    booking["started"] = store.now_text()
+    booking.update(booking.pop("for_process", {}), started=store.now_text())
     now["queue"].remove(mine)
     now["holds"].append(booking)
     return booking
