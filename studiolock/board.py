@@ -53,7 +53,7 @@ def locked(wait=30.0, lock=None):
     try:
         yield
     finally:
-        _take_away(lock, mine)
+        _give_back(lock, mine)
 
 
 def _put(lock, text):
@@ -74,8 +74,30 @@ def _put(lock, text):
         store.remove(part)
 
 
+_LEFT_BEHIND = set()            # locks of this very program that Windows wouldn't let it remove in time
+
+
+def _give_back(lock, mine):
+    """The holder removes its own lock. Nobody takes the lock of a running program away, so once it is seen to be `mine` it
+    stays so. When Windows refuses for seconds, it is written down here and removed by the next look at the board."""
+    until = time.monotonic() + 5
+    while True:
+        try:
+            if store.read_text(lock) == mine:
+                os.remove(lock)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if time.monotonic() > until:
+                break
+        time.sleep(0.02)
+    _LEFT_BEHIND.add(mine)
+    store.add_history("lock_left_behind")
+
+
 def _free_if_abandoned(lock):
-    """Take the lock away when the process it names is gone."""
+    """Take the lock away when the process it names is gone, or when it is one this program couldn't remove before."""
     try:
         text = store.read_text(lock)
     except OSError:
@@ -85,7 +107,7 @@ def _free_if_abandoned(lock):
         gone = time.time() - _changed(lock) > 10        # always written whole: this is no lock of Studio Lock's
     else:
         started = int(words[2]) if len(words) > 2 and words[2].isdigit() else None
-        gone = not process.is_running(words[0], started)
+        gone = text in _LEFT_BEHIND or not process.is_running(words[0], started)
     if gone:
         _take_away(lock, text)
 
