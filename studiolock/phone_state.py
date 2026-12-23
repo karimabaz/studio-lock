@@ -83,8 +83,11 @@ def _signed(kept):
     key, state = _person_key(), kept.get("data") if isinstance(kept, dict) else None
     if not key or not isinstance(state, dict):
         return None
-    signature = str(kept.get("sig")).encode("utf-8", "replace")
-    return state if hmac.compare_digest(_signature(key, state).encode(), signature) else None
+    try:
+        right = _signature(key, state).encode()
+    except RecursionError:                              # read, but nested too deeply to write: nothing Studio Lock made
+        return None
+    return state if hmac.compare_digest(right, str(kept.get("sig")).encode("utf-8", "replace")) else None
 
 
 def _settled(state):

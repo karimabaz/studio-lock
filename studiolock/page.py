@@ -175,7 +175,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if not emergency and time.monotonic() < self.server.quiet_until:
                 raise Refused(409, "not now: the last question got no Yes. Try again in a minute")
-            self.server.two_want_a_code = False
+            if question == "pair":
+                self.server.two_want_a_code = False
             answer = person.says_yes(person.QUESTIONS[question] % words)
             if question == "pair" and self.server.two_want_a_code:
                 raise Refused(409, "two programs asked for a code at once, so neither gets one. Try again")

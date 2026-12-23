@@ -163,6 +163,19 @@ class Keys(OwnFolder):
             self.assertEqual(told["addresses"], [HOME])
         self.assertIn("id=f%26h%3D6.6.6.6&n=", phone.code_link(code, {"id": "f&h=6.6.6.6", "name": "x"}, []))
 
+    def test_a_code_that_another_replaced_says_so(self):
+        first = phone_state.open_code()
+        phone_state.open_code()
+        with self.assertRaisesRegex(ValueError, "another code took the place"):
+            phone.code_link(first, report.identity(), [])
+
+    def test_a_file_nested_without_end_counts_as_refused(self):
+        phone_state.open_code()
+        with mock.patch.object(phone_state, "_signature", side_effect=RecursionError):      # from Python 3.14 on it can be read
+            self.assertEqual((phone_state.load(1)["on"], phone_state.load(1)["refused"]), (False, True))
+        store.write_text(phone_state.file_path(), '{"data":' + '{"on":' * 40000 + "1" + "}" * 40000 + ',"sig":"x"}')
+        self.assertTrue(phone_state.load(1)["refused"])
+
     def test_the_folder_is_beside_the_board_or_in_the_persons_profile(self):
         self.assertEqual(phone_state.folder(), self.home + "-private")
         phone_state.open_code()
