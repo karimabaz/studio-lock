@@ -60,7 +60,7 @@ class Networks(OwnFolder):
         """The networks that are answered on a computer with these addresses."""
         with mock.patch.object(phone_network, "_this_computers", lambda: list(mine)), \
                 mock.patch.object(socket, "if_nameindex", lambda: [(1, "eth0")], create=True), \
-                mock.patch.object(store, "config", lambda: {"phone": {"networks": added}}):
+                mock.patch.object(store, "config", lambda part: {"phone": {"networks": added}}[part]):
             return phone_network.own_networks()
 
     def test_only_the_persons_own_addresses(self):

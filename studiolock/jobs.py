@@ -39,9 +39,9 @@ def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=Fa
                 since=store.now_text(), at=time.time(), seen=None, **claimed)
 
 
-def project(folder=None):
-    """The name of the git project this folder is in, else the folder's own name."""
-    folder = here = os.path.abspath(folder or os.getcwd())
+def project():
+    """The name of the git project the current folder is in, else the folder's own name."""
+    folder = here = os.getcwd()
     while not os.path.exists(os.path.join(here, ".git")):
         above = os.path.dirname(here)
         if above == here:
@@ -164,8 +164,6 @@ def _pass_signals_on(child):
 
 def _give_back(booking, outcome, code=None, peak=None):
     """Free everything the job had, and remember how it went."""
-    seen = [one["used"].get(booking["id"], 0.0) for one in turns.last_readings()]
-    on_card = [one["card_used"].get(booking["id"], 0.0) for one in turns.last_readings()]
     for _ in range(10):
         try:
             with board.locked():
@@ -173,9 +171,9 @@ def _give_back(booking, outcome, code=None, peak=None):
                 hold = next((one for one in now["holds"] if one["id"] == booking["id"]), booking)
                 now["holds"] = [one for one in now["holds"] if one["id"] != booking["id"]]
                 board.save(now)
-                if peak is not None or any(seen):
-                    peak = max([peak or 0.0, hold.get("peak", 0.0)] + seen)
-                    store.add_peak(booking["keys"], peak, max([hold.get("card_peak", 0.0)] + on_card))
+                if peak is not None or "peak" in hold:
+                    peak = max(peak or 0.0, hold.get("peak", 0.0))
+                    store.add_peak(booking["keys"], peak, hold.get("card_peak"))
             break
         except (board.BoardError, OSError):
             time.sleep(1)                               # else the booking ends by itself: this process does too

@@ -15,6 +15,7 @@ NO_WINDOW, NEW_GROUP, BREAKAWAY = 0x08000000, 0x00000200, 0x01000000
 QUERY, SUSPEND_RESUME, TERMINATE = 0x1000, 0x0800, 0x0001
 STILL_ACTIVE, ACCESS_DENIED, NO_SUCH_PROCESS, MORE_DATA = 259, 5, 87, 234
 KILL_ON_CLOSE, MAY_BREAK_AWAY = 0x2000, 0x1800          # limits of a job object
+PRIORITY_CLASS, BREAKAWAY_OK = 0x20, 0x800
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
@@ -170,9 +171,9 @@ def job_object(name, process_handle):
     job = kernel32.CreateJobObjectW(None, name)
     if not job:
         return None
-    limits = BasicLimits(flags=0x20 | 0x800, priority=BELOW_NORMAL)
-    kernel32.SetInformationJobObject(job, 2, ctypes.byref(limits), ctypes.sizeof(limits))
-    if not kernel32.AssignProcessToJobObject(job, process_handle):
+    limits = ExtendedLimits(basic=BasicLimits(flags=PRIORITY_CLASS | BREAKAWAY_OK, priority=BELOW_NORMAL))
+    if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) or \
+            not kernel32.AssignProcessToJobObject(job, process_handle):
         kernel32.CloseHandle(job)
         return None
     return job
@@ -255,8 +256,8 @@ def find_program(name):
     """The file Windows would start for this name, or None: never one from the current folder unless the name says so."""
     if "/" in name or "\\" in name:
         return shutil.which(name)
-    endings = ["" if ntpath.splitext(name)[1].lower() in (".exe", ".com", ".bat", ".cmd") else None]
-    endings = endings if endings[0] == "" else [".com", ".exe", ".bat", ".cmd"]
+    endings = (".com", ".exe", ".bat", ".cmd")
+    endings = ("",) if name.lower().endswith(endings) else endings
     here = os.path.normcase(os.path.realpath(os.getcwd()))
     for folder in os.environ.get("PATH", "").split(os.pathsep):
         if os.path.isabs(folder) and os.path.normcase(os.path.realpath(folder)) != here:

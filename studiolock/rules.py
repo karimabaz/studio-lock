@@ -33,6 +33,11 @@ def size_of(peaks):
     return max(peaks[-PEAKS_KEPT:]) if peaks else UNMEASURED_GB
 
 
+def fits(size_gb, free_gb, cushion_gb):
+    """Does this much memory leave the cushion free? Yes when nobody can tell how much is free."""
+    return free_gb is None or free_gb - size_gb >= cushion_gb
+
+
 def kept_back(job):
     """GB a running job is still expected to take, which free memory doesn't show yet."""
     young = job["age"] < YOUNG_SECONDS or job["paused"]
@@ -61,9 +66,9 @@ def decide(line, running, machine, taken, person="normal"):
             if why and not first:
                 minutes_left = math.ceil((PASS_SECONDS - job["waited"]) / 60)
                 if minutes_left > 0:
-                    why += "; smaller jobs may start before it for another %d minutes" % minutes_left
+                    why += ". Smaller jobs may go first for another %d minute%s" % (minutes_left, "s"[minutes_left == 1:])
                 else:
-                    why += "; nothing starts before it now"
+                    why += ". Nothing goes before it now"
                     first = "someone earlier in line has waited long enough for room and goes first: %s" % job["title"]
             why = why or _card_full(job, running, machine)
         answers[job["id"]] = Wait(why, for_room) if why else None
@@ -110,14 +115,12 @@ def _commit_full(machine):
 
 
 def _memory_short(job, running, machine):
-    if machine["free"] is None:
-        return None
     kept = sum(kept_back(other) for other in running)
-    if machine["free"] - kept - job["size"] >= machine["cushion"]:
+    if fits(kept + job["size"], machine["free"], machine["cushion"]):
         return None
-    return "it needs %.1f GB of memory and %.1f GB is free%s, of which %.0f GB always stays free" % (
-        job["size"], machine["free"], ", %.1f GB kept for jobs that just started" % kept if kept >= 0.05 else "",
-        machine["cushion"])
+    young = "%.1f GB of it is kept for jobs that just started and " % kept if kept >= 0.05 else ""
+    return "Needs %.1f GB of memory. %.1f GB is free, but %s%.0f GB always stays free" % (
+        job["size"], machine["free"], young, machine["cushion"])
 
 
 # A graphics card with memory of its own. A chip that shares the computer's memory needs none of this: there the memory

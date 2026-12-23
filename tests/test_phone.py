@@ -11,14 +11,13 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import OwnFolder, python
+from helpers import SLEEP, OwnFolder, python
 from phone_client import Connection, hello_without_key_exchange, looks_for, raw, scan
 
 from studiolock import (board, page, person, phone, phone_network, phone_qr, phone_server, phone_session, phone_state, report,
                         store, turns)
 
 NEEDS_PSK = unittest.skipIf(phone_server.why_not(), "Phone link needs Python 3.13 with TLS-PSK")
-SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 HERE = "127.0.0.1"
 
 

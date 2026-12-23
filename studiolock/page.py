@@ -113,7 +113,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         for name, value in (("Content-Type", kind), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
                             ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
-                            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' ; img-src "
+                            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src "
                              "'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")):
             self.send_header(name, value)
         self.end_headers()
@@ -132,7 +132,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._check_key()
         if self.path != "/status":
             raise Refused(404, "there is no such page")
-        now = dict(report.document(), finished=report.finished(7)[:-31:-1], phone_link=phone and phone.for_page())
+        rows = report.finished(7)
+        now = dict(report.document(rows), finished=rows[:-31:-1], phone_link=phone and phone.for_page())
         return 200, json.dumps(now).encode(), "application/json"
 
     def _act(self):

@@ -2,13 +2,11 @@
 import os
 import subprocess
 import unittest
+from unittest import mock
 
-from helpers import OwnFolder, python
+from helpers import NOTE, SLEEP, OwnFolder, python
 
 from studiolock import board, process, store, tickets
-
-SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
-NOTE = "import sys; open(sys.argv[1], 'a').write('x')"
 
 
 class Files(OwnFolder):
@@ -70,10 +68,26 @@ class Whom(OwnFolder):
         process.stop(another)
         self.assertEqual(child.wait(20), 0)
 
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "how Linux answers")
+    def test_a_process_nobody_can_look_at_now_still_runs_but_is_never_touched(self):
+        me = board.identity(os.getpid())
+        for error, runs in ((OSError(24, "Too many open files"), True), (PermissionError(13, "no"), True),
+                            (FileNotFoundError(2, "no such file"), False), (ProcessLookupError(3, "no such process"), False)):
+            with mock.patch.object(process, "_linux_fields", side_effect=error), \
+                    mock.patch.object(os, "kill") as kill:
+                self.assertEqual(board.owner_lives(me), runs, error)
+                self.assertEqual(process.pause({me["pid"]: me["pid_start"]}), {})
+                kill.assert_not_called()
+
+    def test_a_start_up_that_can_not_be_read_is_not_another_one(self):
+        entry = dict(board.identity(os.getpid()), boot="this start-up")
+        with mock.patch.object(board, "boot", return_value=None):
+            self.assertTrue(board.owner_lives(entry))
+
     def test_a_second_runner_of_a_ticket_runs_nothing(self):
         """Whatever went wrong before: the job runs for whoever makes the "once" file, and for nobody after."""
         from studiolock import jobs
-        command = python(NOTE, self.path("ran"))
+        command = python(NOTE, self.path("ran"), "x")
         store.write_json(self.path("tickets", "t0123abcd.json"), {"id": "t0123abcd", "state": "waiting", "cwd": self.home,
                          "created": store.now_text(), "ask": jobs.ask_for("x", "job", [], command, "ticket")})
         os.close(store.create(self.path("tickets", "t0123abcd.once")))

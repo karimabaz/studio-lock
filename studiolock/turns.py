@@ -42,8 +42,8 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
 
 def due():
     """Is it a second since anyone read the computer? A cheap look before taking the lock."""
-    last = store.read_json(store.path("computer.json"))
-    return not isinstance(last, list) or not last or not 0 <= time.time() - last[-1]["time"] < LOOK_SECONDS
+    last = last_readings()
+    return not last or not 0 <= time.time() - last[-1]["time"] < LOOK_SECONDS
 
 
 def _signature(now):
@@ -60,8 +60,7 @@ def _tell_lost(hold):
 
 def _read_computer(now):
     """(the readings of the last seconds, oldest first, and whether this call made a new one)."""
-    kept = store.read_json(store.path("computer.json"))
-    kept = [one for one in kept if 0 <= time.time() - one["time"] < READINGS_KEPT_SECONDS] if isinstance(kept, list) else []
+    kept = [one for one in last_readings() if 0 <= time.time() - one["time"] < READINGS_KEPT_SECONDS]
     if kept and time.time() - kept[-1]["time"] < LOOK_SECONDS:
         return kept, False
     everything, before = process.table(), kept[-1] if kept else None
@@ -99,7 +98,7 @@ def group_name(hold_id):
 
 
 def last_readings():
-    """The newest readings, for the page and `status`; empty when nobody took one lately."""
+    """The readings kept from the last seconds in which anyone looked, oldest first; empty when there are none."""
     kept = store.read_json(store.path("computer.json"))
     return kept if isinstance(kept, list) else []
 
@@ -137,25 +136,34 @@ def _start_or_wait(now, readings, ask):
 
 
 def _same_ask_before(now, ask):
-    return next((one for one in now["queue"] if one.get("key") == ask["key"] and one["resources"] == ask["resources"] and
-                 one.get("engine") == ENGINE and not board.owner_lives(one)), None)
+    """The place in line of the same job that asked before and went away, the earliest one."""
+    return next((one for one in _in_line(now) if one.get("key") == ask["key"] and one["resources"] == ask["resources"] and
+                 not board.owner_lives(one)), None)
+
+
+def _in_line(now):
+    """All asks of this version in the order they start. It is the same order for everyone who looks, also when two asks have
+    the same time (Windows' clock may stand still for 15 ms): else each could see the other first, for good."""
+    return sorted((ask for ask in now["queue"] if ask.get("engine") == ENGINE), key=lambda ask: (ask["at"], ask["id"]))
 
 
 def waiting(now):
     """The asks somebody waits for, in the order they start."""
-    return sorted((ask for ask in now["queue"] if ask.get("engine") == ENGINE and board.owner_lives(ask)),
-                  key=lambda ask: ask["at"])
+    return [ask for ask in _in_line(now) if board.owner_lives(ask)]
 
 
 def move(ask_id, before_id):
     """Put one waiting job just before another. Only the person does this. False when one of them isn't waiting any more."""
     with board.locked():
         now = board.load()
-        line = waiting(now)
+        line = _in_line(now)
         mine, before = (next((ask for ask in line if ask["id"] == name), None) for name in (ask_id, before_id))
         if mine and before and mine is not before:
-            earlier = [ask["at"] for ask in line if ask["at"] < before["at"] and ask is not mine]
-            mine["at"] = (earlier[-1] + before["at"]) / 2 if earlier else before["at"] - 1
+            first = line[0]["at"]
+            line.remove(mine)
+            line.insert(line.index(before), mine)
+            for place, ask in enumerate(line):          # new times, a millisecond apart, all before anyone who comes later
+                ask["at"] = first + 0.001 * (place - len(line))
             board.save(now)
         return bool(mine and before)
 

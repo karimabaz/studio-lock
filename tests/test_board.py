@@ -8,12 +8,9 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import ROOT, OwnFolder, python
+from helpers import NOTE, ROOT, SLEEP, OwnFolder, python
 
 from studiolock import board, cli, jobs, person, process, store
-
-NOTE = "import sys; open(sys.argv[1], 'a').write('x')"
-SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 
 
 class Lock(OwnFolder):
@@ -90,6 +87,15 @@ class Damage(OwnFolder):
             self.assertEqual(self.sl("run", "phone", "--wait", 0, "--", *python("pass"))[0], 75)
             self.assertEqual(len(self.board()["holds"]), 1)
 
+    def test_a_board_that_can_not_be_read_now_is_not_damaged(self):
+        self.write(holds=[dict(board.identity(os.getpid()), id="x", owner="x", job="x")])
+        with mock.patch.object(store, "read_text", side_effect=OSError(24, "Too many open files")):
+            with self.assertRaises(board.BoardError) as raised:
+                board.load()
+        self.assertEqual(raised.exception.kind, "disk")
+        self.assertEqual([name for name in os.listdir(self.home) if "damaged" in name], [])
+        self.assertEqual(len(board.load()["holds"]), 1)
+
     def test_the_copy_is_on_the_disk_before_the_board_changes(self):
         done, fsync, replace = [], os.fsync, os.replace
         with mock.patch.object(os, "fsync", lambda number: done.append("on disk") or fsync(number)), \
@@ -111,7 +117,7 @@ class Refused(OwnFolder):
     def command(self, error, words=("run", "--")):
         out = io.StringIO()
         with mock.patch.object(store, "create", side_effect=error), contextlib.redirect_stdout(out):
-            code = cli.main(list(words) + (python(NOTE, self.path("ran")) if "--" in words else []))
+            code = cli.main(list(words) + (python(NOTE, self.path("ran"), "x") if "--" in words else []))
         self.assertFalse(os.path.exists(self.path("ran")))
         return code, out.getvalue()
 

@@ -36,9 +36,7 @@ def _inside(address, networks):
 def own_networks():
     """The networks whose addresses are answered: private ones, this computer itself, Tailscale's when it runs here, and up
     to 16 the person added, each of them private too. A public one is never among them."""
-    about = store.config().get("phone")
-    texts = about.get("networks") if isinstance(about, dict) else None
-    added = []
+    texts, added = store.config("phone").get("networks"), []
     for text in texts if isinstance(texts, list) else []:
         try:
             network = ipaddress.ip_network(str(text), strict=False)
