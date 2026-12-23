@@ -308,7 +308,7 @@ def observed(words):
     """_sl WORDS: the real program; it also writes down every living process that Studio Lock calls gone, every tie for a place
     in line and every moment the board gives one thing to two. SOAK_AT: begin at that very moment, together with others."""
     sys.path.insert(0, ROOT)
-    from studiolock import __main__, board, process, tickets, turns
+    from studiolock import __main__, board, process, rules, tickets, turns
     log = os.path.join(os.environ["SOAK_FOLDER"], "ev", "observer.%d.jsonl" % os.getpid())
 
     def write(what, **facts):
@@ -361,6 +361,17 @@ def observed(words):
         return found
     process.is_running, board.save, turns._same_ask_before = watched_is_running, watched_save, watched_same
     board.locked = watched_locked
+    decide = rules.last_resort
+
+    def watched_last_resort(running, readings, *more):
+        """Each fresh reading of the computer, and what Studio Lock made of it."""
+        act = decide(running, readings, *more)
+        write("reading", free=[round(one["free"], 3) for one in readings[-4:]],
+              commit_left=[one["commit_left"] and round(one["commit_left"], 3) for one in readings[-4:]], act=act, more=more,
+              jobs={one["id"]: dict(grew=round(one["grew"], 3), used=round(one.get("used", 0), 2), paused=one["paused"])
+                    for one in running})
+        return act
+    rules.last_resort = watched_last_resort
     atexit.register(lambda: write("looks", **looks))
     tickets.RUNNER = [PY, ME, "_sl"]
     at = float(os.environ.pop("SOAK_AT", "0"))
@@ -544,6 +555,8 @@ def mem_command(job, folder):
 
 def overload(options, lock=True):
     bench = Bench("overload" if lock else "nolock")
+    if options.observe:
+        bench.program = [PY, ME, "_sl"]
     if options.program:                                 # the full version: no page of this kind, other words in its history
         bench.program, bench.other = [PY, os.path.abspath(options.program)], options.program
     total, chance = options.total or memory()["total"], random.Random(options.seed)
@@ -646,6 +659,14 @@ def one_round(bench, jobs, number, lock, total):
                            code=a["returned"], reasons=a["reasons"][:12]) for j, a in asked.items()})
     r["clock"] = time.time() - now()                    # the history's times against these
     r["pause_times"] = [(h["time"], h["kind"], h.get("job")) for h in paused + resumed]
+    seen = [e for e in events if e["what"] == "reading"]
+    acts, names = [e for e in seen if e["act"]], {h.get("hold"): h.get("job") for h in history}
+    r["readings"], r["slowest_reading_gap"] = len(seen), max([round(b["t"] - a["t"], 1) for a, b in zip(seen, seen[1:])] or [0])
+    first = min([e["t"] for e in starts.values()] or [begun])
+    for e in acts:
+        print("  at %5.1f s  %-6s %-22s free %s  commit left %s  growing %s" % (
+            e["t"] - first, e["act"][0], ",".join(str(names.get(i, i)) for i in e["act"][1]), e["free"], e["commit_left"],
+            {names.get(i, i): (j["used"], j["grew"]) for i, j in e["jobs"].items() if j["grew"] > 0.01}))
     print("\n== round %d ==" % number)
     print(json.dumps({k: v for k, v in r.items() if k != "each"}, indent=1))
     for job, one in sorted(r["each"].items(), key=lambda x: x[1]["waited"] or 1e9):
@@ -1118,6 +1139,7 @@ if __name__ == "__main__":
     top.add_argument("--ballast", type=float, default=0.0)
     top.add_argument("--seed", type=int, default=1)
     top.add_argument("--program", help="overload: another version of studio_lock.py to test in place of this one")
+    top.add_argument("--observe", action="store_true", help="overload: write down each reading Studio Lock takes and acts on")
     top.add_argument("--rounds", type=int, default=2)
     top.add_argument("--total", type=float, help="pretend the machine has this many GB (to try this script itself)")
     top.add_argument("--surprise", type=int, default=0, metavar="N", help="the N biggest jobs were measured as small before")

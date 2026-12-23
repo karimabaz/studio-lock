@@ -4,32 +4,33 @@ on:
     branches: [claude/small-soak]
 permissions:
   contents: read
+env:
+  CODE: f144209                           # the commit under test: its studiolock/ and studio_lock.py
 jobs:
   soak:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        what:                             # one hard case, this version against the full one, three machines each
-          - {name: surprise-small-1, run: "overload --surprise 5 --seed 3 --rounds 1"}
-          - {name: surprise-small-2, run: "overload --surprise 5 --seed 3 --rounds 1"}
-          - {name: surprise-small-3, run: "overload --surprise 5 --seed 3 --rounds 1"}
-          - {name: surprise-full-1, full: yes, run: "overload --surprise 5 --seed 3 --rounds 1 --program full/studio_lock.py"}
-          - {name: surprise-full-2, full: yes, run: "overload --surprise 5 --seed 3 --rounds 1 --program full/studio_lock.py"}
-          - {name: surprise-full-3, full: yes, run: "overload --surprise 5 --seed 3 --rounds 1 --program full/studio_lock.py"}
-        include:
-          - {os: macos-latest, what: {name: clash-plain, run: "clash --plain --seed 2"}}
-          - {os: macos-latest, what: {name: overload, run: "overload"}}
+        what:
+          - {name: clash-1, run: "clash"}
+          - {name: clash-2, run: "clash --seed 3"}
+          - {name: clash-3, run: "clash --seed 4"}
+          - {name: clash-plain-1, run: "clash --plain --seed 2"}
+          - {name: clash-plain-2, run: "clash --plain --seed 2"}
+          - {name: clash-plain-3, run: "clash --plain --seed 5"}
     name: ${{ matrix.os }} ${{ matrix.what.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with: {persist-credentials: false}
+        with: {persist-credentials: false, fetch-depth: 0}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
+      - run: git rm -rq studiolock && git checkout $CODE -- studiolock studio_lock.py && python studio_lock.py --version
+        shell: bash
       - if: matrix.what.full
-        run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc && mkdir full && git show FETCH_HEAD:studio_lock.py > full/studio_lock.py
+        run: mkdir full && git show origin/claude/full-v4-on-the-pc:studio_lock.py > full/studio_lock.py
         shell: bash
       - run: python -u soak/soak.py ${{ matrix.what.run }}
         env: {SOAK_OUT: soak-out}
