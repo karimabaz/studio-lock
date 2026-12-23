@@ -616,9 +616,11 @@ class WhatAPhoneMayDo(Phones):
                 self.assertEqual((said["error"], said["how"]), ("loosen", "studio_lock mode " + mode))
             for mode in ("glass", None, ["paused"], "PAUSED"):
                 self.assertEqual(connection.ask("mode", mode=mode)["error"], "bad_request")
+            self.assertIsNone(report.document()["lockdown"])
             self.assertEqual(connection.ask("mode", mode="paused", until="2020-01-01", hours=0.001)["mode"]["until"], None)
             self.assertEqual(person.switch()["mode"], "paused")
-            person.break_glass()
+            person.break_glass()                        # said in the report as the full version says it
+            self.assertLess(store.seconds_since(report.document()["lockdown"]["since"]), 10)
             self.assertEqual(connection.ask("mode", mode="using")["error"], "lockdown")
             self.assertEqual(connection.ask("mode", mode="normal")["error"], "lockdown")
             self.assertTrue(connection.ask("mode", mode="paused")["ok"])

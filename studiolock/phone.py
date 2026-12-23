@@ -19,10 +19,10 @@ def start_host():
     return None if phone_server.why_not() else phone_server.Host().start()
 
 
-def _new_code(port=None, addresses=None):
+def _new_code(addresses, port=None):
     """Open a code; the person agreed. Returns (its id, its QR code)."""
     code = phone_state.open_code(port)
-    link = phone_state.code_link(code, report.identity(), addresses or phone_network.addresses())
+    link = phone_state.code_link(code, report.identity(), addresses)
     return code, phone_qr.code(link.encode())
 
 
@@ -53,7 +53,7 @@ def page_asks(asked, agrees):
         phone_state.turn(True)
     else:
         agrees("pair", number % 10000)
-        code, squares = _new_code()
+        code, squares = _new_code(phone_network.addresses())
         return {"said": "", "code": code, "squares": squares}
     return {"said": ""}
 
@@ -122,18 +122,19 @@ def _pair(options, say, agrees):
     """Show a code, say which phone used it, and go on answering until Ctrl+C."""
     if options.port is not None and not 1024 <= options.port <= 65535:
         raise ValueError("--port takes a number from 1024 to 65535")
-    addresses = [str(ipaddress.ip_address(text)) for text in options.host or []]
+    addresses = [str(ipaddress.ip_address(text)) for text in options.host or []] or phone_network.addresses()
     number, before = secrets.randbelow(9000) + 1000, {phone["id"] for phone in phone_state.load()["devices"]}
     say("say Yes on your screen only if the box there shows the number %d." % number)
     if not agrees("pair", number):
         return 1
-    code, squares = _new_code(options.port, addresses)
+    code, squares = _new_code(addresses, options.port)
 
     def new_phone():
         return next((phone for phone in phone_state.load()["devices"] if phone["id"] not in before), None)
     try:
         with _answering(say):
-            print("%s\n%s It works once, for 10 minutes." % (phone_qr.text(squares), SCAN), flush=True)
+            print("%s\n%s It works once, for 10 minutes.\nIt has this computer's addresses: %s. `--host ADDRESS` puts another one "
+                  "in." % (phone_qr.text(squares), SCAN, ", ".join(addresses) or "none was found"), flush=True)
             _wait_until(lambda: new_phone() or (phone_state.load()["pairing"] or {}).get("id") != code)
             phone = new_phone()
             if not phone:

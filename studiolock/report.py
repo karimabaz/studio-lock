@@ -31,7 +31,8 @@ def document(rows=None):
         "live": {"cpu_percent": _rounded(latest["processor"]), "free_memory_gb": _rounded(latest["free"]),
                  "gpu_percent": None, "commit_gb": _rounded(latest["committed"]),
                  "commit_limit_gb": _rounded(latest["limit"])},
-        "mode": dict(switch, mode="paused") if switch["mode"] == "glass" else switch, "lockdown": switch["mode"] == "glass",
+        "mode": dict(switch, mode="paused") if switch["mode"] == "glass" else switch,
+        "lockdown": {"since": switch["set"] or ""} if switch["mode"] == "glass" else None,
         "running": [_running(hold, latest) for hold in now["holds"]],
         "waiting": [dict(_job(ask, "since"), position=place + 1, name=ask["id"], why=ask.get("why"))
                     for place, ask in enumerate(turns.waiting(now))],
