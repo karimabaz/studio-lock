@@ -1,6 +1,7 @@
 """The board's file and its lock: damage, links, leftovers of a crash, and folders that may not be written."""
 import contextlib
 import io
+import json
 import os
 import subprocess
 import time
@@ -9,7 +10,7 @@ from unittest import mock
 
 from helpers import ROOT, OwnFolder, python
 
-from studiolock import board, cli, jobs, process, store
+from studiolock import board, cli, jobs, person, process, store
 
 NOTE = "import sys; open(sys.argv[1], 'a').write('x')"
 SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
@@ -63,6 +64,38 @@ class Lock(OwnFolder):
         writers = [subprocess.Popen(python(code, ROOT, name)) for name in "abcd"]
         self.assertEqual([writer.wait(60) for writer in writers], [0] * 4)
         self.assertEqual(len(self.board()["down"]), 40)
+
+
+class Damage(OwnFolder):
+    def write(self, holds=(), queue=()):
+        with open(self.path("board.json"), "w") as file:
+            json.dump({"version": 3, "holds": list(holds), "queue": list(queue), "down": {}}, file)
+
+    def test_a_booking_without_an_id_is_damage_and_reset_board_mends_it(self):
+        self.write(holds=[{"owner": "x", "job": "x"}])
+        code, out = self.sl("run", "--", *python("pass"))
+        self.assertEqual(code, 75)
+        self.assertIn("is damaged, so nothing starts", out)
+        with mock.patch.object(person, "says_yes", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(cli.main(["reset-board"]))
+        self.assertTrue(any(".damaged-" in name for name in os.listdir(self.home)))
+        self.assertEqual(self.sl("run", "--", *python("pass"))[0], 0)
+
+    def test_a_damaged_board_is_replaced_by_the_copy_of_the_last_change(self):
+        self.popen("run", "phone", "--", *python(SLEEP, 30))
+        self.until(lambda: any(hold.get("job_pid") for hold in self.board()["holds"]))
+        for text in ("", "{", "\0" * 500, "[]"):
+            with board.locked(), open(self.path("board.json"), "w") as file:
+                file.write(text)
+            self.assertEqual(self.sl("run", "phone", "--wait", 0, "--", *python("pass"))[0], 75)
+            self.assertEqual(len(self.board()["holds"]), 1)
+
+    def test_an_older_versions_waiting_job_without_an_id_is_no_trouble(self):
+        """Studio Lock 3 and the full version 4 give an id to what runs, never to what waits."""
+        self.write(queue=[{"owner": "x", "job": "x", "since": store.now_text(), "seen": store.now_text(), "resources": []}])
+        for words in (("run", "--", *python("pass")), ("status",), ("start", "--", *python("pass"))):
+            self.assertEqual(self.sl(*words)[0], 0, words)
+        self.assertEqual([ask["owner"] for ask in self.board()["queue"]], ["x"])
 
 
 class Refused(OwnFolder):

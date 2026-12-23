@@ -198,6 +198,8 @@ def _read(file_path):
     for name, kind in (("holds", list), ("queue", list), ("down", dict)):
         if not isinstance(board.setdefault(name, kind()), kind):
             return None
+    if not all(isinstance(hold, dict) and isinstance(hold.get("id"), str) for hold in board["holds"]):
+        return None                                     # (what older versions have waiting carries no id, and needs none)
     for entry in board["holds"] + board["queue"]:
         if not isinstance(entry, dict) or not isinstance(entry.setdefault("resources", []), list) or \
                 not isinstance(entry.get("mem_gb") or 0, (int, float)):

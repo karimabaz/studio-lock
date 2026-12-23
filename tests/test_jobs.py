@@ -136,7 +136,7 @@ class Inside(OwnFolder):
         run = self.popen("run", "phone", "--", *python(waits_then_asks, *inner))
         self.until(lambda: self.board()["holds"])
         person.set_switch("paused")
-        self.until(lambda: run.poll() is not None, 20, "it stayed paused")
+        self.assertEqual(run.wait(30), 0)
         self.assertEqual(self.sl("run", "--wait", 0, "--", *python("pass"))[0], 75)
 
 

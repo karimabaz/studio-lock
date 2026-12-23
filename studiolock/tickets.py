@@ -128,7 +128,7 @@ def _wait(ticket, ask):
 def _left_line(ticket, ask, state, why):
     with contextlib.suppress(board.BoardError), board.locked():
         now = board.load()
-        now["queue"] = [one for one in now["queue"] if one["id"] != ask["id"]]
+        now["queue"] = [one for one in now["queue"] if one.get("id") != ask["id"]]
         board.save(now)
     ticket.update(state=state, ended=store.now_text(), why=why)
     _save(ticket)

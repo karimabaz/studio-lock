@@ -111,10 +111,10 @@ def _start_or_wait(now, readings, ask):
     ended: its ask leaves the line."""
     claimed = ask.get("for_process")
     if claimed and not process.is_running(claimed["pid"], claimed["pid_start"]):
-        now["queue"] = [one for one in now["queue"] if one["id"] != ask["id"]]
+        now["queue"] = [one for one in now["queue"] if one.get("id") != ask["id"]]
         board.save(now)
         raise ValueError("process %d has ended, so nothing was booked for it" % claimed["pid"])
-    before = next((one for one in now["queue"] if one["id"] == ask["id"]), None) or _same_ask_before(now, ask)
+    before = next((one for one in now["queue"] if one.get("id") == ask["id"]), None) or _same_ask_before(now, ask)
     if before:                                          # it asked before: the same place in line, and nothing else of then
         ask.update({name: before[name] for name in ("since", "at", "room_since", "seen") if name in before})
         now["queue"].remove(before)
