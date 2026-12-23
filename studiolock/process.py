@@ -5,6 +5,7 @@ action here takes the id together with the time that process started. Knows noth
 """
 import contextlib
 import ctypes
+import errno
 import os
 import signal
 import struct
@@ -55,10 +56,7 @@ def _look(pid):
         if WINDOWS:
             return windows.start_time(pid)
         if MAC:
-            started = _mac_start_time(pid)
-            if started is None:
-                os.kill(pid, 0)                         # not a signal, only the question whether it is there
-            return started
+            return _mac_start_time(pid)
         fields = _linux_fields(pid)
         return GONE if fields[0] == "Z" else int(fields[19])        # Z: ended, only not collected yet
     except (FileNotFoundError, ProcessLookupError, TypeError):
@@ -73,13 +71,36 @@ def _linux_fields(pid):
         return file.read().rsplit(b")", 1)[1].decode("ascii").split()
 
 
+def _mac_info(pid, kind, size):
+    """What the Mac's own process library says of a process, as bytes; None when it isn't allowed to say. Raises
+    ProcessLookupError when there is none, or it has ended and is only not collected yet."""
+    info = ctypes.create_string_buffer(size)
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    if library.proc_pidinfo(pid, kind, ctypes.c_uint64(0), info, size) == size:
+        return info.raw
+    if ctypes.get_errno() == errno.ESRCH:
+        raise ProcessLookupError(pid)
+    return None
+
+
 def _mac_start_time(pid):
-    """Microseconds, from the system's own process library."""
-    info = ctypes.create_string_buffer(136)             # struct proc_bsdinfo; its last two numbers are the start time
-    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, 136) != 136:
+    info = _mac_info(pid, 3, 136)                       # struct proc_bsdinfo; its last two numbers are the start time
+    if info is None:
         return None
-    seconds, micro = struct.unpack_from("<QQ", info.raw, 120)
+    seconds, micro = struct.unpack_from("<QQ", info, 120)
     return seconds * 1000000 + micro
+
+
+def _mac_table():
+    library = ctypes.CDLL("/usr/lib/libproc.dylib")
+    pids, found = (ctypes.c_int * (library.proc_listallpids(None, 0) + 100))(), {}
+    for pid in pids[:library.proc_listallpids(pids, ctypes.sizeof(pids))]:
+        with contextlib.suppress(ProcessLookupError):
+            short = _mac_info(pid, 13, 64)              # struct proc_bsdshortinfo, of everyone's processes: id, parent
+            task = _mac_info(pid, 4, 96)                # struct proc_taskinfo, only of one's own: all memory, that in use
+            if short:
+                found[pid] = (struct.unpack_from("<I", short, 4)[0], struct.unpack_from("<Q", task, 8)[0] / GB if task else 0.0)
+    return found
 
 
 # ---------------------------------------------------------------- everything a job started
@@ -90,11 +111,8 @@ def table():
         if WINDOWS:
             return {pid: (parent, None) for pid, parent in windows.parents().items()}
         if MAC:
-            out = subprocess.run(["/bin/ps", "-Ao", "pid=,ppid=,rss="], stdout=subprocess.PIPE,
-                                 stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).stdout
-            rows = [line.split() for line in out.decode("ascii", "replace").splitlines()]
-            return {int(pid): (int(parent), int(kb) / 2.0 ** 20) for pid, parent, kb in rows}
-    except (OSError, ValueError, subprocess.SubprocessError):
+            return _mac_table()
+    except OSError:
         return {}
     page, found = os.sysconf("SC_PAGE_SIZE") / GB, {}
     for name in os.listdir("/proc"):

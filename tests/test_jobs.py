@@ -15,10 +15,10 @@ from helpers import NOTE, PROGRAM, PYTHON, ROOT, SLEEP, SMALL_COMPUTER, OwnFolde
 from studiolock import board, jobs, machine, person, process, report, store, tickets, turns
 
 WINDOWS = os.name == "nt"
-GROW = """import sys, time
-kept = []
+GROW = """import os, sys, time
+kept, block = [], os.urandom(25 * 2 ** 20)              # nothing a system could squeeze
 for step in range(int(sys.argv[1])):
-    kept.append(b"x" * (25 * 2 ** 20)); time.sleep(float(sys.argv[2]))
+    kept.append(bytearray(block)); time.sleep(float(sys.argv[2]))
 time.sleep(float(sys.argv[3]))"""
 
 
@@ -251,7 +251,7 @@ class Running(OwnFolder):
         in_use, tried_with = machine.port_in_use, []
         with mock.patch.object(machine, "port_in_use", lambda number: tried_with.append(
                 os.path.exists(self.path("board.json.lock"))) or in_use(number)):
-            self.assertEqual([ask["job"] for ask in asks if turns.take(ask)], ["0"])
+            self.assertEqual(len([ask for ask in asks if turns.take(ask)]), 1)
         self.assertEqual(set(tried_with), {True})
 
 

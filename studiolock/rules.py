@@ -12,6 +12,7 @@ UNMEASURED_GB = 3.0             # a job that was never measured counts as this m
 UNMEASURED_SHARE = 0.125        # or as this share of the computer's memory where that is less,
 UNMEASURED_LEAST_GB = 0.5       # but never as less than this
 YOUNG_SECONDS = 60              # for its first minute, what a job hasn't used yet is kept back for it
+OVER_READINGS = 10              # for one over its size and still growing, what it takes in this many readings more
 COMMIT_FULL = 0.92              # Windows: no new starts above this share of the commit limit
 PASS_SECONDS = 30 * 60          # smaller jobs may start before one that doesn't fit, until it has waited this long for room
 USING_GB = 4.0                  # while the person says "I'm using it", only jobs up to this size start
@@ -49,6 +50,8 @@ def fits(size_gb, free_gb, cushion_gb):
 
 def kept_back(job):
     """GB a running job is still expected to take, which free memory doesn't show yet."""
+    if job["used"] > job["size"] and job["grew"] > GROWING_GB:          # nobody knows its end: at most as much again
+        return min(OVER_READINGS * job["grew"], job["used"])
     young = job["age"] < YOUNG_SECONDS or job["paused"]
     return max(0.0, job["size"] - job["used"]) if young else 0.0
 
@@ -61,7 +64,7 @@ def decide(line, running, machine, taken, person="normal"):
 
     line      jobs in order: {id, title, names, size, inside, card, waited}; inside: part of a job that already runs;
               waited: seconds since it first waited for room (0 if it hasn't)
-    running   jobs: {id, size, used, age, paused, card, card_used}
+    running   jobs: {id, size, used, grew (GB from one reading to the next), age, paused, card, card_used}
     machine   {free, cushion, committed, limit, card: {free, total}}; free, limit and card may be None
     taken     named things nobody can have now, and why: {name: "in use by ..." or "down: ..."}
     person    "normal", "using", "paused" or "glass" (broken)
@@ -84,7 +87,7 @@ def decide(line, running, machine, taken, person="normal"):
         if not why:
             taken.update({name: "in use by a job that starts now" for name in job["names"]})
             if not job["inside"]:
-                running.append(dict(job, used=0.0, age=0.0, paused=False, card_used=0.0))
+                running.append(dict(job, used=0.0, grew=0.0, age=0.0, paused=False, card_used=0.0))
     return answers
 
 
@@ -123,7 +126,7 @@ def _memory_short(job, running, machine):
     kept = sum(kept_back(other) for other in running)
     if fits(kept + job["size"], machine["free"], machine["cushion"]):
         return None
-    young = "%.1f GB of it is kept for jobs that just started and " % kept if kept >= 0.05 else ""
+    young = "%.1f GB of it is kept for jobs that run already and " % kept if kept >= 0.05 else ""
     return "Needs %.1f GB of memory. %.1f GB is free, but %s%.0f GB always stays free" % (
         job["size"], machine["free"], young, machine["cushion"])
 
@@ -161,7 +164,7 @@ def short_and_enough(total_gb):
 def last_resort(running, readings, total_gb):
     """What to do when memory runs out all the same: ("pause", ids), ("resume", ids) or None.
 
-    running   jobs Studio Lock started: {id, started, grew (GB from one reading to the next), paused, paused_for (seconds)}
+    running   jobs Studio Lock started: {id, started, grew, paused, paused_for (seconds)}
     readings  the last readings, oldest first: {free, commit_left}; commit_left is None where there is no commit limit
     total_gb  all the computer's memory
 

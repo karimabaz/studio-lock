@@ -1,12 +1,14 @@
 """What the files give away, whom Studio Lock touches, and that it never writes through a link. One test for each promise."""
 import os
+import re
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
 from helpers import NOTE, SLEEP, OwnFolder, python
 
-from studiolock import board, process, store, tickets
+from studiolock import board, machine, process, store, tickets
 
 
 class Files(OwnFolder):
@@ -60,6 +62,25 @@ class Files(OwnFolder):
 
 
 class Whom(OwnFolder):
+    def test_a_process_that_ended_is_gone_though_nobody_collected_it(self):
+        child = self.popen("--version")
+        started = process.start_time(child.pid)
+        self.assertTrue(process.is_running(child.pid, started))
+        self.until(lambda: not process.is_running(child.pid, started))
+        self.assertIsNone(child.returncode)
+
+    @unittest.skipUnless(sys.platform == "darwin", "how a Mac answers")
+    def test_the_mac_says_the_same_as_its_own_tools(self):
+        parent, kb = map(int, subprocess.check_output(["/bin/ps", "-o", "ppid=,rss=", "-p", str(os.getpid())]).split())
+        table, memory = process.table(), machine.memory()
+        self.assertEqual(table[os.getpid()][0], parent)
+        self.assertAlmostEqual(table[os.getpid()][1], kb / 2 ** 20, delta=0.02)
+        self.assertIn(1, table)                         # the system's own processes too
+        text = subprocess.check_output(["/usr/bin/vm_stat"]).decode()
+        page, *pages = [int(re.search(words + r"\D*(\d+)", text).group(1)) for words in
+                        ("page size of", "Pages free", "Pages inactive", "Pages speculative")]
+        self.assertAlmostEqual(memory["free"], page * sum(pages) / 2 ** 30, delta=0.3)
+        self.assertEqual(memory["total"], int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) / 2 ** 30)
     def test_only_the_very_process_is_paused_or_stopped(self):
         child = subprocess.Popen(python(SLEEP, 1))
         self.started.append(child)

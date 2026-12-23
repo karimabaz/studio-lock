@@ -241,7 +241,7 @@ def decide(now, readings, ports_in_use=None):
     line = [{"id": ask["id"], "title": "%s (%s)" % (ask["job"], ask["owner"]), "names": ask["resources"],
              "size": ask["mem_gb"], "inside": bool(ask.get("inside")), "card": ask.get("card"),
              "waited": max(0.0, time.time() - ask.get("room_since", 1e12))} for ask in asks]
-    running = [_as_rules_see(hold, latest) for hold in now["holds"] if not hold.get("inside") and hold.get("via") != "claim"]
+    running = [_as_rules_see(hold, readings) for hold in now["holds"] if not hold.get("inside") and hold.get("via") != "claim"]
     computer = {"free": latest["free"], "committed": latest["committed"], "limit": latest["limit"],
                 "cushion": rules.cushion(latest["total"] or 0), "card": _card(latest)}
     return rules.decide(line, running, computer, _taken(now, ports_in_use), person.switch()["mode"])
@@ -268,12 +268,14 @@ def _ports_in_use(now):
     return found
 
 
-def _as_rules_see(hold, latest):
+def _as_rules_see(hold, readings):
     """A booking for the rules. One that another version made counts at what its job really uses, which free memory shows
     already: its size is a guess, and its pause is that version's own affair."""
-    ours = hold.get("engine") == ENGINE
+    ours, latest = hold.get("engine") == ENGINE, readings[-1]
+    used, before = latest["used"].get(hold["id"], 0.0), readings[0]["used"].get(hold["id"], 0.0)
     paused, size = (hold.get("paused"), hold.get("mem_gb")) if ours else (None, None)
-    return {"id": hold["id"], "size": float(size or 0), "used": latest["used"].get(hold["id"], 0.0),
+    return {"id": hold["id"], "size": float(size or 0), "used": used,
+            "grew": (used - before) / max(1, len(readings) - 1),            # memory comes in steps: seen over a few readings
             "age": store.seconds_since(hold.get("started")) or 0.0, "started": str(hold.get("started")),
             "paused": bool(paused), "paused_for": time.time() - paused["time"] if paused else 0.0,
             "card": hold.get("card"), "card_used": latest["card_used"].get(hold["id"], 0.0)}
@@ -287,11 +289,7 @@ def _last_resort(now, readings):
             not hold.get("inside")}
     if readings[-1]["free"] is None or not ours:
         return
-    earlier = readings[0]["used"]                       # memory comes in steps: growth is seen over three readings
-    running = []
-    for hold in ours.values():
-        seen = _as_rules_see(hold, readings[-1])
-        running.append(dict(seen, grew=(seen["used"] - earlier.get(hold["id"], 0.0)) / 3))
+    running = [_as_rules_see(hold, readings) for hold in ours.values()]
     history = [{"free": one["free"], "commit_left": one["limit"] - one["committed"] if one["limit"] else None}
                for one in readings]
     act = rules.last_resort(running, history, readings[-1]["total"] or 0)

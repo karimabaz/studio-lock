@@ -19,6 +19,25 @@ jobs:
         with:
           python-version: "3.12"
       - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc
+      - name: what Studio Lock adds to a job, beside beta.3
+        if: always()
+        shell: python
+        run: |
+          import os, statistics, subprocess, sys, tempfile, time
+          subprocess.run("git fetch -q --depth 1 origin claude/small-line && git worktree add -q ../beta3 FETCH_HEAD", shell=True, check=True)
+          job, seen = [sys.executable, "-S", "-c", "pass"], {}
+          ways = {"the job alone": job}
+          homes = {}
+          for name, folder in (("beta.3", "../beta3"), ("this commit", ".")):
+              ways[name] = [sys.executable, os.path.join(folder, "studio_lock.py"), "run", "--"] + job
+              homes[name] = tempfile.mkdtemp()
+          for turn in range(41):
+              for name, command in ways.items():
+                  begun = time.perf_counter()
+                  subprocess.run(command, check=True, env=dict(os.environ, STUDIO_LOCK_HOME=homes.get(name, "")))
+                  seen.setdefault(name, []).append(1000 * (time.perf_counter() - begun))
+          for name, times in seen.items():
+              print("%s: median %.0f ms, 90th %.0f ms" % (name, statistics.median(times), sorted(times)[36]))
       - run: python -m unittest discover -v -s tests
   mac:                                    # and one Mac, with what a reading costs there
     if: github.event_name == 'push' && github.ref == 'refs/heads/claude/small'
