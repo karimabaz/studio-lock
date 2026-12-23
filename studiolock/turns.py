@@ -258,7 +258,7 @@ def _last_resort(now, readings):
         running.append(dict(seen, grew=(seen["used"] - earlier.get(hold["id"], 0.0)) / 3))
     history = [{"free": one["free"], "commit_left": one["limit"] - one["committed"] if one["limit"] else None}
                for one in readings]
-    act = rules.last_resort(running, history, rules.cushion(readings[-1]["total"] or 0))
+    act = rules.last_resort(running, history, readings[-1]["total"] or 0)
     for hold_id in act[1] if act else []:
         (pause if act[0] == "pause" else resume)(now, ours[hold_id])
 

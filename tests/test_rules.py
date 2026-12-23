@@ -163,8 +163,16 @@ class Sizes(unittest.TestCase):
 
 
 class LastResort(unittest.TestCase):
-    def act(self, running, free, commit=(None, None, None)):
-        return rules.last_resort(running, [{"free": f, "commit_left": c} for f, c in zip(free, commit)], 6.0)
+    def act(self, running, free, commit=(None, None, None), total=55.65):
+        return rules.last_resort(running, [{"free": f, "commit_left": c} for f, c in zip(free, commit)], total)
+
+    def test_what_counts_as_short_and_as_enough_on_each_size_of_computer(self):
+        for total, short, enough in ((4, 0.6, 1.1), (8, 1.2, 1.7), (16, 1.5, 2.0), (32, 1.5, 2.0), (55.65, 1.5, 3.0),
+                                     (128, 2.0, 4.0)):
+            self.assertEqual([round(gb, 2) for gb in rules.short_and_enough(total)], [short, enough], total)
+        jobs = [runs("a", grew=0.3), runs("b", grew=0.1)]
+        self.assertEqual(self.act(jobs, (2, 1.7, 1.45), total=16), ("pause", ["a"]))
+        self.assertIsNone(self.act(jobs, (2, 1.7, 1.55), total=16))
 
     def test_it_pauses_growing_jobs_fastest_first_and_leaves_one(self):
         jobs = [runs("a", grew=0.5), runs("b", grew=0.9), runs("c", grew=0.0)]
@@ -192,9 +200,11 @@ class LastResort(unittest.TestCase):
 
     def test_it_resumes_the_oldest_when_memory_is_calm_or_two_minutes_passed_or_nothing_else_runs(self):
         held = [runs("new", paused=True, started=2), runs("old", paused=True, started=1)]
-        self.assertEqual(self.act(held + [runs("x")], (1, 3.2, 3.2)), ("resume", ["old"]))
+        self.assertEqual(self.act(held + [runs("x")], (3.1, 3.2, 3.2)), ("resume", ["old"]))
         self.assertIsNone(self.act(held + [runs("x")], (1, 2.5, 2.5)))
         self.assertIsNone(self.act(held + [runs("x")], (6, 5, 4)))
+        self.assertIsNone(self.act(held + [runs("x")], (6, 4, 4.1)))      # one small job ended while the others still grow
+        self.assertIsNone(self.act(held + [runs("x")], (9, 9, 9), (6, 4, 4.1)))
         self.assertEqual(self.act([dict(held[1], paused_for=121), runs("x")], (1, 1, 1)), ("resume", ["old"]))
         self.assertEqual(self.act(held, (1, 1, 1)), ("resume", ["old"]))
 
