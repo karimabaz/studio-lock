@@ -3,9 +3,11 @@ import contextlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -28,9 +30,10 @@ class OwnFolder(unittest.TestCase):
             if name.startswith("STUDIO_"):
                 del os.environ[name]
         os.environ["STUDIO_LOCK_HOME"] = self.home
-        self.started = []
+        self.started, self.pages = [], []
 
     def tearDown(self):
+        self.end_pages()
         for child in self.started:
             with contextlib.suppress(OSError):
                 child.kill()
@@ -41,6 +44,25 @@ class OwnFolder(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self.kept)
         shutil.rmtree(self.home, ignore_errors=True)
+
+    def serve_page(self):
+        """The page's server in this process, on a thread of its own. Returns the thread."""
+        from studiolock import page
+        self.pages.append(threading.Thread(target=page.serve, daemon=True))
+        self.pages[-1].start()
+        return self.pages[-1]
+
+    def end_pages(self):
+        """End them while their folder is still there: a server without its file ends at its next look."""
+        if not any(thread.is_alive() for thread in self.pages):
+            return
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            with open(self.path("page.json")) as file:
+                port = json.load(file)["port"]
+            os.remove(self.path("page.json"))
+            socket.create_connection(("127.0.0.1", port), 5).close()            # so that it looks now
+        for thread in self.pages:
+            thread.join(15)
 
     def path(self, *names):
         return os.path.join(self.home, *names)

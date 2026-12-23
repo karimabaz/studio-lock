@@ -127,11 +127,12 @@ def has_phones():
 
 def may_write():
     """May this program write here? An agent's sandbox may not, and a server started inside it could answer nobody."""
+    tried = file_path("may-write-" + secrets.token_hex(6))      # its own name each time: one left behind stands in nobody's way
     try:
-        os.close(store.create(file_path("may-write")))
+        os.close(store.create(tried))
     except OSError:
         return False
-    store.remove(file_path("may-write"))
+    store.remove(tried)
     return True
 
 

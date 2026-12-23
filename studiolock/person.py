@@ -107,6 +107,8 @@ def _read(file_path):
 def says_yes(question):
     """Ask in a box on the person's own screen, with No as the default. True only for a Yes; False for a No or no answer;
     None when there is no screen to ask on."""
+    if not has_screen():
+        return None
     try:
         if os.name == "nt":
             return _ask_windows(question)
@@ -115,14 +117,20 @@ def says_yes(question):
         return None
 
 
+def has_screen():
+    """Can a box of this program be seen? Not when a service or a remote shell started it, which stays so as long as it runs.
+    On Linux that is looked up for each question instead."""
+    if os.name == "nt":
+        import ctypes
+        session = ctypes.c_ulong()
+        return bool(ctypes.WinDLL("kernel32").ProcessIdToSessionId(os.getpid(), ctypes.byref(session)) and session.value)
+    return sys.platform != "darwin" or not os.environ.get("SSH_CONNECTION")
+
+
 def _ask_windows(question):
     import ctypes
     from ctypes import wintypes
-    user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
-    session = wintypes.DWORD()
-    if not kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)) or session.value == 0:
-        return None                                     # a service or a remote shell: no screen anyone sees
-    ask = user32.MessageBoxTimeoutW
+    ask = ctypes.WinDLL("user32").MessageBoxTimeoutW
     ask.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT, wintypes.WORD, wintypes.DWORD]
     yes_no, question_mark, second_is_default, on_top = 0x4, 0x20, 0x100, 0x40000
     answer = ask(None, question, "Studio Lock", yes_no | question_mark | second_is_default | on_top, 0,
@@ -135,8 +143,6 @@ MAC_BOX = ('on run argv\nset answer to display dialog (item 1 of argv) with titl
 
 
 def _ask_mac(question):
-    if os.environ.get("SSH_CONNECTION"):
-        return None
     done = _run(["/usr/bin/osascript", "-e", MAC_BOX, question])
     return done.stdout.strip() == b"Yes" if done.returncode == 0 else None
 

@@ -31,13 +31,14 @@ QUIET_AFTER_NO_SECONDS = 60
 
 def address():
     """The page's address, with its key; the server is started when it isn't running."""
-    said = serving.running()
+    on_screen = person.has_screen()                     # then the page's questions have to be seen too
+    said = serving.running(on_screen=on_screen)
     if not said:
         serving.start()
         until = time.monotonic() + 20
         while not said and time.monotonic() < until:
             time.sleep(0.1)
-            said = serving.running()
+            said = serving.running(on_screen=on_screen)
     if not said:
         raise ValueError("the page didn't start")
     return "http://127.0.0.1:%d/#%s" % (said["port"], said["key"])
@@ -59,10 +60,10 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 def serve():
-    """The server's whole life. One that can answer phones takes the place of one that can't."""
+    """The server's whole life. One that can answer phones, or show the person a question, takes the place of one that can't."""
     can = bool(phone) and not phone_server.why_not()
     with board.locked(lock=store.path("page.lock")):    # two starts at the same moment
-        if serving.running(for_phones=can):
+        if serving.running(for_phones=can, on_screen=person.has_screen()):
             return
         server = _new_server(can)
     phones = phone_server.Host().start() if can else None
@@ -80,7 +81,8 @@ def _stays(server, phones):
     """Someone looked lately, and neither another server nor another version has taken over. A paired phone may look at any
     moment, so as long as there is one the half hour doesn't begin."""
     said = store.read_json(store.path("page.json"))
-    if serving.is_replaced(serving.ROOT) or isinstance(said, dict) and said.get("key") != server.key:
+    if serving.is_replaced(serving.ROOT) or isinstance(said, dict) and said.get("key") != server.key or \
+            not os.path.lexists(store.path("page.json")):       # nobody finds it any more
         return False
     if phones and phones.is_wanted():
         server.used = time.monotonic()
@@ -94,7 +96,7 @@ def _new_server(phones=False):
     server.question, server.emergency, server.quiet_until, server.timeout = threading.Lock(), threading.Lock(), 0.0, 5
     server.two_want_a_code = False
     store.write_json(store.path("page.json"), dict(board.identity(os.getpid()), port=server.server_port, key=server.key,
-                                                   root=serving.ROOT, phones=phones))
+                                                   root=serving.ROOT, phones=phones, screen=person.has_screen()))
     return server
 
 

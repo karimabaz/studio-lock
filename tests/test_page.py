@@ -22,10 +22,10 @@ class Served(OwnFolder):
         self.answer = True
         self.questions = []
         for patch in (mock.patch.object(person, "says_yes", lambda question: self.questions.append(question) or self.answer),
-                      mock.patch.object(page, "phone", None)):      # these servers outlive their test; test_phone.py has its own
+                      mock.patch.object(page, "phone", None)):      # test_phone.py has the page with it
             patch.start()
             self.addCleanup(patch.stop)
-        threading.Thread(target=page.serve, daemon=True).start()
+        self.serve_page()
         self.said = self.until(lambda: store.read_json(self.path("page.json")))
         self.here = "127.0.0.1:%d" % self.said["port"]
 
