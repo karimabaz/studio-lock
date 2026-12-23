@@ -5,6 +5,7 @@ holder only when that process is gone, never by age. The file's shape is the one
 both its older and newer names), so any version can read what another wrote.
 """
 import contextlib
+import errno
 import json
 import os
 import secrets
@@ -42,11 +43,11 @@ def locked(wait=30.0, lock=None):
             refused_since = None
             _free_if_abandoned(lock)
         except OSError as error:
-            if not isinstance(error, PermissionError) and error.errno not in (13, 30):
-                raise BoardError("the board's folder can't be written: %s" % error, "disk")
+            if trouble(error).kind != "access":
+                raise trouble(error)
             refused_since = refused_since or time.monotonic()       # Windows refuses for a moment now and then, a
             if time.monotonic() - refused_since > min(2.0, wait):   # sandbox always
-                raise BoardError(_no_access(error), "access")
+                raise trouble(error)
         if time.monotonic() > until:
             raise BoardError("another program is changing the board (waited %.0f seconds)" % wait)
         time.sleep(0.01 + 0.03 * secrets.randbelow(100) / 100)
@@ -140,6 +141,13 @@ def _take_away(lock, text):
         pass
     finally:
         store.remove(guard)
+
+
+def trouble(error):
+    """The BoardError for an OSError that Studio Lock's own files gave: no access here, or something wrong with the disk."""
+    if isinstance(error, PermissionError) or error.errno in (errno.EACCES, errno.EROFS):
+        return BoardError(_no_access(error), "access")
+    return BoardError("Studio Lock's files can't be read or written: %s" % error, "disk")
 
 
 def _no_access(error):

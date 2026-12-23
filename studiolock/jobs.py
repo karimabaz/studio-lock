@@ -101,8 +101,9 @@ def run(booking, command, output=None, started=lambda child: None):
             step()
     code = child.wait()
     ended.set()
-    outcome = "ok" if code == 0 else "stopped" if person.switch()["mode"] == "glass" else "failed"
-    _give_back(booking, outcome, code, child.peak_gb())
+    with contextlib.suppress(Exception):                # the job ran: its exit code is the answer, whatever fails now
+        outcome = "ok" if code == 0 else "stopped" if person.switch()["mode"] == "glass" else "failed"
+        _give_back(booking, outcome, code, child.peak_gb())
     return code
 
 
@@ -128,7 +129,8 @@ def run_inside(command):
     if person.switch()["mode"] == "glass":
         raise NotNow("the person broke the glass: nothing starts until they restore it")
     child = process.Child(command, turns.group_name(uuid.uuid4().hex[:12]), own_environment())
-    _pass_signals_on(child)
+    with contextlib.suppress(Exception):
+        _pass_signals_on(child)
     return child.wait()
 
 

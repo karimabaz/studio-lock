@@ -1,4 +1,6 @@
 """The board's file and its lock: damage, links, leftovers of a crash, and folders that may not be written."""
+import contextlib
+import io
 import os
 import subprocess
 import time
@@ -7,8 +9,9 @@ from unittest import mock
 
 from helpers import ROOT, OwnFolder, python
 
-from studiolock import board, process
+from studiolock import board, cli, jobs, process, store
 
+NOTE = "import sys; open(sys.argv[1], 'a').write('x')"
 SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 
 
@@ -60,6 +63,35 @@ class Lock(OwnFolder):
         writers = [subprocess.Popen(python(code, ROOT, name)) for name in "abcd"]
         self.assertEqual([writer.wait(60) for writer in writers], [0] * 4)
         self.assertEqual(len(self.board()["down"]), 40)
+
+
+class Refused(OwnFolder):
+    """Studio Lock's own files can't be made or read: plain words and the right exit code, never a traceback."""
+
+    def command(self, error, words=("run", "--")):
+        out = io.StringIO()
+        with mock.patch.object(store, "create", side_effect=error), contextlib.redirect_stdout(out):
+            code = cli.main(list(words) + (python(NOTE, self.path("ran")) if "--" in words else []))
+        self.assertFalse(os.path.exists(self.path("ran")))
+        return code, out.getvalue()
+
+    def test_a_sandbox_gets_no_access_before_and_after_the_first_files_are_there(self):
+        for error in (PermissionError(13, "Permission denied"), OSError(30, "Read-only file system")):
+            for words in (("run", "--"), ("start", "--"), ("claim", "phone", "--pid", str(os.getpid())), ("status",)):
+                code, out = self.command(error, words)
+                self.assertEqual(code, 77, words)
+                self.assertIn("NO ACCESS", out)
+
+    def test_any_other_trouble_with_the_files_is_75_and_nothing_ran(self):
+        code, out = self.command(OSError(28, "No space left on device"))
+        self.assertEqual(code, 75)
+        self.assertIn("No space left on device. Nothing ran", out)
+
+    def test_after_the_job_ran_its_own_exit_code_is_the_answer(self):
+        out = io.StringIO()
+        with mock.patch.object(jobs, "_give_back", side_effect=PermissionError(13, "Permission denied")), \
+                mock.patch.object(jobs, "_pass_signals_on"), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["run", "--"] + python("raise SystemExit(4)")), 4)
 
 
 if __name__ == "__main__":

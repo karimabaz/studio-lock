@@ -34,7 +34,10 @@ def main(argv):
         say(options, "BUSY: %s. Nothing ran. Do other work and run the same command again later (it keeps its place), or "
                      "use `studio_lock start -- ...` to have it run by itself when its turn comes." % error, state="busy")
         return BUSY
-    except board.BoardError as error:
+    except BrokenPipeError:                             # whoever read the messages has gone: __main__ ends quietly
+        raise
+    except (board.BoardError, OSError) as error:        # OSError: before a job started, or jobs.run would have dealt with it
+        error = error if isinstance(error, board.BoardError) else board.trouble(error)
         no_access = error.kind == "access"
         say(options, ("NO ACCESS: %s." if no_access else "BUSY: %s. Nothing ran. Try again in a moment.") % error,
             state="no_access" if no_access else "busy")
@@ -293,7 +296,10 @@ def serve_page(options, command):
 def report_command(options, command):
     text = json.dumps(report.document(), indent=1) + "\n"
     if options.out:
-        store.write_text(os.path.abspath(options.out), text)
+        try:
+            store.write_text(os.path.abspath(options.out), text)
+        except OSError as error:
+            raise ValueError("%s can't be written: %s" % (options.out, error))
     else:
         sys.stdout.write(text)
 
