@@ -199,8 +199,7 @@ def job_memory(a):
     try:
         while len(kept) < gb * 128:
             due = max(due, now() - 0.25) + 1 / 128.0 / speed          # after a standstill it doesn't hurry to catch up
-            if due > now():
-                time.sleep(due - now())
+            time.sleep(max(0.0, due - now()))          # (asked twice, a pause in between made it negative)
             if now() - said > 1:
                 said = now()
                 notes.add("at", job=name, gb=round(len(kept) / 128.0, 2))
