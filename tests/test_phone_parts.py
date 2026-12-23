@@ -6,14 +6,19 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
+import tempfile
+import threading
+import time
+import traceback
 import unittest
 from unittest import mock
 
 from helpers import ROOT, OwnFolder
 from phone_client import LABEL, scan
 
-from studiolock import board, phone, phone_network, phone_qr, phone_state, report, store, turns
+from studiolock import board, phone, phone_certificate, phone_network, phone_qr, phone_state, report, store, turns
 
 HOME = "192.168.1.20"
 TAILSCALE, TAILSCALE_6 = "100.101.102.103", "fd7a:115c:a1e0::5"
@@ -25,6 +30,62 @@ EXAMPLE = re.search(r"^b7sl://pair\?v=1&id=8f\S+$", PROTOCOL, re.M).group()
 def digest(squares):
     """A QR code as 16 letters. The ones below came from another maker (python-qrcode) and a scanner (zbar) read them back."""
     return hashlib.sha256("\n".join("".join("01"[dark] for dark in row) for row in squares).encode()).hexdigest()[:16]
+
+
+class Certificate(unittest.TestCase):
+    """Made by this very system, as on the person's computer."""
+
+    def test_it_is_made_and_serves_tls(self):
+        begun = time.monotonic()
+        pem = phone_certificate.make()
+        print("made in %.1f s" % (time.monotonic() - begun), end=" ", flush=True)
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        store.write_text(os.path.join(folder, "x.pem"), pem)
+        server, client = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER), ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        server.load_cert_chain(os.path.join(folder, "x.pem"))
+        client.check_hostname = False
+        client.load_verify_locations(os.path.join(folder, "x.pem"))         # so its dates and signature are looked at
+        for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+            client.minimum_version, client.maximum_version = ssl.TLSVersion.TLSv1_2, version
+            one, other = socket.socketpair()
+            with one, other:
+                there = threading.Thread(target=lambda: server.wrap_socket(one, server_side=True).close())
+                there.start()
+                with client.wrap_socket(other) as stream:
+                    seen, about = stream.getpeercert(True), stream.getpeercert()
+                    self.assertEqual(stream.cipher()[0], "ECDHE-ECDSA-AES256-GCM-SHA384" if version == ssl.TLSVersion.TLSv1_2
+                                     else "TLS_AES_256_GCM_SHA384")
+                there.join()
+        self.assertEqual(hashlib.sha256(seen).digest(), phone_certificate.fingerprint(pem))
+        self.assertEqual(about["subject"], ((("commonName", "Studio Lock"),),))
+        self.assertEqual(about["issuer"], about["subject"])
+        self.assertGreater(ssl.cert_time_to_seconds(about["notAfter"]), time.time() + 50 * 365 * 86400)
+        self.assertNotEqual(phone_certificate.make(), pem)
+
+    @unittest.skipUnless(os.name == "nt", "Windows' own stores")
+    def test_windows_keeps_nothing_of_it(self):
+        look = ("(Get-ChildItem Cert:\\CurrentUser, Cert:\\LocalMachine -Recurse | Where-Object Subject -like '*Studio Lock*' | "
+                "Measure-Object).Count; (Get-ChildItem \"$env:APPDATA\\Microsoft\\Crypto\" -Recurse -Force -File | "
+                "Measure-Object).Count")
+        environment = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
+
+        def kept():
+            return subprocess.run([phone_certificate.maker(), "-NoProfile", "-Command", look], env=environment, check=True,
+                                  stdout=subprocess.PIPE).stdout.split()
+        before = kept()
+        phone_certificate.make()
+        self.assertEqual(kept(), before)
+        self.assertEqual(before[0], b"0")
+
+    def test_trouble_is_one_sentence_without_the_key(self):
+        def fails(*given):
+            raise subprocess.CalledProcessError(1, "openssl", b"SECRET")
+        for trouble in (mock.patch.object(phone_certificate, "maker", lambda: None),
+                        mock.patch.object(phone_certificate.machine, "output", fails)):
+            with trouble, self.assertRaises(ValueError) as raised:
+                phone_certificate.make()
+            self.assertNotIn("SECRET", "".join(traceback.format_exception(None, raised.exception, None)))
 
 
 class QrCode(unittest.TestCase):

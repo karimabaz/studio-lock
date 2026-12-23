@@ -86,8 +86,9 @@ def port_in_use(port):
     return False
 
 
-def output(command, seconds=10):
-    """What a program of the system prints. Raises OSError or SubprocessError when it can't be asked or fails."""
+def output(command, seconds=10, given=""):
+    """What a program of the system prints when it reads `given`. Raises OSError or SubprocessError when it can't be asked or
+    fails."""
     flags = {"creationflags": windows.NO_WINDOW} if os.name == "nt" else {}
-    return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+    return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, input=given.encode(),
                           timeout=seconds, check=True, **flags).stdout.decode("utf-8", "replace")

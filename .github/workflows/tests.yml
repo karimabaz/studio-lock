@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ github.ref == 'refs/heads/claude/small-phone' && '3.13' || '3.12' }}     # Phone link needs 3.13
+          python-version: "3.12"
       - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc 53824bd9785a1c317ea87057abba6f131b300c21
       - name: what Studio Lock adds to a job, beside beta.4, without and with a paired phone
         if: always()
@@ -48,7 +48,7 @@ jobs:
           server.kill()
       - run: python -m unittest discover -v -s tests
   mac:                                    # and one Mac, with what a reading costs there
-    if: github.event_name == 'push' && github.ref == 'refs/heads/claude/small'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/claude/small')
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -90,6 +90,8 @@ jobs:
           END
       - run: git fetch -q --depth 1 origin claude/full-v4-on-the-pc:refs/remotes/origin/claude/full-v4-on-the-pc 53824bd9785a1c317ea87057abba6f131b300c21
       - run: python -m unittest discover -v -s tests
+      - name: Phone link on the Python and the openssl that a Mac brings
+        run: PYTHONPATH=tests /usr/bin/python3 -m unittest -v test_phone_parts test_phone
   test:                                   # everywhere people use it
     if: github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/claude/small')
     strategy:
