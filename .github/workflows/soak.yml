@@ -1,0 +1,35 @@
+name: soak
+on:
+  push:
+    branches: [claude/small-soak]
+permissions:
+  contents: read
+jobs:
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        what:
+          - {name: overload, run: "overload"}
+          - {name: overload-ballast, run: "overload --ballast 0.3 --seed 2"}
+          - {name: clash, run: "clash"}
+          - {name: clash-plain, run: "clash --plain --seed 2"}
+          # does the test see the known fault in the candidate before its fix?
+          - {name: clash-control, run: "clash", code: "467f8c4d5955bfbe3731dceb337244581b48145e"}
+    name: ${{ matrix.os }} ${{ matrix.what.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - if: matrix.what.code
+        run: git fetch -q --depth 1 origin ${{ matrix.what.code }} && git rm -rq studiolock && git checkout FETCH_HEAD -- studiolock studio_lock.py
+        shell: bash
+      - run: python -u soak/soak.py ${{ matrix.what.run }}
+        env: {SOAK_OUT: soak-out}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "${{ matrix.os }}-${{ matrix.what.name }}", path: soak-out, retention-days: 5}
