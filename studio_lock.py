@@ -5696,8 +5696,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
         b = load_board()
         tidy(b)
         mine = [x for h in b["holds"] for x in (h.get("pid"), h.get("runner_pid")) if x]
-    if v4 and c.get("gpu_gb"):                          # before the queue entry: the plan sees the same size
-        c = dict(c, mem_gb=apu_memory(cfg, b, c))
+    if v4 and c.get("gpu_gb"):
+        gpu_cards()                                     # read before the lock: apu_memory below uses this reading
     procs = list_processes() if any((cfg["resources"].get(n) or {}).get("processes") for n in names) else []
     untracked = {n: untracked_users((cfg["resources"].get(n) or {}).get("processes", []), mine + [pid], procs)
                  for n in names}
@@ -5724,6 +5724,8 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             h = next((h for h in b["holds"] if h.get("ticket") == extra["ticket"]), None)
             if h:
                 return True, h
+        if v4 and c.get("gpu_gb"):                      # inside the lock (jobs arriving together count each other),
+            c = dict(c, mem_gb=apu_memory(cfg, b, c))   # before the queue entry: the plan sees the same size
         q = next((q for q in b["queue"] if same(q, me)), None)
         # Soft cores (v4) go on the board as 0, the ask kept in soft_cpu: v3 and the kit sum "cpu" against the
         # core budget, so a soft booking must never take cores from them.
