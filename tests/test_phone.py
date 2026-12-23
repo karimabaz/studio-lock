@@ -388,7 +388,7 @@ class Keys(Phones):
 
     def test_every_connection_is_fresh_and_strong(self):
         host, phone = self.paired()
-        for tls12, version in ((True, "TLSv1.2"), (False, "TLSv1.3")):
+        for tls12, version in ((True, "TLSv1.2"), (False, "TLSv1.3" if ssl.HAS_TLSv1_3 else "TLSv1.2")):     # a Mac's own Python
             before = self.connect(phone, tls12=tls12)
             self.assertTrue(before.ask("ping")["ok"])
             self.assertEqual(before.stream.version(), version)

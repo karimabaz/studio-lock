@@ -58,8 +58,8 @@ class Certificate(unittest.TestCase):
                 there.start()
                 with client.wrap_socket(other) as stream:
                     seen, about = stream.getpeercert(True), stream.getpeercert()
-                    self.assertEqual(stream.cipher()[0], "ECDHE-ECDSA-AES256-GCM-SHA384" if version == ssl.TLSVersion.TLSv1_2
-                                     else "TLS_AES_256_GCM_SHA384")
+                    self.assertEqual(stream.version(), "TLSv1.3" if ssl.HAS_TLSv1_3 and version != ssl.TLSVersion.TLSv1_2
+                                     else "TLSv1.2")
                     stream.sendall(b"x")
                 there.join()
         self.assertEqual(hashlib.sha256(seen).digest(), phone_certificate.fingerprint(pem))

@@ -90,13 +90,14 @@ def load(tries=10):
     """{"on", "port", "devices": [{"id", "name", "paired"}], "pairing": {"id", "expires", "used"} or None, "refused"}.
     Refused: there is a file, but it isn't as Studio Lock signed it, so it counts as off with no phones. Raises BoardError when
     a file can't be read now."""
-    for _ in range(tries):                              # Windows: a file can't be opened while it is being replaced
+    for tried in range(tries):                          # the certificate and phones.json are replaced one after the other
+        if tried:
+            time.sleep(0.02)
         if not os.path.lexists(file_path()):
             return dict(_OFF, devices=[], refused=False)
         state = _signed()
         if state:
             return _settled(dict({name: state.get(name, usual) for name, usual in _OFF.items()}, refused=False))
-        time.sleep(0.02)
     return dict(_OFF, devices=[], refused=True)
 
 
