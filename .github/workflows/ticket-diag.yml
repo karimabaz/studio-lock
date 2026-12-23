@@ -16,6 +16,4 @@ jobs:
           python-version: "3.12"
       - shell: bash
         run: d="$RUNNER_TEMP/Zoë Ångström 李 temp"; mkdir -p "$d"; echo "TMP=$(cygpath -w "$d")" >> "$GITHUB_ENV"; echo "TEMP=$(cygpath -w "$d")" >> "$GITHUB_ENV"
-      - run: python -X utf8 diag/twelve.py 900 0
-      - run: python -X utf8 diag/twelve.py 900 6
-        if: always()
+      - run: python -X utf8 diag/repeat.py 60
