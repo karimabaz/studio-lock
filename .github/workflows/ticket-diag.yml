@@ -18,9 +18,7 @@ jobs:
           python-version: "3.12"
       - name: the new code, 20 times
         run: python -X utf8 diag/append.py 20
-      - name: the neighbors
+      - name: every test
         if: always()
         shell: bash
-        run: |
-          cd tests && python -X utf8 -W ignore -m unittest test_v4_board_access test_v4_output_files test_v4_sandboxes test_v4_compat test_v4_m3 test_v4_m4 test_v4_m5_metrics test_v4_m4b test_v4_round_a test_v4_live_fixes test_v4_ticket_start test_v4_unbooked_env 2>&1 | tail -40
-          exit ${PIPESTATUS[0]}
+        run: python -X utf8 -W ignore -m unittest discover tests 2>&1 | tail -60; exit ${PIPESTATUS[0]}

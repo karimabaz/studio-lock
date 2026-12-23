@@ -18,3 +18,4 @@ for _ in range(int(sys.argv[1])):
             print(text[-700:], flush=True)
 print(dict(count))
 # again, with the refusal test
+# and with every test
