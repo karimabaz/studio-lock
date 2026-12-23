@@ -110,7 +110,8 @@ def parser():
     command("status", status, "what runs, what waits and why (exit code 0: a usual job would start now)")
     add = command("page", open_page, "the same as a page in the browser, with the person's buttons", aliases=["dashboard"])
     add("--address", action="store_true", help="only say where it is")
-    add("--open", action="store_true", help=argparse.SUPPRESS)
+    for old in ("--open", "--reorder"):
+        add(old, action="store_true", help=argparse.SUPPRESS)
     add = command("report", report_command, "the status as JSON, for other programs")
     add("--format", choices=["json"], help=argparse.SUPPRESS)
     add("--out", metavar="FILE", help="write it to a file instead")
@@ -118,7 +119,7 @@ def parser():
     add("--days", type=float, default=7)
     add("--by", help=argparse.SUPPRESS)
     add = command("mode", mode, "the person's switch: paused (nothing new starts), using (only small jobs), normal")
-    add("mode", choices=["normal", "using", "paused"])
+    add("mode", nargs="?", choices=["normal", "using", "paused"], help="without one: say what it is on")
     add("--hours", type=float, help="go back to normal by itself after this long")
     command("break-glass", break_glass, "the person: stop every job and let nothing start")
     command("restore", restore, "the person: after break-glass, let jobs start again")
@@ -331,6 +332,11 @@ def _person_agrees(options, question):
 
 
 def mode(options, command):
+    if not options.mode:
+        now = person.switch()
+        say(options, "the glass is broken: nothing starts until `studio_lock restore`." if now["mode"] == "glass" else
+            "the switch is on %s%s." % (now["mode"], " until %s" % now["until"] if now["until"] else ""), state=now["mode"])
+        return 0
     if person.switch()["mode"] == "glass":
         say(options, "nothing changed: the glass is broken. `studio_lock restore` mends it.")
         return 1

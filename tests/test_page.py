@@ -231,6 +231,23 @@ class Commands(OwnFolder):
         self.assertEqual(first, second)
         process.stop({store.read_json(self.path("page.json"))["pid"]: store.read_json(self.path("page.json"))["pid_start"]})
 
+    def test_mode_with_nothing_after_it_says_what_the_switch_is_on(self):
+        for mode, hours, words in (("normal", None, "is on normal."), ("using", 2, "is on using until 20"),
+                                   ("paused", None, "is on paused.")):
+            person.turn(mode, hours, lambda: True)
+            code, out = self.sl("mode")
+            self.assertEqual(code, 0)
+            self.assertIn(words, out)
+            self.assertEqual(person.switch()["mode"], mode)
+        person.break_glass()
+        self.assertIn("the glass is broken", self.sl("mode")[1])
+
+    def test_the_old_pages_shortcuts_open_this_page(self):
+        for words in (["dashboard", "--open"], ["dashboard", "--open", "--reorder"]):
+            with mock.patch.object(page, "show") as show:
+                self.assertEqual(cli.main(words), 0)
+            show.assert_called_once_with()
+
     def test_a_typed_yes_counts_on_linux_only(self):
         """An agent can make a terminal of its own and type into it; Windows and the Mac always have a screen to ask on."""
         person.set_switch("paused")

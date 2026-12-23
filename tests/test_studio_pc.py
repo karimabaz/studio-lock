@@ -46,7 +46,7 @@ class OnThePC(OwnFolder):
             file.write("print('the file from before')")
         self.put()
         self.put("--door", "before")
-        self.put("--use", "5.0.0", "--place", "studio_pc")
+        self.put("--use", "4.0.0-beta.2", "--place", "studio_pc")
         with open(self.path("launcher.py"), "w") as file:
             file.write(LAUNCHER % (self.shared, "Palm Garden"))
         os.environ["STUDIO_DIR"] = self.path("B7Dev")
@@ -79,12 +79,12 @@ class OnThePC(OwnFolder):
         def starts():
             return self.sl("--version", program=os.path.join(shared, "studio_lock.py"))[1].strip()
         self.assertEqual((step().returncode, starts()), (0, "the file from before"))
-        refused = step("--use", "5.0.0")                # it would change nothing, so it must not say it did
+        refused = step("--use", "4.0.0-beta.2")                # it would change nothing, so it must not say it did
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn(b"nothing changed", refused.stdout)
         self.assertEqual((step("--door", "before").returncode, starts()), (0, "the file from before"))
         self.assertNotEqual(step("--door", "again").returncode, 0)
-        self.assertEqual((step("--use", "5.0.0").returncode, starts()), (0, "studio_lock 5.0.0"))
+        self.assertEqual((step("--use", "4.0.0-beta.2").returncode, starts()), (0, "studio_lock 4.0.0-beta.2"))
         self.assertNotEqual(step("--use", "none").returncode, 0)
         self.assertEqual((step("--use", "before").returncode, starts()), (0, "the file from before"))
         os.remove(os.path.join(shared, "versions", "current.txt"))
@@ -112,6 +112,8 @@ class OnThePC(OwnFolder):
     @unittest.skipIf(os.name == "nt", "there the question would open on a real screen")
     def test_the_kits_owner_word_asks_like_mode_does(self):
         self.assertEqual(self.app("owner", "paused")[0], 0)
+        code, out = self.app("--for", "pc", "owner")
+        self.assertEqual((code, "is on paused" in out), (0, True), out)
         self.assertEqual(self.app("owner", "paused", "--hours", "0.0001")[0], 1)
         self.assertEqual(self.app("owner", "normal")[0], 1)
         self.assertEqual(self.app("run", "--wait", "0", "--job", "x", "--", *python("pass"))[0], 75)
@@ -136,10 +138,10 @@ class OnThePC(OwnFolder):
         os.makedirs(self.path("shared", "versions", "4-full"))
         shutil.copyfile(self.path("kit.py"), self.path("shared", "versions", "4-full", "studio_lock.py"))
         words = ("--for", "phone", "run", "--wait", "0", "--job")
-        for first, then in ((("4-full", ""), ("5.0.0", "studio_pc")), (("5.0.0", "studio_pc"), ("4-full", ""))):
+        for first, then in ((("4-full", ""), ("4.0.0-beta.2", "studio_pc")), (("4.0.0-beta.2", "studio_pc"), ("4-full", ""))):
             self.put("--use", first[0], "--place", first[1])
             job = self.popen(*words, "long", "--minutes", "5", "--", *python(SLEEP, 8), program=self.path("launcher.py"))
-            self.until(lambda: any(hold["job"] == "long" and hold.get("job_pid" if first[0] == "5.0.0" else "id")
+            self.until(lambda: any(hold["job"] == "long" and hold.get("job_pid" if first[0] == "4.0.0-beta.2" else "id")
                                    for hold in self.board()["holds"]), 60)
             self.put("--use", then[0], "--place", then[1])
             code, out = self.app(*words, "second", "--minutes", "1", "--", *python("pass"))

@@ -61,9 +61,9 @@ def decide(line, running, machine, taken, person="normal"):
             if why and not first:
                 minutes_left = math.ceil((PASS_SECONDS - job["waited"]) / 60)
                 if minutes_left > 0:
-                    why += "; smaller jobs may start before it for another %d minutes" % minutes_left
+                    why += ". Smaller jobs may go first for another %d minute%s" % (minutes_left, "s"[minutes_left == 1:])
                 else:
-                    why += "; nothing starts before it now"
+                    why += ". Nothing goes before it now"
                     first = "someone earlier in line has waited long enough for room and goes first: %s" % job["title"]
             why = why or _card_full(job, running, machine)
         answers[job["id"]] = Wait(why, for_room) if why else None
@@ -115,9 +115,9 @@ def _memory_short(job, running, machine):
     kept = sum(kept_back(other) for other in running)
     if machine["free"] - kept - job["size"] >= machine["cushion"]:
         return None
-    return "it needs %.1f GB of memory and %.1f GB is free%s, of which %.0f GB always stays free" % (
-        job["size"], machine["free"], ", %.1f GB kept for jobs that just started" % kept if kept >= 0.05 else "",
-        machine["cushion"])
+    young = "%.1f GB of it is kept for jobs that just started and " % kept if kept >= 0.05 else ""
+    return "Needs %.1f GB of memory. %.1f GB is free, but %s%.0f GB always stays free" % (
+        job["size"], machine["free"], young, machine["cushion"])
 
 
 # A graphics card with memory of its own. A chip that shares the computer's memory needs none of this: there the memory
