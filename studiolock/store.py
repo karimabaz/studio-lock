@@ -212,11 +212,12 @@ def job_keys(owner, job, command=None):
         words[0] = os.path.splitext(words[0])[0].lower()
         folder = os.path.basename(os.getcwd()).lower()
         known_by.insert(0, "%s: %s" % (folder, " ".join(re.sub(r"\d+", "#", word)[:60] for word in words)))
-    return [_hashed(text) for text in known_by]
+    return [hashed(text[:240]) for text in known_by]
 
 
-def _hashed(text):
-    return hashlib.sha256((_salt() + text[:240]).encode("utf-8", "replace")).hexdigest()[:20]
+def hashed(text):
+    """A text's hash that only this computer can make, so nobody finds the text by trying."""
+    return hashlib.sha256((_salt() + text).encode("utf-8", "replace")).hexdigest()[:20]
 
 
 def _salt():
@@ -270,7 +271,7 @@ def _learned_from_history():
             owner = row.get("owner") or row.get("app")
             for text in (row.get("cmd_key"), "%s|%s" % (owner, row["job_key"]) if row.get("job_key") else None):
                 if text:
-                    one = known.setdefault(_hashed(text), {"memory": [], "card": None})
+                    one = known.setdefault(hashed(text[:240]), {"memory": [], "card": None})
                     one["memory"] = (one["memory"] + [peak])[-PEAKS_REMEMBERED:]
     return known
 

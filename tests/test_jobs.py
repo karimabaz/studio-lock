@@ -1,4 +1,5 @@
 """Real jobs in real processes: each runs once, things go to one at a time, and nothing is left behind whoever dies."""
+import hashlib
 import json
 import os
 import signal
@@ -377,6 +378,21 @@ class Tickets(OwnFolder):
         time.sleep(1)
         with open(self.path("ran")) as file:
             self.assertEqual(file.read(), "x\n")
+
+    def test_nothing_kept_tells_the_command(self):
+        """Neither its words nor a hash anyone could make of a guess."""
+        command = python("import sys; print(len(sys.argv[1]))", "pin-4711")
+        self.sl("ticket", "status", self.ticket(*command), "--wait", 30)
+        guess = hashlib.sha256(json.dumps([os.getcwd(), command]).encode()).hexdigest()
+        kept = 0
+        for folder, _, names in os.walk(self.home):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as file:
+                    text = file.read()
+                kept += 1
+                self.assertNotIn(b"4711", text, name)
+                self.assertNotIn(guess[:20].encode(), text, name)
+        self.assertGreater(kept, 4)
 
     def test_a_waiting_one_can_be_canceled_and_never_runs(self):
         self.hold_the_phone()

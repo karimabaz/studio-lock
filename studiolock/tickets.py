@@ -5,7 +5,6 @@ A ticket is a file, tickets/ID.json, beside the job's output, tickets/ID.log. Th
 gets it on its own command line.
 """
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -30,7 +29,7 @@ def start(ask, command):
     with board.locked(lock=store.path("tickets.lock")):     # two starts of one command at the same moment
         _tidy()
         live = [ticket for ticket in every() if ticket["state"] in LIVE or job_still_runs(ticket)]
-        same = hashlib.sha256(json.dumps([os.getcwd(), command]).encode("utf-8", "replace")).hexdigest()
+        same = store.hashed(json.dumps([os.getcwd(), command]))
         there = next((ticket for ticket in live if ticket.get("command_hash") == same), None)
         if there:
             return there, False
