@@ -129,6 +129,20 @@ class Append(Base):
         self.assertEqual(moved, [1])
         self.assertEqual(self.rows(sl.history_path()), [1, 2])
 
+    @unittest.skipUnless(sl.IS_WIN, "Windows says it in its own way")
+    def test_a_file_windows_refuses_is_a_permission_error_and_the_audit_line_goes_beside_the_board(self):
+        self.assertTrue(sl.private_ready())
+        own = sl.person_path("audit.jsonl")
+        sl.audit("probe", "a line", n=1)
+        os.chmod(own, 0o400)
+        self.addCleanup(os.chmod, own, 0o600)
+        with self.assertRaises(PermissionError) as e:
+            sl.append_fd(own)
+        self.assertIn(own, str(e.exception).replace("\\\\", "\\"))
+        sl.audit("probe", "a line", n=2)
+        self.assertEqual(self.rows(own), [1])
+        self.assertEqual(self.rows(os.path.join(self.home, "audit.jsonl")), [2])
+
     def test_logging_never_breaks_the_job(self):
         for e in (PermissionError(13, "Permission denied"), OSError(errno.ENOSPC, "No space left on device"),
                   OSError(errno.ELOOP, "a link")):
