@@ -11,7 +11,6 @@ PEAKS_KEPT = 3                  # a job counts at the highest of its own last me
 UNMEASURED_GB = 3.0             # a job that was never measured counts as this much
 YOUNG_SECONDS = 60              # for its first minute, what a job hasn't used yet is kept back for it
 COMMIT_FULL = 0.92              # Windows: no new starts above this share of the commit limit
-PROCESSOR_FULL = 95             # percent: no new starts while the processor has been above this for a while
 PASS_SECONDS = 30 * 60          # smaller jobs may start before one that doesn't fit, until it has waited this long for room
 USING_GB = 4.0                  # while the person says "I'm using it", only jobs up to this size start
 
@@ -57,7 +56,7 @@ def decide(line, running, machine, taken, person="normal"):
     line      jobs in order: {id, title, names, size, inside, card, waited}; inside: part of a job that already runs;
               waited: seconds since it first waited for room (0 if it hasn't)
     running   jobs: {id, size, used, age, paused, card, card_used}
-    machine   {free, cushion, processor_full, committed, limit, card: {free, total}}; free, limit and card may be None
+    machine   {free, cushion, committed, limit, card: {free, total}}; free, limit and card may be None
     taken     named things nobody can have now, and why: {name: "in use by ..." or "down: ..."}
     person    "normal", "using", "paused" or "glass" (broken)
     """
@@ -105,11 +104,7 @@ def _no_room(job, running, machine):
     """The computer has no room for this job now. With nothing running it starts whatever its size, or a job bigger than
     the room the person's own programs leave would wait for good; only the commit limit holds it even then."""
     commit = _commit_full(machine)
-    if not running:
-        return commit
-    if machine["processor_full"]:
-        return "the processor has been over %d%% busy for 10 seconds" % PROCESSOR_FULL
-    return commit or _memory_short(job, running, machine)
+    return commit or (_memory_short(job, running, machine) if running else None)
 
 
 def _commit_full(machine):

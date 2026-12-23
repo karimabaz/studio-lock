@@ -16,7 +16,7 @@ def runs(name="r", size=1.0, used=1.0, age=600.0, **more):
 
 
 def computer(free=30.0, **more):
-    return dict({"free": free, "cushion": 6.0, "processor_full": False, "committed": None, "limit": None, "card": None}, **more)
+    return dict({"free": free, "cushion": 6.0, "committed": None, "limit": None, "card": None}, **more)
 
 
 def decide(line, running=(), seen=None, taken=None, person="normal"):
@@ -34,14 +34,13 @@ class WhoStarts(unittest.TestCase):
 
     def test_first_match_wins_in_the_order_of_the_design(self):
         line = [ask("big", 100, waited=1800), ask("me", 9, ["phone"])]
-        full = computer(10, processor_full=True, committed=95, limit=100)
+        full = computer(10, committed=95, limit=100)
         taken = {"phone": "in use by x"}
         self.waits(decide(line, [runs()], full, taken, "glass")["me"], "broke the glass")
         self.waits(decide(line, [runs()], full, taken, "paused")["me"], "paused new jobs")
         self.waits(decide(line, [runs()], full, taken)["me"], "phone is in use by x")
         self.waits(decide(line, [runs()], full)["me"], "goes first: big")
-        self.waits(decide(line[1:], [runs()], full)["me"], "processor")
-        self.waits(decide(line[1:], [runs()], dict(full, processor_full=False))["me"], "95.0 of the 100.0 GB")
+        self.waits(decide(line[1:], [runs()], full)["me"], "95.0 of the 100.0 GB")
         self.waits(decide(line[1:], [runs()], computer(10))["me"], "Needs 9.0 GB of memory. 10.0 GB is free")
         self.starts(decide(line[1:], [runs()], computer(30))["me"])
 
@@ -68,7 +67,7 @@ class WhoStarts(unittest.TestCase):
         self.waits(answers["b"], "5.0 GB of it is kept")
 
     def test_alone_it_starts_whatever_its_size_but_not_past_the_commit_limit(self):
-        self.starts(decide([ask("a", 500)], [], computer(1, processor_full=True))["a"])
+        self.starts(decide([ask("a", 500)], [], computer(1))["a"])
         self.waits(decide([ask("a", 1)], [], computer(1, committed=93, limit=100))["a"], "promised")
 
     def test_a_job_that_waits_for_a_thing_holds_nobody_back(self):

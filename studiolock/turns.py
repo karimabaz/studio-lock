@@ -11,8 +11,8 @@ import time
 from . import board, machine, person, process, rules, store
 
 LOOK_SECONDS = 1.0              # how often anyone comes by
-READINGS_KEPT_SECONDS = 12.0
-PROCESSOR_SECONDS = 9.5         # "10 seconds" of readings taken about a second apart
+READINGS_KEPT = 4               # growth is seen over the last few
+READINGS_KEPT_SECONDS = 12.0    # but nobody goes by one older than this
 SEEN_SECONDS = 600.0            # how often the board says anew who still waits
 ENGINE = 5                      # marks the entries this version made; only their processes are ever paused
 
@@ -114,7 +114,7 @@ def _read_computer(now):
         for most, now_used in (("peak", one["used"]), ("card_peak", one["card_used"])):
             if now_used[hold["id"]] > hold.get(most, 0.0) + 0.02:
                 hold[most] = now_used[hold["id"]]
-    kept.append(one)
+    kept = kept[1 - READINGS_KEPT:] + [one]
     with contextlib.suppress(OSError):                  # a full disk: the next look reads the computer again
         store.write_json(store.path("computer.json"), kept)
     return kept, True
@@ -212,8 +212,7 @@ def decide(now, readings, ports_in_use=None):
              "waited": max(0.0, time.time() - ask.get("room_since", 1e12))} for ask in asks]
     running = [_as_rules_see(hold, latest) for hold in now["holds"] if not hold.get("inside") and hold.get("via") != "claim"]
     computer = {"free": latest["free"], "committed": latest["committed"], "limit": latest["limit"],
-                "cushion": rules.cushion(latest["total"] or 0), "processor_full": _processor_full(readings),
-                "card": latest["card"]}
+                "cushion": rules.cushion(latest["total"] or 0), "card": latest["card"]}
     return rules.decide(line, running, computer, _taken(now, ports_in_use), person.switch()["mode"])
 
 
@@ -246,12 +245,6 @@ def _as_rules_see(hold, latest):
             "card": hold.get("card"), "card_used": latest["card_used"].get(hold["id"], 0.0)}
 
 
-def _processor_full(readings):
-    lately = [one["processor"] for one in readings if one["time"] > readings[-1]["time"] - PROCESSOR_SECONDS - 1]
-    long_enough = readings[-1]["time"] - readings[0]["time"] >= PROCESSOR_SECONDS
-    return long_enough and None not in lately and min(lately) > rules.PROCESSOR_FULL
-
-
 # ---------------------------------------------------------------- the last resort
 
 def _last_resort(now, readings):
@@ -260,7 +253,7 @@ def _last_resort(now, readings):
             not hold.get("inside")}
     if readings[-1]["free"] is None or not ours:
         return
-    earlier = readings[-4:][0]["used"]                  # memory comes in steps: growth is seen over three readings
+    earlier = readings[0]["used"]                       # memory comes in steps: growth is seen over three readings
     running = []
     for hold in ours.values():
         seen = _as_rules_see(hold, readings[-1])
