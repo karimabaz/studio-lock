@@ -19906,7 +19906,7 @@ MCP_TOOLS = [
          # the AI Intake Form: every field optional; the job is never refused for leaving one out
          "mem_gb": {"type": "number", "description": "memory in GB the job will use, if you know it"},
          "gpu_mem_gb": {"type": ["number", "string"], "description": "graphics memory in GB the job will use, if you "
-                        "know it; \"all\" keeps the whole card for this job alone (a graphics benchmark)"},
+                        "know it (it can start sooner then); \"all\" keeps the whole card for this job alone (a graphics benchmark)"},
          "estimate": {"type": "string", "enum": list(INTAKE_ESTIMATES),
                       "description": "whether mem_gb, gpu_mem_gb and minutes are a guess or were measured"},
          "model_files": {"type": "array", "items": {"type": "string"}, "description": "local AI model files (or "
@@ -30260,7 +30260,9 @@ numbers: --agent codex --model gpt-5 --effort high (or STUDIO_LOCK_AGENT, STUDIO
 The AI Intake Form: tell Studio Lock what you know when you ask for a turn (run, start, claim, or the MCP tool's
 fields of the same names). Every field is optional, a job is never refused for leaving one out, and the reply names
 what was missing.
-  --mem GB, --gpu-mem GB     memory and graphics memory the job will use (--gpu-mem all: the whole card, alone)
+  --mem GB, --gpu-mem GB     memory and graphics memory the job will use (--gpu-mem all: the whole card, alone).
+                             A graphics job that says its size can start sooner: one of unknown size may wait until
+                             another is measured
   --minutes N                how long it will run
   --estimate guess|measured  whether those numbers are guesses or measured
   --model-file PATH          a local AI model file or folder the job loads (repeatable); only its size on disk is read
