@@ -14,7 +14,10 @@ ORDER = ("normal", "using", "paused", "glass")          # from the most room for
 ANSWER_SECONDS = 60
 QUESTIONS = {"break": "Break the glass? This stops every job Studio Lock started, and nothing starts until you restore it.",
              "restore": "Mend the glass and let agents start jobs again?", "switch": "Give agents more room again?",
-             "move": "Let the open Studio Lock page move and resume jobs? (Until you close it.)"}
+             "move": "Let the open Studio Lock page move and resume jobs? (Until you close it.)",
+             "phone_on": "Turn on Phone link? The phones you paired can then see this computer's jobs from your own network.",
+             "pair": "Pair a phone? This turns on Phone link and shows a code that lets one phone in.\n\nClick No if you didn't "
+                     "ask for this just now, or if the place where you asked doesn't show the number %d."}
 
 
 # ---------------------------------------------------------------- the switch

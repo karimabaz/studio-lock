@@ -1,0 +1,166 @@
+"""Phone link: a phone app sees what runs and waits here, and asks agents for less. PHONE-LINK.md is its protocol. This file has
+the `phone` commands and what the page's card asks for. It is a part of its own: nothing else in Studio Lock needs it.
+
+Off until the person turns it on, with a Yes in a box on their own screen; off and forget ask for less, so anyone may."""
+import contextlib
+import ipaddress
+import json
+import secrets
+import signal
+import time
+
+from . import phone_network, phone_qr, phone_server, phone_state, report
+
+SCAN = "Scan this in B7 Launcher (Connect to Studio Lock) or another app that speaks Phone link."
+
+
+def start_host():
+    """Answer phones for as long as this program runs. Returns the phone_server.Host, or None when this Python can't."""
+    return None if phone_server.why_not() else phone_server.Host().start()
+
+
+def _new_code(port=None, addresses=None):
+    """Open a code; the person agreed. Returns (the code, its QR code)."""
+    code = phone_state.open_code(port)
+    link = phone_state.code_link(code, report.identity(), addresses or phone_network.addresses())
+    return code, phone_qr.code(link.encode())
+
+
+# ---------------------------------------------------------------- the page
+
+def for_page():
+    """What the page's card shows. The code itself goes only to the page that asked for it."""
+    state, seen = phone_state.load(), phone_state.seen()
+    code = state["pairing"]
+    return {"why_not": phone_server.why_not(), "on": state["on"], "open_code": code["id"] if code and not code["used"] else None,
+            "phones": [dict(phone, seen=seen.get(phone["id"])) for phone in state["devices"]]}
+
+
+def page_asks(asked, agrees):
+    """Do what a button on the card asks. `agrees(question, ...)` gets the person's Yes or raises. Returns the answer."""
+    what, number = asked.get("what"), asked.get("number")
+    if what == "off":
+        phone_state.turn(False)
+    elif what == "forget":
+        phone_state.forget(str(asked.get("phone")))
+    elif what == "close":
+        phone_state.close_code(asked.get("code"))
+    elif phone_server.why_not() or what not in ("on", "pair") or what == "pair" and type(number) is not int:
+        raise ValueError(phone_server.why_not() or "that is no request of Studio Lock's page")
+    elif what == "on":
+        agrees("phone_on")
+        phone_state.turn(True)
+    else:
+        agrees("pair", number % 10000)
+        code, squares = _new_code()
+        return {"said": "", "code": code["id"], "squares": squares}
+    return {"said": ""}
+
+
+# ---------------------------------------------------------------- the commands
+
+def command(options, say, agrees):
+    """`studio_lock phone ...`. `say(text)` tells the person; `agrees(question, ...)` is their Yes. Returns the exit code."""
+    if options.what in ("pair", "on", "serve") and phone_server.why_not():
+        say(phone_server.why_not())
+        return 1
+    return {"pair": _pair, "on": _on, "off": _off, "list": _list, "forget": _forget, "serve": _serve}[options.what](
+        options, say, agrees)
+
+
+def _on(options, say, agrees):
+    if not phone_state.load()["devices"]:
+        say("no phone is paired yet. Use `studio_lock phone pair`.")
+        return 1
+    if not agrees("phone_on"):
+        return 1
+    phone_state.turn(True)
+    say("Phone link is on. It answers while Studio Lock's page or `studio_lock phone serve` runs.")
+
+
+def _off(options, say, agrees):
+    phone_state.turn(False)
+    say("Phone link is off and its port is closed. The paired phones are kept: `studio_lock phone on` turns it on again.")
+
+
+def _list(options, say, agrees):
+    state, seen = phone_state.load(), phone_state.seen()
+    rows = [dict(phone, seen=seen.get(phone["id"])) for phone in state["devices"]]
+    if options.json:
+        print(json.dumps({"on": state["on"], "port": state["port"], "phones": rows}, indent=1))
+        return
+    say("Phone link is %s." % ("on, port %d" % state["port"] if state["on"] else "off"))
+    if state["refused"]:
+        say("something else changed its file or its key, so it is off and every phone has to pair again.")
+    for phone in rows:
+        print("  %-40s %s  paired %s, last seen %s" % (phone["name"], phone["id"][:8], phone["paired"], phone["seen"] or "never"))
+
+
+def _forget(options, say, agrees):
+    word = (options.which or "").strip()
+    phones = phone_state.load()["devices"]
+    found = [phone for phone in phones if len(word) >= 6 and phone["id"].startswith(word)] or \
+        [phone for phone in phones if phone["name"].lower() == word.lower()]
+    if len(found) != 1:
+        say("%s phones are called %r. `studio_lock phone list` shows each one's name and id." % (len(found) or "no", word))
+        return 1
+    phone_state.forget(found[0]["id"])
+    say("forgot %s. It can't connect any more, and a connection it has now ends within seconds." % found[0]["name"])
+
+
+def _serve(options, say, agrees):
+    if not phone_state.load()["on"]:
+        say("Phone link is off, so there is nobody to answer. Only the person turns it on: `studio_lock phone pair`.")
+        return 1
+    with _answering(say):
+        say("answering the paired phones while this runs. Ctrl+C ends it.")
+        _wait_until(lambda: False)
+
+
+def _pair(options, say, agrees):
+    """Show a code, say which phone used it, and go on answering until Ctrl+C."""
+    if options.port is not None and not 1024 <= options.port <= 65535:
+        raise ValueError("--port takes a number from 1024 to 65535")
+    addresses = [str(ipaddress.ip_address(text)) for text in options.host or []]
+    number, before = secrets.randbelow(9000) + 1000, {phone["id"] for phone in phone_state.load()["devices"]}
+    say("say Yes on your screen only if the box there shows the number %d." % number)
+    if not agrees("pair", number):
+        return 1
+    code, squares = _new_code(options.port, addresses)
+
+    def new_phone():
+        return next((phone for phone in phone_state.load()["devices"] if phone["id"] not in before), None)
+    try:
+        with _answering(say):
+            print("%s\n%s It works once, for 10 minutes." % (phone_qr.text(squares), SCAN), flush=True)
+            _wait_until(lambda: new_phone() or (phone_state.load()["pairing"] or {}).get("id") != code["id"])
+            phone = new_phone()
+            if not phone:
+                say("no phone paired. Use `studio_lock phone pair` again for a new code.")
+                return 1
+            say("Paired: %s, just now. Not your phone? `studio_lock phone forget %s`." % (phone["name"], phone["id"][:8]))
+            say("this window answers it now. Ctrl+C ends that; Studio Lock's page answers it too while it is open.")
+            _wait_until(lambda: False)
+    finally:
+        phone_state.close_code(code["id"])
+
+
+def _wait_until(done):
+    while not done():
+        time.sleep(0.25)
+
+
+@contextlib.contextmanager
+def _answering(say):
+    """Answer phones meanwhile. Ctrl+C, or being told to end, ends what is inside, quietly."""
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    host = start_host()
+    try:
+        time.sleep(0.5)
+        if not host.is_listening():
+            say("another program has the port. If that isn't Studio Lock's page, pair again with --port and another number.")
+        yield
+    except KeyboardInterrupt:
+        pass
+    finally:
+        host.stop()

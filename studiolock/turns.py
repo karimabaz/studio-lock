@@ -148,7 +148,7 @@ def waiting(now):
 
 
 def move(ask_id, before_id):
-    """Put one waiting job just before another. Only the person does this."""
+    """Put one waiting job just before another. Only the person does this. False when one of them isn't waiting any more."""
     with board.locked():
         now = board.load()
         line = waiting(now)
@@ -157,6 +157,7 @@ def move(ask_id, before_id):
             earlier = [ask["at"] for ask in line if ask["at"] < before["at"] and ask is not mine]
             mine["at"] = (earlier[-1] + before["at"]) / 2 if earlier else before["at"] - 1
             board.save(now)
+        return bool(mine and before)
 
 
 def decide(now, readings):

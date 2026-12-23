@@ -117,6 +117,11 @@ def parser():
     add = command("history", history, "the last jobs: waits, lengths, memory, how they ended")
     add("--days", type=float, default=7)
     add("--by", help=argparse.SUPPRESS)
+    add = command("phone", phone, "Phone link: see this computer's jobs in a phone app, encrypted, on your own network")
+    add("what", choices=["pair", "on", "off", "list", "forget", "serve"])
+    add("which", nargs="?", metavar="PHONE", help="forget: its name or id")
+    add("--port", type=int, help="pair: another port than 47823")
+    add("--host", action="append", metavar="ADDRESS", help="pair: the address to put in the code")
     add = command("mode", mode, "the person's switch: paused (nothing new starts), using (only small jobs), normal")
     add("mode", choices=["normal", "using", "paused"])
     add("--hours", type=float, help="go back to normal by itself after this long")
@@ -337,6 +342,15 @@ def mode(options, command):
     if not person.turn(options.mode, options.hours, lambda: _person_agrees(options, person.QUESTIONS["switch"])):
         return 1
     say(options, "the switch is on %s%s." % (options.mode, " for %g hours" % options.hours if options.hours else ""))
+
+
+def phone(options, command):
+    try:
+        from . import phone as link
+    except ImportError:
+        raise ValueError("Phone link isn't in this copy of Studio Lock")
+    return link.command(options, lambda text: say(options, text),
+                        lambda question, *words: _person_agrees(options, person.QUESTIONS[question] % words))
 
 
 def break_glass(options, command):

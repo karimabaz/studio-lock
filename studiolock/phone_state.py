@@ -1,0 +1,249 @@
+"""What Phone link remembers: on or off, the paired phones, the one-time code, and the keys. It runs on every Python that the
+rest of Studio Lock does.
+
+phones.json holds no secret and is signed with person.key: changed by anything else it counts as off, with no phones. Every
+phone's key and every code's secret comes from person.key, so that one file must stay private. PHONE-LINK.md says how.
+"""
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import stat
+import time
+import urllib.parse
+
+from . import board, store
+
+PORT = 47823
+MOST_PHONES = 16
+CODE_SECONDS = 600
+FINISH_SECONDS = 35             # a used code is kept this long past its end, so that its phone can finish pairing
+LABEL = b"studio-lock phone link v1\x00"
+PHONE, CODE = "slp1:d:", "slp1:p:"                      # how a phone names itself in the TLS handshake
+_OFF = {"on": False, "port": PORT, "devices": [], "pairing": None}
+
+
+# ---------------------------------------------------------------- the files
+
+def folder():
+    """The person's private folder, where the full Studio Lock 4 has it too: beside the board's folder, because agents'
+    sandboxes may write in that one. On Windows it is in the person's own profile when the board isn't: on the drive itself
+    every user may write."""
+    place = os.path.dirname(store.board_path())
+    if os.name != "nt" or os.path.normcase(place).startswith(os.path.normcase(os.path.expanduser("~")) + os.sep):
+        return place + "-private"
+    name = "%s-%s" % (os.path.basename(place) or "drive", hashlib.sha1(os.path.normcase(place).encode()).hexdigest()[:8])
+    profile = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(profile, "Studio Lock", "private", name)
+
+
+def file_path(name="phones.json"):
+    return os.path.join(folder(), name)
+
+
+def _is_private():
+    """Is the folder a real one that only this user may write in? (On Windows its place takes care of that.)"""
+    try:
+        info = os.lstat(folder())
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and (os.name == "nt" or info.st_uid == os.getuid() and not info.st_mode & 0o022)
+
+
+def _person_key(make=False):
+    """The key all others come from; None when there is none that can be trusted. `make`: a new one then."""
+    if make and not os.path.lexists(file_path("person.key")):
+        with open(store.create(file_path("person.key")), "w") as file:
+            file.write(secrets.token_hex(32))
+    try:
+        return store.read_text(file_path("person.key")).strip().encode() or None if _is_private() else None
+    except OSError:
+        return None
+
+
+def _signature(key, state):
+    text = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(key, LABEL + b"phones.json\x00" + text, "sha256").hexdigest()
+
+
+def load():
+    """{"on", "port", "devices": [{"id", "name", "paired"}], "pairing": {"id", "expires", "used"} or None, "refused"}.
+    Refused: there is a file, but it isn't as Studio Lock signed it, so it counts as off with no phones."""
+    for _ in range(10):                                 # Windows: it can't be opened while it is being replaced
+        kept, there = store.read_json(file_path()), os.path.lexists(file_path())
+        if kept or not there:
+            break
+        time.sleep(0.02)
+    key, state = _person_key(), kept.get("data") if isinstance(kept, dict) else None
+    if key and isinstance(state, dict) and hmac.compare_digest(str(kept.get("sig")).encode(), _signature(key, state).encode()):
+        return _settled(dict({name: state.get(name, usual) for name, usual in _OFF.items()}, refused=False))
+    return dict(_OFF, devices=[], refused=there)
+
+
+def _settled(state):
+    """The state without a code that ran out. With no phone and no code there is nobody to answer: Phone link is off."""
+    if state["pairing"] and is_over(state["pairing"]):
+        state["pairing"] = None
+    state["on"] = state["on"] and bool(state["devices"] or state["pairing"])
+    return state
+
+
+def change(act):
+    """Let act(state) change the state while nobody else does, and save it signed. Returns what act returned."""
+    store.make_folder(folder())
+    if not _is_private():
+        raise board.BoardError("other users may write in %s, so Phone link won't keep its key there" % folder(), "access")
+    with board.locked(10, lock=file_path("phones.json.lock")):
+        state = load()
+        said = act(state)
+        del _settled(state)["refused"]
+        store.write_json(file_path(), {"data": state, "sig": _signature(_person_key(make=True), state)})
+    return said
+
+
+def summary():
+    """What the report says: on or off and how many phones, never which."""
+    state = load()
+    return {"on": state["on"], "phones": len(state["devices"])}
+
+
+# ---------------------------------------------------------------- keys
+
+def _derived(what, *parts):
+    key = _person_key()
+    return key and hmac.new(key, LABEL + b"\x00".join([what] + [str(part).encode() for part in parts]), "sha256").digest()
+
+
+def phone_key(phone_id):
+    """A paired phone's own key, or None when person.key is gone."""
+    return _derived(b"device key", phone_id)
+
+
+def code_secret(code):
+    """The secret in a code's QR code, or None when person.key is gone."""
+    return _derived(b"pairing secret", code["id"], code["expires"])
+
+
+def finder_key(key):
+    """What a phone with this key proves itself with when it looks for the computer."""
+    return hmac.new(key, LABEL + b"discovery key", "sha256").digest()
+
+
+def keys(state):
+    """{the name a phone gives in the handshake: its key} for everyone who may connect now, the one-time code included."""
+    found = {PHONE + phone["id"]: phone_key(phone["id"]) for phone in state["devices"]}
+    if state["pairing"]:
+        found[CODE + state["pairing"]["id"]] = code_secret(state["pairing"])
+    return {name: key for name, key in found.items() if key} if state["on"] else {}
+
+
+def as_text(raw):
+    """Bytes the way the protocol writes them: base64url without padding."""
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+# ---------------------------------------------------------------- the one-time code
+
+def open_code(port=None):
+    """Turn Phone link on and let one phone pair in the next 10 minutes; the person agreed. Returns the code. It takes the
+    place of one that is still open."""
+    def act(state):
+        code = {"id": secrets.token_hex(8), "expires": int(time.time()) + CODE_SECONDS, "used": False}
+        state.update(on=True, pairing=code, port=port or state["port"])
+        return dict(code, port=state["port"])
+    code = change(act)
+    store.add_history("phone", action="code_opened", port=code["port"])
+    return code
+
+
+def code_link(code, machine, addresses):
+    """What the QR code says."""
+    name = machine["name"]
+    while len(urllib.parse.quote(name, safe="")) > 64:
+        name = name[:-1]
+    return "b7sl://pair?v=1&id=%s&n=%s&h=%s&p=%d&s=%s&i=%s%s" % (
+        urllib.parse.quote(machine["id"], safe=""), urllib.parse.quote(name, safe=""), ",".join(addresses[:8]), code["port"],
+        as_text(code_secret(code)), CODE, code["id"])
+
+
+def use_code(code_id):
+    """The first connection that proves the code uses it up. Returns "ok"; "used" for any later one; "over" for a code that is
+    closed or ran out."""
+    def act(state):
+        code = state["pairing"]
+        if not state["on"] or not code or code["id"] != code_id or time.time() >= code["expires"]:
+            return "over"
+        if code["used"]:
+            return "used"
+        code["used"] = True
+        return "ok"
+    return change(act)
+
+
+def close_code(code_id):
+    """End this code; a newer one stays."""
+    def act(state):
+        if state["pairing"] and state["pairing"]["id"] == code_id:
+            state["pairing"] = None
+    if os.path.lexists(file_path()):
+        change(act)
+
+
+def is_over(code):
+    """Has this code run out, the time its phone has left to finish included?"""
+    return time.time() >= code["expires"] + (FINISH_SECONDS if code["used"] else 0)
+
+
+# ---------------------------------------------------------------- phones
+
+def add_phone(name):
+    """Pair one more phone. Returns its {"id", "name", "paired"}, or None when Phone link is off or 16 are paired already."""
+    phone = {"id": secrets.token_hex(16), "name": phone_name(name), "paired": store.now_text()}
+
+    def act(state):
+        if state["on"] and len(state["devices"]) < MOST_PHONES:
+            state["devices"].append(phone)
+            return phone
+    added = change(act)
+    if added:
+        store.add_history("phone", action="paired", phone=phone["id"][:8])
+    return added
+
+
+def phone_name(name):
+    """A phone's own name, fit to show."""
+    return store.clean_name(name if isinstance(name, str) and name.strip() else "phone", 40)
+
+
+def forget(phone_id):
+    """This phone can't connect any more; a connection it has now ends within seconds."""
+    def act(state):
+        state["devices"] = [phone for phone in state["devices"] if phone["id"] != phone_id]
+    change(act)
+    store.add_history("phone", action="forgotten", phone=phone_id[:8])
+
+
+def turn(on):
+    """Phone link on, for which the person agreed, or off, which ends a code too. The paired phones are kept."""
+    if on or os.path.lexists(file_path()):
+        change(lambda state: state.update(on=on, pairing=state["pairing"] if on else None))
+        store.add_history("phone", action="on" if on else "off")
+
+
+def seen():
+    """{phone's id: when it last asked something}"""
+    found = store.read_json(file_path("phones_seen.json"))
+    return found if isinstance(found, dict) else {}
+
+
+def note_seen(phone_id):
+    """Remember that this phone was here, once a minute at most."""
+    before = seen()
+    if (store.seconds_since(before.get(phone_id)) or 1e9) > 60:
+        paired = [phone["id"] for phone in load()["devices"]]
+        after = dict({name: when for name, when in before.items() if name in paired}, **{phone_id: store.now_text()})
+        with contextlib.suppress(OSError):              # a full disk ends no connection
+            store.write_json(file_path("phones_seen.json"), after)

@@ -22,7 +22,7 @@ def document():
     cores, switch = os.cpu_count() or 1, person.switch()
     return {
         "schema": SCHEMA, "studio_lock": __version__, "time": store.now_text(), "host": store.HOST,
-        "machine": {"id": _machine_id(), "name": _machine_name(), "cores": cores, "memory_gb": round(total, 1),
+        "machine": {**identity(), "cores": cores, "memory_gb": round(total, 1),
                     "keep_cores": 0, "keep_memory_gb": cushion, "budget_cores": cores,
                     "budget_memory_gb": round(max(0.0, total - cushion), 1), "floor_gb": cushion},
         "booked": {"cores": len(now["holds"]), "memory_gb": round(sum(hold.get("mem_gb") or 0 for hold in now["holds"]), 1),
@@ -34,7 +34,7 @@ def document():
         "running": [_running(hold, latest) for hold in now["holds"]],
         "waiting": [dict(_job(ask, "since"), position=place + 1, name=ask["id"], why=ask.get("why"))
                     for place, ask in enumerate(turns.waiting(now))],
-        "resources": _things(now), "week": _week(finished(7)), "phone": {"on": False, "phones": 0}, "agents": []}
+        "resources": _things(now), "week": _week(finished(7)), "phone": _phone_link(), "agents": []}
 
 
 def has_room(now):
@@ -73,6 +73,20 @@ def _things(now):
                       "down": why.get("why") if isinstance(why, dict) else why,
                       "held_by": hold and {"owner": hold["owner"], "job": hold.get("job"), "since": hold.get("started")}})
     return found
+
+
+def _phone_link():
+    """Whether phones are answered and how many are paired, never which. Phone link may not be in this copy."""
+    try:
+        from . import phone_state
+    except ImportError:
+        return {"on": False, "phones": 0}
+    return phone_state.summary()
+
+
+def identity():
+    """{"id", "name"}: what other programs know this computer by."""
+    return {"id": _machine_id(), "name": _machine_name()}
 
 
 def _machine_id():

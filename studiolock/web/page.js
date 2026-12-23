@@ -44,13 +44,15 @@ async function act(body, meanwhile) {
   if (asking && !emergency) return;
   asking = asking || !emergency;
   say(meanwhile);
+  let said = null;
   try {
-    const said = await call("act", body);
+    said = await call("act", body);
     grant = said.grant || grant;
     say(said.said);
   } catch (error) { say(error.message); }
   if (!emergency) asking = false;
   look();
+  return said;
 }
 
 function button(words, label, pressed, off) {
@@ -132,6 +134,7 @@ function show(now) {
   if (!dragged) list("waiting", now.waiting.map(waits), "Nothing waits.");
   list("things", now.resources.map(thing), "Phones, ports and other named things show here when a job uses one.");
   list("finished", now.finished.map(ended), "Jobs that ended show here.");
+  if (now.phone_link) showPhones(now.phone_link);
 }
 
 async function look() {

@@ -15,8 +15,14 @@ import webbrowser
 
 from . import board, jobs, person, process, report, store, tickets, turns
 
+try:
+    from . import phone
+except ImportError:                                     # a copy without Phone link
+    phone = None
+
 FILES = {"/": ("page.html", "text/html; charset=utf-8"), "/page.css": ("page.css", "text/css"),
-         "/page.js": ("page.js", "text/javascript"), "/icon.ico": ("icon.ico", "image/x-icon")}
+         "/page.js": ("page.js", "text/javascript"), "/phone.js": ("phone.js", "text/javascript"),
+         "/icon.ico": ("icon.ico", "image/x-icon")}
 CLOSES_AFTER_SECONDS = 30 * 60
 QUIET_AFTER_NO_SECONDS = 60
 
@@ -56,9 +62,12 @@ def serve():
         if _running():
             return
         server = _new_server()
-    while time.monotonic() - server.used < CLOSES_AFTER_SECONDS:
+    phones = phone and phone.start_host()
+    while time.monotonic() - server.used < CLOSES_AFTER_SECONDS or phones and phones.has_visitors():
         server.handle_request()
     server.server_close()
+    if phones:
+        phones.stop()
     with board.locked(lock=store.path("page.lock")):
         if (store.read_json(store.path("page.json")) or {}).get("key") == server.key:
             store.remove(store.path("page.json"))
@@ -123,7 +132,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._check_key()
         if self.path != "/status":
             raise Refused(404, "there is no such page")
-        return 200, json.dumps(dict(report.document(), finished=report.finished(7)[:-31:-1])).encode(), "application/json"
+        now = dict(report.document(), finished=report.finished(7)[:-31:-1], phone_link=phone and phone.for_page())
+        return 200, json.dumps(now).encode(), "application/json"
 
     def _act(self):
         self._check_key()
@@ -132,14 +142,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Refused(400, "that is no request of Studio Lock's page")
         asked = json.loads(self.rfile.read(int(size)))
         act = getattr(self, "_do_%s" % asked.get("do"), None) if isinstance(asked, dict) and asked.get("do") in (
-            "switch", "break", "restore", "move", "resume") else None
+            "switch", "break", "restore", "move", "resume", "phone") else None
         if not act:
             raise Refused(400, "that is no request of Studio Lock's page")
         return 200, json.dumps(act(asked)).encode(), "application/json"
 
     # ------------------------------------------------------------ the buttons
 
-    def _person_agrees(self, question):
+    def _person_agrees(self, question, *words):
         """True after a Yes; anything else is Refused. One question at a time, and a quiet minute after one that got no Yes:
         but neither ever holds back the emergency stop."""
         emergency = question == "break"
@@ -149,7 +159,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if not emergency and time.monotonic() < self.server.quiet_until:
                 raise Refused(409, "not now: the last question got no Yes. Try again in a minute")
-            answer = person.says_yes(person.QUESTIONS[question])
+            answer = person.says_yes(person.QUESTIONS[question] % words)
             if not answer:
                 self.server.quiet_until = max(self.server.quiet_until, 0 if emergency else
                                               time.monotonic() + QUIET_AFTER_NO_SECONDS)
@@ -166,6 +176,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         person.turn(mode, None, lambda: self._person_agrees("switch"))
         return {"said": {"normal": "Agents may start jobs again.", "using": "Only small jobs start now.",
                          "paused": "Nothing new starts. What runs goes on."}[mode]}
+
+    def _do_phone(self, asked):
+        if not phone:
+            raise Refused(400, "Phone link isn't in this copy of Studio Lock")
+        return phone.page_asks(asked, self._person_agrees)
 
     def _do_break(self, asked):
         self._person_agrees("break")

@@ -6,6 +6,7 @@
 <link rel="icon" href="icon.ico">
 <link rel="stylesheet" href="page.css">
 <script src="page.js" defer></script>
+<script src="phone.js" defer></script>
 <header>
   <img src="icon.ico" alt="" width="46" height="46">
   <div class="name"><h1>Studio Lock</h1><p id="state" role="status"></p></div>
@@ -27,5 +28,12 @@
   <section><h2>Waiting</h2><ol id="waiting"></ol></section>
   <section><h2>One at a time</h2><ul id="things"></ul></section>
   <section><h2>Finished</h2><ul id="finished"></ul></section>
+  <section id="phone" hidden>
+    <h2>Your phone</h2>
+    <p id="phone-words"></p>
+    <canvas id="phone-code" role="img" aria-label="The code to scan" hidden></canvas>
+    <ul id="phones"></ul>
+    <p id="phone-buttons"></p>
+  </section>
 </main>
 <p id="message" role="alert" hidden></p>
