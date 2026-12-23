@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from studiolock import __main__, board, machine, process, rules, tickets, turns  # noqa: E402
+from studiolock import __main__, board, machine, process, tickets, turns  # noqa: E402
 
 
 def memory():
@@ -18,7 +18,5 @@ def memory():
 
 machine.memory = memory
 tickets.RUNNER = [sys.executable, os.path.abspath(__file__)]
-if os.environ.get("NO_LAST_RESORT"):
-    rules.last_resort = lambda *seen: None
 if __name__ == "__main__":
     __main__.start()

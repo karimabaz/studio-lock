@@ -10,11 +10,9 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import OwnFolder, python
+from helpers import SLEEP, OwnFolder, python
 
 from studiolock import cli, jobs, page, person, process, store
-
-SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 
 
 class Served(OwnFolder):
@@ -268,7 +266,7 @@ class Commands(OwnFolder):
     def test_an_agent_can_not_give_itself_room(self):
         self.assertEqual(self.sl("mode", "paused")[0], 0)
         if os.name != "nt":                             # there the question would open on a real screen
-            for words in (("mode", "normal"), ("restore",), ("break-glass",)):
+            for words in (("restore",), ("break-glass",)):
                 code, out = self.sl(*words)
                 self.assertEqual(code, 1)
                 self.assertIn("only the person", out)

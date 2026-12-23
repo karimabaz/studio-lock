@@ -8,12 +8,9 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import ROOT, OwnFolder, python
+from helpers import NOTE, ROOT, SLEEP, OwnFolder, python
 
 from studiolock import board, cli, jobs, person, process, store
-
-NOTE = "import sys; open(sys.argv[1], 'a').write('x')"
-SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 
 
 class Lock(OwnFolder):
@@ -120,7 +117,7 @@ class Refused(OwnFolder):
     def command(self, error, words=("run", "--")):
         out = io.StringIO()
         with mock.patch.object(store, "create", side_effect=error), contextlib.redirect_stdout(out):
-            code = cli.main(list(words) + (python(NOTE, self.path("ran")) if "--" in words else []))
+            code = cli.main(list(words) + (python(NOTE, self.path("ran"), "x") if "--" in words else []))
         self.assertFalse(os.path.exists(self.path("ran")))
         return code, out.getvalue()
 

@@ -14,6 +14,8 @@ PROGRAM = os.path.join(ROOT, "studio_lock.py")
 SMALL_COMPUTER = os.path.join(ROOT, "tests", "small_computer.py")
 PYTHON = sys.executable
 sys.path.insert(0, ROOT)
+SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"      # code for python(): its first word is how long
+NOTE = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')"         # adds its second word to a file
 
 
 class OwnFolder(unittest.TestCase):
