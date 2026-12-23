@@ -308,6 +308,42 @@ class OnceOnly(Base):
                 self.nothing_told(out)
                 self.busy()
 
+    def test_a_broken_config_while_its_ticket_waits(self):
+        """`run` with a broken config runs the job without a booking, but never one that a ticket has: with and without
+        --owner. Without a ticket it still runs."""
+        config = os.path.join(self.home, "config.json")
+        with open(config) as f:
+            good = f.read()
+        for owner in (["--owner", "o"], []):
+            with self.subTest(owner=owner):
+                self.busy()
+                again = ["run", "phone"] + owner + ["--job", "j", "--minutes", "1", "--cpu", "1", "--mem", "1"]
+                code, out = self.main(*again + ["--ticket", "--"] + self.job)
+                self.assertEqual(code, 75, out)
+                self.assertIn("Queued as ticket", out)
+                end = time.monotonic() + 60             # its runner has read the config
+                while time.monotonic() < end and not any(t["state"] == "waiting" and t.get("cost") for t in self.tickets()):
+                    time.sleep(0.1)
+                with open(config, "w") as f:
+                    f.write("{not json")
+                with mock.patch.object(sl.subprocess, "call", side_effect=AssertionError("a second run")):
+                    code, out = self.main(*again + ["--"] + self.job)
+                self.assertEqual(code, 75, out)
+                self.assertIn("already waiting as ticket", out)
+                self.assertNotIn("unbooked", out)
+                with open(config, "w") as f:
+                    f.write(good)
+                self.assertEqual(self.times(), 1)
+                self.nothing_told(out)
+        os.remove(self.f)
+        with open(config, "w") as f:
+            f.write("{not json")
+        with mock.patch.object(sl.subprocess, "call", return_value=0) as ran:
+            code, out = self.main("run", "--owner", "o", "--job", "j", "--minutes", "1", "--", *self.job)
+        self.assertEqual((code, ran.call_count), (0, 1), out)
+        self.assertIn("ran unbooked because the config can't be used", out)
+        self.nothing_told(out)
+
     def test_before_the_start_nothing_ran_and_it_says_so(self):
         """An error of any kind as the runner is started: 75, no run, and no command line in what is said or kept."""
         for e in (subprocess.TimeoutExpired(self.job, 30), OSError(2, "No such file or directory", "plain-" + SECRET),

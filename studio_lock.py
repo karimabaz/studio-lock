@@ -17294,9 +17294,10 @@ def _git_head(g):
 
 
 def ticket_lives(owner, command):
-    """Does a ticket have this owner's command already? (live_ticket, which says so, without an error)."""
+    """Before any run without a booking: does a ticket have this owner's command already? (live_ticket, which says so,
+    without an error; an owner nobody named is worked out as zero_flags does, which may not have come to it.)"""
     try:
-        return live_ticket(owner, command) is not None
+        return live_ticket(owner or infer_owner(), command) is not None
     except Exception:
         return False
 
@@ -19047,8 +19048,8 @@ def say_anyway(text, **data):
 def live_ticket(owner, command):
     """This owner's ticket for this command in this folder that is still waiting or running, or None."""
     for t in all_tickets(live_only=True):
-        if (ticket_check(t) or {}).get("state") in TICKET_LIVE and t.get("owner") == owner and t.get(
-                "command_hash") == command_hash(command):
+        if t.get("owner") == owner and t.get("command_hash") == command_hash(command) and (
+                ticket_check(t) or {}).get("state") in TICKET_LIVE:   # (another ticket's trouble never hides this one)
             say_anyway("this command is already %s as ticket %s, so no second copy was queued. Next: `studio_lock ticket "
                 "status %s --wait 40`." % (t["state"], t["id"], t["id"]), state="ticket", ticket=t["id"],
                 ticket_state=t["state"], duplicate=True)
@@ -36594,7 +36595,8 @@ def main(argv=None):
     except SystemExit as e:                             # a broken config: `run` still runs the job (fail open)
         if a.cmd != "run" or not command or not isinstance(e.code, str):
             raise
-        if glass_busy():
+        job_words(command)
+        if glass_busy() or ticket_lives(a.owner, command):   # (a runner that has it is never joined by a second run)
             return BUSY
         why = e.code.replace("studio_lock: ", "", 1)
         say("ran unbooked because the config can't be used (%s). Your command runs now without a booking." % why,
