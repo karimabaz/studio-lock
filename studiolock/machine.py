@@ -1,7 +1,7 @@
 """The computer right now: memory, the commit limit, the processor and ports. Reads only, decides nothing."""
 import contextlib
+import ctypes
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -34,12 +34,16 @@ def _linux_memory():
 
 
 def _mac_memory():
-    total = int(output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) / 2.0 ** 30
-    text = output(["/usr/bin/vm_stat"])
-    page = int(re.search(r"page size of (\d+)", text).group(1))
-    pages = sum(int(re.search(r"Pages %s:\s+(\d+)" % kind, text).group(1)) for kind in
-                ("free", "inactive", "speculative"))
-    return total, pages * page / 2.0 ** 30
+    """From the kernel itself: starting vm_stat for it takes several times as long."""
+    system = ctypes.CDLL("/usr/lib/libSystem.dylib")
+    total, page, count = ctypes.c_uint64(), ctypes.c_size_t(), ctypes.c_uint(38)
+    pages = (ctypes.c_uint * count.value)()             # struct vm_statistics64: free, active, inactive and more
+    host = system.mach_host_self()
+    if system.sysctlbyname(b"hw.memsize", ctypes.byref(total), ctypes.byref(ctypes.c_size_t(8)), None, ctypes.c_size_t(0)) or \
+            system.host_page_size(host, ctypes.byref(page)) or \
+            system.host_statistics64(host, 4, pages, ctypes.byref(count)):
+        raise OSError("the Mac doesn't say how much memory is free")
+    return total.value / 2.0 ** 30, (pages[0] + pages[2]) * page.value / 2.0 ** 30
 
 
 def processor_times():

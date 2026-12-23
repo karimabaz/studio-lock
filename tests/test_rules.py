@@ -51,14 +51,14 @@ class WhoStarts(unittest.TestCase):
     def test_the_reason_reads_like_sentences(self):
         young = runs(size=4, used=1, age=5)
         self.assertEqual(decide([ask("a", 3)], [young], computer(6.8, cushion=2.0))["a"],
-                         "Needs 3.0 GB of memory. 6.8 GB is free, but 3.0 GB of it is kept for jobs that just started and 2 GB "
+                         "Needs 3.0 GB of memory. 6.8 GB is free, but 3.0 GB of it is kept for jobs that run already and 2 GB "
                          "always stays free. Smaller jobs may go first for another 30 minutes")
         self.assertEqual(decide([ask("a", 3, waited=9999)], [runs()], computer(4.0, cushion=2.0))["a"],
                          "Needs 3.0 GB of memory. 4.0 GB is free, but 2 GB always stays free. Nothing goes before it now")
 
     def test_what_a_young_job_has_not_used_yet_is_kept_back(self):
         young = runs(size=8, used=2, age=59)
-        self.waits(decide([ask("a", 4)], [young], computer(15.9))["a"], "6.0 GB of it is kept for jobs that just started")
+        self.waits(decide([ask("a", 4)], [young], computer(15.9))["a"], "6.0 GB of it is kept for jobs that run already")
         self.starts(decide([ask("a", 4)], [dict(young, age=61)], computer(15.9))["a"])
 
     def test_two_that_fit_one_by_one_do_not_start_together_when_both_do_not_fit(self):
@@ -129,6 +129,21 @@ class WhoStarts(unittest.TestCase):
 
     def test_memory_that_cannot_be_read_stops_nobody(self):
         self.starts(decide([ask("a", 50)], [runs()], computer(None))["a"])
+
+
+class Growing(unittest.TestCase):
+    """A 16 GB computer, as measured: 4.26 GB free, two jobs known at 0.23 GB ask, and four others are far over their size."""
+
+    def start(self, grew, free=4.26, **more):
+        others = [runs(str(number), size=0.23, used=1.5, grew=rise, **more) for number, rise in enumerate(grew)]
+        return decide([ask("a", 0.23), ask("b", 0.23)], others, computer(free, cushion=2.0))
+
+    def test_what_a_job_over_its_size_still_grows_is_kept_back(self):
+        self.assertIn("4.5 GB of it is kept", self.start((0.8, 0.7, 0.8, 0.0))["a"])
+        self.assertIn("0.6 GB of it is kept", self.start((0.06, 0, 0, 0), free=2.5)["a"])
+        self.assertEqual(self.start((0.0, 0.0, 0.0, 0.005)), {"a": None, "b": None})
+        within = [runs("within", size=2.0, used=1.5, grew=0.8)]
+        self.assertIsNone(decide([ask("a", 0.23)], within, computer(4.26, cushion=2.0))["a"])
 
 
 class GraphicsCard(unittest.TestCase):
