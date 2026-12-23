@@ -1,18 +1,19 @@
-"""What a phone and this computer say to each other after the handshake: one JSON object a line, the phone asks and this
-answers (PHONE-LINK.md, "Pairing" and "Messages"). A phone reads the report, asks for less and moves a waiting job; nothing
-here gives agents more room.
+"""What a phone and this computer say to each other inside TLS: one JSON object a line, the phone asks and this answers
+(PHONE-LINK.md, "Who the phone is", "Pairing" and "Messages"). A phone reads the report, asks for less and moves a waiting
+job; nothing here gives agents more room.
 """
 import hashlib
 import json
 import os
+import socket
 import threading
 import time
 
 from . import __version__, board, jobs, person, phone_state, report, store, turns
 
-PROTOCOL = 1
+PROTOCOL = 2
 PAIR_SECONDS, IDLE_SECONDS, WATCH_SECONDS, SEND_SECONDS = 30, 120, 30, 10
-LONGEST_REQUEST, LONGEST_ANSWER = 16 * 1024, 1024 * 1024
+LONGEST_PROOF, LONGEST_REQUEST, LONGEST_ANSWER = 1024, 16 * 1024, 1024 * 1024
 AT_ONCE, A_SECOND = 20, 1.0     # requests: this many at once, then so many a second
 REPORT_SECONDS = 2.0
 OPS = ("hello", "ping", "report", "watch", "mode", "reorder")
@@ -55,18 +56,28 @@ class Line:
     """A phone's connection as lines of JSON. `still()` tells whether it may go on."""
 
     def __init__(self, stream, still):
-        self._stream, self._still = stream, still
+        self._stream, self._still, self._kept = stream, still, b""
+
+    def first(self, until):
+        """The first line, in which the phone says who it is: None when it is too long or can't be read, WAITING when none
+        came by then."""
+        while b"\n" not in self._kept and len(self._kept) <= LONGEST_PROOF:
+            more = self._receive()
+            if more == b"" or time.monotonic() > until:
+                return WAITING
+            self._kept += more or b""
+        line, _, self._kept = self._kept.partition(b"\n")
+        return _parsed(line) if len(line) <= LONGEST_PROOF else None
 
     def requests(self, until):
         """Each request as it comes (None for one that can't be read), and now and then WAITING, so that whoever asks can
         look around. Ends when the phone goes, at `until()`, or after a request that is too long."""
-        kept = b""
         while True:
-            line, found, rest = kept.partition(b"\n")
+            line, found, rest = self._kept.partition(b"\n")
             if len(line) > LONGEST_REQUEST:
                 return self.send(refusal(None, "too_large", "a request is at most 16 KB"))
             if found:
-                kept = rest
+                self._kept = rest
                 yield _parsed(line)
                 continue
             if time.monotonic() > until() or not self._still():
@@ -74,7 +85,7 @@ class Line:
             more = self._receive()
             if more == b"":
                 return
-            kept += more or b""
+            self._kept += more or b""
             yield WAITING
 
     def _receive(self):
@@ -82,7 +93,7 @@ class Line:
         self._stream.settimeout(0.5)
         try:
             return self._stream.recv(4096)
-        except TimeoutError:
+        except socket.timeout:
             return None
         except OSError:
             return b""
@@ -138,16 +149,36 @@ def _line(value):
     return (json.dumps(value, separators=(",", ":")) + "\n").encode()
 
 
+# ---------------------------------------------------------------- who it is
+
+def proof(request):
+    """(who a phone says it is, the key it gives for it) in its first line; both empty when that is something else."""
+    said = request if isinstance(request, dict) and request.get("op") == "auth" else {}
+    who, key = [one if isinstance(one, str) else "" for one in (said.get("who"), said.get("key"))]
+    return who, key.encode("utf-8", "replace")
+
+
+def welcome(request):
+    """The answer to a phone that proved who it is."""
+    return answer(_id_of(request))
+
+
+def not_known(request):
+    """The answer to anyone else, the same whatever was wrong."""
+    return refusal(_id_of(request), "not_known", "this computer doesn't know this phone or code")
+
+
 # ---------------------------------------------------------------- pairing
 
-def pair(host, line, code_id):
+def pair(host, line, request, code_id):
     """The visit of whoever proved the one-time code. The first gets a key of its own; any later one hears that the code
     was used, because it may be the person's own phone and something else was quicker."""
     state = phone_state.use_code(code_id)
     if state == "used":
-        line.send(refusal(None, "code_used", "This code was already used by another device; check the Studio Lock window"))
+        line.send(refusal(_id_of(request), "code_used", "This code was already used by another device; check the Studio Lock window"))
     if state != "ok":
         return
+    line.send(welcome(request))
     until = time.monotonic() + PAIR_SECONDS
     for request in line.requests(lambda: until):
         if request is WAITING:
@@ -166,8 +197,9 @@ def _paired(host, number, code_id, name):
     if not phone:
         return refusal(number, "too_many_phones", "Phone link is off, or %d phones are paired: forget one first" %
                        phone_state.MOST_PHONES)
-    return answer(number, device={"id": phone["id"], "name": phone["name"]}, identity=phone_state.PHONE + phone["id"],
-                  key=phone_state.as_text(phone["key"]), machine=report.identity(), port=host.port)
+    return answer(number, device={"id": phone["id"], "name": phone["name"]}, who=phone_state.PHONE + phone["id"],
+                  key=phone_state.as_text(phone["key"]), machine=report.identity(), port=host.port,
+                  c=phone_state.fingerprint())
 
 
 def _greeting(number, phone, ops):
@@ -178,7 +210,7 @@ def _greeting(number, phone, ops):
 # ---------------------------------------------------------------- a paired phone
 
 class Visit:
-    """A paired phone's connection, from the handshake to its end."""
+    """A paired phone's connection, from its proof to its end."""
 
     def __init__(self, host, line, phone):
         self.host, self.line, self.phone = host, line, phone

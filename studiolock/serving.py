@@ -2,21 +2,20 @@
 and loading the web server itself would cost each of them time."""
 import contextlib
 import os
-import sys
 
 from . import board, jobs, process, store, tickets
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # the folder this version is in
 
 
-def running(for_phones=False, on_screen=False):
+def running(on_screen=False):
     """What page.json says of the server that runs now, or None. One of a version that isn't used any more doesn't count: it
-    is about to end. `for_phones`: only one that can answer phones, which takes a newer Python than the page does.
-    `on_screen`: only one that can show the page's questions, which one that a job in a remote shell started can't."""
+    is about to end. `on_screen`: only one that can show the page's questions, which one that a job in a remote shell started
+    can't."""
     said = store.read_json(store.path("page.json"))
     if not isinstance(said, dict) or not board.owner_lives(said) or is_replaced(said.get("root")):
         return None
-    return said if (said.get("phones") or not for_phones) and (said.get("screen") or not on_screen) else None
+    return said if said.get("screen") or not on_screen else None
 
 
 def start():
@@ -43,11 +42,9 @@ def keep_for_phones():
     """A paired phone finds this computer whenever it is on: when the server isn't there, after a restart for example, the
     next job starts it. A look at a few small files, while the job runs already; it never hears of trouble. Not from inside a
     job: the server would be one of its processes."""
-    if sys.version_info < (3, 13) or os.environ.get(jobs.INSIDE):
+    if os.environ.get(jobs.INSIDE):
         return
     with contextlib.suppress(Exception):
         from . import phone_state                       # here: a copy without Phone link has none
-        if phone_state.has_phones() and not running(for_phones=True) and phone_state.may_write():
-            from . import phone_server                  # only now: it takes time to load
-            if not phone_server.why_not():
-                start()
+        if phone_state.has_phones() and not running() and phone_state.may_write():
+            start()

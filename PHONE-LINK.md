@@ -1,4 +1,4 @@
-# Phone link, protocol version 1
+# Phone link, protocol version 2
 
 Phone link lets a phone app (B7 Launcher is the one built for it; the protocol is open and any app may speak it) see
 Studio Lock on a computer and ask it for less: "I'm using it", "Pause new jobs", and moving a waiting job up the line.
@@ -15,7 +15,8 @@ small client written from this page alone.
   connections and discovery probes; it never starts a connection.
 - **Your own network only.** It answers addresses on your own networks (below) and closes anything else before reading a
   byte.
-- **Encrypted, for phones you paired.** TLS with a pre-shared key that only that phone and that computer have.
+- **Encrypted, for phones you paired.** TLS with this computer's own certificate, which the phone knows from the QR
+  code, and inside it a key that only that phone and that computer have.
 - **Never more than the report.** A phone reads the same document as `studio_lock report`, with every text in it
   redacted the way the report is. Studio Lock never has agent tokens, API keys or model traffic, so it can't send them.
 - **A phone only asks for less**, plus moving a waiting job in line, as the person does on the page. It can't
@@ -23,9 +24,10 @@ small client written from this page alone.
 
 ## Requirements on the computer
 
-Python 3.13 or newer with TLS-PSK in its `ssl` module (every python.org build and the usual Linux packages).
-On older Python the page's card says so, `phone pair`, `phone on` and `phone serve` print
-`Phone link needs Python 3.13 or newer`, and everything else in Studio Lock keeps working on 3.8 and newer.
+Nothing to install: it works on every Python that Studio Lock runs on (3.8 and newer). The computer's certificate is made
+by what the system has: Windows PowerShell, which is part of Windows 10 and 11, and elsewhere the `openssl` program,
+which macOS and Linux bring. Where that is missing, the page's card and `phone pair`, `phone on` and `phone serve` say so
+in a sentence, and everything else in Studio Lock keeps working.
 
 **There is nothing to keep open.** While Phone link is on and a phone is paired, the small server behind Studio Lock's
 page stays in the background and answers phones. After a restart of the computer the first job Studio Lock runs brings
@@ -57,7 +59,7 @@ Turning off and forgetting ask for less, so anyone may do them (like "Pause new 
 The QR code holds one URI, UTF-8, byte mode, error correction level M:
 
 ```
-b7sl://pair?v=1&id=<machine id>&n=<name>&h=<addresses>&p=<port>&s=<pairing secret>&i=<pairing identity>
+b7sl://pair?v=2&id=<machine id>&n=<name>&h=<addresses>&p=<port>&s=<pairing secret>&i=<pairing id>&c=<fingerprint>
 ```
 
 Fields come in this order, joined by `&`, each `key=value`. A client must not rely on the order, must ignore keys it
@@ -65,13 +67,14 @@ doesn't know, and must refuse a URI whose `v` it doesn't support.
 
 | Key | Format | Meaning |
 |---|---|---|
-| `v` | decimal integer, `1` | Protocol version. Refuse anything else (tell the person to update the app). |
+| `v` | decimal integer, `2` | Protocol version. Refuse anything else (tell the person to update the app). |
 | `id` | exactly 32 lowercase hex characters (`[0-9a-f]{32}`) | The computer's lasting id, the report's `machine.id`. Group and remember computers by it. |
 | `n` | percent-encoded UTF-8 (RFC 3986, every byte outside `A-Z a-z 0-9 - . _ ~` encoded, a space as `%20`), at most 64 characters encoded | The computer's name to show (`machine.name`). Display only; may be cut short. |
-| `h` | comma-separated list of 0 to 8 addresses, no spaces | Addresses to try, in this order: home network IPv4, then Tailscale (or another VPN range from config) IPv4, then IPv6, and last, only while the owner's switch is on and the router let it in, one public IPv4 or IPv6 address. IPv4 in dotted decimal (`192.168.1.20`). IPv6 in RFC 5952 compressed form, **without brackets** and without a zone (`fd7a:115c:a1e0::5`). Link-local and loopback addresses are never listed. May be empty (then the person types an address). |
+| `h` | comma-separated list of 0 to 8 addresses, no spaces | Addresses to try, in this order: home network IPv4, then Tailscale (or another VPN range from config) IPv4, then IPv6. IPv4 in dotted decimal (`192.168.1.20`). IPv6 in RFC 5952 compressed form, **without brackets** and without a zone (`fd7a:115c:a1e0::5`). Link-local and loopback addresses are never listed. May be empty (then the person types an address). |
 | `p` | decimal integer, 1024 to 65535 | TCP port for the link and UDP port for discovery. Default 47823. |
-| `s` | base64url (RFC 4648 section 5) **without padding**, exactly 43 characters | The 32-byte pairing secret. Use it once, as the TLS-PSK key of the pairing connection, then forget it. |
-| `i` | `slp1:p:` followed by exactly 16 lowercase hex characters | The TLS-PSK identity of the pairing connection, used as is. |
+| `s` | base64url (RFC 4648 section 5) **without padding**, exactly 43 characters | The 32-byte pairing secret. Use it once, as the `key` of the pairing connection ("Who the phone is"), then forget it. |
+| `i` | exactly 16 lowercase hex characters | The pairing id: the pairing connection says it is `p:<i>`. |
+| `c` | base64url without padding, exactly 43 characters | The SHA-256 of the computer's certificate (its DER bytes, as TLS sends them). Refuse any other certificate, and keep `c` with the phone's key. |
 
 The code works once and for 10 minutes. Every new code has a new `i` and `s`, and only the newest works. Treat it like
 a password: never log it, never upload it.
@@ -79,85 +82,84 @@ a password: never log it, never upload it.
 Worked example (this exact string is checked by the tests; the secret is the bytes 0x00 to 0x1f):
 
 ```
-b7sl://pair?v=1&id=8f14e45fceea167a5a36dedd4bea2543&n=Studio%20PC&h=192.168.1.20,100.101.102.103,fd7a:115c:a1e0::5&p=47823&s=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&i=slp1:p:0123456789abcdef
+b7sl://pair?v=2&id=8f14e45fceea167a5a36dedd4bea2543&n=Studio%20PC&h=192.168.1.20,100.101.102.103,fd7a:115c:a1e0::5&p=47823&s=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&i=0123456789abcdef&c=ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8
 ```
 
 Parsed: id `8f14e45fceea167a5a36dedd4bea2543`, name `Studio PC`, addresses `192.168.1.20`, `100.101.102.103`
-(Tailscale), `fd7a:115c:a1e0::5` (Tailscale IPv6), port 47823, secret `000102...1e1f` (32 bytes), identity
-`slp1:p:0123456789abcdef`.
+(Tailscale), `fd7a:115c:a1e0::5` (Tailscale IPv6), port 47823, secret `000102...1e1f` (32 bytes), pairing id
+`0123456789abcdef`, fingerprint `202122...3e3f` (32 bytes).
 
 ## TLS
 
-Every connection is TLS with an external pre-shared key (TLS-PSK) and no certificates.
+Every connection is ordinary TLS, and the computer shows its own certificate: self-signed, ECDSA P-256, made once on this
+computer, valid for a hundred years, with the name "Studio Lock" and nothing about the computer or its person.
 
-**TLS 1.3 (preferred).**
-- External PSK, the 32 raw key bytes, hash SHA-256.
-- PSK key exchange mode **psk_dhe_ke only**: the client must send a `key_share` (X25519 or secp256r1) and offer
-  `psk_dhe_ke`. The server refuses `psk_ke` (PSK without (EC)DHE); that is tested. This gives forward secrecy: a key
-  stolen later can't decrypt recorded traffic.
-- Cipher suites: `TLS_AES_128_GCM_SHA256` or `TLS_CHACHA20_POLY1305_SHA256` (the PSK's hash is SHA-256, so
-  `TLS_AES_256_GCM_SHA384` can't be used).
-- No session tickets are issued and none are accepted: every connection proves the key again, so a forgotten phone
-  can't resume its way back in. Clients must not offer resumption PSKs.
+- **The phone checks one thing: the SHA-256 of the certificate it got (DER) is `c` from the QR code.** No names, no
+  authorities, no dates. It checks before it sends anything, and closes when it differs. A phone that skips this check
+  would give its key to anyone.
+- TLS 1.3, or 1.2 where one side has no 1.3. In 1.2 only `ECDHE_ECDSA` suites with AES-GCM or ChaCha20-Poly1305; CBC and
+  suites without a fresh key exchange are refused (tested). So a key stolen later can't decrypt recorded traffic.
+- No session tickets and no resumption: every connection proves everything again. No compression, no renegotiation.
+- The computer asks for no client certificate. The phone proves who it is inside TLS (next).
 
-**TLS 1.2 (for clients without TLS 1.3 external PSK).**
-- Exactly one cipher suite: `TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256` (0xCCAC, RFC 7905). ECDHE with an AEAD.
-- Plain PSK (`TLS_PSK_WITH_*`), DHE-PSK and CBC suites are refused; that is tested.
-- No renegotiation, no compression, no session tickets.
+**Android** needs no extra library: the platform's own `SSLContext` with an `X509TrustManager` whose
+`checkServerTrusted` hashes `chain[0].encoded` with SHA-256, compares it with `c`, and throws `CertificateException` when
+it differs, whatever else is true of the certificate. Leave its `getAcceptedIssuers` empty, and set no host name check on
+a raw `SSLSocket` (it has none by itself). Finish the handshake (`startHandshake()`) before writing. TLS 1.3 is in
+Android 10 and newer; older ones use 1.2.
 
-**PSK identities** (sent in the clear by TLS):
-- Pairing: `slp1:p:<16 hex>`, from the QR code's `i`.
-- A paired phone: `slp1:d:<32 hex device id>`, from the pairing answer's `identity`.
+## Who the phone is
 
-The server sends no identity hint. A wrong key, an unknown identity, a late pairing identity, or a forgotten phone all
-end in the same TLS handshake failure: for an identity it doesn't know, the server answers with a key nobody has, so
-the alert is exactly the one a wrong key gets (TLS 1.3 and 1.2 alike; tested). The client can't tell which, by
-design. A pairing identity whose code was already used is the one exception: see "Pairing".
+The phone's first line inside TLS, sent within 3 seconds of connecting, handshake included:
 
-**Android.** The platform's TLS (Conscrypt) no longer offers PSK in a supported API (`PskKeyManager` is deprecated
-and never covered TLS 1.3). The expected client is Bouncy Castle's low-level TLS API (`org.bouncycastle.tls`, not
-BCJSSE): TLS 1.3 with an external PSK and `psk_dhe_ke`, falling back to TLS 1.2 with
-`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`. Confirm both on a real phone against `studio_lock phone serve`
-before relying on them.
+```
+{"op":"auth","id":1,"who":"d:<32 hex device id>","key":"<43 base64url characters>"}
+```
+
+`who` is `d:` and the phone's id with its own key (both from the pairing answer), or `p:` and the QR code's `i` with its
+`s`. The line is at most 1 KB. The phone may send its next request right behind it without waiting.
+
+- It is right: `{"v":2,"id":1,"ok":true}`, and the connection goes on with "Pairing" or "Messages".
+- Anything else, a wrong key, a name nobody has, a code that ran out, a forgotten phone, another request:
+  `{"v":2,"id":1,"ok":false,"error":"not_known","message":"..."}`, always the same, and the connection closes. The phone
+  can't tell which, by design. Before a right proof the computer answers nothing else.
+- A code that was used already is the one exception: see "Pairing".
 
 ### Keeping the key on the phone
-
-The device key is the TLS-PSK key itself: TLS feeds it into HKDF, so it has to exist as raw bytes in the app's memory
-for the handshake. Android Keystore can't run that step with a non-extractable key. Expected practice:
 
 1. When pairing answers, wrap the 32-byte key at once with an AES-GCM key that lives in Android Keystore
    (non-exportable, StrongBox where the phone has it), store only the wrapped bytes and the IV, and zero the
    plaintext array.
-2. For each connection, unwrap into a fresh byte array, hand it to the TLS stack's PSK callback, and zero the array as
-   soon as the handshake finishes (or fails).
+2. For each connection, unwrap it after the certificate was checked, send it, and zero the array.
 3. Never log, back up, sync or export the key. Exclude it from Android backups.
 4. Forgetting the computer in the app deletes the wrapped key.
 
 ## Pairing
 
 1. Scan the QR code. Try the addresses in `h` in order (see "Finding the computer"), TCP to port `p`.
-2. TLS-PSK handshake with identity `i` and key `s`. The first connection that completes the handshake **burns** the
-   pairing: no second connection can pair with it, even if this one goes no further. A later connection with the
-   same code (until it runs out) completes the handshake and gets, at once and unasked,
-   `{"v":1,"id":null,"ok":false,"error":"code_used","message":"This code was already used by another device; check the Studio Lock window"}`,
+2. TLS, the check of `c`, then the proof with `p:<i>` and `s`. The first connection that proves the code **burns** it: no
+   second connection can pair with it, even if this one goes no further. A later connection that proves the same code
+   (until it runs out) gets
+   `{"v":2,"id":1,"ok":false,"error":"code_used","message":"This code was already used by another device; check the Studio Lock window"}`,
    then the connection closes. Show that message: it means something else scanned the code first, and the person
    should check the computer.
 3. Within 30 seconds send:
    ```
-   {"op":"pair","id":1,"name":"Pixel 8"}
+   {"op":"pair","id":2,"name":"Pixel 8"}
    ```
    `name` is what the person will see in `studio_lock phone list` (printable text; cut to 40 characters; secrets in it
    are redacted). `{"op":"hello"}` may come first.
 4. The answer, then the server closes the connection:
    ```
-   {"v":1,"id":1,"ok":true,"device":{"id":"<32 hex>","name":"Pixel 8"},"identity":"slp1:d:<32 hex>",
-    "key":"<43 base64url characters, no padding: 32 bytes>","machine":{"id":"<32 hex>","name":"Studio PC"},"port":47823}
+   {"v":2,"id":2,"ok":true,"device":{"id":"<32 hex>","name":"Pixel 8"},"who":"d:<32 hex>",
+    "key":"<43 base64url characters, no padding: 32 bytes>","machine":{"id":"<32 hex>","name":"Studio PC"},"port":47823,
+    "c":"<the QR code's c>"}
    ```
-5. Store `identity` and `key` (wrapped, as above), the machine id and name, the port, and the address that worked.
-   From now on connect with `identity` and `key`.
+5. Store `who`, `key` (wrapped, as above) and `c`, the machine id and name, the port, and the address that worked.
+   From now on connect with these.
 
 Errors here: `code_used` (above), `not_paired` (anything but `hello` or `pair`), `too_many_phones` (16 are paired
-already, or the code was closed or Phone link turned off meanwhile). If pairing fails after the handshake, the code is
+already, or the code was closed or Phone link turned off meanwhile). If pairing fails after the proof, the code is
 spent: the person asks for a new one.
 
 **What the person sees.** The page or the terminal that asks for a code shows a 4-digit number, and the Studio Lock
@@ -175,7 +177,7 @@ seconds can finish.
 
 ## Messages
 
-After the handshake, both sides send **one JSON object per line** (UTF-8, `\n` ends each line, no `\n` inside). The
+Inside TLS, both sides send **one JSON object per line** (UTF-8, `\n` ends each line, no `\n` inside). The
 client sends requests; the server answers each in order, one line each. The only line the server sends unasked is the
 revocation notice.
 
@@ -185,12 +187,12 @@ stop reading there. A report that would be longer has its longest lists cut shor
 
 Request: `{"op":"<name>","id":<number or string, at most 64 characters, optional>, ...}`
 
-Answer: `{"v":1,"id":<the request's id>,"ok":true, ...}` or
-`{"v":1,"id":<id>,"ok":false,"error":"<code>","message":"<text for a person>"}`
+Answer: `{"v":2,"id":<the request's id>,"ok":true, ...}` or
+`{"v":2,"id":<id>,"ok":false,"error":"<code>","message":"<text for a person>"}`
 
 | op | Request fields | Answer fields |
 |---|---|---|
-| `hello` | | `protocol` (1), `studio_lock` (version), `machine` {`id`, `name`}, `device` {`id`, `name`}, `ops` (the ops this connection may use) |
+| `hello` | | `protocol` (2), `studio_lock` (version), `machine` {`id`, `name`}, `device` {`id`, `name`}, `ops` (the ops this connection may use) |
 | `ping` | | nothing more |
 | `report` | | `etag` (16 hex), `report` (the report, schema 1, described in "The report"; redacted) |
 | `watch` | `etag` (from the last report), `seconds` (1 to 30, default 30) | waits until the report differs from `etag` or the time is up: `changed` true with `etag` and `report`, or `changed` false with `etag` |
@@ -207,21 +209,22 @@ the connection then ends; or an answer that would be over 1 MiB, and it goes on)
 (Studio Lock's board is busy; ask again in a second), `unavailable` (the computer's config is broken; only the full
 Studio Lock 4 sends it), `loosen` (with `how`: the command the person types, for example `studio_lock mode normal`; a
 phone can't give agents more room), `lockdown` (the person broke the glass; only `paused` is allowed until they run
-`studio_lock restore`), `not_waiting` (that job started or left the line), `not_paired`, `too_many_phones`,
-`code_used`, `revoked`.
+`studio_lock restore`), `not_waiting` (that job started or left the line), `not_known`, `not_paired`,
+`too_many_phones`, `code_used`, `revoked`.
 
 The `id` of a request is echoed only when it is a string of at most 64 characters or a whole number up to 2^53;
 anything else comes back as `null`. A request nested too deeply to read is a `bad_request`.
 
 **Revocation.** When this phone is removed, or Phone link is turned off, a connected phone gets
-`{"v":1,"ok":false,"event":"revoked","error":"revoked","message":"..."}` and the connection closes within 2
-seconds (a `watch` in progress ends the same way). New handshakes fail at once. The app should say the computer
-forgot this phone and offer to pair again.
+`{"v":2,"ok":false,"event":"revoked","error":"revoked","message":"..."}` and the connection closes within 2
+seconds (a `watch` in progress ends the same way). New connections get `not_known` at once. The app should say the
+computer forgot this phone and offer to pair again.
 
 **A closed connection means reconnect.** `revoked` is sent for those two reasons only. When Studio Lock stops, restarts
 or updates, or the computer sleeps, the connection simply closes with no event, in the middle of a `watch` too. Keep
 the key and connect again: at once, then after 1, 2, 4 and up to 30 seconds. Never forget a pairing because a
-connection closed or a handshake failed; only `revoked`, or the person, ends it.
+connection closed, a handshake failed or the answer was `not_known`; only `revoked`, or the person, ends it. (After
+`not_known`, tell the person that the computer doesn't know this phone and offer to pair again.)
 
 ## The report
 
@@ -257,33 +260,30 @@ What the full Studio Lock 4 sends and this version doesn't, so a client may not 
 
 ## Limits
 
-- Connections still in their handshake: 32 at once, 8 per address (an IPv6 address counts as its whole /64). When
-  full, one is closed to make room: first one that hasn't named an identity yet, then one that named an identity
-  nobody has, and a handshake that named a paired phone or the open pairing only if every one did; among equals the
-  busiest address, then the oldest. So someone holding connections open, even from many addresses, can't lock a
-  phone out once its first message has arrived.
-- 3 seconds to finish the TLS handshake.
-- Finished connections: 8 at once, 4 per address; over that, a new one is closed. A connection idle for 120 seconds is
+- Connections that haven't proved who they are: 32 at once, 8 per address (an IPv6 address counts as its whole /64). When
+  full, one is closed to make room: from the busiest address, the oldest. So someone holding connections open, even from
+  many addresses, can't lock a phone out.
+- 3 seconds for the TLS handshake and the proof together; 1 KB for the proof's line.
+- Connections that proved it: 8 at once, 4 per address; over that, a new one is closed. A connection idle for 120 seconds is
   closed (a `watch` counts as activity).
 - 16 KB per request line; over that, `too_large` and the connection ends. 1 MiB per answer line ("Messages").
 - 20 requests at once, then 1 per second (a token bucket); over that, `slow_down`.
-- An address with 10 failed handshakes in a minute is refused for a minute. Only a handshake that named an identity
-  and failed counts: a connection closed to make room, or one that timed out without saying who it was, never does. An address that several paired phones
-  have connected from (a VPN or router that forwards for them) is never refused as a whole: there the limit counts
-  per identity.
+- An address with 10 wrong proofs in a minute is refused for a minute. A connection closed to make room, or one that never
+  said who it was, doesn't count. An address that several paired phones have connected from (a VPN or router that
+  forwards for them) is never refused as a whole: there the limit counts per `who`.
 - 16 paired phones.
 - Discovery: 5 probes per address in 10 seconds, 500 probes checked from everyone in 10 seconds, 50 answers in 10
   seconds.
 
 ## Finding the computer
 
-Try, in order, each with a short timeout (2 to 3 seconds) and stop at the first that completes the TLS handshake:
+Try, in order, each with a short timeout (2 to 3 seconds) and stop at the first that completes the TLS handshake with the
+right certificate:
 
 1. The address that worked last time.
 2. On the home Wi-Fi: the home network addresses from the QR code. Away from home (mobile data, other Wi-Fi):
    the Tailscale addresses first (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
-3. The other addresses from the QR code. The last one may be a public address ("The full Studio Lock 4", below); the
-   same handshake protects it, so an app needs no special case, and must not refuse it.
+3. The other addresses from the QR code.
 4. Discovery (below), on the home Wi-Fi only.
 
 **Discovery** finds the computer after its home network address changed. It works only on the local network
@@ -334,18 +334,20 @@ port on your router: public addresses are refused anyway.
 What Studio Lock can and can't tell: Python's standard library can't tell which network interface is public, so
 Studio Lock judges each connection by its source address, not by the interface it came in on. On a network you share
 with strangers (a cafe, a dorm, an office), they are "your network" too. They can reach the port and see that
-something answers TLS there; without a paired phone's key every handshake fails, repeated failures are refused for a
-while, and connections held open are closed to make room for your phone. They can still slow it down by flooding it.
+something answers TLS there, with a certificate that says "Studio Lock"; without a paired phone's key they hear only
+`not_known`, repeated failures are refused for a while, and connections held open are closed to make room for your phone.
+They can still slow it down by flooding it.
 Turn Phone link off on such networks if you like (`studio_lock phone off`).
 
 ### The full Studio Lock 4
 
-The full version speaks the same protocol. It also has "the owner's switch" (off by default), which lets paired phones
-connect over the internet: only then the QR code's `h` ends with one public address. This version has no such switch
-and never sends one. Both keep the paired phones in the same files, so changing from one to the other keeps every
-phone paired.
+The full version speaks version 1, so a phone paired with one of the two has to pair again after a change to the other.
 
 ## Keys, for reviewers
+
+`phone.pem`, in the same folder as `person.key` (below) and for that user alone, holds this computer's certificate and
+its private key. The system makes it when the person first turns Phone link on; the key comes to Studio Lock through a
+pipe, never on a command line or in a temporary file, and Windows keeps no copy.
 
 Every phone secret is derived from `person.key` (a random key made on this computer) with HMAC-SHA256 and a label, so
 no other secret is stored and a phone's key has exactly `person.key`'s protection. It lies in the person's private
@@ -358,8 +360,8 @@ device key     = HMAC-SHA256(person.key, "studio-lock phone link v1" 0x00 "devic
 ```
 
 `phones.json` (on or off, port, paired phones' ids and names, a pairing in progress) holds no secret and is signed with
-`person.key`; edited outside Studio Lock it is ignored and Phone link is off. If `person.key` is replaced, every phone
-must pair again.
+`person.key`, over `phone.pem` too. When one of the three is changed, damaged or lost outside Studio Lock, Phone link is
+off; turning it on again makes a new certificate, and every phone must pair again.
 
 **What no box can prevent.** Any program that runs as the person can turn Phone link on without a box and without a Yes:
 it reads `person.key` and signs a `phones.json` of its own, or puts an older one back. With that key it can also pair a
@@ -382,9 +384,24 @@ answer         534c5231bacf7d35d5b9226f2a8e552402b4371a94653eb5c745254d410abffc6
 
 ## Versioning
 
-- The QR code's `v` and every answer's `v` are the protocol version, now 1. A change a version 1 client can't ignore
-  raises it; the server then still speaks version 1 for at least one Studio Lock release.
-- New ops, new answer fields and new error codes may be added within version 1. Clients ignore fields they don't know
+- The QR code's `v` and every answer's `v` are the protocol version, now 2. A change that a client can't ignore raises it.
+- New ops, new answer fields and new error codes may be added within version 2. Clients ignore fields they don't know
   and treat an unknown error code like its `message`.
 - `hello`'s `ops` lists what this server and this connection allow; check it before offering a feature.
 - The report inside has its own `schema` ("The report").
+
+### From version 1 to 2
+
+Version 1 never left its trials, and nothing answers it any more.
+
+| | Version 1 | Version 2 |
+|---|---|---|
+| TLS | a pre-shared key (needed Bouncy Castle) | an ordinary certificate, checked by its fingerprint (the platform's TLS) |
+| QR code | `v=1`, `i=slp1:p:<16 hex>` | `v=2`, `i=<16 hex>`, and new: `c`, the fingerprint |
+| Who the phone is | the TLS-PSK identity `slp1:p:...` or `slp1:d:...` | the first line inside TLS, `auth`, with `p:...` or `d:...` and the key |
+| Nobody it knows | the TLS handshake fails | the answer `not_known`, then the connection closes |
+| `code_used` | sent unasked after the handshake | the answer to `auth` |
+| Pairing answer | `identity` | `who` in its place, and `c` |
+| To keep | identity, key | who, key, `c` |
+
+The keys, discovery, every other message, the limits and the report are the same; every answer's `v` is 2.

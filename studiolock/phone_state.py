@@ -1,8 +1,9 @@
 """What Phone link remembers: on or off, the paired phones, the one-time code, and the keys. It runs on every Python that the
 rest of Studio Lock does.
 
-phones.json holds no secret and is signed with person.key: changed by anything else it counts as off, with no phones. Every
-phone's key and every code's secret comes from person.key, so that one file must stay private. PHONE-LINK.md says how.
+phones.json holds no secret and is signed with person.key, together with this computer's certificate: when one of them was
+changed by anything else, it counts as off, with no phones. Every phone's key and every code's secret comes from person.key,
+so that file and the certificate's key must stay private. PHONE-LINK.md says how.
 """
 import base64
 import contextlib
@@ -14,14 +15,15 @@ import secrets
 import stat
 import time
 
-from . import board, store
+from . import board, phone_certificate, store
 
 PORT = 47823
 MOST_PHONES = 16
 CODE_SECONDS = 600
 FINISH_SECONDS = 35             # a used code is kept this long past its end, so that its phone can finish pairing
 LABEL = b"studio-lock phone link v1\x00"
-PHONE, CODE = "slp1:d:", "slp1:p:"                      # how a phone names itself in the TLS handshake
+PHONE, CODE = "d:", "p:"                                # how a phone says who it is: with its own id, or the open code's
+CERTIFICATE = "phone.pem"                               # and its key
 _OFF = {"on": False, "port": PORT, "devices": [], "pairing": None}
 
 
@@ -60,9 +62,22 @@ def _person_key():
         return None
 
 
+def certificate():
+    """This computer's certificate and its key, as PEM text; "" when there is none."""
+    try:
+        return store.read_text(file_path(CERTIFICATE))
+    except (OSError, ValueError):
+        return ""
+
+
+def fingerprint():
+    """What a phone knows this computer's certificate by, as the protocol writes it."""
+    return as_text(phone_certificate.fingerprint(certificate()))
+
+
 def _signature(key, state):
-    text = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
-    return hmac.new(key, LABEL + b"phones.json\x00" + text, "sha256").hexdigest()
+    text = json.dumps(state, sort_keys=True, separators=(",", ":"))
+    return hmac.new(key, LABEL + b"\x00".join([b"phones.json", certificate().encode(), text.encode()]), "sha256").hexdigest()
 
 
 def load(tries=10):
@@ -100,7 +115,8 @@ def _settled(state):
 
 
 def change(act):
-    """Let act(state) change the state while nobody else does, and save it signed. Returns what act returned."""
+    """Let act(state) change the state while nobody else does, and save it signed. Returns what act returned. The first time
+    it is on, and after anything else touched the files, this computer gets a new certificate."""
     if os.name == "nt":                                 # with the access list of the person's profile: the one Python makes for
         os.makedirs(folder(), exist_ok=True)            # a private folder names its "owner", which the full version refuses
     store.make_folder(folder())
@@ -109,12 +125,16 @@ def change(act):
     with board.locked(10, lock=file_path("phones.json.lock")):
         state = load()
         said = act(state)
-        del _settled(state)["refused"]
+        refused = _settled(state).pop("refused")
         if not os.path.lexists(file_path("person.key")):
             store.write_text(file_path("person.key"), secrets.token_hex(32), lasting=True)
         key = _person_key()
         if not key:
             raise board.BoardError("%s can't be read" % file_path("person.key"), "access")
+        if refused:
+            store.remove(file_path(CERTIFICATE))
+        if state["on"] and not certificate():
+            store.write_text(file_path(CERTIFICATE), phone_certificate.make(), lasting=True)
         store.write_json(file_path(), {"data": state, "sig": _signature(key, state)})
     return said
 
@@ -150,8 +170,7 @@ def derived(key, *parts):
 
 
 def keys(state):
-    """{the name a phone gives in the handshake: its key} for everyone who may connect now, the one-time code included until
-    it runs out."""
+    """{who a phone says it is: its key} for everyone who may connect now, the one-time code included until it runs out."""
     key, code = _person_key(), state["pairing"]
     if not key or not state["on"]:
         return {}

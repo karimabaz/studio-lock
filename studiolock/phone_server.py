@@ -1,8 +1,8 @@
 """Phone link's listener: who gets in, how they prove who they are, and the answer to a phone that looks for this computer.
 
 It opens nothing while Phone link is off, and only answers: it never calls anyone. An address that isn't on the person's own
-networks is closed before a byte is read. Every connection is TLS with a key that only that phone and this computer have
-(PHONE-LINK.md, "TLS"), so it needs Python 3.13.
+networks is closed before a byte is read. Every connection is TLS with this computer's own certificate, and the first thing a
+phone says in it is the key that only it and this computer have (PHONE-LINK.md, "TLS" and "Who the phone is").
 """
 import collections
 import contextlib
@@ -11,48 +11,48 @@ import os
 import secrets
 import select
 import socket
-import ssl
 import struct
 import threading
 import time
 
-from . import phone_network, phone_session, phone_state, store
+from . import phone_certificate, phone_network, phone_session, phone_state, store
+
+try:
+    import ssl
+except ImportError:                                     # a Python that was built without it
+    ssl = None
 
 EVERYWHERE = ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::"))
-CIPHERS = "ECDHE-PSK-CHACHA20-POLY1305"                 # for TLS 1.2; TLS 1.3 has its own
-HANDSHAKE_SECONDS = 3
-MOST_ARRIVING, MOST_ARRIVING_EACH = 32, 8               # connections still in their handshake: in all, from one address
-MOST_VISITING, MOST_VISITING_EACH = 8, 4                # and past it
-FAILURES, REFUSED_SECONDS = 10, 60                      # so many failed handshakes in this time, then refused this long
+CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20"                 # for TLS 1.2; TLS 1.3 has its own
+HANDSHAKE_SECONDS = 3                                   # for TLS and the phone's proof of who it is
+MOST_ARRIVING, MOST_ARRIVING_EACH = 32, 8               # connections that proved nothing yet: in all, from one address
+MOST_VISITING, MOST_VISITING_EACH = 8, 4                # and those that did
+FAILURES, REFUSED_SECONDS = 10, 60                      # so many wrong proofs in this time, then refused this long
 PROBES_EACH, PROBES_CHECKED, PROBES_ANSWERED, PROBE_SECONDS = 5, 500, 50, 10
 REMEMBERED = 4096                                       # addresses, probes: never more than this of each
 NETWORKS_SECONDS = 60                                   # Tailscale may start or stop
 
 
 def why_not():
-    """Why this Python can't run Phone link, in a sentence, or None when it can."""
-    try:
-        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).set_ciphers(CIPHERS)
-        if ssl.HAS_PSK:
-            return None
-    except (AttributeError, ssl.SSLError):              # an older Python, or an OpenSSL without it
-        pass
-    return "Phone link needs Python 3.13 or newer, with TLS-PSK. Everything else in Studio Lock works on this one"
+    """Why Phone link can't run on this computer, in a sentence, or None when it can."""
+    if ssl and phone_certificate.maker():
+        return None
+    needs = "a Python with its ssl module" if not ssl else "Windows PowerShell" if os.name == "nt" else "the openssl program"
+    return "Phone link needs %s, which this computer doesn't have. Everything else in Studio Lock works without it" % needs
 
 
 class Caller:
-    """One connection. `named`: it said who it is; `known`: that is a paired phone or the open code; `phone_id`: which phone,
-    once it proved it."""
+    """One connection. `named`: who it says it is; `phone_id`: which phone, once it proved it."""
 
     def __init__(self, connection, address):
         self.connection, self.address, self.since = connection, phone_network.household(address), time.monotonic()
         self.named = self.phone_id = self.leave_by = None
-        self.known = self.visiting = False
+        self.visiting = False
 
 
 class Door:
-    """Who may come in, so that nobody keeps the person's phone out: a full doorway makes room, and an address whose
-    handshakes keep failing waits a minute."""
+    """Who may come in, so that nobody keeps the person's phone out: a full doorway makes room, and an address that keeps
+    failing to prove who it is waits a minute."""
 
     def __init__(self):
         self.lock, self.callers = threading.Lock(), []
@@ -70,10 +70,10 @@ class Door:
                 arriving = [one for one in arriving if one.address == caller.address]
             elif len(arriving) < MOST_ARRIVING:
                 return True, None
-            return True, min(arriving, key=lambda one: (bool(one.named) + one.known, -from_there[one.address], one.since))
+            return True, min(arriving, key=lambda one: (-from_there[one.address], one.since))
 
     def settle(self, caller, phone_id):
-        """The handshake is done. False when it was told to go meanwhile, or there are enough connections already."""
+        """It proved who it is. False when it was told to go meanwhile, or there are enough connections already."""
         with self.lock:
             visiting = [one.address for one in self.callers if one.visiting]
             if caller not in self.callers or len(visiting) >= MOST_VISITING or \
@@ -96,10 +96,10 @@ class Door:
             pass
 
     def failed(self, caller):
-        """A handshake that named someone and failed. One that was told to go, or never said who it was, is no failure: a
-        phone that a crowd pushes out is never refused for it."""
+        """It didn't prove who it is. One that was told to go meanwhile is no failure: a phone that a crowd pushes out is
+        never refused for it."""
         with self.lock:
-            if not caller.named or caller not in self.callers:
+            if caller not in self.callers:
                 return
             now = time.monotonic()
             who = (caller.address, caller.named) if self._is_shared(caller.address) else caller.address
@@ -246,60 +246,63 @@ class Host:
         threading.Thread(target=self._serve, args=(caller,), daemon=True).start()
 
     def _serve(self, caller):
+        """One caller's whole visit: TLS, its proof of who it is, and what it came for."""
+        until = time.monotonic() + HANDSHAKE_SECONDS
         try:
-            if self._shake_hands(caller):
-                self._try("visit", self._talk, caller)
+            with contextlib.suppress(OSError):          # it went
+                line = self._shake_hands(caller)
+                request = line.first(until)
+                if request is phone_session.WAITING:    # it said nothing in time
+                    return
+                if not self._is_known(caller, request):
+                    self.door.failed(caller)
+                    line.send(phone_session.not_known(request))
+                elif self.door.settle(caller, _phone_in(caller.named)):
+                    self._try("visit", self._talk, caller, line, request)
         finally:
             self.door.send_away(caller)
             caller.connection.close()
 
     def _shake_hands(self, caller):
-        """The TLS handshake, in 3 seconds at most. Returns whether the caller proved who it is and may stay."""
-        tls = self._tls(caller)
-        try:
-            caller.connection.settimeout(HANDSHAKE_SECONDS)
-            caller.connection = tls.wrap_socket(caller.connection, server_side=True, do_handshake_on_connect=False)
-            if caller not in self.door.callers:         # told to go in that moment
-                return False
-            caller.connection.do_handshake()
-        except (OSError, ValueError):
-            self.door.failed(caller)
-            return False
-        finally:
-            tls.set_psk_server_callback(None)           # it holds the caller, which holds it: a crowd would fill the memory
-        is_phone = caller.named.startswith(phone_state.PHONE)
-        return caller.known and self.door.settle(caller, caller.named[len(phone_state.PHONE):] if is_phone else None)
-
-    def _tls(self, caller):
-        """TLS as PHONE-LINK.md has it: a key of the caller's own and always a fresh key exchange with it, no certificates
-        and no way to come back without the key."""
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        """TLS as PHONE-LINK.md has it: this computer's certificate, always a fresh key exchange, and no way to come back
+        without proving everything again. Returns the line to the caller; raises OSError when that fails."""
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)   # a new one each time: it would remember sessions
+        tls.load_cert_chain(phone_state.file_path(phone_state.CERTIFICATE))
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.set_ciphers(CIPHERS)
-        tls.options |= ssl.OP_NO_TICKET | ssl.OP_NO_COMPRESSION | ssl.OP_NO_RENEGOTIATION
-        tls.options &= ~0x400                           # SSL_OP_ALLOW_NO_DHE_KEX: TLS 1.3 with the key alone
+        tls.options |= ssl.OP_NO_TICKET | ssl.OP_NO_COMPRESSION | getattr(ssl, "OP_NO_RENEGOTIATION", 0)    # LibreSSL
         tls.num_tickets = 0
-        tls.set_psk_server_callback(lambda name: self._key_for(caller, name))
-        return tls
+        caller.connection.settimeout(HANDSHAKE_SECONDS)
+        caller.connection = tls.wrap_socket(caller.connection, server_side=True, do_handshake_on_connect=False)
+        if caller not in self.door.callers:             # told to go in that moment
+            raise OSError("told to go")
+        caller.connection.do_handshake()
+        return phone_session.Line(caller.connection, lambda: not self.ended.is_set())
 
-    def _key_for(self, caller, name):
-        """The key of whoever has this name. A stranger gets one nobody has, so it fails exactly as a wrong key does."""
-        caller.named, key = name or "nobody", None
-        if self._try("look", self._look) and not self.door.is_refused(caller, name):    # what changed a moment ago counts
-            key = self._keys.get(name)
-        caller.known = bool(key)
-        return key or hmac.new(self._nobody, caller.named.encode("utf-8", "replace"), "sha256").digest()
+    def _is_known(self, caller, request):
+        """Does its first line prove who it is? Whatever is wrong with it, the same work is done."""
+        caller.named, given = phone_session.proof(request)
+        key = None
+        if self._try("look", self._look) and not self.door.is_refused(caller, caller.named):    # what changed just now counts
+            key = self._keys.get(caller.named)
+        right = hmac.compare_digest(phone_state.as_text(key or self._nobody).encode(), given)
+        return right and bool(key)
 
-    def _talk(self, caller):
+    def _talk(self, caller, line, request):
         """The connection's messages, until either side ends it."""
-        line = phone_session.Line(caller.connection, lambda: not self.ended.is_set())
         phone = next((one for one in self._state["devices"] if one["id"] == caller.phone_id), None)
         with contextlib.suppress(OSError):              # the phone went
             if not caller.phone_id:
-                phone_session.pair(self, line, caller.named[len(phone_state.CODE):])
+                phone_session.pair(self, line, request, caller.named[len(phone_state.CODE):])
                 self._look()                            # the new phone may look for this computer at once
-            elif phone and self.knows(phone["id"]):     # else it was forgotten during the handshake
+            elif phone and self.knows(phone["id"]):     # else it was forgotten in this moment
+                line.send(phone_session.welcome(request))
                 phone_session.Visit(self, line, phone).run()
+
+
+def _phone_in(name):
+    """The id of the phone that says it is this; None for the one-time code."""
+    return name[len(phone_state.PHONE):] if name.startswith(phone_state.PHONE) else None
 
 
 def _open(kind, way, address, port):

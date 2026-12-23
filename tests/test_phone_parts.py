@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 from helpers import ROOT, OwnFolder
-from phone_client import LABEL, scan
+from phone_client import LABEL, raw, scan
 
 from studiolock import board, phone, phone_certificate, phone_network, phone_qr, phone_state, report, store, turns
 
@@ -24,7 +24,7 @@ HOME = "192.168.1.20"
 TAILSCALE, TAILSCALE_6 = "100.101.102.103", "fd7a:115c:a1e0::5"
 with open(os.path.join(ROOT, "PHONE-LINK.md"), encoding="utf-8") as file:
     PROTOCOL = file.read()
-EXAMPLE = re.search(r"^b7sl://pair\?v=1&id=8f\S+$", PROTOCOL, re.M).group()
+EXAMPLE = re.search(r"^b7sl://pair\?v=2&id=8f\S+$", PROTOCOL, re.M).group()
 
 
 def digest(squares):
@@ -46,16 +46,21 @@ class Certificate(unittest.TestCase):
         server.load_cert_chain(os.path.join(folder, "x.pem"))
         client.check_hostname = False
         client.load_verify_locations(os.path.join(folder, "x.pem"))         # so its dates and signature are looked at
+
+        def serve(one):
+            with server.wrap_socket(one, server_side=True) as stream:
+                stream.recv(1)                          # until the other side has seen enough
         for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
             client.minimum_version, client.maximum_version = ssl.TLSVersion.TLSv1_2, version
             one, other = socket.socketpair()
             with one, other:
-                there = threading.Thread(target=lambda: server.wrap_socket(one, server_side=True).close())
+                there = threading.Thread(target=serve, args=(one,))
                 there.start()
                 with client.wrap_socket(other) as stream:
                     seen, about = stream.getpeercert(True), stream.getpeercert()
                     self.assertEqual(stream.cipher()[0], "ECDHE-ECDSA-AES256-GCM-SHA384" if version == ssl.TLSVersion.TLSv1_2
                                      else "TLS_AES_256_GCM_SHA384")
+                    stream.sendall(b"x")
                 there.join()
         self.assertEqual(hashlib.sha256(seen).digest(), phone_certificate.fingerprint(pem))
         self.assertEqual(about["subject"], ((("commonName", "Studio Lock"),),))
@@ -93,7 +98,7 @@ class QrCode(unittest.TestCase):
         arabic = "\u0627\u0633\u062a\u0648\u062f\u064a\u0648".encode() * 15
         for data, mask, known in (
                 (b"hello", 3, "75b99c66edebbd90"), (b"hello", None, "52a7aa67e7296ede"),
-                (EXAMPLE.encode(), 6, "f87ea135a3e92c2a"), (EXAMPLE.encode(), None, "db440f2f4d5ad2ac"),
+                (EXAMPLE.encode(), 6, "caeeb993c1cce14f"), (EXAMPLE.encode(), None, "4641ccd32fcb8876"),
                 (bytes(range(256)), 2, "52299d49b84e5307"), (bytes(range(256)), None, "6a045f467423b47c"),
                 (arabic, 7, "1046c09616e048e4"), (arabic, None, "15d2e193adfd6d9b")):
             self.assertEqual(digest(phone_qr.code(data, mask)), known, (data[:20], mask))
@@ -178,11 +183,12 @@ class Keys(OwnFolder):
 
     def test_the_example_link(self):
         said = scan(EXAMPLE)
-        self.assertEqual((said["key"], said["name"]), (bytes(range(32)), "Studio PC"))
+        self.assertEqual((said["key"], said["name"], raw(said["c"])), (bytes(range(32)), "Studio PC", bytes(range(32, 64))))
         code = phone_state.open_code(said["port"])
-        with mock.patch.object(phone_state, "keys", lambda state: {"slp1:p:" + code: bytes(range(32))}):
+        with mock.patch.object(phone_state, "keys", lambda state: {"p:" + code: bytes(range(32))}), \
+                mock.patch.object(phone_state, "fingerprint", lambda: phone_state.as_text(bytes(range(32, 64)))):
             made = phone.code_link(code, {"id": said["machine"], "name": said["name"]}, said["addresses"])
-        self.assertEqual(made.replace(code, said["identity"][7:]), EXAMPLE)
+        self.assertEqual(made.replace(code, said["who"][2:]), EXAMPLE)
 
     def test_the_protocol_page_names_every_field_of_the_report(self):
         with board.locked():
@@ -255,7 +261,7 @@ class Keys(OwnFolder):
             self.assertTrue(phone_state.folder().lower().startswith(os.environ["LOCALAPPDATA"].lower()))
             self.assertRegex(phone_state.folder(), r"\\Studio Lock\\private\\B7Dev-[0-9a-f]{8}$")
         else:
-            for name in ("", "phones.json", "person.key"):
+            for name in ("", "phones.json", "person.key", "phone.pem"):
                 self.assertEqual(os.stat(phone_state.file_path(name)).st_mode & 0o077, 0, name)
 
     def test_a_key_that_can_not_be_read_loses_no_phone(self):
@@ -267,24 +273,6 @@ class Keys(OwnFolder):
             with self.assertRaises(Exception):
                 phone_state.turn(False)
         self.assertEqual(len(phone_state.load()["devices"]), 1)
-
-    def test_the_full_version_knows_the_same_phones(self):
-        """So a phone stays paired when the version is changed, or changed back."""
-        full = subprocess.run(["git", "-C", ROOT, "show", "origin/claude/full-v4-on-the-pc:studio_lock.py"],
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        if full.returncode:
-            self.skipTest("the full version isn't in this copy of the repository")
-        with open(self.path("full.py"), "wb") as file:
-            file.write(full.stdout)
-        code = phone_state.open_code()
-        phone_state.use_code(code)
-        paired = phone_state.add_phone(code, "Pixel 8")
-        out = self.sl("phone", "list", program=self.path("full.py"))[1]
-        self.assertIn("Phone link is on", out)
-        self.assertIn(paired["id"][:8], out)
-        self.sl("phone", "off", program=self.path("full.py"))
-        now = phone_state.load()
-        self.assertEqual((now["on"], [one["id"] for one in now["devices"]], now["refused"]), (False, [paired["id"]], False))
 
 
 if __name__ == "__main__":

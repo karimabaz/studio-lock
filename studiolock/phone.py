@@ -23,15 +23,15 @@ def _new_code(addresses, port=None):
 
 def code_link(code_id, machine, addresses):
     """What the QR code of the open code says. `machine`: this computer's {"id", "name"}."""
-    state, identity, name = phone_state.load(), phone_state.CODE + code_id, machine["name"]
-    secret = phone_state.keys(state).get(identity)
+    state, name = phone_state.load(), machine["name"]
+    secret = phone_state.keys(state).get(phone_state.CODE + code_id)
     if not secret:
         raise ValueError("another code took the place of this one just now")
     while len(urllib.parse.quote(name, safe="")) > 64:
         name = name[:-1]
-    return "b7sl://pair?v=1&id=%s&n=%s&h=%s&p=%d&s=%s&i=%s" % (
+    return "b7sl://pair?v=2&id=%s&n=%s&h=%s&p=%d&s=%s&i=%s&c=%s" % (
         urllib.parse.quote(machine["id"], safe=""), urllib.parse.quote(name, safe=""), ",".join(addresses[:8]), state["port"],
-        phone_state.as_text(secret), identity)
+        phone_state.as_text(secret), code_id, phone_state.fingerprint())
 
 
 # ---------------------------------------------------------------- the page
@@ -145,7 +145,7 @@ def _pair(options, say, agrees):
     def new_phone():
         return next((phone for phone in phone_state.load()["devices"] if phone["id"] not in before), None)
     try:
-        if not serving.running(for_phones=True):
+        if not serving.running():
             serving.start()
         print("%s\n%s It works once, for 10 minutes.\nIt has this computer's addresses: %s. `--host ADDRESS` puts another one "
               "in." % (phone_qr.text(squares), SCAN, ", ".join(addresses) or "none was found"), flush=True)

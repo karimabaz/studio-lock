@@ -60,13 +60,12 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 def serve():
-    """The server's whole life. One that can answer phones, or show the person a question, takes the place of one that can't."""
-    can = bool(phone) and not phone_server.why_not()
+    """The server's whole life. One that can show the person a question takes the place of one that can't."""
     with board.locked(lock=store.path("page.lock")):    # two starts at the same moment
-        if serving.running(for_phones=can, on_screen=person.has_screen()):
+        if serving.running(on_screen=person.has_screen()):
             return
-        server = _new_server(can)
-    phones = phone_server.Host().start() if can else None
+        server = _new_server()
+    phones = phone_server.Host().start() if phone and not phone_server.why_not() else None
     while _stays(server, phones):
         server.handle_request()
     server.server_close()
@@ -90,13 +89,13 @@ def _stays(server, phones):
     return time.monotonic() - server.used < CLOSES_AFTER_SECONDS
 
 
-def _new_server(phones=False):
+def _new_server():
     server = Server(("127.0.0.1", 0), Handler)
     server.key, server.grants, server.used = secrets.token_urlsafe(24), set(), time.monotonic()
     server.question, server.emergency, server.quiet_until, server.timeout = threading.Lock(), threading.Lock(), 0.0, 5
     server.two_want_a_code = False
     store.write_json(store.path("page.json"), dict(board.identity(os.getpid()), port=server.server_port, key=server.key,
-                                                   root=serving.ROOT, phones=phones, screen=person.has_screen()))
+                                                   root=serving.ROOT, screen=person.has_screen()))
     return server
 
 
