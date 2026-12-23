@@ -522,6 +522,13 @@ class StrixHalo(Base):
         cards, small, enc = self.win_cards([{"DriverDesc": STRIX, "HardwareInformation.qwMemorySize": GIB_B // 2}],
                                            {LUID: GIB_B})
         self.assertEqual((cards, small), ([], True))                    # Auto (512 MB): shared memory
+        for name, own in (("Intel(R) UHD Graphics 770", False), ("Intel(R) Iris(R) Xe Graphics", False),
+                          ("Intel(R) Arc(TM) 140V GPU (16GB)", False), ("Intel(R) Arc(TM) Graphics", False),
+                          ("Intel(R) Arc(TM) A770 Graphics", True), ("Intel(R) Arc(TM) B580 Graphics", True),
+                          ("Intel(R) Arc(TM) Pro A40 Graphics", True)):
+            cards, small, enc = self.win_cards([{"DriverDesc": name, "HardwareInformation.qwMemorySize": 16 * GIB_B}],
+                                               {LUID: GIB_B})
+            self.assertEqual((len(cards), small), (1, False) if own else (0, True), name)
 
     def test_built_in_names(self):
         for name in (STRIX, "AMD Radeon(TM) 8050S Graphics", "AMD Radeon 890M Graphics", "AMD Radeon(TM) 880M",
@@ -629,9 +636,9 @@ class StrixHalo(Base):
         self.board(holds=[self.hold(4, gpu=True, gpu_card=card["id"], gpu_gb=40.0)])
         with mock.patch.object(sl, "gpu_cards", lambda fresh=False: info):
             text = sl.status_text(sl.load_config(sl.config_path()))[0]
-        self.assertIn("graphics: AMD Radeon(TM) 8060S Graphics, a built-in chip with 96 GB set aside for graphics "
-                      "(Windows uses the rest); graphics jobs book from that 96 GB, and anything past it spills into "
-                      "the computer's memory, which the memory rules count (1.5 GB spilled now)", text)
+        self.assertIn("(AMD Radeon(TM) 8060S Graphics, shares the computer's memory): 40.0 GB booked, 3.0 GB in use", text)
+        self.assertIn("graphics: a built-in chip; its jobs use the 96 GB set aside for it first, then the computer's own "
+                      "memory, so that is no limit: the memory rules decide (1.5 GB of it in use for graphics now)", text)
         os.environ["STUDIO_LOCK_FAKE_GPU_SPILL"] = "adapter:1.5"
         t = sl.graphics_memory_text(info, 31.6)                         # Windows reports what the carve-out leaves
         self.assertIn("96 GB set aside for graphics and 32 GB left for Windows and programs", t)

@@ -231,6 +231,35 @@ class Share(GraphicsBase):
         self.assertNotIn("learned", why)                            # nothing was learned: it says where the size is from
         self.assertTrue(self.book("small", intake={"gpu_mem_gb": 4.0})[0])
 
+    # ---- a built-in chip: the part set aside for it is no wall
+    def test_a_built_in_chip_never_says_its_set_aside_part_is_full(self):
+        self.cards("win0:8:8:Radeon 8060S:apu")
+        self.put([self.running(gpu_card="win0", gpu_gb=7.0, gpu_guess="ai")])
+        for i in range(3):                                          # sizes nobody knows: no trial, no share of 8 GB
+            ok, h = self.book("new %s" % "abc"[i])
+            self.assertTrue(ok, h)
+            self.assertEqual((h["gpu_gb"], h["mem_gb"]), (1.0, 2.0))    # what doesn't fit books the computer's memory
+        ok, h = self.book("model", kind="ai", intake={"gpu_mem_gb": 20.0})
+        self.assertTrue(ok, h)
+        ok, why = self.book("more", kind="ai", intake={"gpu_mem_gb": 30.0})
+        self.assertFalse(ok)
+        self.assertIn("waiting for memory", why)
+        self.assertNotIn("graphics memory", why)
+        text = sl.status_text(self.cfg)[0]
+        self.assertIn("graphics chip win0 (Radeon 8060S, shares the computer's memory)", text)
+        self.assertNotIn("8 GB)", text)
+        self.assertIn("taken by", self.book("bench", intake={"gpu_alone": True})[1])
+
+    def test_an_intel_chip_alone_on_linux_shares_the_computers_memory(self):
+        real, glob = open, "/sys/class/drm/card0/device"
+        for path, vendor, shared in (("0000:00:02.0", "0x8086", True), ("0000:03:00.0", "0x8086", False),
+                                     ("0000:00:02.0", "0x1002", False)):
+            with mock.patch("glob.glob", lambda p: [] if "vram" in p else [glob]), \
+                    mock.patch.object(sl.os.path, "realpath", lambda p, *a, **k: "/sys/devices/" + path), \
+                    mock.patch("builtins.open", lambda p, *a, **k: __import__("io").StringIO(vendor + "\n")
+                               if str(p).endswith("/vendor") else real(p, *a, **k)):
+                self.assertEqual(sl._linux_intel_only(), shared, (path, vendor))
+
     # ---- the cards are read once, before the board is locked and the plan starts
     def test_a_decision_reads_the_cards_once_and_never_inside_the_plan(self):
         self.put([self.running(gpu_card="nv0", gpu_gb=1.0)], [self.waiting("q%d" % i, 5, 0.1, gpu=True, gpu_gb=1.0)

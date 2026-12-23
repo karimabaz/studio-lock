@@ -54,9 +54,9 @@ class GraphicsBase(Base):
         c = sl.job_cost(self.cfg, owner, kind, job, list(names), mem=1.0, gpu=gpu, **more)
         return sl.try_book(self.cfg, owner, job, 5, os.getpid(), kind, list(names), c, "run")
 
-    def heavy(self, job, n=1, gb=6.0):
+    def heavy(self, job, n=1, gb=6.0, peak=2):
         for _ in range(n):
-            sl.log_event("released", owner="a", type="test", job=job, job_key=job, held_minutes=4, peak_mem_gb=2,
+            sl.log_event("released", owner="a", type="test", job=job, job_key=job, held_minutes=4, peak_mem_gb=peak,
                          avg_cores=1, gpu_max=5, gpu_mem_gb=gb)
 
 
@@ -140,6 +140,66 @@ class Graphics(GraphicsBase):
             self.assertFalse(ok)
             self.assertIn("waiting behind", why)
             self.assertTrue(self.book("plain", gpu=False)[0])
+
+    # ---- F: built-in graphics with shared memory has no wall at the part set aside for it
+    APU = "win0:8:1.5:Radeon 8060S:apu"
+
+    def live(self, free):
+        return mock.patch.dict(os.environ, {"STUDIO_LOCK_FAKE_LIVE": "cpu=10,avail=%d,gpu=5" % free})
+
+    def unmeasured(self, job, gpu_gb, mem=2.0):            # what the agent said, no run to go by
+        c = dict(sl.job_cost(self.cfg, "z", "test", job, [], mem=mem, gpu=True), intake_est={"gpu_gb": gpu_gb})
+        return sl.try_book(self.cfg, "z", job, 5, os.getpid(), "test", [], c, "run")
+
+    def test_built_in_graphics_may_use_the_computers_memory_too(self):
+        self.cards(self.APU)
+        self.heavy("full check", 3, peak=10.0)              # 7.5 GB of graphics, 12.0 GB of memory with the margins
+        self.put([self.running("shots", gpu_card="win0", gpu_gb=3.0)])
+        with self.live(30):
+            ok, h = self.book("full check")                 # its agent said 1 GB; the measured size already holds the
+            self.assertTrue(ok, h)                          # graphics memory, so nothing is counted twice
+            self.assertEqual((h["gpu_card"], h["gpu_gb"], h["mem_gb"]), ("win0", 7.5, 12.0))
+            self.put()
+            ok, h = self.unmeasured("model", 20.0)
+            self.assertTrue(ok, h)
+            self.assertEqual((h["gpu_gb"], h["mem_gb"]), (20.0, 15.5))      # 6.5 GB are free on the chip's own part
+
+    def test_a_job_that_fits_the_chips_own_part_keeps_its_size(self):
+        self.cards(self.APU)
+        self.put()
+        with self.live(30):
+            ok, h = self.unmeasured("shots", 3.0)
+        self.assertTrue(ok, h)
+        self.assertEqual(h["mem_gb"], 2.0)
+
+    def test_the_computers_memory_still_decides_for_built_in_graphics(self):
+        self.cards(self.APU)
+        self.heavy("model", 3, 20.0, peak=22.0)
+        self.put([self.running("shots", gpu_card="win0", gpu_gb=1.0)])
+        with self.live(12):
+            ok, why = self.book("model")
+            self.assertFalse(ok)
+            self.assertIn("memory", why)
+            self.assertNotIn("graphics", why)
+            q = next(q for q in sl.load_board()["queue"] if q["job"] == "model")
+            self.assertEqual(q["mem_gb"], 26.0)             # the plan and the line see the same size
+
+    def test_a_job_larger_than_the_computer_books_no_more_than_it_has(self):
+        self.cards(self.APU)
+        self.put()
+        with self.live(30):
+            self.unmeasured("huge", 500.0)
+        b = sl.load_board()
+        size = [x["mem_gb"] for x in b["holds"] + b["queue"] if x["job"] == "huge"][0]
+        self.assertLessEqual(size, sl.machine(self.cfg, v4=True)["budget_memory_gb"])
+
+    def test_a_real_card_keeps_its_wall(self):
+        self.cards("nv0:8:1.5:Card")
+        self.heavy("full check", 3)
+        self.put([self.running("shots", gpu_card="nv0", gpu_gb=3.0)])
+        ok, why = self.book("full check")
+        self.assertFalse(ok)
+        self.assertIn("graphics memory", why)
 
     # ---- A: no known size is a small booking, not the whole card
     def test_graphics_jobs_of_no_known_size_share_the_card(self):

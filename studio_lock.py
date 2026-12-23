@@ -5928,6 +5928,10 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             h = next((h for h in b["holds"] if h.get("ticket") == extra["ticket"]), None)
             if h:
                 return True, h
+        if v4 and c.get("gpu_gb"):                      # inside the lock (jobs arriving together count each other),
+            before = c["mem_gb"]                        # before the queue entry: the plan sees the same size
+            c = dict(c, mem_gb=apu_memory(cfg, b, c))
+            c["gpu_over_gb"] = c["mem_gb"] - before     # (a narrower run, --flex, needs that part all the same)
         q = next((q for q in b["queue"] if same(q, me)), None)
         # Soft cores (v4) go on the board as 0, the ask kept in soft_cpu: v3 and the kit sum "cpu" against the
         # core budget, so a soft booking must never take cores from them.
@@ -5968,7 +5972,7 @@ def try_book(cfg, owner, job, minutes, pid, task_type, names, c, via, blocked=Fa
             if why and why.startswith("waiting for memory:") and (entry.get("intake") or {}).get("flex") and \
                     cfg.get("width") is not False and setting("width", pr) == "on":
                 fx = intake_flex(owner, task_type, job, cmd_key, entry.get("intake"), c, m)
-                c2 = dict(c, mem_gb=fx[1]) if fx else None
+                c2 = dict(c, mem_gb=min(c["mem_gb"], fx[1] + (c.get("gpu_over_gb") or 0.0))) if fx else None
                 if c2 and not (refusal_v4(b, me, c2, names, lv, untracked, mode, m, m["beside"], claim=claimed) or
                                disk_refusal(cfg, b, c2, where)):
                     if routing:                         # narrower now rather than full width later
@@ -8440,15 +8444,15 @@ def status_text(cfg):
         lines.insert(2, "  disk here: %.1f GB free of %.0f GB; a job that would leave less than %.1f GB waits" % (
             s["disk"]["free_gb"], s["disk"]["total_gb"], s["disk"]["floor_gb"]))
     for card in (s.get("graphics") or {}).get("cards") or []:
-        lines.append("  graphics card %s (%s, %.0f GB): %s, %.1f GB in use" % (
-            card["id"], card["name"], card["total_gb"], "taken whole" if card["whole"] else "%.1f GB booked" %
+        lines.append("  graphics %s %s (%s%s): %s, %.1f GB in use" % (
+            "chip" if card.get("apu") else "card", card["id"], card["name"], ", shares the computer's memory" if
+            card.get("apu") else ", %.0f GB" % card["total_gb"], "taken whole" if card["whole"] else "%.1f GB booked" %
             card["booked_gb"], card["used_gb"]))
         if card.get("apu"):
-            lines.append("  graphics: %s, a built-in chip with %.0f GB set aside for graphics (Windows uses the rest);"
-                         " graphics jobs book from that %.0f GB, and anything past it spills into the computer's "
-                         "memory, which the memory rules count%s" % (
-                             card["name"], card["total_gb"], card["total_gb"],
-                             " (%.1f GB spilled now)" % card["spill_gb"] if card.get("spill_gb") is not None else ""))
+            lines.append("  graphics: a built-in chip; its jobs use the %.0f GB set aside for it first, then the "
+                         "computer's own memory, so that is no limit: the memory rules decide%s" % (
+                             card["total_gb"],
+                             " (%.1f GB of it in use for graphics now)" % card["spill_gb"] if card.get("spill_gb") is not None else ""))
     if (s.get("graphics") or {}).get("unified") and any(j["gpu"] for j in s["running"]):
         lines.append("  graphics: unified memory, so graphics jobs share the chip and the memory rules cover them")
 
@@ -14799,6 +14803,8 @@ def job_cost_v4(cfg, owner, task_type, job, names, cpu=None, mem=None, gpu=False
            "mem_gb": min(m["budget_memory_gb"], max(0.5, float(mem if mem is not None else d_mem))),
            "gpu": bool(by), "source": src, "basis": basis,
            "disk_gb": disk, "disk_basis": disk_basis}
+    if got and not got["basis"].startswith("this owner's"):
+        out["mem_seen_gb"] = got["mem_gb"]              # measured on this very job (apu_memory)
     if by:
         out["gpu_by"] = by                              # who made it a graphics job
     if g["multi"]:
@@ -23309,6 +23315,8 @@ def _fake_gpu():
         k = x.split(":")
         cards.append({"id": k[0], "total_gb": float(k[1]), "used_gb": float(k[2]), "name": k[3] if len(k) > 3 else
                       k[0], "src": "test", "uuid": "GPU-" + k[0], "encoder": True})
+        if k[4:] == ["apu"]:
+            cards[-1].update(apu=True, carveout=True)
     return {"cards": cards, "unified": False, "encoders": len(cards)}
 
 
@@ -23508,6 +23516,7 @@ def gpu_cards(fresh=False):
                 cards.append({"id": os.path.basename(os.path.dirname(dev)), "name": "AMD graphics (%s)" %
                               os.path.basename(os.path.dirname(dev)), "total_gb": total, "used_gb": used,
                               "src": "amdgpu", "pdev": os.path.basename(os.path.realpath(dev))})
+            small = small or not cards and _linux_intel_only()      # it shares the computer's memory
         elif IS_WIN and not cards and not small:        # (an NVIDIA chip with shared memory: its carve-out is
             cards, small, enc = _win_gpu_cards()        # no card to book either)
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -23518,6 +23527,25 @@ def gpu_cards(fresh=False):
     v = {"cards": cards, "unified": unified, "encoders": enc}
     _GPU.update(t=time.time(), v=v)
     return v
+
+
+INTEL_CARD_RX = re.compile(r"\bArc(?:\(TM\))?\s+(?:Pro\s+)?(?:A[3-7]\d0M?|A[3-6]0M?|B5[78]0|B[5-7]0)\b|\bDG1\b|Data Center|\bMax\b",
+                           re.I)   # Intel's cards with memory of their own; every other Intel chip is built in
+
+
+def intel_built_in(name):
+    return "intel" in name.lower() and not INTEL_CARD_RX.search(name)
+
+
+def _linux_intel_only():
+    """Linux: is an Intel built-in chip (always PCI 0000:00:02.0) the only graphics here?"""
+    import glob
+    devs = {os.path.basename(os.path.realpath(d)) for d in glob.glob("/sys/class/drm/card[0-9]*/device")
+            if "-" not in os.path.basename(os.path.dirname(d))}
+    if devs != {"0000:00:02.0"}:
+        return False
+    with open("/sys/bus/pci/devices/0000:00:02.0/vendor") as f:
+        return f.read().strip().lower() == "0x8086"
 
 
 def _win_gpu_cards():
@@ -23543,7 +23571,8 @@ def _win_gpu_cards():
         pass
     used = (pdh_values([r"\GPU Adapter Memory(*)\Dedicated Usage"]) or {}).get(
         r"\GPU Adapter Memory(*)\Dedicated Usage") or {}
-    big = [x for x in sizes if x[0] >= GPU_SMALL_GB]
+    # (an Intel built-in chip has no memory of its own, whatever size its driver reports: it shares the computer's)
+    big = [x for x in sizes if x[0] >= GPU_SMALL_GB and not intel_built_in(x[1])]
     luids = [k for k, v in used.items() if v > 64 * 2 ** 20]
     cards = []
     if len(big) == 1 and len(luids) == 1:
@@ -23647,8 +23676,8 @@ def graphics_memory_text(info=None, total=None):
     apu = next((c for c in info["cards"] if c.get("apu")), None)
     if apu:
         return ("%s, a built-in chip with %.0f GB set aside for graphics and %.0f GB left for Windows and programs; "
-                "past the %.0f GB, graphics spills into the computer's memory, which the memory rules count%s" % (
-                    apu["name"], apu["total_gb"], total or 0, apu["total_gb"], now))
+                "graphics uses the set-aside part first, then the computer's own memory, so that is no limit: the memory "
+                "rules decide%s" % (apu["name"], apu["total_gb"], total or 0, now))
     if info["cards"]:
         return "; ".join("%s: %.0f GB of its own" % (c["name"], c["total_gb"]) for c in info["cards"]) + now
     if info["unified"]:
@@ -23823,6 +23852,8 @@ def gpu_asked(q):
 def gpu_need(c, card):
     """GB this job books on this card: a guess by type is a share of the card itself."""
     if c.get("gpu_guess") and c["gpu_guess"] != "like":
+        if card.get("apu") and gpu_share(c["gpu_guess"]) <= GPU_FIRST_REST:
+            return GPU_UNKNOWN_GB                       # its memory goes on in the computer's: no card to run full
         return round(max(GPU_LEAST_GB, card["total_gb"] * gpu_share(c["gpu_guess"])), 1)
     return _num(c.get("gpu_gb")) or 0.0
 
@@ -23892,6 +23923,23 @@ def gpu_keep(card):
     return max(GPU_KEEP[0], GPU_KEEP[1] * card["total_gb"])
 
 
+def apu_memory(cfg, b, c):
+    """The memory (GB) to book for a graphics job on a built-in chip (an AMD APU), whose graphics memory goes on in the
+    computer's own memory once the part set aside for it is full. A job measured before books at least what it was
+    measured at: Windows counts all its graphics memory in that already. One never measured books what won't fit on
+    top of its own size. Never more than the computer can give; every other card and job keeps its size."""
+    need = float(c.get("gpu_gb") or 0) if c.get("gpu") and not c.get("gpu_multi") else 0.0
+    card = next((x for x in gpu_cards()["cards"] if x.get("apu")), None) if need else None
+    if not card:
+        return c["mem_gb"]
+    booked = sum(float(h.get("gpu_gb") or 0) for h in b["holds"] if h.get("gpu_card") == card["id"])
+    over = need - max(0.0, card["total_gb"] - max(card["used_gb"], booked))
+    if over <= 0:
+        return c["mem_gb"]
+    mem = max(c["mem_gb"], c["mem_seen_gb"]) if c.get("mem_seen_gb") else c["mem_gb"] + over
+    return max(c["mem_gb"], min(round(mem, 2), machine(cfg, v4=True)["budget_memory_gb"]))
+
+
 def graphics_fit(b, c, lv, v4=True):
     """(why it waits or None, the booking's graphics fields). v3 rules for everyone not gated: one slot."""
     holds = [h for h in b["holds"] if h.get("gpu")]
@@ -23927,6 +23975,9 @@ def graphics_fit(b, c, lv, v4=True):
             continue
         if not mine and (guess or c.get("gpu_alone") or not need):
             best = best or card                         # nothing of Studio Lock's on it: it starts, as always
+            continue
+        if card.get("apu"):                             # built-in graphics with shared memory: what doesn't fit its own
+            best = best or card                         # part goes into the computer's memory (apu_memory books it)
             continue
         first = next((h for h in mine if guess and gpu_unsettled(h, c)), None)
         if first:
