@@ -141,7 +141,7 @@ def _come_by(booking, ended):
     while not ended.is_set():
         try:
             if not on_board or turns.due():
-                turns.take(hold=booking, wait=0.5)
+                turns.take(hold=booking, wait=0.5, ended=ended)
                 if not on_board and person.switch()["mode"] == "glass":     # broken before anyone could see this job
                     process.stop(turns.processes(booking))
                 on_board = True

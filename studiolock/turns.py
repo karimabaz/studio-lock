@@ -15,15 +15,16 @@ PROCESSOR_SECONDS = 9.5         # "10 seconds" of readings taken about a second 
 ENGINE = 5                      # marks the entries this version made; only their processes are ever paused
 
 
-def take(ask=None, hold=None, wait=30.0):
+def take(ask=None, hold=None, wait=30.0, ended=None):
     """Come by once. With `ask` (a waiting job's entry): the booking when it starts now, else None, and the reason is in
-    ask["why"]. With `hold` (a running job's booking): what the board lacks of it is put back."""
+    ask["why"]. With `hold` (a running job's booking): what the board lacks of it is put back, unless
+    the event `ended` says that the job is over."""
     with board.locked(wait):
         now = board.load()
         before = _signature(now)
         for dead in board.clean(now):
             _tell_lost(dead)
-        if hold:
+        if hold and not (ended and ended.is_set()):
             there = next((one for one in now["holds"] if one["id"] == hold["id"]), None)
             if there is None:
                 now["holds"].append(hold)

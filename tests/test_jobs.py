@@ -286,6 +286,23 @@ class Trouble(OwnFolder):
         self.assertEqual(on_board, [True])
 
 
+    def test_a_last_look_that_comes_late_does_not_bring_the_booking_back(self):
+        take, looks, late = turns.take, [], []
+
+        def slow(*more, **options):
+            looks.append(1)
+            if options.get("hold") and len(looks) > 2:   # this look began before the job ended and gets the board after it
+                self.until(self.history)
+                late.append(take(*more, **options))
+                return None
+            return take(*more, **options)
+        with mock.patch.object(turns, "take", slow), mock.patch.object(turns, "due", return_value=True), \
+                mock.patch.object(jobs, "_pass_signals_on"):
+            self.run_here(python(SLEEP, 2))
+            self.until(lambda: late)
+        self.assertEqual(self.board()["holds"], [])
+
+
 class Tickets(OwnFolder):
     def ticket(self, *command, things=()):
         code, out = self.sl("start", *things, "--json", "--", *command)
