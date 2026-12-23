@@ -3,13 +3,12 @@ import http.client
 import json
 import os
 import threading
-import time
 import unittest
 from unittest import mock
 
 from helpers import PROGRAM, OwnFolder, python
 
-from studiolock import board, page, person, process, store
+from studiolock import page, person, process, store
 
 SLEEP = "import sys, time; time.sleep(float(sys.argv[1]))"
 

@@ -30,8 +30,8 @@ class Words(unittest.TestCase):
                          ("run --for phone --job x --minutes 5 ./go.sh --fast", "run phone --job x --minutes 5 -- ./go.sh --fast"),
                          ("--for=phone claim --job x --pid 7", "claim phone --job x --pid 7"),
                          ("owner paused --hours 2", "mode paused --hours 2"), ("waits --days 3", "history --days 3"),
-                         ("version", "--version"), ("--for phone status", "phone-status"),
-                         ("--for phone down --why broken", "note-down phone --why broken"), ("down lab --why x", "down lab --why x"),
+                         ("version", "--version"), ("--for phone status", "_phone"),
+                         ("--for phone down --why broken", "down phone --why broken"), ("down lab --why x", "down lab --why x"),
                          ("--for phone release", "release --thing phone"), ("--for pc release", "release --not-thing phone"),
                          ("run port-3000 -- a --for b", "run port-3000 -- a --for b"), ("status --json", "status --json")):
             self.assertEqual(" ".join(studio_pc.translate(kit.split())), own)

@@ -11,7 +11,6 @@ import os
 import re
 import secrets
 import sys
-import threading
 import time
 
 from . import board, jobs, person, process, store
@@ -20,7 +19,7 @@ RUNNER = [sys.executable, "-I", "-S", os.path.dirname(os.path.abspath(__file__))
 ANSWER_SECONDS = 20.0           # a new runner says it is there within a second or two; a busy computer takes longer
 MOST = 64                       # tickets waiting or running at one time: each one is a process
 KEPT_DAYS = 2                   # a finished ticket and its output
-LOG_LARGEST = 50 * 2 ** 20
+LOG_SHOWN = 50 * 2 ** 20
 LIVE = ("waiting", "running")
 ID = re.compile(r"t[0-9a-f]{8}$")
 
@@ -87,7 +86,6 @@ def runner(ticket_id, command):
         ticket.update(state="running", why=None, started=store.now_text(), hold=booking["id"], job_pid=child.pid,
                       job_pid_start=child.started)
         _save(ticket)
-        threading.Thread(target=_watch_output, args=(ticket_id,), daemon=True).start()
     output = store.open_append(_file(ticket_id, "log"))
     try:
         code = jobs.run(booking, command, output, started)
@@ -99,7 +97,7 @@ def runner(ticket_id, command):
         if ticket["state"] in LIVE:
             ticket.update(state="lost", why="its runner was stopped")
         ticket["ended"] = store.now_text()
-        _save_at_last(ticket)
+        _save(ticket, tries=120)                        # a full disk: else it would read as lost and be run again
 
 
 def _wait(ticket, ask):
@@ -187,11 +185,10 @@ def wait_for_end(ticket_id, seconds):
 
 def output(ticket_id, lines=None):
     """What the job printed: its last lines, or everything kept."""
-    texts = []
-    for name in ("log.1", "log"):
-        with contextlib.suppress(OSError):
-            texts.append(store.read_text(_file(ticket_id, name), LOG_LARGEST if lines is None else 400 * lines))
-    found = "".join(texts).splitlines()
+    try:
+        found = store.read_text(_file(ticket_id, "log"), LOG_SHOWN if lines is None else 400 * lines).splitlines()
+    except OSError:
+        return ""
     return "\n".join(found if lines is None else found[-lines:])
 
 
@@ -211,18 +208,12 @@ def _file(ticket_id, kind):
     return store.path("tickets", "%s.%s" % (ticket_id, kind))
 
 
-def _save(ticket):
-    store.write_json(_file(ticket["id"], "json"), ticket)
-
-
-def _save_at_last(ticket):
-    """Save how a job ended, however long the disk stays full: else it would read as lost and be run again."""
-    until = time.monotonic() + 600
-    while True:
+def _save(ticket, tries=1):
+    for left in reversed(range(tries)):
         try:
-            return _save(ticket)
+            return store.write_json(_file(ticket["id"], "json"), ticket)
         except OSError:
-            if time.monotonic() > until:
+            if not left:
                 raise
             time.sleep(5)
 
@@ -234,21 +225,10 @@ def _lost(ticket, why):
     return ticket
 
 
-def _watch_output(ticket_id):
-    """A job that prints without end must not fill the disk: past the limit only the newest part of its output is kept."""
-    log = _file(ticket_id, "log")
-    while True:
-        time.sleep(10)
-        with contextlib.suppress(OSError):
-            if os.path.getsize(log) > LOG_LARGEST:
-                store.write_text(log + ".1", store.read_text(log, 2 ** 20))
-                os.truncate(log, 0)
-
-
 def _tidy():
     """Delete tickets that ended days ago, with their output."""
     for ticket in every():
         if ticket["state"] not in LIVE and (store.seconds_since(ticket.get("ended")) or 0) > 86400 * KEPT_DAYS:
-            for kind in ("json", "log", "log.1", "once", "cancel"):
+            for kind in ("json", "log", "once", "cancel"):
                 store.remove(_file(ticket["id"], kind))
 

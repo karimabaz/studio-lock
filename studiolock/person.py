@@ -11,6 +11,9 @@ from . import store
 
 ORDER = ("normal", "using", "paused", "glass")          # from the most room for agents to none
 ANSWER_SECONDS = 60
+QUESTIONS = {"break": "Break the glass? This stops every job Studio Lock started, and nothing starts until you restore it.",
+             "restore": "Mend the glass and let agents start jobs again?", "switch": "Give agents more room again?",
+             "move": "Let the open Studio Lock page move and resume jobs? (Until you close it.)"}
 
 
 # ---------------------------------------------------------------- the switch

@@ -12,21 +12,22 @@ GUIDE = """Studio Lock: several AI agents share one computer without clashing ov
   studio_lock run -- npm test             run a command when there is room (this one line is the whole setup)
   studio_lock run phone -- ./install.sh   the same, with the phone to itself; any name works: phone, port-3000, blender
   studio_lock start -- npm run build      keep a place in line and return at once with a ticket
-  studio_lock ticket status ID --wait     how that job is doing
   studio_lock claim phone --pid 1234      book a thing for a process started some other way; `release` gives it back
-  studio_lock status                      what runs, what waits and why
 
 Exit codes: the command's own; 75: nothing ran, it isn't this job's turn yet; 77: nothing ran, this program may not write
 Studio Lock's folder."""
+IGNORED = ("--minutes", "--type", "--cpu", "--mem", "--priority", "--ready-by", "--gpu-mem", "--estimate", "--model-file",
+           "--blocking", "--flex", "--scope", "--tests", "--timeout", "--agent", "--model", "--effort", "--agent-version",
+           "--agent-src", "--agent-reported", "--cmd-key")
 
 
-def main(argv=None):
+def main(argv):
     """Run one command line. Returns the exit code."""
     for stream in (sys.stdout, sys.stderr):             # a name this terminal can't show never stops a command
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
-    words, command = split_command(sys.argv[1:] if argv is None else argv)
-    options = parser().parse_args(words)
+    cut = argv.index("--") if "--" in argv else len(argv)
+    options, command = parser().parse_args(argv[:cut]), argv[cut + 1:]
     try:
         return options.act(options, command) or 0
     except jobs.NotNow as error:
@@ -41,13 +42,6 @@ def main(argv=None):
     except ValueError as error:
         say(options, "%s. Nothing ran." % error, state="refused")
         return 2
-
-
-def split_command(words):
-    """(Studio Lock's own words, the command after "--")."""
-    words = [str(word) for word in words]
-    cut = words.index("--") if "--" in words else len(words)
-    return words[:cut], words[cut + 1:]
 
 
 def say(options, text, **facts):
@@ -67,77 +61,63 @@ def parser():
     top.add_argument("--config", help=argparse.SUPPRESS)
     commands = top.add_subparsers(dest="name", required=True, metavar="COMMAND")
 
-    def command(name, act, about):
-        one = commands.add_parser(name, help=about, description=about, allow_abbrev=False)
+    def command(name, act, about, **more):
+        one = commands.add_parser(name, help=about, description=about, allow_abbrev=False, **more)
         one.set_defaults(act=act)
-        return one
+        one.add_argument("--json", action="store_true", help="as JSON")
+        return one.add_argument
     for name, act, about in (("run", run, "run a command when there is room"),
                              ("start", start, "keep a place in line; a ticket comes back at once"),
                              ("claim", claim, "book a thing for a process started some other way")):
-        one = command(name, act, about)
-        one.add_argument("things", nargs="*", metavar="THING", help="what the job needs to itself: phone, port-3000, any name")
-        one.add_argument("--owner", help="who asks (default: the project)")
-        one.add_argument("--job", help="a few words on what the job is (default: from the command)")
-        one.add_argument("--wait", type=float, metavar="MINUTES", help="how long to wait for its turn (default: half a minute)")
-        one.add_argument("--gpu", action="store_true", help="it uses the graphics card")
-        one.add_argument("--json", action="store_true", help="messages as JSON")
-        one.add_argument("--to-stderr", action="store_true", help="messages on standard error")
-        one.add_argument("--ticket", action="store_true", help="when it can't start now: like `start`" if name == "run" else
-                         argparse.SUPPRESS)
-        for old in ("--minutes", "--type", "--cpu", "--mem", "--priority", "--ready-by", "--gpu-mem", "--estimate",
-                    "--model-file", "--blocking", "--flex", "--scope", "--tests", "--timeout", "--agent", "--model",
-                    "--effort", "--agent-version", "--agent-src", "--agent-reported", "--cmd-key"):
-            one.add_argument(old, action="append", help=argparse.SUPPRESS)
-        one.add_argument("--overnight", action="store_true", help=argparse.SUPPRESS)
-        one.add_argument("--pausable", nargs="?", help=argparse.SUPPRESS)
+        add = command(name, act, about)
+        add("things", nargs="*", metavar="THING", help="what the job needs to itself: phone, port-3000, any name")
+        add("--owner", help="who asks (default: the project)")
+        add("--job", help="a few words on what the job is (default: from the command)")
+        add("--wait", type=float, metavar="MINUTES", help="how long to wait for its turn (default: half a minute)")
+        add("--gpu", action="store_true", help="it uses the graphics card")
+        add("--to-stderr", action="store_true", help="messages on standard error")
+        add("--ticket", action="store_true", help="run: when it can't start now, do as `start` does")
+        for old in IGNORED:
+            add(old, action="append", help=argparse.SUPPRESS)
+        add("--overnight", action="store_true", help=argparse.SUPPRESS)
+        add("--pausable", nargs="?", help=argparse.SUPPRESS)
         if name == "claim":
-            one.add_argument("--pid", type=int, required=True, help="the process; the booking ends when it does")
-    one = command("ticket", ticket, "a ticket's state or output, or cancel it")
-    one.add_argument("what", choices=["status", "log", "cancel", "list"])
-    one.add_argument("id", nargs="?")
-    one.add_argument("--wait", type=float, nargs="?", const=40, default=0, metavar="SECONDS",
-                     help="wait for its end, at most 40 seconds")
-    one.add_argument("--all", action="store_true", help="the whole output")
-    one.add_argument("--json", action="store_true")
-    one.add_argument("--owner", help=argparse.SUPPRESS)
-    one = command("release", release, "give back what `claim` booked")
-    one.add_argument("--owner")
-    one.add_argument("--hold", metavar="ID", help="this booking (default: the owner's newest)")
-    one.add_argument("--all", action="store_true", help="everything this owner claimed")
-    one.add_argument("--thing", help="only one with this thing")
-    one.add_argument("--not-thing", metavar="THING", help="only one without it")
-    one.add_argument("--outcome", choices=["ok", "failed", "stopped"], default="ok", help=argparse.SUPPRESS)
-    one.add_argument("--json", action="store_true")
-    one = command("status", status, "what runs, what waits and why (exit code 0: a usual job would start now)")
-    one.add_argument("--json", action="store_true")
-    one = commands.add_parser("page", aliases=["dashboard"], help="the same as a page in the browser, with the person's buttons")
-    one.set_defaults(act=open_page)
-    one.add_argument("--address", action="store_true", help="print its address instead")
-    one.add_argument("--open", action="store_true", help=argparse.SUPPRESS)
-    one = command("report", report_command, "the status as JSON, for other programs")
-    one.add_argument("--format", choices=["json"], default="json", help=argparse.SUPPRESS)
-    one.add_argument("--out", metavar="FILE", help="write it to a file instead")
-    one = command("history", history, "the last jobs: waits, lengths, memory, how they ended")
-    one.add_argument("--days", type=float, default=7)
-    one.add_argument("--by", help=argparse.SUPPRESS)
-    one.add_argument("--json", action="store_true")
-    one = command("mode", mode, "the person's switch: paused (nothing new starts), using (only small jobs), normal")
-    one.add_argument("mode", choices=["normal", "using", "paused"])
-    one.add_argument("--hours", type=float, help="go back to normal by itself after this long")
+            add("--pid", type=int, required=True, help="the process; the booking ends when it does")
+    add = command("ticket", ticket, "a ticket's state or output, or cancel it")
+    add("what", choices=["status", "log", "cancel", "list"])
+    add("id", nargs="?")
+    add("--wait", type=float, nargs="?", const=40, default=0, metavar="SECONDS", help="wait for its end, at most 40 seconds")
+    add("--all", action="store_true", help="the whole output")
+    add("--owner", help=argparse.SUPPRESS)
+    add = command("release", release, "give back what `claim` booked")
+    add("--owner")
+    add("--hold", metavar="ID", help="this booking (default: the owner's newest)")
+    add("--all", action="store_true", help="everything this owner claimed")
+    add("--thing", help="only one with this thing")
+    add("--not-thing", metavar="THING", help="only one without it")
+    add("--outcome", choices=["ok", "failed", "stopped"], default="ok", help=argparse.SUPPRESS)
+    command("status", status, "what runs, what waits and why (exit code 0: a usual job would start now)")
+    add = command("page", open_page, "the same as a page in the browser, with the person's buttons", aliases=["dashboard"])
+    add("--address", action="store_true", help="only say where it is")
+    add("--open", action="store_true", help=argparse.SUPPRESS)
+    add = command("report", report_command, "the status as JSON, for other programs")
+    add("--format", choices=["json"], help=argparse.SUPPRESS)
+    add("--out", metavar="FILE", help="write it to a file instead")
+    add = command("history", history, "the last jobs: waits, lengths, memory, how they ended")
+    add("--days", type=float, default=7)
+    add("--by", help=argparse.SUPPRESS)
+    add = command("mode", mode, "the person's switch: paused (nothing new starts), using (only small jobs), normal")
+    add("mode", choices=["normal", "using", "paused"])
+    add("--hours", type=float, help="go back to normal by itself after this long")
     command("break-glass", break_glass, "the person: stop every job and let nothing start")
     command("restore", restore, "the person: after break-glass, let jobs start again")
     command("reset-board", reset_board, "the person: put a damaged board aside and begin a new one")
-    for name, act in (("down", down), ("up", up)):
-        one = command(name, act, "say that a thing %s" % ("is broken: nobody gets it" if name == "down" else "works again"))
-        one.add_argument("thing")
-        one.add_argument("--why", default="broken")
+    for name in ("down", "up"):
+        add = command(name, note, "write in the history that a thing is broken, or works again")
+        add("thing")
+        add("--why")
+    commands.add_parser("_phone").set_defaults(act=phone_status)
     commands.add_parser("_page").set_defaults(act=serve_page)
-    commands.add_parser("phone-status").set_defaults(act=phone_status)
-    for name in ("note-down", "note-up"):
-        one = commands.add_parser(name)
-        one.set_defaults(act=note_down_or_up)
-        one.add_argument("thing")
-        one.add_argument("--why")
     commands.add_parser("_runner").set_defaults(act=lambda options, command: tickets.runner(options.id, command))
     commands.choices["_runner"].add_argument("id")
     return top
@@ -145,9 +125,12 @@ def parser():
 
 # ---------------------------------------------------------------- running jobs
 
+def _owner(options):
+    return store.clean_name(options.owner or os.environ.get("STUDIO_LOCK_OWNER") or jobs.project(), 60)
+
+
 def _ask(options, command=None, via="run", pid=None):
-    owner = options.owner or os.environ.get("STUDIO_LOCK_OWNER") or jobs.project()
-    return jobs.ask_for(owner, options.job or _name_for(command or ["a claim"]), options.things, command, via, pid,
+    return jobs.ask_for(_owner(options), options.job or _name_for(command or ["a claim"]), options.things, command, via, pid,
                         options.gpu or "gpu" in options.things)
 
 
@@ -229,13 +212,11 @@ def claim(options, command):
 
 
 def release(options, command):
-    owner = options.owner or os.environ.get("STUDIO_LOCK_OWNER") or jobs.project()
-    given = jobs.release(store.clean_name(owner, 60), options.hold, options.all, options.outcome, options.thing,
-                         options.not_thing)
-    if not given:
-        say(options, "%s has no claim to give back." % owner, state="nothing_booked")
+    given = jobs.release(_owner(options), options.hold, options.all, options.outcome, options.thing, options.not_thing)
     for hold in given:
         say(options, "gave back %s." % (" and ".join(hold["resources"]) or hold["job"]), state="released", booking=hold["id"])
+    if not given:
+        say(options, "%s has no such claim to give back." % _owner(options), state="nothing_booked")
 
 
 # ---------------------------------------------------------------- tickets
@@ -349,15 +330,14 @@ def mode(options, command):
 
 
 def break_glass(options, command):
-    if not _person_agrees(options, "Break the glass? This stops every job Studio Lock started, and nothing new starts until "
-                                   "you restore it."):
+    if not _person_agrees(options, person.QUESTIONS["break"]):
         return 1
     person.break_glass()
     say(options, "the glass is broken: %d jobs stopped, nothing starts. `studio_lock restore` ends it." % jobs.stop_all())
 
 
 def restore(options, command):
-    if not _person_agrees(options, "Let agents start jobs again?"):
+    if not _person_agrees(options, person.QUESTIONS["restore"]):
         return 1
     person.restore_glass()
     say(options, "jobs may start again.")
@@ -376,43 +356,17 @@ def reset_board(options, command):
         if not _person_agrees(options, "Put the damaged board aside and begin a new one?"):
             return 1
         kept = board.set_aside()
-        board.save({"version": 3, "holds": [], "queue": [], "down": {}})
+        board.save(board.empty())
     say(options, "a new board has begun; jobs that run put themselves back on it. The old one is kept as %s." % kept)
 
 
-def down(options, command):
-    _set_down(options.thing, {"why": store.clean_name(options.why), "since": store.now_text()})
-    say(options, "%s is down: nobody gets it until `studio_lock up %s`." % (options.thing, options.thing))
-
-
-def up(options, command):
-    _set_down(options.thing, None)
-    say(options, "%s works again." % options.thing)
-
-
 def phone_status(options, command):
-    """The kit's `--for phone status`: free (0) or in use (1)."""
-    phone = next((one for one in report.document()["resources"] if one["name"] == "phone"), None) or {}
-    holder = phone.get("held_by")
-    print("studio_lock (phone): %s" % ("busy, held by %s for %s" % (holder["owner"], holder["job"]) if holder else
-                                       "down, %s" % phone["down"] if phone.get("down") else "free"))
-    return 1 if holder or phone.get("down") else 0
+    """The studio PC's `--for phone status`: free (0) or in use (1)."""
+    phone = next((one for one in report.document()["resources"] if one["name"] == "phone" and one["held_by"]), None)
+    print("studio_lock (phone): %s" % ("busy, held by %(owner)s for %(job)s" % phone["held_by"] if phone else "free"))
+    return 1 if phone else 0
 
 
-def note_down_or_up(options, command):
-    """The kit's `--for X down` and `up`: written in the history, and nothing is held back."""
-    state = options.name.split("-")[1]
-    store.add_history(state, resource=options.thing, app=os.environ.get("STUDIO_LOCK_OWNER"), why=options.why)
-    say(options, "written down: %s is %s." % (options.thing, "down" if state == "down" else "working again"))
-
-
-def _set_down(thing, why):
-    if not jobs.NAME.match(thing):
-        raise ValueError("%r can't be the name of a thing" % thing)
-    with board.locked():
-        now = board.load()
-        now["down"].pop(thing, None)
-        if why:
-            now["down"][thing] = why
-        board.save(now)
-    store.add_history("down" if why else "up", resource=thing, why=why and why["why"])
+def note(options, command):
+    store.add_history(options.name, resource=options.thing, app=os.environ.get("STUDIO_LOCK_OWNER"), why=options.why)
+    say(options, "written down: %s is %s." % (options.thing, "down" if options.name == "down" else "working again"))

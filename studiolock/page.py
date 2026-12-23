@@ -19,9 +19,6 @@ FILES = {"/": ("page.html", "text/html; charset=utf-8"), "/page.css": ("page.css
          "/page.js": ("page.js", "text/javascript"), "/icon.ico": ("icon.ico", "image/x-icon")}
 CLOSES_AFTER_SECONDS = 30 * 60
 QUIET_AFTER_NO_SECONDS = 60
-QUESTIONS = {"break": "Break the glass? This stops every job Studio Lock started, and nothing starts until you restore it.",
-             "restore": "Mend the glass and let agents start jobs again?", "switch": "Give agents more room again?",
-             "move": "Let the open Studio Lock page move and resume jobs? (Until you close it.)"}
 
 
 def address():
@@ -134,7 +131,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if time.monotonic() < self.server.quiet_until:
                 raise Refused(409, "not now: the last question got no Yes. Try again in a minute")
-            answer = person.says_yes(QUESTIONS[question])
+            answer = person.says_yes(person.QUESTIONS[question])
             if not answer:
                 self.server.quiet_until = time.monotonic() + QUIET_AFTER_NO_SECONDS
                 raise Refused(403, "nothing changed" if answer is False else "nothing changed: Studio Lock can't show its "

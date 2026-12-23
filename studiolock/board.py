@@ -134,7 +134,7 @@ def load():
     the last change takes its place; without that copy, BoardError: a damaged board never counts as an empty one."""
     file_path = store.board_path()
     if not os.path.lexists(file_path) and not os.path.lexists(_copy_path()):
-        return {"version": 3, "holds": [], "queue": [], "down": {}}
+        return empty()
     board = _read(file_path)
     if board is None:
         board = _read(_copy_path())
@@ -144,6 +144,11 @@ def load():
         set_aside()
         store.add_history("board_repaired")
     return board
+
+
+def empty():
+    """A board with nothing on it."""
+    return {"version": 3, "holds": [], "queue": [], "down": {}}
 
 
 def _read(file_path):

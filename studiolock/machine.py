@@ -32,25 +32,7 @@ def _linux_memory():
             name, value = line.split(":", 1)
             kb[name] = int(value.split()[0])
     total, free = kb["MemTotal"] / 2.0 ** 20, kb["MemAvailable"] / 2.0 ** 20
-    limit, used = _container_memory()                   # a container with a memory limit is a smaller computer
-    return (total, free) if limit is None else (min(total, limit), min(free, max(0.0, limit - used)))
-
-
-def _container_memory():
-    """(limit, used without cached files) in GB of the control group this runs in, or (None, None) without a limit."""
-    try:
-        with open("/proc/self/cgroup") as file:
-            group = next(line[3:].strip() for line in file if line.startswith("0::"))
-        folder = "/sys/fs/cgroup" + group.rstrip("/")
-        with open(folder + "/memory.max") as file:
-            limit = int(file.read())
-        with open(folder + "/memory.current") as file:
-            used = int(file.read())
-        with open(folder + "/memory.stat") as file:
-            cached = next(int(line.split()[1]) for line in file if line.startswith("inactive_file "))
-        return limit / 2.0 ** 30, (used - cached) / 2.0 ** 30
-    except (OSError, ValueError, StopIteration):
-        return None, None
+    return total, free
 
 
 def _mac_memory():

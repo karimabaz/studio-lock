@@ -44,9 +44,9 @@ def translate(words):
     if name in ("run", "start", "claim") and thing == "phone":
         rest = ["phone"] + rest
     if name == "status" and thing == "phone":
-        return own[:at] + ["phone-status"]
+        return own[:at] + ["_phone"]
     if name in ("down", "up") and not _plain(rest):
-        return own[:at] + ["note-" + name, thing or "pc"] + rest
+        return own[:at] + [name, thing or "pc"] + rest
     if name == "release" and thing:                     # the kit's claims of the PC and of the phone were two lists
         rest += ["--thing", "phone"] if thing == "phone" else ["--not-thing", "phone"]
     return own[:at] + [name] + rest + command
