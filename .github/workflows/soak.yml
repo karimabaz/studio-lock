@@ -5,31 +5,16 @@ on:
 permissions:
   contents: read
 env:
-  CODE: afd66bc                           # the commit under test: its studiolock/ and studio_lock.py
+  CODE: c5c21b1                           # the commit under test
 jobs:
-  soak:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15-intel, macos-latest, ubuntu-latest]
-        what:
-          - {name: clash, run: "clash"}
-          - {name: overload, run: "overload --observe"}
-    name: ${{ matrix.os }} ${{ matrix.what.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  icon:
+    name: the desktop icon
+    runs-on: windows-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false, fetch-depth: 0}
       - uses: actions/setup-python@v5
-        with: {python-version: "3.12"}
-      - run: git rm -rq studiolock && git checkout $CODE -- studiolock studio_lock.py && python studio_lock.py --version
-        shell: bash
-      - if: matrix.what.full
-        run: mkdir full && git show origin/claude/full-v4-on-the-pc:studio_lock.py > full/studio_lock.py
-        shell: bash
-      - run: python -u soak/soak.py ${{ matrix.what.run }}
-        env: {SOAK_OUT: soak-out}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: "${{ matrix.os }}-${{ matrix.what.name }}", path: soak-out, retention-days: 5}
+        with: {python-version: "3.12.10"}
+      - run: ./soak/icon.ps1
+        shell: pwsh
