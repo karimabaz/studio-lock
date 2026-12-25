@@ -2,11 +2,11 @@
  "schema": 1,
  "what": "Studio Lock by B7: one studio PC shared by several AI coding agents. Daily totals only.",
  "period": {
-  "from": "2026-12-11",
-  "to": "2026-12-17",
+  "from": "2026-12-18",
+  "to": "2026-12-24",
   "days": 7
  },
- "generated": "2026-12-18",
+ "generated": "2026-12-25",
  "machine": {
   "model": "GMKtec EVO-X2 mini PC",
   "processor": "AMD Ryzen AI Max+ 395 (16 cores, 32 threads)",
@@ -16,244 +16,448 @@
  },
  "daily": [
   {
-   "date": "2026-12-14",
-   "jobs_finished": 0,
-   "exit_ok": 0,
-   "exit_nonzero": 0,
+   "date": "2026-12-18",
+   "jobs_finished": 632,
+   "exit_ok": 360,
+   "exit_nonzero": 268,
+   "stopped": 4,
+   "core_hours": 143.4,
+   "job_hours": 51.8,
+   "graphics_jobs": 50,
+   "phone_jobs": 61,
+   "by_task_type": {
+    "ai": 14,
+    "build": 93,
+    "capture": 39,
+    "install": 1,
+    "other": 5,
+    "render": 36,
+    "test": 444
+   },
+   "by_app_kind": {
+    "game": 67,
+    "not reported": 153,
+    "professional": 412
+   },
+   "by_ai_tool": {
+    "Antigravity": 346,
+    "Codex": 286
+   },
+   "by_studio_lock_version": {
+    "4": 632
+   },
+   "waits": 228,
+   "wait_minutes": 2726.0,
+   "waits_by_cause": {
+    "device": 12,
+    "graphics": 1,
+    "memory": 195,
+    "other": 9,
+    "person_at_computer": 6,
+    "turn_order": 5
+   },
+   "wait_minutes_by_cause": {
+    "device": 318.1,
+    "graphics": 2.1,
+    "memory": 1705.7,
+    "other": 626.8,
+    "person_at_computer": 54.4,
+    "turn_order": 18.9
+   },
+   "memory_guard_events": 387
+  },
+  {
+   "date": "2026-12-19",
+   "jobs_finished": 971,
+   "exit_ok": 620,
+   "exit_nonzero": 348,
+   "stopped": 3,
+   "core_hours": 122.1,
+   "job_hours": 70.6,
+   "graphics_jobs": 114,
+   "phone_jobs": 62,
+   "by_task_type": {
+    "ai": 68,
+    "build": 93,
+    "capture": 40,
+    "install": 9,
+    "other": 136,
+    "render": 46,
+    "test": 579
+   },
+   "by_app_kind": {
+    "game": 155,
+    "not reported": 235,
+    "professional": 581
+   },
+   "by_ai_tool": {
+    "Antigravity": 402,
+    "Codex": 569
+   },
+   "by_studio_lock_version": {
+    "4": 971
+   },
+   "waits": 444,
+   "wait_minutes": 3233.0,
+   "waits_by_cause": {
+    "device": 15,
+    "graphics": 3,
+    "memory": 394,
+    "other": 16,
+    "person_at_computer": 2,
+    "turn_order": 14
+   },
+   "wait_minutes_by_cause": {
+    "device": 189.3,
+    "graphics": 30.0,
+    "memory": 2889.7,
+    "other": 21.8,
+    "person_at_computer": 7.7,
+    "turn_order": 94.5
+   },
+   "memory_guard_events": 616
+  },
+  {
+   "date": "2026-12-20",
+   "jobs_finished": 862,
+   "exit_ok": 558,
+   "exit_nonzero": 303,
+   "stopped": 1,
+   "core_hours": 146.6,
+   "job_hours": 60.9,
+   "graphics_jobs": 81,
+   "phone_jobs": 112,
+   "by_task_type": {
+    "build": 95,
+    "capture": 173,
+    "install": 7,
+    "other": 59,
+    "render": 22,
+    "test": 506
+   },
+   "by_app_kind": {
+    "game": 255,
+    "not reported": 171,
+    "professional": 436
+   },
+   "by_ai_tool": {
+    "Antigravity": 600,
+    "Codex": 262
+   },
+   "by_studio_lock_version": {
+    "4": 862
+   },
+   "waits": 226,
+   "wait_minutes": 1362.2,
+   "waits_by_cause": {
+    "device": 27,
+    "memory": 193,
+    "other": 5,
+    "turn_order": 1
+   },
+   "wait_minutes_by_cause": {
+    "device": 496.7,
+    "memory": 864.0,
+    "other": 0.5,
+    "turn_order": 1.0
+   },
+   "memory_guard_events": 219
+  },
+  {
+   "date": "2026-12-21",
+   "jobs_finished": 1529,
+   "exit_ok": 1088,
+   "exit_nonzero": 441,
+   "stopped": 0,
+   "core_hours": 142.2,
+   "job_hours": 63.7,
+   "graphics_jobs": 283,
+   "phone_jobs": 63,
+   "by_task_type": {
+    "build": 108,
+    "capture": 304,
+    "install": 9,
+    "other": 208,
+    "render": 5,
+    "test": 895
+   },
+   "by_app_kind": {
+    "game": 992,
+    "not reported": 177,
+    "professional": 360
+   },
+   "by_ai_tool": {
+    "Antigravity": 472,
+    "Codex": 1056,
+    "not reported": 1
+   },
+   "by_studio_lock_version": {
+    "4": 1529
+   },
+   "waits": 475,
+   "wait_minutes": 1999.0,
+   "waits_by_cause": {
+    "device": 4,
+    "graphics": 10,
+    "memory": 422,
+    "other": 8,
+    "processor": 1,
+    "turn_order": 30
+   },
+   "wait_minutes_by_cause": {
+    "device": 190.1,
+    "graphics": 32.8,
+    "memory": 1650.2,
+    "other": 0.8,
+    "processor": 16.5,
+    "turn_order": 108.6
+   },
+   "memory_guard_events": 220
+  },
+  {
+   "date": "2026-12-22",
+   "jobs_finished": 3027,
+   "exit_ok": 2342,
+   "exit_nonzero": 682,
+   "stopped": 3,
+   "core_hours": 111.2,
+   "job_hours": 79.0,
+   "graphics_jobs": 823,
+   "phone_jobs": 42,
+   "by_task_type": {
+    "ai": 47,
+    "build": 107,
+    "capture": 599,
+    "install": 2,
+    "other": 230,
+    "render": 2,
+    "test": 2040
+   },
+   "by_app_kind": {
+    "game": 2414,
+    "not reported": 156,
+    "professional": 457
+   },
+   "by_ai_tool": {
+    "Antigravity": 616,
+    "Codex": 2411
+   },
+   "by_studio_lock_version": {
+    "4": 3027
+   },
+   "waits": 660,
+   "wait_minutes": 3296.8,
+   "waits_by_cause": {
+    "device": 3,
+    "graphics": 22,
+    "memory": 611,
+    "other": 12,
+    "turn_order": 12
+   },
+   "wait_minutes_by_cause": {
+    "device": 4.0,
+    "graphics": 774.7,
+    "memory": 2259.5,
+    "other": 161.9,
+    "turn_order": 96.7
+   },
+   "memory_guard_events": 350
+  },
+  {
+   "date": "2026-12-23",
+   "jobs_finished": 2265,
+   "exit_ok": 1891,
+   "exit_nonzero": 374,
+   "stopped": 0,
+   "core_hours": 36.2,
+   "job_hours": 34.9,
+   "graphics_jobs": 374,
+   "phone_jobs": 19,
+   "by_task_type": {
+    "ai": 66,
+    "build": 37,
+    "capture": 279,
+    "other": 1326,
+    "render": 2,
+    "test": 555
+   },
+   "by_app_kind": {
+    "game": 889,
+    "not reported": 1248,
+    "professional": 128
+   },
+   "by_ai_tool": {
+    "Antigravity": 145,
+    "Codex": 889,
+    "not reported": 1231
+   },
+   "by_studio_lock_version": {
+    "4": 1035,
+    "not reported": 1230
+   },
+   "waits": 410,
+   "wait_minutes": 2560.3,
+   "waits_by_cause": {
+    "memory": 387,
+    "other": 7,
+    "turn_order": 16
+   },
+   "wait_minutes_by_cause": {
+    "memory": 2285.4,
+    "other": 118.5,
+    "turn_order": 156.4
+   },
+   "memory_guard_events": 312
+  },
+  {
+   "date": "2026-12-24",
+   "jobs_finished": 2681,
+   "exit_ok": 2307,
+   "exit_nonzero": 374,
    "stopped": 0,
    "core_hours": 0.0,
    "job_hours": 0.0,
    "graphics_jobs": 0,
    "phone_jobs": 0,
-   "by_task_type": {},
-   "by_app_kind": {},
-   "by_ai_tool": {},
-   "by_studio_lock_version": {},
+   "by_task_type": {
+    "other": 2681
+   },
+   "by_app_kind": {
+    "not reported": 2681
+   },
+   "by_ai_tool": {
+    "not reported": 2681
+   },
+   "by_studio_lock_version": {
+    "not reported": 2681
+   },
    "waits": 0,
    "wait_minutes": 0.0,
    "waits_by_cause": {},
    "wait_minutes_by_cause": {},
    "memory_guard_events": 0
-  },
-  {
-   "date": "2026-12-15",
-   "jobs_finished": 181,
-   "exit_ok": 111,
-   "exit_nonzero": 67,
-   "stopped": 3,
-   "core_hours": 21.0,
-   "job_hours": 12.1,
-   "graphics_jobs": 1,
-   "phone_jobs": 32,
-   "by_task_type": {
-    "build": 8,
-    "capture": 26,
-    "other": 2,
-    "render": 1,
-    "test": 144
-   },
-   "by_app_kind": {
-    "game": 69,
-    "professional": 112
-   },
-   "by_ai_tool": {
-    "not reported": 181
-   },
-   "by_studio_lock_version": {
-    "3": 60,
-    "not reported": 121
-   },
-   "waits": 50,
-   "wait_minutes": 1763.8,
-   "waits_by_cause": {
-    "device": 1,
-    "memory": 8,
-    "other": 28,
-    "turn_order": 13
-   },
-   "wait_minutes_by_cause": {
-    "device": 76.2,
-    "memory": 150.5,
-    "other": 763.9,
-    "turn_order": 773.2
-   },
-   "memory_guard_events": 0
-  },
-  {
-   "date": "2026-12-16",
-   "jobs_finished": 436,
-   "exit_ok": 217,
-   "exit_nonzero": 217,
-   "stopped": 2,
-   "core_hours": 83.2,
-   "job_hours": 44.1,
-   "graphics_jobs": 15,
-   "phone_jobs": 57,
-   "by_task_type": {
-    "ai": 3,
-    "build": 49,
-    "capture": 3,
-    "install": 4,
-    "other": 1,
-    "render": 8,
-    "test": 368
-   },
-   "by_app_kind": {
-    "game": 75,
-    "professional": 361
-   },
-   "by_ai_tool": {
-    "not reported": 436
-   },
-   "by_studio_lock_version": {
-    "3": 283,
-    "4": 153
-   },
-   "waits": 20,
-   "wait_minutes": 234.0,
-   "waits_by_cause": {
-    "device": 1,
-    "graphics": 1,
-    "memory": 15,
-    "processor": 1,
-    "turn_order": 2
-   },
-   "wait_minutes_by_cause": {
-    "device": 5.1,
-    "graphics": 0.1,
-    "memory": 128.1,
-    "processor": 0.6,
-    "turn_order": 100.1
-   },
-   "memory_guard_events": 0
-  },
-  {
-   "date": "2026-12-17",
-   "jobs_finished": 547,
-   "exit_ok": 291,
-   "exit_nonzero": 256,
-   "stopped": 0,
-   "core_hours": 207.1,
-   "job_hours": 69.2,
-   "graphics_jobs": 9,
-   "phone_jobs": 78,
-   "by_task_type": {
-    "ai": 8,
-    "build": 40,
-    "capture": 28,
-    "install": 5,
-    "other": 22,
-    "render": 1,
-    "test": 443
-   },
-   "by_app_kind": {
-    "game": 90,
-    "not reported": 18,
-    "professional": 439
-   },
-   "by_ai_tool": {
-    "Antigravity": 269,
-    "Codex": 149,
-    "not reported": 129
-   },
-   "by_studio_lock_version": {
-    "4": 547
-   },
-   "waits": 98,
-   "wait_minutes": 1309.2,
-   "waits_by_cause": {
-    "device": 11,
-    "graphics": 2,
-    "memory": 61,
-    "other": 2,
-    "person_at_computer": 7,
-    "processor": 6,
-    "turn_order": 9
-   },
-   "wait_minutes_by_cause": {
-    "device": 158.6,
-    "graphics": 5.0,
-    "memory": 799.0,
-    "other": 16.4,
-    "person_at_computer": 8.1,
-    "processor": 40.3,
-    "turn_order": 281.8
-   },
-   "memory_guard_events": 138
   }
  ],
  "projects": [
   {
    "project": "Maple Falcon",
-   "jobs_finished": 41,
-   "core_hours": 121.5,
-   "job_hours": 31.5,
-   "wait_minutes": 429.0,
-   "peak_memory_gb": 9.4
+   "jobs_finished": 153,
+   "core_hours": 219.7,
+   "job_hours": 71.2,
+   "wait_minutes": 548.4,
+   "peak_memory_gb": 9.2
   },
   {
    "project": "Fern Sparrow",
-   "jobs_finished": 195,
-   "core_hours": 96.5,
-   "job_hours": 20.4,
-   "wait_minutes": 407.9,
-   "peak_memory_gb": 6.5
-  },
-  {
-   "project": "Ember Wren",
-   "jobs_finished": 311,
-   "core_hours": 39.7,
-   "job_hours": 18.5,
-   "wait_minutes": 315.6,
-   "peak_memory_gb": 18.6
+   "jobs_finished": 784,
+   "core_hours": 146.0,
+   "job_hours": 42.2,
+   "wait_minutes": 2333.7,
+   "peak_memory_gb": 12.4
   },
   {
    "project": "Onyx Stoat",
-   "jobs_finished": 217,
-   "core_hours": 21.6,
-   "job_hours": 16.3,
-   "wait_minutes": 281.8,
-   "peak_memory_gb": 5.0
+   "jobs_finished": 807,
+   "core_hours": 90.4,
+   "job_hours": 52.2,
+   "wait_minutes": 1366.3,
+   "peak_memory_gb": 9.3
   },
   {
-   "project": "Sage Otter",
-   "jobs_finished": 166,
-   "core_hours": 20.6,
-   "job_hours": 8.8,
-   "wait_minutes": 784.5,
-   "peak_memory_gb": 3.4
+   "project": "Orchid Seal",
+   "jobs_finished": 4741,
+   "core_hours": 60.3,
+   "job_hours": 43.9,
+   "wait_minutes": 2053.4,
+   "peak_memory_gb": 5.7
   },
   {
-   "project": "Sage Falcon",
-   "jobs_finished": 63,
-   "core_hours": 4.6,
-   "job_hours": 21.0,
-   "wait_minutes": 176.9,
-   "peak_memory_gb": 5.6
+   "project": "Ember Wren",
+   "jobs_finished": 526,
+   "core_hours": 51.9,
+   "job_hours": 37.9,
+   "wait_minutes": 1579.9,
+   "peak_memory_gb": 15.6
   },
   {
-   "project": "Meadow Puffin",
-   "jobs_finished": 21,
-   "core_hours": 3.4,
-   "job_hours": 2.1,
-   "wait_minutes": 22.0,
+   "project": "Granite Yak",
+   "jobs_finished": 259,
+   "core_hours": 31.4,
+   "job_hours": 28.1,
+   "wait_minutes": 1194.4,
+   "peak_memory_gb": 18.7
+  },
+  {
+   "project": "Cobalt Wren",
+   "jobs_finished": 234,
+   "core_hours": 28.4,
+   "job_hours": 11.8,
+   "wait_minutes": 367.1,
    "peak_memory_gb": 6.5
   },
   {
    "project": "Fern Seal",
-   "jobs_finished": 148,
-   "core_hours": 2.8,
-   "job_hours": 6.1,
-   "wait_minutes": 653.4,
+   "jobs_finished": 3671,
+   "core_hours": 20.0,
+   "job_hours": 26.7,
+   "wait_minutes": 3578.6,
+   "peak_memory_gb": 4.7
+  },
+  {
+   "project": "Copper Ibis",
+   "jobs_finished": 45,
+   "core_hours": 19.1,
+   "job_hours": 13.8,
+   "wait_minutes": 106.7,
+   "peak_memory_gb": 16.3
+  },
+  {
+   "project": "Sage Otter",
+   "jobs_finished": 260,
+   "core_hours": 15.5,
+   "job_hours": 13.1,
+   "wait_minutes": 416.7,
+   "peak_memory_gb": 4.6
+  },
+  {
+   "project": "Saffron Falcon",
+   "jobs_finished": 101,
+   "core_hours": 8.3,
+   "job_hours": 5.1,
+   "wait_minutes": 71.7,
+   "peak_memory_gb": 3.9
+  },
+  {
+   "project": "Sage Falcon",
+   "jobs_finished": 244,
+   "core_hours": 4.3,
+   "job_hours": 10.5,
+   "wait_minutes": 1342.7,
+   "peak_memory_gb": 11.6
+  },
+  {
+   "project": "Indigo Sparrow",
+   "jobs_finished": 29,
+   "core_hours": 3.3,
+   "job_hours": 2.7,
+   "wait_minutes": 57.3,
+   "peak_memory_gb": 4.5
+  },
+  {
+   "project": "Coral Jay",
+   "jobs_finished": 75,
+   "core_hours": 2.2,
+   "job_hours": 1.3,
+   "wait_minutes": 152.0,
    "peak_memory_gb": 4.0
   },
   {
-   "project": "Cobalt Vole",
-   "jobs_finished": 2,
-   "core_hours": 0.5,
-   "job_hours": 0.7,
-   "wait_minutes": 235.9,
-   "peak_memory_gb": 13.2
+   "project": "Quartz Yak",
+   "jobs_finished": 38,
+   "core_hours": 0.8,
+   "job_hours": 0.5,
+   "wait_minutes": 8.4,
+   "peak_memory_gb": 6.5
   }
  ],
  "notes": [
@@ -261,7 +465,6 @@
   "exit_nonzero means the job's command ended with an error code (for example a test run that found a failing test). It is the agents' work, not a Studio Lock result.",
   "core_hours is processor time used by jobs; job_hours is how long jobs ran, end to end.",
   "Waits count jobs that waited before starting, by Studio Lock's reason, in fixed categories.",
-  "One machine, real work, not a lab test. Heat readings are left out until the chip temperature is confirmed.",
-  "Studio Lock 4 went into use on Dec 15, 2026. On Dec 17 three fixes went live (6:04 pm, 6:17 pm and 8:32 pm Eastern): before them, Studio Lock 4 sometimes held jobs back while memory was free."
+  "One machine, real work, not a lab test. Heat readings are left out until the chip temperature is confirmed."
  ]
 }
