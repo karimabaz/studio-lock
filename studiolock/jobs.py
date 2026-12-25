@@ -11,6 +11,7 @@ from . import board, machine, person, process, rules, store, turns
 
 WAIT_SECONDS = 30.0             # how long `run` and `claim` wait for their turn when nobody says how long
 LONGEST_WAIT_MINUTES = 60
+REFUSED_SECONDS = 10.0          # a refusal may pass (antivirus, a backup): this long it is tried again where it matters
 INSIDE = "STUDIO_LOCK_JOB"      # tells a command that it runs inside a booked job, and which
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -69,33 +70,42 @@ def wait_for_turn(ask, seconds, tell=lambda why: None, given_up=lambda: False):
     board is a reason to wait like any other: BoardError only when it is damaged, or busy to the end. Studio Lock keeps the
     line and gives no permission: a job whose program can't write the board (a sandbox, a full disk) waits by the same rules
     and then runs without standing on it. Only a claim, which is nothing but its place on the board, raises BoardError."""
-    until, told, take, refused = time.monotonic() + seconds, None, turns.take, None
-
-    def look(ask):
-        booking = turns.look(ask)
-        return booking and dict(booking, unwritten=refused)
+    until, told, refused_since = time.monotonic() + seconds, None, None
+    others_would_clash = bool(ask["resources"])         # with a job they can't see: on a thing, or passing its old place in line
     while True:
         try:
-            booking = take(ask)
+            booking = turns.take(ask)
             if booking:
                 return booking
-            why = ask["why"]
+            why, others_would_clash, refused_since = ask["why"], True, None
         except (board.BoardError, OSError) as error:
             error = error if isinstance(error, board.BoardError) else board.trouble(error)
-            if error.kind in ("access", "disk") and ask["via"] != "claim":
-                if take == look:                        # it can't even be read
-                    return dict(ask, unwritten=str(error))
-                refused, take = str(error), look
-                continue
-            if error.kind != "busy" or time.monotonic() >= until:
+            if error.kind == "access" and ask["via"] != "claim" or error.kind == "disk" and ask["via"] == "run":
+                refused_since = refused_since or time.monotonic()       # (a ticket's runner can wait until a disk has room)
+                booking = _unwritten(ask, str(error))
+                at_once = error.kind == "access" and ask["via"] == "run" and not others_would_clash
+                if booking and (at_once or time.monotonic() >= min(until, refused_since + REFUSED_SECONDS)):
+                    return booking
+                why = str(error) if booking else ask["why"]
+            elif error.kind != "busy" or time.monotonic() >= until:
                 raise error
-            why = str(error)
+            else:
+                why = str(error)
         if in_words(why) != told:
             told = in_words(why)
             tell(why)
         if time.monotonic() >= until or given_up() or person.switch()["mode"] == "glass":
             raise NotNow(why)
         time.sleep(min(turns.LOOK_SECONDS, max(0.05, until - time.monotonic())))
+
+
+def _unwritten(ask, why):
+    """Its booking by the same rules, on no board, or None while it waits. When the board can't be read either, it starts."""
+    try:
+        booking = turns.look(ask)
+    except (board.BoardError, OSError):
+        booking = ask
+    return booking and dict(booking, unwritten=why)
 
 
 def in_words(why):
@@ -110,7 +120,7 @@ def run(booking, command, output=None, started=lambda child: None):
     descriptor for what it prints, instead of this program's own. `started` hears of the job's process. Raises OSError,
     ValueError or NotNow only when the command was never started."""
     if booking.get("unwritten"):
-        return run_inside(command, output, started)
+        return run_inside(command, output, started, alone=True)
     try:
         child = process.Child(command, turns.group_name(booking["id"]), dict(own_environment(), **{INSIDE: booking["id"]}),
                               output, lambda pid, begun: turns.name_process(booking, pid, begun))
@@ -151,16 +161,28 @@ def placed_environment():
     return {name: value for name, value in os.environ.items() if name != INSIDE}
 
 
-def run_inside(command, output=None, started=lambda child: None):
+def run_inside(command, output=None, started=lambda child: None, alone=False):
     """Run a command without a booking of its own: part of a job already booked, or one that can't be written on the board.
-    Raises NotNow once the person broke the glass, which ends the job around it too."""
+    Raises NotNow once the person broke the glass, which ends the job around it too; one that is `alone` ends itself."""
     if person.switch()["mode"] == "glass":
         raise NotNow("the person broke the glass: nothing starts until they restore it")
-    child = process.Child(command, turns.group_name(uuid.uuid4().hex[:12]), own_environment(), output)
-    for step in (lambda: _pass_signals_on(child), lambda: started(child)):
+    group, ended = turns.group_name(uuid.uuid4().hex[:12]), threading.Event()
+    child = process.Child(command, group, own_environment(), output)
+
+    def watch():                                        # on no board, so breaking the glass can't find it: it ends itself
+        while not ended.wait(turns.LOOK_SECONDS):
+            if person.switch()["mode"] == "glass":
+                process.stop(process.family(child.pid, child.started, process.table(), group))
+    steps = [lambda: _pass_signals_on(child), lambda: started(child)]
+    if alone:
+        steps.append(threading.Thread(target=watch, daemon=True).start)
+    for step in steps:
         with contextlib.suppress(Exception):
             step()
-    return child.wait()
+    try:
+        return child.wait()
+    finally:
+        ended.set()
 
 
 def _come_by(booking, ended):

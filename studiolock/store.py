@@ -238,7 +238,8 @@ def _salt():
         kept = read_json(path("salt.json"))
         if isinstance(kept, str):
             return kept
-        write_json(path("salt.json"), salt)
+        with contextlib.suppress(OSError):
+            write_json(path("salt.json"), salt)
     except OSError:                                     # a sandbox: a name for this one time
         pass
     return salt

@@ -162,11 +162,11 @@ def load():
     """The board as {"holds": [...], "queue": [...], "down": {...}}. A damaged one is put aside and the copy saved with
     the last change takes its place; without that copy, BoardError: a damaged board never counts as an empty one."""
     file_path = store.board_path()
-    if not os.path.lexists(file_path) and not os.path.lexists(_copy_path()):
+    if not os.path.lexists(file_path) and not os.path.lexists(copy_path()):
         return empty()
     board = read(file_path)
     if board is None:
-        board = read(_copy_path())
+        board = read(copy_path())
         if board is None:
             raise BoardError("the board %s is damaged, so nothing starts. The person can start a new one with "
                              "`studio_lock reset-board`" % file_path, "damaged")
@@ -218,7 +218,7 @@ def save(board, copy=True):
     the copy is needed, that process has ended and the booking falls away by itself."""
     try:
         if copy:
-            store.write_json(_copy_path(), board, lasting=True)
+            store.write_json(copy_path(), board, lasting=True)
         store.write_json(store.board_path(), board)
     except OSError as error:
         raise BoardError("the board can't be saved: %s" % error, "disk")
@@ -234,7 +234,7 @@ def set_aside():
         return None
 
 
-def _copy_path():
+def copy_path():
     return store.board_path() + ".copy"
 
 

@@ -6,13 +6,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 
 from helpers import NOTE, ROOT, SLEEP, OwnFolder, python
 
-from studiolock import board, cli, jobs, person, process, store
+from studiolock import board, cli, jobs, person, process, store, tickets
 
 
 class Lock(OwnFolder):
@@ -118,8 +119,10 @@ class Refused(OwnFolder):
     ERRORS = (PermissionError(13, "Permission denied"), OSError(30, "Read-only file system"), OSError(28, "No space left on device"))
 
     def command(self, error, *words):
+        """One command while nothing can be made; `error` may be a function that makes files, or refuses to."""
         out = io.StringIO()
-        with mock.patch.object(store, "create", side_effect=error), contextlib.redirect_stdout(out):
+        with mock.patch.object(store, "create", side_effect=error), mock.patch.object(jobs, "REFUSED_SECONDS", 0.5), \
+                contextlib.redirect_stdout(out):
             code = cli.main(list(words) + (python(NOTE, self.path("ran"), "x") if "--" in words else []))
         return code, out.getvalue()
 
@@ -136,7 +139,7 @@ class Refused(OwnFolder):
                     code, out = self.command(error, *words)
                     self.assertEqual((code, self.times_ran() - before), (0, 1), (words, out))
                     self.assertIn(error.strerror, out)
-                    self.assertIn("runs all the same", out)
+                    self.assertEqual(out.count("runs all the same"), 1, out)
             self.assertEqual(self.sl("run", "--", *python("pass"))[0], 0)
         self.assertEqual((self.board()["holds"], self.board()["queue"]), ([], []))
 
@@ -156,10 +159,71 @@ class Refused(OwnFolder):
                 self.assertEqual(self.command(self.ERRORS[0], "run", "--wait", "0", "--")[0], 75, mode)
         self.assertEqual(self.times_ran(), 1)
 
-    def test_a_board_that_cant_be_read_either_stops_no_job(self):
-        with mock.patch.object(board, "read", side_effect=board.BoardError("no", "access")):
-            self.assertEqual(self.command(self.ERRORS[0], "run", "--")[0], 0)
-        self.assertEqual(self.times_ran(), 1)
+    def test_files_that_cant_be_read_either_stop_no_job(self):
+        self.assertEqual(self.sl("run", "--", *python("pass"))[0], 0)
+        with mock.patch.object(store, "read_text", side_effect=self.ERRORS[0]):
+            for words in (("run", "--"), ("start", "--")):
+                self.assertEqual(self.command(self.ERRORS[0], *words)[0], 0)
+        self.assertEqual(self.times_ran(), 2)
+
+    def for_seconds(self, seconds, error, only=""):
+        """A stand-in for store.create that refuses this long, for files with `only` in their path."""
+        make, began = store.create, []
+
+        def create(file_path):
+            began.append(time.monotonic())
+            if only in file_path and time.monotonic() - began[0] < seconds:
+                raise error
+            return make(file_path)
+        return create
+
+    def test_a_refusal_that_passes_costs_no_place_where_others_would_clash(self):
+        for error, names, via in ((self.ERRORS[0], ["phone"], "run"), (self.ERRORS[2], [], "run"), (self.ERRORS[2], [], "ticket")):
+            ask = jobs.ask_for("x", "x", names, python("pass"), via=via)
+            with mock.patch.object(store, "create", self.for_seconds(4, error)):
+                booking = tickets._wait({"id": "t00000000"}, ask) if via == "ticket" else jobs.wait_for_turn(ask, 60)
+            self.assertNotIn("unwritten", booking)
+            self.assertIn(ask["id"], [hold["id"] for hold in self.board()["holds"]])
+            with board.locked():
+                board.save(board.empty())
+
+    def test_one_that_stood_in_line_goes_on_trying(self):
+        holder = self.popen("run", "phone", "--", *python(SLEEP, 6))
+        self.until(lambda: any(hold.get("job_pid") for hold in self.board()["holds"]))
+        ask, make, stood = jobs.ask_for("x", "x", ["phone"], python("pass")), store.create, []
+
+        def create(file_path):
+            if stood and time.monotonic() - stood[0] < 5:
+                raise self.ERRORS[0]
+            return make(file_path)
+        with mock.patch.object(store, "create", create):
+            booking = jobs.wait_for_turn(ask, 60, lambda why: stood.append(time.monotonic()))
+        self.assertNotIn("unwritten", booking)
+        self.assertEqual(holder.wait(30), 0)
+
+    def test_start_never_makes_a_second_copy(self):
+        command = python(SLEEP, 30)
+        first = json.loads(self.sl("start", "--json", "--", *command)[1])["ticket"]
+        out = io.StringIO()
+        with mock.patch.object(store, "create", side_effect=self.ERRORS[0]), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["start", "--json", "--"] + command), 0)
+        self.assertEqual(json.loads(out.getvalue())["ticket"], first)
+        self.sl("ticket", "cancel", first)
+
+    def test_start_without_room_for_the_ticket_runs_the_job(self):
+        code, out = self.command(self.for_seconds(1e9, self.ERRORS[2], os.path.join("tickets", "")), "start", "--")
+        self.assertEqual((code, self.times_ran()), (0, 1), out)
+        self.assertIn("no ticket can be kept", out)
+        self.assertEqual(tickets.every(), [])
+
+    def test_breaking_the_glass_ends_it_too(self):
+        self.assertEqual(self.sl("run", "--", *python("pass"))[0], 0)
+        turned = threading.Timer(3, lambda: open(person._glass_file(), "w").close())
+        turned.start()
+        began = time.monotonic()
+        with mock.patch.object(store, "create", side_effect=self.ERRORS[0]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertNotEqual(cli.main(["run", "--"] + python(SLEEP, 60)), 0)
+        self.assertLess(time.monotonic() - began, 30)
 
     def test_a_claim_says_that_nothing_was_booked(self):
         code, out = self.command(self.ERRORS[0], "claim", "phone", "--pid", str(os.getpid()))
@@ -175,7 +239,6 @@ class Refused(OwnFolder):
         if os.name == "nt":
             who = subprocess.check_output(["whoami"], text=True).strip()
             subprocess.check_call(["icacls", self.home, "/deny", who + ":(OI)(CI)(WD,AD,WEA,WA,DE,DC)"], stdout=subprocess.DEVNULL)
-            self.addCleanup(subprocess.call, ["icacls", self.home, "/remove:d", who], stdout=subprocess.DEVNULL)
         elif os.getuid() == 0:
             self.skipTest("nothing is closed to this user")
         else:

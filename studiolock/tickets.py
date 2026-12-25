@@ -31,28 +31,43 @@ def start(ask, command):
     """Make a ticket for this job and its runner. Returns (ticket, whether it was made now): the same command waiting or
     running already, even without its runner, is never started twice. Raises NotNow when there are too many, NoneKept when
     no ticket can be written."""
+    same = store.hashed(json.dumps([os.getcwd(), command]))
     try:
-        return _start(ask, command)
+        return _start(ask, command, same)
     except board.BoardError as error:                   # only taking the lock raises it, before anything else
         if error.kind == "busy":
             raise
+        there = _there(_live(), same)                   # reading is enough to see that it is in line already
+        if there:
+            return there, False
         raise NoneKept(str(error))
 
 
-def _start(ask, command):
+def _live():
+    return [ticket for ticket in every() if ticket["state"] in LIVE or job_still_runs(ticket)]
+
+
+def _there(live, same):
+    return next((ticket for ticket in live if ticket.get("command_hash") == same), None)
+
+
+def _start(ask, command, same):
     with board.locked(lock=store.path("tickets.lock")):     # two starts of one command at the same moment
         _tidy()
-        live = [ticket for ticket in every() if ticket["state"] in LIVE or job_still_runs(ticket)]
-        same = store.hashed(json.dumps([os.getcwd(), command]))
-        there = next((ticket for ticket in live if ticket.get("command_hash") == same), None)
+        live = _live()
+        there = _there(live, same)
         if there:
             return there, False
         if len(live) >= MOST:
             raise jobs.NotNow("%d tickets wait or run already" % len(live))
         ticket = {"id": "t" + secrets.token_hex(4), "state": "waiting", "owner": ask["owner"], "job": ask["job"],
                   "created": store.now_text(), "command_hash": same, "ask": ask}
-        _save(ticket)
-        output = store.open_append(_file(ticket["id"], "log"))
+        try:
+            _save(ticket)
+            output = store.open_append(_file(ticket["id"], "log"))
+        except OSError as error:
+            store.remove(_file(ticket["id"], "json"))
+            raise NoneKept(str(board.trouble(error)))
         try:
             runner = process.start_detached(RUNNER + ["_runner", ticket["id"], "--"] + command, os.getcwd(),
                                             jobs.placed_environment(), output)

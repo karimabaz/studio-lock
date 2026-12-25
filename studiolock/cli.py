@@ -39,7 +39,7 @@ def main(argv):
     except (board.BoardError, OSError) as error:        # OSError: before a job started, or jobs.run would have dealt with it
         error = error if isinstance(error, board.BoardError) else board.trouble(error)
         no_access = error.kind == "access"
-        say(options, ("NO ACCESS: %s. Nothing was booked. Go on without it." if no_access else
+        say(options, ("NO ACCESS: %s. Nothing was changed. Go on without it." if no_access else
                       "BUSY: %s. Nothing ran. Try again in a moment.") % error,
             state="no_access" if no_access else "busy")
         return NO_ACCESS if no_access else BUSY
@@ -191,13 +191,9 @@ def run(options, command):
             raise
         return start(options, command) or BUSY
     if booking.get("unwritten"):
-        _say_not_in_line(options, booking["unwritten"])
+        say(options, "%s, so this job isn't counted in the line. It runs all the same. If the job itself is refused something, "
+                     "run it outside the sandbox." % booking["unwritten"], state="not_in_line")
     return _started(options, command, lambda: jobs.run(booking, command, started=_keep_for_phones))
-
-
-def _say_not_in_line(options, why):
-    say(options, "%s, so this job isn't counted in the line. It runs all the same. If the job itself is refused something, "
-                 "run it outside the sandbox." % why, state="not_in_line")
 
 
 def _keep_for_phones(child=None):
@@ -224,7 +220,7 @@ def start(options, command):
     try:
         made, new = tickets.start(_ask(options, command, "ticket"), command)
     except tickets.NoneKept as error:                   # nothing was started yet: it runs here and now
-        _say_not_in_line(options, error)
+        say(options, "no ticket can be kept: %s. So the job waits and runs right here, until its end." % error, state="no_ticket")
         options.ticket = False
         return run(options, command)
     _keep_for_phones()

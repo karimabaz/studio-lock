@@ -60,7 +60,7 @@ def take(ask=None, hold=None, wait=30.0, ended=None):
 def look(ask):
     """For a program that can't write the board: may its job start now, by the same rules? The booking, which stands on no
     board, or None and the reason in ask["why"]."""
-    now = board.read() or board.empty()
+    now = board.read() or board.read(board.copy_path()) or board.empty()
     board.clean(now)
     booking, ask["why"] = _start_or_wait(now, _read_computer(now, bool(ask["card"]))[0], ask)
     return booking
