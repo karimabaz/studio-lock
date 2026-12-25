@@ -63,11 +63,12 @@ class Running(OwnFolder):
         self.assertIsNone(holder.poll())
 
     def test_twelve_at_once_each_run_once(self):
-        log = self.path("log.txt")
-        jobs = [self.popen("run", "--job", "same", "--wait", 5, "--", *python(NOTE, log, n)) for n in range(12)]
+        logs = [self.path("log-%d" % n) for n in range(12)]     # one each: Windows may lose one of two lines written at once
+        jobs = [self.popen("run", "--job", "same", "--wait", 5, "--", *python(NOTE, log, "ran")) for log in logs]
         self.assertEqual([job.wait(120) for job in jobs], [0] * 12)
-        with open(log) as file:
-            self.assertEqual(sorted(map(int, file.read().split())), list(range(12)))
+        for log in logs:
+            with open(log) as file:
+                self.assertEqual(file.read().split(), ["ran"])
         self.assertEqual(self.board()["holds"] + self.board()["queue"], [])
 
     def test_an_agent_that_left_holds_nobody_back_and_finds_its_place_again(self):
