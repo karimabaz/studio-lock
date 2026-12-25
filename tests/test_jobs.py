@@ -268,7 +268,7 @@ class Running(OwnFolder):
         with mock.patch.object(turns, "take", side_effect=[busy, busy, "the booking"]):
             self.assertEqual(jobs.wait_for_turn(ask, 60, told.append), "the booking")
         self.assertEqual(told, [str(busy)])
-        for error, seconds in ((busy, 0), (board.BoardError("no", "access"), 60), (board.BoardError("full", "disk"), 60)):
+        for error, seconds in ((busy, 0), (board.BoardError("the board is damaged", "damaged"), 60)):
             with mock.patch.object(turns, "take", side_effect=error), self.assertRaises(board.BoardError):
                 jobs.wait_for_turn(ask, seconds)
 
