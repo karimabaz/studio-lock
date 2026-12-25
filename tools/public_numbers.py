@@ -43,6 +43,15 @@ DATED_NOTES = [
                    "and 8:32 pm Eastern): before them, Studio Lock 4 sometimes held jobs back while memory was free."),
 ]
 
+# Since Dec 23, 2026 the studio PC runs a smaller build of Studio Lock 4 that records less. Its rows are told by their own
+# waiting time. What it doesn't record is null on a day that has only such rows, never 0.
+SMALLER_BUILD_NOTE = ("From midday on Dec 23, 2026 the studio PC runs a smaller build of Studio Lock 4, which records less: no "
+                      "processor time, graphics use, kind of work, AI tool, reason for a wait or memory guard events. Those "
+                      "fields count only the jobs before it, and are null on days with none. Some projects were paused at about "
+                      "the same time, so don't read fewer waits as the new build's doing alone.")
+NOT_RECORDED = ("core_hours", "graphics_jobs", "by_task_type", "by_app_kind", "by_ai_tool", "waits_by_cause",
+                "wait_minutes_by_cause", "memory_guard_events")
+
 TASK_TYPES = {"test", "build", "capture", "render", "ai", "install", "other"}
 APP_KINDS = {"professional", "game", "web"}
 AI_TOOLS = {"antigravity": "Antigravity", "codex": "Codex", "claude": "Claude Code", "claude-code": "Claude Code",
@@ -114,7 +123,7 @@ def build(history, names, aliases, machine, days, today, rng):
         "wait_minutes_by_cause": collections.Counter(), "memory_guard_events": 0})
     per_project = collections.defaultdict(lambda: {"jobs_finished": 0, "core_hours": 0.0, "job_hours": 0.0,
                                                     "wait_minutes": 0.0, "peak_memory_gb": 0.0})
-    last_why = {}
+    last_why, smaller, fuller = {}, set(), set()
     for r in rows:
         d = day_of(r.get("time"))
         kind = r.get("kind")
@@ -142,8 +151,14 @@ def build(history, names, aliases, machine, days, today, rng):
         p["jobs_finished"] += 1
         out = r.get("outcome")
         p["exit_ok" if out == "ok" else "stopped" if out == "stopped" else "exit_nonzero"] += 1
+        small = "waited_minutes" in r
+        (smaller if small else fuller).add(d)
         cs = r.get("cpu_seconds")
-        ws = r.get("wall_seconds")
+        ws = (r.get("held_minutes") or 0) * 60 if small else r.get("wall_seconds")
+        wm = (r.get("waited_minutes") or 0) if small else 0
+        if wm > 0:
+            p["waits"] += 1
+            p["wait_minutes"] += wm
         if isinstance(cs, (int, float)):
             p["core_hours"] += cs / 3600.0
         if isinstance(ws, (int, float)):
@@ -152,17 +167,19 @@ def build(history, names, aliases, machine, days, today, rng):
             p["graphics_jobs"] += 1
         if r.get("resource") == "phone":
             p["phone_jobs"] += 1
-        tt = r.get("task_type") if r.get("task_type") in TASK_TYPES else "other"
-        p["by_task_type"][tt] += 1
-        ak = r.get("app_kind") if r.get("app_kind") in APP_KINDS else "not reported"
-        p["by_app_kind"][ak] += 1
-        p["by_ai_tool"][AI_TOOLS.get(str(r.get("agent") or "").lower(), "not reported")] += 1
-        v = str(r.get("v") or "")
+        if not small:
+            tt = r.get("task_type") if r.get("task_type") in TASK_TYPES else "other"
+            p["by_task_type"][tt] += 1
+            ak = r.get("app_kind") if r.get("app_kind") in APP_KINDS else "not reported"
+            p["by_app_kind"][ak] += 1
+            p["by_ai_tool"][AI_TOOLS.get(str(r.get("agent") or "").lower(), "not reported")] += 1
+        v = "4" if small else str(r.get("v") or "")
         p["by_studio_lock_version"]["4" if v.startswith("4") else "3" if v.startswith("3") else "not reported"] += 1
         name = public_name(r.get("app") or r.get("owner"), names, aliases, rng)
         if name:
             q = per_project[name]
             q["jobs_finished"] += 1
+            q["wait_minutes"] += wm
             if isinstance(cs, (int, float)):
                 q["core_hours"] += cs / 3600.0
             if isinstance(ws, (int, float)):
@@ -183,6 +200,9 @@ def build(history, names, aliases, machine, days, today, rng):
         return o
 
     daily = [dict(date=d, **plain(per_day[d])) for d in sorted(span) if d in per_day]
+    for one in daily:
+        if one["date"] in smaller - fuller:
+            one.update(dict.fromkeys(NOT_RECORDED))
     projects = [dict(project=n, **{k: (r1(v) if isinstance(v, float) else v) for k, v in q.items()})
                 for n, q in sorted(per_project.items(), key=lambda x: -x[1]["core_hours"])]
     return {
@@ -201,7 +221,7 @@ def build(history, names, aliases, machine, days, today, rng):
             "Waits count jobs that waited before starting, by Studio Lock's reason, in fixed categories.",
             "One machine, real work, not a lab test. Heat readings are left out until the chip temperature is "
             "confirmed.",
-        ],
+        ] + [SMALLER_BUILD_NOTE] * bool(smaller),
     }
 
 

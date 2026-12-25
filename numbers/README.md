@@ -29,6 +29,8 @@ that stays the same week to week), no commands, code versions, folder paths or j
 | `waits_by_cause`, `wait_minutes_by_cause` | The same, by Studio Lock's reason: memory, graphics, device, processor, turn_order, person_at_computer, lockdown, other |
 | `memory_guard_events` | Times the memory guard changed level that day |
 
+A field that wasn't recorded on a day is `null`, never 0 (see `notes[]`).
+
 `projects[]`, one entry per project for the whole period: `jobs_finished`, `core_hours`, `job_hours`,
 `wait_minutes`, `peak_memory_gb` (the largest memory one job of that project used).
 

@@ -270,33 +270,32 @@
    "exit_nonzero": 374,
    "stopped": 0,
    "core_hours": 36.2,
-   "job_hours": 34.9,
+   "job_hours": 50.1,
    "graphics_jobs": 374,
    "phone_jobs": 19,
    "by_task_type": {
     "ai": 66,
     "build": 37,
     "capture": 279,
-    "other": 1326,
+    "other": 96,
     "render": 2,
     "test": 555
    },
    "by_app_kind": {
     "game": 889,
-    "not reported": 1248,
+    "not reported": 18,
     "professional": 128
    },
    "by_ai_tool": {
     "Antigravity": 145,
     "Codex": 889,
-    "not reported": 1231
+    "not reported": 1
    },
    "by_studio_lock_version": {
-    "4": 1035,
-    "not reported": 1230
+    "4": 2265
    },
-   "waits": 410,
-   "wait_minutes": 2560.3,
+   "waits": 411,
+   "wait_minutes": 2560.7,
    "waits_by_cause": {
     "memory": 387,
     "other": 7,
@@ -315,27 +314,21 @@
    "exit_ok": 2307,
    "exit_nonzero": 374,
    "stopped": 0,
-   "core_hours": 0.0,
-   "job_hours": 0.0,
-   "graphics_jobs": 0,
+   "core_hours": null,
+   "job_hours": 36.0,
+   "graphics_jobs": null,
    "phone_jobs": 0,
-   "by_task_type": {
-    "other": 2681
-   },
-   "by_app_kind": {
-    "not reported": 2681
-   },
-   "by_ai_tool": {
-    "not reported": 2681
-   },
+   "by_task_type": null,
+   "by_app_kind": null,
+   "by_ai_tool": null,
    "by_studio_lock_version": {
-    "not reported": 2681
+    "4": 2681
    },
-   "waits": 0,
-   "wait_minutes": 0.0,
-   "waits_by_cause": {},
-   "wait_minutes_by_cause": {},
-   "memory_guard_events": 0
+   "waits": 7,
+   "wait_minutes": 6.7,
+   "waits_by_cause": null,
+   "wait_minutes_by_cause": null,
+   "memory_guard_events": null
   }
  ],
  "projects": [
@@ -343,7 +336,7 @@
    "project": "Maple Falcon",
    "jobs_finished": 153,
    "core_hours": 219.7,
-   "job_hours": 71.2,
+   "job_hours": 74.8,
    "wait_minutes": 548.4,
    "peak_memory_gb": 9.2
   },
@@ -367,8 +360,8 @@
    "project": "Orchid Seal",
    "jobs_finished": 4741,
    "core_hours": 60.3,
-   "job_hours": 43.9,
-   "wait_minutes": 2053.4,
+   "job_hours": 64.7,
+   "wait_minutes": 2055.9,
    "peak_memory_gb": 5.7
   },
   {
@@ -399,8 +392,8 @@
    "project": "Fern Seal",
    "jobs_finished": 3671,
    "core_hours": 20.0,
-   "job_hours": 26.7,
-   "wait_minutes": 3578.6,
+   "job_hours": 48.3,
+   "wait_minutes": 3583.2,
    "peak_memory_gb": 4.7
   },
   {
@@ -415,7 +408,7 @@
    "project": "Sage Otter",
    "jobs_finished": 260,
    "core_hours": 15.5,
-   "job_hours": 13.1,
+   "job_hours": 18.3,
    "wait_minutes": 416.7,
    "peak_memory_gb": 4.6
   },
@@ -465,6 +458,7 @@
   "exit_nonzero means the job's command ended with an error code (for example a test run that found a failing test). It is the agents' work, not a Studio Lock result.",
   "core_hours is processor time used by jobs; job_hours is how long jobs ran, end to end.",
   "Waits count jobs that waited before starting, by Studio Lock's reason, in fixed categories.",
-  "One machine, real work, not a lab test. Heat readings are left out until the chip temperature is confirmed."
+  "One machine, real work, not a lab test. Heat readings are left out until the chip temperature is confirmed.",
+  "From midday on Dec 23, 2026 the studio PC runs a smaller build of Studio Lock 4, which records less: no processor time, graphics use, kind of work, AI tool, reason for a wait or memory guard events. Those fields count only the jobs before it, and are null on days with none. Some projects were paused at about the same time, so don't read fewer waits as the new build's doing alone."
  ]
 }
