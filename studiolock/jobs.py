@@ -84,9 +84,11 @@ def wait_for_turn(ask, seconds, tell=lambda why: None, given_up=lambda: False):
                 refused_since = refused_since or time.monotonic()       # (a ticket's runner can wait until a disk has room)
                 booking = _unwritten(ask, str(error))
                 at_once = error.kind == "access" and ask["via"] == "run" and not others_would_clash
-                if booking and (at_once or time.monotonic() >= min(until, refused_since + REFUSED_SECONDS)):
+                if booking and (at_once or time.monotonic() >= refused_since + REFUSED_SECONDS):
                     return booking
                 why = str(error) if booking else ask["why"]
+                if booking:                             # its turn, only not written yet: that takes seconds, whatever the wait
+                    until = max(until, time.monotonic() + turns.LOOK_SECONDS)
             elif error.kind != "busy" or time.monotonic() >= until:
                 raise error
             else:

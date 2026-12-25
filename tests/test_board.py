@@ -178,10 +178,11 @@ class Refused(OwnFolder):
         return create
 
     def test_a_refusal_that_passes_costs_no_place_where_others_would_clash(self):
-        for error, names, via in ((self.ERRORS[0], ["phone"], "run"), (self.ERRORS[2], [], "run"), (self.ERRORS[2], [], "ticket")):
+        for error, names, via, wait in ((self.ERRORS[0], ["phone"], "run", 60), (self.ERRORS[0], ["phone"], "run", 0),
+                                        (self.ERRORS[2], [], "run", 60), (self.ERRORS[2], [], "ticket", 60)):
             ask = jobs.ask_for("x", "x", names, python("pass"), via=via)
             with mock.patch.object(store, "create", self.for_seconds(4, error)):
-                booking = tickets._wait({"id": "t00000000"}, ask) if via == "ticket" else jobs.wait_for_turn(ask, 60)
+                booking = tickets._wait({"id": "t00000000"}, ask) if via == "ticket" else jobs.wait_for_turn(ask, wait)
             self.assertNotIn("unwritten", booking)
             self.assertIn(ask["id"], [hold["id"] for hold in self.board()["holds"]])
             with board.locked():
