@@ -33,7 +33,7 @@ class Files(OwnFolder):
         self.assertFalse(os.path.islink(self.path("sizes.json")) or os.path.islink(self.path("board.json")))
         os.mkdir(self.path("elsewhere"))
         self.link("tickets", self.path("elsewhere"))
-        self.assertNotEqual(self.sl("start", "--", *python("pass"))[0], 0)
+        self.assertIn("no ticket can be kept", self.sl("start", "--", *python("pass"))[1])
         self.assertEqual(os.listdir(self.path("elsewhere")), [])
 
     @unittest.skipIf(os.name == "nt", "there the user's own folder keeps others out")
