@@ -4,7 +4,7 @@
   python rollout/put_in_place.py FOLDER               copy this version to FOLDER/versions. Changes nothing that runs
   python rollout/put_in_place.py FOLDER --door NAME   keep the studio_lock.py that is there as versions/NAME and put the door
                                                       in its place. NAME goes on being what starts
-  python rollout/put_in_place.py FOLDER --use 4.0.0-beta.6   start this version from now on (--place studio_pc: with its words)
+  python rollout/put_in_place.py FOLDER --use VERSION        start this version from now on (--place studio_pc: with its words)
 
 --use writes one small file in one step: that puts a version in place, and `--use NAME` puts the one before back. Jobs that
 run finish with the version they started with.
