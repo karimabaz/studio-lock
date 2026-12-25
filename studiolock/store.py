@@ -3,6 +3,7 @@
 Agents may write in this folder too, so a file there may have been swapped for a link: nothing is ever read or written
 through one, a whole file is replaced in one step, and a file of an unreasonable size is not read.
 """
+import contextlib
 import datetime
 import hashlib
 import json
@@ -238,6 +239,8 @@ def _salt():
         if isinstance(kept, str):
             return kept
         write_json(path("salt.json"), salt)
+    except OSError:                                     # a sandbox: a name for this one time
+        pass
     return salt
 
 
@@ -261,7 +264,8 @@ def _known():
     known = read_json(path("sizes.json"))
     if known is None and not os.path.lexists(path("sizes.json")):
         known = _learned_from_history()
-        write_json(path("sizes.json"), known)
+        with contextlib.suppress(OSError):              # a sandbox: read anew each time
+            write_json(path("sizes.json"), known)
     return known if isinstance(known, dict) else {}
 
 

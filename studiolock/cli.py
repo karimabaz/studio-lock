@@ -14,8 +14,8 @@ GUIDE = """Studio Lock: several AI agents share one computer without clashing ov
   studio_lock start -- npm run build      keep a place in line and return at once with a ticket
   studio_lock claim phone --pid 1234      book a thing for a process started some other way; `release` gives it back
 
-Exit codes: the command's own; 75: nothing ran, it isn't this job's turn yet; 77: nothing ran, this program may not write
-Studio Lock's folder."""
+Exit codes: the command's own; 75: nothing ran, it isn't this job's turn yet; 77: a claim could not be written down.
+Studio Lock keeps the line and gives no permission: a job whose program can't write the line runs all the same."""
 IGNORED = ("--minutes", "--type", "--cpu", "--mem", "--priority", "--ready-by", "--gpu-mem", "--estimate", "--model-file",
            "--blocking", "--flex", "--scope", "--tests", "--timeout", "--agent", "--model", "--effort", "--agent-version",
            "--agent-src", "--agent-reported", "--cmd-key")
@@ -39,7 +39,8 @@ def main(argv):
     except (board.BoardError, OSError) as error:        # OSError: before a job started, or jobs.run would have dealt with it
         error = error if isinstance(error, board.BoardError) else board.trouble(error)
         no_access = error.kind == "access"
-        say(options, ("NO ACCESS: %s." if no_access else "BUSY: %s. Nothing ran. Try again in a moment.") % error,
+        say(options, ("NO ACCESS: %s. Nothing was booked. Go on without it." if no_access else
+                      "BUSY: %s. Nothing ran. Try again in a moment.") % error,
             state="no_access" if no_access else "busy")
         return NO_ACCESS if no_access else BUSY
     except ValueError as error:
@@ -189,7 +190,14 @@ def run(options, command):
         if not options.ticket:
             raise
         return start(options, command) or BUSY
+    if booking.get("unwritten"):
+        _say_not_in_line(options, booking["unwritten"])
     return _started(options, command, lambda: jobs.run(booking, command, started=_keep_for_phones))
+
+
+def _say_not_in_line(options, why):
+    say(options, "%s, so this job isn't counted in the line. It runs all the same. If the job itself is refused something, "
+                 "run it outside the sandbox." % why, state="not_in_line")
 
 
 def _keep_for_phones(child=None):
@@ -213,7 +221,12 @@ def _need(command, options):
 
 def start(options, command):
     _need(command, options)
-    made, new = tickets.start(_ask(options, command, "ticket"), command)
+    try:
+        made, new = tickets.start(_ask(options, command, "ticket"), command)
+    except tickets.NoneKept as error:                   # nothing was started yet: it runs here and now
+        _say_not_in_line(options, error)
+        options.ticket = False
+        return run(options, command)
     _keep_for_phones()
     again = "studio_lock ticket status %s --wait" % made["id"]
     if new and made["state"] == "lost":
@@ -274,8 +287,6 @@ def ticket_code(found):
     """What `ticket status` exits with: 75 while the job isn't done, then the job's own exit code."""
     if found["state"] in tickets.LIVE or tickets.job_still_runs(found):
         return BUSY
-    if found.get("no_access"):
-        return NO_ACCESS
     return found["exit_code"] if found["state"] in ("done", "failed") else 1
 
 

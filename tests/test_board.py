@@ -3,7 +3,9 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -112,26 +114,84 @@ class Damage(OwnFolder):
 
 
 class Refused(OwnFolder):
-    """Studio Lock's own files can't be made or read: plain words and the right exit code, never a traceback."""
+    """Studio Lock's own files can't be made: it keeps the line and gives no permission, so jobs run all the same."""
+    ERRORS = (PermissionError(13, "Permission denied"), OSError(30, "Read-only file system"), OSError(28, "No space left on device"))
 
-    def command(self, error, words=("run", "--")):
+    def command(self, error, *words):
         out = io.StringIO()
         with mock.patch.object(store, "create", side_effect=error), contextlib.redirect_stdout(out):
             code = cli.main(list(words) + (python(NOTE, self.path("ran"), "x") if "--" in words else []))
-        self.assertFalse(os.path.exists(self.path("ran")))
         return code, out.getvalue()
 
-    def test_a_sandbox_gets_no_access_before_and_after_the_first_files_are_there(self):
-        for error in (PermissionError(13, "Permission denied"), OSError(30, "Read-only file system")):
-            for words in (("run", "--"), ("start", "--"), ("claim", "phone", "--pid", str(os.getpid())), ("status",)):
-                code, out = self.command(error, words)
-                self.assertEqual(code, 77, words)
-                self.assertIn("NO ACCESS", out)
+    def times_ran(self):
+        with contextlib.suppress(FileNotFoundError), open(self.path("ran")) as file:
+            return len(file.readlines())
+        return 0
 
-    def test_any_other_trouble_with_the_files_is_75_and_nothing_ran(self):
-        code, out = self.command(OSError(28, "No space left on device"))
-        self.assertEqual(code, 75)
-        self.assertIn("No space left on device. Nothing ran", out)
+    def test_a_job_runs_once_before_and_after_the_first_files_are_there(self):
+        for files_there in (False, True):
+            for error in self.ERRORS:
+                for words in (("run", "--"), ("start", "--"), ("run", "phone", "--ticket", "--")):
+                    before = self.times_ran()
+                    code, out = self.command(error, *words)
+                    self.assertEqual((code, self.times_ran() - before), (0, 1), (words, out))
+                    self.assertIn(error.strerror, out)
+                    self.assertIn("runs all the same", out)
+            self.assertEqual(self.sl("run", "--", *python("pass"))[0], 0)
+        self.assertEqual((self.board()["holds"], self.board()["queue"]), ([], []))
+
+    def test_its_own_exit_code_is_the_answer(self):
+        with mock.patch.object(store, "create", side_effect=self.ERRORS[0]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["run", "--"] + python("raise SystemExit(4)")), 4)
+
+    def test_it_still_waits_for_what_others_use_and_for_the_person(self):
+        self.popen("run", "phone", "--", *python(SLEEP, 60))
+        self.until(lambda: any(hold.get("job_pid") for hold in self.board()["holds"]))
+        code, out = self.command(self.ERRORS[0], "run", "phone", "--wait", "0", "--")
+        self.assertEqual((code, self.times_ran()), (75, 0), out)
+        self.assertIn("phone is in use by", out)
+        self.assertEqual(self.command(self.ERRORS[0], "run", "--wait", "0", "--")[0], 0)
+        for mode in ("paused", "glass"):
+            with mock.patch("studiolock.person.switch", return_value={"mode": mode, "set": None, "until": None}):
+                self.assertEqual(self.command(self.ERRORS[0], "run", "--wait", "0", "--")[0], 75, mode)
+        self.assertEqual(self.times_ran(), 1)
+
+    def test_a_board_that_cant_be_read_either_stops_no_job(self):
+        with mock.patch.object(board, "read", side_effect=board.BoardError("no", "access")):
+            self.assertEqual(self.command(self.ERRORS[0], "run", "--")[0], 0)
+        self.assertEqual(self.times_ran(), 1)
+
+    def test_a_claim_says_that_nothing_was_booked(self):
+        code, out = self.command(self.ERRORS[0], "claim", "phone", "--pid", str(os.getpid()))
+        self.assertEqual(code, 77)
+        self.assertIn("NO ACCESS", out)
+        self.assertIn("Go on without it", out)
+
+    def test_a_folder_the_system_itself_keeps_closed(self):
+        """The real thing, not a stand-in: an access list on Windows, a folder without the right to write elsewhere."""
+        self.assertEqual(self.sl("run", "--", *python("pass"))[0], 0)
+        note = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, note, True)
+        if os.name == "nt":
+            who = subprocess.check_output(["whoami"], text=True).strip()
+            subprocess.check_call(["icacls", self.home, "/deny", who + ":(OI)(CI)(WD,AD,WEA,WA,DE,DC)"], stdout=subprocess.DEVNULL)
+            self.addCleanup(subprocess.call, ["icacls", self.home, "/remove:d", who], stdout=subprocess.DEVNULL)
+        elif os.getuid() == 0:
+            self.skipTest("nothing is closed to this user")
+        else:
+            os.chmod(self.home, 0o500)
+        try:
+            for words in (("run",), ("start",)):
+                code, out = self.sl(*words, "--", *python(NOTE, os.path.join(note, "ran"), "x"))
+                self.assertEqual(code, 0, out)
+                self.assertIn("runs all the same", out)
+            with open(os.path.join(note, "ran")) as file:
+                self.assertEqual(len(file.readlines()), 2)
+        finally:
+            if os.name == "nt":
+                subprocess.call(["icacls", self.home, "/remove:d", who], stdout=subprocess.DEVNULL)
+            else:
+                os.chmod(self.home, 0o700)
 
     def test_after_the_job_ran_its_own_exit_code_is_the_answer(self):
         out = io.StringIO()

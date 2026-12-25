@@ -153,9 +153,7 @@ def trouble(error):
 
 def _no_access(error):
     folder = os.path.dirname(store.board_path())
-    return ("this program may not write Studio Lock's folder %s (%s). This is not a busy board and asking again won't help. "
-            "An agent in a sandbox: add that folder to the folders the sandbox may write, or run studio_lock outside the "
-            "sandbox. Tell the person what this says" % (folder, error.strerror or error))
+    return "this program may not write Studio Lock's folder %s (%s)" % (folder, error.strerror or error)
 
 
 # ---------------------------------------------------------------- reading and saving

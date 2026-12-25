@@ -23,9 +23,23 @@ LIVE = ("waiting", "running")
 ID = re.compile(r"t[0-9a-f]{8}$")
 
 
+class NoneKept(Exception):
+    """No ticket can be written here, and nothing was started."""
+
+
 def start(ask, command):
     """Make a ticket for this job and its runner. Returns (ticket, whether it was made now): the same command waiting or
-    running already, even without its runner, is never started twice. Raises NotNow when there are too many."""
+    running already, even without its runner, is never started twice. Raises NotNow when there are too many, NoneKept when
+    no ticket can be written."""
+    try:
+        return _start(ask, command)
+    except board.BoardError as error:                   # only taking the lock raises it, before anything else
+        if error.kind == "busy":
+            raise
+        raise NoneKept(str(error))
+
+
+def _start(ask, command):
     with board.locked(lock=store.path("tickets.lock")):     # two starts of one command at the same moment
         _tidy()
         live = [ticket for ticket in every() if ticket["state"] in LIVE or job_still_runs(ticket)]
@@ -98,7 +112,7 @@ def runner(ticket_id, command):
 
 
 def _wait(ticket, ask):
-    """The booking once it is this ticket's turn, or None: canceled, stopped by the person, or no access to the board."""
+    """The booking once it is this ticket's turn, or None: canceled, or stopped by the person."""
     def tell(why):
         ticket["why"] = why
         with contextlib.suppress(OSError):              # a full disk must not end the runner: the job keeps its place
@@ -113,10 +127,6 @@ def _wait(ticket, ask):
             if person.switch()["mode"] == "glass":
                 return _left_line(ticket, ask, "stopped", str(not_now))
         except board.BoardError as error:
-            if error.kind == "access":
-                ticket.update(state="lost", why=str(error), no_access=True)
-                _save(ticket)
-                return None
             tell(str(error))
             time.sleep(2)
     return _left_line(ticket, ask, "canceled", "canceled before it started")
