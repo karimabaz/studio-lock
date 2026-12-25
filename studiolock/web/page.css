@@ -1,6 +1,10 @@
 :root {
-  --paper: #0c161a; --surface: #132228; --ink: #e6eeea; --soft: #9db0b0; --line: #22363d; --rail: #1b2e35;
-  --good: #4cc79f; --warn: #e8a64a; --bad: #f0857b; --red: #c9302c; --amber: #f2b230; color-scheme: dark;
+  --paper: #eef2ef; --surface: #fff; --ink: #13232b; --soft: #4f6065; --line: #d6dfdb; --rail: #e2e9e5;
+  --good: #1a7a62; --warn: #9a5a0e; --bad: #b23a30; --red: #b3261e; --amber: #f2b230; color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #0c161a; --surface: #132228; --ink: #e6eeea; --soft: #9db0b0; --line: #22363d; --rail: #1b2e35;
+    --good: #4cc79f; --warn: #e8a64a; --bad: #f0857b; --red: #c9302c; }
 }
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }

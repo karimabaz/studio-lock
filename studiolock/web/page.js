@@ -140,7 +140,7 @@ function show(now) {
   byId("processor-words").textContent = busy === null ? "?" : Math.round(busy) + "% busy";
   byId("graphics").textContent = now.graphics.words || "";
   list("running", now.running.map(runs), "Nothing runs.");
-  if (!dragged) list("waiting", now.waiting.map(waits), "Nothing waits.");
+  if (!dragged) list("waiting", now.waiting.map(waits), "Nothing waits. When jobs do, you can change their order here.");
   list("things", now.resources.map(thing), "Phones, ports and other named things show here when a job uses one.");
   list("finished", now.finished.map(ended), "Jobs that ended show here.");
   if (now.phone_link) showPhones(now.phone_link);

@@ -13,7 +13,7 @@ WAIT_SECONDS = 30.0             # how long `run` and `claim` wait for their turn
 LONGEST_WAIT_MINUTES = 60
 REFUSED_SECONDS = 10.0          # a refusal may pass (antivirus, a backup): this long it is tried again where it matters
 INSIDE = "STUDIO_LOCK_JOB"      # tells a command that it runs inside a booked job, and which
-# What AI tools set in the commands they run, each from the tool's own documents or source. Only the name is used, for the page.
+# What AI tools set in the commands they run, each from the tool's own documents or source..
 AGENTS = (("CLAUDE_CODE_CHILD_SESSION", "Claude Code"), ("CODEX_THREAD_ID", "Codex"), ("ANTIGRAVITY_AGENT", "Antigravity"),
           ("GEMINI_CLI", "Gemini CLI"), ("CURSOR_AGENT", "Cursor"), ("OPENCODE", "OpenCode"), ("CLINE_ACTIVE", "Cline"),
           ("HERMES_AGENT", "Hermes"), ("OPENCLAW_SHELL", "OpenClaw"), ("COPILOT_CLI", "Copilot"), ("GOOSE_TERMINAL", "Goose"),
