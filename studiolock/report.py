@@ -49,7 +49,8 @@ def has_room(now):
 
 
 def _job(entry, since):
-    return {"owner": entry["owner"], "project": entry.get("project"), "job": entry.get("job"), "type": entry["type"],
+    return {"owner": entry["owner"], "project": entry.get("project"), "agent": entry.get("agent"), "job": entry.get("job"),
+            "type": entry["type"],
             "resources": entry["resources"], "cpu": entry.get("cpu") or 1, "memory_gb": round(entry.get("mem_gb") or 0, 1),
             "gpu": bool(entry.get("gpu")), "since": entry.get(since), "ticket": entry.get("ticket"),
             "minutes": round((store.seconds_since(entry.get(since)) or 0) / 60, 1)}

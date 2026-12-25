@@ -17,8 +17,10 @@ function make(tag, words, name, ...inside) {
   return made;
 }
 
+const given = [];                                       // which project has which color: no two the same until all are used
 function color(text) {
-  return COLORS[[...text].reduce((sum, letter) => (sum * 31 + letter.codePointAt(0)) % 9973, 0) % COLORS.length];
+  if (!given.includes(text)) given.push(text);
+  return COLORS[given.indexOf(text) % COLORS.length];
 }
 
 const gb = number => number === null || number === undefined ? "?" : number.toFixed(1) + " GB";
@@ -66,12 +68,14 @@ function button(words, label, pressed, off) {
 function row(one, end, ...lines) {
   const dot = make("span", "", "dot");
   dot.style.setProperty("--color", color(one.project || one.owner));
-  return make("li", "", "", make("div", "", "top", dot, make("b", one.project || one.owner), make("span", one.job), end), ...lines);
+  return make("li", "", "", make("div", "", "top", dot, make("b", one.agent || one.project || one.owner), make("span", one.job), end), ...lines);
 }
+
+const where = one => one.agent ? (one.project || one.owner) + ", " : "";   // else the row starts with it
 
 function runs(one) {
   const things = one.resources.length ? "with " + one.resources.join(", ") + ", " : "";
-  const made = row(one, make("span", time(one.minutes), "end"), make("p", things + "using " + gb(one.memory_now_gb), "more"));
+  const made = row(one, make("span", time(one.minutes), "end"), make("p", where(one) + things + "using " + gb(one.memory_now_gb), "more"));
   if (one.paused) made.append(make("p", "Paused: " + one.paused_why, "warn", button("Resume", "Resume " + one.job, () =>
     act({ do: "resume", job: one.hold }, grant ? "" : YES))));
   return made;
@@ -82,7 +86,7 @@ function waits(one, place, all) {
   const made = row(one, make("span", "", "",
     button("↑", "Move up: " + one.job, () => move(one.name, all[place - 1].name), place === 0),
     button("↓", "Move down: " + one.job, () => move(all[place + 1].name, one.name), place === all.length - 1)),
-  make("p", one.why + "."), make("p", "waiting " + time(one.minutes), "more"));
+  make("p", one.why + "."), make("p", where(one) + "waiting " + time(one.minutes), "more"));
   made.draggable = true;
   made.ondragstart = () => { dragged = one.name; };
   made.ondragend = () => { dragged = null; };
@@ -100,8 +104,10 @@ function thing(one) {
 
 function ended(one) {
   const when = new Date(one.time).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  return row(one, make("span", one.outcome, one.outcome === "ok" ? "good" : "bad"), make("p", when + ", ran " +
-    time(one.held_minutes) + ", waited " + time(one.waited_minutes) + ", most memory " + gb(one.peak_mem_gb), "more"));
+  const waited = one.waited_minutes >= 1 ? ", waited " + time(one.waited_minutes) : "";
+  const most = one.peak_mem_gb === null || one.peak_mem_gb === undefined ? "" : ", " + gb(one.peak_mem_gb) + " at most";
+  return row(one, make("span", one.outcome, one.outcome === "ok" ? "good" : "bad"),
+    make("p", where(one) + when + ", ran " + time(one.held_minutes) + waited + most, "more"));
 }
 
 function part(size, total, words, shade, name) {

@@ -104,6 +104,16 @@ class Running(OwnFolder):
         self.assertEqual(code, 75)
         self.assertIn("paused", out)
 
+    def test_a_job_shows_which_ai_tool_runs_it(self):
+        marks = [mark for mark, _ in jobs.AGENTS]
+        for mark, name in (("CODEX_THREAD_ID", "Codex"), ("ANTIGRAVITY_AGENT", "Antigravity"), (None, None)):
+            with mock.patch.dict(os.environ, {mark: "1"} if mark else {}):
+                for other in set(marks) - {mark}:
+                    os.environ.pop(other, None)
+                self.assertEqual(jobs.ask_for("x", "x")["agent"], name)
+        code = self.sl("run", "--job", "marked", "--", *python("pass"), CODEX_THREAD_ID="1", CLAUDE_CODE_CHILD_SESSION="")[0]
+        self.assertEqual((code, report.finished(1)[-1]["agent"]), (0, "Codex"))
+
     def test_up_clears_what_an_older_version_marked_as_down(self):
         with board.locked():
             now = board.load()

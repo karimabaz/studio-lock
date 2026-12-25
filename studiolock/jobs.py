@@ -13,6 +13,11 @@ WAIT_SECONDS = 30.0             # how long `run` and `claim` wait for their turn
 LONGEST_WAIT_MINUTES = 60
 REFUSED_SECONDS = 10.0          # a refusal may pass (antivirus, a backup): this long it is tried again where it matters
 INSIDE = "STUDIO_LOCK_JOB"      # tells a command that it runs inside a booked job, and which
+# What AI tools set in the commands they run, each from the tool's own documents or source. Only the name is used, for the page.
+AGENTS = (("CLAUDE_CODE_CHILD_SESSION", "Claude Code"), ("CODEX_THREAD_ID", "Codex"), ("ANTIGRAVITY_AGENT", "Antigravity"),
+          ("GEMINI_CLI", "Gemini CLI"), ("CURSOR_AGENT", "Cursor"), ("OPENCODE", "OpenCode"), ("CLINE_ACTIVE", "Cline"),
+          ("HERMES_AGENT", "Hermes"), ("OPENCLAW_SHELL", "OpenClaw"), ("COPILOT_CLI", "Copilot"), ("GOOSE_TERMINAL", "Goose"),
+          ("CLAUDECODE", "Claude Code"))    # last: a person's terminal in an editor may have it too
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -34,10 +39,15 @@ def ask_for(owner, job, names=(), command=None, via="run", pid=None, graphics=Fa
     if pid and claimed["for_process"]["pid_start"] is None:
         raise ValueError("there is no process %d" % pid)
     return dict(board.identity(os.getpid()), id=uuid.uuid4().hex[:12], engine=turns.ENGINE, host=store.HOST,
-                owner=owner, app=owner, job=job, type="other", task_type="other", project=project(), via=via,
-                resources=names, cpu=1, mem_gb=0 if pid else rules.size_of(before["memory"], computer["total"]), key=keys[0], keys=keys,
-                gpu=bool(graphics or before["card"]), card=before["card"] or ("?" if graphics else None),
+                owner=owner, app=owner, job=job, type="other", task_type="other", project=project(), agent=agent(),
+                via=via, resources=names, cpu=1, mem_gb=0 if pid else rules.size_of(before["memory"], computer["total"]),
+                key=keys[0], keys=keys, gpu=bool(graphics or before["card"]), card=before["card"] or ("?" if graphics else None),
                 since=store.now_text(), at=time.time(), seen=None, **claimed)
+
+
+def agent():
+    """The AI tool that runs this program, by the mark it leaves in the environment, or None."""
+    return next((name for mark, name in AGENTS if os.environ.get(mark)), None)
 
 
 def project():
@@ -229,10 +239,11 @@ def _give_back(booking, outcome, code=None, peak=None):
 def _write_down(hold, outcome, code=None, peak=None):
     ran = store.seconds_since(hold.get("started")) or 0.0
     waited = max(0.0, (store.seconds_since(hold.get("since")) or 0.0) - ran)
-    store.add_history("released", owner=hold["owner"], app=hold["owner"], project=hold.get("project"), job=hold["job"],
-                      key=hold.get("key"), hold=hold["id"], resources=hold["resources"], outcome=outcome, exit_code=code,
-                      resource="phone" if "phone" in hold["resources"] else "pc", waited_minutes=round(waited / 60, 1),
-                      held_minutes=round(ran / 60, 1), peak_mem_gb=None if peak is None else round(peak, 2))
+    store.add_history("released", owner=hold["owner"], app=hold["owner"], project=hold.get("project"), agent=hold.get("agent"),
+                      job=hold["job"], key=hold.get("key"), hold=hold["id"], resources=hold["resources"], outcome=outcome,
+                      exit_code=code, resource="phone" if "phone" in hold["resources"] else "pc",
+                      waited_minutes=round(waited / 60, 1), held_minutes=round(ran / 60, 1),
+                      peak_mem_gb=None if peak is None else round(peak, 2))
 
 
 def release(owner, hold_id=None, everything=False, outcome="ok", thing=None, not_thing=None):

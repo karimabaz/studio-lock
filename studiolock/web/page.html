@@ -25,16 +25,20 @@
     <div class="meter"><b>Processor</b><div class="bar" id="processor"></div><span id="processor-words"></span></div>
     <p id="graphics" class="more"></p>
   </section>
-  <section><h2>Running</h2><ul id="running"></ul></section>
-  <section><h2>Waiting</h2><ol id="waiting"></ol></section>
-  <section><h2>One at a time</h2><ul id="things"></ul></section>
-  <section><h2>Finished</h2><ul id="finished"></ul></section>
-  <section id="phone" hidden>
-    <h2>Your phone</h2>
-    <p id="phone-words"></p>
-    <canvas id="phone-code" role="img" aria-label="The code to scan" hidden></canvas>
-    <ul id="phones"></ul>
-    <p id="phone-buttons"></p>
-  </section>
+  <div>
+    <section><h2>Running</h2><ul id="running"></ul></section>
+    <section class="later"><h2>One at a time</h2><ul id="things"></ul></section>
+    <section class="later" id="phone" hidden>
+      <h2>Your phone</h2>
+      <p id="phone-words"></p>
+      <canvas id="phone-code" role="img" aria-label="The code to scan" hidden></canvas>
+      <ul id="phones"></ul>
+      <p id="phone-buttons"></p>
+    </section>
+  </div>
+  <div>
+    <section><h2>Waiting</h2><ol id="waiting"></ol></section>
+    <section class="later"><h2>Finished</h2><ul id="finished"></ul></section>
+  </div>
 </main>
 <p id="message" role="alert" hidden></p>

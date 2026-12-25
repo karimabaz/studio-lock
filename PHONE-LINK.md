@@ -242,7 +242,7 @@ What this version sends:
 | `graphics` | `kind`: `card` (one with memory of its own), `shared` (it uses the computer's memory), `unreadable` or `none`; `free_gb` and `total_gb` for a `card`, else `null`; `words`, a line for people, or `null` |
 | `booked` | `cores`, `memory_gb`, `gpu` of the jobs that run |
 | `mode`, `lockdown` | `mode`, `set`, `until`; `lockdown` is `null`, or `{"since": ...}` while the glass is broken (`since` may be `""`) |
-| `running[]` | `owner`, `project`, `job`, `type`, `resources`, `cpu`, `memory_gb`, `memory_now_gb`, `gpu`, `since`, `minutes`, `ticket`, `hold`; `paused` and `paused_why` while it is paused; `expected_minutes` is always `null` and `late_minutes` always 0 |
+| `running[]` | `owner`, `project`, `agent` (the AI tool, or `null`), `job`, `type`, `resources`, `cpu`, `memory_gb`, `memory_now_gb`, `gpu`, `since`, `minutes`, `ticket`, `hold`; `paused` and `paused_why` while it is paused; `expected_minutes` is always `null` and `late_minutes` always 0 |
 | `waiting[]` | the same as far as it applies, and `position`, `name` (what `reorder` takes; any text), `why` (a sentence) |
 | `resources[]` | `name`, `note`, `down`, `held_by` (`owner`, `job`, `since`), `gpu` |
 | `week` | `days`, `down_minutes`, `owners`: jobs, hours, waits and failures of the last 7 days |

@@ -11,7 +11,7 @@ import urllib.request
 
 from helpers import PROGRAM, PYTHON, ROOT, SLEEP, OwnFolder, python
 
-BEFORE = "89f62a08c9002a154717adc07e899025e3879f9a"     # 4.0.0-beta.6; at each release: the version people have by then
+BEFORE = "7843e9f9b8252fc472610937fcd6821df6e726f9"     # 4.0.0-beta.7; at each release: the version people have by then
 USE = """import sys, time
 with open(sys.argv[1], "a", 1) as file:
     file.write("in\\n"); time.sleep(0.5); file.write("out\\n")"""
