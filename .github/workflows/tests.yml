@@ -12,9 +12,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: git --version; bash --version
-      - name: the new test on beta.8, which must fail
-        working-directory: tests
-        run: python -m unittest -v test_board.Windows.test_what_git_bash_starts_is_measured_too; if ($LASTEXITCODE -eq 0) { "PASSES ON BETA.8"; exit 1 } else { "FAILS ON BETA.8, AS IT SHOULD"; exit 0 }
       - name: beta.9
         run: |
           git fetch -q --depth 1 origin claude/small-see-all
@@ -22,4 +19,4 @@ jobs:
           mkdir ../nine/try; Copy-Item try/* ../nine/try
           python ../nine/try/see.py
           python try/leave.py ../nine
-          python try/leave.py .
+          python try/real.py ../nine
