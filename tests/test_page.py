@@ -242,9 +242,10 @@ class Commands(OwnFolder):
         process.stop({store.read_json(self.path("page.json"))["pid"]: store.read_json(self.path("page.json"))["pid_start"]})
 
     def test_a_page_that_a_job_opens_is_no_part_of_that_job(self):
-        self.popen("run", "--", *python("import subprocess, sys, time; subprocess.call(sys.argv[1:]); time.sleep(60)",
-                                        PYTHON, PROGRAM, "page", "--address"))
-        said = self.until(lambda: store.read_json(self.path("page.json")))
+        code = "import subprocess, sys, time; subprocess.call(sys.argv[2:]); open(sys.argv[1], 'w').close(); time.sleep(60)"
+        self.popen("run", "--", *python(code, self.path("opened"), PYTHON, PROGRAM, "page", "--address"))
+        self.until(lambda: os.path.exists(self.path("opened")))
+        said = store.read_json(self.path("page.json"))
         found = turns.processes(self.board()["holds"][0])
         process.stop(found)
         self.assertGreater(len(found), 0)
