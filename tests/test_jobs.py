@@ -616,19 +616,22 @@ class Tickets(OwnFolder):
                 "open(sys.argv[1], 'w').write(str(own.pid))\nsubprocess.call(sys.argv[2:])\ntime.sleep(60)")
         for name in ("outer", "inner"):                 # known to be small, so the two fit any computer together
             self.sl("run", "--job", name, "--", *python("pass"))
-        self.popen("run", "--job", "outer", "--", *python(code, self.path("own"), PYTHON, PROGRAM, "start", "--job", "inner",
-                                                          "--", *python(SLEEP, 60)))
-        inner = self.until(lambda: next((hold for hold in self.board()["holds"] if hold.get("ticket") and
-                                         hold.get("job_pid")), None))
-        time.sleep(1)
-        outer = next(hold for hold in self.board()["holds"] if hold["job"] == "outer")
-        with open(self.path("own")) as file:
-            own = int(file.read())
-        found = turns.processes(outer)
-        process.stop(turns.processes(inner))
-        self.assertIn(own, found)
-        self.assertEqual({inner["runner_pid"], inner["job_pid"]} & set(found), set())
-        process.stop(found)
+        for between in ([], ["run", "--"], ["run", "port-47811", "--job", "between", "--"]):    # jobs inside jobs
+            start = [PYTHON, PROGRAM, "start", "--job", "inner", "--"] + python(SLEEP, 60)
+            self.popen("run", "--job", "outer", "--", *python(code, self.path("own"), *([PYTHON, PROGRAM] + between if between
+                                                                                       else []), *start))
+            inner = self.until(lambda: next((hold for hold in self.board()["holds"] if hold.get("ticket") and
+                                             hold.get("job_pid")), None))
+            time.sleep(1)
+            outer = next(hold for hold in self.board()["holds"] if hold["job"] == "outer")
+            with open(self.path("own")) as file:
+                own = int(file.read())
+            found = turns.processes(outer)
+            process.stop(turns.processes(inner))
+            process.stop(found)
+            self.assertIn(own, found)
+            self.assertEqual({inner["runner_pid"], inner["job_pid"]} & set(found), set(), between)
+            self.until(lambda: not self.board()["holds"] or not self.sl("status")[0] and not self.board()["holds"])
 
     def test_nothing_kept_tells_the_command(self):
         """Neither its words nor a hash anyone could make of a guess."""

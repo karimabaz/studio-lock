@@ -9,9 +9,9 @@ import threading
 import unittest
 from unittest import mock
 
-from helpers import SLEEP, OwnFolder, python
+from helpers import PROGRAM, PYTHON, SLEEP, OwnFolder, python
 
-from studiolock import cli, jobs, page, person, process, report, store
+from studiolock import cli, jobs, page, person, process, report, store, turns
 
 
 class Served(OwnFolder):
@@ -240,6 +240,17 @@ class Commands(OwnFolder):
         self.assertRegex(first, r"^http://127\.0\.0\.1:\d+/#\S{20,}$")
         self.assertEqual(first, second)
         process.stop({store.read_json(self.path("page.json"))["pid"]: store.read_json(self.path("page.json"))["pid_start"]})
+
+    def test_a_page_that_a_job_opens_is_no_part_of_that_job(self):
+        self.popen("run", "--", *python("import subprocess, sys, time; subprocess.call(sys.argv[1:]); time.sleep(60)",
+                                        PYTHON, PROGRAM, "page", "--address"))
+        said = self.until(lambda: store.read_json(self.path("page.json")))
+        found = turns.processes(self.board()["holds"][0])
+        process.stop(found)
+        self.assertGreater(len(found), 0)
+        self.assertNotIn(said["pid"], found)
+        self.assertTrue(process.is_running(said["pid"], said["pid_start"]))
+        process.stop({said["pid"]: said["pid_start"]})
 
     def test_mode_with_nothing_after_it_says_what_the_switch_is_on(self):
         for mode, hours, words in (("normal", None, "is on normal."), ("using", 2, "is on using until 20"),

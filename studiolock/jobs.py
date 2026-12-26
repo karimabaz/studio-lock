@@ -13,6 +13,7 @@ WAIT_SECONDS = 30.0             # how long `run` and `claim` wait for their turn
 LONGEST_WAIT_MINUTES = 60
 REFUSED_SECONDS = 10.0          # a refusal may pass (antivirus, a backup): this long it is tried again where it matters
 INSIDE = "STUDIO_LOCK_JOB"      # tells a command that it runs inside a booked job, and which
+GROUPS = "STUDIO_LOCK_GROUPS"   # and the names of the groups of processes it is in, for what must not stay in them
 # What AI tools set in the commands they run, each from the tool's own documents or source..
 AGENTS = (("CLAUDE_CODE_CHILD_SESSION", "Claude Code"), ("CODEX_THREAD_ID", "Codex"), ("ANTIGRAVITY_AGENT", "Antigravity"),
           ("GEMINI_CLI", "Gemini CLI"), ("CURSOR_AGENT", "Cursor"), ("OPENCODE", "OpenCode"), ("CLINE_ACTIVE", "Cline"),
@@ -134,8 +135,9 @@ def run(booking, command, output=None, started=lambda child: None):
     if booking.get("unwritten"):
         return run_inside(command, output, started, alone=True)
     try:
-        child = process.Child(command, turns.group_name(booking["id"]), dict(own_environment(), **{INSIDE: booking["id"]}),
-                              output, lambda pid, begun: turns.name_process(booking, pid, begun))
+        group = turns.group_name(booking["id"])
+        child = process.Child(command, group, dict(own_environment(group), **{INSIDE: booking["id"]}), output,
+                              lambda pid, begun: turns.name_process(booking, pid, begun))
     except process.HeldBack:
         _give_back(booking, "failed to start")
         raise NotNow("the person broke the glass: nothing starts until they restore it" if person.switch()["mode"] == "glass"
@@ -162,15 +164,22 @@ def things_around(outer):
     return sorted(set(outer["resources"]) | set(outer.get("around", ())))
 
 
-def own_environment():
-    """This program's environment as the caller gave it, for the job: without the places Studio Lock filled in itself."""
+def groups_around():
+    """The groups of processes that this program is in, because it was started inside a job."""
+    return os.environ.get(GROUPS, "").split()
+
+
+def own_environment(group):
+    """This program's environment as the caller gave it, for a job in this group of processes: without the places Studio
+    Lock filled in itself."""
     placed = os.environ.get("STUDIO_LOCK_PLACED", "").split() + ["STUDIO_LOCK_PLACED"]
-    return {name: value for name, value in os.environ.items() if name not in placed}
+    return dict({name: value for name, value in os.environ.items() if name not in placed},
+                **{GROUPS: " ".join(groups_around() + [group])})
 
 
 def placed_environment():
     """The environment for another Studio Lock process: with those places, and not as part of the job around this one."""
-    return {name: value for name, value in os.environ.items() if name != INSIDE}
+    return {name: value for name, value in os.environ.items() if name not in (INSIDE, GROUPS)}
 
 
 def run_inside(command, output=None, started=lambda child: None, alone=False):
@@ -179,7 +188,7 @@ def run_inside(command, output=None, started=lambda child: None, alone=False):
     if person.switch()["mode"] == "glass":
         raise NotNow("the person broke the glass: nothing starts until they restore it")
     group, ended = turns.group_name(uuid.uuid4().hex[:12]), threading.Event()
-    child = process.Child(command, group, own_environment(), output)
+    child = process.Child(command, group, own_environment(group), output)
 
     def watch():                                        # on no board, so breaking the glass can't find it: it ends itself
         while not ended.wait(turns.LOOK_SECONDS):

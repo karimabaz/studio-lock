@@ -17,7 +17,7 @@ QUERY, SUSPEND_RESUME, TERMINATE = 0x1000, 0x0800, 0x0001
 CLOCK_MARGIN = 300 * 10 ** 7                             # 5 minutes, as start_time() counts: the clock may be set after a restart
 STILL_ACTIVE, ACCESS_DENIED, NO_SUCH_PROCESS, MORE_DATA = 259, 5, 87, 234
 KILL_ON_CLOSE, MAY_BREAK_AWAY = 0x2000, 0x1800          # limits of a job object
-PRIORITY_CLASS = 0x20
+PRIORITY_CLASS, BREAKAWAY_OK = 0x20, 0x800
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
@@ -169,7 +169,8 @@ def terminate(pid):
 
 def job_object(name, process_handle):
     """A job object with this name, holding everything in it below normal priority, with the process put in. What it starts
-    stays inside: Git Bash leaves a job object that lets it, and what it starts then belongs to nobody that can be found.
+    stays inside (way_out() is for the few that may not): Git Bash leaves a job object that lets it, and what it starts then
+    belongs to nobody that can be found.
     Until let_outlive() it all ends when this program does. None when Windows refuses (it then runs outside one)."""
     job = kernel32.CreateJobObjectW(None, name)
     if not job:
@@ -184,6 +185,20 @@ def let_outlive(job):
     """From now on what is in the job object goes on when this program ends."""
     if job:
         _limit(job)
+
+
+@contextlib.contextmanager
+def way_out(names):
+    """While this lasts, what is started with BREAKAWAY leaves the job objects with these names."""
+    around = [job for job in (kernel32.OpenJobObjectW(0x0002, False, name) for name in names) if job]
+    try:
+        for job in around:
+            _limit(job, BREAKAWAY_OK)
+        yield
+    finally:
+        for job in around:
+            _limit(job)
+            kernel32.CloseHandle(job)
 
 
 def _limit(job, more=0):

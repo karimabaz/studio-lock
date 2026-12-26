@@ -20,7 +20,8 @@ def running(on_screen=False):
 
 def start():
     """Start the server in the background. Of several that start at once, one stays."""
-    process.start_detached(tickets.RUNNER + ["_page"], store.make_folder(store.home()), jobs.placed_environment(), None)
+    process.start_detached(tickets.RUNNER + ["_page"], store.make_folder(store.home()), jobs.placed_environment(), None,
+                           jobs.groups_around())
 
 
 def is_replaced(root):

@@ -286,9 +286,9 @@ class Windows(OwnFolder):
 
     def test_what_git_bash_starts_is_measured_too(self):
         """npm there is a script: it hands over to another program and ends, so nothing points back to the job."""
-        git = shutil.which("git")
-        bash = git and os.path.join(os.path.dirname(os.path.dirname(git)), "bin", "bash.exe")
-        if not bash or not os.path.exists(bash):
+        folder = os.path.dirname(shutil.which("git") or "")             # Git's cmd, bin or mingw64/bin
+        bash = next(filter(os.path.exists, (os.path.join(folder, *up, "bin", "bash.exe") for up in ([".."], ["..", ".."]))), None)
+        if not bash:
             self.skipTest("Git Bash isn't here")
         with open(self.path("npm"), "w", newline="\n") as file:
             file.write("#!/bin/sh\nexec '%s' '%s'\n" % (PYTHON.replace("\\", "/"), self.path("eat.py").replace("\\", "/")))

@@ -70,7 +70,7 @@ def _start(ask, command, same):
             raise NoneKept(str(board.trouble(error)))
         try:
             runner = process.start_detached(RUNNER + ["_runner", ticket["id"], "--"] + command, os.getcwd(),
-                                            jobs.placed_environment(), output)
+                                            jobs.placed_environment(), output, jobs.groups_around())
         finally:
             os.close(output)
     return _answered(ticket, runner), True

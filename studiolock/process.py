@@ -255,17 +255,19 @@ class Child:
         return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (GB if MAC else 2.0 ** 20)
 
 
-def start_detached(command, folder, env, output):
-    """Start a program that outlives this one and its terminal, with its output going to `output` (None: nowhere)."""
+def start_detached(command, folder, env, output, around=()):
+    """Start a program that outlives this one and its terminal, with its output going to `output` (None: nowhere). `around`:
+    the groups of the jobs this one runs in; the new program is in none of them."""
     output = subprocess.DEVNULL if output is None else output
     streams = {"stdin": subprocess.DEVNULL, "stdout": output, "stderr": output, "cwd": folder, "env": env}
     if not WINDOWS:
         return subprocess.Popen(command, start_new_session=True, **streams)
     alone = windows.NO_WINDOW | windows.NEW_GROUP
-    try:                                                # out of the job object an agent's shell may be in
-        return subprocess.Popen(command, creationflags=alone | windows.BREAKAWAY, **streams)
-    except OSError:                                     # that shell doesn't let go of what it starts
-        return subprocess.Popen(command, creationflags=alone, **streams)
+    for _ in range(10 if around else 1):                # (another one that starts now may have just closed the way out)
+        with contextlib.suppress(OSError), windows.way_out(around):     # out of the job object of an agent's shell too
+            return subprocess.Popen(command, creationflags=alone | windows.BREAKAWAY, **streams)
+        time.sleep(0.01)
+    return subprocess.Popen(command, creationflags=alone, **streams)    # that shell doesn't let go of what it starts
 
 
 def ends_with_its_shell():
