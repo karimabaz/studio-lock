@@ -11,9 +11,9 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import NOTE, ROOT, SLEEP, OwnFolder, python
+from helpers import NOTE, PYTHON, ROOT, SLEEP, OwnFolder, python
 
-from studiolock import board, cli, jobs, person, process, store, tickets
+from studiolock import board, cli, jobs, machine, person, process, store, tickets, turns
 
 
 class Lock(OwnFolder):
@@ -153,7 +153,10 @@ class Refused(OwnFolder):
         code, out = self.command(self.ERRORS[0], "run", "phone", "--wait", "0", "--")
         self.assertEqual((code, self.times_ran()), (75, 0), out)
         self.assertIn("phone is in use by", out)
-        self.assertEqual(self.command(self.ERRORS[0], "run", "--wait", "0", "--")[0], 0)
+        for free, answer in ((3.0, 75), (24.0, 0)):     # and for room, whatever this computer has
+            with mock.patch.object(turns, "last_readings", return_value=[]), \
+                    mock.patch.object(machine, "memory", lambda: dict(machine.NOTHING, total=32.0, free=free)):
+                self.assertEqual(self.command(self.ERRORS[0], "run", "--wait", "0", "--")[0], answer, free)
         for mode in ("paused", "glass"):
             with mock.patch("studiolock.person.switch", return_value={"mode": mode, "set": None, "until": None}):
                 self.assertEqual(self.command(self.ERRORS[0], "run", "--wait", "0", "--")[0], 75, mode)
@@ -280,6 +283,20 @@ class Windows(OwnFolder):
         crash = python("import os; os._exit(-1073741819)")      # 0xC0000005, an access violation
         self.assertEqual(subprocess.run(crash).returncode, 0xC0000005)
         self.assertEqual(self.sl("run", "--", *crash)[0], 0xC0000005)
+
+    def test_what_git_bash_starts_is_measured_too(self):
+        """npm there is a script: it hands over to another program and ends, so nothing points back to the job."""
+        git = shutil.which("git")
+        bash = git and os.path.join(os.path.dirname(os.path.dirname(git)), "bin", "bash.exe")
+        if not bash or not os.path.exists(bash):
+            self.skipTest("Git Bash isn't here")
+        with open(self.path("npm"), "w", newline="\n") as file:
+            file.write("#!/bin/sh\nexec '%s' '%s'\n" % (PYTHON.replace("\\", "/"), self.path("eat.py").replace("\\", "/")))
+        with open(self.path("eat.py"), "w") as file:
+            file.write("import time; block = bytearray(b'x' * (400 * 2 ** 20)); time.sleep(5)")
+        script = self.path("npm").replace("\\", "/")
+        self.assertEqual(self.sl("run", "--", bash, "-lc", "'%s' 2>&1 | tail -5" % script)[0], 0)
+        self.assertGreater(self.history()[-1]["peak_mem_gb"], 0.35)
 
 
 if __name__ == "__main__":
