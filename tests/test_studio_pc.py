@@ -94,7 +94,7 @@ class OnThePC(OwnFolder):
         look = "import json, os, sys; print(sorted(name for name in os.environ if name.startswith('STUDIO_LOCK')))"
         code, out = self.app("--for", "pc", "run", "--job", "check", "--minutes", "5", "--type", "test", "--cpu", "0", "--",
                              *python(look))
-        self.assertEqual((code, out.strip()), (0, "['STUDIO_LOCK_JOB']"), "a job inherited Studio Lock's own places")
+        self.assertEqual((code, out.strip()), (0, "['STUDIO_LOCK_GROUPS', 'STUDIO_LOCK_JOB']"), "a job inherited Studio Lock's own places")
         with open(self.path("B7Dev", "studio_history.jsonl")) as file:
             row = json.loads(file.readlines()[-1])
         self.assertEqual((row["app"], row["job"], row["outcome"]), ("Palm Garden", "check", "ok"))
