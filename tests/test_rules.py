@@ -224,7 +224,7 @@ class LastResort(unittest.TestCase):
         jobs = [runs("a", grew=0.5), runs("b", grew=0.9)]
         self.assertEqual(self.act(jobs, (9, 9, 9), (3, 2, 1.4))[0], "pause")
 
-    def test_it_resumes_the_oldest_when_memory_is_calm_or_two_minutes_passed_or_nothing_else_runs(self):
+    def test_it_resumes_the_oldest_when_memory_is_calm_or_30_seconds_passed_or_nothing_else_runs(self):
         held = [runs("new", paused=True, started=2), runs("old", paused=True, started=1)]
         self.assertEqual(self.act(held + [runs("x")], (3.1, 3.2, 3.2)), ("resume", ["old"]))
         self.assertIsNone(self.act(held + [runs("x")], (1, 2.5, 2.5)))
@@ -233,6 +233,7 @@ class LastResort(unittest.TestCase):
         self.assertIsNone(self.act(held + [runs("x")], (9, 9, 9), (6, 4, 4.1)))
         self.assertEqual(self.act(held + [runs("x")], (20, 19.95, 19.9), (30, 29.92, 29.95)), ("resume", ["old"]))
         self.assertIsNone(self.act(held + [runs("x")], (20.3, 20.15, 20)))              # slow, but it does fall
+        self.assertIsNone(self.act([dict(held[1], paused_for=29), runs("x")], (1, 1, 1)))
         self.assertEqual(self.act([dict(held[1], paused_for=31), runs("x")], (1, 1, 1)), ("resume", ["old"]))
         self.assertEqual(self.act(held, (1, 1, 1)), ("resume", ["old"]))
 
