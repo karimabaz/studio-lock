@@ -13,19 +13,10 @@ jobs:
       matrix:
         os: [windows-latest]
         what:
-          - {name: surprise-1, run: "overload --surprise 5 --seed 3 --rounds 1"}
-          - {name: surprise-2, run: "overload --surprise 5 --seed 3 --rounds 1"}
-          - {name: surprise-3, run: "overload --surprise 5 --seed 3 --rounds 1"}
-          - {name: surprise-4, run: "overload --surprise 5 --seed 3 --rounds 1"}
-          - {name: surprise-5, run: "overload --surprise 5 --seed 3 --rounds 1"}
-          - {name: surprise-6, run: "overload --surprise 5 --seed 4 --rounds 1"}
-          - {name: surprise-7, run: "overload --surprise 5 --seed 4 --rounds 1"}
-          - {name: others-1, run: "overload --surprise 5 --seed 3 --rounds 1 --ballast 0.35"}
-          - {name: others-2, run: "overload --surprise 5 --seed 3 --rounds 1 --ballast 0.35"}
-          - {name: others-3, run: "overload --surprise 5 --seed 3 --rounds 1 --ballast 0.35"}
-          - {name: others-before-1, run: "overload --surprise 5 --seed 3 --rounds 1 --ballast 0.35", code: 50e2def}
-          - {name: others-before-2, run: "overload --surprise 5 --seed 3 --rounds 1 --ballast 0.35", code: 50e2def}
-          - {name: others-before-3, run: "overload --surprise 5 --seed 3 --rounds 1 --ballast 0.35", code: 50e2def}
+          - {name: clash-plain-1, run: "clash --plain --seed 2"}
+          - {name: clash-plain-2, run: "clash --plain --seed 3"}
+          - {name: clash-plain-before-1, run: "clash --plain --seed 2", code: 50e2def}
+          - {name: clash-plain-before-2, run: "clash --plain --seed 3", code: 50e2def}
     name: ${{ matrix.os }} ${{ matrix.what.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
