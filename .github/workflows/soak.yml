@@ -5,16 +5,40 @@ on:
 permissions:
   contents: read
 env:
-  CODE: c5c21b1                           # the commit under test
+  CODE: 2f2f0fa146f23f526c9857d33d847d63c9a2272a                           # the commit under test: its studiolock/ and studio_lock.py
 jobs:
-  icon:
-    name: the desktop icon
-    runs-on: windows-latest
-    timeout-minutes: 8
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        what:
+          - {name: surprise-1, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-2, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-3, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-4, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-5, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-6, run: "overload --surprise 5 --seed 3 --rounds 1 --observe"}
+          - {name: surprise-7, run: "overload --surprise 5 --seed 4 --rounds 1 --observe"}
+          - {name: surprise-8, run: "overload --surprise 5 --seed 4 --rounds 1 --observe"}
+          - {name: overload-1, run: "overload"}
+          - {name: overload-2, run: "overload"}
+          - {name: clash-1, run: "clash"}
+    name: ${{ matrix.os }} ${{ matrix.what.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false, fetch-depth: 0}
       - uses: actions/setup-python@v5
-        with: {python-version: "3.12.10"}
-      - run: ./soak/icon.ps1
-        shell: pwsh
+        with: {python-version: "3.12"}
+      - run: git rm -rq studiolock && git checkout $CODE -- studiolock studio_lock.py && python studio_lock.py --version
+        shell: bash
+      - if: matrix.what.full
+        run: mkdir full && git show origin/claude/full-v4-on-the-pc:studio_lock.py > full/studio_lock.py
+        shell: bash
+      - run: python -u soak/soak.py ${{ matrix.what.run }}
+        env: {SOAK_OUT: soak-out}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "${{ matrix.os }}-${{ matrix.what.name }}", path: soak-out, retention-days: 5}
