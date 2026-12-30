@@ -233,7 +233,7 @@ class LastResort(unittest.TestCase):
         self.assertIsNone(self.act(held + [runs("x")], (9, 9, 9), (6, 4, 4.1)))
         self.assertEqual(self.act(held + [runs("x")], (20, 19.95, 19.9), (30, 29.92, 29.95)), ("resume", ["old"]))
         self.assertIsNone(self.act(held + [runs("x")], (20.3, 20.15, 20)))              # slow, but it does fall
-        self.assertEqual(self.act([dict(held[1], paused_for=121), runs("x")], (1, 1, 1)), ("resume", ["old"]))
+        self.assertEqual(self.act([dict(held[1], paused_for=31), runs("x")], (1, 1, 1)), ("resume", ["old"]))
         self.assertEqual(self.act(held, (1, 1, 1)), ("resume", ["old"]))
 
 
