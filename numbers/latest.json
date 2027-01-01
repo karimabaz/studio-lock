@@ -21,28 +21,21 @@
    "exit_ok": 1613,
    "exit_nonzero": 256,
    "stopped": 0,
-   "core_hours": 0.0,
+   "core_hours": null,
    "job_hours": 55.4,
-   "graphics_jobs": 0,
+   "graphics_jobs": null,
    "phone_jobs": 0,
-   "by_task_type": {
-    "other": 1
-   },
-   "by_app_kind": {
-    "not reported": 1
-   },
-   "by_ai_tool": {
-    "not reported": 1
-   },
+   "by_task_type": null,
+   "by_app_kind": null,
+   "by_ai_tool": null,
    "by_studio_lock_version": {
-    "4": 1868,
-    "not reported": 1
+    "4": 1869
    },
    "waits": 3,
    "wait_minutes": 0.3,
-   "waits_by_cause": {},
-   "wait_minutes_by_cause": {},
-   "memory_guard_events": 0
+   "waits_by_cause": null,
+   "wait_minutes_by_cause": null,
+   "memory_guard_events": null
   },
   {
    "date": "2026-12-26",
@@ -50,28 +43,21 @@
    "exit_ok": 1814,
    "exit_nonzero": 410,
    "stopped": 0,
-   "core_hours": 0.0,
-   "job_hours": 85.2,
-   "graphics_jobs": 0,
+   "core_hours": null,
+   "job_hours": 94.6,
+   "graphics_jobs": null,
    "phone_jobs": 0,
-   "by_task_type": {
-    "other": 7
-   },
-   "by_app_kind": {
-    "not reported": 7
-   },
-   "by_ai_tool": {
-    "not reported": 7
-   },
+   "by_task_type": null,
+   "by_app_kind": null,
+   "by_ai_tool": null,
    "by_studio_lock_version": {
-    "4": 2217,
-    "not reported": 7
+    "4": 2224
    },
    "waits": 7,
    "wait_minutes": 15.8,
-   "waits_by_cause": {},
-   "wait_minutes_by_cause": {},
-   "memory_guard_events": 0
+   "waits_by_cause": null,
+   "wait_minutes_by_cause": null,
+   "memory_guard_events": null
   },
   {
    "date": "2026-12-27",
@@ -79,28 +65,21 @@
    "exit_ok": 2033,
    "exit_nonzero": 543,
    "stopped": 0,
-   "core_hours": 0.0,
-   "job_hours": 97.9,
-   "graphics_jobs": 0,
+   "core_hours": null,
+   "job_hours": 98.2,
+   "graphics_jobs": null,
    "phone_jobs": 0,
-   "by_task_type": {
-    "other": 4
-   },
-   "by_app_kind": {
-    "not reported": 4
-   },
-   "by_ai_tool": {
-    "not reported": 4
-   },
+   "by_task_type": null,
+   "by_app_kind": null,
+   "by_ai_tool": null,
    "by_studio_lock_version": {
-    "4": 2572,
-    "not reported": 4
+    "4": 2576
    },
    "waits": 5,
    "wait_minutes": 1.7,
-   "waits_by_cause": {},
-   "wait_minutes_by_cause": {},
-   "memory_guard_events": 0
+   "waits_by_cause": null,
+   "wait_minutes_by_cause": null,
+   "memory_guard_events": null
   },
   {
    "date": "2026-12-28",
@@ -108,28 +87,21 @@
    "exit_ok": 2039,
    "exit_nonzero": 409,
    "stopped": 0,
-   "core_hours": 0.0,
-   "job_hours": 123.9,
-   "graphics_jobs": 0,
+   "core_hours": null,
+   "job_hours": 124.0,
+   "graphics_jobs": null,
    "phone_jobs": 0,
-   "by_task_type": {
-    "other": 1
-   },
-   "by_app_kind": {
-    "not reported": 1
-   },
-   "by_ai_tool": {
-    "not reported": 1
-   },
+   "by_task_type": null,
+   "by_app_kind": null,
+   "by_ai_tool": null,
    "by_studio_lock_version": {
-    "4": 2447,
-    "not reported": 1
+    "4": 2448
    },
    "waits": 60,
    "wait_minutes": 48.8,
-   "waits_by_cause": {},
-   "wait_minutes_by_cause": {},
-   "memory_guard_events": 0
+   "waits_by_cause": null,
+   "wait_minutes_by_cause": null,
+   "memory_guard_events": null
   },
   {
    "date": "2026-12-29",
@@ -137,28 +109,21 @@
    "exit_ok": 1888,
    "exit_nonzero": 433,
    "stopped": 0,
-   "core_hours": 0.0,
-   "job_hours": 62.8,
-   "graphics_jobs": 0,
+   "core_hours": null,
+   "job_hours": 64.6,
+   "graphics_jobs": null,
    "phone_jobs": 0,
-   "by_task_type": {
-    "other": 9
-   },
-   "by_app_kind": {
-    "not reported": 9
-   },
-   "by_ai_tool": {
-    "not reported": 9
-   },
+   "by_task_type": null,
+   "by_app_kind": null,
+   "by_ai_tool": null,
    "by_studio_lock_version": {
-    "4": 2312,
-    "not reported": 9
+    "4": 2321
    },
    "waits": 183,
    "wait_minutes": 178.9,
-   "waits_by_cause": {},
-   "wait_minutes_by_cause": {},
-   "memory_guard_events": 0
+   "waits_by_cause": null,
+   "wait_minutes_by_cause": null,
+   "memory_guard_events": null
   },
   {
    "date": "2026-12-30",
@@ -188,28 +153,21 @@
    "exit_ok": 1655,
    "exit_nonzero": 285,
    "stopped": 0,
-   "core_hours": 0.0,
-   "job_hours": 62.5,
-   "graphics_jobs": 0,
+   "core_hours": null,
+   "job_hours": 66.7,
+   "graphics_jobs": null,
    "phone_jobs": 0,
-   "by_task_type": {
-    "other": 2
-   },
-   "by_app_kind": {
-    "not reported": 2
-   },
-   "by_ai_tool": {
-    "not reported": 2
-   },
+   "by_task_type": null,
+   "by_app_kind": null,
+   "by_ai_tool": null,
    "by_studio_lock_version": {
-    "4": 1938,
-    "not reported": 2
+    "4": 1940
    },
    "waits": 63,
    "wait_minutes": 713.8,
-   "waits_by_cause": {},
-   "wait_minutes_by_cause": {},
-   "memory_guard_events": 0
+   "waits_by_cause": null,
+   "wait_minutes_by_cause": null,
+   "memory_guard_events": null
   }
  ],
  "projects": [
@@ -233,7 +191,7 @@
    "project": "Sage Otter",
    "jobs_finished": 176,
    "core_hours": 0.0,
-   "job_hours": 44.7,
+   "job_hours": 53.7,
    "wait_minutes": 1.5,
    "peak_memory_gb": 15.1
   },
@@ -241,7 +199,7 @@
    "project": "Maple Falcon",
    "jobs_finished": 317,
    "core_hours": 0.0,
-   "job_hours": 154.9,
+   "job_hours": 161.5,
    "wait_minutes": 170.8,
    "peak_memory_gb": 24.7
   }

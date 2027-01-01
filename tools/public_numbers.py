@@ -151,7 +151,7 @@ def build(history, names, aliases, machine, days, today, rng):
         p["jobs_finished"] += 1
         out = r.get("outcome")
         p["exit_ok" if out == "ok" else "stopped" if out == "stopped" else "exit_nonzero"] += 1
-        small = "waited_minutes" in r
+        small = "waited_minutes" in r or out == "lost"      # the smaller build alone says "lost", without a waiting time
         (smaller if small else fuller).add(d)
         cs = r.get("cpu_seconds")
         ws = (r.get("held_minutes") or 0) * 60 if small else r.get("wall_seconds")
